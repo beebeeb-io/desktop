@@ -1,6 +1,8 @@
 //! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
-//! what the person wanted then may not be what they want now, so those stay listed under "Not sent".
+//! what the person wanted then may not be what they want now, so those stay listed under "Not sent". A refused rename or
+//! move of an item somebody else shared is: the server refused every change an older version made to such an item
+//! ([`EngineBridge::release_refused_shared_changes`]).
 //!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
@@ -66,5 +68,17 @@ impl EngineBridge {
         }
         self.db.set_old_stops_released()?;
         Ok(Some(released))
+    }
+
+    /// Make the changes of items somebody else shared that the server refused due again, once per database: `Some(how
+    /// many)` the one time it is done, `None` after that. A start that was cut goes on where it was.
+    pub fn release_refused_shared_changes(&self, now: i64) -> Result<Option<usize>, EngineError> {
+        let mut released = None;
+        while !self.is_stopping()
+            && let Some(more) = self.db.release_refused_shared_changes(BATCH, now)?
+        {
+            released = Some(released.unwrap_or(0) + more);
+        }
+        Ok(released)
     }
 }

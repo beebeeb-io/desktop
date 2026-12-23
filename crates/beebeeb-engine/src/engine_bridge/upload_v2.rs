@@ -270,6 +270,14 @@ impl std::fmt::Display for ItemKeyNotHere {
 
 impl std::error::Error for ItemKeyNotHere {}
 
+/// Whether `error` says that a change cannot be sealed for its item's owner yet: the item's key is not here, or the
+/// server took it for one that is sealed with another key (an item this PC does not know as somebody else's yet). Nothing
+/// was changed and the person's rights are what they were, so it waits: never paused, parked, put back or given up.
+pub(super) fn waits_for_its_items_key(error: &anyhow::Error) -> bool {
+    engine_cause::<ItemKeyNotHere>(error).is_some()
+        || engine_cause::<crate::api_client::SharedWriteUnsupported>(error).is_some()
+}
+
 fn item_key_not_here() -> EngineError {
     anyhow::Error::new(ItemKeyNotHere).into()
 }

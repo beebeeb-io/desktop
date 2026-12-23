@@ -438,6 +438,22 @@ async fn run(
             Err(_) => tracing::warn!("engine start: uploads an earlier build stopped could not be released"),
         }
     }
+    // The changes of items from a share that the server refused an older version: once, too.
+    {
+        let bridge = bridge.clone();
+        let release = move || bridge.release_refused_shared_changes(now_secs());
+        match tokio::task::spawn_blocking(release).await {
+            Ok(Ok(None | Some(0))) => {}
+            Ok(Ok(Some(released))) => {
+                tracing::info!(released, "engine start: refused changes of shared items are sent again");
+            }
+            Ok(Err(e)) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&e),
+                "engine start: refused changes of shared items could not be released"
+            ),
+            Err(_) => tracing::warn!("engine start: refused changes of shared items could not be released"),
+        }
+    }
     // What each request saw of the link (offline vs server did not answer).
     let link = api.link();
     send_phase.attach(link.clone());

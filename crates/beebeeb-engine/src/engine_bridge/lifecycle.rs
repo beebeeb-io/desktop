@@ -608,9 +608,9 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
-                // The item's key is not here yet: nothing was sent, and the change is asked again without using up its
+                // The item's key is not here yet: nothing was changed, and the change is asked again without using up its
                 // attempts.
-                Err(error) if !completed && engine_cause::<ItemKeyNotHere>(&error).is_some() => {
+                Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
                     let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
                     if !self.db.record_attempt_claimed(
                         &op.op_id,
@@ -1050,6 +1050,8 @@ impl EngineBridge {
                 // The queued name, sealed again when the item's record moved on since it was queued:
                 // on the record the server holds now, which another device may have moved.
                 let name = match (&shared, metadata["name_encrypted"].as_str()) {
+                    // A move that keeps the name sends none: the item may have a newer one by now.
+                    (Some(_), _) if metadata["name_changed"].as_bool() == Some(false) => None,
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;

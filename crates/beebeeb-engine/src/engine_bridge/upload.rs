@@ -512,7 +512,10 @@ impl EngineBridge {
                     self.abandon_own_session(&session).await?;
                     return Err(error.into());
                 }
-                if upload_session_is_gone(&error) {
+                // The server ended a session it does not take for this item (`SharedWriteUnsupported`), too.
+                if upload_session_is_gone(&error)
+                    || engine_cause::<crate::api_client::SharedWriteUnsupported>(&error).is_some()
+                {
                     let status = error_http_status(&error);
                     // The status and a category only: the error's text carries the request URL
                     // with the session id (spec §11).

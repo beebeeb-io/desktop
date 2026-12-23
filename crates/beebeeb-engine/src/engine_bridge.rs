@@ -129,7 +129,7 @@ mod lifecycle;
 mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
-use upload_v2::{ItemKeyNotHere, SharedMaterial};
+use upload_v2::SharedMaterial;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
 pub(crate) mod backup_upload;
