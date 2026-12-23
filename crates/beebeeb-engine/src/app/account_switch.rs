@@ -1253,8 +1253,8 @@ fn copy_aside(sync_root: &Path, name: &str, left: &Left) -> Result<(PathBuf, Vec
 
 /// Every staged copy of `left` whose bytes are in none of the `copies` just made (of `left.files`, in their order) goes
 /// into the new folder `into` as well, at its item's own path: `name (2)` beside a copy of what was in the folder, and an
-/// older save (than another staged copy, or than what was in the folder) with "earlier save" in its name. How many were made. `Err`: one could not be read or copied; the caller
-/// removes the folder, and every staged copy is where it was.
+/// older save (than another staged copy, or than what was in the folder) with "earlier save" in its name. How many were
+/// made. `Err`: one could not be read or copied; the caller removes the folder, and every staged copy is where it was.
 fn keep_staged_too(into: &Path, left: &Left, copies: &[PathBuf]) -> Result<usize, &'static str> {
     const NOT_KEPT: &str = "a staged copy could not be kept";
     let mut made: HashMap<&str, Vec<PathBuf>> = HashMap::new();
