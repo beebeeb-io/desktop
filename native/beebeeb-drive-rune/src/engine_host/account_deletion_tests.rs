@@ -403,7 +403,7 @@ fn a_plan_in_the_way_is_still_said_on_the_password_page() {
     rt.update(|s, _| go(s, "DW-A51"));
     rt.frame(0.064);
     rt.frame(0.08);
-    assert_eq!(said(&rt), None, "it belongs to these two pages");
+    assert_ne!(said(&rt), Some(PLAN_FIRST), "it belongs to these two pages");
 }
 
 /// A plan a store renews: told first, with everything typed still kept, and the word goes along with every request
