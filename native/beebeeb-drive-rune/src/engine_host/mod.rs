@@ -2173,6 +2173,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.uploads.cancel(id)
     }
 
+    fn retries_upload(&self, id: &str) -> bool {
+        self.uploads.retries(id)
+    }
+
     fn cancels_upload(&self, id: &str) -> bool {
         self.uploads.cancels(id)
     }

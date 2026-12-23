@@ -508,6 +508,10 @@ pub trait FilesSource: Send + 'static {
     fn retry_upload(&mut self, _id: &str) -> Result<(), ActionError> {
         Err(ActionError::Unavailable)
     }
+    /// Can Try again do anything for THIS upload, which stopped? `false`: its row does not offer it.
+    fn retries_upload(&self, _id: &str) -> bool {
+        true
+    }
     /// Cancel the upload with this id (a NEW file only): the copy goes to the Recycle Bin, the change is dropped.
     /// A source that answers later says what it did as [`Change::Cancelled`].
     fn cancel_upload(&mut self, _id: &str) -> Result<(), ActionError> {
