@@ -475,7 +475,7 @@ impl StateDb {
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
         // delete may be what makes room. Nor does the rename or move itself wait behind an edit like that.
         let ahead = if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
-            match past_refused_save_conn(&tx, &op)? {
+            match past_refused_save_conn(&tx, &op, false)? {
                 PastSave::Waits => false,
                 PastSave::GoesAhead => true,
                 PastSave::Changed => {

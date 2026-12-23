@@ -598,7 +598,9 @@ pub(super) enum PastSave {
 ///   from the File Provider or from the sync folder.
 /// - A save of a file that was still being written (`settling.rs`) has bytes the new name must not stand for: the name
 ///   waits for it, and only the folder is sent.
-pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -> Result<PastSave> {
+///
+/// `folder_goes`: the folder the move left is about to go to the Trash.
+pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation, folder_goes: bool) -> Result<PastSave> {
     let metadata: serde_json::Value = op
         .metadata_json
         .as_deref()
@@ -625,6 +627,10 @@ pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -
     let to = op.parent_id.as_deref();
     let keeps_the_name = metadata["name_changed"] == false || metadata["name_encrypted"].is_null();
     if save.create {
+        // Into a folder in the Trash only on the way to another one, or when the folder it names goes there too.
+        if !folder_goes && gone_or_in_trash_conn(conn, to)? && !live_move_after_conn(conn, file_id, own)? {
+            return Ok(PastSave::Waits);
+        }
         if !create_goes_to_conn(conn, &save.op_id, file_id, to, own)? {
             return Ok(PastSave::Waits);
         }
@@ -736,6 +742,19 @@ fn live_change_before_conn(conn: &Connection, file_id: &str, place: QueuePlace, 
                  AND (kind = 'move_file' OR (kind = 'rename_file' AND NOT ?4)))"
         ),
         params![file_id, place.0, place.1, moves_only],
+        |row| row.get(0),
+    )
+}
+
+/// Whether a move of `file_id` made here after `place` is still to be sent.
+fn live_move_after_conn(conn: &Connection, file_id: &str, place: QueuePlace) -> Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE file_id = ?1 AND ({QUEUE_PLACE_SQL}) > (?2, ?3) AND attempts < max_attempts
+                 AND (paused_reason IS NULL OR paused_reason = 'auth') AND kind = 'move_file')"
+        ),
+        params![file_id, place.0, place.1],
         |row| row.get(0),
     )
 }
@@ -1088,6 +1107,15 @@ pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) ->
         };
     }
     match op.file_id.as_deref() {
+        // As in `unblock_move_of_new_file_conn`: a new file's first upload is not pointed at a folder in the Trash.
+        Some(file_id)
+            if !is_move
+                && cfg!(any(target_os = "macos", test))
+                && refused_save_conn(conn, file_id)?.is_some_and(|save| save.create)
+                && gone_or_in_trash_conn(conn, op.parent_id.as_deref())? =>
+        {
+            put_back_move_of_save_conn(conn, &op)
+        }
         Some(file_id) if !is_move => send_carried_move_conn(conn, file_id, now),
         Some(file_id) if !being_sent && !paused => unblock_move_of_new_file_conn(conn, &op, file_id, now),
         _ => Ok(false),
@@ -1100,7 +1128,12 @@ fn unblock_move_of_new_file_conn(conn: &Connection, op: &PendingOperation, file_
     let Some(create) = refused_save_conn(conn, file_id)?.filter(|save| save.create) else {
         return Ok(false);
     };
-    if matches!(past_refused_save_conn(conn, op)?, PastSave::Changed) {
+    // Both folders are in the Trash. A Mac takes the file to the top level, as it does with a move the server refuses;
+    // elsewhere it stays with the folder it was moved to, and is sent when that one comes back.
+    if cfg!(any(target_os = "macos", test)) && gone_or_in_trash_conn(conn, op.parent_id.as_deref())? {
+        return put_back_refused_rename_conn(conn, op, false).map(|_| true);
+    }
+    if matches!(past_refused_save_conn(conn, op, true)?, PastSave::Changed) {
         return Ok(true);
     }
     new_file_goes_to_share_conn(conn, &create.op_id, file_id, now)
@@ -1389,6 +1422,24 @@ mod tests {
             .unwrap();
         assert!(waits(&db, "trash"));
         assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("b"));
+        assert!(!waits(&db, "trash"));
+    }
+
+    /// The folder the new file was moved to went to the Trash too: its first upload is not pointed at that folder. The
+    /// delete of the old one takes the file to the top level, live.
+    #[test]
+    fn a_new_file_there_is_no_room_for_is_never_made_in_a_folder_in_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_SPACE);
+        db.mark_subtree_trashing("b").unwrap();
+        assert!(waits(&db, "move"));
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
+        assert!(waits(&db, "trash"));
+        let row = db.get_file("x").unwrap().unwrap();
+        assert_eq!((row.path.as_str(), row.parent_id, row.status), ("x.txt", None, FileStatus::Uploading));
+        assert!(waits(&db, "trash"), "and the first upload follows");
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id, None);
         assert!(!waits(&db, "trash"));
     }
 }
