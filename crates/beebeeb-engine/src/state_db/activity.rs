@@ -29,6 +29,19 @@ impl StateDb {
         tx.commit()?;
         Ok(())
     }
+    /// The items a delete made on this PC took out of the sync folder, as the activity log still knows them. The delete of
+    /// an item in the app is not in it. `.1`: the log holds all of them; a full one dropped the oldest.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn items_deleted_here(&self) -> Result<(HashSet<String>, bool)> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let events: i64 = conn.query_row("SELECT COUNT(*) FROM local_activity", [], |row| row.get(0))?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT file_id FROM local_activity WHERE event_type = ?1 AND file_id IS NOT NULL")?;
+        let items = stmt
+            .query_map(params![LocalActivityKind::MovedToTrash.as_str()], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        Ok((items, events < LOCAL_ACTIVITY_MAX_ROWS as i64))
+    }
     /// Return newest local activity events, capped by the caller's limit.
     pub fn list_recent_local_activity(&self, limit: usize) -> Result<Vec<LocalActivityEvent>> {
         if limit == 0 {

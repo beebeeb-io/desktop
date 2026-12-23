@@ -4,16 +4,18 @@
 
 use super::trashed_place::wholly_here;
 use super::*;
+use crate::unknown_check::EntryIdentity;
 use std::collections::HashSet;
 
 impl EngineBridge {
     /// Queue the trash of `file_id`, due after the wait, and take its entry out of the sync folder. `false`: nothing is
     /// queued and the item is live; the caller sends the delete itself. So for an item whose entry cannot go: an entry
-    /// that stays would take the waiting delete back. A folder that holds something that is not sent is left as it was.
+    /// that stays would take the waiting delete back. A folder that holds something that is not sent, or a file the sync
+    /// folder does not follow, is left as it was.
     /// That a file is in use is only known once the others in its folder are gone: those are online only then.
     pub(crate) fn queue_trash_that_waits(&self, sync_root: &Path, file_id: &str) -> Result<bool, EngineError> {
         let contract = self.ensure_item_allows_shared_write(file_id, "delete")?;
-        if self.db.folder_holds_a_new_item(file_id)? {
+        if self.db.folder_holds_a_new_item(file_id)? || self.holds_a_file_without_a_row(sync_root, file_id)? {
             return Ok(false);
         }
         let mut payload = serde_json::json!({ "operation": Op::Trash.as_str(), "base_version_identifier": null });
@@ -80,6 +82,49 @@ impl EngineBridge {
             waits_from_now();
         }
         Ok(!undone)
+    }
+
+    /// Whether an ordinary file in the folder `file_id` on disk, at any depth, has no row at its place: one the sync folder
+    /// ignores, or that no scan has seen yet. It would keep the folder there once all else in it is gone. Not the owner
+    /// file Office left beside a document that goes: it goes with that one (`remove_office_owner_files`). One a program
+    /// has open counts: so is its document.
+    fn holds_a_file_without_a_row(&self, sync_root: &Path, file_id: &str) -> Result<bool, EngineError> {
+        let Some(folder) = self.db.get_file(file_id)?.filter(FileEntry::is_dir) else {
+            return Ok(false);
+        };
+        let mut to_read: Vec<PathBuf> = entry_place(&self.db, sync_root, file_id, &folder.path).into_iter().collect();
+        while let Some(dir) = to_read.pop() {
+            let (mut owner_names, mut owner_files) = (HashSet::new(), Vec::new());
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    to_read.push(path);
+                    continue;
+                }
+                let Some(rel) = relative_db_path(sync_root, &path) else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rows = self.db.file_rows_at_disk(&rel)?;
+                if rows.iter().any(|row| row.status != FileStatus::Trashing) {
+                    owner_names.extend(super::landing::office_owner_names(&name));
+                } else if rows.is_empty()
+                    && crate::unknown_check::entry_identity_at(&path) == EntryIdentity::NotPlaceholder
+                {
+                    if !name.starts_with("~$") {
+                        return Ok(true);
+                    }
+                    owner_files.push((name, path));
+                }
+            }
+            let is_left = |(name, path): &(String, PathBuf)| {
+                owner_names.contains(name) && std::fs::OpenOptions::new().write(true).open(path).is_ok()
+            };
+            if !owner_files.iter().all(is_left) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

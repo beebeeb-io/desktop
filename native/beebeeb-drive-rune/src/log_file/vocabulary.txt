@@ -292,6 +292,7 @@ daily
 damaged
 data
 database
+date
 dated
 dates
 db
@@ -725,6 +726,7 @@ moved_files
 moved_items
 moved_legacy_device_identity
 moved_legacy_lock
+moves
 moving
 mp2
 mp3
@@ -983,6 +985,7 @@ question
 queue
 queued
 queued_after_ms
+quick
 quit
 quits
 quitting
@@ -1191,6 +1194,7 @@ signaled
 signaling
 signalled
 signed
+signed-out
 signed_out
 since
 size
@@ -1326,6 +1330,7 @@ toast
 toggle
 token
 tokio
+told
 toml
 too
 too_large

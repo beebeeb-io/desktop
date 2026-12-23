@@ -259,7 +259,7 @@ pub(super) fn set_telemetry_state(telemetry: &Arc<Mutex<TelemetryState>>, state:
 
 /// Refresh the Windows Explorer breadcrumb status-flyout snapshot with the live
 /// sync state, derived from the SAME counts `sync_status` exposes (downloading +
-/// uploading ⇒ syncing; conflict rows and unsent changes at rest ⇒ error). The COM `GetStatusUI` reads only
+/// uploading ⇒ syncing; conflict rows and changes that are not sent as things are now ⇒ error). The COM `GetStatusUI` reads only
 /// this cached snapshot (cheap atomics), so it never opens the DB or blocks the
 /// shell. Counting reuses the `db` the loop already holds, so this adds one
 /// indexed count query per tick. No-op on non-Windows.
@@ -278,10 +278,28 @@ pub(super) fn sync_in_flight_count(db: &StateDb, resting: u32) -> u32 {
         .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
 }
 
-/// What is not synced and not on its way either: the uploads that rest and the changes that wait for the key of their
-/// item, whose row can say `error` after a restart. A change can count in both: only "more than 0" matters.
+/// What is not synced and not on its way either: the uploads that rest, the changes that wait for the key of their
+/// item, whose row can say `error` after a restart, and the changes that were refused, are held or were given up on. As in
+/// the tray, also what has nothing in the queue: held edits, items not renamed or moved here yet, and files no row can
+/// hold. A change can count more than once: only "more than 0" matters.
 fn unsent_at_rest(db: &StateDb, resting: u32) -> u32 {
-    resting.saturating_add(db.count_waiting_for_key().unwrap_or(0))
+    let places = db.waiting_place_counts().unwrap_or_default().iter().map(|(_, count)| *count).sum::<u64>();
+    resting
+        .saturating_add(db.count_waiting_for_key().unwrap_or(0))
+        .saturating_add(stopped_change_count(db))
+        .saturating_add(u32::try_from(db.held_edit_count().unwrap_or(0).max(0)).unwrap_or(u32::MAX))
+        .saturating_add(u32::try_from(places).unwrap_or(u32::MAX))
+        .saturating_add(crate::engine_bridge::files_not_sent(1).len() as u32)
+}
+
+/// The changes in the queue that are not sent as things are now. From the queue: a row that says `error` can be a
+/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. A failed read
+/// counts as none.
+fn stopped_change_count(db: &StateDb) -> u32 {
+    db.queue_hold_summary().map_or(0, |queue| {
+        let held = queue.held.iter().filter(|group| group.reason != "not_marked_synced").map(|group| group.count);
+        u32::try_from(held.sum::<i64>().saturating_add(queue.gave_up).max(0)).unwrap_or(u32::MAX)
+    })
 }
 
 pub(super) fn unresolved_sync_issue_count(db: &StateDb, resting: u32) -> u32 {

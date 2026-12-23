@@ -1,7 +1,7 @@
 //! A new file or folder in a folder somebody else shared with this account: nothing of it is sent. Its create waits, listed
 //! as not sent, with its bytes; what is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item waits, and whether what replaces a deleted item does. Must not: send anything or decide to retry (the queue does). Where an item
+//! Owns: whether the create of a new item waits, and whether what replaces a deleted or renamed item does. Must not: send anything or decide to retry (the queue does). Where an item
 //! is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests: `app/viewer_shared_tests.rs`.
 
 use super::*;
@@ -11,6 +11,59 @@ use upload_v2::item_key_not_here;
 
 /// How long such a create waits until it is looked at again: a move of the item makes it due, waiting alone does not.
 pub(super) const NEW_IN_SHARE_WAIT_SECS: i64 = 24 * 60 * 60;
+
+/// A rename that is not sent now: new bytes are where it took the file from ([`EngineBridge::a_save_is_no_rename`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StepOfASave;
+
+impl std::fmt::Display for StepOfASave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::state_db::WAITS_FOR_ITEM_KEY)
+    }
+}
+
+impl std::error::Error for StepOfASave {}
+
+/// A delete that is not sent: a program saved the file by delete and write, under other capitals
+/// ([`EngineBridge::is_saved_under_other_capitals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedUnderOtherCapitals;
+
+impl std::fmt::Display for SavedUnderOtherCapitals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a new file is at the item's place, under other capitals")
+    }
+}
+
+impl std::error::Error for SavedUnderOtherCapitals {}
+
+/// Whether the entry at `place` in the sync folder is that of another item than `file_id`, a new one whose create is in
+/// the queue ([`StateDb::new_item_waits_at`]). Windows reads names whatever their case, so the new item can be there
+/// under other capitals than `place` has. One with the path of the row whose entry is at `place` has its own elsewhere.
+pub(crate) fn new_item_waits_on_disk_at(
+    db: &StateDb,
+    sync_root: &Path,
+    place: &str,
+    file_id: &str,
+) -> rusqlite::Result<bool> {
+    let place = place.trim_matches('/');
+    let waits_at = |place: &str| -> rusqlite::Result<bool> {
+        let row_side = db.row_path_at_disk(place)?;
+        Ok(db.disk_path_at(&row_side)?.trim_matches('/') == place && db.new_item_waits_at(&row_side, file_id)?)
+    };
+    if waits_at(place)? {
+        return Ok(true);
+    }
+    let on_disk = crate::stored_path::path_under(sync_root, place).and_then(|path| path.canonicalize().ok());
+    let Some(name) = on_disk.as_deref().and_then(Path::file_name).and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let spelled = match place.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name.to_string(),
+    };
+    Ok(spelled != place && same_place(&spelled, place) && waits_at(&spelled)?)
+}
 
 impl EngineBridge {
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
@@ -35,7 +88,7 @@ impl EngineBridge {
         let mut places = self.db.places_left(&entry.file_id)?;
         places.push(self.db.disk_path_of(&entry.file_id, &entry.path)?);
         for place in places {
-            if self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, &entry.file_id)?
+            if new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?
                 || (!entry.is_dir() && self.new_bytes_are_at(sync_root, &place, &entry.file_id)?)
             {
                 return Ok(true);
@@ -44,8 +97,62 @@ impl EngineBridge {
         Ok(false)
     }
 
+    /// Whether a new item of this PC is at the place of `entry`, a deleted file somebody else shared, under other capitals.
+    /// Its owner's file is not to go once that one leaves the place: the delete ends, and the file is online only.
+    pub(super) fn is_saved_under_other_capitals(&self, sync_root: &Path, entry: &FileEntry) -> Result<bool, EngineError> {
+        if entry.is_dir() || self.db.new_item_waits_at(&entry.path, &entry.file_id)? {
+            return Ok(false);
+        }
+        let place = self.db.disk_path_of(&entry.file_id, &entry.path)?;
+        Ok(new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?)
+    }
+
+    /// Ends the attempt of `op`, a rename or move of a file somebody else shared, when new bytes are where it took the file
+    /// from: a program that saves renames the file away, writes the new one and deletes the old one, and its owner would be
+    /// left with the name in between. The file gone from its new place: the rename is not sent, and the new bytes are the
+    /// item's edit. Still there (its delete is to come, or the program keeps it as a copy): the rename waits.
+    pub(super) fn a_save_is_no_rename(&self, op: &PendingOperation, sync_root: &Path) -> Result<(), EngineError> {
+        // Elsewhere the bytes of a file are not in the sync folder.
+        if !cfg!(any(target_os = "windows", test)) {
+            return Ok(());
+        }
+        let Some(file_id) = op.file_id.as_deref().filter(|id| is_shared_item(&self.db, id).unwrap_or(false)) else {
+            return Ok(());
+        };
+        // One that gives the old name and folder back: what is at the other place says nothing of it.
+        if operation_metadata(op)?["takes_back"].is_string() {
+            return Ok(());
+        }
+        let (mut new_item, mut new_bytes) = (false, false);
+        for place in self.db.places_a_rename_left(&op.op_id)? {
+            new_item = new_item || new_item_waits_on_disk_at(&self.db, sync_root, &place, file_id)?;
+            new_bytes = new_bytes || self.new_bytes_are_at(sync_root, &place, file_id)?;
+        }
+        if !new_item && !new_bytes {
+            return Ok(());
+        }
+        let gone = |rel: &str| super::release_refused::nothing_is_at(sync_root, rel);
+        if !self.db.take_back_a_save_rename(&op.op_id, op.attempts != 0, now_secs(), &gone)? {
+            return Err(anyhow::Error::new(StepOfASave).into());
+        }
+        // A delete that waited behind it was the end of the save.
+        if new_item {
+            // The bytes at the old place are that item's, and this one has no entry: it is online only, and gets one once
+            // the place is free.
+            self.db.undo_unsent_trash(file_id, &HashSet::new())?;
+            self.db.set_status_if(file_id, FileStatus::Local, FileStatus::CloudOnly)?;
+            self.db.placeholder_is_gone(file_id)?;
+            self.db.forget_moved_place(file_id)?;
+        } else {
+            self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))?;
+            self.db.placeholder_came_along(file_id)?;
+        }
+        crate::state_db::note_places_freed();
+        Err(anyhow::Error::new(QueueStateMoved).into())
+    }
+
     /// Whether an ordinary file is at `place` in the sync folder, and no item the server has, other than `file_id`, is
-    /// there. One that cannot be read now may be that.
+    /// there. One that cannot be read now may be that, also when the whole sync folder is not there.
     fn new_bytes_are_at(&self, sync_root: &Path, place: &str, file_id: &str) -> Result<bool, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder.
         if !cfg!(any(target_os = "windows", test)) {
@@ -60,7 +167,7 @@ impl EngineBridge {
                 EntryIdentity::Unreadable => true,
                 EntryIdentity::Names(_) | EntryIdentity::Nameless => false,
             },
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound || !sync_root.is_dir(),
         };
         if !new_bytes {
             return Ok(false);

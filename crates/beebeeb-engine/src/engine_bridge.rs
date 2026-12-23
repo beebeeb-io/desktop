@@ -84,6 +84,8 @@ pub struct EngineBridge {
     /// The owner's request keys, loaded once per account pass instead of once
     /// per download (P2-2).
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
+    /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
+    keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -137,6 +139,7 @@ mod upload_v2;
 use upload_v2::SharedMaterial;
 // A new file or folder in a folder somebody else shared with this account.
 mod shared_create;
+pub(crate) use shared_create::new_item_waits_on_disk_at;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
 pub(crate) mod backup_upload;
