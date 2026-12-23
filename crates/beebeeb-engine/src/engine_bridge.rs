@@ -151,7 +151,7 @@ mod finder_create;
 mod finder_edit;
 mod finder_move;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
-pub(crate) use finder_edit::is_sealed_office;
+pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
 use finder_move::SaveMovePutBack;
 mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.

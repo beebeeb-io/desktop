@@ -19,6 +19,11 @@ pub(crate) fn is_sealed_office(metadata: &serde_json::Value) -> bool {
     metadata[STAGED_SEAL_KEY].as_str() == Some(STAGED_SEAL_OFFICE)
 }
 
+/// The metadata of a sealed copy whose own change is not in the queue any more.
+pub(crate) fn sealed_office_metadata() -> serde_json::Value {
+    serde_json::json!({ STAGED_SEAL_KEY: STAGED_SEAL_OFFICE })
+}
+
 /// The most one read of a content hash asks for: a file of any size is hashed in steps of this, never read whole.
 pub(crate) const STREAM_HASH_CHUNK: usize = 1024 * 1024;
 

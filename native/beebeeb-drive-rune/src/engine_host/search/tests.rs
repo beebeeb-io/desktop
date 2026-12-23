@@ -50,7 +50,11 @@ struct Host {
     nothing_synced: AtomicBool,
     /// How far the first listing has come, as the engine says it: (listed, total); `None`: not known.
     listing: Mutex<Option<(u64, u64)>>,
+    /// The disk is too full for the index.
+    full: AtomicBool,
     builds: AtomicUsize,
+    /// How many of them a person asked for.
+    presses: AtomicUsize,
     woken: AtomicUsize,
     /// The recent searches each account keeps on this computer (the engine's row per account).
     recents: Mutex<HashMap<String, Vec<String>>>,
@@ -130,24 +134,30 @@ impl SearchHost for Host {
         !self.locked.load(Ordering::SeqCst) && self.account.lock().unwrap().is_some()
     }
 
-    fn prepare(&self) -> Result<(), LocalStateRefused> {
+    fn prepare(&self, pressed: bool) -> Result<(), NotReady> {
         self.builds.fetch_add(1, Ordering::SeqCst);
+        if pressed {
+            self.presses.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.full.load(Ordering::SeqCst) {
+            return Err(NotReady::NoRoom);
+        }
         if self.broken.load(Ordering::SeqCst) {
-            return Err(LocalStateRefused::Unreadable);
+            return Err(LocalStateRefused::Unreadable.into());
         }
         if self.nothing_synced.load(Ordering::SeqCst) {
-            return Err(LocalStateRefused::NothingSynced);
+            return Err(LocalStateRefused::NothingSynced.into());
         }
         // As the engine's handle: the list of the account it is recorded for, with the vault open; another account's
         // is refused with the engine's own word.
         if !self.unlocked() {
-            return Err(LocalStateRefused::Locked);
+            return Err(LocalStateRefused::Locked.into());
         }
         if self.account() != self.owner {
-            return Err(LocalStateRefused::OtherAccount);
+            return Err(LocalStateRefused::OtherAccount.into());
         }
         let db = StateDb::open(&self.db).map_err(|_| LocalStateRefused::Unreadable)?;
-        let ready = refresh_search_index(&db).map_err(|_| LocalStateRefused::Unreadable);
+        let ready = refresh_search_index(&db).map_err(|_| LocalStateRefused::Unreadable.into());
         let mut hold = self.hold.lock().unwrap();
         if hold.0 {
             hold.0 = false;
@@ -280,7 +290,9 @@ fn host(account: Option<&str>) -> Arc<Host> {
         db: path,
         broken: AtomicBool::new(false),
         nothing_synced: AtomicBool::new(false),
+        full: AtomicBool::new(false),
         builds: AtomicUsize::new(0),
+        presses: AtomicUsize::new(0),
         woken: AtomicUsize::new(0),
         recents: Mutex::new(HashMap::new()),
         recent_calls: AtomicUsize::new(0),
@@ -321,6 +333,7 @@ fn found(source: &mut EngineSearchSource<Host>, query: &str, narrow: Narrow) -> 
         Answer::Searching => panic!("the query was not answered"),
         Answer::Unavailable => panic!("search answered Unavailable"),
         Answer::NotThisAccounts => panic!("search answered NotThisAccounts"),
+        Answer::NoRoom => panic!("search answered NoRoom"),
     }
 }
 
@@ -903,7 +916,7 @@ fn the_engine_handle_is_a_search_host() {
     drop(db);
     engine.use_local_state_for_test(path);
     assert!(
-        SearchHost::prepare(&engine).is_err(),
+        SearchHost::prepare(&engine, false).is_err(),
         "signed out: no index of the local state"
     );
     assert_eq!(
@@ -1212,6 +1225,46 @@ fn a_refusal_during_the_first_sync_is_built_again_when_sync_is_done() {
         std::thread::sleep(Duration::from_millis(5));
     }
     settle(&mut source);
+    assert_eq!(ids(&found(&mut source, "contract", Narrow::All)).len(), 4);
+}
+
+/// A disk that is too full for the index is said as that, also while the build is asked again by itself; only Try again
+/// is a press, and once there is room Search answers.
+#[test]
+fn a_disk_that_is_too_full_is_said_until_there_is_room() {
+    let host = host(Some(ME));
+    host.full.store(true, Ordering::SeqCst);
+    let mut source = opened(&host);
+    source.ask("contract", Narrow::All);
+    assert!(!source.wired());
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom);
+    assert_eq!(source.search("", Narrow::All), Answer::NoRoom);
+
+    source.retry_after = Duration::ZERO;
+    let builds = host.builds.load(Ordering::SeqCst);
+    source.pump();
+    assert!(source.building.is_some(), "asked again by itself");
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom, "the words stay");
+    // Pressed while that one is out: the next build is the person's.
+    source.rebuild();
+    assert_eq!(source.search("contract", Narrow::All), Answer::Searching);
+    let began = Instant::now();
+    while source.pressed.is_some() || source.building.is_some() {
+        source.retry_after = Duration::from_secs(3_600);
+        source.pump();
+        assert!(began.elapsed() < HOLD_FOR, "the press was not answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.builds.load(Ordering::SeqCst), builds + 2);
+    assert_eq!(host.presses.load(Ordering::SeqCst), 1);
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom);
+    assert_eq!(source.said, Some(NotReady::NoRoom));
+
+    host.full.store(false, Ordering::SeqCst);
+    source.rebuild();
+    settle(&mut source);
+    assert_eq!(host.presses.load(Ordering::SeqCst), 2);
+    assert_eq!(source.said, None);
     assert_eq!(ids(&found(&mut source, "contract", Narrow::All)).len(), 4);
 }
 

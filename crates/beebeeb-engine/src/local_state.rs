@@ -51,9 +51,10 @@ pub fn is_corrupt_state_db_error(error: &(dyn std::error::Error + 'static)) -> b
 /// Opens `state.db` in `state_dir`. A corrupt one is moved aside (never deleted: the person may still want it
 /// looked at) and reported as [`StateDbCheck::MovedAside`]. Any other failure to open (busy, read-only, a
 /// permission error) is an `Err` and the file stays where it is: it fails closed, it never starts over on a
-/// database that may be healthy.
+/// database that may be healthy. When the one moved aside goes: `app::moved_aside_settle`.
 pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateDbCheck, String> {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
+    crate::moved_aside::put_back_sides(state_dir);
     match std::fs::metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(StateDbCheck::Sound),
         Err(error) => return Err(format!("check state.db: {error}")),
@@ -68,21 +69,11 @@ pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateD
     if !is_corrupt_state_db_error(&error) {
         return Err(format!("open state.db: {error}"));
     }
-    let aside = unused_aside_path(state_dir)?;
-    std::fs::rename(&path, &aside).map_err(|e| format!("move the corrupt state.db aside: {e}"))?;
-    for suffix in ["-wal", "-shm"] {
-        let mut from = path.clone().into_os_string();
-        from.push(suffix);
-        let mut to = aside.clone().into_os_string();
-        to.push(suffix);
-        let _ = std::fs::rename(from, to);
-    }
-    // RC2-4: the fresh `state.db` lists the files again with no content agreed with the server. The marker asks the
-    // engine to check the files on disk against the server's content once the first pull is in
+    let aside = crate::moved_aside::unused_path(state_dir, crate::moved_aside::Why::Corrupt)?;
+    // RC2-4: the fresh `state.db` lists the files again with no content agreed with the server. The marker this leaves
+    // asks the engine to check the files on disk against the server's content once the first pull is in
     // (`EngineBridge::check_after_rebuild`). A marker that cannot be written leaves them held, as before: never lost.
-    if let Err(error) = RebuiltCheck::owe(state_dir) {
-        tracing::warn!(%error, "state.db rebuilt: the check of the files on disk could not be asked for; they stay held");
-    }
+    crate::moved_aside::move_state_db(state_dir, &aside)?;
     tracing::warn!("state.db was corrupt; moved aside, the next sign-in starts fresh");
     Ok(StateDbCheck::MovedAside(aside))
 }
@@ -156,21 +147,6 @@ impl RebuiltCheck {
             _ => Ok(()),
         }
     }
-}
-
-fn unused_aside_path(state_dir: &std::path::Path) -> Result<PathBuf, String> {
-    for n in 0..1000 {
-        let name = if n == 0 {
-            "state.db.corrupt".to_string()
-        } else {
-            format!("state.db.corrupt-{n}")
-        };
-        let candidate = state_dir.join(name);
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err("no free name to move the corrupt state.db to".to_string())
 }
 
 /// Task 1670 round 2: wipe the macOS hydrate-cache staging directory at every
@@ -270,7 +246,7 @@ pub fn is_lifecycle_log_path(identity: &crate::identity::EngineIdentity, path: &
 }
 
 pub fn is_disposable_cache_path(identity: &crate::identity::EngineIdentity, path: &std::path::Path) -> bool {
-    if is_lifecycle_log_path(identity, path) {
+    if is_lifecycle_log_path(identity, path) || crate::left_in_place::is_left(path) {
         return false;
     }
     let canonical_path = match path.canonicalize() {

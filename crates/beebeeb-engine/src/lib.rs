@@ -70,6 +70,7 @@ pub mod ipc_socket;
 pub mod ipc_write_dedup;
 pub mod keychain;
 pub mod known_folder;
+pub mod left_in_place;
 pub mod link_health;
 #[cfg(target_os = "linux")]
 pub mod linux_fuse;
@@ -77,6 +78,7 @@ pub mod linux_fuse;
 pub mod linux_thumbnail;
 pub mod local_state;
 pub mod lockfile;
+pub mod moved_aside;
 pub mod name_alias;
 pub mod no_fetch_scope;
 pub mod operation_failure;

@@ -44,6 +44,11 @@ pub const NAMES: &[(&str, &str)] = &[
     ("delete-account", "https://app.beebeeb.io/settings/delete-account"),
     // `repos/web/src/app.tsx`, route `/settings/privacy`.
     ("privacy", "https://app.beebeeb.io/settings/privacy"),
+    // Where the person stops a plan paid through Apple: always this page, never an address an answer carries.
+    (
+        "app-store-subscriptions",
+        "https://apps.apple.com/account/subscriptions",
+    ),
     // The web has no route of its own for the data export; it runs on the privacy page (`repos/web`,
     // `pages/settings/privacy`).
     ("export-my-data", "https://app.beebeeb.io/settings/privacy"),

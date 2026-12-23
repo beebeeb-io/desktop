@@ -172,6 +172,8 @@ fn kept_told_and_started() {
             others: 1,
             sealed: 0,
             damaged: 0,
+            in_place: 0,
+            in_place_folder: None,
             folder: Some(done.kept_in.clone()),
             of_another_account: true,
         }))
@@ -190,6 +192,76 @@ fn kept_told_and_started() {
     assert!(!staged.exists(), "the staged copy went with the rows");
     assert_eq!(pc.db().owner().unwrap(), Some(other()));
     assert!(!pc.contents().join("\n").contains("op-mac"), "nothing of A's is sent for B");
+}
+
+/// The app stopped before an edit it had copied became a queued change. While its source holds the same bytes there is
+/// nothing to ask; once it does not, the copy is asked about and kept like any other unsent edit.
+#[test]
+fn an_edit_that_never_reached_the_queue_is_kept_like_one_that_did() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        for source_changed in [false, true] {
+            let pc = Pc::new();
+            a_signed_out(&pc);
+            let staged = an_unsent_edit(&pc, b"typed by A");
+            let source = pc.temp.path().join("Letter of A.txt");
+            std::fs::write(&source, b"typed by A").unwrap();
+            pc.db()
+                .track_staged_payload(&staged.to_string_lossy(), source.to_str(), false)
+                .unwrap();
+            execute(&pc, "DELETE FROM operation_queue");
+            let port = MacPort::new(false);
+            if !source_changed {
+                assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+                assert!(!staged.exists());
+                continue;
+            }
+            std::fs::write(&source, b"typed by B").unwrap();
+
+            assert_eq!(
+                pc.engine.start_sync_with(pc.root(), &port),
+                Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+            );
+            assert_eq!(std::fs::read(&staged).unwrap(), b"typed by A");
+
+            let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+            assert_eq!((done.kept, done.start), (1, STARTED));
+            assert_eq!(std::fs::read(done.kept_in.join("Letter of A.txt")).unwrap(), b"typed by A");
+            assert!(!staged.exists());
+            assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        }
+    });
+}
+
+/// The start that throws the first account's data away also removes its database that was moved aside, whatever check of
+/// the files on disk is still owed. One that is there while the first account's data stays is not looked at.
+#[test]
+fn the_first_accounts_database_moved_aside_goes_with_its_data() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let state_dir = pc.engine.config.state_dir.clone();
+        let aside = state_dir.join("state.db.lost-folder");
+        let db = StateDb::open(&aside).unwrap();
+        row(&db, IDS[0], "Notes of A.txt", false, 3);
+        db.set_owner(&owner()).unwrap();
+        drop(db);
+        crate::local_state::RebuiltCheck::owe(&state_dir).unwrap();
+        let staged = an_unsent_edit(&pc, b"typed by A");
+
+        let port = MacPort::new(false);
+        assert_eq!(
+            pc.engine.start_sync_with(pc.root(), &port),
+            Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+        );
+        assert!(aside.exists());
+
+        let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+        assert_eq!((done.kept, done.start), (1, STARTED));
+        assert!(!staged.exists());
+        assert!(!aside.exists());
+    });
 }
 
 /// The app ends, or the disk refuses, at the last step: the first account still owns its data, the copy that was made
@@ -311,14 +383,15 @@ fn going_on_without_an_unreadable_copy_keeps_the_rest() {
         assert_eq!(done.start, STARTED);
         assert_eq!(std::fs::read(done.kept_in.join("New of A.txt")).unwrap(), b"a new file of A");
         let Some(LostFolderWord::Kept(kept)) = pc.engine.lost_folder_word() else { panic!("it is told") };
-        // The disk gives a folder no second name, so here it is only counted.
-        assert_eq!((kept.files, kept.damaged, kept.others), (1, 0, 1));
+        // The disk gives a folder no second name, so what was there was moved.
+        assert_eq!((kept.files, kept.damaged, kept.others, kept.in_place), (1, 1, 0, 0));
+        assert!(done.kept_in.join("Notes of A (may be damaged).txt").exists() && !staged.exists());
         assert_eq!(pc.db().owner().unwrap(), Some(other()));
-        std::fs::remove_dir(&staged).unwrap();
     });
 }
 
-/// Another copy turns unreadable between two answers: only that one is asked about, and the next answer is about both.
+/// Another copy turns unreadable between two answers: it is asked about with the first one, and the next answer is about
+/// both.
 #[test]
 fn an_answer_about_an_unreadable_copy_is_not_asked_again() {
     let settings = tempfile::tempdir().unwrap();
@@ -344,20 +417,87 @@ fn an_answer_about_an_unreadable_copy_is_not_asked_again() {
         unreadable(&staged);
         assert_eq!(pc.engine.keep_aside_and_switch_with(pc.root(), &port), Err(DiscardRefused::KeepFailed));
         assert_eq!(named(), ["Notes of A.txt"]);
+        assert!(matches!(pc.engine.lost_folder_word(), Some(LostFolderWord::Unreadable(files)) if files.other_files));
 
         unreadable(&other_file);
         assert_eq!(pc.engine.keep_the_rest_and_switch_with(pc.root(), &port), Err(DiscardRefused::KeepFailed));
-        assert_eq!(named(), ["New of A.txt"], "only the one that is new");
+        let mut both = named();
+        both.sort();
+        assert_eq!(both, ["New of A.txt", "Notes of A.txt"]);
+        assert!(matches!(pc.engine.lost_folder_word(), Some(LostFolderWord::Unreadable(files)) if !files.other_files));
         assert_eq!(pc.db().owner().unwrap(), Some(owner()));
 
         let done = pc.engine.keep_the_rest_and_switch_with(pc.root(), &port).unwrap();
 
         assert_eq!(done.start, STARTED);
         let Some(LostFolderWord::Kept(kept)) = pc.engine.lost_folder_word() else { panic!("it is told") };
-        assert_eq!((kept.files, kept.damaged, kept.others), (0, 0, 2));
+        assert_eq!((kept.files, kept.damaged, kept.others), (0, 2, 0));
         assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        assert!(!staged.exists() && !other_file.exists());
+    });
+}
+
+/// The file cannot be moved either: it stays where it is, the person is told where, and no clean-up takes it, not at the
+/// switch and not at a later start.
+#[test]
+fn an_unreadable_copy_that_cannot_be_moved_stays_and_is_told() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let staged = an_unsent_edit(&pc, b"typed by A");
+        unreadable(&staged);
+        // A file at the kept folder's place: no folder can be made for the copy.
+        let all = pc.engine.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME);
+        std::fs::write(&all, b"").unwrap();
+        let port = MacPort::new(false);
+        assert!(pc.engine.keep_aside_and_switch_with(pc.root(), &port).is_err());
+
+        let done = pc.engine.keep_the_rest_and_switch_with(pc.root(), &port).unwrap();
+
+        assert_eq!((done.kept, done.start), (0, STARTED));
+        let word = pc.engine.lost_folder_word();
+        let Some(LostFolderWord::Kept(kept)) = &word else { panic!("it is told") };
+        assert_eq!((kept.files, kept.damaged, kept.others, kept.in_place), (0, 0, 0, 1));
+        assert_eq!(kept.in_place_folder.as_deref(), staged.parent());
+        assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        assert!(staged.exists() && crate::left_in_place::is_left(&staged));
+        assert!(!crate::is_disposable_cache_path(&TEST, &staged), "no clean-up takes it");
+        // Told also after a restart.
+        *pc.engine.lost_folder.lock().unwrap() = None;
+        pc.engine.recall_lost_folder_word();
+        assert_eq!(pc.engine.lost_folder_word(), word);
+        crate::left_in_place::forget(&staged);
         std::fs::remove_dir(&staged).unwrap();
-        std::fs::remove_dir(&other_file).unwrap();
+    });
+}
+
+/// The rows could not be cleared after the file was moved: at the next start it is its account's again, where the row says.
+#[test]
+fn a_moved_copy_goes_back_when_the_data_stays() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let staged = an_unsent_edit(&pc, b"typed by A");
+        unreadable(&staged);
+        execute(
+            &pc,
+            "CREATE TRIGGER mac_locked BEFORE INSERT ON sync_state WHEN NEW.key = 'finder_domain_gone'
+             BEGIN SELECT RAISE(ABORT, 'locked'); END",
+        );
+        let port = MacPort::new(false);
+        assert!(pc.engine.keep_aside_and_switch_with(pc.root(), &port).is_err());
+        assert_eq!(pc.engine.keep_the_rest_and_switch_with(pc.root(), &port), Err(DiscardRefused::KeepFailed));
+        assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+
+        assert_eq!(
+            pc.engine.start_sync_with(pc.root(), &port),
+            Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+        );
+
+        assert!(staged.exists() && !crate::left_in_place::is_left(&staged));
+        std::fs::remove_dir(&staged).unwrap();
     });
 }
 

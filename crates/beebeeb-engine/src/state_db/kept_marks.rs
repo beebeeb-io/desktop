@@ -8,6 +8,9 @@
 use super::*;
 
 pub(super) fn create_table(conn: &Connection) -> Result<()> {
+    // Whether the change log last said the item is kept (`cache.rs`). NULL: it said nothing yet. An older version changes
+    // the pins and never this.
+    ensure_column(conn, "files", "kept_told", "INTEGER")?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS kept_marks (user_id TEXT PRIMARY KEY, marks TEXT NOT NULL);")
 }
 

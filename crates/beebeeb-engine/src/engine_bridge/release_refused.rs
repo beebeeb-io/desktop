@@ -1,8 +1,8 @@
-//! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
-//! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
-//! what the person wanted then may not be what they want now, so those stay listed under "Not sent". A refused rename or
-//! move of an item somebody else shared is, unless it was a step of a save, and a delete of one is taken back, with
-//! the renames that rest with it ([`EngineBridge::release_refused_shared_changes`]).
+//! 0.9.4, at the engine's start, once each time an older version ran (`state_db/release_refused.rs`): the uploads and new
+//! folders it stopped for good (a full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete,
+//! rename or move it stopped is NOT: what the person wanted then may not be what they want now, so those stay listed under
+//! "Not sent". A refused rename or move of an item somebody else shared is, unless it was a step of a save, and a delete
+//! of one is taken back, with the renames that rest with it ([`EngineBridge::release_refused_shared_changes`]).
 //!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
@@ -43,9 +43,9 @@ pub(super) fn nothing_is_at(sync_root: &Path, rel: &str) -> bool {
 }
 
 impl EngineBridge {
-    /// Release what an older version stopped. `Some(how many)` the one time it runs to its end; a start that was cut
-    /// goes on with what is left. A change queued under a vault key that was replaced since is held as every other
-    /// such change is, never sent.
+    /// Release what an older version stopped. `Some(how many)` when it runs to its end, `None` until one ran again; a
+    /// start that was cut goes on with what is left. A change queued under a vault key that was replaced since is held as
+    /// every other such change is, never sent.
     pub fn release_what_an_older_version_stopped(&self, now: i64) -> Result<Option<usize>, EngineError> {
         let done = self.db.old_stops_released();
         if matches!(done, Ok(true)) {
@@ -82,8 +82,8 @@ impl EngineBridge {
     }
 
     /// Make the changes of items somebody else shared that the server refused due again, and take back their deletes that
-    /// rest, once per database: `Some(how many)` the one time it is done, `None` after that. A start that was cut goes on
-    /// where it was. The next placeholder pass makes the entries of what came back.
+    /// rest, once each time an older version ran: `Some(how many)` when it is done, `None` after that. A start that was cut
+    /// goes on where it was. The next placeholder pass makes the entries of what came back.
     pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
         let gone = |rel: &str| cfg!(any(target_os = "windows", test)) && nothing_is_at(sync_root, rel);

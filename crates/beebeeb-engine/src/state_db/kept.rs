@@ -364,8 +364,7 @@ mod tests {
             db.set_recursive_pin("d", true, 1).unwrap();
             db.set_recursive_pin("off", false, 1).unwrap();
         });
-        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "out"], "the first run says every kept item once");
-        assert!(db.settle_inherited_pins().unwrap().is_empty(), "and then only what changed");
+        assert!(db.settle_inherited_pins().unwrap().is_empty(), "each switch said its own");
         // A new folder with a file in it, a file moved out, and one whose folder has no row.
         put_in(&db, "sub", "D/sub", Some("d"), true);
         put_in(&db, "new", "D/sub/new.txt", Some("sub"), false);
@@ -376,6 +375,49 @@ mod tests {
         assert_eq!(logged(&db, since), ["new", "out", "sub"]);
         let kept: Vec<String> = db.kept_rows().unwrap().into_iter().map(|e| e.file_id).collect();
         assert_eq!(kept, ["d", "sub", "new"]);
+    }
+
+    /// What an older version switched is in the pins alone: Finder hears of it once, on or off, also when nothing is kept
+    /// any more.
+    #[test]
+    fn what_an_older_version_switched_is_said_once() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "in", "D/in.txt", Some("d"), false);
+        put_in(&db, "else", "else.txt", None, false);
+        // Off a Mac the switch writes what an older version writes.
+        db.set_recursive_pin("d", true, 1).unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "in"], "kept before this version ran");
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        db.set_recursive_pin("d", false, 2).unwrap();
+        db.set_recursive_pin("else", true, 2).unwrap();
+        let since = db.fp_change_tip().unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "else", "in"]);
+        assert_eq!(logged(&db, since), ["d", "else", "in"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        db.set_recursive_pin("else", false, 3).unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["else"], "the last one, with nothing kept");
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+    }
+
+    /// A keep reads the folder before it writes: while another connection writes, it waits for that one, and it is not
+    /// refused because of what that one changed.
+    #[test]
+    fn a_keep_waits_for_another_writer() {
+        let (dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "in", "D/in.txt", Some("d"), false);
+        let other = Connection::open(dir.path().join("state.db")).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; UPDATE files SET modified_at = 2 WHERE file_id = 'in';")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(db.set_recursive_pin("d", true, 1).unwrap(), ["d", "in"]);
+        release.join().unwrap();
+        assert_eq!(db.kept_rows().unwrap().len(), 2);
     }
 
     /// Nothing kept: no rows, zero and zero.

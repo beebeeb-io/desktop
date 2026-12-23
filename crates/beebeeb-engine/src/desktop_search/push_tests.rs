@@ -962,10 +962,11 @@ fn the_numbers_kept_through_changes_are_the_numbers_of_a_scan() {
     apply(&mut index, &db, records(&names));
     let local = build_local_index(&db).unwrap();
     assert_eq!(local.records.len(), names.len());
-    assert_eq!(index.digests(), &BucketDigests::scan(&local));
+    let numbers = names::digests(&db).unwrap();
+    assert_eq!(numbers, BucketDigests::scan(&local));
     let (_dir, db) = open_db();
     let fresh = index_of(&db, &names);
-    assert_eq!(index.digests(), fresh.digests());
+    assert_eq!(&numbers, fresh.digests());
 }
 
 /// Names core's rules make something of: accents, camel case, words twice, a final sigma, no word at all, an old name.
@@ -1168,4 +1169,42 @@ fn a_sign_out_in_the_middle_of_a_push_takes_nothing_off_the_server() {
     assert_eq!(store.count("DELETE"), 0);
     assert_eq!(store.count("PUT"), puts);
     assert_same_pages(&opened_on(&store), &before, "after the sign-out");
+}
+
+/// The same, with a file deleted just before: the number of its buckets is not known when the pass begins, so what tells
+/// an empty bucket from an emptied index is that the index is whole and the account's.
+#[test]
+fn a_sign_out_in_the_middle_of_a_push_after_a_delete_takes_nothing_off_the_server() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let mut names = reference_names(600);
+    let mut index = index_of(&db, &names);
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    let before = opened_on(&store);
+    let puts = store.count("PUT");
+
+    names.remove(7);
+    apply(&mut index, &db, records(&names));
+    assert!(!index.digests().all_known(), "setup: a number went with the file");
+    clock.advance(Duration::from_secs(60));
+    let pass = rt.block_on(device.state.sync_if_due(&db, &index, &SignsOut(&store, &db)));
+    assert!(pass.is_some(), "setup: a pass was due");
+    assert_eq!((store.count("DELETE"), store.count("PUT")), (0, puts));
+    assert_same_pages(&opened_on(&store), &before, "after the sign-out");
+
+    // And without a sign-out the file goes from the server.
+    let (_dir, db) = open_db();
+    let mut index = index_of(&db, &names);
+    names.remove(7);
+    let gone = reference_names(600)[8].0.clone();
+    apply(&mut index, &db, records(&names));
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    let store = ScriptedStore::new(&clock);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    let old = build_local_index(&db).unwrap();
+    assert!(!old.records.contains_key(&gone), "setup");
+    assert_same_pages(&opened_on(&store), &opened_from(&old.index), "after a delete");
 }

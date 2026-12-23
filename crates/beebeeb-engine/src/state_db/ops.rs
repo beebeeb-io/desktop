@@ -319,6 +319,9 @@ impl StateDb {
     }
     /// One queued operation as it is now, or `None` once it is gone.
     pub fn get_operation(&self, op_id: &str) -> Result<Option<PendingOperation>> {
+        if let Some(copy) = self.unfinished_copy_as_operation(op_id)? {
+            return Ok(Some(copy));
+        }
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),

@@ -426,6 +426,80 @@ fn the_shells_close_during_a_screen_lock_flush_waits_for_the_seal() {
     let _ = again.poll();
 }
 
+/// No plan any more: a document in its editor is sealed and stays open with its text; one that is only shown closes.
+#[test]
+fn without_a_plan_every_editor_is_sealed_and_stays_open() {
+    let registry = leaked_registry();
+    let mut first = start(mortal_slow(100), cadence(30_000, 30_000, 60_000), registry);
+    let mut second = start(mortal(), cadence(30_000, 30_000, 60_000), registry);
+    let shown = start(mortal(), cadence(30_000, 30_000, 60_000), registry);
+    let kept = [collecting(&mut first), collecting(&mut second)];
+    for host in [&mut first, &mut second] {
+        host.edit(EditOp::InsertText("last words".to_owned())).expect("sent");
+    }
+    let began = std::time::Instant::now();
+    keep_without_plan_in(registry, Duration::from_secs(3), Duration::from_millis(20), || true);
+    assert!(began.elapsed() < Duration::from_millis(100), "it never waits: {:?}", began.elapsed());
+    assert!(matches!(shown.state(), OfficeState::Closed(_)), "nothing is typed in a viewer");
+    assert!(wait_for(|| first.draft_sealed() && second.draft_sealed()));
+    assert!(kept.iter().all(|kept| kept.lock().unwrap().len() == 1), "one draft each");
+    for host in [&mut first, &mut second] {
+        assert!(!matches!(host.state(), OfficeState::Closed(_)), "{:?}", host.state());
+        host.edit(EditOp::InsertText("with a plan again".to_owned())).expect("sent");
+    }
+}
+
+/// A draft the disk did not take is tried again, with the document still open.
+#[test]
+fn a_draft_that_was_not_kept_without_a_plan_is_tried_again() {
+    let registry = leaked_registry();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), registry);
+    let tries = Arc::new(AtomicUsize::new(0));
+    let tried = tries.clone();
+    host.set_flush_sink(Arc::new(move |_, _| tried.fetch_add(1, SeqCst) + 1 >= 3));
+    host.edit(EditOp::InsertText("last words".to_owned())).expect("sent");
+    keep_without_plan_in(registry, Duration::from_secs(2), Duration::from_millis(10), || true);
+    assert!(wait_for(|| host.draft_sealed()));
+    assert_eq!(tries.load(SeqCst), 3);
+    assert!(!matches!(host.state(), OfficeState::Closed(_)), "{:?}", host.state());
+}
+
+/// A draft that is still not kept when the plan is there: no more tries here, the editor's own timers go on.
+#[test]
+fn the_tries_end_when_there_is_a_plan() {
+    let registry = leaked_registry();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), registry);
+    let (tries, plan) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (tried, there) = (tries.clone(), plan.clone());
+    host.set_flush_sink(Arc::new(move |_, _| {
+        tried.fetch_add(1, SeqCst);
+        false
+    }));
+    host.edit(EditOp::InsertText("last words".to_owned())).expect("sent");
+    keep_without_plan_in(registry, Duration::from_secs(2), Duration::from_millis(10), move || there.load(SeqCst) == 0);
+    assert!(wait_for(|| tries.load(SeqCst) >= 2));
+    plan.store(1, SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    let then = tries.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(tries.load(SeqCst), then);
+    assert!(!matches!(host.state(), OfficeState::Closed(_)), "{:?}", host.state());
+}
+
+/// Two flushes at once: the one that ends first does not stop the seal the other still waits for.
+#[test]
+fn a_flush_that_ends_leaves_a_later_one_its_seal() {
+    let registry = leaked_registry();
+    let mut host = start(mortal_slow(400), cadence(30_000, 30_000, 60_000), registry);
+    let kept = collecting(&mut host);
+    host.edit(EditOp::InsertText("last words".to_owned())).expect("sent");
+    let short = screen_lock_begin_in(registry, Duration::from_millis(100));
+    let long = screen_lock_begin_in(registry, Duration::from_secs(5));
+    short.finish();
+    long.finish();
+    assert!(!kept.lock().unwrap().is_empty(), "sealed for the second");
+}
+
 fn saved_for(got: &[EditEvent], purpose: Purpose) -> usize {
     got.iter()
         .filter(|event| matches!(event, EditEvent::Saved { purpose: p, .. } if *p == purpose))
@@ -557,6 +631,33 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
         "{got:?}"
     );
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
+}
+
+/// An edit that left the content as it was (a click in a cell, an Undo) counts until its answer is in and the window says
+/// the content is the saved one; never while an edit is on its way, and again from the next edit on.
+#[test]
+fn an_answered_edit_that_changed_nothing_no_longer_counts_at_a_sign_out() {
+    let registry = Registry::new();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), &registry);
+    for (round, op) in [EditOp::SelectAll, EditOp::Undo].into_iter().enumerate() {
+        let id = host.edit(op).expect("sent");
+        let until = std::time::Instant::now() + WITHIN;
+        while unsaved_count_in(&registry) != 1 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.counts_unsaved(true), "round {round}: its answer is not taken yet");
+        let mut got = Vec::new();
+        assert!(
+            wait_events(&mut host, &mut got, |got| got
+                .iter()
+                .any(|e| matches!(e, EditEvent::Edited { id: got_id, .. } if *got_id == id))),
+            "{got:?}"
+        );
+        assert!(host.counts_unsaved(false), "round {round}: the content is not the saved one");
+        assert_eq!(unsaved_count_in(&registry), 1);
+        assert!(!host.counts_unsaved(true), "round {round}: answered, and the content is the saved one");
+        assert_eq!(unsaved_count_in(&registry), 0);
+    }
 }
 
 /// dm-239: a save whose bytes were handed over and that did not land (Conflict, no network) is unsaved again: a

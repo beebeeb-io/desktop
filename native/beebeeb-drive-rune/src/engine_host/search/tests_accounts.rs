@@ -106,7 +106,7 @@ fn found(source: &mut Source, query: &str) -> Option<Vec<String>> {
         Answer::Found { hits, .. } => Some(hits.iter().map(|hit| hit.id.clone()).collect()),
         Answer::Searching => panic!("the query was not answered"),
         // Not available, and why (row S8): no result list either way.
-        Answer::Unavailable | Answer::NotThisAccounts => None,
+        Answer::Unavailable | Answer::NotThisAccounts | Answer::NoRoom => None,
     }
 }
 
@@ -202,7 +202,7 @@ fn search_never_answers_another_accounts_names() {
     assert!(source.recent().is_empty(), "no recent search of the first account");
     assert_eq!(engine.local_state_refusal(), Some(LocalStateRefused::OtherAccount));
     assert!(
-        SearchHost::prepare(&*engine).is_err(),
+        SearchHost::prepare(&*engine, false).is_err(),
         "the engine builds no index of it"
     );
     assert_eq!(

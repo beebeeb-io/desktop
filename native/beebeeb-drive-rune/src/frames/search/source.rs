@@ -105,6 +105,8 @@ pub enum Answer {
     /// available and why, in the words Files and Photos use (`SourceError::NotThisAccounts`,
     /// `photos::session::Loaded::NotThisAccounts`), and names no account.
     NotThisAccounts,
+    /// The disk is too full to make the names searchable. The view says so, with Try again.
+    NoRoom,
 }
 
 /// Search's data. Every call answers at once from what is on this PC.
@@ -318,6 +320,23 @@ impl SearchSource for Unwired {
     fn remember(&mut self, _query: &str) {}
     fn search(&self, _query: &str, _narrow: Narrow) -> Answer {
         Answer::Unavailable
+    }
+    fn details(&self, _id: &str) -> Option<Details> {
+        None
+    }
+}
+
+/// A disk that is too full for the index: a scene's, for the picture of what the view then says.
+pub struct NoRoom;
+
+impl SearchSource for NoRoom {
+    fn recent(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn clear_recent(&mut self) {}
+    fn remember(&mut self, _query: &str) {}
+    fn search(&self, _query: &str, _narrow: Narrow) -> Answer {
+        Answer::NoRoom
     }
     fn details(&self, _id: &str) -> Option<Details> {
         None
