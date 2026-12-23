@@ -1331,7 +1331,7 @@ pub(super) fn leave_what_was_put_back(
 /// Where the file of `row`, which was in the Trash, is whole in the sync folder again. Not one this PC could not remove
 /// then, and none in the Backups tree.
 #[cfg(target_os = "windows")]
-fn put_back_at(db: &StateDb, sync_root: &Path, row: &crate::state_db::PrunedRow) -> Option<PathBuf> {
+pub(super) fn put_back_at(db: &StateDb, sync_root: &Path, row: &crate::state_db::PrunedRow) -> Option<PathBuf> {
     if row.is_dir || !row.was_trashing {
         return None;
     }
