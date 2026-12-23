@@ -306,14 +306,14 @@ impl EngineBridge {
                     // From the row as the server holds it now, as core's client does: the counter
                     // of the new version must follow the SERVED one (`row_material` remembers it),
                     // and the server compares this name with the row's at `complete`.
-                    let served = match shared {
+                    let read = match shared {
                         Some(item) => Ok((item.record, Some(item.name.clone()))),
                         None => self
                             .row_material(&self.api, &proposed_id, true)
                             .await
                             .map(|(_, current, current_name)| (current, current_name)),
                     };
-                    match served {
+                    match read {
                         Ok((current, current_name)) => {
                             init_request.version_metadata_encrypted =
                                 current_name.filter(|_| current.version.is_some());
