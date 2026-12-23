@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 /// saves a file takes it away for a moment, and a rename made elsewhere is followed on disk after the row.
 #[cfg(target_os = "windows")]
 const GONE_FOR: Duration = Duration::from_secs(60);
-/// How often Beebeeb is asked whether a share that was deleted here is out of the Trash again.
+/// How often Beebeeb is asked whether a shared item that was deleted here is out of the Trash again.
 const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
-/// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
-/// Beebeeb was asked). In memory only.
+/// At most this many of them are asked about in one refresh, and as many in one shared folder.
+const TRASH_ASKED_AT_ONCE: usize = 20;
+/// The shared items looked at by [`EngineBridge::settle_shared_roots`] and [`EngineBridge::is_out_of_the_trash`]: where
+/// the row had the item, and since when (or when Beebeeb was asked). In memory only.
 static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
     std::sync::LazyLock::new(Default::default);
 /// How often Beebeeb is asked which version a file shared on its own is at: the list of shares does not name it.
@@ -180,6 +182,7 @@ impl EngineBridge {
             .unwrap_or_else(|| shared_placeholder_name(&item_kind).to_string())
     }
 
+    /// Returns how many items came back from the Trash ([`Self::is_out_of_the_trash`]).
     async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
@@ -187,12 +190,15 @@ impl EngineBridge {
         folder_key: &[u8; 32],
         folder_keys_response: &serde_json::Value,
         now: i64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<usize, EngineError> {
         let key_map = folder_keys_map(folder_keys_response);
-        let mut queue: VecDeque<(Option<String>, String, String)> =
-            VecDeque::from([(None, root.file_id.clone(), root_path)]);
+        // The last one: the folder came back from the Trash just now.
+        let mut queue: VecDeque<(Option<String>, String, String, bool)> =
+            VecDeque::from([(None, root.file_id.clone(), root_path, false)]);
+        let mut back = 0;
+        let mut to_ask = TRASH_ASKED_AT_ONCE;
 
-        while let Some((api_parent_id, db_parent_id, parent_path)) = queue.pop_front() {
+        while let Some((api_parent_id, db_parent_id, parent_path, folder_is_back)) = queue.pop_front() {
             let children = self
                 .api
                 .list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
@@ -230,21 +236,50 @@ impl EngineBridge {
                     continue;
                 };
 
+                // Deleted here, and its owner put it back: the list alone can be from before the delete, so it is asked.
+                // What was on this PC in a folder that comes back went with it.
+                let gone = if entry.status == FileStatus::Trashing {
+                    self.is_out_of_the_trash(&entry, &mut to_ask).await
+                } else {
+                    folder_is_back && entry.status == FileStatus::Local && entry_is_gone(&self.db, &entry)
+                };
+                let is_back = gone && self.db.shared_item_back_online(&entry)?;
+                back += usize::from(is_back);
+
                 if entry.item_kind == ItemKind::Folder {
-                    queue.push_back((Some(child_id.clone()), child_id, entry.path));
+                    queue.push_back((Some(child_id.clone()), child_id, entry.path, is_back || folder_is_back));
                 }
             }
         }
 
-        Ok(())
+        Ok(back)
+    }
+
+    /// Whether Beebeeb says that `row`, a shared item that was deleted here, is not in the Trash (any more). A trash
+    /// still to be sent, or refused, waits for its own end. Asked at most once in [`TRASH_ASKED_EVERY`] for an item, and
+    /// `to_ask` times in all; not again after a request that failed.
+    async fn is_out_of_the_trash(&self, row: &FileEntry, to_ask: &mut usize) -> bool {
+        if *to_ask == 0
+            || self.db.has_pending_trash(&row.file_id).unwrap_or(true)
+            || !looked_at(row, |at| at.is_none_or(|at| at.elapsed() >= TRASH_ASKED_EVERY))
+        {
+            return false;
+        }
+        let Ok(file) = self.api.get_file(&row.file_id).await else {
+            *to_ask = 0;
+            return false;
+        };
+        *to_ask -= 1;
+        file["is_trashed"].as_bool() == Some(false)
     }
 
     /// The refresh keeps what this PC knows of a share, so what is no longer true is put right here: the share is online
     /// only again, and its entry comes back in the folder. That is a file with nothing at its place for [`GONE_FOR`]
     /// (Windows: deleted while it is read-only, or renamed by its owner), and a share deleted here that Beebeeb says is
     /// not in the Trash (any more). Never one with anything open. Best effort: the next refresh looks again.
-    async fn settle_shared_roots(&self, roots: &[SharedRootMapping]) {
-        let mut back = 0;
+    /// `back`: how many items inside the shares came back already.
+    async fn settle_shared_roots(&self, roots: &[SharedRootMapping], mut back: usize) {
+        let mut to_ask = TRASH_ASKED_AT_ONCE;
         for root in roots {
             let row = match self.db.get_file(&root.file_id) {
                 Ok(Some(row)) => row,
@@ -258,20 +293,11 @@ impl EngineBridge {
                         && !self.renames_waiting().takes_along(&row.file_id)
                         && nothing_at_its_place(&self.db, &row)
                 }
-                FileStatus::Trashing => {
-                    // A trash still to be sent, or refused, waits for its own end.
-                    !self.db.has_pending_trash(&root.file_id).unwrap_or(true)
-                        && looked_at(&row, |at| at.is_none_or(|at| at.elapsed() >= TRASH_ASKED_EVERY))
-                        && self
-                            .api
-                            .get_file(&root.file_id)
-                            .await
-                            .is_ok_and(|file| file["is_trashed"].as_bool() == Some(false))
-                }
+                FileStatus::Trashing => self.is_out_of_the_trash(&row, &mut to_ask).await,
                 _ => false,
             };
             if gone {
-                match self.db.shared_root_back_online(&row) {
+                match self.db.shared_item_back_online(&row) {
                     Ok(changed) => back += usize::from(changed),
                     Err(error) => tracing::warn!(%error, "shared root could not be made online only"),
                 }
@@ -317,6 +343,7 @@ impl EngineBridge {
         let now = now_secs();
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
         let mut accepted = false;
+        let mut back = 0;
 
         for root in &roots {
             accepted |= self.db.get_file(&root.file_id)?.is_none();
@@ -387,20 +414,22 @@ impl EngineBridge {
             )?;
             row_and_contract.finish()?;
 
-            if let Some((folder_key, folder_keys_response)) = folder_material
-                && let Err(e) = self
+            if let Some((folder_key, folder_keys_response)) = folder_material {
+                match self
                     .refresh_shared_folder_children(root, root_path, &folder_key, &folder_keys_response, now)
                     .await
-            {
-                tracing::warn!(
-                    invite_id = %root.invite_id,
-                    error = %e,
-                    "shared folder child refresh failed"
-                );
+                {
+                    Ok(came_back) => back += came_back,
+                    Err(e) => tracing::warn!(
+                        invite_id = %root.invite_id,
+                        error = %e,
+                        "shared folder child refresh failed"
+                    ),
+                }
             }
         }
 
-        self.settle_shared_roots(&roots).await;
+        self.settle_shared_roots(&roots, back).await;
         self.ask_shared_file_versions(&roots).await;
 
         // dc-136d: the names no key opened are tried again once the accepted share's key is here. Best effort.
@@ -464,13 +493,7 @@ fn looked_at(row: &FileEntry, due: impl FnOnce(Option<Instant>) -> bool) -> bool
 /// sync folder that is not there, says nothing.
 #[cfg(target_os = "windows")]
 fn nothing_at_its_place(db: &StateDb, row: &FileEntry) -> bool {
-    let missing = crate::windows_cf::sync_root().is_some_and(|sync_root| {
-        sync_root.is_dir()
-            && entry_place(db, &sync_root, &row.file_id, &row.path).is_some_and(|place| {
-                std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            })
-    });
-    if !missing {
+    if !entry_is_gone(db, row) {
         LOOKED_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&row.file_id);
         return false;
     }
@@ -480,4 +503,21 @@ fn nothing_at_its_place(db: &StateDb, row: &FileEntry) -> bool {
         at.is_none_or(|at| at.elapsed() >= GONE_FOR)
     });
     gone && !first
+}
+
+/// Whether nothing is at `row`'s place in the sync folder now.
+#[cfg(target_os = "windows")]
+fn entry_is_gone(db: &StateDb, row: &FileEntry) -> bool {
+    crate::windows_cf::sync_root().is_some_and(|sync_root| {
+        sync_root.is_dir()
+            && entry_place(db, &sync_root, &row.file_id, &row.path).is_some_and(|place| {
+                std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+    })
+}
+
+/// The other systems keep no entries of this app's making.
+#[cfg(not(target_os = "windows"))]
+fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
+    false
 }

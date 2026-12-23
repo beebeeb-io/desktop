@@ -723,10 +723,10 @@ impl StateDb {
         }
         Ok(changed)
     }
-    /// A share whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder pass
-    /// makes the entry. Only while the row still says the same and nothing of the item is open: no operation, held
+    /// A shared item whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder
+    /// pass makes the entry. Only while the row still says the same and nothing of the item is open: no operation, held
     /// edit, unsettled landing or save, no placeholder set aside. Returns whether the row changed.
-    pub(crate) fn shared_root_back_online(&self, row: &FileEntry) -> Result<bool> {
+    pub(crate) fn shared_item_back_online(&self, row: &FileEntry) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Its entry is at another place than its row says: not gone.
@@ -736,7 +736,7 @@ impl StateDb {
         // As `set_status`: a row made online only has no bytes here.
         let changed = tx.execute(
             "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
-             WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND shared_root_id = ?1
+             WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND namespace = 'shared_with_me'
                AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
