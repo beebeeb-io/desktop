@@ -1719,19 +1719,22 @@ pub fn retry_kept_originals(sync_root: &std::path::Path) {
     crate::engine_bridge::retry_kept_originals(bridge.db(), sync_root, &placeholders::placeholder_local_entry_trusting);
 }
 
-/// Task 1640 (review P2-5): a file's size and modification time.
+/// Task 1640 (review P2-5): a file's size and modification time, and where it is: Windows clears the in-sync state of a
+/// file that is renamed or moved, and leaves the other two as they were.
 #[cfg(target_os = "windows")]
-fn file_fingerprint(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+type SeenFile = (std::path::PathBuf, u64, std::time::SystemTime);
+
+#[cfg(target_os = "windows")]
+fn file_fingerprint(path: &std::path::Path) -> Option<SeenFile> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()?))
 }
 
 /// Task 1640 (review P2-5): the files the stamp pass found or marked in sync, by their
 /// fingerprint then: unchanged since, they are not opened again.
 #[cfg(target_os = "windows")]
-fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, std::time::SystemTime)>> {
-    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, std::time::SystemTime)>>> =
-        OnceLock::new();
+fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, SeenFile>> {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, SeenFile>>> = OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
@@ -1755,7 +1758,7 @@ fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// ## Bounded
 ///
 /// Candidates come from `list_stamp_candidates` (agreed content recorded, no upload queued),
-/// filtered before the cap. A file found in sync whose size and modification time have not
+/// filtered before the cap. A file found in sync whose place, size and modification time have not
 /// changed is skipped without opening it; at most [`MAX_IN_SYNC_STAMPS_PER_PASS`] files that need
 /// work are handled per pass.
 ///
@@ -1811,7 +1814,7 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         let Some(fingerprint) = file_fingerprint(&local_path) else {
             continue;
         };
-        // A file found in sync whose size and modification time have not changed since is
+        // A file found in sync whose place, size and modification time have not changed since is
         // skipped without opening it: only files that need work count toward the cap.
         if in_sync_seen().lock().unwrap_or_else(|p| p.into_inner()).get(file_id) == Some(&fingerprint) {
             continue;
