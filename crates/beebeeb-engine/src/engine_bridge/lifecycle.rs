@@ -1123,7 +1123,21 @@ impl EngineBridge {
                 let name_stands = shared.as_ref().is_some_and(|item| {
                     metadata["takes_back"].as_str().is_some_and(|taken_back| !item.is_called(taken_back))
                 });
-                if name_stands && op.kind == OperationKind::RenameFile {
+                // The same for the folder of a move that is taken back (`vacated_parent_id`): the server has the item in
+                // another one than that, so it stays there.
+                let taken_from = metadata["vacated_parent_id"].as_str().filter(|_| metadata["takes_back"].is_string());
+                let folder_stands = match (shared.as_ref().and_then(|item| item.parent_id.as_deref()), taken_from) {
+                    (Some(served), Some(taken_from)) => {
+                        served != taken_from && self.db.resolve_alias(taken_from)?.as_deref() != Some(served)
+                    }
+                    _ => false,
+                };
+                // A move that kept the name has none to give back.
+                let nothing_to_send = match op.kind {
+                    OperationKind::RenameFile => name_stands,
+                    _ => folder_stands && (name_stands || metadata["takes_back"] == metadata["display_name"]),
+                };
+                if nothing_to_send {
                     tracing::info!(op_id = %op.op_id, "a rename that was taken back is not at the server; nothing is sent");
                     return Ok(OpDone::Remove { release: None });
                 }
@@ -1153,7 +1167,9 @@ impl EngineBridge {
                 // Spec §7.2 (final review): a rename leaves the parent alone; a move names its
                 // target, the top level (no parent) included.
                 let parent = match op.kind {
-                    OperationKind::MoveFile => crate::api_client::ParentChange::to(op.parent_id.as_deref()),
+                    OperationKind::MoveFile if !folder_stands => {
+                        crate::api_client::ParentChange::to(op.parent_id.as_deref())
+                    }
                     _ => crate::api_client::ParentChange::Unchanged,
                 };
                 self.api

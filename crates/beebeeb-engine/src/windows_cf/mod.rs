@@ -1537,7 +1537,7 @@ pub fn reconcile_placeholder_state_with(
             return Ok(false);
         };
         let rel = db.disk_path_of(file_id, &row.path)?;
-        if db.new_item_waits_at(&db.row_path_at_disk(&rel)?, file_id)? {
+        if crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &rel, file_id)? {
             return Ok(true);
         }
         native(&rel).map_or(Ok(false), |place| crate::engine_bridge::names_another(db, &place, file_id))

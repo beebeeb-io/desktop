@@ -24,6 +24,34 @@ impl std::fmt::Display for StepOfASave {
 
 impl std::error::Error for StepOfASave {}
 
+/// Whether the entry at `place` in the sync folder is that of another item than `file_id`, a new one whose create is in
+/// the queue ([`StateDb::new_item_waits_at`]). Windows reads names whatever their case, so the new item can be there
+/// under other capitals than `place` has. One with the path of the row whose entry is at `place` has its own elsewhere.
+pub(crate) fn new_item_waits_on_disk_at(
+    db: &StateDb,
+    sync_root: &Path,
+    place: &str,
+    file_id: &str,
+) -> rusqlite::Result<bool> {
+    let place = place.trim_matches('/');
+    let waits_at = |place: &str| -> rusqlite::Result<bool> {
+        let row_side = db.row_path_at_disk(place)?;
+        Ok(db.disk_path_at(&row_side)?.trim_matches('/') == place && db.new_item_waits_at(&row_side, file_id)?)
+    };
+    if waits_at(place)? {
+        return Ok(true);
+    }
+    let on_disk = crate::stored_path::path_under(sync_root, place).and_then(|path| path.canonicalize().ok());
+    let Some(name) = on_disk.as_deref().and_then(Path::file_name).and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let spelled = match place.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name.to_string(),
+    };
+    Ok(spelled != place && same_place(&spelled, place) && waits_at(&spelled)?)
+}
+
 impl EngineBridge {
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
     pub(super) fn share_around(&self, parent_id: Option<&str>) -> Result<Option<FileContractState>, EngineError> {
@@ -47,7 +75,7 @@ impl EngineBridge {
         let mut places = self.db.places_left(&entry.file_id)?;
         places.push(self.db.disk_path_of(&entry.file_id, &entry.path)?);
         for place in places {
-            if self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, &entry.file_id)?
+            if new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?
                 || (!entry.is_dir() && self.new_bytes_are_at(sync_root, &place, &entry.file_id)?)
             {
                 return Ok(true);
@@ -68,9 +96,13 @@ impl EngineBridge {
         let Some(file_id) = op.file_id.as_deref().filter(|id| is_shared_item(&self.db, id).unwrap_or(false)) else {
             return Ok(());
         };
+        // One that gives the old name and folder back: what is at the other place says nothing of it.
+        if operation_metadata(op)?["takes_back"].is_string() {
+            return Ok(());
+        }
         let (mut new_item, mut new_bytes) = (false, false);
         for place in self.db.places_a_rename_left(&op.op_id)? {
-            new_item = new_item || self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, file_id)?;
+            new_item = new_item || new_item_waits_on_disk_at(&self.db, sync_root, &place, file_id)?;
             new_bytes = new_bytes || self.new_bytes_are_at(sync_root, &place, file_id)?;
         }
         if !new_item && !new_bytes {

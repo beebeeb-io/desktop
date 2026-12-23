@@ -813,6 +813,18 @@ impl EngineBridge {
             }
             rows.retain(|row| row.status != FileStatus::Trashing);
         }
+        // One of them is here by its line: another with that row's path has its own entry there, not here.
+        if rows.len() > 1 && self.db.any_moved_place()? {
+            let mut here = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if self.db.disk_path_of(&row.file_id, &row.path)?.trim_matches('/') == rel.trim_matches('/') {
+                    here.push(row.file_id.clone());
+                }
+            }
+            if !here.is_empty() {
+                rows.retain(|row| here.contains(&row.file_id));
+            }
+        }
         if rows.len() < 2 {
             return Ok(rows.pop().map_or(RowAtPath::None, RowAtPath::One));
         }
