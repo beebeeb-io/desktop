@@ -203,7 +203,8 @@ fn note_line(line: &str, t: &Theme) -> Option<(String, Vec<Span>)> {
         return None;
     }
     if heading {
-        bold = vec![0..words.len()];
+        bold.clear();
+        bold.push(0..words.len());
     }
     let spans = bold
         .into_iter()
