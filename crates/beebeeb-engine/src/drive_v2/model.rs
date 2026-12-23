@@ -168,7 +168,8 @@ fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     kept_folder_mark(db, entry, item);
 }
 
-/// On a Mac a kept folder is available offline only once every file in it that is kept is here.
+/// On a Mac a kept folder is available offline only once every file in it that is kept is here, by the answer its files'
+/// own rows get: Finder's. The engine's record stands only where nobody can ask Finder.
 fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     if !entry.is_dir()
         || item.local != Some(LocalState::AvailableOffline)
@@ -176,12 +177,15 @@ fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     {
         return;
     }
-    let missing = db.kept_files_missing_below(&entry.path).unwrap_or_default();
-    if missing.is_empty() {
+    let mut kept = db.kept_files_below(&entry.path).unwrap_or_default();
+    if kept.is_empty() {
         return;
     }
     let backups = crate::backup_protect::BackupsTree::read(db);
-    if missing.iter().any(|path| !backups.is_hidden(path)) {
+    kept.retain(|(_, path, _)| !backups.is_hidden(path));
+    let recorded = kept.iter().all(|(_, _, recorded)| *recorded);
+    let ids: Vec<String> = kept.into_iter().map(|(id, _, _)| id).collect();
+    if !crate::file_provider_port::copies_are_here(&ids).unwrap_or(recorded) {
         item.local = Some(LocalState::Keeping);
     }
 }
