@@ -1,5 +1,6 @@
 //! 0.9.4: files that were never sent, in a folder that is deleted for good.
 
+use super::sync::SyncMockServer;
 use super::*;
 use crate::engine_bridge::unsent_before_delete::Kept;
 use crate::state_db::{ItemKind, Namespace, SubtreeDelete};
@@ -8,14 +9,31 @@ const DOCS: &str = "00000000-0000-4000-8000-0000000f0001";
 const DEEP: &str = "00000000-0000-4000-8000-0000000f0002";
 const FILE: &str = "00000000-0000-4000-8000-0000000f0003";
 
-/// A folder in the Trash is deleted for good while a new file in a folder in it still waits: while the file cannot be
-/// kept nothing goes; then it is kept once under its own name, and only then do its change and its rows go.
-#[test]
-fn a_new_file_never_sent_is_kept_before_its_folder_is_deleted_for_good() {
+/// A folder in the Trash is deleted for good while a new file in a folder in it still waits, and a new list was asked for
+/// at once, as the app does: while the file cannot be kept nothing goes; then it is kept once under its own name, and
+/// only then do its change and its rows go.
+#[tokio::test]
+async fn a_new_file_never_sent_is_kept_before_its_folder_is_deleted_for_good() {
+    let config = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE
+        .scope(config.path().to_path_buf(), kept_before_the_delete())
+        .await;
+}
+
+async fn kept_before_the_delete() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("sync-root");
     std::fs::create_dir_all(&root).unwrap();
-    let bridge = test_bridge_with_api(&dir.path().join("state.db"), "http://127.0.0.1:9".into(), [9u8; 32]);
+    let server = SyncMockServer::start(vec![
+        ("200 OK".into(), serde_json::json!({ "seq_id": 6, "nodes": [] })),
+        (
+            "200 OK".into(),
+            serde_json::json!({ "since": 5, "head_seq": 6, "ops": [
+                { "seq_id": 6, "op_type": "file_delete", "payload": { "id": DOCS } },
+            ] }),
+        ),
+    ]);
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [9u8; 32]);
     let db = &bridge.db;
     for (id, path, parent, kind, version) in [
         (DOCS, "Docs", None, ItemKind::Folder, 1),
@@ -68,10 +86,16 @@ fn a_new_file_never_sent_is_kept_before_its_folder_is_deleted_for_good() {
     // An ordinary file has the name of the folder that the copies go in.
     let all = dir.path().join(crate::sign_out::kept_names::BESIDE_FOLDER_NAME);
     std::fs::write(&all, b"in the way").unwrap();
-    bridge.delete_for_good(&root, DOCS, 1_000).unwrap();
+    db.set_sync_cursor(5).unwrap();
+    db.request_resnapshot().unwrap();
+    sync_tick(&bridge, &root).await.unwrap();
+    let paths: Vec<String> = server.finish().into_iter().map(|request| request.path).collect();
+    assert_eq!(paths, ["/api/v1/sync/snapshot", "/api/v1/sync/ops?since=5"]);
+    assert_eq!(db.get_sync_cursor().unwrap(), Some(6));
+    let now = chrono::Local::now().timestamp();
     assert!(db.get_operation("file").unwrap().is_some(), "its change still waits");
     assert!(db.get_file(FILE).unwrap().is_some() && staged.exists());
-    assert!(bridge.retry_deletes_for_good(&root, 1_001).unwrap().is_empty(), "not at once");
+    assert!(bridge.retry_deletes_for_good(&root, now).unwrap().is_empty(), "not at once");
 
     std::fs::remove_file(&all).unwrap();
     // A try before this one copied the file and was stopped.
@@ -79,7 +103,7 @@ fn a_new_file_never_sent_is_kept_before_its_folder_is_deleted_for_good() {
         panic!("the file was never sent");
     };
     bridge.keep_unsent(&root, &files[0], &mut Kept::default()).unwrap();
-    let gone = bridge.retry_deletes_for_good(&root, 3_000).unwrap();
+    let gone = bridge.retry_deletes_for_good(&root, now + 1_800).unwrap();
     assert_eq!(gone.len(), 3);
     assert!(db.get_operation("file").unwrap().is_none() && db.get_file(DOCS).unwrap().is_none());
     let dated: Vec<PathBuf> = std::fs::read_dir(&all).unwrap().map(|entry| entry.unwrap().path()).collect();

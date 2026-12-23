@@ -969,6 +969,8 @@ async fn sync_tick_pull(
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
                     let e: anyhow::Error = e.into();
+                    // Changes from before the list may have landed.
+                    let c = bridge.db().get_sync_cursor()?.unwrap_or(c);
                     // Offline nothing failed: what this tick counted is taken back, and the list is asked for at the
                     // first tick with a line. (A Mac's back-off grows offline as well.)
                     #[cfg(not(target_os = "macos"))]
@@ -1089,13 +1091,34 @@ async fn sync_tick_pull(
         });
     }
 
+    apply_ops_in_order(bridge, sync_root, cursor, &ops.ops, now_secs, &mut conflicts, &mut applied_item_ids).await?;
+    Ok(SyncTickOutcome {
+        conflicts,
+        applied_item_ids: dedupe(applied_item_ids),
+        reached_server: true,
+        pull_failure: None,
+        rebuilt_agreed: 0,
+    })
+}
+
+/// Applies `ops`, which follow `cursor`, and stores the cursor they bring it to, which is returned: that of the last one,
+/// or the one before an op that failed and waits for its retry.
+async fn apply_ops_in_order(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    cursor: i64,
+    ops: &[crate::api_client::SyncOp],
+    now_secs: i64,
+    conflicts: &mut Vec<ConflictDetected>,
+    applied_item_ids: &mut Vec<String>,
+) -> Result<i64, EngineError> {
     // Apply the delta ops in order, advancing the cursor to the last op that
     // landed. Task 2272: an op that fails to apply holds the cursor just before
     // it (the ops after it wait too, so order is kept) and is tried again after a
     // back-off; one that keeps failing is parked with words and a re-snapshot
     // brings its item level. It is never stepped over silently.
     let mut max_seq = cursor;
-    for original in &ops.ops {
+    for original in ops {
         if let Some(retry_at) = op_retry_pending(sync_root, original.seq_id, now_secs) {
             tracing::info!(
                 seq_id = original.seq_id,
@@ -1110,7 +1133,7 @@ async fn sync_tick_pull(
             max_seq = max_seq.max(original.seq_id);
             continue;
         };
-        match apply_sync_op_once(bridge, sync_root, &op, now_secs, &mut conflicts) {
+        match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
                 // A failed op applied nothing, so only a landed one contributes ids.
                 applied_item_ids.extend(applied);
@@ -1149,13 +1172,40 @@ async fn sync_tick_pull(
         bridge.db().set_sync_cursor(max_seq)?;
         forget_op_failures_through(sync_root, max_seq);
     }
-    Ok(SyncTickOutcome {
-        conflicts,
-        applied_item_ids: dedupe(applied_item_ids),
-        reached_server: true,
-        pull_failure: None,
-        rebuilt_agreed: 0,
-    })
+    Ok(max_seq)
+}
+
+/// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
+/// them and says nothing of an item in the Trash, so while a file here waits to be sent they are applied first: a delete
+/// for good keeps the files in its folder that were never sent. A change that cannot be read or applied now fails the
+/// list; until the next one the tick pulls the changes as always.
+async fn apply_ops_before_list(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    through: i64,
+    now_secs: i64,
+    conflicts: &mut Vec<ConflictDetected>,
+) -> Result<Vec<String>, EngineError> {
+    let mut applied = Vec::new();
+    let Some(mut cursor) = bridge.db().get_sync_cursor()? else {
+        return Ok(applied);
+    };
+    if cursor >= through || !bridge.db().has_unsent_uploads()? {
+        return Ok(applied);
+    }
+    // The server answers in pages.
+    while cursor < through {
+        let mut ops = bridge.api().sync_ops(cursor).await?.ops;
+        ops.retain(|op| op.seq_id > cursor && op.seq_id <= through);
+        let Some(last) = ops.last().map(|op| op.seq_id) else {
+            break;
+        };
+        cursor = apply_ops_in_order(bridge, sync_root, cursor, &ops, now_secs, conflicts, &mut applied).await?;
+        if cursor < last {
+            return Err(anyhow::anyhow!("a change from before the list waits for its retry").into());
+        }
+    }
+    Ok(applied)
 }
 
 // ── Task 2272: an op that fails to apply ─────────────────────────────────────
@@ -1402,6 +1452,7 @@ pub(super) async fn bootstrap_from_snapshot(
         "first listing: the server's list arrived"
     );
     crate::resnapshot_stage::listed(snapshot.nodes.len(), fetch_ms);
+    let mut applied = apply_ops_before_list(bridge, sync_root, snapshot.seq_id, now_secs, conflicts).await?;
     // RE-a: the bar counts from here (it said "list on its way" through the whole decrypt pass), and the log says
     // how far it is every LISTING_LOG_EVERY.
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
@@ -1428,7 +1479,8 @@ pub(super) async fn bootstrap_from_snapshot(
     if ingested.is_ok() {
         bridge.db().note_snapshot_ok(unix_now_secs())?;
     }
-    ingested
+    applied.extend(ingested?);
+    Ok(applied)
 }
 
 /// RE-a: `bootstrap_from_snapshot` after its fetch: the prepare (decrypt) pass, then the ingest, reporting to
