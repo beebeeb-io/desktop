@@ -406,6 +406,37 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The person took back a delete made in the app of `file_id`, whose trash waits in the queue and was never tried: it
+    /// leaves the queue, and the item is live again, a folder with what went with it. The app took their entries out of
+    /// the sync folder itself, but for those of `stays`; `here` are the files whose bytes are wholly on this PC. `false`:
+    /// nothing is written; the trash was sent or tried, was folded into a folder's, or its folder is not live.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn take_back_app_trash(
+        &self,
+        file_id: &str,
+        here: &HashSet<String>,
+        stays: &HashSet<String>,
+    ) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
+            return Ok(false);
+        };
+        let taken = tx.execute(
+            "DELETE FROM operation_queue
+              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL",
+            params![file_id],
+        )?;
+        if taken == 0 || has_trash_conn(&tx, file_id)? {
+            return Ok(false);
+        }
+        for row in &rows {
+            take_back_conn(&tx, row, here.contains(&row.file_id), stays.contains(&row.file_id))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
     /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
     /// only online. So does one of `share` itself. Found by `parent_id`, so with the new files made here that the account

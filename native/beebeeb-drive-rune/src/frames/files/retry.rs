@@ -97,6 +97,7 @@ impl State {
                     | ActionError::NameSharedButCase
                     | ActionError::NameNotAllowed
                     | ActionError::PinLimit
+                    | ActionError::OutOfReach
             )
             && match action {
                 Action::Upload => !matches!(&self.actions.retry_upload, Some((_, files)) if files.is_empty()),

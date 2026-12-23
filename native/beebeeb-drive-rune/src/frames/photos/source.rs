@@ -197,6 +197,8 @@ pub enum Left {
     Failed,
     /// A change of one of these is still on its way: nothing was sent a second time.
     InFlight,
+    /// It was not done, and asking again changes nothing.
+    ForGood,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was

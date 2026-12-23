@@ -190,7 +190,7 @@ pub(crate) enum ParentFolder {
 }
 
 /// Whether the file at `place` is there with all its bytes.
-fn wholly_here(place: &Path) -> bool {
+pub(super) fn wholly_here(place: &Path) -> bool {
     #[cfg(target_os = "windows")]
     let whole = crate::windows_cf::placeholders::fully_on_disk(place);
     #[cfg(not(target_os = "windows"))]

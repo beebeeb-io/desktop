@@ -49,7 +49,8 @@ pub struct Moving {
 }
 
 impl State {
-    /// Move the selection to Trash, without a question: Undo and Trash both bring it back.
+    /// Move the selection to Trash, without a question: Undo and Trash both bring it back. An item in a folder somebody
+    /// else shared is in its owner's Trash once its delete is sent; Undo brings it back until then.
     /// Like the other actions it answers whether anything is to be drawn: a change, or the message of a failure.
     pub fn trash_selection(&mut self, tx: &mut Tx) -> bool {
         if self.needs_session(tx) {
@@ -250,7 +251,12 @@ impl State {
                     kept.push(row);
                 }
             }
-            // Not put back: still in Trash, and still what Undo is for.
+            // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
+            let out_of_reach = |id: &str| {
+                left.iter()
+                    .any(|item| item.id == id && item.left == Some(ActionError::OutOfReach))
+            };
+            kept.retain(|(_, item)| !out_of_reach(&item.id));
             self.actions.undo.extend(kept);
             // Put back in Beebeeb, but moved from another folder than the one shown now: it is back in its own
             // folder, and nothing is put in this one (review of 2468, L318).
@@ -281,10 +287,16 @@ impl State {
             action,
             why,
             ids: left.iter().map(|outcome| outcome.id.clone()).collect(),
-            // Try again is for what asking again can change: not a protected item.
+            // Try again is for what asking again can change: not a protected item, one that is not sent yet, or one Undo
+            // cannot reach.
             again: left
                 .iter()
-                .filter(|outcome| outcome.left != Some(ActionError::Protected))
+                .filter(|outcome| {
+                    !matches!(
+                        outcome.left,
+                        Some(ActionError::Protected | ActionError::NotSent | ActionError::OutOfReach)
+                    )
+                })
                 .map(|outcome| outcome.id.clone())
                 .collect(),
         });

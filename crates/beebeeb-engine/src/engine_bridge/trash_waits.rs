@@ -1,0 +1,81 @@
+//! 0.9.4 (Windows): a delete in the app of an item in a folder somebody else shared. Its owner's Trash takes it, and only
+//! the owner can put it back from there. So it goes through the queue and waits as a delete in File Explorer does
+//! (`watcher/trash_hold.rs`), and until it is sent, Undo takes it out of the queue again.
+
+use super::trashed_place::wholly_here;
+use super::*;
+use std::collections::HashSet;
+
+impl EngineBridge {
+    /// Queue the trash of `file_id`, due after the wait, and take its entry out of the sync folder. `false`: nothing is
+    /// queued and the item is as it was; the caller sends the delete itself. So for an item whose entry cannot go (a file
+    /// is in use, a folder holds something that is not sent): an entry that stays would take the waiting delete back.
+    pub(crate) fn queue_trash_that_waits(&self, sync_root: &Path, file_id: &str) -> Result<bool, EngineError> {
+        let contract = self.ensure_item_allows_shared_write(file_id, "delete")?;
+        let mut payload = serde_json::json!({ "operation": Op::Trash.as_str(), "base_version_identifier": null });
+        apply_shared_context(&mut payload, contract.as_ref());
+        let mut op = self.finder_operation(
+            OperationKind::TrashFile,
+            Some(file_id.to_string()),
+            None,
+            None,
+            payload,
+            None,
+            None,
+            contract.and_then(|contract| contract.current_object_version_id),
+        )?;
+        op.next_retry_at += crate::watcher::TRASH_WAITS.as_secs() as i64;
+        let _landing = trash_landing();
+        if self.db.has_pending_trash(file_id)? {
+            return Ok(false);
+        }
+        // The rows are `Trashing` in the transaction that queues the trash, as for a delete in the sync folder.
+        let row = crate::state_db::QueuedRow::TrashedWithContents { file_id };
+        if self.db.enqueue_finder_change(&op, row)? == crate::state_db::FinderEnqueue::AcceptsClosed {
+            return Ok(false);
+        }
+        let Some(mut rows) = self.db.rows_of_unsent_trash(file_id)? else {
+            return Ok(true);
+        };
+        // They were not in the Trash until now: what is at their places is theirs.
+        for row in &mut rows {
+            row.was_trashing = false;
+        }
+        remove_pruned_placeholders(&self.db, sync_root, &rows);
+        let entry_of = |row: &crate::state_db::PrunedRow| {
+            EngineBridge::placeholder_path_under(sync_root, row.entry_path())
+                .filter(|place| std::fs::symlink_metadata(place).is_ok())
+        };
+        if !rows.iter().any(|row| row.file_id == file_id && entry_of(row).is_some()) {
+            tracing::info!(items = rows.len(), "a delete in the app of a shared item waits before it is sent");
+            return Ok(true);
+        }
+        let (mut stays, mut here) = (HashSet::new(), HashSet::new());
+        for row in &rows {
+            let Some(place) = entry_of(row).filter(|place| is_items_own(&self.db, place, &row.file_id)) else {
+                continue;
+            };
+            if !row.is_dir && wholly_here(&place) {
+                here.insert(row.file_id.clone());
+            }
+            stays.insert(row.file_id.clone());
+        }
+        let undone = self.db.take_back_app_trash(file_id, &here, &stays)?;
+        if undone {
+            crate::state_db::note_places_freed();
+        }
+        Ok(!undone)
+    }
+}
+
+/// Undo of a delete [`EngineBridge::queue_trash_that_waits`] queued: it leaves the queue unsent, and the item is live
+/// again, a folder with what went with it. The placeholder pass makes their entries. `false`: it was sent, or tried.
+pub(crate) fn take_back_waiting_trash(db: &StateDb, file_id: &str) -> Result<bool, rusqlite::Error> {
+    let _landing = trash_landing();
+    let undone = db.take_back_app_trash(file_id, &HashSet::new(), &HashSet::new())?;
+    if undone {
+        crate::state_db::note_places_freed();
+        tracing::info!("a delete in the app was taken back before it was sent");
+    }
+    Ok(undone)
+}
