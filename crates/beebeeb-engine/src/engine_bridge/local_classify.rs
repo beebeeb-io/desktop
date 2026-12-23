@@ -430,7 +430,16 @@ impl EngineBridge {
                 if let Err(e) = self.db.note_untracked_orphan(rel) {
                     tracing::debug!(error = %e, "classify_local_path: could not record an untracked placeholder");
                 }
-                let gone = matches!(self.db.get_file(&named), Ok(None));
+                // An item in the Trash is gone too, unless a change of it waits (it may be on its way back): its own place
+                // was looked at above, and this entry is somewhere else.
+                let gone = match self.db.get_file(&named) {
+                    Ok(None) => true,
+                    Ok(Some(row)) => {
+                        row.status == FileStatus::Trashing
+                            && self.db.list_operations_for_file(&named).is_ok_and(|waiting| waiting.is_empty())
+                    }
+                    Err(_) => false,
+                };
                 if gone && whole && os_in_sync != Some(true) && matches!(self.db.get_sync_cursor(), Ok(Some(_))) {
                     *not_sent = Some(NotSentHere::NoItem);
                 }
