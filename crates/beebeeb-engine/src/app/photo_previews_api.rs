@@ -175,6 +175,14 @@ fn media_slot(key: &MediaKey) -> MediaSlot {
     slot
 }
 
+/// The server answered, and its answer did not come in whole.
+fn answer_was_cut(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|cause| cause.is_body() || cause.is_decode())
+}
+
 /// One log line for a failed read: which call, the kind and the HTTP status. Never an id or a body.
 pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
     let status = crate::engine_bridge::error_http_status(error).map_or(0_i64, i64::from);
@@ -268,11 +276,11 @@ impl<C: CredentialStores> Engine<C> {
                 let error = anyhow::Error::from(error);
                 log_read_failure("media", &error);
                 // A 401 is the session's news; Offline never reached the server, so there is nothing to damp and the
-                // link may be back at the next ask. Neither is kept (an answered failure is).
-                if matches!(
-                    super::settings_api::kind_of(&error),
-                    AccountCallError::SessionEnded | AccountCallError::Offline
-                ) {
+                // link may be back at the next ask. Neither is kept (an answered failure is, also one that reads as
+                // Offline because its body was cut off: the server made the whole list for it).
+                let kind = super::settings_api::kind_of(&error);
+                if kind == AccountCallError::SessionEnded || (kind == AccountCallError::Offline && !answer_was_cut(&error))
+                {
                     slot.failed = None;
                     return Err(error);
                 }

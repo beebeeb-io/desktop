@@ -303,17 +303,21 @@ async fn the_engines_own_rename_inside_an_own_backup_is_never_put_back() {
 fn live_row(bridge: &EngineBridge, file_id: &str, path: &str, kind: ItemKind) {
     bridge
         .db
-        .upsert_file(&FileEntry {
-            file_id: file_id.into(),
-            path: path.into(),
-            status: FileStatus::Local,
-            size_bytes: if kind == ItemKind::Folder { 0 } else { 4 },
-            modified_at: 0,
-            content_hash: None,
-            remote_updated_at: 0,
-            parent_id: None,
-            item_kind: kind,
-        })
+        .upsert_file_with_contract(
+            &FileEntry {
+                file_id: file_id.into(),
+                path: path.into(),
+                status: FileStatus::Local,
+                size_bytes: if kind == ItemKind::Folder { 0 } else { 4 },
+                modified_at: 0,
+                content_hash: None,
+                remote_updated_at: 0,
+                parent_id: None,
+                item_kind: kind.clone(),
+            },
+            // The row alone does not say that it is a folder.
+            |contract| contract.item_kind = kind.clone(),
+        )
         .unwrap();
 }
 

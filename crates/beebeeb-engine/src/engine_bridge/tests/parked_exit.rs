@@ -180,10 +180,9 @@ fn a_widened_choice_keeps_the_old_guards() {
             "{class}: offered before"
         );
         queue_a_later_change(&bridge);
-        assert!(
-            bridge.db.park_exits(&op_id).unwrap().is_empty(),
-            "{class}: nothing offered behind a later change"
-        );
+        // A change that was refused can still be asked for again: it goes before the later one.
+        let left = if class == "permission_denied" { vec![ParkExit::TryAgain] } else { vec![] };
+        assert_eq!(bridge.db.park_exits(&op_id).unwrap(), left, "{class}: no choice behind a later change");
         let before = ops_in_queue(&bridge);
         let root = dir.path().join("Changes not sent");
         let id = op_id.clone();

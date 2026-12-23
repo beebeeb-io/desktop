@@ -1501,7 +1501,7 @@ mod tests {
         }
         db.0.lock()
             .unwrap()
-            .execute_batch("UPDATE files SET parent_id = 'a' WHERE file_id = 'x'; UPDATE files SET status = 'cloud_only' WHERE item_kind = 'folder';")
+            .execute_batch("UPDATE files SET parent_id = 'a' WHERE file_id = 'x'; UPDATE files SET status = 'cloud_only', item_kind = 'folder' WHERE file_id IN ('a', 'b');")
             .unwrap();
         let create = PendingOperation {
             kind: OperationKind::UploadVersion,
