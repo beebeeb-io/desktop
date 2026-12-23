@@ -356,11 +356,12 @@ fn bring_up_to_date(
             walk = false;
         } else if due.last > 0 {
             go_on(stop)?;
-            if due.full {
-                // A library that comes in takes the room a build does.
+            let backups = BackupsTree::read(db);
+            // A library that comes in takes the room a build does. A folder that is renamed or deleted does not: its
+            // files have their names already, or need none.
+            if due.full && db.count_new_search_names(&due.ids, |path| !backups.is_hidden(path))? >= PAGE / 2 {
                 may_read_every_row(db, None)?;
             }
-            let backups = BackupsTree::read(db);
             let page = SearchPage::Changed {
                 ids: &due.ids,
                 last: due.last,

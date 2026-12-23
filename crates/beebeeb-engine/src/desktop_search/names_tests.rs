@@ -560,6 +560,34 @@ fn a_library_that_comes_in_asks_for_room_as_a_build_does() {
     assert_as_in_memory(&db, "room again");
 }
 
+/// A folder of many files that is renamed or deleted brings no new names: the index follows on a disk that is nearly
+/// full too, and the changes after it are not held up.
+#[test]
+fn a_large_folder_that_is_renamed_or_deleted_asks_for_no_room() {
+    let (dir, db) = open_db();
+    let inside = |folder: &str| -> Vec<(String, String)> {
+        let names = reference_names(1_200).into_iter();
+        names.map(|(id, name)| (id, format!("{folder}/{name}"))).collect()
+    };
+    add(&db, &inside("before"));
+    names::refresh(&db, &|| false).unwrap();
+    let _full = Free::of(25 << 20);
+    add(&db, &inside("after"));
+    assert_eq!(waiting(&dir).len(), 1_200);
+    names::refresh(&db, &|| false).unwrap();
+    assert!(waiting(&dir).is_empty());
+    assert_as_in_memory(&db, "a renamed folder");
+
+    for (id, _) in inside("after") {
+        db.delete_file(&id).unwrap();
+    }
+    add(&db, &[("one".into(), "one more.txt".into())]);
+    names::refresh(&db, &|| false).unwrap();
+    assert!(waiting(&dir).is_empty());
+    assert_eq!(rows(&dir)[0], 1);
+    assert_as_in_memory(&db, "a deleted folder");
+}
+
 /// The numbers are kept through a refresh without reading a bucket; only a name that left with its file takes the
 /// numbers of its buckets along, and the read of those makes them again.
 #[test]
