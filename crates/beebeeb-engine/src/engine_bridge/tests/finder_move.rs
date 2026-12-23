@@ -754,3 +754,81 @@ fn a_save_that_takes_over_a_stopped_first_upload_keeps_its_own_folder() {
     assert_eq!(metadata(&left[0])["parent_changed"], false);
     drop(server.finish());
 }
+
+/// `op_id` is stopped with these words, its contents kept.
+fn stops(bridge: &EngineBridge, op_id: &str) {
+    let claim = being_sent(bridge, op_id);
+    let reason = crate::state_db::ParkReason::StaleBase;
+    assert!(bridge.db.park_claimed(op_id, &claim, reason, now_secs()).unwrap());
+}
+
+/// An edit that also moved its file stops, and the folder the file left is deleted: the move is sent by itself, before the
+/// folder, and the edit stays as it stopped.
+#[cfg(unix)]
+#[test]
+fn the_move_of_a_stopped_edit_is_sent_before_the_folder_it_left_is_deleted() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([172u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    let edit = ops(&bridge, FILE).remove(0);
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    stops(&bridge, &edit.op_id);
+    let stopped = ops(&bridge, FILE).remove(0);
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    let queued = ops(&bridge, FILE);
+    assert_eq!(queued.len(), 2);
+    assert_eq!((&queued[0].kind, queued[0].parent_id.as_deref()), (&OperationKind::MoveFile, Some(OTHER)));
+    assert_eq!(metadata(&queued[0])["vacated_parent_id"], DOCS);
+    assert_eq!(queued[1].op_id, stopped.op_id);
+    assert_eq!(queued[1].attempts, queued[1].max_attempts);
+    assert_eq!(queued[1].last_error, stopped.last_error, "what is said about it");
+    assert_eq!(queued[1].payload_path, stopped.payload_path, "and its contents");
+    assert_eq!(metadata(&queued[1])["parent_changed"], false);
+    assert!(waits(&bridge, &trash), "the move is still to be sent");
+    assert_eq!(ops(&bridge, FILE).len(), 2, "taken out once");
+    lands(&bridge, &queued[0].op_id);
+    assert!(!waits(&bridge, &trash));
+    assert_eq!(place(&bridge, FILE), at("Other/notes.txt", Some(OTHER)));
+    drop(server.finish());
+}
+
+/// The same, and the server refuses that move, also to the top level: the delete does not wait for ever.
+#[cfg(unix)]
+#[test]
+fn a_refused_move_of_a_stopped_edit_does_not_hold_the_trash() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([173u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    stops(&bridge, &ops(&bridge, FILE)[0].op_id);
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    assert!(bridge.db.revert_app_rename(&ops(&bridge, FILE)[0]).unwrap());
+    assert_eq!(place(&bridge, FILE), at("notes.txt", None));
+    assert_eq!(ops(&bridge, FILE)[1].parent_id, None, "the edit goes along");
+    assert!(waits(&bridge, &trash), "first to the top level");
+    bridge.db.revert_app_rename(&ops(&bridge, FILE)[0]).unwrap();
+    assert!(!waits(&bridge, &trash));
+    drop(server.finish());
+}
+
+/// The file was moved on after the edit that stopped: the delete waits for that move, which says where the file goes.
+#[cfg(unix)]
+#[test]
+fn a_later_move_of_a_file_with_a_stopped_edit_goes_first() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([174u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    stops(&bridge, &ops(&bridge, FILE)[0].op_id);
+    move_file(&bridge, FILE, "notes.txt", Some(THIRD));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    let queued = ops(&bridge, FILE);
+    assert_eq!(queued.len(), 2);
+    lands(&bridge, &queued[1].op_id);
+    assert!(!waits(&bridge, &trash));
+    assert_eq!(ops(&bridge, FILE)[0].parent_id.as_deref(), Some(THIRD));
+    drop(server.finish());
+}

@@ -1070,14 +1070,30 @@ fn folder_never_made_conn(conn: &Connection, folder: Option<&str>) -> Result<boo
     )
 }
 
+/// What the trash of a folder does about a move out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveOut {
+    /// The move is still to be sent; the trash waits for it.
+    Waits,
+    /// The queue was changed; the caller commits, and asks again in the next pass.
+    Changed,
+    /// Nothing is left to wait for.
+    Nothing,
+}
+
+impl MoveOut {
+    fn changed_or_waits(changed: bool) -> Self {
+        if changed { Self::Changed } else { Self::Waits }
+    }
+}
+
 /// The trash of a folder waits for the move `op_id` out of it. What can never be sent as it is, is set right, so the
 /// trash does not wait for ever and takes nothing along that the person moved out:
 /// - A move into a folder that is never made goes back, or to the top level.
-/// - A move carried by a save the account refused is sent by itself.
+/// - A move carried by a save the account refused is sent by itself. So is that of a save that `stopped`; the save stays
+///   as it is, with its contents and what is said about it.
 /// - A move of a new file there is no room for is no change for the server: the first upload goes where the file is.
-///
-/// `false`: nothing to set right, the move is still to be sent.
-pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
+pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, stopped: bool, now: i64) -> Result<MoveOut> {
     let found: Option<(bool, bool)> = conn
         .query_row(
             "SELECT claim_id IS NOT NULL, paused_reason IS NOT NULL FROM operation_queue WHERE op_id = ?1",
@@ -1087,39 +1103,131 @@ pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) ->
         .optional()?;
     // Gone: the one before it was set right, and this one with it.
     let Some((being_sent, paused)) = found else {
-        return Ok(false);
+        return Ok(MoveOut::Nothing);
     };
     let op = queued_conn(conn, op_id)?;
+    let Some(file_id) = op.file_id.as_deref() else {
+        return Ok(MoveOut::Waits);
+    };
     let is_move = op.kind == OperationKind::MoveFile;
+    if stopped && let Some(first) = before_the_move_of_a_stopped_save_conn(conn, &op, file_id, now)? {
+        return Ok(first);
+    }
     // Not where entries are on disk: the move waits there until its folder can be made (`HELD_FOLDER_CTE`), and the
     // window names the folder it waits for.
     if cfg!(any(target_os = "macos", test)) && !being_sent && folder_never_made_conn(conn, op.parent_id.as_deref())? {
-        return match is_move {
+        if is_move {
             // `false` when the row has its place already; the op ended or changed all the same.
-            true => put_back_refused_rename_conn(conn, &op, false).map(|_| true),
-            false if put_back_move_of_save_conn(conn, &op)? => Ok(true),
-            false => conn
-                .execute(
-                    &format!("UPDATE operation_queue SET metadata_json = {WITHOUT_ITS_MOVE_SQL} WHERE op_id = ?1 AND {CARRIES_MOVE_SQL}"),
-                    params![op_id],
-                )
-                .map(|changed| changed == 1),
-        };
-    }
-    match op.file_id.as_deref() {
-        // As in `unblock_move_of_new_file_conn`: a new file's first upload is not pointed at a folder in the Trash.
-        Some(file_id)
-            if !is_move
-                && cfg!(any(target_os = "macos", test))
-                && refused_save_conn(conn, file_id)?.is_some_and(|save| save.create)
-                && gone_or_in_trash_conn(conn, op.parent_id.as_deref())? =>
-        {
-            put_back_move_of_save_conn(conn, &op)
+            put_back_refused_rename_conn(conn, &op, false)?;
+            return Ok(MoveOut::Changed);
         }
-        Some(file_id) if !is_move => send_carried_move_conn(conn, file_id, now),
-        Some(file_id) if !being_sent && !paused => unblock_move_of_new_file_conn(conn, &op, file_id, now),
-        _ => Ok(false),
+        if put_back_move_of_save_conn(conn, &op)? {
+            return Ok(MoveOut::Changed);
+        }
+        let changed = conn.execute(
+            &format!("UPDATE operation_queue SET metadata_json = {WITHOUT_ITS_MOVE_SQL} WHERE op_id = ?1 AND {CARRIES_MOVE_SQL}"),
+            params![op_id],
+        )?;
+        return Ok(MoveOut::changed_or_waits(changed == 1));
     }
+    if stopped {
+        return send_move_of_stopped_save_conn(conn, &op, file_id, now);
+    }
+    if is_move {
+        return Ok(MoveOut::changed_or_waits(
+            !being_sent && !paused && unblock_move_of_new_file_conn(conn, &op, file_id, now)?,
+        ));
+    }
+    // As in `unblock_move_of_new_file_conn`: a new file's first upload is not pointed at a folder in the Trash.
+    let changed = if cfg!(any(target_os = "macos", test))
+        && refused_save_conn(conn, file_id)?.is_some_and(|save| save.create)
+        && gone_or_in_trash_conn(conn, op.parent_id.as_deref())?
+    {
+        put_back_move_of_save_conn(conn, &op)?
+    } else {
+        send_carried_move_conn(conn, file_id, now)?
+    };
+    Ok(MoveOut::changed_or_waits(changed))
+}
+
+/// What comes before the move of the stopped save `op`: another change of the file that is still to be sent, which takes
+/// the file on from there. `None`: nothing does. `Nothing`: there is no move left to send.
+fn before_the_move_of_a_stopped_save_conn(
+    conn: &Connection,
+    op: &PendingOperation,
+    file_id: &str,
+    now: i64,
+) -> Result<Option<MoveOut>> {
+    // The one before it was set right, and this one with it; or the server never had the file.
+    let nothing_to_move: bool = conn.query_row(
+        &format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM operation_queue
+                      WHERE op_id = ?1 AND {CARRIES_MOVE_SQL}
+                        AND json_extract(metadata_json, '$.vacated_parent_id') IS NOT NULLIF(parent_id, ''))
+                 OR EXISTS(SELECT 1 FROM operation_queue AS o WHERE o.file_id = ?2 AND {CREATE_OP_SQL})"
+        ),
+        params![op.op_id, file_id],
+        |row| row.get(0),
+    )?;
+    if nothing_to_move {
+        return Ok(Some(MoveOut::Nothing));
+    }
+    let other: Option<(String, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT op_id, kind = 'move_file' FROM operation_queue
+              WHERE file_id = ?1 AND attempts < max_attempts
+                AND COALESCE(paused_reason, '') NOT IN ('permission', 'key_replaced')
+                AND (kind = 'move_file'
+                     OR (write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file') AND {CARRIES_MOVE_SQL}))
+              ORDER BY kind = 'move_file' DESC, rowid LIMIT 1"
+        ))?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match other {
+        None => Ok(None),
+        // Sent, or put back when it is refused.
+        Some((_, true)) => Ok(Some(MoveOut::Waits)),
+        // A later save that repeats the move or took the file on. It can wait for space itself.
+        Some((save, false)) => unblock_move_out_conn(conn, &save, false, now).map(Some),
+    }
+}
+
+/// The stopped save `op` took its file out of a folder whose trash is next: the move is sent by itself, to where the last
+/// save took the file, and the saves only have their contents left. Refused, it goes as any other move.
+fn send_move_of_stopped_save_conn(
+    conn: &Connection,
+    op: &PendingOperation,
+    file_id: &str,
+    now: i64,
+) -> Result<MoveOut> {
+    let carrying: Vec<String> = conn
+        .prepare_cached(&format!(
+            "SELECT op_id FROM operation_queue WHERE {SAVES_OF_FILE_SQL} AND {CARRIES_MOVE_SQL} {DUE_ORDER_SQL}"
+        ))?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    let Some(last) = carrying.last() else {
+        return Ok(MoveOut::Nothing);
+    };
+    let read = |op: &PendingOperation| -> serde_json::Value {
+        op.metadata_json.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default()
+    };
+    let (said, last_op) = (read(op), queued_conn(conn, last)?);
+    let (left, to) = (said["vacated_parent_id"].as_str(), last_op.parent_id.as_deref().filter(|id| !id.is_empty()));
+    let row: Option<(String, Option<String>)> = conn
+        .prepare_cached("SELECT path, NULLIF(parent_id, '') FROM files WHERE file_id = ?1")?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    // Put back in there since, or taken somewhere else by a change the server has: not this move's to say.
+    let Some((path, _)) = row.filter(|(_, parent)| parent.as_deref() == to && left != to) else {
+        return Ok(MoveOut::Nothing);
+    };
+    let place = queue_place_conn(conn, last)?;
+    let leaf = renames_start_in_conn(conn, file_id, to, place)?.unwrap_or_else(|| leaf_of(&path).to_string());
+    send_move_first_conn(conn, file_id, (left, to), &leaf, &read(&last_op), now)?;
+    // That last save included.
+    saves_go_to_conn(conn, file_id, to, (place.0, place.1 + 1))?;
+    Ok(MoveOut::Changed)
 }
 
 /// [`unblock_move_out_conn`] for the move `op` of a file whose first upload the account refused: that upload names the

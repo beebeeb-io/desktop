@@ -1,5 +1,6 @@
 //! The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`).
 
+use super::local_moves::MoveOut;
 use super::*;
 
 impl StateDb {
@@ -564,18 +565,23 @@ impl StateDb {
         // Audit M5: only a folder has something moved out of it. Read in the transaction that claims, so no send lane
         // passes a move that is queued or being sent.
         if op.kind == OperationKind::TrashFile {
-            let before: Vec<String> = tx
+            let before: Vec<(String, bool)> = tx
                 .prepare_cached(&moves_before_trash_sql())?
-                .query_map(params![op_id], |row| row.get(0))?
+                .query_map(params![op_id], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<_>>()?;
-            if !before.is_empty() {
-                let mut changed = false;
-                for move_out in &before {
-                    changed |= unblock_move_out_conn(&tx, move_out, now)?;
+            let (mut waits, mut changed) = (false, false);
+            for (move_out, stopped) in &before {
+                match unblock_move_out_conn(&tx, move_out, *stopped, now)? {
+                    MoveOut::Waits => waits = true,
+                    MoveOut::Changed => changed = true,
+                    MoveOut::Nothing => {}
                 }
-                if changed {
-                    tx.commit()?;
-                }
+            }
+            if changed {
+                tx.commit()?;
+                return Ok(ClaimOutcome::Wait);
+            }
+            if waits {
                 return Ok(ClaimOutcome::Wait);
             }
         }
