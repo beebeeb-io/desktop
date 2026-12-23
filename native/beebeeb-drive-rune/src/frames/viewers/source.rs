@@ -782,6 +782,11 @@ pub trait ViewerSource {
     fn knows_offline(&self) -> bool {
         true
     }
+    /// Whether the account may delete the open file. `false`: no Move to Trash is drawn (what somebody shared itself is
+    /// its owner's to delete).
+    fn can_trash(&self) -> bool {
+        true
+    }
     /// What a change handed over by `set_offline` (when [`ViewerSource::answers_later`]), `save` or `resolve`
     /// became. `None`: nothing new.
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {

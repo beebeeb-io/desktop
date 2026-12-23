@@ -42,6 +42,7 @@ impl EngineBridge {
             renamed_here: Default::default(),
             without_entry: Default::default(),
             gone_from_old_place: Default::default(),
+            left_behind: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
@@ -581,6 +582,17 @@ impl EngineBridge {
                     log_parked(&op.op_id, op.file_id.as_deref(), reason);
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
+                }
+                // The delete of a shared item was refused for good: it is dropped, and the item is here again.
+                Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
+                    if !self.db.drop_refused_trash(&op, &claimed.claim_id)? {
+                        log_queue_state_moved(&op.op_id, "shared_trash");
+                        continue;
+                    }
+                    // Its entry is made by the next tick's placeholder pass, one for all of them.
+                    crate::state_db::note_places_freed();
+                    tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }
                 // A stale base never becomes valid again: the server's version only grows
                 // (spec §8.4). A File Provider write parks at once, and so does every other

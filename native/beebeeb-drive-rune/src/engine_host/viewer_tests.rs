@@ -147,6 +147,7 @@ impl Fake {
                     version: 3,
                     kept: false,
                     can_write: true,
+                    can_trash: true,
                     own: false,
                 }),
                 kept_calls: Vec::new(),

@@ -322,9 +322,10 @@ impl<C: CredentialStores> Engine<C> {
             self.acct
                 .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
         }
-        self.publish();
-        // The lock shows first; then the Office host seals what was typed since its last snapshot, in the background.
+        // The host begins to seal what was typed since its last draft, in the background; then the window is told. In
+        // that order, or the window could close a document before its seal was asked for.
         self.office_after_screen_lock(open);
+        self.publish();
         Ok(())
     }
 

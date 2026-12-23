@@ -172,8 +172,8 @@ pub fn version_words() -> String {
     }
 }
 
-/// The release channel this build was cut on (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow): `stable`, `beta`
-/// or `alpha`; `none` for a build nobody cut on a channel (a test build).
+/// The release channel this build names (`BEEBEEB_RELEASE_CHANNEL`): the one a new install of it follows. On Windows
+/// that is not where it is published. `stable`, `beta` or `alpha`; `none` for a build that names none (a test build).
 pub fn channel_words() -> &'static str {
     match option_env!("BEEBEEB_RELEASE_CHANNEL").map(str::trim) {
         Some("stable") => "stable",

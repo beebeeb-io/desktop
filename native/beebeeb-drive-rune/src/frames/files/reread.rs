@@ -68,6 +68,20 @@ impl State {
         }
     }
 
+    /// What the window holds of the folder shown when its read failed (`read`: what the reader gave): the same folder
+    /// with no rows, so Try again and the next check read THAT folder and not the top of Files. Data that is not this
+    /// account's leaves nothing, no name of a folder either.
+    pub(super) fn unread_listing(&self, read: Listing, error: SourceError) -> Listing {
+        if error == SourceError::NotThisAccounts {
+            return read;
+        }
+        Listing {
+            folder: self.listing.folder.clone(),
+            path: self.listing.path.clone(),
+            items: Vec::new(),
+        }
+    }
+
     /// A read that failed: a list with rows keeps them when the data could not be read for a moment (the next check
     /// reads again); a folder that is gone, or data that is not this account's, shows what navigation shows, and
     /// nothing of the rows stays.
@@ -76,7 +90,7 @@ impl State {
             if error == SourceError::Unreadable && self.list_error.is_none() && !self.listing.items.is_empty() {
                 return None;
             }
-            self.listing = read;
+            self.listing = self.unread_listing(read, error);
             self.list_error = Some(error);
             self.selected = None;
             self.actions.selection.clear();

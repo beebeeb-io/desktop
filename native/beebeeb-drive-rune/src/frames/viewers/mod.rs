@@ -388,6 +388,11 @@ impl Ui {
         self.source.knows_offline()
     }
 
+    /// Whether Move to Trash is offered for the open file (`ViewerSource::can_trash`).
+    pub(crate) fn can_trash(&self) -> bool {
+        self.source.can_trash()
+    }
+
     /// A link in a note: to the web in the browser, else a file in Drive.
     pub fn follow_link(&mut self, dest: &str) {
         self.intent(if markdown::is_web(dest) {
@@ -690,13 +695,15 @@ impl Ui {
         true
     }
 
-    /// Put a question over the edit: the keyboard is the dialog's until it is answered.
+    /// Put a question over the edit: the keyboard is the dialog's until it is answered. The question a refused save
+    /// brings opens by itself, while the person types: the keyboard is on no button of it, so the next Enter or Space
+    /// of the text answers nothing.
     fn ask(&mut self, dialog: Dialog) {
         if let Some(editor) = self.editor.as_mut() {
             editor.edit.focused = false;
         }
+        self.focus = matches!(dialog, Dialog::Unsaved).then_some("dlg-btn-0");
         self.dialog = Some(dialog);
-        self.focus = Some("dlg-btn-0");
     }
 
     /// The engine's progress since the last call. `true`: the view must run again.

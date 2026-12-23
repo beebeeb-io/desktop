@@ -472,6 +472,17 @@ impl AppMachine {
         &self.current
     }
 
+    /// The folder the route names, taken out of it: the Files window opens it (`host::open_the_routes_folder`) and
+    /// keeps its own history of folders from there on, so the route names the section alone again.
+    pub(super) fn take_folder(&mut self) -> Option<ItemId> {
+        let folder = self.current.folder.take()?;
+        // Asked for from Files itself: no step back to the place it already is.
+        if self.back.last() == Some(&self.current) {
+            self.back.pop();
+        }
+        Some(folder)
+    }
+
     /// The dialog in front, if the gate is open. The first run has one: the refusal modal (see `apply`).
     pub fn dialog(&self) -> Option<&Dialog> {
         match self.gate {

@@ -4,7 +4,7 @@
 //! is `FRAMES.md`.
 
 pub mod actions;
-mod actions_items;
+pub(crate) mod actions_items;
 mod actions_links;
 mod actions_new;
 pub mod actions_sort;

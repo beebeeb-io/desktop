@@ -52,7 +52,8 @@ pub fn open(s: &mut State, id: &str) {
         return;
     }
     super::reset::close_dialogs(s);
-    s.open_folder(Some(id.to_string()));
+    let name = s.actions.source.pinned().into_iter().find(|pin| pin.id == id).map(|pin| pin.name);
+    s.open_folder_elsewhere(id.to_string(), name);
 }
 
 /// The window got focus: the account's pins are read again.

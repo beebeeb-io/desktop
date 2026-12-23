@@ -1306,29 +1306,18 @@ fn first_channel(config: &DesktopConfig, built: ReleaseChannel) -> ReleaseChanne
 /// `true` when the file now holds it.
 #[cfg(any(windows, test))]
 pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChannel>) -> bool {
-    let Some(built) = built else { return false };
-    DesktopConfig::update_at(path, |config| {
-        if config.installed_release_channel.is_some() {
-            return (false, ());
-        }
-        config.release_channel = first_channel(config, built);
-        config.installed_release_channel = Some(built);
-        (true, ())
-    })
-    .is_ok()
+    built.is_some() && DesktopConfig::update_at(path, |config| (follow_build(config, built), ())).is_ok()
 }
 
-/// The first start of a Mac install: it follows the channel its build was cut on, and that is written down as the
-/// installed channel. 0.9.2 kept a choice without one, so an alpha or beta in the file is the person's and stays.
-/// Stable there is also what a file nobody chose in says, and is taken for that. `true` when `config` changed.
-#[cfg(any(target_os = "macos", test))]
+/// The first start of an install, on both systems: it follows the build's channel, and that is written down as the
+/// installed channel. An alpha or beta already in the file is the person's and stays ([`first_channel`]; a Mac's 0.9.2
+/// kept a choice without an installed channel, as 0.8.x did). `true` when `config` changed.
+#[cfg(any(windows, target_os = "macos", test))]
 fn follow_build(config: &mut DesktopConfig, built: Option<ReleaseChannel>) -> bool {
     let Some(built) = built.filter(|_| config.installed_release_channel.is_none()) else {
         return false;
     };
-    if config.release_channel == ReleaseChannel::Stable {
-        config.release_channel = built;
-    }
+    config.release_channel = first_channel(config, built);
     config.installed_release_channel = Some(built);
     true
 }

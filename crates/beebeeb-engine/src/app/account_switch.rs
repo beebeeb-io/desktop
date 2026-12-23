@@ -487,10 +487,10 @@ impl<C: CredentialStores> Engine<C> {
             })?;
             self.record_kept_folder(&kept_in)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
-            if !every_copy_holds_the_same(&sources, &copies) {
+            let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 return Err(DiscardRefused::Changed);
-            }
-            take_out(&sync_root, &sources, &left.folders)?;
+            };
+            take_out(&sync_root, &originals, &left.folders)?;
             Ok((kept_in, copies.len()))
         });
         // RC3-1: the host's own line hides the reason; this one names it (a fixed word, never a name).
@@ -505,7 +505,8 @@ impl<C: CredentialStores> Engine<C> {
 
     /// dc-RC-b, "Keep them aside": see the module. Every file of the previous account that keeps the switch out moves
     /// into a new folder beside the sync folder, then the start runs. `Err`: nothing left the sync folder, except
-    /// after `KeepFailed` from a removal the OS refused midway (every file is then in the new folder, some in both).
+    /// after `KeepFailed` from a removal that stopped midway, refused by the OS or at a file saved in that moment (every
+    /// file is then in the new folder, some in both).
     pub fn keep_aside_and_switch(&self, sync_root: PathBuf) -> Result<DiscardDone, DiscardRefused> {
         if !discard_offered_on_this_os() {
             return Err(DiscardRefused::Unsupported);
@@ -547,12 +548,12 @@ impl<C: CredentialStores> Engine<C> {
                 DiscardRefused::KeepFailed
             })?;
             let sources: Vec<PathBuf> = left.files.iter().map(|path| item_at(&sync_root, path)).collect();
-            if !every_copy_holds_the_same(&sources, &copies) {
+            let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 // The new folder holds copies only, made by this call: every original is still in the sync folder.
                 let _ = std::fs::remove_dir_all(&aside);
                 return Err(DiscardRefused::Changed);
-            }
-            take_out(&sync_root, &sources, &left.folders)?;
+            };
+            take_out(&sync_root, &originals, &left.folders)?;
             Ok((aside, copies.len()))
         });
         let (kept_in, kept) = kept.inspect_err(|why| {
@@ -818,19 +819,46 @@ fn its_changes(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Resul
     Ok(Some(changes))
 }
 
-/// Whether every source and its copy hold the same bytes now.
-fn every_copy_holds_the_same(sources: &[PathBuf], copies: &[PathBuf]) -> bool {
-    sources.len() == copies.len()
-        && sources.iter().zip(copies).all(|(source, copy)| same_bytes(source, copy).unwrap_or(false))
+/// An original as it was when it was compared with its copy: its size and last write tell a save made since.
+type Original<'a> = (&'a Path, (u64, std::time::SystemTime));
+
+fn size_and_last_write(path: &Path) -> std::io::Result<(u64, std::time::SystemTime)> {
+    let file = path.symlink_metadata()?;
+    Ok((file.len(), file.modified()?))
+}
+
+/// The originals, when every one of them and its copy hold the same bytes. Comparing many or large files takes a while,
+/// so all are looked at once more at the end: `None` also when one of them was saved meanwhile.
+fn every_copy_holds_the_same<'a>(sources: &'a [PathBuf], copies: &[PathBuf]) -> Option<Vec<Original<'a>>> {
+    if sources.len() != copies.len() {
+        return None;
+    }
+    let mut originals = Vec::with_capacity(sources.len());
+    for (source, copy) in sources.iter().zip(copies) {
+        let before = size_and_last_write(source).ok()?;
+        if !same_bytes(source, copy).unwrap_or(false) {
+            return None;
+        }
+        originals.push((source.as_path(), before));
+    }
+    let unchanged = |(source, before): &Original| size_and_last_write(source).is_ok_and(|now| now == *before);
+    originals.iter().all(unchanged).then_some(originals)
 }
 
 /// Each original out of the sync folder (its copy was proven first), then each folder no row names that this
-/// emptied, the deepest first: `remove_dir` takes only an empty one, so a folder still holding anything stays.
-fn take_out(sync_root: &Path, sources: &[PathBuf], folders: &[String]) -> Result<(), DiscardRefused> {
-    for source in sources {
+/// emptied, the deepest first: `remove_dir` takes only an empty one, so a folder still holding anything stays. Right
+/// before it goes each original is looked at again: one saved since stays, with every one after it.
+fn take_out(sync_root: &Path, originals: &[Original], folders: &[String]) -> Result<(), DiscardRefused> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    for (source, before) in originals {
+        match size_and_last_write(source) {
+            Ok(now) if now == *before => (),
+            Err(e) if gone(&e) => continue,
+            _ => return Err(DiscardRefused::KeepFailed),
+        }
         match std::fs::remove_file(source) {
             Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) if gone(&e) => (),
             Err(_) => return Err(DiscardRefused::KeepFailed),
         }
     }

@@ -311,6 +311,11 @@ pub trait FilesSource: Send + 'static {
     /// May things be added to the folder with this id (`None`: the root)? Not to Backups, a service
     /// folder, Trash or Shared with me (DW-0414, DW-0481).
     fn can_add(&self, folder: Option<&str>) -> bool;
+    /// Is the folder with this id someone else's, shared to be looked at only? What is in it opens and can be kept on
+    /// this PC; it is not renamed, moved, duplicated or deleted. Default: no such folder.
+    fn read_only(&self, _folder: Option<&str>) -> bool {
+        false
+    }
     /// The sort this folder was left with (DW-0404: "Each folder remembers its own sort").
     fn sort_of(&self, folder: Option<&str>) -> Option<super::Sort>;
     fn set_sort(&mut self, folder: Option<&str>, sort: super::Sort);

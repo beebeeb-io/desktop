@@ -11,7 +11,9 @@
 //!    carries this row's file id. A kept file is unpinned for the dehydrate (Windows refuses a pinned one), pinned
 //!    again after it, and fetched again by the pass: a fetch never fills it over the older bytes.
 //! 3. `CfDehydratePlaceholder` WITHOUT marking it in sync first: a placeholder that is not in sync holds a write
-//!    (a change) and the dehydrate refuses it (`0x80070179`), so a change is never emptied.
+//!    (a change) and the dehydrate refuses it (`0x80070179`), so a change is never emptied. The one exception is a
+//!    file that only the engine marked (`fill_guard::marked_by_the_engine`, asked under this handle, so nobody writes
+//!    after the answer): it is marked in sync first, and not in sync again when it was not emptied.
 //! 4. Nothing on disk, checked through the handle; the current size and time, marked in sync.
 //! 5. The row, a compare-and-set on the sequence of step 1 (`StateDb::record_stale_ranges_wiped`).
 
@@ -97,16 +99,18 @@ pub fn wipe(db: &StateDb, stale: &StaleRanges, path: &Path) -> Wiped {
     if super::placeholders::held_fully_on_disk(&file) {
         return Wiped::Later("whole");
     }
+    let marked = super::fill_guard::marked_by_the_engine(db, &file, &stale.file_id);
     let handle = HANDLE(file.as_raw_handle());
     // SAFETY: `handle` is `file`'s, open for the whole call.
-    let (outcome, pin_lost) = unsafe { wipe_under(db, stale, handle, seq_before) };
+    let (outcome, pin_lost) = unsafe { wipe_under(db, stale, handle, seq_before, marked) };
     drop(file);
     // A pin the handle could not put back: by path, else recorded for the sweep to retry (`cf_pin_restore`).
     keep_lost_pin(db, &stale.file_id, pin_lost.filter(|pin| !set_pin_by_path(path, *pin)));
     outcome
 }
 
-/// Steps 1 (again) to 5 under `handle`, and the pin that could not be put back through it.
+/// Steps 1 (again) to 5 under `handle`, and the pin that could not be put back through it. `marked`: only the engine
+/// marked the placeholder not in sync.
 ///
 /// SAFETY: `handle` must be open (exclusively) for the whole call.
 unsafe fn wipe_under(
@@ -114,6 +118,7 @@ unsafe fn wipe_under(
     stale: &StaleRanges,
     handle: HANDLE,
     seq_before: i64,
+    marked: bool,
 ) -> (Wiped, Option<CF_PIN_STATE>) {
     if crate::engine_bridge::content_seq_for_wipe(db, &stale.file_id) != Some(seq_before) {
         return (Wiped::Later("fetch_since"), None);
@@ -132,7 +137,7 @@ unsafe fn wipe_under(
         return (Wiped::Later("pinned"), None);
     }
     // SAFETY: `handle` is open.
-    let emptied = unsafe { empty_under(db, stale, handle, seq_before, kept) };
+    let emptied = unsafe { empty_under(db, stale, handle, seq_before, kept, marked) };
     // SAFETY: `handle` is open.
     let pin_lost = (kept && !unsafe { set_pin(handle, CF_PIN_STATE_PINNED) }).then_some(CF_PIN_STATE_PINNED);
     (emptied, pin_lost)
@@ -141,14 +146,32 @@ unsafe fn wipe_under(
 /// Steps 3 to 5, on a placeholder that is not pinned.
 ///
 /// SAFETY: as [`wipe_under`].
-unsafe fn empty_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_before: i64, kept: bool) -> Wiped {
+unsafe fn empty_under(
+    db: &StateDb,
+    stale: &StaleRanges,
+    handle: HANDLE,
+    seq_before: i64,
+    kept: bool,
+    marked: bool,
+) -> Wiped {
+    // SAFETY: `handle` is open.
+    let set_in_sync = |state| unsafe { CfSetInSyncState(handle, state, CF_SET_IN_SYNC_FLAG_NONE, None) };
+    if marked && set_in_sync(CF_IN_SYNC_STATE_IN_SYNC).is_err() {
+        return Wiped::Later("in_sync");
+    }
+    let not_emptied = |why| {
+        if marked && set_in_sync(CF_IN_SYNC_STATE_NOT_IN_SYNC).is_err() {
+            tracing::warn!(file_id = %stale.file_id, "stale ranges: not emptied, and the mark could not be put back; next tick retries");
+        }
+        Wiped::Later(why)
+    };
     // SAFETY: `handle` is open; offset 0, length -1 is the whole file. Not in sync (a write): refused, kept.
     if unsafe { CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }.is_err() {
-        return Wiped::Later("dehydrate");
+        return not_emptied("dehydrate");
     }
     match standard_info(handle) {
         Some((_, 0)) => {}
-        _ => return Wiped::Later("still_on_disk"),
+        _ => return not_emptied("still_on_disk"),
     }
     // The bytes are gone: a failure here leaves the older length, which the first fetch corrects (a failed fetch,
     // then a resize), so it is logged, not undone.

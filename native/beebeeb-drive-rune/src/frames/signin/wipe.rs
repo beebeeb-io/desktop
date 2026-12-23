@@ -17,7 +17,8 @@ pub fn on_window_closed(s: &mut State) {
 impl Ui {
     /// The window went to the notification area.
     ///
-    /// - Every secret field is wiped: the password, its confirmation, both codes and the twelve words. The email stays.
+    /// - Every secret field is wiped: the password, its confirmation, both codes and the twelve words. The email stays in
+    ///   the sign-in form; sign-up does not start with it.
     /// - The code after a proven password, and recovery's new password (the words were verified: the engine holds the
     ///   key they derived and the server's recovery token), are left as Back leaves them, so the engine forgets them.
     ///   Under a lock that is Back's own path too: from the code to the lock's password.
@@ -39,6 +40,7 @@ impl Ui {
         ) {
             self.open_sign_in();
         }
+        self.remember_email();
         self.password.clear();
         self.confirm.clear();
         self.code.clear();
