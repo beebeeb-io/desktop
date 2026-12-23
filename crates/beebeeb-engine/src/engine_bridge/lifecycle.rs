@@ -471,7 +471,11 @@ impl EngineBridge {
             self.seam("claim:before_tx");
             let claimed = match self.db.claim_operation(&op.op_id, now)? {
                 // Waiting for an earlier content op of its file is not an attempt.
-                ClaimOutcome::Gone | ClaimOutcome::Wait => continue,
+                ClaimOutcome::Gone => continue,
+                ClaimOutcome::Wait => {
+                    self.trash_goes_without_a_key(&op, sync_root)?;
+                    continue;
+                }
                 ClaimOutcome::Dropped(released) => {
                     self.unlink_released(&released);
                     continue;
@@ -836,6 +840,19 @@ impl EngineBridge {
         }
 
         Ok(outcome)
+    }
+
+    /// `op` waits. A trash that waits only for a rename of its item that waits for the item's key goes at the next step,
+    /// without that rename ([`StateDb::drop_renames_without_key`]).
+    fn trash_goes_without_a_key(&self, op: &PendingOperation, sync_root: &Path) -> Result<(), EngineError> {
+        if op.kind != OperationKind::TrashFile {
+            return Ok(());
+        }
+        let free = |rel: &str| super::release_refused::nothing_is_at(sync_root, rel);
+        if self.db.drop_renames_without_key(&op.op_id, &free)? > 0 {
+            tracing::info!(op_id = %op.op_id, "a delete does not wait for a rename that waits for the key of its item");
+        }
+        Ok(())
     }
 
     /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.

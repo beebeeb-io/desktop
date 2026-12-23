@@ -32,6 +32,15 @@ pub(super) fn queued_name_opens(master_key: &[u8; 32], op: &PendingOperation) ->
     (!shared).then(|| name_opens(master_key, file_id, sealed))
 }
 
+/// Whether nothing is at `rel` in the sync folder. A place that cannot be read, or a sync folder that is not there, says
+/// nothing.
+pub(super) fn nothing_is_at(sync_root: &Path, rel: &str) -> bool {
+    sync_root.is_dir()
+        && crate::stored_path::path_under(sync_root, rel).is_some_and(|place| {
+            std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
 impl EngineBridge {
     /// Release what an older version stopped. `Some(how many)` the one time it runs to its end; a start that was cut
     /// goes on with what is left. A change queued under a vault key that was replaced since is held as every other
@@ -76,13 +85,7 @@ impl EngineBridge {
     /// where it was. The placeholder pass of this start makes the entries of what came back.
     pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
-        let folder_is_here = cfg!(any(target_os = "windows", test)) && sync_root.is_dir();
-        let gone = |rel: &str| {
-            folder_is_here
-                && crate::stored_path::path_under(sync_root, rel).is_some_and(|place| {
-                    std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                })
-        };
+        let gone = |rel: &str| cfg!(any(target_os = "windows", test)) && nothing_is_at(sync_root, rel);
         let mut done: Option<RefusedShared> = None;
         while !self.is_stopping()
             && let Some(more) = self.db.release_refused_shared_changes(BATCH, now, &gone)?

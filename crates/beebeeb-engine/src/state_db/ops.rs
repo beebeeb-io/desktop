@@ -339,6 +339,60 @@ impl StateDb {
         let rows = stmt.query_map(params![file_id], pending_operation_from_row)?;
         rows.collect()
     }
+    /// The item of the waiting trash `op_id` goes to the Trash, so its renames and moves that wait for the item's key, which
+    /// a trash does not need, have nothing left to do: they leave the queue, and the trash goes at the next step. Not
+    /// while a new file is, or is to come, at a place they took the item from (`free`: nothing is there): that is a save
+    /// whose steps go together. Nor while the item's own create waits. Returns how many.
+    pub fn drop_renames_without_key(&self, op_id: &str, free: &dyn Fn(&str) -> bool) -> Result<usize> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let item: Option<String> = tx
+            .query_row(
+                "SELECT file_id FROM operation_queue
+                 WHERE op_id = ?1 AND kind = 'trash_file' AND claim_id IS NULL AND paused_reason IS NULL
+                   AND file_id IS NOT NULL",
+                params![op_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(item) = item else {
+            return Ok(0);
+        };
+        let waiting: Vec<(String, Option<String>)> = tx
+            .prepare(&format!(
+                "SELECT op_id, TRIM(json_extract(metadata_json, '$.vacated_path'), '/') FROM operation_queue
+                 WHERE file_id = ?1 AND last_error = '{WAITS_FOR_ITEM_KEY}' AND {PENDING_LOCAL_RENAME_SQL}"
+            ))?
+            .query_map(params![item], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_>>()?;
+        if waiting.is_empty() {
+            return Ok(0);
+        }
+        const CREATES_FILE: &str = "kind IN ('upload_version', 'upload_file')
+             AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operation') END = 'create_file'";
+        for (_, vacated) in &waiting {
+            let taken: bool = match vacated.as_deref() {
+                Some(vacated) if free(vacated) => tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM operation_queue
+                                        WHERE (file_id = ?1 AND (kind = 'create_folder' OR ({CREATES_FILE})))
+                                           OR ({CREATES_FILE} AND TRIM(target_path, '/') = ?2 COLLATE NOCASE))"
+                    ),
+                    params![item, vacated],
+                    |row| row.get(0),
+                )?,
+                _ => true,
+            };
+            if taken {
+                return Ok(0);
+            }
+        }
+        for (rename, _) in &waiting {
+            tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![rename])?;
+        }
+        tx.commit()?;
+        Ok(waiting.len())
+    }
     /// S3: re-read the op, enforce the file's content order, and claim it, in one
     /// transaction. Replaces `get_operation` + the earlier-upload check the runner
     /// made in two separate calls. A Finder write also waits while its base is
