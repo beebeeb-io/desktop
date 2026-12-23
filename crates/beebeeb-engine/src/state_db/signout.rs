@@ -190,12 +190,13 @@ impl StateDb {
     /// dc-005: what a sign-out holds, counted apart: uploads waiting (queue rows and unsynced files) and sealed
     /// staged copies no queue row names (kept encrypted, opened again after sign-in). Office recovery copies live
     /// on disk, not here; the host adds them.
+    /// An item in the account's Trash waits for nothing: a move to the Trash that was not sent is in the queue.
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn windows_signout_counts(&self) -> Result<SignoutCounts> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let waiting: i64 = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM operation_queue)
-                  + (SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error', 'trashing'))",
+                  + (SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error'))",
             [],
             |r| r.get(0),
         )?;
@@ -211,12 +212,13 @@ impl StateDb {
             sealed_copies: u64::try_from(sealed).unwrap_or(0),
         })
     }
+    /// No queued change, and no file with work of its own (an item in the Trash has none, see above).
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn windows_signout_preflight(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let pending: i64 = conn.query_row("SELECT COUNT(*) FROM operation_queue", [], |r| r.get(0))?;
         let dirty: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error', 'trashing')",
+            "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error')",
             [],
             |r| r.get(0),
         )?;

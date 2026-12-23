@@ -8,6 +8,8 @@ impl StateDb {
     /// at another path with unknown bytes (sign-out's D11 rule: never deleted unasked), or a file in a state that is
     /// not at rest. Any of it keeps another account out of this data with nothing deleted; the account that owns it
     /// signs in and settles it. A file row of unknown content is not decided here: see [`Self::guarded_paths`].
+    /// An item in the account's Trash is no work by itself: the server has it there. A move to the Trash that was not
+    /// sent yet is a queued change.
     pub fn work_waiting_for_a_person(&self) -> Result<Option<&'static str>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let kinds: [(&str, String); 6] = [
@@ -18,7 +20,7 @@ impl StateDb {
             ("file of unknown content", "SELECT COUNT(*) FROM unknown_orphans".into()),
             (
                 "file not at rest",
-                "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error', 'trashing')".into(),
+                "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error')".into(),
             ),
         ];
         for (word, sql) in kinds {
@@ -34,7 +36,7 @@ impl StateDb {
     /// folder queued, an edit held for review (a rebuilt state.db holds every file of unknown content so), and the
     /// staged copies of those queued changes. A person's answer about those items (keep them aside, or discard them)
     /// settles all of it. `None` when any other work waits (another kind of change, an upload the server may already
-    /// hold, a file of unknown content at another path, a conflict, an error, a trash): that needs its account.
+    /// hold, a file of unknown content at another path, a conflict, an error): that needs its account.
     pub fn work_in_the_folder(&self) -> Result<Option<Vec<String>>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         if other_work_waits(&conn)? {
@@ -116,7 +118,7 @@ fn places_on_disk_conn(conn: &rusqlite::Connection, rows: Vec<(String, String)>)
 
 /// Whether any waiting work is more than items in the sync folder (see [`StateDb::work_in_the_folder`]): another
 /// kind of change, a change with no row, a staged copy no queued change names, an upload to finish, a file of unknown
-/// content at another path, a conflict, an error, a trash, or a file sending with nothing queued or held for it.
+/// content at another path, a conflict, an error, or a file sending with nothing queued or held for it.
 fn other_work_waits(conn: &rusqlite::Connection) -> Result<bool> {
     let other_work = [
         "SELECT COUNT(*) FROM operation_queue WHERE kind NOT IN ('upload_file', 'upload_version', 'create_folder')",
@@ -127,7 +129,7 @@ fn other_work_waits(conn: &rusqlite::Connection) -> Result<bool> {
         "SELECT COUNT(*) FROM operation_queue WHERE write_id IS NOT NULL",
         "SELECT COUNT(*) FROM upload_finalizations",
         "SELECT COUNT(*) FROM unknown_orphans",
-        "SELECT COUNT(*) FROM files WHERE status IN ('conflict', 'error', 'trashing')",
+        "SELECT COUNT(*) FROM files WHERE status IN ('conflict', 'error')",
         "SELECT COUNT(*) FROM files f WHERE f.status = 'uploading'
            AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = f.file_id)
            AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = f.file_id)",
