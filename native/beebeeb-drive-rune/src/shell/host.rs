@@ -813,8 +813,17 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         s.shell.actions.log_app_lock();
     }
     if let Some((gate, account)) = seen {
-        let left_ready = gate == super::app::GateState::Ready && now.0 != gate;
         let other_account = account.is_some() && now.1 != account;
+        // No plan, and the same account: an editor stays open behind that screen with what was typed in it, sealed as at
+        // a lock. When the session goes on from there to a lock or its end, it ends as from Ready.
+        use super::app::GateState::{FirstRun, NoPlan, Ready};
+        let no_plan = !other_account && now.0 == NoPlan && gate != NoPlan;
+        let left_no_plan = gate == NoPlan && now.0 != NoPlan;
+        let left_ready =
+            (gate == Ready && now.0 != gate) || (left_no_plan && !matches!(now.0, Ready | FirstRun));
+        if left_no_plan {
+            crate::engine_host::office_host::without_plan_ended();
+        }
         // The lock path's fade (review of #463; privacy): the content of a session that closed or changed leaves in
         // this frame's commit. Compared with what the last poll saw, so a gate a refresh moved between two polls
         // counts too. Otherwise every removed element fades out over 0.15 s under the lock screen.
@@ -850,12 +859,15 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             if screen_lock {
                 // What the person was looking at is kept for the first frame after the lock screen.
                 crate::frames::viewers::lock_covers(s);
-            } else {
+            } else if !no_plan {
                 crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
             }
             // An item's Details or Preview: the page and what its read decrypted go too.
             crate::frames::item::end_session(s);
             changed = true;
+        }
+        if no_plan {
+            crate::frames::viewers::keep_without_plan(s);
         }
         // The rows are the session's too. `on_gate_change` reads them again when THIS poll's
         // refresh moved the gate; another account under a gate that stays Ready, and a change

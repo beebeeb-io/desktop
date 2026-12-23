@@ -658,9 +658,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                         };
                         match error {
                             // Beebeeb answered with an error (a gateway's 5xx can hide a sign-out that was
-                            // taken, so "nothing changed" is not claimed), with one 401, or the session was
-                            // busy part of the way: it can be sent again.
+                            // taken, so "nothing changed" is not claimed), a gateway or a 429 stood in the way,
+                            // with one 401, or the session was busy part of the way: it can be sent again.
                             AccountCallError::ServerError
+                            | AccountCallError::Unavailable
                             | AccountCallError::SessionEnded
                             | AccountCallError::NotSignedIn => Said::failed(words, Some(about), true),
                             // A timeout, a broken connection, an answer that does not read: it may have

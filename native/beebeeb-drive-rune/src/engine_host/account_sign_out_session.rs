@@ -114,7 +114,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     (result, 0, false)
                 } else {
                     // Each is checked against the session by the engine as it is sent; each has its own
-                    // outcome. Only after an error Beebeeb ANSWERED with is the next one sent: a refusal that
+                    // outcome. Only after an error that was ANSWERED (Beebeeb's own, a 429,
+                    // a gateway's 502, 503 or 504) is the next one sent: a refusal that
                     // holds for the rest (no session, a 401) or a call that got no answer (each waits its full
                     // time: five would be minutes without a word) ends it, and the rest count as not done. So
                     // does the overall deadline ([`EVERYWHERE_ELSE_DEADLINE`]).
@@ -136,7 +137,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                             Err(error) => {
                                 left.push(id.clone());
                                 match error {
-                                    AccountCallError::ServerError => {
+                                    AccountCallError::ServerError | AccountCallError::Unavailable => {
                                         first.get_or_insert(error);
                                     }
                                     AccountCallError::NotSignedIn | AccountCallError::SessionEnded => {

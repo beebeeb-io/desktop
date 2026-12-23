@@ -616,6 +616,34 @@ fn an_unknown_switch_result_and_its_failed_read_keep_what_is_drawn_and_say_it_on
     );
 }
 
+/// Beebeeb is reached again and again while its notifications are still away: the failure is said once, at the opening,
+/// and by the pane from then on. Try again says it again.
+#[test]
+fn a_read_nobody_asked_for_fails_without_a_toast() {
+    let fake = fake("away");
+    let engine = signed_in(&fake);
+    let mut source = Source::new(engine);
+    fake.read_mode.store(AWAY, Ordering::SeqCst);
+    assert_eq!(opened(&mut source, Pane::Recent), [NOT_LOADED]);
+    for _ in 0..2 {
+        assert!(source.alerts.ask_again(), "it is still asked for");
+        assert!(settle(&mut source).is_empty(), "the pane says it");
+        assert_eq!(source.recent_state(), ReadState::Failed);
+    }
+    source.reload_notifications();
+    assert_eq!(settle(&mut source), [NOT_LOADED], "the person asked");
+    // Try again pressed while such a read is out: the person's read is the one that is said.
+    let hold = source.alerts.hold_next_read();
+    assert!(source.alerts.ask_again());
+    source.reload_notifications();
+    hold.send(()).expect("the read's worker is waiting");
+    assert_eq!(settle(&mut source), [NOT_LOADED]);
+    fake.read_mode.store(ANSWER, Ordering::SeqCst);
+    assert!(source.alerts.ask_again());
+    assert!(settle(&mut source).is_empty());
+    assert_eq!(source.recent_state(), ReadState::Ready);
+}
+
 /// A change of the session before is taken by Beebeeb while the new session's read is out: that read's switches
 /// may be older than the change, so they are not drawn, and with none held they are read again: the rows never
 /// say "Couldn't load" for a read that did not fail.

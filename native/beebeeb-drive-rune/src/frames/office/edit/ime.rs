@@ -42,10 +42,15 @@ fn end_preedit(edit: &mut EditUi) {
 pub fn on_ime(s: &mut State, tx: &mut Tx, ime: Ime) {
     // A caret that glides takes the candidate window with it (input check limit 2).
     tx.instant();
+    // Behind the no-plan screen the document takes the end of a composition it had, and nothing new.
+    let covered = viewers::covered_without_plan(s);
     let Some(ui) = viewers::ui(s) else { return };
     let Some(edit) = ui.office.edit.as_mut() else { return };
     if edit.stopped {
         end_preedit(edit);
+        return;
+    }
+    if covered && edit.preedit.is_none() {
         return;
     }
     match &ime {

@@ -4,7 +4,7 @@
 //! Beebeeb or the engine ended, another account, and the engine's own calls. The sign-outs are in
 //! `account_tests_sign_out.rs`, the running app's window in `account_tests_window.rs`. Every name is invented.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ struct Server {
     plan_mock: Arc<Mutex<Option<bool>>>,
     /// Sign-outs of these sessions are answered 500, whatever `change_mode` says.
     refused_ids: Arc<Mutex<Vec<&'static str>>>,
+    /// The status they are answered with (500 at the start).
+    refused_with: Arc<AtomicU16>,
     /// How a sign-out answers.
     change_mode: Arc<AtomicU8>,
     read_delay_ms: Arc<AtomicU64>,
@@ -175,6 +177,8 @@ fn server() -> Server {
     let plan_mock = Arc::new(Mutex::new(Some(false)));
     let refused_ids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let (mock_in, refused_in) = (plan_mock.clone(), refused_ids.clone());
+    let refused_with = Arc::new(AtomicU16::new(500));
+    let refused_with_in = refused_with.clone();
     let (deleted, revoked_all) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
     let proof_delay_ms = Arc::new(AtomicU64::new(0));
     let proof_delay_in = proof_delay_ms.clone();
@@ -326,7 +330,7 @@ fn server() -> Server {
                 std::thread::sleep(Duration::from_millis(change_delay_in.load(Ordering::SeqCst)));
                 deleted_in.lock().unwrap().push(id.clone());
                 if refused_in.lock().unwrap().contains(&id.as_str()) {
-                    return Reply::json(500, json!({ "error": "a server body" }));
+                    return Reply::json(refused_with_in.load(Ordering::SeqCst), json!({ "error": "a server body" }));
                 }
                 failed(change).unwrap_or_else(|| {
                     if !authed {
@@ -365,6 +369,7 @@ fn server() -> Server {
         plan_status,
         plan_mock,
         refused_ids,
+        refused_with,
         change_mode,
         read_delay_ms,
         change_delay_ms,
