@@ -284,8 +284,8 @@ fn the_refusal_modal_opens_once_per_refused_attempt() {
     assert_eq!(rt.state.shell.sync_off_opened(), 2);
 }
 
-/// "Try again" closes the modal and asks for exactly one start; "Close" asks for none; a kind with no fix has no
-/// "Try again" on its card.
+/// "Try again" closes the modal and asks for exactly one start; "Close" asks for none; a kind a new start does not
+/// help has no "Try again" on its card.
 #[test]
 fn the_modals_try_again_asks_for_one_start() {
     let engine = Arc::new(FixtureEngine::ready());
@@ -308,8 +308,10 @@ fn the_modals_try_again_asks_for_one_start() {
         .filter(|e| e.role == "button" && !e.inert)
         .filter_map(|e| e.label)
         .collect();
+    // A Mac can take the location in Finder along at the next try; a sync folder of another account stays in the way.
     assert!(
-        labels.iter().any(|l| l == "Close") && !labels.iter().any(|l| l == "Try again"),
+        labels.iter().any(|l| l == "Close")
+            && labels.iter().any(|l| l == "Try again") == cfg!(target_os = "macos"),
         "{labels:?}"
     );
     press(&mut rt, "Close");
