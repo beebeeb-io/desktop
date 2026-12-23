@@ -299,8 +299,8 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it was
-    /// sent, or tried.
+    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it
+    /// may have reached the server.
     #[cfg(target_os = "windows")]
     fn take_back_waiting(&self, session: SessionGeneration, id: &str) -> Result<(), NotPutBack> {
         // Nothing was read or written: asking again may do it.
