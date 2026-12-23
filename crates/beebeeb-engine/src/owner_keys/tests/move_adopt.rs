@@ -535,3 +535,173 @@ fn review_p3_1_an_accept_that_moves_a_row_records_the_vacated_parent() {
         Some(PRIVATE)
     );
 }
+
+/// Where the folder was is not known, but every foreign item in it already has the owner's own key, confirmed: nothing
+/// is left behind, and the move goes on.
+#[test]
+fn a_move_from_an_unknown_place_is_allowed_when_every_foreign_item_has_an_own_key() {
+    let (fixture, _seen) = world(false);
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bridge(temp.path(), &fixture);
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), None)).expect("adopted");
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, None, None)).expect("allowed on the confirmed keys");
+}
+
+/// A shared folder moves with what is in it: its custody key goes along, so its foreign items need no key of their own.
+#[test]
+fn a_shared_folder_inside_the_move_keeps_the_custody_of_its_items() {
+    let (fixture, seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    run(bridge.adopt_foreign_subtree(ROOT, None, Some(PRIVATE))).expect("the shared folder itself moves");
+    assert_eq!(count(&seen, "/api/v1/files/"), 0, "nothing to ask: {seen:?}");
+}
+
+/// The refusal has its own type, so the queue puts the item back at the first attempt.
+#[test]
+fn the_adoption_refusal_is_told_by_type() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    let error = run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), Some(PRIVATE))).expect_err("refused");
+    assert!(error.downcast_ref::<crate::owner_keys::MoveNeedsAdoption>().is_some(), "{error}");
+}
+
+/// An own item that comes into a shared folder is the person's alone to open, and that is said; a move inside the same
+/// shared folder, out of it, or of somebody else's item says nothing.
+#[test]
+fn a_move_into_a_shared_folder_says_only_you_can_open_it() {
+    const OWN: &str = "40000000-0000-4000-8000-0000000000c8";
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    seed(&bridge, OWN, ItemKind::File, Some(PRIVATE));
+    let notice = |id, from, to| bridge.owner_only_move_notice(id, from, to);
+    let said = Some(crate::owner_keys::OWNER_ONLY_NOTICE);
+    assert_eq!(notice(OWN, Some(PRIVATE), Some(ROOT)), said);
+    assert_eq!(notice(OWN, None, Some(OWNER_FOLDER)), said);
+    assert_eq!(notice(OWN, Some(ROOT_TWO), Some(ROOT)), said);
+    assert_eq!(notice(OWN, Some(ROOT), Some(OWNER_FOLDER)), None);
+    assert_eq!(notice(OWN, Some(ROOT), Some(PRIVATE)), None);
+    assert_eq!(notice(OWN, Some(ROOT), None), None);
+    assert_eq!(notice(GUEST, Some(PRIVATE), Some(ROOT)), None);
+}
+
+/// A folder in the shared one was shared by itself once: the key that opened what a guest added went with that, so the
+/// guest's item needs an own key of the owner before it leaves the shared folder.
+#[test]
+fn a_folder_that_was_shared_once_does_not_carry_a_guests_item_out() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    bridge.db().remember_folder_custody_at_revision(OWNER_FOLDER, 0).unwrap();
+    let error = run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), Some(PRIVATE))).expect_err("refused");
+    assert!(error.downcast_ref::<crate::owner_keys::MoveNeedsAdoption>().is_some(), "{error}");
+}
+
+/// The bound counts what others added: a folder with more of the owner's own items than that moves out.
+#[test]
+fn a_folder_with_many_own_items_moves_out() {
+    let (fixture, _seen) = world(false);
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bridge(temp.path(), &fixture);
+    for index in 0..20_001u32 {
+        let id = format!("40000000-0000-4000-8000-{index:012x}");
+        seed(&bridge, &id, ItemKind::File, Some(OWNER_FOLDER));
+    }
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), None)).expect("only the guest's item is counted");
+}
+
+/// Shared now: an invite or a link that stands, on the folder or on one above it. What ended does not count.
+#[test]
+fn a_folder_is_shared_while_an_invite_or_a_link_stands() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    let invited = |status: &str| json!({"invites": [{"file_id": ROOT, "status": status}]});
+    let linked = |revoked: bool| json!({"shares": [{"file_id": ROOT, "revoked": revoked}]});
+    let none = json!({});
+    let above = |folder: &str, invites: &Value, links: &Value, folder_links: &Value| {
+        bridge.shared_folder_above(folder, invites, links, folder_links).unwrap()
+    };
+    let shared = |folder: &str, invites: &Value, links: &Value| above(folder, invites, links, &none).is_some();
+    for standing in ["invited", "claimed", "approved"] {
+        assert!(shared(OWNER_FOLDER, &invited(standing), &none), "{standing}");
+    }
+    assert!(!shared(OWNER_FOLDER, &invited("revoked"), &none));
+    assert!(shared(ROOT, &none, &linked(false)));
+    assert!(!shared(ROOT, &none, &linked(true)));
+    assert!(!shared(PRIVATE, &invited("approved"), &linked(false)));
+    // A folder's own link: revoked in the list of all links, and standing in its own.
+    let folder_link = json!({"links": [{"folder_id": ROOT}]});
+    assert_eq!(above(OWNER_FOLDER, &none, &linked(true), &folder_link).as_deref(), Some(ROOT));
+    assert_eq!(above(PRIVATE, &none, &linked(true), &folder_link), None);
+}
+
+/// An own item whose key the shared folder's list has already is open to the others there: nothing is told of it. A
+/// folder only when that is so of every own item in it. Without that list the person is told.
+#[test]
+fn an_item_the_others_can_open_is_not_told_of() {
+    use crate::owner_keys::moves::shared_now::nobody_to_tell_of;
+    const HELD: &str = "40000000-0000-4000-8000-0000000000d1";
+    const NEW: &str = "40000000-0000-4000-8000-0000000000d2";
+    const FOLDER: &str = "40000000-0000-4000-8000-0000000000d3";
+    // Two shared folders of this test alone: the answers are kept for the whole app.
+    const LISTED: &str = "10000000-0000-4000-8000-0000000000d4";
+    const UNLISTED: &str = "10000000-0000-4000-8000-0000000000d5";
+    let fixture = Fixture::wire(move |req| {
+        let wrap = STANDARD.encode([1u8; 60]);
+        let body = if req.path == "/api/v1/shares/invites/sent" {
+            json!({"invites": [{"file_id": LISTED, "status": "approved"}, {"file_id": UNLISTED, "status": "approved"}]})
+        } else if req.path == "/api/v1/shares/mine" {
+            json!({"shares": []})
+        } else if req.path == "/api/v1/shares/folder-links" {
+            json!({"links": []})
+        } else if req.path.starts_with(&format!("/api/v1/shared-folders/{LISTED}/keys")) {
+            json!({"keys": [{"file_id": HELD, "encrypted_file_key": wrap}, {"file_id": FOLDER, "encrypted_file_key": wrap}],
+                   "next_cursor": null})
+        } else {
+            return Some((404, b"{}".to_vec()));
+        };
+        Some((200, serde_json::to_vec(&body).unwrap()))
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    for root in [LISTED, UNLISTED] {
+        bridge.db().remember_folder_custody_at_revision(root, 0).unwrap();
+        seed(&bridge, root, ItemKind::Folder, None);
+    }
+    seed(&bridge, HELD, ItemKind::File, Some(PRIVATE));
+    seed(&bridge, FOLDER, ItemKind::Folder, Some(PRIVATE));
+    seed(&bridge, NEW, ItemKind::File, Some(FOLDER));
+    for (item, root, quiet) in [
+        (HELD, LISTED, true),
+        (NEW, LISTED, false),
+        (FOLDER, LISTED, false),
+        (HELD, UNLISTED, false),
+    ] {
+        run(bridge.adopt_foreign_subtree(item, Some(PRIVATE), Some(root))).unwrap();
+        assert_eq!(nobody_to_tell_of(root, Some(item)), quiet, "{item} into {root}");
+    }
+}
+
+/// One drag is told once, however many rounds it lands over; a move long after it is told again.
+#[test]
+fn moves_that_follow_each_other_are_told_once() {
+    use std::time::{Duration, Instant};
+    let mut moves = crate::owner_keys::OwnerOnlyMoves::NONE;
+    let start = Instant::now();
+    assert!(!moves.take(start));
+    moves.landed(start);
+    moves.landed(start);
+    assert!(moves.take(start));
+    assert!(!moves.take(start));
+    let soon = start + Duration::from_secs(500);
+    moves.landed(soon);
+    assert!(!moves.take(soon), "the same drag");
+    moves.landed(soon + Duration::from_secs(500));
+    assert!(!moves.take(soon + Duration::from_secs(500)), "each one counts from the last");
+    let later = soon + Duration::from_secs(1_200);
+    moves.landed(later);
+    assert!(moves.take(later));
+}

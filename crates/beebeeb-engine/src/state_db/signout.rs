@@ -14,6 +14,39 @@ fn sign_out_sync_state_purge() -> String {
     )
 }
 
+/// [`StateDb::waiting_rows`], in the caller's transaction.
+pub(super) fn waiting_rows_conn(conn: &Connection) -> Result<Vec<WaitingRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT q.op_id, q.kind, q.file_id, f.path, q.payload_path, q.write_origin, q.rowid,
+                q.attempts, q.max_attempts, q.paused_reason IS NOT NULL,
+                EXISTS(SELECT 1 FROM upload_resume r
+                       WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL)
+         FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
+         WHERE q.kind NOT IN ('hydrate_file', 'pin_tree')
+           -- LD-0113 (spec §6.1 point 4): the keep step and the purge guard skip backup ops. There is nothing
+           -- to keep (the source is the person's own file and stays where it is), and a backup op has no
+           -- staged copy, so it would read as a waiting write whose copy is missing.
+           AND q.origin != 'backup'
+         ORDER BY q.rowid",
+    )?;
+    let mapped = stmt.query_map([], |row| {
+        Ok(WaitingRow {
+            op_id: row.get(0)?,
+            kind: OperationKind::from_str(&row.get::<_, String>(1)?),
+            file_id: row.get(2)?,
+            file_path: row.get(3)?,
+            payload_path: row.get(4)?,
+            origin: WriteOrigin::from_db(row.get::<_, Option<String>>(5)?.as_deref()),
+            queue_order: row.get(6)?,
+            attempts: row.get(7)?,
+            max_attempts: row.get(8)?,
+            paused: row.get(9)?,
+            completed: row.get(10)?,
+        })
+    })?;
+    mapped.collect()
+}
+
 impl StateDb {
     /// Task 1640 (review F4): the kept entry of `rel_path` whose original still waits to be
     /// removed, if any.
@@ -137,43 +170,8 @@ impl StateDb {
         )?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
     }
-    /// Engine start (spec §8.7 S6): the journalled copies of accepts that never committed. Their
-    /// row says `completed = 0`, and no op, resume row or finalization names the path.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn unfinished_unreferenced_payloads(&self) -> Result<Vec<String>> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT path FROM staged_payloads
-             WHERE completed = 0
-               AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
-               AND path NOT IN (SELECT payload_path FROM upload_resume)
-               AND path NOT IN (SELECT payload_path FROM upload_finalizations)
-             ORDER BY path",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect()
-    }
-    /// Engine start (spec §8.7 S6): delete the journal row of an accept that never committed, only
-    /// while it still is one: `completed = 0`, and no op, resume row or finalization names the path.
-    /// `true` when it was deleted; the caller then unlinks the copy. An accept's transaction
-    /// requires this row, so an accept that committed first keeps the row (and its copy), and one
-    /// that commits after finds it gone and writes nothing (`AcceptOutcome::CopyGone`).
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub fn forget_unfinished_unreferenced(&self, path: &str) -> Result<bool> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let deleted = conn.execute(
-            "DELETE FROM staged_payloads
-             WHERE path = ?1 AND completed = 0
-               AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
-               AND path NOT IN (SELECT payload_path FROM upload_resume)
-               AND path NOT IN (SELECT payload_path FROM upload_finalizations)",
-            params![path],
-        )?;
-        Ok(deleted == 1)
-    }
     /// Engine start (spec §8.7 S6): every path a row of `staged_payloads`, `operation_queue`,
     /// `upload_resume` or `upload_finalizations` names, in one read.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn staged_copy_names(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -230,7 +228,7 @@ impl StateDb {
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn finish_windows_signout(&self) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pending: i64 = tx.query_row("SELECT COUNT(*) FROM operation_queue", [], |r| r.get(0))?;
         if pending != 0 {
             return Err(rusqlite::Error::InvalidQuery);
@@ -316,37 +314,7 @@ impl StateDb {
     pub fn waiting_rows(&self) -> Result<Vec<WaitingRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT q.op_id, q.kind, q.file_id, f.path, q.payload_path, q.write_origin, q.rowid,
-                        q.attempts, q.max_attempts, q.paused_reason IS NOT NULL,
-                        EXISTS(SELECT 1 FROM upload_resume r
-                               WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL)
-                 FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
-                 WHERE q.kind NOT IN ('hydrate_file', 'pin_tree')
-                   -- LD-0113 (spec §6.1 point 4): the keep step and the purge guard skip backup ops. There is nothing
-                   -- to keep (the source is the person's own file and stays where it is), and a backup op has no
-                   -- staged copy, so it would read as a waiting write whose copy is missing.
-                   AND q.origin != 'backup'
-                 ORDER BY q.rowid",
-            )?;
-            let mapped = stmt.query_map([], |row| {
-                Ok(WaitingRow {
-                    op_id: row.get(0)?,
-                    kind: OperationKind::from_str(&row.get::<_, String>(1)?),
-                    file_id: row.get(2)?,
-                    file_path: row.get(3)?,
-                    payload_path: row.get(4)?,
-                    origin: WriteOrigin::from_db(row.get::<_, Option<String>>(5)?.as_deref()),
-                    queue_order: row.get(6)?,
-                    attempts: row.get(7)?,
-                    max_attempts: row.get(8)?,
-                    paused: row.get(9)?,
-                    completed: row.get(10)?,
-                })
-            })?;
-            mapped.collect::<Result<Vec<_>>>()?
-        };
+        let rows = waiting_rows_conn(&tx)?;
         tx.commit()?;
         Ok(rows)
     }
@@ -636,9 +604,16 @@ impl StateDb {
     /// still closes). A recorded owner is never replaced. Returns whether anybody was adopted.
     pub fn adopt_owner_once(&self, candidate: Option<&crate::account_binding::Identity>) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version >= ADOPTION_CLOSED {
+        // Shut for good at nearly every start: no write lock is asked for then.
+        let shut = |conn: &Connection| -> Result<bool> {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            Ok(version >= ADOPTION_CLOSED)
+        };
+        if shut(&conn)? {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if shut(&tx)? {
             return Ok(false);
         }
         let adopted = match candidate.filter(|candidate| candidate.is_known()) {
@@ -689,8 +664,12 @@ impl StateDb {
     /// has compared `session` with. Returns whether it recorded.
     pub fn adopt_owner_for_startup_candidate(&self, session: &crate::account_binding::Identity) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
-        let adopted = session.is_known() && read_owner(&tx)?.is_none() && account_rows(&tx)? > 0;
+        // Nearly every start: an owner is on record, and no write lock is asked for.
+        if !session.is_known() || read_owner(&conn)?.is_some() {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let adopted = read_owner(&tx)?.is_none() && account_rows(&tx)? > 0;
         if adopted {
             write_owner(&tx, session)?;
         }
@@ -731,7 +710,7 @@ impl StateDb {
         first: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         first(&tx)?;
         for table in ACCOUNT_TABLES.iter().chain(DEVICE_TABLES.iter()) {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
@@ -745,6 +724,7 @@ impl StateDb {
         tx.execute("INSERT INTO sync_state (key, value) VALUES (?1, '1')", params![mark])?;
         tx.commit()?;
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::owner_keys::forget_owner_only_moves();
         Ok(())
     }
     /// B05e: an account switch that removed `account`'s local data (`app::account_switch`) removes the share marks,
@@ -1033,6 +1013,7 @@ impl StateDb {
 
         tx.commit()?;
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::owner_keys::forget_owner_only_moves();
         Ok(LocalStatePurge {
             queued_ops_purged,
             payload_paths,

@@ -1,5 +1,5 @@
 //! 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped, and
-//! their release, once per database.
+//! their release, once each time an older version ran.
 
 use super::files::held_name_in;
 use super::*;
@@ -11,6 +11,31 @@ const OLD_SAVE_SQL: &str = "write_id IS NOT NULL AND kind IN ('upload_version', 
     AND CASE WHEN json_valid(metadata_json)
              THEN json_extract(metadata_json, '$.operation') IS NOT 'create_file'
                   AND json_type(metadata_json, '$.name_changed') IS NULL END";
+
+/// An index the versions 0.9.1 to 0.9.3 make each time they open the database, on every system. This one never does (its own
+/// has another name), so the index is there only when one of them ran since.
+const OLDER_VERSION_RAN: &str = "idx_unknown_checks_mark_pending";
+
+/// Whether an older version ran since the last open, asked at every open, in its transaction: the releases of this file
+/// are owed again then, and the sign goes, so each run of an older version is answered once. A change that was parked
+/// waits for a decision, so a release that ran to its end before leaves those alone from then on ([`SHARED_PARKS_KEY`]).
+pub(super) fn note_an_older_version_conn(conn: &Connection) -> Result<()> {
+    let ran: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+        params![OLDER_VERSION_RAN],
+        |row| row.get(0),
+    )?;
+    if !ran {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO sync_state (key, value) SELECT ?1, '1' FROM sync_state WHERE key = ?2 AND value = ?3
+         ON CONFLICT(key) DO NOTHING",
+        params![SHARED_PARKS_KEY, SHARED_KEY, SHARED_DONE],
+    )?;
+    conn.execute("DELETE FROM sync_state WHERE key IN (?1, ?2)", params![KEY, SHARED_KEY])?;
+    conn.execute_batch(&format!("DROP INDEX {OLDER_VERSION_RAN};"))
+}
 
 /// The changes an older version stopped that are sent again: paused for a reason waiting or the person cures, or out of
 /// tries. Never a park (its class is recorded and the bytes wait for a decision), a change held for the person, the
@@ -210,16 +235,19 @@ fn payload_is_here(conn: &Connection, op_id: &str) -> Result<bool> {
 /// How far [`StateDb::release_refused_shared_changes`] is: the row number it looked at last, then [`SHARED_DONE`].
 const SHARED_KEY: &str = "refused_shared_changes_released";
 const SHARED_DONE: &str = "done";
+/// The parks were released once: [`REFUSED_SHARED_SQL`] names only the paused changes now.
+const SHARED_PARKS_KEY: &str = "refused_shared_parks_released";
 
 /// The edits, renames and moves of items somebody else shared that rest because the server refused them (403): paused,
-/// or parked with their class. They can go as they are: what is sent is sealed at sending.
+/// or, until those were released once, parked with their class. They can go as they are: what is sent is sealed at sending.
 ///
 /// Never a delete: it is taken back ([`resting_shared_trash_sql`]). Nor a new file or folder: [`stopped_sql`] has those.
 const REFUSED_SHARED_SQL: &str = "origin IS NOT 'backup' AND claim_id IS NULL
     AND kind IN ('upload_version', 'upload_file', 'rename_file', 'move_file')
     AND COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operation') END, '') != 'create_file'
     AND (paused_reason = 'permission'
-         OR (paused_reason IS NULL AND last_error_class = 'permission_denied' AND attempts >= max_attempts))
+         OR (paused_reason IS NULL AND last_error_class = 'permission_denied' AND attempts >= max_attempts
+             AND NOT EXISTS (SELECT 1 FROM sync_state WHERE key = 'refused_shared_parks_released')))
     AND EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id
                    AND files.namespace = 'shared_with_me' AND files.status != 'trashing')";
 
@@ -812,4 +840,72 @@ fn new_place_still_stands_conn(conn: &Connection, op_id: &str) -> Result<bool> {
         params![op_id],
         |row| row.get(0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAUSED: &str = "INSERT INTO operation_queue (op_id, kind, file_id, attempts, paused_reason, last_error_class)
+         VALUES ('op', 'create_folder', 'd', 1, 'quota', 'quota')";
+
+    fn stopped(db: &StateDb) -> usize {
+        db.old_stopped_uploads(i64::MIN, 10).unwrap().len()
+    }
+
+    /// A release is owed again each time an older version opened the database, once, and never by this version's opens.
+    #[test]
+    fn a_release_is_owed_once_for_each_run_of_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = StateDb::open(&path).unwrap();
+        db.set_old_stops_released().unwrap();
+        while db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_some() {}
+        db.test_execute(PAUSED).unwrap();
+        drop(db);
+        let db = StateDb::open(&path).unwrap();
+        assert!(db.old_stops_released().unwrap(), "this version opened it");
+        for _ in 0..2 {
+            // What 0.9.3 runs at every open.
+            db.test_execute(
+                "CREATE INDEX IF NOT EXISTS idx_unknown_checks_mark_pending ON unknown_checks(mark_pending)
+                 WHERE mark_pending = 1",
+            )
+            .unwrap();
+            let db = StateDb::open(&path).unwrap();
+            assert!(!db.old_stops_released().unwrap());
+            assert_eq!(stopped(&db), 1);
+            db.set_old_stops_released().unwrap();
+            assert!(db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_some());
+            assert!(db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_none());
+            assert!(StateDb::open(&path).unwrap().old_stops_released().unwrap(), "and once");
+        }
+    }
+
+    /// The parks of shared items go once per database; what an older version paused goes after each of its runs.
+    #[test]
+    fn a_parked_change_is_not_released_after_a_later_run_of_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let named = || -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM operation_queue WHERE {REFUSED_SHARED_SQL}");
+            db.0.lock().unwrap().query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        for sql in [
+            "INSERT INTO files (file_id, path, status, size_bytes, modified_at, remote_updated_at, namespace)
+             VALUES ('s', 'Shared/s.txt', 'local', 1, 1, 1, 'shared_with_me')",
+            "INSERT INTO operation_queue (op_id, kind, file_id, attempts, max_attempts, last_error_class)
+             VALUES ('parked', 'upload_version', 's', 25, 25, 'permission_denied')",
+            "INSERT INTO operation_queue (op_id, kind, file_id, attempts, max_attempts, paused_reason)
+             VALUES ('paused', 'rename_file', 's', 1, 25, 'permission')",
+        ] {
+            db.test_execute(sql).unwrap();
+        }
+        assert_eq!(named(), 2);
+        db.test_execute("INSERT INTO sync_state (key, value) VALUES ('refused_shared_changes_released', 'done')")
+            .unwrap();
+        db.test_execute("CREATE INDEX idx_unknown_checks_mark_pending ON unknown_checks(mark_pending)").unwrap();
+        note_an_older_version_conn(&db.0.lock().unwrap()).unwrap();
+        assert_eq!(named(), 1);
+    }
 }

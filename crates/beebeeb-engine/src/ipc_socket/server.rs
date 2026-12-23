@@ -389,6 +389,8 @@ impl Connection {
                 content_type,
                 base_version_identifier,
                 request_id,
+                name_changed,
+                parent_changed,
             } => {
                 self.queue_modify(ModifyRequest {
                     file_id: ItemId::new(file_id),
@@ -399,6 +401,8 @@ impl Connection {
                     content_type,
                     base_version_identifier,
                     request_id: request_id.map(RequestId::new),
+                    name_changed,
+                    parent_changed,
                 })
                 .await
             }
@@ -613,7 +617,7 @@ impl Connection {
         match admit_write_contents(&self.contents_policy, "modify", request.contents_path) {
             Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
-                let target = crate::engine_bridge::FinderWriteTarget {
+                let mut target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
                     filename: request.filename,
@@ -631,6 +635,7 @@ impl Connection {
                     parse_write_kind_name(&target.kind)
                 );
                 let (work_db, work_bridge) = (self.db.clone(), self.bridge.clone());
+                let (name_changed, parent_changed) = (request.name_changed, request.parent_changed);
                 // See the create arm for when `staged` is dropped.
                 let response = run_write(
                     self.write_dedup.clone(),
@@ -639,6 +644,7 @@ impl Connection {
                     fingerprint,
                     move || {
                         let opened = staged.as_ref().map(StagedContents::file);
+                        keep_unchanged_place(&work_db, &mut target, name_changed, parent_changed);
                         // Only the macOS File Provider path mints write tokens (spec §8.8).
                         #[cfg(target_os = "macos")]
                         let result = work_bridge.queue_file_provider_modify_from(target, opened);

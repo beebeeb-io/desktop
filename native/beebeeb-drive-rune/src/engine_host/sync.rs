@@ -184,6 +184,7 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
         attempt: view.attempt,
         kind: refused_of(kind),
         folder,
+        in_place: None,
         unreadable: UnreadableFiles::default(),
     })
 }
@@ -203,6 +204,7 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 others: kept.others,
                 sealed: kept.sealed,
                 damaged: kept.damaged,
+                in_place: kept.in_place,
                 of_another_account: kept.of_another_account,
             },
             // The dated folder is in a folder whose name a person can look for.
@@ -210,6 +212,11 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 .folder
                 .as_deref()
                 .and_then(std::path::Path::parent)
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            in_place: kept
+                .in_place_folder
+                .as_deref()
                 .and_then(std::path::Path::file_name)
                 .map(|name| name.to_string_lossy().into_owned()),
             unreadable: UnreadableFiles::default(),
@@ -252,6 +259,7 @@ pub fn with_finders_folder(off: Option<SyncOff>, folder: Option<String>) -> Opti
         folder: std::path::Path::new(&folder)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
+        in_place: None,
         unreadable: UnreadableFiles::default(),
     })
 }

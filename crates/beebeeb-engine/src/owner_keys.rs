@@ -310,6 +310,7 @@ pub fn safe_display_name(name: &str) -> bool {
 
 mod activity;
 mod moves;
+pub use moves::MoveNeedsAdoption;
 mod requests;
 mod scope;
 
@@ -1183,9 +1184,9 @@ impl crate::engine_bridge::EngineBridge {
     }
 
     /// L15/A14b: the owner-only copy a CREATE of this device's own new item
-    /// owes the person. A version, rename or move of an existing item says
-    /// nothing: if that item is foreign or already wrapped, the sentence would
-    /// be false. Only an owner-class, self-minted create in a shared folder
+    /// owes the person. A version or rename of an existing item says nothing: if
+    /// that item is foreign or already wrapped, the sentence would be false (a
+    /// move into a shared folder: [`Self::owner_only_move_notice`]). Only an owner-class, self-minted create in a shared folder
     /// stays unpublished here.
     pub fn owner_only_notice(&self, item_id: Option<&str>, parent_id: Option<&str>) -> Option<&'static str> {
         let id = item_id?;
@@ -1209,6 +1210,75 @@ pub const ADDED_BY_SOMEONE_ELSE: &str = "Added by someone else";
 /// write into a shared folder stays owner-only. The exact copy both clients
 /// owe the person (A14b).
 pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the web or the app.";
+
+/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
+/// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
+static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves::NONE);
+
+struct OwnerOnlyMoves {
+    untold: bool,
+    /// The last such move, once the person was told: those that follow it soon are the same drag, or the same work.
+    last: Option<std::time::Instant>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl OwnerOnlyMoves {
+    const NONE: Self = Self { untold: false, last: None };
+
+    fn landed(&mut self, now: std::time::Instant) {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < TOLD_AGAIN_AFTER => self.last = Some(now),
+            _ => self.untold = true,
+        }
+    }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let untold = std::mem::take(&mut self.untold);
+        if untold {
+            self.last = Some(now);
+        }
+        untold
+    }
+}
+
+/// This long without such a move, the next one is told again.
+const TOLD_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn owner_only_moves() -> std::sync::MutexGuard<'static, OwnerOnlyMoves> {
+    OWNER_ONLY_MOVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `metadata["owner_only_in"]`: the folder `item` goes into and the item, for [`note_owner_only_move`].
+pub(crate) fn owner_only_in(folder: Option<&str>, item: &str) -> serde_json::Value {
+    serde_json::json!({ "folder": folder, "item": item })
+}
+
+/// The item of `metadata` (an op's) moved into a shared folder and only the person can open it. Nothing when the server
+/// said that nobody else has the folder any more, or that the others there can open the item.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
+    let into = &metadata["owner_only_in"];
+    if metadata["owner_only"] != serde_json::Value::Bool(true)
+        || into["folder"]
+            .as_str()
+            .is_some_and(|folder| moves::shared_now::nobody_to_tell_of(folder, into["item"].as_str()))
+    {
+        return;
+    }
+    owner_only_moves().landed(std::time::Instant::now());
+}
+
+/// Whether such a move landed that nobody was told of yet; the caller tells it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn take_owner_only_move() -> bool {
+    owner_only_moves().take(std::time::Instant::now())
+}
+
+/// The account's data left this device: the next account is told nothing of its moves.
+pub(crate) fn forget_owner_only_moves() {
+    *owner_only_moves() = OwnerOnlyMoves::NONE;
+    moves::shared_now::forget();
+}
 
 /// Recoverable item copy. Only an authenticated, decrypted label may be passed here.
 pub fn cannot_open_message(label: Option<&str>, member_added: bool) -> String {

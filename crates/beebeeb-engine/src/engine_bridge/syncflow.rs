@@ -2006,9 +2006,9 @@ pub(super) fn apply_sync_op(
         "file_trash" => match bridge.db().get_file(id)? {
             Some(entry) if entry.status == crate::state_db::FileStatus::Trashing => {
                 // the root may already be parked
-                // `Trashing` by the LOCAL trash flow — `queue_finder_delete`
-                // parks ONLY the folder row, its descendants stay unmarked
-                // until this server echo arrives. This echo IS that arrival:
+                // `Trashing` by the LOCAL trash flow, with what was in it
+                // then. An item that came into it since, or a delete an
+                // earlier version queued, leaves descendants unmarked:
                 // mark the still-unmarked subtree (mark_subtree_trashing
                 // no-ops the parked root and every already-Trashing row, so
                 // no duplicate change rows) — otherwise prune_absent's

@@ -242,7 +242,8 @@ pub(super) fn insert_operation_conn(conn: &Connection, op: &PendingOperation) ->
             OperationPauseReason::FoundWhilePaused.as_str()
         ],
     )?;
-    Ok(())
+    // In the caller's transaction where there is one: an earlier save of the item is never overtaken by this op.
+    settling::end_waits_for_op_conn(conn, op)
 }
 
 /// Spec §7.2 (final review): the path sweeps' last step, in their transaction, after their
@@ -295,10 +296,12 @@ pub(super) fn rehome_kept_row_conn<C: std::ops::Deref<Target = Connection>>(conn
         // sends the top level.
         let metadata_json = metadata_json.map(|raw| match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(mut metadata) if metadata["operation"].as_str() != Some("create_file") && metadata.is_object() => {
+                // One that moved the file already left the folder it recorded: the server still has the file there.
+                let moved_before = metadata["parent_changed"] == true;
                 metadata["parent_changed"] = serde_json::json!(true);
                 // P2-3: the folder it left is the source the adoption guard
                 // names; the row is already at the top level.
-                if let Some(parent) = &row.parent_id {
+                if let Some(parent) = row.parent_id.as_ref().filter(|_| !moved_before) {
                     metadata["vacated_parent_id"] = serde_json::json!(parent);
                 }
                 metadata.to_string()
@@ -799,6 +802,34 @@ pub(super) fn predecessor_conn(conn: &Connection, write_id: &str) -> Result<Opti
     .optional()
 }
 
+/// N's metadata as it takes over the save W. When W moved the file and the server has not heard of it, the server has the
+/// file in the folder W left: N moves it from there, also when N itself took it on from W's folder. Not when N put the
+/// file back in that folder.
+fn with_the_move_of_conn(
+    conn: &Connection,
+    n: &PendingOperation,
+    w: &Predecessor,
+    w_metadata: &serde_json::Value,
+) -> Result<Option<String>> {
+    let left = w_metadata["vacated_parent_id"].as_str();
+    if w_metadata["parent_changed"] != true || left == n.parent_id.as_deref() {
+        return Ok(n.metadata_json.clone());
+    }
+    let sent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM upload_resume WHERE op_id = ?1 AND metadata_applied != 0)",
+        params![w.op_id],
+        |row| row.get(0),
+    )?;
+    let metadata = n.metadata_json.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let Some(mut metadata) = metadata.filter(|metadata| !sent && metadata.is_object()) else {
+        return Ok(n.metadata_json.clone());
+    };
+    metadata["parent_changed"] = serde_json::json!(true);
+    // Null: the top level.
+    metadata["vacated_parent_id"] = serde_json::json!(left);
+    Ok(Some(metadata.to_string()))
+}
+
 /// §8.4: successor N takes parked predecessor W's role. N's bytes contain W's (§8.2,
 /// last point), so no byte the person saved is lost. W's op and resume row are removed
 /// and its payload is journalled for release; the caller unlinks it after the commit
@@ -811,13 +842,14 @@ pub(super) fn hand_over_conn(
     n: &PendingOperation,
     w: &Predecessor,
 ) -> Result<()> {
-    let w_is_create = w
+    let w_metadata: serde_json::Value = w
         .metadata_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .is_some_and(|m| m["operation"].as_str() == Some("create_file"));
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let w_is_create = w_metadata["operation"].as_str() == Some("create_file");
     // A Finder create is `upload_version` with `"operation": "create_file"`.
-    // N takes W's create: W's kind, parent and path, and N's metadata as a create.
+    // N takes W's create: W's kind, parent (unless N moved the file) and path, and N's metadata as a create.
     let (kind, parent_id, target_path, metadata_json) = if w_is_create {
         let mut metadata: serde_json::Value = n
             .metadata_json
@@ -825,12 +857,19 @@ pub(super) fn hand_over_conn(
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         metadata["operation"] = serde_json::json!("create_file");
+        // N moved the file too: it is made in the folder N put it in, and there is no move left to send.
+        let moved = metadata["parent_changed"] == true;
         if let Some(map) = metadata.as_object_mut() {
             map.remove("base_version_identifier");
+            if moved {
+                map.insert("parent_changed".into(), serde_json::json!(false));
+                map.remove("vacated_parent_id");
+                map.remove("owner_only");
+            }
         }
         (
             w.kind.clone(),
-            w.parent_id.clone(),
+            if moved { n.parent_id.clone() } else { w.parent_id.clone() },
             w.target_path.clone(),
             Some(metadata.to_string()),
         )
@@ -839,7 +878,7 @@ pub(super) fn hand_over_conn(
             n.kind.as_str().to_string(),
             n.parent_id.clone(),
             n.target_path.clone(),
-            n.metadata_json.clone(),
+            with_the_move_of_conn(conn, n, w, &w_metadata)?,
         )
     };
     let moved = conn.execute(

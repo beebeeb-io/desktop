@@ -656,6 +656,10 @@ pub(super) fn apply_metadata_file_row(
             || entry.parent_id.as_deref() != f["parent_id"].as_str())
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
+        if cfg!(target_os = "macos") {
+            let leaf = path.trim_matches('/').rsplit('/').next().filter(|leaf| !leaf.is_empty());
+            db.note_change_elsewhere(file_id, leaf, f["parent_id"].as_str())?;
+        }
     }
     let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
     let path = match held.as_ref() {
@@ -1068,7 +1072,7 @@ fn process_metadata_row_decided(
             // folder: the server did not trash it. A list that lags is put right by the later `file_trash`. (An op's row
             // names no parent for the top level.)
             let parent = f["parent_id"].as_str().filter(|parent| !parent.is_empty());
-            if cfg!(any(target_os = "windows", test))
+            if cfg!(any(target_os = "windows", target_os = "macos", test))
                 && (source == RowSource::Op || f.get("parent_id").is_some())
                 && parent != entry.parent_id.as_deref().filter(|parent| !parent.is_empty())
                 && bridge.db().moved_out_of_the_trash(file_id, parent)?

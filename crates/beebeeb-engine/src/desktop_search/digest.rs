@@ -10,8 +10,9 @@
 //! The items are made exactly the way core's `SearchIndex::upsert` makes them (`try_tokenize`, `shard_for_file`,
 //! `shard_for_token`); a name or an id core refuses (over its input limit) has no items, as it has no entry in the index.
 //!
-//! The numbers are kept in `state.db` beside the names (`state_db::search`): a change of a name forgets the numbers of its
-//! buckets in the same transaction, and they are made again from the rows of those buckets alone.
+//! The numbers are kept in `state.db` beside the names (`state_db::search`): a refresh takes the old name out of them and
+//! puts the new one in, in the transaction that changes the name. A number nobody knows (a name left with its file) is
+//! made again from the rows of its bucket, by the read that fills the bucket for the push.
 //!
 //! Owns: how a number is made. Must not: encrypt, talk to the server or keep anything on disk.
 
@@ -25,9 +26,10 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use super::LocalSearchIndex;
 
-/// One number per bucket of the local index (the XOR of its items' hashes; an empty bucket is 0).
+/// One number per bucket of the local index (the XOR of its items' hashes; an empty bucket is 0). `None`: the bucket
+/// changed and its number was not made since.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BucketDigests(Vec<u128>);
+pub struct BucketDigests(Vec<Option<u128>>);
 
 /// The hash of one item: every part with its length in front, so no two splits of the same bytes read alike.
 fn item(parts: &[&[u8]]) -> u128 {
@@ -69,14 +71,26 @@ pub(super) fn toggle_row(
 
 impl BucketDigests {
     /// The numbers `state.db` holds, one per bucket.
-    pub(super) fn of(numbers: Vec<u128>) -> Self {
+    pub(super) fn of(numbers: Vec<Option<u128>>) -> Self {
         Self(numbers)
+    }
+
+    /// Whether every number is known.
+    pub(super) fn all_known(&self) -> bool {
+        self.0.iter().all(Option::is_some)
+    }
+
+    /// `bucket` was read, and this is its number.
+    pub(super) fn made(&mut self, bucket: u32, number: u128) {
+        if let Some(known) = self.0.get_mut(bucket as usize) {
+            *known = Some(number);
+        }
     }
 
     /// The numbers of a whole index in memory: a scan of every record. What the kept ones are held against.
     #[cfg(test)]
     pub fn scan(local: &LocalSearchIndex) -> Self {
-        let mut digests = Self(vec![0; local.index.num_shards() as usize]);
+        let mut digests = Self(vec![Some(0); local.index.num_shards() as usize]);
         for (id, record) in &local.records {
             digests.toggle(&local.index, id, &record.name);
         }
@@ -87,7 +101,7 @@ impl BucketDigests {
     #[cfg(test)]
     pub fn toggle(&mut self, index: &SearchIndex, id: &str, name: &str) {
         if self.0.is_empty() {
-            self.0 = vec![0; index.num_shards() as usize];
+            self.0 = vec![Some(0); index.num_shards() as usize];
         }
         if id.len() > MAX_SEARCH_INPUT_BYTES {
             return;
@@ -96,12 +110,15 @@ impl BucketDigests {
             return;
         };
         let tokens: Vec<&str> = parsed.tokens.iter().map(String::as_str).collect();
-        toggle_row(index, !0, id, &parsed.normalized, &tokens, &mut self.0);
+        let mut numbers: Vec<u128> = self.0.iter().map(|number| number.unwrap_or(0)).collect();
+        toggle_row(index, !0, id, &parsed.normalized, &tokens, &mut numbers);
+        self.0 = numbers.into_iter().map(Some).collect();
     }
 
-    /// The number of `bucket` (0 for a bucket that holds nothing, and for one this index does not have).
-    pub fn get(&self, bucket: u32) -> u128 {
-        self.0.get(bucket as usize).copied().unwrap_or(0)
+    /// The number of `bucket` (0 for a bucket that holds nothing, and for one this index does not have); `None`: not
+    /// known now.
+    pub fn get(&self, bucket: u32) -> Option<u128> {
+        self.0.get(bucket as usize).copied().unwrap_or(Some(0))
     }
 }
 
@@ -123,12 +140,12 @@ mod tests {
     fn a_bucket_without_items_is_zero_and_a_file_in_and_out_is_nothing() {
         let index = SearchIndex::new(DEFAULT_NUM_SHARDS);
         let mut digests = BucketDigests::default();
-        assert_eq!(digests.get(5), 0);
+        assert_eq!(digests.get(5), Some(0));
         digests.toggle(&index, "file-1", "Annual report 2026.pdf");
         assert_ne!(differing(&digests, &BucketDigests::default()), BTreeSet::new());
         digests.toggle(&index, "file-1", "Annual report 2026.pdf");
         assert!(
-            (0..DEFAULT_NUM_SHARDS).all(|bucket| digests.get(bucket) == 0),
+            (0..DEFAULT_NUM_SHARDS).all(|bucket| digests.get(bucket) == Some(0)),
             "taken out again"
         );
     }
@@ -211,6 +228,6 @@ mod tests {
         let mut digests = BucketDigests::default();
         digests.toggle(&index, "file-1", &"x".repeat(MAX_SEARCH_INPUT_BYTES + 1));
         digests.toggle(&index, &"i".repeat(MAX_SEARCH_INPUT_BYTES + 1), "fine.txt");
-        assert!((0..DEFAULT_NUM_SHARDS).all(|bucket| digests.get(bucket) == 0));
+        assert!((0..DEFAULT_NUM_SHARDS).all(|bucket| digests.get(bucket) == Some(0)));
     }
 }

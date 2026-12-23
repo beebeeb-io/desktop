@@ -35,6 +35,11 @@ const PLAN_STILL_CHARGED: u8 = 1;
 const ALREADY_SCHEDULED: u8 = 2;
 /// `delete-cancel` spends the token and closes the connection: no answer.
 const CANCEL_ANSWER_LOST: u8 = 3;
+/// A store renews the plan: `delete-request` answers its notice (409, `can_continue`) before it spends the step-up,
+/// unless the request says the person knows; the state read says it while a deletion is scheduled.
+const STORE_RENEWS: u8 = 4;
+/// `delete-request` answers that notice whatever the request says.
+const STORE_NOTICE_ALWAYS: u8 = 5;
 
 /// The fake Beebeeb, and what it saw.
 struct Fake {
@@ -97,7 +102,21 @@ fn fake() -> Fake {
                 }
             }
             "POST /api/v1/auth/account/delete-request" => {
-                // As Beebeeb: the extractor consumes the token before the handler reads anything.
+                let store = match mode_in.load(Ordering::SeqCst) {
+                    STORE_RENEWS => body["store_renewal_known"] != json!(true),
+                    mode => mode == STORE_NOTICE_ALWAYS,
+                };
+                if store {
+                    return Reply::json(
+                        409,
+                        json!({
+                            "error": "managed_by_apple", "code": "delete_subscription_active", "message": "words",
+                            "store_subscription_active": true, "can_continue": true,
+                            "manage_url": "https://apps.apple.com/account/subscriptions",
+                        }),
+                    );
+                }
+                // As Beebeeb: the step-up's token is consumed before the code is read.
                 if !tokens.spend(request) {
                     return Reply::error(403, "step_up_required");
                 }
@@ -122,6 +141,7 @@ fn fake() -> Fake {
             "GET /api/v1/auth/account/deletion" => match *state_in.lock().unwrap() {
                 "scheduled" => Reply::ok(json!({
                     "state": "scheduled", "shred_after": SHRED_AFTER, "cancel_until": CANCEL_UNTIL,
+                    "store_subscription_active": mode_in.load(Ordering::SeqCst) == STORE_RENEWS,
                 })),
                 "requested" => Reply::ok(json!({ "state": "requested", "link_expires_at": "2099-01-01T00:00:00Z" })),
                 _ => Reply::ok(json!({ "state": "none" })),
@@ -205,7 +225,7 @@ fn deletion_request_schedules_nothing() {
     let turn = signed_in(&engine);
 
     engine
-        .request_account_deletion_for(turn, secret(PASSWORD), CODE)
+        .request_account_deletion_for(turn, secret(PASSWORD), CODE, false)
         .expect("the link goes out");
     assert_eq!(fake.asked("POST /api/v1/auth/account/delete-request"), 1);
     assert_eq!(
@@ -227,14 +247,14 @@ fn a_wrong_code_hands_the_confirmation_back() {
     let turn = signed_in(&engine);
 
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), WRONG_CODE),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), WRONG_CODE, false),
         Err(DeletionError::WrongCode)
     );
     assert_eq!(*fake.state.lock().unwrap(), "none", "a wrong code asks nothing");
     // Not a code at all: refused before anything is sent.
     let before = fake.api.routes().len();
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), "12"),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), "12", false),
         Err(DeletionError::WrongCode)
     );
     assert_eq!(
@@ -245,7 +265,7 @@ fn a_wrong_code_hands_the_confirmation_back() {
     // The same password, kept by the host, works with the right code: the server spent the first token, so core
     // proves the password again (a new step-up) and the person never types it twice.
     engine
-        .request_account_deletion_for(turn, secret(PASSWORD), CODE)
+        .request_account_deletion_for(turn, secret(PASSWORD), CODE, false)
         .expect("the right code goes through");
     assert_eq!(fake.asked("POST /api/v1/auth/confirm-opaque-start"), 2);
     assert_eq!(*fake.state.lock().unwrap(), "requested");
@@ -310,16 +330,79 @@ fn subscription_refusal_is_honest() {
 
     fake.mode.store(PLAN_STILL_CHARGED, Ordering::SeqCst);
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, false),
         Err(DeletionError::SubscriptionActive),
         "never a wrong code, never 'offline'"
     );
     fake.mode.store(ALREADY_SCHEDULED, Ordering::SeqCst);
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, false),
         Err(DeletionError::AlreadyScheduled)
     );
     assert_eq!(*fake.state.lock().unwrap(), "none", "no link went out");
+}
+
+/// The bodies of the delete requests that were sent (a step-up's bodies name neither field).
+fn request_bodies(fake: &Fake) -> Vec<Value> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text.split(' ').next()?).ok())
+        .filter(|body| body.get("code").is_some())
+        .collect()
+}
+
+#[test]
+fn a_store_plan_is_told_first_and_the_word_goes_on() {
+    let fake = fake();
+    let engine = engine(&fake.api.base);
+    let turn = signed_in(&engine);
+    fake.mode.store(STORE_RENEWS, Ordering::SeqCst);
+
+    assert_eq!(
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, false),
+        Err(DeletionError::StoreRenews)
+    );
+    assert_eq!(*fake.state.lock().unwrap(), "none", "no link went out");
+    engine
+        .request_account_deletion_for(turn, secret(PASSWORD), CODE, true)
+        .expect("the person knows, and goes on");
+    assert_eq!(*fake.state.lock().unwrap(), "requested");
+    assert_eq!(
+        request_bodies(&fake),
+        vec![
+            json!({ "code": CODE }),
+            json!({ "code": CODE, "store_renewal_known": true })
+        ],
+        "the word is in no request but the one it was given for"
+    );
+}
+
+#[test]
+fn the_notice_in_answer_to_the_word_is_a_plan_in_the_way() {
+    let fake = fake();
+    let engine = engine(&fake.api.base);
+    let turn = signed_in(&engine);
+    fake.mode.store(STORE_NOTICE_ALWAYS, Ordering::SeqCst);
+    assert_eq!(
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, true),
+        Err(DeletionError::SubscriptionActive),
+        "never the same notice again"
+    );
+}
+
+#[test]
+fn a_scheduled_deletion_says_that_a_store_renews_the_plan() {
+    let fake = fake();
+    let engine = engine(&fake.api.base);
+    let turn = signed_in(&engine);
+    fake.mode.store(STORE_RENEWS, Ordering::SeqCst);
+    *fake.state.lock().unwrap() = "scheduled";
+    assert!(matches!(
+        engine.account_deletion_for(turn),
+        Ok(DeletionState::Scheduled { store_renews: true, .. })
+    ));
 }
 
 #[test]
@@ -337,7 +420,7 @@ fn late_answer_dropped() {
     };
     assert_ne!(other, turn);
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, false),
         Err(DeletionError::NotSignedIn)
     );
     assert_eq!(engine.account_deletion_for(turn), Err(DeletionError::NotSignedIn));
@@ -359,7 +442,7 @@ fn late_answer_dropped() {
     // The link went out before the session moved, so the answer says it was sent (the window tells it after an unlock
     // for the same account), never "nothing was sent".
     assert_eq!(
-        engine.request_account_deletion_for(now, secret(PASSWORD), CODE),
+        engine.request_account_deletion_for(now, secret(PASSWORD), CODE, false),
         Err(DeletionError::SentThenMoved)
     );
 }
@@ -381,7 +464,7 @@ fn a_lock_during_the_step_up_mails_no_link() {
             .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
     }));
     assert_eq!(
-        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE),
+        engine.request_account_deletion_for(turn, secret(PASSWORD), CODE, false),
         Err(DeletionError::NotSignedIn)
     );
     assert_eq!(
@@ -413,6 +496,7 @@ fn the_state_reads_beebeebs_three_answers() {
         Ok(DeletionState::Scheduled {
             shred_after: at(SHRED_AFTER),
             cancel_until: at(CANCEL_UNTIL),
+            store_renews: false,
         })
     );
 }
@@ -423,9 +507,9 @@ fn password_never_logged() {
     let engine = engine(&fake.api.base);
     let turn = signed_in(&engine);
 
-    let wrong = engine.request_account_deletion_for(turn, secret(PASSWORD), WRONG_CODE);
+    let wrong = engine.request_account_deletion_for(turn, secret(PASSWORD), WRONG_CODE, false);
     engine
-        .request_account_deletion_for(turn, secret(PASSWORD), CODE)
+        .request_account_deletion_for(turn, secret(PASSWORD), CODE, false)
         .expect("asked");
     // OPAQUE: the password is in no request, neither a body nor a header.
     let seen = fake.seen.lock().unwrap().clone();

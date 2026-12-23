@@ -823,8 +823,8 @@ impl StateDb {
     /// after its anchor. Idempotent: rows already in the log are skipped. Returns how many rows it wrote.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn record_first_listing_changes(&self) -> Result<usize> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT file_id FROM files WHERE status = 'cloud_only'
@@ -978,6 +978,10 @@ impl StateDb {
             "UPDATE operation_queue SET claim_id = NULL, claimed_at = NULL WHERE claim_id IS NOT NULL",
             [],
         )?;
+        if cfg!(target_os = "macos") {
+            super::local_moves::resume_paused_renames_conn(&tx, now_secs())?;
+        }
+        settling::shorten_waits_conn(&tx, now_secs())?;
         // §7.1: an alias is kept 30 days; the daily sweep is the runner's.
         tx.execute(
             "DELETE FROM id_aliases WHERE created_at < ?1",
@@ -1023,6 +1027,13 @@ impl StateDb {
         #[cfg(not(target_os = "macos"))]
         let resnapshot_requested = false;
         tx.commit()?;
+        drop(conn);
+        // Of its own: a failure here must not undo the repair above.
+        if cfg!(target_os = "macos")
+            && let Err(error) = self.put_back_given_up_renames()
+        {
+            tracing::warn!(%error, "a refused rename or move could not be put back at the start");
+        }
         Ok(EngineStartRepair {
             claims_cleared,
             released_payloads,

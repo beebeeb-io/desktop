@@ -89,7 +89,7 @@ pub(super) struct PreparedFinderModify {
     pub(super) payload: serde_json::Value,
 }
 
-/// The answer to a new item with a name that is never sent ([`is_ignored_finder_name`]). Nothing is queued.
+/// The answer to a new item with a name that is never sent (`ignored_names.rs`). Nothing is queued.
 pub(super) fn ignored_finder_item(filename: &str) -> FinderWriteOutcome {
     FinderWriteOutcome::Ignored {
         message: format!("{filename} is not synced"),
@@ -122,6 +122,9 @@ pub struct VersionConflictEntry {
 /// ([`crate::sign_out::kept_names`]'s `with_suffix`, 255 bytes): the stem is cut at a character boundary,
 /// never the suffix, the counter or the extension. The device is cut first, to
 /// [`KEEP_BOTH_DEVICE_MAX_BYTES`], so the suffix always leaves the stem room.
+///
+/// The copy is a new file, and one with an unfinished ending (`gear.part`) is never sent: there the suffix comes after
+/// the whole name.
 pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::collections::HashSet<String>) -> String {
     let device = crate::sign_out::kept_names::prefix_within(device, KEEP_BOTH_DEVICE_MAX_BYTES);
     let mut counter = 1u32;
@@ -131,42 +134,16 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
         } else {
             format!(" ({device}, {hhmm}) {counter}")
         };
-        let candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        let mut candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        if is_left_out_only_when_new(&candidate) {
+            let room = crate::sign_out::kept_names::MAX_NAME_BYTES.saturating_sub(suffix.len());
+            candidate = format!("{}{suffix}", crate::sign_out::kept_names::prefix_within(original, room));
+        }
         if !taken.contains(&candidate.to_lowercase()) {
             return candidate;
         }
         counter += 1;
     }
-}
-
-/// OS bookkeeping files (Windows `desktop.ini`/`Thumbs.db`, macOS `.DS_Store`, Office `~$` locks): never
-/// uploaded, never listed in Files. Rows already on the server are only hidden, not deleted.
-pub fn is_system_file_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" || trimmed.starts_with("~$")
-}
-
-pub fn is_ignored_finder_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || is_system_file_name(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        trimmed,
-        ".DS_Store" | ".DocumentRevisions-V100" | ".Spotlight-V100" | ".TemporaryItems" | ".Trashes" | "TemporaryItems"
-    ) || trimmed.starts_with("._")
-        || trimmed.starts_with("~$")
-        // LibreOffice/OpenOffice lock file: `.~lock.<name>#`
-        || (trimmed.starts_with(".~lock.") && trimmed.ends_with('#'))
-        || trimmed.ends_with('~')
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".temp")
-        || lower.ends_with(".swp")
-        || lower.ends_with(".swo")
-        || lower.ends_with(".part")
-        || lower.ends_with(".crdownload")
 }
 
 pub fn version_conflict_feed_from_db(db: &StateDb) -> anyhow::Result<Vec<VersionConflictEntry>> {
@@ -1482,18 +1459,5 @@ mod windows_cf {
         assert_eq!(r.names(), ["same.txt"], "no copy is made");
         r.trash("aaaa0000-0000-4000-8000-00000000a283");
         assert!(r.names().is_empty(), "the row's own entry is removed");
-    }
-}
-
-#[cfg(test)]
-mod ignore_rule_tests {
-    use super::is_ignored_finder_name;
-
-    #[test]
-    fn libreoffice_lock_files_are_ignored() {
-        assert!(is_ignored_finder_name(".~lock.report.odt#"));
-        assert!(is_ignored_finder_name(".~lock.a b.docx#"));
-        assert!(!is_ignored_finder_name("report.odt"));
-        assert!(!is_ignored_finder_name(".~lock.notes"));
     }
 }

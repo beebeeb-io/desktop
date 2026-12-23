@@ -3,9 +3,9 @@
 use super::*;
 #[test]
 fn test_1698_review_trash_echo_marks_descendants_of_an_already_parked_folder() {
-    // Finder trashing a
-    // folder parks ONLY the folder row (`queue_finder_delete`); the
-    // server's `file_trash` echo is what marks the descendants. The
+    // An earlier version parked ONLY the folder row when Finder trashed a
+    // folder, and an item can come into it since; the server's
+    // `file_trash` echo is what marks those descendants. The
     // parked-root early return discarded the echo entirely, so nested
     // rows stayed unmarked — and `prune_absent` protects only children
     // whose IMMEDIATE parent is `Trashing`, so grandchildren could drop

@@ -874,6 +874,8 @@ pub struct ItemPresentation {
     pub unparked_finder_upload: bool,
     /// A Finder upload of this file has parked (attempts used up, spec §9.1).
     pub parked_finder_upload: bool,
+    /// The newest server name could not be read; the row shows an older one.
+    pub name_unreadable: bool,
     /// Only the tests read it (production never did, and macOS warned on the unread field):
     /// the flag exists in a test build alone.
     #[cfg(any(test, feature = "test-support"))]
@@ -934,9 +936,7 @@ pub enum QueuedRow<'a> {
         size_bytes: i64,
         modified_at: i64,
     },
-    /// A delete in Finder: the item's own row; what is in a folder follows with the server's word of the trash.
-    Trashed { file_id: &'a str },
-    /// A delete in the sync folder: the row and everything in it.
+    /// A delete in Finder or the sync folder: the row and everything in it.
     TrashedWithContents { file_id: &'a str },
 }
 

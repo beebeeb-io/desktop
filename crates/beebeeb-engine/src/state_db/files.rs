@@ -1224,6 +1224,11 @@ impl StateDb {
             params![file_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let name_unreadable: bool = tx.query_row(
+            "SELECT COALESCE(name_unreadable, 0) <> 0 FROM files WHERE file_id = ?1",
+            params![file_id],
+            |row| row.get(0),
+        )?;
         tx.commit()?;
         Ok(Some(ItemPresentation {
             contract,
@@ -1231,6 +1236,7 @@ impl StateDb {
             held_write_queued,
             unparked_finder_upload,
             parked_finder_upload,
+            name_unreadable,
             #[cfg(any(test, feature = "test-support"))]
             version_filled: _version_filled,
         }))
@@ -1425,7 +1431,7 @@ impl StateDb {
     /// sent too: on a Mac the system has its own copy of those. Elsewhere the refresh calls `purge_ended_shares`.
     pub fn purge_revoked_shared_content(&self, active_shared_root_ids: &[String]) -> Result<Vec<RevokedSharedCache>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let revoked = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
         purge_shared_rows_conn(&tx, &revoked)?;
         tx.commit()?;

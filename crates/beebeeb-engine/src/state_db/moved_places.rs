@@ -29,8 +29,8 @@
 //! - `enqueue_local_rename` (a file, or a folder with what is in it), `fold_local_rename`: the entry is at the new
 //!   place already, so they have to call [`forget_place_conn`]; a line left there ends at the next look, which finds
 //!   the entry at its row's place.
-//! - `enqueue_app_rename` (Mac; Windows only for names it allows no file), `revert_app_rename` (Mac; Windows when the
-//!   server refuses a change as protected): a line, as for a pull.
+//! - `enqueue_app_rename` (Mac; Windows only for names it allows no file), `put_back_refused_rename` (Mac; Windows when
+//!   the server refuses a change): a line, as for a pull.
 //!
 //! Only Windows has entries that can be cut off this way, so only Windows (and test builds) has the trigger: elsewhere
 //! the table stays empty and every question here gives back the path it was asked with, after one lookup.

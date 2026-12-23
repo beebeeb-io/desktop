@@ -1695,7 +1695,7 @@ impl<C: CredentialStores> Engine<C> {
         self.config.state_dir.join(PARKED_INDEX)
     }
 
-    fn parked_ids(&self) -> Vec<String> {
+    pub(super) fn parked_ids(&self) -> Vec<String> {
         std::fs::read_to_string(self.parked_index())
             .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default()

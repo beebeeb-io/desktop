@@ -888,6 +888,11 @@ pub trait ViewerSource {
     fn draft_saved(&mut self, _sent: &str, _base: u32) {}
     /// The text editor closed with nothing left to keep (saved, or dropped by the person): the draft goes for good.
     fn draft_end(&mut self) {}
+    /// The engine counts the open Office document as unsaved and refuses a sign-out for it. `as_saved`: its editor
+    /// holds the saved content; once every edit is answered it counts no more.
+    fn counts_unsaved(&mut self, _file_id: &str, _as_saved: bool) -> bool {
+        false
+    }
     /// What is unsaved in the open editor is sealed on this PC as it is now (asked while the app is locked).
     fn draft_safe(&self, _file_id: &str) -> bool {
         false

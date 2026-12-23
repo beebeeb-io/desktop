@@ -299,6 +299,25 @@ fn a_window_that_ships_or_runs_on_the_engine_never_shows_the_sample_as_results()
     }
 }
 
+/// A disk that is too full for the index: the window says what helps, with Try again, and no other state says it.
+#[test]
+fn a_disk_that_is_too_full_is_said_with_what_helps() {
+    let mut state = init();
+    super::no_room(&mut state);
+    let rt = window(state);
+    assert_eq!(text(&rt, "search-unavailable-title"), "Search isn't available yet");
+    assert!(has(&rt, "search-unavailable-retry"), "Try again is there");
+    let device = beebeeb_engine::device_word!();
+    let line = format!("Search needs more room. Free up some space on {device}, then try again.");
+    assert!(
+        rt.elements().into_iter().filter_map(|e| e.text).any(|t| t == line),
+        "the line under the title"
+    );
+    assert!(!has(&rt, "search-why"));
+    assert!(!SearchUi::default().needs_room("Contr"));
+    assert!(!SearchUi::first(true).needs_room("Contr"));
+}
+
 /// Only a board frame's scene makes the sample: no source file outside this group names it, so
 /// no path of the running app (`state::init_on_engine`, `shell::run`) can put it in a window.
 #[test]

@@ -17,8 +17,10 @@
 //!
 //! A staged copy that is there and cannot be read at all, at a Mac's account switch: nothing is changed either, and the
 //! person is told which files those are ([`LostFolderWord::Unreadable`]) and can go on without them
-//! ([`Engine::keep_the_rest_and_switch`]). Such a copy then gets a second name in the kept folder, which reads none of
-//! its bytes; when the disk refuses that too, it goes with the account's data and is counted with the other changes.
+//! ([`Engine::keep_the_rest_and_switch`]). Such a copy is never deleted and never read: it gets a second name in the kept
+//! folder; when the disk refuses that it is moved there; when that fails too it stays where it is, with a note that keeps
+//! it out of every clean-up ([`crate::left_in_place`]), and the person is told where. All of it before the account's data
+//! is cleared, and taken back when the switch does not get that far, also at the start after a stop halfway.
 //!
 //! Another account can be the one that signed in since: what is told then says that the changes are not its own.
 //!
@@ -28,6 +30,7 @@
 //!
 //! Must not: log a name or a path, remove a staged copy before the database is set aside.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::account_switch::{copy_new, same_bytes};
@@ -36,8 +39,8 @@ use super::{CredentialStores, Engine};
 use crate::account_binding::same_account;
 use crate::config::{DesktopConfig, KeptUnsentNote};
 use crate::sign_out::kept_names::{KeptRole, event_folder_name, kept_relative_path, with_suffix};
-use crate::sign_out::waiting::{WaitingChanges, WriteState};
-use crate::state_db::StateDb;
+use crate::sign_out::waiting::{WaitingChanges, WaitingWrite, WriteState, staged_copy_exists};
+use crate::state_db::{PendingOperation, StateDb};
 
 /// What became of a lost folder's waiting changes, for the window that tells it ([`Engine::lost_folder_word`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +56,10 @@ pub enum LostFolderWord {
 /// The waiting files whose staged copies are there and cannot be read.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnreadableFiles {
-    /// The names of the ones the person was not asked about before, for the person's own screen only.
+    /// The names of all of them, also of the ones the person answered for before, for the person's own screen only.
     pub names: Vec<String>,
+    /// There are other files, which can be copied.
+    pub other_files: bool,
     /// The staged copies, with the ones of earlier questions: an answer is about these and no others.
     copies: Vec<PathBuf>,
 }
@@ -83,6 +88,9 @@ pub struct KeptFromLostFolder {
     pub sealed: usize,
     /// Files now in `folder` whose bytes are not the ones that were saved: kept as they are, not counted in `files`.
     pub damaged: usize,
+    /// Files that cannot be read and could not be moved: they stay in `in_place_folder`.
+    pub in_place: usize,
+    pub in_place_folder: Option<PathBuf>,
     /// The dated folder the files are in; `None` when there were none.
     pub folder: Option<PathBuf>,
     /// The changes are not proven to be the signed-in account's own.
@@ -97,6 +105,8 @@ impl KeptFromLostFolder {
             others: self.others,
             sealed: self.sealed,
             damaged: self.damaged,
+            in_place: self.in_place,
+            in_place_folder: self.in_place_folder.as_ref().map(|folder| folder.to_string_lossy().into_owned()),
             folder: self.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned()),
             of_another_account: self.of_another_account,
         }
@@ -108,6 +118,8 @@ impl KeptFromLostFolder {
             others: note.others,
             sealed: note.sealed,
             damaged: note.damaged,
+            in_place: note.in_place,
+            in_place_folder: note.in_place_folder.map(PathBuf::from),
             folder: note.folder.map(PathBuf::from),
             of_another_account: note.of_another_account,
         }
@@ -125,8 +137,9 @@ pub(super) struct Keeping {
     in_kept_root: bool,
     /// The staged copies that now have a copy.
     staged: Vec<PathBuf>,
-    /// The staged copies that could not be read and that the person did not answer for.
-    unreadable: UnreadableFiles,
+    /// The unreadable copies that were moved into the folder, by where they were staged, and the ones that got a note.
+    moved: Vec<(PathBuf, PathBuf)>,
+    left: Vec<PathBuf>,
     /// The sealed copies this call made, and the folder they are in when this call made it.
     sealed: Vec<PathBuf>,
     sealed_folder: Option<PathBuf>,
@@ -135,7 +148,17 @@ pub(super) struct Keeping {
 impl Keeping {
     /// Everything this keep made goes again: the staged copies are all still there.
     pub(super) fn undo(mut self) {
-        self.drop_folder();
+        for copy in &self.left {
+            crate::left_in_place::forget(copy);
+        }
+        // A moved file is the only one there is: a folder that still has one stays, and the next start tries again.
+        let mut all_back = true;
+        for (copy, to) in &self.moved {
+            all_back &= crate::left_in_place::carry_back(copy, to);
+        }
+        if all_back {
+            self.drop_folder();
+        }
         for copy in &self.sealed {
             let _ = std::fs::remove_file(copy);
         }
@@ -233,20 +256,98 @@ impl<C: CredentialStores> Engine<C> {
         of_another_account: bool,
         without: &[PathBuf],
     ) -> Result<Keeping, NothingKept> {
+        const UNREADABLE: &str = "the local list could not be read";
+        let nothing = |why| NothingKept { why, unreadable: UnreadableFiles::default() };
+        if in_kept_root {
+            crate::left_in_place::settle(db, Vec::new());
+        }
+        let waiting = WaitingChanges::read(db).map_err(|_| nothing(UNREADABLE))?;
+        let (hashes, mut unreadable) = self.read_the_copies(db, root, &waiting).map_err(nothing)?;
+        // One the person did not answer for: asked about before anything is made, with all the others.
+        if in_kept_root && unreadable.copies.iter().any(|copy| !without.contains(copy)) {
+            // What was answered before stays answered: the next answer is about all of them.
+            unreadable.copies.extend_from_slice(without);
+            return Err(NothingKept { why: "a staged copy could not be read", unreadable });
+        }
         let mut keeping = Keeping {
             in_kept_root,
             ..Keeping::default()
         };
         keeping.kept.of_another_account = of_another_account;
-        let kept = self.keep_all(db, root, sealed_to, without, &mut keeping).and_then(|()| {
-            keeping.unreadable.names.is_empty().then_some(()).ok_or("a staged copy could not be read")
-        });
-        let Err(why) = kept else { return Ok(keeping) };
-        let mut unreadable = std::mem::take(&mut keeping.unreadable);
-        // What was answered before stays answered: the next answer is about all of them.
-        unreadable.copies.extend_from_slice(without);
-        keeping.undo();
-        Err(NothingKept { why, unreadable })
+        match self.keep_all(db, root, sealed_to, without, &waiting, hashes, &mut keeping) {
+            Ok(()) => Ok(keeping),
+            Err(why) => {
+                keeping.undo();
+                Err(nothing(why))
+            }
+        }
+    }
+
+    /// The hash of every staged copy a keep looks at (`None`: it cannot be read), and the ones that cannot. A virus scanner
+    /// can hold a copy a moment, so those are tried a few times: one short wait for all of them together.
+    fn read_the_copies(
+        &self,
+        db: &StateDb,
+        root: &Path,
+        waiting: &WaitingChanges,
+    ) -> Result<(Hashes, UnreadableFiles), &'static str> {
+        let mut hashes = Hashes::new();
+        for wait in [200, 200, 200, 200, 0] {
+            let unreadable = self.look_at_the_copies(db, root, waiting, &mut hashes)?;
+            if unreadable.copies.is_empty() || wait == 0 {
+                return Ok((hashes, unreadable));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            hashes.retain(|_, hash| hash.is_some());
+        }
+        Err("a staged copy could not be read")
+    }
+
+    /// One look at the copies that are not in `hashes` yet, in the order [`Self::keep_all`] takes them.
+    fn look_at_the_copies(
+        &self,
+        db: &StateDb,
+        root: &Path,
+        waiting: &WaitingChanges,
+        hashes: &mut Hashes,
+    ) -> Result<UnreadableFiles, &'static str> {
+        let mut unreadable = UnreadableFiles::default();
+        for file in &waiting.files {
+            let mut earlier = 0;
+            let mut newer_given_up = false;
+            let mut named = false;
+            for write in file.writes.iter().rev() {
+                let Some(staged) = copy_of(write, newer_given_up) else { continue };
+                let op = operation(db, write)?;
+                if self.is_the_persons_own_file(&op, root, staged) {
+                    continue;
+                }
+                let hash = hashes.entry(staged.clone()).or_insert_with(|| hash_of_staged(staged)).clone();
+                newer_given_up = is_damaged(db, staged, hash.as_deref())?;
+                if hash.is_none() {
+                    if !std::mem::replace(&mut named, true) {
+                        let mut name = kept_relative_path(file.path.as_deref(), &write.op_id, role(earlier));
+                        unreadable.names.extend(name.pop());
+                    }
+                    unreadable.copies.push(staged.clone());
+                    continue;
+                }
+                // A sealed one is not copied as a file: only its account opens it.
+                // An earlier save of a file that is named is no other file.
+                unreadable.other_files |= !named && !is_sealed(op.metadata_json.as_deref());
+                if !newer_given_up {
+                    earlier += 1;
+                }
+            }
+        }
+        Ok(unreadable)
+    }
+
+    /// An older version's folder backup: the source is the person's own file and stays where it is.
+    fn is_the_persons_own_file(&self, op: &PendingOperation, root: &Path, staged: &Path) -> bool {
+        op.backup_source_key.is_some()
+            && !staged.starts_with(root)
+            && !crate::is_disposable_cache_path(self.identity, staged)
     }
 
     /// Whether `db` is proven to be the signed-in account's.
@@ -258,78 +359,60 @@ impl<C: CredentialStores> Engine<C> {
         matches!(db.owner(), Ok(Some(owner)) if same_account(&owner, &session) == Some(true))
     }
 
+    #[allow(clippy::too_many_arguments)] // what one keep reads, and what it makes
     fn keep_all(
         &self,
         db: &StateDb,
         root: &Path,
         sealed_to: &Path,
         without: &[PathBuf],
+        waiting: &WaitingChanges,
+        mut hashes: Hashes,
         keeping: &mut Keeping,
     ) -> Result<(), &'static str> {
         const UNREADABLE: &str = "the local list could not be read";
-        let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
+        // The unreadable copies the disk gave no second name, moved last: until then everything can be taken back.
+        let mut to_move = Vec::new();
         keeping.kept.others = waiting.others.len() + held_changes(db).map_err(|_| UNREADABLE)?;
         for file in &waiting.files {
             let mut earlier = 0;
             // The newest copy could not be handed over: the save before it is then the best there is.
             let mut newer_given_up = false;
-            let mut named = false;
             // The newest first: it gets the plain name.
             for write in file.writes.iter().rev() {
-                let staged = match (write.state, &write.payload_path) {
-                    (WriteState::Copied, Some(staged)) => staged,
-                    (WriteState::Covered, Some(staged))
-                        if newer_given_up && crate::sign_out::waiting::staged_copy_exists(staged) =>
-                    {
-                        staged
-                    }
-                    (WriteState::Covered, _) => continue,
-                    _ => {
+                let Some(staged) = copy_of(write, newer_given_up) else {
+                    if write.state != WriteState::Covered {
                         keeping.kept.others += 1;
-                        continue;
                     }
+                    continue;
                 };
-                let op = db.get_operation(&write.op_id).map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)?;
-                // An older version's folder backup: the source is the person's own file and stays where it is.
-                if op.backup_source_key.is_some()
-                    && !staged.starts_with(root)
-                    && !crate::is_disposable_cache_path(self.identity, staged)
-                {
+                let op = operation(db, write)?;
+                if self.is_the_persons_own_file(&op, root, staged) {
                     continue;
                 }
                 // Before a folder is made for it: a copy that cannot be read, or is damaged, is no file to hand over.
-                let recorded = db.staged_payload_hash(&staged.to_string_lossy()).map_err(|_| UNREADABLE)?;
-                let hash = hash_of_staged(staged);
-                let unreadable = hash.is_none();
-                let damaged = hash.is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash));
+                let hash = hashes.entry(staged.clone()).or_insert_with(|| hash_of_staged(staged)).clone();
+                let damaged = is_damaged(db, staged, hash.as_deref())?;
                 if damaged && !keeping.in_kept_root {
                     keeping.kept.others += 1;
                     newer_given_up = true;
                     continue;
                 }
-                let role = if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) };
-                let mut name = kept_relative_path(file.path.as_deref(), &write.op_id, role);
-                if unreadable {
-                    newer_given_up = true;
+                let mut name = kept_relative_path(file.path.as_deref(), &write.op_id, role(earlier));
+                if hash.is_none() {
                     if !without.contains(staged) {
-                        if !std::mem::replace(&mut named, true) {
-                            keeping.unreadable.names.extend(name.pop());
-                        }
-                        keeping.unreadable.copies.push(staged.clone());
-                    } else if self.give_a_second_name(keeping, root, staged, name) {
+                        return Err("a staged copy could not be read");
+                    }
+                    newer_given_up = true;
+                    if let Some(last) = name.last_mut() {
+                        *last = with_suffix(last, DAMAGED);
+                    }
+                    if self.give_a_second_name(keeping, root, staged, name.clone()) {
                         keeping.kept.damaged += 1;
                         keeping.staged.push(staged.clone());
-                    } else {
-                        keeping.kept.others += 1;
-                        // Nothing is in the folder that was made for it.
-                        if keeping.kept.files + keeping.kept.damaged == 0 {
-                            keeping.drop_folder();
-                        }
+                    } else if !to_move.iter().any(|(copy, _)| copy == staged) {
+                        to_move.push((staged.clone(), name));
                     }
-                    continue;
-                }
-                // Something could not be read, so nothing will be kept: only the names of the rest are looked for.
-                if !keeping.unreadable.names.is_empty() {
                     continue;
                 }
                 let sealed = is_sealed(op.metadata_json.as_deref());
@@ -380,21 +463,68 @@ impl<C: CredentialStores> Engine<C> {
                 keeping.staged.push(staged.clone());
             }
         }
+        for (staged, name) in to_move {
+            self.move_or_leave(keeping, root, staged, name)?;
+        }
+        // A folder that was made for a file that then stayed where it was.
+        if keeping.kept.files + keeping.kept.damaged == 0
+            && let Some(folder) = keeping.kept.folder.take_if(|folder| remove_empty_folders(folder))
+            && let Some(all) = folder.parent()
+        {
+            let _ = std::fs::remove_dir(all);
+        }
         Ok(())
     }
 
     /// A copy that cannot be read, kept without reading it: the same bytes on the disk under a second name, which stay when
     /// the staged one goes. `false`: the disk refused (another volume, or the fault is there too).
-    fn give_a_second_name(&self, keeping: &mut Keeping, root: &Path, staged: &Path, mut name: Vec<String>) -> bool {
-        if let Some(last) = name.last_mut() {
-            *last = with_suffix(last, DAMAGED);
-        }
+    fn give_a_second_name(&self, keeping: &mut Keeping, root: &Path, staged: &Path, name: Vec<String>) -> bool {
         let Ok((folder, name)) = self.place_for(keeping, root, name) else { return false };
-        (1..1000)
-            .map(|n| folder.join(if n == 1 { name.clone() } else { with_suffix(&name, &format!(" ({n})")) }))
-            .map(|to| std::fs::hard_link(staged, to))
-            .find(|linked| !matches!(linked, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists))
-            .is_some_and(|linked| linked.is_ok())
+        for to in free_names(&folder, &name) {
+            match std::fs::hard_link(staged, &to) {
+                Ok(()) => {
+                    crate::left_in_place::flush_folder(&to);
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// The same without a second name: the copy itself moves, unread. When that is refused too it stays where it is, with
+    /// the note that keeps it from being cleaned up. `Err`: not even the note could be made, so nothing may be cleared.
+    fn move_or_leave(
+        &self,
+        keeping: &mut Keeping,
+        root: &Path,
+        staged: PathBuf,
+        name: Vec<String>,
+    ) -> Result<(), &'static str> {
+        if let Ok((folder, name)) = self.place_for(keeping, root, name) {
+            for to in free_names(&folder, &name) {
+                match crate::left_in_place::carry(&staged, &to) {
+                    Ok(()) => {
+                        keeping.kept.damaged += 1;
+                        keeping.moved.push((staged, to));
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if !staged_copy_exists(&staged) {
+            crate::left_in_place::forget(&staged);
+            keeping.kept.others += 1;
+            return Ok(());
+        }
+        keeping.left.push(staged.clone());
+        crate::left_in_place::leave(&staged).map_err(|_| "a file could not be left in its place")?;
+        keeping.kept.in_place += 1;
+        keeping.kept.in_place_folder = staged.parent().map(Path::to_path_buf);
+        Ok(())
     }
 
     /// The folder and the file name for one copy, at its own path in the kept folder (made at the first one). A
@@ -428,7 +558,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder
     /// (always that one without a `root`).
-    fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
+    pub(super) fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
         let there = root.and_then(|root| root.ancestors().skip(1).find(|folder| folder.is_dir()));
         if let Some(folder) = there.and_then(|folder| new_kept_folder(folder).ok()) {
             return Some(folder);
@@ -477,15 +607,52 @@ fn held_changes(db: &StateDb) -> rusqlite::Result<usize> {
     Ok(held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count())
 }
 
-/// The hash of a staged copy; `None` when it cannot be read. Tried a few times: a virus scanner can hold it a moment.
-fn hash_of_staged(staged: &Path) -> Option<String> {
-    for wait in [200, 200, 200, 200, 0] {
-        if let Ok(hash) = crate::engine_bridge::sha256_file_hex(staged) {
-            return Some(hash);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(wait));
+/// The hashes of staged copies, by path; `None` for one that cannot be read.
+type Hashes = HashMap<PathBuf, Option<String>>;
+
+pub(super) fn hash_of_staged(staged: &Path) -> Option<String> {
+    crate::engine_bridge::sha256_file_hex(staged).ok()
+}
+
+/// The staged copy a keep hands over for `write`: its own, or that of a covered save when the newer one was given up.
+fn copy_of(write: &WaitingWrite, newer_given_up: bool) -> Option<&PathBuf> {
+    match (write.state, &write.payload_path) {
+        (WriteState::Copied, Some(staged)) => Some(staged),
+        (WriteState::Covered, Some(staged)) if newer_given_up && staged_copy_exists(staged) => Some(staged),
+        _ => None,
     }
-    None
+}
+
+fn operation(db: &StateDb, write: &WaitingWrite) -> Result<PendingOperation, &'static str> {
+    const UNREADABLE: &str = "the local list could not be read";
+    db.get_operation(&write.op_id).map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)
+}
+
+/// Whether a staged copy with this `hash` (`None`: unreadable) is not what was staged.
+fn is_damaged(db: &StateDb, staged: &Path, hash: Option<&str>) -> Result<bool, &'static str> {
+    let recorded = db
+        .staged_payload_hash(&staged.to_string_lossy())
+        .map_err(|_| "the local list could not be read")?;
+    Ok(hash.is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash)))
+}
+
+fn role(earlier: u32) -> KeptRole {
+    if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) }
+}
+
+/// Removes `folder` and the folders in it, never a file. Whether it is gone.
+fn remove_empty_folders(folder: &Path) -> bool {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_folders(&entry.path());
+        }
+    }
+    std::fs::remove_dir(folder).is_ok()
+}
+
+/// `name` in `folder`, then `name (2)` and on.
+fn free_names(folder: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
+    (1..1000).map(move |n| folder.join(if n == 1 { name.to_string() } else { with_suffix(name, &format!(" ({n})")) }))
 }
 
 fn is_sealed(metadata: Option<&str>) -> bool {

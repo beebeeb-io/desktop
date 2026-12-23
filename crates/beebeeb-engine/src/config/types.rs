@@ -392,6 +392,10 @@ pub struct KeptUnsentNote {
     pub others: usize,
     pub sealed: usize,
     pub damaged: usize,
+    /// Files that stay where they were staged, and the folder that is.
+    pub in_place: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_place_folder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     pub of_another_account: bool,

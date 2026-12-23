@@ -75,8 +75,9 @@ impl EngineBridge {
     ///
     /// 1. **Engine-internal paths + OS junk** — anything under `<root>/.beebeeb/`,
     ///    the `<root>/.beebeeb-sync.lock`, any `.beebeeb` path component, and the
-    ///    ignored-name set ([`is_ignored_finder_name`]: `.tmp`, `~$…`, `.DS_Store`,
-    ///    …). These are writes the engine itself (or the OS) makes constantly.
+    ///    ignored-name set ([`is_ignored_finder_name`]: `~$…`, `desktop.ini`, `.tmp`,
+    ///    …). These are writes the engine itself (or the OS) makes constantly. An unfinished name (`.tmp`, `.part`)
+    ///    counts for a new file only: at the place of an item it is that item's edit.
     /// 2. **Cloud Files placeholders** (Windows only) — a reparse point under the
     ///    sync root is something WE minted (placeholder seed or post-upload
     ///    convert). Hydration fills a placeholder's data stream WITHOUT clearing
@@ -146,7 +147,9 @@ impl EngineBridge {
             tracing::debug!("classify_local_path: rejected path with non-utf8 filename");
             return LocalPathVerdict::Skip;
         };
-        if is_ignored_finder_name(&file_name) {
+        // An ending alone (`.part`, `~`) leaves out a new file, not an edit of an item that has the name.
+        let only_an_edit = is_ignored_finder_name(&file_name);
+        if only_an_edit && !(is_left_out_only_when_new(&file_name) && self.a_file_of_the_account_is_at(sync_root, path)) {
             tracing::debug!("classify_local_path: rejected ignored/temp filename");
             return LocalPathVerdict::Skip;
         }
@@ -272,6 +275,11 @@ impl EngineBridge {
             }
         }
 
+        // No item's after all: a new file with an unfinished name.
+        if only_an_edit {
+            return LocalPathVerdict::Skip;
+        }
+
         // Filter 2 — Cloud Files placeholders are engine-owned (Windows only). An
         // untracked reparse point under the sync root is a placeholder we minted or
         // converted whose row is not written yet; the hydration write that fills it
@@ -340,6 +348,13 @@ impl EngineBridge {
             content_type: beebeeb_core::media::guess_mime_type(&file_name).map(str::to_string),
             base_version_identifier: None,
         })
+    }
+
+    /// Whether a live file of the account has its place at `path`. What cannot be read counts as none.
+    fn a_file_of_the_account_is_at(&self, sync_root: &Path, path: &Path) -> bool {
+        relative_db_path(sync_root, path)
+            .and_then(|rel| self.db.file_rows_at_disk(&rel).ok())
+            .is_some_and(|rows| rows.iter().any(|row| !row.is_dir() && row.status != FileStatus::Trashing))
     }
 
     /// The path a new item called `name` in the folder `parent_id` (`None`: the top level) gets in the account.

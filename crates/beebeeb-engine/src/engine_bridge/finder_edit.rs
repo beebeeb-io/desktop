@@ -19,6 +19,11 @@ pub(crate) fn is_sealed_office(metadata: &serde_json::Value) -> bool {
     metadata[STAGED_SEAL_KEY].as_str() == Some(STAGED_SEAL_OFFICE)
 }
 
+/// The metadata of a sealed copy whose own change is not in the queue any more.
+pub(crate) fn sealed_office_metadata() -> serde_json::Value {
+    serde_json::json!({ STAGED_SEAL_KEY: STAGED_SEAL_OFFICE })
+}
+
 /// The most one read of a content hash asks for: a file of any size is hashed in steps of this, never read whole.
 pub(crate) const STREAM_HASH_CHUNK: usize = 1024 * 1024;
 
@@ -371,17 +376,38 @@ impl EngineBridge {
         else {
             return Ok(ignored_finder_item(&target.filename));
         };
+        self.enqueue_placed(target, file_id, item_contract, old_path, new_path, true)
+    }
+
+    /// The op and the row's new place, for a change [`Self::queue_app_rename`] or `queue_finder_place` has checked.
+    /// `sends_name`: a move that keeps the name does not send it, so a rename made elsewhere meanwhile stays.
+    pub(super) fn enqueue_placed(
+        &self,
+        target: FinderWriteTarget,
+        file_id: String,
+        item_contract: Option<FileContractState>,
+        old_path: &str,
+        new_path: &str,
+        sends_name: bool,
+    ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
-        if self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
+        if !sends_name || self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
             payload["name_changed"] = false.into();
             payload["name_encrypted"] = serde_json::Value::Null;
         }
         // Where the item was, as `queue_local_rename_guarded` records it: a move of a subtree with foreign items is
         // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
-        payload["vacated_parent_id"] = row.and_then(|row| row.parent_id).into();
+        let vacated_parent = row.and_then(|row| row.parent_id);
+        // L15: said in the reply, and by the app once the server has the move (`owner_keys::note_owner_only_move`).
+        let owner_only = self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref());
+        if owner_only.is_some() {
+            payload["owner_only"] = serde_json::Value::Bool(true);
+            payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
+        }
+        payload["vacated_parent_id"] = vacated_parent.into();
         let op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -402,19 +428,22 @@ impl EngineBridge {
                 file_id: Some(file_id),
                 kind,
                 ignored: false,
-                message: "queued for encrypted sync".to_string(),
+                message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
             }),
         }
     }
 
     /// [`Self::start_item_modify`] for a change the sync folder's watcher found or the Files window asks for. `None`:
-    /// the name is one that is never sent ([`is_ignored_finder_name`]). The item on disk stays as it is.
+    /// the name is one that is never sent (`ignored_names.rs`). The item on disk stays as it is. An edit under an
+    /// unfinished name the item has already is sent; on a Mac a rename to one is too.
     fn start_finder_modify(
         &self,
         target: &FinderWriteTarget,
         guard: crate::backup_protect::DriveGuard,
     ) -> Result<Option<(String, Option<FileContractState>)>, EngineError> {
-        if !self.is_stopping() && is_ignored_finder_name(&target.filename) {
+        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some())
+            && is_left_out_only_when_new(&target.filename);
+        if !self.is_stopping() && is_ignored_finder_name(&target.filename) && !the_items_own {
             return Ok(None);
         }
         self.start_item_modify(target, guard).map(Some)
@@ -448,7 +477,7 @@ impl EngineBridge {
     /// same parent (the row's or its contract's: live rows may leave `parent_id` empty) is a content
     /// edit; so is the same name with a parent this device does not know, which shows no change. A
     /// move is a different parent PATH.
-    fn refuse_protected_drive_change(
+    pub(super) fn refuse_protected_drive_change(
         &self,
         file_id: &str,
         target: &FinderWriteTarget,
@@ -645,16 +674,13 @@ impl EngineBridge {
             present_as = presented;
         }
         let Some(contents_path) = target.contents_path.clone() else {
-            let (file_id, item_contract) =
-                self.start_item_modify(&target, crate::backup_protect::DriveGuard::Check)?;
-            return self.queue_finder_metadata(target, file_id, item_contract).map(|outcome| FpWrite {
-                outcome,
-                token: None,
-                present_as,
-            });
+            return self.queue_finder_place(target, present_as);
         };
         let (file_id, item_contract) =
             self.start_item_modify(&target, crate::backup_protect::DriveGuard::Check)?;
+        // A folder that takes no items does not cost the edit: the file stays where it is, and the reply says so.
+        let (parent_id, _turn) = self.place_of_save(&file_id, target.parent_id.take())?;
+        target.parent_id = parent_id;
         if skip_same_content
             && sealed.is_none()
             && self.modify_changes_nothing(&file_id, &target, &contents_path, contents)
@@ -673,8 +699,20 @@ impl EngineBridge {
                 present_as,
             });
         }
-        let prepared =
+        let mut prepared =
             self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed, skip_same_content)?;
+        let owner_only = self
+            .db
+            .get_file(&file_id)?
+            .and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()));
+        if owner_only.is_some() {
+            prepared.payload["owner_only"] = serde_json::Value::Bool(true);
+            prepared.payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
+        }
+        // The system's own hand-over; a save made in the app is a whole one and is sent at once.
+        if skip_same_content {
+            wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
+        }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&target.filename);
@@ -730,14 +768,15 @@ impl EngineBridge {
         };
         prepared.staged.retain();
         // L15/A14b: a version of an existing item never claims the owner-only
-        // copy — the item may be foreign or already wrapped.
+        // copy — the item may be foreign or already wrapped. A move into a
+        // shared folder does, for an item of the person's own.
         Ok(FpWrite {
             outcome: FinderWriteOutcome::Queued {
                 op_id,
                 file_id: Some(file_id),
                 kind: OperationKind::UploadVersion,
                 ignored: false,
-                message: "queued for encrypted sync".to_string(),
+                message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
             },
             token: Some(token),
             present_as,
@@ -834,24 +873,33 @@ impl EngineBridge {
         // the change feed immediately presents the item under the trash
         // container (trash step 2) while the server trash converges, and a
         // failed enqueue leaves the row untouched (nothing hidden without a
-        // queued op).
-        let row = match guard {
-            crate::backup_protect::DriveGuard::Check => crate::state_db::QueuedRow::Trashed { file_id },
-            crate::backup_protect::DriveGuard::Decided => crate::state_db::QueuedRow::TrashedWithContents { file_id },
-        };
-        self.enqueue_finder_operation(
-            OperationKind::TrashFile,
-            Some(file_id.to_string()),
-            None,
-            None,
-            payload,
-            None,
-            parse_base_version_number(base_version_identifier.as_deref()),
-            item_contract
-                .as_ref()
-                .and_then(|contract| contract.current_object_version_id.clone()),
-            row,
-        )
-        .map_err(land_error_to_anyhow)
+        // queued op). What is in a folder goes along: from then on Finder copies
+        // out of the Trash and moves nothing, as the server takes it with the folder.
+        let row = crate::state_db::QueuedRow::TrashedWithContents { file_id };
+        let queued = self
+            .enqueue_finder_operation(
+                OperationKind::TrashFile,
+                Some(file_id.to_string()),
+                None,
+                None,
+                payload,
+                None,
+                parse_base_version_number(base_version_identifier.as_deref()),
+                item_contract
+                    .as_ref()
+                    .and_then(|contract| contract.current_object_version_id.clone()),
+                row,
+            )
+            .map_err(land_error_to_anyhow)?;
+        // Finder reads what is in the folder again now, not at the next tick, which may wait for a connection.
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(self.db.get_file(file_id), Ok(Some(row)) if row.is_dir()) {
+            crate::file_provider_port::tell_finder(crate::file_provider_port::FinderTell {
+                working_set: true,
+                ids: vec![file_id.to_string()],
+                containers: Vec::new(),
+            });
+        }
+        Ok(queued)
     }
 }

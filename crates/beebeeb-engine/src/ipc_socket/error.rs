@@ -55,6 +55,13 @@ impl IpcError {
                 message: error.to_string(),
             };
         }
+        // The engine stops (a sign-out, a lock, a restart): the next one takes the change.
+        if write_refusal_category(&error) == "engine_stopping" {
+            return Self::RetryLater {
+                category: "engine_stopping",
+                message: "Beebeeb is stopping; this change was not queued".into(),
+            };
+        }
         if matches!(op, "create" | "modify")
             && matches!(
                 crate::engine_bridge::error_category(error.as_ref()),
@@ -171,6 +178,20 @@ mod tests {
         let bare = anyhow::Error::new(crate::engine_bridge::StagedCopyGone);
         assert_eq!(write_refusal_category(&bare), "staged_copy_gone");
         assert!(IpcError::from_engine("modify", bare).is_retry_later());
+    }
+
+    /// A change handed over while the engine stops is taken by the next one, whatever the change is.
+    #[test]
+    fn a_stopping_engine_is_retried_later() {
+        for op in ["create", "modify", "delete"] {
+            let stopping = || anyhow::anyhow!("engine is stopping; refusing to enqueue a new local write");
+            let wrapped = anyhow::Error::new(crate::engine_bridge::EngineError::from(stopping()));
+            for error in [stopping(), wrapped] {
+                let refused = IpcError::from_engine(op, error);
+                assert!(refused.is_retry_later(), "{op}");
+                assert_eq!(refused.category(), "engine_stopping");
+            }
+        }
     }
 
     #[test]

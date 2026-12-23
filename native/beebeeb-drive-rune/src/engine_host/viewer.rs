@@ -1833,6 +1833,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         }
     }
 
+    fn counts_unsaved(&mut self, file_id: &str, as_saved: bool) -> bool {
+        self.office_view_mut(file_id).is_some_and(|view| view.counts_unsaved(as_saved))
+    }
+
     fn draft_safe(&self, file_id: &str) -> bool {
         self.draft_is_safe(file_id)
     }

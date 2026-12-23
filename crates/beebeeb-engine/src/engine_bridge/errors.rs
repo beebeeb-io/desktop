@@ -490,6 +490,8 @@ pub(super) fn is_curable_refusal(error: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<InitConflict>()
                 .is_some_and(|conflict| upload_gate(conflict.refusal))
+            // The move a save carries is sent before its contents and is refused with the same codes.
+            || cause.is::<crate::api_client::AccountRefused>()
     })
 }
 

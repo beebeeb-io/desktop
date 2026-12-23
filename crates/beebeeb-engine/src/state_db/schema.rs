@@ -403,7 +403,8 @@ impl StateDb {
                 resume_digest TEXT,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_unknown_checks_mark_pending ON unknown_checks(mark_pending) WHERE mark_pending = 1;
+            -- Its older name is a sign (`release_refused::note_an_older_version_conn`): never made again.
+            CREATE INDEX IF NOT EXISTS idx_unknown_checks_marked ON unknown_checks(mark_pending) WHERE mark_pending = 1;
             -- Task 2191 (D12): a placeholder at `path` whose identity names `file_id`, a file of
             -- unknown content that lives at another path (a remote rename or move left it there).
             -- Task 2190 (the lead's condition on E3): a sync-folder edit the scan holds and does not
@@ -675,6 +676,7 @@ impl StateDb {
         super::place_writes::create_tables(conn)?;
         super::moved_places::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
+        super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;
         super::search::create_tables(conn)?;
@@ -836,6 +838,19 @@ impl StateDb {
             "acknowledged_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        // The trash of a folder asks for the moves that are still to be sent (`EARLIER_MOVES_IN_QUEUE`): this holds only those, not
+        // the uploads that wait. A folder in the Trash is asked for every tick until the server has it there.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_moves_out ON operation_queue(file_id)
+                 WHERE kind = 'move_file'
+                    OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1;",
+        )?;
+        // The saves that wait until their file rests (`settling.rs`): the trash of an item asks for those in it.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_settling ON operation_queue(next_retry_at)
+                 WHERE {} IS NOT NULL;",
+            settling::SINCE_SQL
+        ))?;
         Ok(())
     }
 }

@@ -53,6 +53,44 @@ pub(super) async fn regression_1640_synced_file(
     (dir, sync_root, server, bridge, local)
 }
 
+/// Not on a Mac: no scan runs there. An item with an unfinished name is edited as any other; a new file with one stays
+/// here, and so does a file with a system or an Office app's own name.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn an_edit_of_an_item_with_an_unfinished_name_is_sent_and_a_new_file_is_not() {
+    let key = [163u8; 32];
+    for (n, name) in ["gear.part", "notes.txt~", "budget.tmp"].into_iter().enumerate() {
+        let file = format!("16400000-0000-4000-8000-0000000001{n:02}");
+        let (_dir, sync_root, server, bridge) = rule3_setup(key);
+        seed_uploaded_row(&bridge, &server, &file);
+        {
+            let mut s = server.state.lock().unwrap();
+            s.files.get_mut(&file).unwrap().versions[0] = vec![regression_1640_chunk(key, &file, b"version one")];
+            s.serve_downloads = true;
+        }
+        let mut row = bridge.db.get_file(&file).unwrap().unwrap();
+        row.path = name.into();
+        bridge.db.upsert_file(&row).unwrap();
+        let local = sync_root.join(name);
+        bridge.hydrate_file(&file, &local, &[sync_root.as_path()]).await.unwrap();
+        assert!(!crate::watcher::dispatch_local_create(&bridge, &sync_root, &local, "scan"), "no edit yet");
+        std::fs::write(&local, b"edited in the sync folder").unwrap();
+        assert!(crate::watcher::dispatch_local_create(&bridge, &sync_root, &local, "notify"), "{name}");
+        let ops = bridge.db.list_operations_for_file(&file).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!((&ops[0].kind, ops[0].base_version), (&OperationKind::UploadVersion, Some(1)));
+        assert_eq!(ops[0].target_path.as_deref(), Some(name));
+
+        for new in ["film.crdownload", "~$notes.docx", "Thumbs.db"] {
+            let new = sync_root.join(new);
+            std::fs::write(&new, b"half").unwrap();
+            assert!(!crate::watcher::dispatch_local_create(&bridge, &sync_root, &new, "scan"));
+        }
+        assert_eq!(bridge.db.list_due_operations(i64::MAX).unwrap().len(), 1, "nothing of the new files");
+        drop(server.finish());
+    }
+}
+
 #[tokio::test]
 async fn regression_1640_a_hydrate_into_the_sync_folder_records_the_agreed_content() {
     let file = "16400000-0000-4000-8000-000000000001";

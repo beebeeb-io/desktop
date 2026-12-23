@@ -117,6 +117,7 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
     };
     let mut marked: Vec<PrunedRow> = Vec::new();
     if root.is_dir {
+        note_own_trash_of_moved_folders_conn(conn, file_id)?;
         for d in subtree_conn(conn, &root, Inside::OfItsKind)? {
             if mark_trashing_conn(conn, &d.file_id)? {
                 marked.push(d);
@@ -336,7 +337,12 @@ impl StateDb {
             tx.rollback()?;
             return Ok(SubtreeDelete::Done(Vec::new()));
         };
-        let inside = if root.is_dir { subtree_conn(&tx, &root, Inside::All)? } else { Vec::new() };
+        let inside = if root.is_dir {
+            moves_into_deleted_go_back_conn(&tx, &root.file_id)?;
+            subtree_conn(&tx, &root, Inside::All)?
+        } else {
+            Vec::new()
+        };
         if let Some(kept) = kept {
             let rows: Vec<&PrunedRow> = inside.iter().chain(std::iter::once(&root)).collect();
             let unsent = super::unsent_before_delete::unsent_files_conn(&tx, &rows, kept)?;
@@ -565,7 +571,7 @@ impl StateDb {
     /// the query is `WHERE parent_id = ?1` with a single bound parameter.
     pub fn delete_orphaned_children_of_absent_folder(&self, folder_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Find every direct child whose parent_id matches the absent folder.
         // Using `parent_id` (not path-prefix) because we have no path to start
@@ -691,7 +697,7 @@ impl StateDb {
     /// tree.
     pub fn prune_absent(&self, seen_file_ids: &HashSet<String>, snapshot_fetched_at: i64) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Candidate set: own-tree rows that are NOT pending an upload/op, not
         // mid-upload, and NOT stamped at/after the snapshot fetch time (a row a
         // recent local completion just touched can't be contradicted by an older
@@ -753,6 +759,7 @@ impl StateDb {
             // FIRST (children-before-parent) and emit them ahead of the folder so
             // the Windows caller removes leaf placeholders before the directory.
             if row.is_dir {
+                moves_into_deleted_go_back_conn(&tx, &row.file_id)?;
                 // Descendants with a pending op / mid-upload are NOT excluded here: their
                 // parent is gone server-side, so the orphan must go too — any stale
                 // queued op against it is moot. Spec §7.2 (final review): except a queued

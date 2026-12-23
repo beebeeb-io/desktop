@@ -355,6 +355,35 @@ fn everywhere_else_one_by_one_stops_at_a_call_that_gets_no_answer() {
     assert_eq!(source.notice_action(), None, "not known is not \"send it again\"");
 }
 
+/// One by one: a 429 or a gateway's 502, 503 or 504 for one session does not stop the next ones, and the end says that
+/// not all were signed out; the list has the one that is left, and the button sends that one.
+#[test]
+fn everywhere_else_one_by_one_goes_on_after_a_429_or_a_gateways_error() {
+    for status in [429, 502, 503, 504] {
+        let server = server();
+        let mut source = Source::new(signed_in(&server));
+        opened(&mut source, Pane::Sessions);
+        server.change_mode.store(SERVER_ERROR, Ordering::SeqCst);
+        source.sign_out_everywhere_else();
+        settle(&mut source);
+        server.change_mode.store(ANSWER, Ordering::SeqCst);
+        server.refused_with.store(status, Ordering::SeqCst);
+        *server.refused_ids.lock().unwrap() = vec!["s-phone"];
+        source.run_notice_action();
+        settle(&mut source);
+        let mut sent = server.deleted.lock().unwrap().clone();
+        sent.dedup(); // the engine may send such a call again, the same session
+        assert_eq!(sent, ["s-phone", "s-web"], "{status}");
+        assert_eq!(source.notice(), Some(NOT_ALL_SIGNED_OUT), "{status}");
+        assert_eq!(source.notice_action(), Some(TRY_AGAIN), "{status}");
+        assert_eq!(ids(&source), ["s-this", "s-phone"], "{status}");
+        server.refused_ids.lock().unwrap().clear();
+        source.run_notice_action();
+        settle(&mut source);
+        assert_eq!(ids(&source), ["s-this"], "{status}");
+    }
+}
+
 /// One by one: Beebeeb answered "no such session" for the first, and the engine refused the next before
 /// sending it. A request DID go out: never "Nothing was sent", and the list is read again for what stands.
 #[test]

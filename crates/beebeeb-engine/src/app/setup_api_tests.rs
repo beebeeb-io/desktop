@@ -356,12 +356,17 @@ fn a_sync_folder_that_is_there_or_not_named_is_not_let_go_of() {
     });
 }
 
+fn move_aside(state_dir: &std::path::Path) {
+    let aside = crate::moved_aside::unused_path(state_dir, crate::moved_aside::Why::LostFolder).unwrap();
+    super::move_state_db_aside(state_dir, &aside).unwrap();
+}
+
 #[test]
 fn the_local_list_of_a_lost_folder_is_moved_aside_never_deleted() {
     let state = tempfile::tempdir().unwrap();
     let db = crate::state_paths::state_db_path_from_state_dir(state.path());
     std::fs::write(&db, b"the list").unwrap();
-    super::move_state_db_aside(state.path()).unwrap();
+    move_aside(state.path());
     assert!(!db.exists());
     assert_eq!(
         std::fs::read(state.path().join("state.db.lost-folder")).unwrap(),
@@ -369,7 +374,7 @@ fn the_local_list_of_a_lost_folder_is_moved_aside_never_deleted() {
     );
     // A second loss keeps the first one's list.
     std::fs::write(&db, b"newer").unwrap();
-    super::move_state_db_aside(state.path()).unwrap();
+    move_aside(state.path());
     assert_eq!(
         std::fs::read(state.path().join("state.db.lost-folder")).unwrap(),
         b"the list"
@@ -379,5 +384,5 @@ fn the_local_list_of_a_lost_folder_is_moved_aside_never_deleted() {
         b"newer"
     );
     // Nothing to move: fine.
-    super::move_state_db_aside(state.path()).unwrap();
+    move_aside(state.path());
 }

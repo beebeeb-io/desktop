@@ -33,6 +33,8 @@ pub struct BoardAccount {
     no_passkey_dialog: bool,
     activity: bool,
     deletion: Deletion,
+    /// A store renews the plan (`with_store_plan`).
+    store_renews: bool,
     wait: u32,
     /// Approving a sign-in: the answers on their way.
     approvals: super::super::request::BoardApprovals,
@@ -237,6 +239,7 @@ impl BoardAccount {
             no_passkey_dialog: false,
             activity: true,
             deletion: Deletion::None,
+            store_renews: false,
             wait: 42,
             approvals: super::super::request::BoardApprovals::default(),
             facts: None,
@@ -306,6 +309,11 @@ impl BoardAccount {
     /// DW-A81, DW-A82: a deletion that waits for its link, or is scheduled.
     pub fn with_deletion(mut self, deletion: Deletion) -> Self {
         self.deletion = deletion;
+        self
+    }
+    /// A plan a store renews: told before a deletion is asked for, and while one is scheduled.
+    pub fn with_store_plan(mut self) -> Self {
+        self.store_renews = true;
         self
     }
     /// A two-factor code as the fixture's server judges it.
@@ -886,7 +894,19 @@ impl AccountSource for BoardAccount {
     fn deletion(&self) -> Deletion {
         self.deletion.clone()
     }
-    fn request_deletion(&mut self, confirmation: StepUp, code: &str) -> Result<(), DeletionRefused> {
+    fn request_deletion(
+        &mut self,
+        confirmation: StepUp,
+        code: &str,
+        store_renewal_known: bool,
+    ) -> Result<(), DeletionRefused> {
+        // As the server: before the step-up or the code is spent.
+        if self.store_renews && !store_renewal_known {
+            return Err(DeletionRefused {
+                why: CodeRefused::StoreRenews,
+                confirmation: Some(confirmation),
+            });
+        }
         // As the server: a code is asked only of an account with two-factor on.
         let asked = self.two_factor.on;
         if asked && code != BOARD_CODE && code != BOARD_BACKUP_CODE {
@@ -903,7 +923,13 @@ impl AccountSource for BoardAccount {
         }
         self.deletion = Deletion::LinkSent;
         self.wait = 60;
-        self.wire.push("POST account/deletion step-up-token code".into());
+        let word = if store_renewal_known {
+            " store_renewal_known"
+        } else {
+            ""
+        };
+        self.wire
+            .push(format!("POST account/deletion step-up-token code{word}"));
         Ok(())
     }
     fn cancel_deletion_request(&mut self, confirmation: StepUp) -> Result<Deletion, Refused> {
@@ -920,6 +946,7 @@ impl AccountSource for BoardAccount {
         if self.deletion == Deletion::LinkSent {
             self.deletion = Deletion::Scheduled {
                 on: "8 November at 19:42".into(),
+                store_renews: self.store_renews,
             };
         }
         matches!(self.deletion, Deletion::Scheduled { .. })

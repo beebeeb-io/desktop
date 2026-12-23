@@ -8,6 +8,7 @@
 //!
 //! Owns: what is offered, the refresh, the match and its order. Must not: talk to the server or log a name.
 
+use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -19,10 +20,11 @@ use sha2::{Digest, Sha256};
 
 use super::digest::BucketDigests;
 use super::{DesktopSearchIndexState, DesktopSearchResponse, DesktopSearchResult, leaf_name};
+use crate::account_binding::Identity;
 use crate::backup_protect::BackupsTree;
 use crate::preview_store::disk_space;
 use crate::state_db::StateDb;
-use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted};
+use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted, number_of};
 
 /// Rows read and written in one transaction.
 const PAGE: usize = 1_000;
@@ -36,6 +38,9 @@ const ROOM_TO_BUILD: u64 = 200 * 1024 * 1024;
 
 /// How long every row is left alone after a read of them all that failed: it would start again from the first row.
 const AFTER_A_FAILED_WALK: Duration = Duration::from_secs(10 * 60);
+
+/// How long a read of whole buckets keeps the connection before another thread may have it.
+const ONE_READ: Duration = Duration::from_millis(40);
 
 /// The characters core splits a name at. Only trusted for a name whose tokens were seen to be this split
 /// ([`stored_tokens`]).
@@ -57,11 +62,11 @@ fn stored_tokens(normalized: &str, tokens: &[String]) -> Option<String> {
     }
 }
 
-/// The tokens of a row, as core made them.
-pub(super) fn tokens_of<'a>(row: &SearchRow<'a>) -> Vec<&'a str> {
-    match row.tokens {
+/// The tokens of a name, as core made them.
+fn tokens_of<'a>(normalized: &'a str, tokens: Option<&'a str>) -> Vec<&'a str> {
+    match tokens {
         Some(stored) => stored.split('\n').filter(|token| !token.is_empty()).collect(),
-        None => split(row.normalized).collect(),
+        None => split(normalized).collect(),
     }
 }
 
@@ -76,10 +81,11 @@ fn make(buckets: &SearchIndex, backups: &BackupsTree, source: &SearchSource) -> 
         return None;
     }
     let parsed = try_tokenize(&name).ok()?;
-    let lower = name.to_lowercase();
+    let normalized_does =
+        name.to_lowercase() == parsed.normalized && try_tokenize(&parsed.normalized).is_ok_and(|again| again == parsed);
     Some(SearchName {
         tokens: stored_tokens(&parsed.normalized, &parsed.tokens),
-        lower: (lower != parsed.normalized).then_some(lower),
+        name: (!normalized_does).then_some(name),
         buckets: parsed
             .tokens
             .iter()
@@ -100,7 +106,7 @@ pub(super) fn bucketing() -> SearchIndex {
 fn format_mark() -> Vec<u8> {
     let buckets = bucketing();
     let mut hasher = Sha256::new();
-    hasher.update(b"search names 1");
+    hasher.update(b"search names 2");
     for name in [
         "IMG_2024-final.v2.JPG",
         "Café_Münchën myVacationPhoto",
@@ -126,7 +132,8 @@ fn format_mark() -> Vec<u8> {
 /// `stop` is asked while it waits and between pages. Once it says yes the refresh ends in an error ([`Stopped`]), so
 /// that no bucket numbers are made from a half index; a later one does what was left.
 ///
-/// Every row is not read on a disk that is nearly full, nor soon after that failed ([`PutOff`], an error too).
+/// Every row is not read on a disk that is nearly full, nor soon after that failed ([`PutOff`], an error too; it is in
+/// the log once).
 pub(super) fn refresh(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
     let turn = refresh_turn(db);
     let mut one = wait_for_turn(&turn, stop)?;
@@ -146,9 +153,9 @@ impl std::fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 /// Why every row is not read now, though the index needs it.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PutOff {
-    /// Less than [`ROOM_TO_BUILD`] is free.
+    /// Less than [`ROOM_TO_BUILD`] is free, or the disk was full the last time.
     NoRoom,
     /// The last time failed less than [`AFTER_A_FAILED_WALK`] ago.
     JustFailed,
@@ -157,8 +164,8 @@ pub(super) enum PutOff {
 impl std::fmt::Display for PutOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NoRoom => "too little free disk space to build the search index",
-            Self::JustFailed => "the search index could not be built a moment ago",
+            Self::NoRoom => "the disk is too full to build the search index",
+            Self::JustFailed => "the search index could not be built; waiting before the next try",
         })
     }
 }
@@ -174,14 +181,46 @@ pub(super) fn room_to_build(free: Option<u64>) -> Result<(), PutOff> {
     }
 }
 
-/// What the turn to refresh a database holds: when a read of every row last failed.
-pub(super) type LastFailure = Option<Instant>;
+/// What the turn to refresh a database holds.
+#[derive(Default)]
+pub(super) struct Turn {
+    /// The last read of every row, when it failed.
+    pub(super) failed: Option<Failed>,
+    /// Why every row is not read, as the log has it.
+    said: Option<PutOff>,
+}
 
-fn not_just_failed(failed: LastFailure) -> Result<(), PutOff> {
-    if failed.is_some_and(|at| at.elapsed() < AFTER_A_FAILED_WALK) {
-        Err(PutOff::JustFailed)
-    } else {
-        Ok(())
+pub(super) struct Failed {
+    pub(super) at: Instant,
+    disk_full: bool,
+    /// Whose files they were: another account's index does not wait for it.
+    owner: Option<Identity>,
+}
+
+impl Turn {
+    /// Why a read of every row still waits for the last one that failed.
+    fn waits(&self, db: &StateDb) -> Option<PutOff> {
+        let failed = self.failed.as_ref()?;
+        if failed.at.elapsed() >= AFTER_A_FAILED_WALK || db.owner().ok().flatten() != failed.owner {
+            return None;
+        }
+        Some(if failed.disk_full {
+            PutOff::NoRoom
+        } else {
+            PutOff::JustFailed
+        })
+    }
+
+    /// The reason is in the log once, and again when it is another one.
+    fn say(&mut self, why: PutOff) {
+        if self.said.replace(why) != Some(why) {
+            match why {
+                PutOff::NoRoom => tracing::warn!("the disk is too full to build the search index"),
+                PutOff::JustFailed => {
+                    tracing::warn!("the search index could not be built; waiting before the next try")
+                }
+            }
+        }
     }
 }
 
@@ -190,10 +229,7 @@ fn go_on(stop: &dyn Fn() -> bool) -> Result<(), Stopped> {
 }
 
 /// The turn, waited for without blocking in the lock, so that a waiting refresh can be stopped too.
-fn wait_for_turn<'a>(
-    turn: &'a Mutex<LastFailure>,
-    stop: &dyn Fn() -> bool,
-) -> Result<MutexGuard<'a, LastFailure>, Stopped> {
+fn wait_for_turn<'a>(turn: &'a Mutex<Turn>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, Turn>, Stopped> {
     loop {
         go_on(stop)?;
         match turn.try_lock() {
@@ -205,14 +241,24 @@ fn wait_for_turn<'a>(
 }
 
 /// The lock a refresh of this database holds, by the database's file.
-pub(super) fn refresh_turn(db: &StateDb) -> Arc<Mutex<LastFailure>> {
-    static TURNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<LastFailure>>>>> = LazyLock::new(Mutex::default);
+pub(super) fn refresh_turn(db: &StateDb) -> Arc<Mutex<Turn>> {
+    static TURNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<Turn>>>>> = LazyLock::new(Mutex::default);
     let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
     turns.entry(db.database_file()).or_default().clone()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What this thread's disk has free, for a test.
+    pub(super) static FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// The free bytes of the disk `state.db` is on.
 fn free_beside(db: &StateDb) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = FREE.get() {
+        return Some(free);
+    }
     let file = db.database_file();
     let (_, free) = disk_space(Path::new(&file).parent()?)?;
     Some(free)
@@ -225,21 +271,41 @@ fn between_pages(db: &StateDb) {
     std::thread::sleep(BETWEEN_PAGES);
 }
 
-fn refresh_in_turn(db: &StateDb, failed: &mut LastFailure, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
+fn refresh_in_turn(db: &StateDb, turn: &mut Turn, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
     let mut walked = false;
-    let done = bring_up_to_date(db, *failed, &mut walked, stop);
+    let done = bring_up_to_date(db, turn.waits(db), &mut walked, stop);
     match &done {
-        Ok(_) => *failed = None,
-        Err(error) if walked && !is_database_busy(error) && !error.is::<Stopped>() => *failed = Some(Instant::now()),
-        Err(_) => {}
+        Ok(_) => *turn = Turn::default(),
+        Err(error) => {
+            if let Some(why) = error.downcast_ref::<PutOff>() {
+                turn.say(*why);
+            } else if walked && !is_database_busy(error) && !error.is::<Stopped>() {
+                turn.failed = Some(Failed {
+                    at: Instant::now(),
+                    disk_full: is_disk_full(error),
+                    owner: db.owner().ok().flatten(),
+                });
+            }
+        }
     }
     done
 }
 
-/// `walked` is set once a read of every row began.
+/// Whether every row may be read now. When not, what waits becomes one such read, so that the list does not grow on a
+/// disk that is nearly full.
+fn may_read_every_row(db: &StateDb, waits: Option<PutOff>) -> Result<(), PutOff> {
+    let may = waits.map_or_else(|| room_to_build(free_beside(db)), Err);
+    if may.is_err() {
+        // On a full disk this can fail as well: the changes then simply stay.
+        db.ask_for_every_search_row().ok();
+    }
+    may
+}
+
+/// `waits`: why every row is not read again yet. `walked` is set once a read of them began.
 fn bring_up_to_date(
     db: &StateDb,
-    failed: LastFailure,
+    waits: Option<PutOff>,
     walked: &mut bool,
     stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<usize> {
@@ -247,17 +313,23 @@ fn bring_up_to_date(
     let format = format_mark();
     let rebuild = db.search_format()?.as_deref() != Some(format.as_slice());
     if rebuild {
-        not_just_failed(failed)?;
-        room_to_build(free_beside(db))?;
+        may_read_every_row(db, waits)?;
         db.forget_search_buckets()?;
     }
+    db.note_shown_search_names()?;
     let buckets = bucketing();
+    let toggle = |id: &str, name: &SearchName, asked: u64, numbers: &mut [u128]| {
+        let tokens = tokens_of(&name.normalized, name.tokens.as_deref());
+        super::digest::toggle_row(&buckets, asked, id, &name.normalized, &tokens, numbers);
+    };
     let mut walk = rebuild;
     let mut changed = 0;
     loop {
         let due = db.search_changes(PAGE)?;
         if walk || due.every_row {
-            not_just_failed(failed)?;
+            if !walk {
+                may_read_every_row(db, waits)?;
+            }
             *walked = true;
             let last = db.last_search_change()?;
             // Read after the changes: a root that moves from here on leaves a change of its own.
@@ -269,7 +341,7 @@ fn bring_up_to_date(
                     after: &from,
                     limit: PAGE,
                 };
-                let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source))?;
+                let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source), toggle)?;
                 if next.is_some() {
                     between_pages(db);
                 }
@@ -277,79 +349,209 @@ fn bring_up_to_date(
                 after = next;
             }
             db.search_changes_done(last)?;
+            if walk {
+                // Every file was read: what came in since waits as a change, as it does in a whole index.
+                db.put_search_format(&format)?;
+            }
             walk = false;
         } else if due.last > 0 {
             go_on(stop)?;
             let backups = BackupsTree::read(db);
+            // A library that comes in takes the room a build does. A folder that is renamed or deleted does not: its
+            // files have their names already, or need none.
+            if due.full && db.count_new_search_names(&due.ids, |path| !backups.is_hidden(path))? >= PAGE / 2 {
+                may_read_every_row(db, None)?;
+            }
             let page = SearchPage::Changed {
                 ids: &due.ids,
                 last: due.last,
             };
             changed += db
-                .update_search_names(page, |source| make(&buckets, &backups, source))?
+                .update_search_names(page, |source| make(&buckets, &backups, source), toggle)?
                 .0;
             between_pages(db);
         } else {
             break;
         }
     }
-    if rebuild {
-        db.put_search_format(&format)?;
-    }
     go_on(stop)?;
     Ok(changed)
 }
 
-/// What each bucket of the index holds, as one number.
-pub(super) fn digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
-    let buckets = bucketing();
-    let numbers = db.search_bucket_numbers(DEFAULT_NUM_SHARDS, |row, asked, numbers| {
-        super::digest::toggle_row(&buckets, asked, row.file_id, row.normalized, &tokens_of(row), numbers);
-    })?;
-    Ok(BucketDigests::of(numbers))
+/// What each bucket of the index holds, as one number, where it is known.
+pub(super) fn known_digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
+    Ok(BucketDigests::of(db.search_bucket_numbers(DEFAULT_NUM_SHARDS)?))
 }
 
-/// Puts what the index holds of `bucket` in `into`, so that core makes the bucket's pages from it. `into` gets the whole
-/// name of a file whose own record is in the bucket, and of any other only its tokens there: core makes no page of the
-/// rest, and a word half the library has would otherwise bring half the library's names.
-pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> anyhow::Result<()> {
-    db.scan_search_names(1 << bucket, |row, paths| {
-        if into.shard_for_file(row.file_id) != bucket {
-            let here: Vec<&str> = tokens_of(row)
-                .into_iter()
-                .filter(|token| into.shard_for_token(token) == bucket)
-                .collect();
-            let words = here.join(" ");
-            if tokenize(&words).tokens == here {
-                into.upsert(row.file_id, &words);
-                return Ok(());
+/// [`known_digests`], and the ones that are not known made.
+#[cfg(test)]
+pub(super) fn digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
+    let known = known_digests(db)?;
+    let missing: Vec<_> = (0..DEFAULT_NUM_SHARDS)
+        .filter(|bucket| known.get(*bucket).is_none())
+        .map(|bucket| (bucket, None))
+        .collect();
+    read_buckets(db, &missing)?;
+    known_digests(db)
+}
+
+/// What the index holds of one bucket, packed: whole libraries pass through here a few buckets at a time.
+pub(super) struct BucketNames {
+    bucket: u32,
+    /// The number of exactly these names; `None`: a name of the bucket changed while they were read.
+    pub(super) number: Option<u128>,
+    /// Each file's id and, after it, its name, or the words of it that are in the bucket.
+    text: String,
+    /// Where the id and the name of each file end in `text`.
+    ends: Vec<(u32, u32)>,
+}
+
+impl BucketNames {
+    fn new(bucket: u32, number: Option<u128>) -> Self {
+        Self {
+            bucket,
+            number,
+            text: String::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, id: &str, name: &str) {
+        self.text.push_str(id);
+        let id_end = self.text.len() as u32;
+        self.text.push_str(name);
+        self.ends.push((id_end, self.text.len() as u32));
+    }
+
+    /// Every file, with its name or the words of it that are in the bucket.
+    fn each(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut from = 0;
+        self.ends.iter().map(move |&(id_end, name_end)| {
+            let row = (
+                &self.text[from as usize..id_end as usize],
+                &self.text[id_end as usize..name_end as usize],
+            );
+            from = name_end;
+            row
+        })
+    }
+
+    /// Puts what the index holds of the bucket in `into`, so that core makes the bucket's pages from it. `into` gets the
+    /// whole name of a file whose own record is in the bucket, and of any other only its words there: core makes no page
+    /// of the rest, and a word half the library has would otherwise bring half the library's names.
+    pub(super) fn put_in(&self, into: &mut SearchIndex) {
+        for (id, name) in self.each() {
+            into.upsert(id, name);
+        }
+    }
+
+    /// Every file whose own record is in the bucket, with its name.
+    pub(super) fn files(&self) -> impl Iterator<Item = (&str, &str)> {
+        let buckets = bucketing();
+        self.each()
+            .filter(move |(id, _)| buckets.shard_for_file(id) == self.bucket)
+    }
+}
+
+/// Reads the names of the buckets asked for (each once, with the number it is to have, `None` when that is not known)
+/// in one pass over `search_names`, and makes and keeps the numbers that are missing.
+///
+/// The connection is given back every [`ONE_READ`]. The names of a bucket are still those of one moment: with every part
+/// its number (or the mark that stands for it) is read too, and is the same each time, or the answer's number is `None`.
+pub(super) fn read_buckets(db: &StateDb, asked: &[(u32, Option<u128>)]) -> anyhow::Result<Vec<BucketNames>> {
+    let buckets = bucketing();
+    let mut read: Vec<BucketNames> = asked
+        .iter()
+        .map(|&(bucket, number)| BucketNames::new(bucket, number))
+        .collect();
+    if read.is_empty() {
+        return Ok(read);
+    }
+    let bits = |some: &mut dyn Iterator<Item = u32>| some.fold(0u64, |mask, bucket| mask | 1 << bucket);
+    let mask = bits(&mut asked.iter().map(|(bucket, _)| *bucket));
+    let unknown = bits(
+        &mut asked
+            .iter()
+            .filter(|(_, number)| number.is_none())
+            .map(|(bucket, _)| *bucket),
+    );
+    let mark = if unknown == 0 {
+        Vec::new()
+    } else {
+        db.mark_search_buckets(unknown)?
+    };
+    let mut made = vec![0u128; DEFAULT_NUM_SHARDS as usize];
+    let mut first: Option<Vec<Option<Vec<u8>>>> = None;
+    let mut changed = 0u64;
+    let mut after = String::new();
+    loop {
+        let (began, mut rows) = (Instant::now(), 0u32);
+        let (held, over) = db.scan_search_names(&after.clone(), mask, |row| {
+            let tokens = tokens_of(row.normalized, row.tokens);
+            let homes: Vec<u32> = tokens.iter().map(|token| buckets.shard_for_token(token)).collect();
+            let whole = row.name.unwrap_or(row.normalized);
+            for names in read.iter_mut().filter(|names| row.buckets >> names.bucket & 1 == 1) {
+                if buckets.shard_for_file(row.file_id) != names.bucket {
+                    let here: Vec<&str> = std::iter::zip(&tokens, &homes)
+                        .filter(|(_, home)| **home == names.bucket)
+                        .map(|(token, _)| *token)
+                        .collect();
+                    let words = here.join(" ");
+                    if tokenize(&words).tokens == here {
+                        names.push(row.file_id, &words);
+                        continue;
+                    }
+                }
+                names.push(row.file_id, whole);
+            }
+            if row.buckets & unknown != 0 {
+                super::digest::toggle_row(&buckets, unknown, row.file_id, row.normalized, &tokens, &mut made);
+            }
+            rows += 1;
+            let go_on = !rows.is_multiple_of(256) || began.elapsed() < ONE_READ;
+            if !go_on {
+                row.file_id.clone_into(&mut after);
+            }
+            Ok(go_on)
+        })?;
+        match &first {
+            None => first = Some(held),
+            Some(first) => {
+                for bucket in 0..DEFAULT_NUM_SHARDS as usize {
+                    if first[bucket] != held[bucket] {
+                        changed |= 1 << bucket;
+                    }
+                }
             }
         }
-        if let Some(path) = paths.path(row.file_id)? {
-            into.upsert(row.file_id, &leaf_name(&path));
+        if over {
+            break;
         }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Every file of the index whose own record is in `bucket`, with its name.
-pub(super) fn each_file_of(db: &StateDb, bucket: u32, mut each: impl FnMut(&str, &str)) -> anyhow::Result<()> {
-    let buckets = bucketing();
-    db.scan_search_names(1 << bucket, |row, paths| {
-        if buckets.shard_for_file(row.file_id) == bucket
-            && let Some(path) = paths.path(row.file_id)?
-        {
-            each(row.file_id, &leaf_name(&path));
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// The name of a file of the index, as its row has it now.
-pub(super) fn name_of(db: &StateDb, file_id: &str) -> anyhow::Result<Option<String>> {
-    Ok(db.get_file(file_id)?.map(|entry| leaf_name(&entry.path)))
+        db.let_waiting_readers_in();
+    }
+    let first = first.unwrap_or_default();
+    let held = |bucket: u32| first.get(bucket as usize).and_then(Option::as_deref);
+    let ours = |bucket: u32| held(bucket) == Some(mark.as_slice()) && changed >> bucket & 1 == 0;
+    let numbers: Vec<(u32, u128)> = read
+        .iter()
+        .filter(|names| names.number.is_none() && ours(names.bucket))
+        .map(|names| (names.bucket, made[names.bucket as usize]))
+        .collect();
+    let stood = if numbers.is_empty() {
+        0
+    } else {
+        db.put_search_bucket_numbers(&mark, &numbers)?
+    };
+    for names in &mut read {
+        let bucket = names.bucket;
+        let known = number_of(held(bucket)).filter(|_| changed >> bucket & 1 == 0);
+        names.number = match names.number {
+            Some(wanted) => known.filter(|number| *number == wanted),
+            None if stood >> bucket & 1 == 1 => Some(made[bucket as usize]),
+            None => known,
+        };
+    }
+    Ok(read)
 }
 
 /// The rank of a name that starts with the whole query; only one that is the query is better.
@@ -475,12 +677,15 @@ fn offer(
     row: &SearchRow<'_>,
     paths: &SearchPaths<'_>,
 ) -> rusqlite::Result<()> {
-    let lower = row.lower.unwrap_or(row.normalized);
+    // A name that is stored whole is not in lower case (`make`).
+    let lower: Cow<'_, str> = row
+        .name
+        .map_or(Cow::Borrowed(row.normalized), |name| name.to_lowercase().into());
     let full = best.len() >= limit;
     if full
         && best
             .peek()
-            .is_some_and(|worst| (rank, lower) > (worst.rank, worst.lower.as_str()))
+            .is_some_and(|worst| (rank, &*lower) > (worst.rank, worst.lower.as_str()))
     {
         return Ok(());
     }
@@ -489,7 +694,7 @@ fn offer(
     };
     best.push(Candidate {
         rank,
-        lower: lower.to_string(),
+        lower: lower.into_owned(),
         lower_path: path.to_lowercase(),
         file_id: row.file_id.to_string(),
         shared_with_me: row.shared_with_me,
@@ -529,23 +734,43 @@ pub fn refresh_search_index(db: &StateDb) -> anyhow::Result<()> {
     refresh(db, &|| false).map(drop)
 }
 
-/// [`refresh_search_index`] for a window. `false`: not done for now, because the database is busy, or the index is not
-/// whole and another refresh of it is under way (the walk is left to that one: the window does not wait for it). With a
-/// whole index it waits its turn, and then reads what changed. `false` too when `stop` ended it (see [`refresh`]).
-pub(crate) fn refresh_search_index_unless_busy(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<bool> {
+/// What became of a window's refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchIndexRefresh {
+    Done,
+    /// Not for now: the database is busy, the index is not whole and another refresh of it is under way (the walk is left
+    /// to that one: the window does not wait for it), or `stop` ended it.
+    NotNow,
+    /// The disk is too full to read every file into the index.
+    NoRoom,
+}
+
+/// [`refresh_search_index`] for a window. With a whole index it waits its turn, and then reads what changed. `pressed`: a
+/// person asked for it (Try again), so it does not wait for the last build that failed.
+pub(crate) fn refresh_search_index_unless_busy(
+    db: &StateDb,
+    pressed: bool,
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<SearchIndexRefresh> {
     let turn = refresh_turn(db);
     let mut one = match turn.try_lock() {
         Ok(one) => one,
         Err(TryLockError::Poisoned(one)) => one.into_inner(),
-        Err(TryLockError::WouldBlock) if !search_index_built(db) => return Ok(false),
+        Err(TryLockError::WouldBlock) if !search_index_built(db) => return Ok(SearchIndexRefresh::NotNow),
         Err(TryLockError::WouldBlock) => match wait_for_turn(&turn, stop) {
             Ok(one) => one,
-            Err(Stopped) => return Ok(false),
+            Err(Stopped) => return Ok(SearchIndexRefresh::NotNow),
         },
     };
+    if pressed {
+        one.failed = None;
+    }
     match refresh_in_turn(db, &mut one, stop) {
-        Ok(_) => Ok(true),
-        Err(error) if is_database_busy(&error) || error.is::<Stopped>() => Ok(false),
+        Ok(_) => Ok(SearchIndexRefresh::Done),
+        Err(error) if is_database_busy(&error) || error.is::<Stopped>() => Ok(SearchIndexRefresh::NotNow),
+        Err(error) if is_disk_full(&error) || error.downcast_ref() == Some(&PutOff::NoRoom) => {
+            Ok(SearchIndexRefresh::NoRoom)
+        }
         Err(error) => Err(error),
     }
 }
@@ -553,10 +778,18 @@ pub(crate) fn refresh_search_index_unless_busy(db: &StateDb, stop: &dyn Fn() -> 
 /// Whether `error` says only that another connection holds the database.
 pub fn is_database_busy(error: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
-    let code = error
+    matches!(sqlite_code(error), Some(DatabaseBusy | DatabaseLocked))
+}
+
+/// Whether the write failed for want of room.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    sqlite_code(error) == Some(rusqlite::ErrorCode::DiskFull)
+}
+
+fn sqlite_code(error: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    error
         .downcast_ref::<rusqlite::Error>()
-        .and_then(rusqlite::Error::sqlite_error_code);
-    matches!(code, Some(DatabaseBusy | DatabaseLocked))
+        .and_then(rusqlite::Error::sqlite_error_code)
 }
 
 /// Whether every file was read into the index, as this build makes it. A state with no index tables yet, or one that

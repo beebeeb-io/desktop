@@ -627,6 +627,9 @@ mod custody;
 mod files;
 pub(crate) use files::{RENAME_HOLDS_THE_NAME_ONLY, held_name_in};
 pub mod fp_listing;
+// Items an earlier version listed without the right to be moved, told to Finder again.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+mod fp_movable;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
@@ -635,6 +638,10 @@ mod kept_marks;
 mod landing;
 mod missing_files;
 pub use missing_files::LocalFile;
+// A rename or move made here that the server does not have yet: what waits for it, and its undo.
+mod local_moves;
+use local_moves::{PastSave, past_refused_save_conn, save_move_waits_conn, sent_change_conn, unblock_move_out_conn};
+use local_moves::{moves_into_deleted_go_back_conn, note_own_trash_of_moved_folders_conn, saves_follow_conn};
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
@@ -661,6 +668,9 @@ pub use stale_copies::StaleCopy;
 mod place_writes;
 // M13: a staged copy's hash. W4: the version a plain file over an online-only one is based on.
 mod staged_hash;
+// The staged copies nothing names, and what they are while they stay.
+mod unfinished_copies;
+pub use unfinished_copies::UnfinishedCopy;
 mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // 0.9.4: items whose entry in the sync folder is not where their row says.
@@ -720,6 +730,8 @@ mod held_overview;
 pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 // What the Uploads panel cancels: a NEW file never in Beebeeb (its change, its row), and the sizes it shows.
 mod unsent_cancel;
+// The saves of a file an app is still writing: sent once it rests.
+pub(crate) mod settling;
 mod superseded;
 pub use superseded::Superseded;
 // New files and folders in a folder somebody else shared: where they are, and their move.
