@@ -3,7 +3,9 @@
 0.9.4 is the fourth alpha of the native Beebeeb Drive app. Most of it is about changes that did not arrive: files renamed or moved on another device, folders deleted in File Explorer, and changes the account could not take. What cannot be sent is now listed with its reason, and your version stays on your computer. Search needs much less memory. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
-- **Changing something another person shared with you:** a change that Beebeeb cannot send yet stays on your computer and is listed as not sent. New files and folders you put in a folder somebody else shared with you also wait there. Moving or deleting what they shared is something only the owner can do for now.
+- **New files in a folder somebody else shared (Windows):** new files and folders you add there stay on your PC for now. Beebeeb lists them as not sent. A change to a file that is already there can also stay on your PC, listed the same way, when Beebeeb cannot send it yet.
+- **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now.
+- **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
 - **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
 - **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` stays on your Mac and is not sent until it gets another name.
@@ -14,7 +16,6 @@
 ### What's New
 
 - **Shared folders open in the app.** A folder somebody shared with you opens in the Files window. In a folder you may only look at, the app offers no changes.
-- **Files you add to a shared folder.** What you put in a folder after sharing it can be opened by the people you share it with, also when you add it on your computer.
 - **Available offline (Mac).** Beebeeb now downloads the files you mark and keeps them on this Mac, and says so only once they are there.
 - **More than one account on a Mac.** Another account can now sync on the same Mac. Changes of the first account that were never sent are kept.
 - **Keep both.** When a file was changed here and on another device, your version stays beside the other one.
@@ -26,9 +27,9 @@
 - **Renamed on another device while your edit was waiting:** the new name stays.
 - **Deleting a folder in File Explorer (Windows):** the folder goes to the Trash as one item and does not come back empty. Undo in File Explorer takes the delete back while it has not been sent.
 - **A delete that is refused:** the item comes back on this computer, and the app says why.
-- **Shared with me (Windows):** this folder only shows what others share with you. It is no longer added to your own files.
+- **Shared with me (Windows):** this folder only shows what others share with you. A folder of your own with that name gets its own place beside it on your PC, and keeps its name in Beebeeb.
 - **A new file in a folder that goes to the Trash:** when it was never sent, a copy stays on your computer, also after the Trash is emptied.
-- **Waiting without a connection or space:** changes keep waiting and are sent when it is possible again. Before, they could stop after some hours.
+- **Waiting without a connection or space:** changes keep waiting and are sent when it is possible again.
 - **Search:** it uses much less of your computer's memory, on Windows and on a Mac, also with very many files.
 - **Changing accounts:** changes that were never sent are kept, and Beebeeb asks what to do with them.
 - **Deleting your account:** the app says that a plan bought through Apple goes on until you cancel it with Apple.
@@ -101,7 +102,7 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 - What cannot be sent is listed with its reason, and stays on your computer.
 - A folder deleted in File Explorer goes to the Trash as one item.
 - Folders shared with you open in the app.
-- People you share a folder with can open what you add to it later.
+- New files you add to a folder somebody else shared stay on your PC for now.
 - Available offline really keeps files on this Mac.
 - Another account can sync on the same Mac.
 - Changing accounts keeps changes that were never sent.
@@ -117,7 +118,6 @@ release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.4
 summary: The fourth alpha of the native app: renames from other devices arrive, what cannot be sent says so, and search needs much less memory.
 new:
 - Folders shared with you open in the app
-- What you add to a folder after sharing it can be opened by the people you share it with
 - Available offline downloads the files and keeps them on your Mac
 - A second account can sync on the same Mac
 fixed:
