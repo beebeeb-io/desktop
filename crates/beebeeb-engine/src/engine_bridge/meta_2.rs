@@ -355,6 +355,8 @@ pub(super) fn apply_shared_metadata_file_row(
         return Ok(None);
     }
 
+    // In one transaction: a folder's row and the new items in it change their place together.
+    let row_and_new_items = db.write_batch(usize::MAX)?;
     let existing = db.get_file(file_id)?;
     let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
     let remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
@@ -409,7 +411,22 @@ pub(super) fn apply_shared_metadata_file_row(
             .or(contract.current_object_version_id.take());
         contract.last_sync_at = now;
     })?;
+    new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
+    row_and_new_items.finish()?;
     Ok(Some(entry))
+}
+
+/// The row of a shared folder was `before` and is at `path` now: the new items made here in it are at their place in it
+/// still.
+pub(super) fn new_items_follow_a_shared_folder(
+    db: &StateDb,
+    before: Option<&FileEntry>,
+    path: &str,
+) -> Result<(), EngineError> {
+    if let Some(before) = before.filter(|row| row.is_dir() && row.path.trim_matches('/') != path.trim_matches('/')) {
+        db.new_items_follow_their_folder(&before.file_id, &before.path, path)?;
+    }
+    Ok(())
 }
 
 pub(super) fn apply_shared_context(metadata: &mut serde_json::Value, contract: Option<&FileContractState>) {

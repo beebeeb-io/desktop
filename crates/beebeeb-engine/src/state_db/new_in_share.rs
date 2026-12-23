@@ -171,6 +171,24 @@ impl StateDb {
         Ok(follows)
     }
 
+    /// The owner renamed or moved the shared folder `folder_id`, from the path `was` to `now_at`. What the share's list names
+    /// in it gets its path from that list; the new items in it that are not sent, and what is in those, get theirs here.
+    /// By the folder, never by the namespace (`+`): that would read the whole account.
+    pub fn new_items_follow_their_folder(&self, folder_id: &str, was: &str, now_at: &str) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE file_id IN (WITH RECURSIVE new_in(id) AS (
+                       SELECT file_id FROM files
+                        WHERE parent_id = ?1 AND +namespace = 'my_files' AND current_version <= 0 AND remote_updated_at <= 0
+                       UNION SELECT f.file_id FROM new_in CROSS JOIN files f ON f.parent_id = new_in.id)
+                   SELECT id FROM new_in)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![folder_id, was.trim_matches('/'), now_at.trim_matches('/')],
+        )
+    }
+
     /// Whether another item at `path`, the place of `file_id`, is a new one that waits because of a shared folder.
     pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");

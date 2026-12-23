@@ -236,8 +236,9 @@ pub(super) const DUE_PARENT_GATE_SQL: &str = "AND NOT EXISTS (SELECT 1 FROM oper
                      WHERE p.kind = 'create_folder' AND p.file_id = operation_queue.parent_id)";
 
 /// D7: the folders whose create cannot land until the person or a pass acts: paused, out of attempts or not sent
-/// ([`WAITS_FOR_ITEM_KEY`]: made in a folder somebody else shared), and every folder made inside one of them, at any depth. A change in one waits for its folder (`waiting_for_folder`) and is no
-/// transfer work. For `WITH RECURSIVE`; reads `idx_operation_queue_new_folder` alone.
+/// ([`WAITS_FOR_ITEM_KEY`]: made in a folder somebody else shared), and every folder made inside one of them, at any
+/// depth. A change in one waits for its folder (`waiting_for_folder`) and is no transfer work. For `WITH
+/// RECURSIVE`; reads `idx_operation_queue_new_folder` alone.
 #[cfg(not(target_os = "macos"))]
 pub(super) const HELD_FOLDER_CTE: &str = "held_folder(file_id) AS (
          SELECT file_id FROM operation_queue
