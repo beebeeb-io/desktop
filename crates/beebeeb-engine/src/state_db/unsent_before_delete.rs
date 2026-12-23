@@ -46,6 +46,14 @@ pub enum SubtreeDelete {
     Unsent(Vec<UnsentFile>),
 }
 
+/// An upload whose staged copy can be the only one.
+const UPLOADS: &str = "kind IN ('upload_version', 'upload_file') AND write_id IS NULL AND origin IS NOT 'backup'
+     AND backup_source_key IS NULL AND payload_path IS NOT NULL";
+
+fn has_uploads_conn(conn: &Connection) -> Result<bool> {
+    conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE {UPLOADS})"), [], |row| row.get(0))
+}
+
 /// The files among `rows` with an upload that was not sent and whose staged copy is not in `kept` (a later save can keep
 /// its change's id, never its copy). Not one of a File Provider write (its row
 /// stays), and no backup (its source is the person's own file). The server has the bytes of one whose completion is
@@ -55,14 +63,8 @@ pub(super) fn unsent_files_conn(
     rows: &[&PrunedRow],
     kept: &HashSet<String>,
 ) -> Result<Vec<UnsentFile>> {
-    const UPLOADS: &str = "kind IN ('upload_version', 'upload_file') AND write_id IS NULL AND origin IS NOT 'backup'
-         AND backup_source_key IS NULL AND payload_path IS NOT NULL";
-    let any: bool = conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE {UPLOADS})"),
-        [],
-        |row| row.get(0),
-    )?;
-    if !any {
+    // For one row its own lookup below is the shorter one.
+    if rows.len() > 1 && !has_uploads_conn(conn)? {
         return Ok(Vec::new());
     }
     let mut uploads = conn.prepare_cached(&format!(
@@ -92,6 +94,11 @@ pub(super) fn unsent_files_conn(
 }
 
 impl StateDb {
+    /// Whether any file waits to be sent.
+    pub fn has_unsent_uploads(&self) -> Result<bool> {
+        has_uploads_conn(&self.0.lock().expect("state_db mutex poisoned"))
+    }
+
     pub fn unsent_keeping(&self) -> Result<UnsentKeeping> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let stored: Option<String> = conn
