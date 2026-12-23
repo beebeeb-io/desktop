@@ -523,6 +523,11 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE {WAITS_FOR_THE_ACCOUNT_SQL};"
         ))?;
+        // 0.9.4: `resting_uploads` and `count_waiting_for_key`, asked with the two above, read this alone.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_waits_for_key
+                 ON operation_queue(file_id) WHERE last_error = '{WAITS_FOR_ITEM_KEY}';"
+        ))?;
         // 0.9.4: every file of a walk asks twice whether a waiting rename left its place (`RENAMES_IN_QUEUE`): the queue
         // can hold tens of thousands of uploads, and this only the renames.
         conn.execute_batch(

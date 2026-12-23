@@ -53,6 +53,12 @@ const PINNED_RETRY: PinnedRetry = PinnedRetry {
     base: Duration::from_secs(1),
 };
 
+/// [`PINNED_RETRY`] for a request that may take the time its length needs ([`ApiClient::download_chunk_pinned_by_length`]).
+const BY_LENGTH_RETRY: PinnedRetry = PinnedRetry {
+    attempts: 2,
+    ..PINNED_RETRY
+};
+
 /// How long to wait before attempt `attempt + 1`, after `waited` so far; `None`: give up. `asked` is the wait the
 /// server named (Retry-After), else the base doubles per attempt.
 pub fn retry_wait(retry: PinnedRetry, attempt: u32, waited: Duration, asked: Option<Duration>) -> Option<Duration> {
@@ -184,7 +190,7 @@ pub enum BodyBytes {
 pub type OnBody<'a> = &'a (dyn Fn(BodyBytes) + Sync);
 
 /// Read a body that must be exactly `expected` bytes, never more than that into memory, reporting
-/// each piece to `on_body` as it arrives.
+/// each piece to `on_body` as it arrives. One that brings nothing for [`STORAGE_READ_TIMEOUT`] is broken.
 async fn read_exact_len(resp: &mut reqwest::Response, expected: u64, on_body: OnBody<'_>) -> Exact {
     let mut body = Vec::new();
     let failed = |body: &Vec<u8>, why: Exact| {
@@ -194,7 +200,10 @@ async fn read_exact_len(resp: &mut reqwest::Response, expected: u64, on_body: On
         why
     };
     loop {
-        match resp.chunk().await {
+        let Ok(read) = tokio::time::timeout(STORAGE_READ_TIMEOUT, resp.chunk()).await else {
+            return failed(&body, Exact::Broken);
+        };
+        match read {
             Ok(Some(piece)) => {
                 if body.len() as u64 + piece.len() as u64 > expected {
                     return failed(&body, Exact::WrongLength);
@@ -388,11 +397,42 @@ impl ApiClient {
         expected_len: u64,
         on_body: OnBody<'_>,
     ) -> Result<Vec<u8>, ChunkApiError> {
+        self.download_chunk_pinned_within(retry, None, file_id, index, version, expected_len, on_body)
+            .await
+    }
+
+    /// [`Self::download_chunk_pinned`], but each try may take the time a storage GET of this length has
+    /// ([`storage_timeout`]), not the 30 s of every other request: a large chunk needs more than that on a slow line.
+    /// A line that goes silent still fails it.
+    pub async fn download_chunk_pinned_by_length(
+        &self,
+        file_id: &str,
+        index: u32,
+        version: &str,
+        expected_len: u64,
+    ) -> Result<Vec<u8>, ChunkApiError> {
+        let within = Some(storage_timeout(expected_len));
+        self.download_chunk_pinned_within(BY_LENGTH_RETRY, within, file_id, index, version, expected_len, &|_| {})
+            .await
+    }
+
+    /// `within`: how long one try may take in all. `None`: what the client gives every request.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_chunk_pinned_within(
+        &self,
+        retry: PinnedRetry,
+        within: Option<Duration>,
+        file_id: &str,
+        index: u32,
+        version: &str,
+        expected_len: u64,
+        on_body: OnBody<'_>,
+    ) -> Result<Vec<u8>, ChunkApiError> {
         let mut waited = Duration::ZERO;
         let mut attempt: u32 = 1;
         loop {
             let (asked, message, answered) = match self
-                .pinned_attempt(file_id, index, version, expected_len, on_body)
+                .pinned_attempt(within, file_id, index, version, expected_len, on_body)
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
@@ -419,19 +459,30 @@ impl ApiClient {
 
     async fn pinned_attempt(
         &self,
+        within: Option<Duration>,
         file_id: &str,
         index: u32,
         version: &str,
         expected_len: u64,
         on_body: OnBody<'_>,
     ) -> Result<Vec<u8>, PinnedFailure> {
-        let resp = self
+        let mut request = self
             .client
             .get(self.chunk_url(FileId::new(file_id), index))
             .query(&[("object_version_id", version)])
-            .header("Authorization", format!("Bearer {}", self.token))
-            .send()
+            .header("Authorization", format!("Bearer {}", self.token));
+        if let Some(within) = within {
+            request = request.timeout(within);
+        }
+        // The client's own limit covers the wait for an answer; a longer one does not.
+        let answer_within = within.map_or(Duration::MAX, |_| STORAGE_READ_TIMEOUT);
+        let resp = tokio::time::timeout(answer_within, request.send())
             .await
+            .map_err(|_| PinnedFailure::Again {
+                wait: None,
+                message: format!("chunk {index} through the API: no answer in time"),
+                answered: false,
+            })?
             .map_err(|e| PinnedFailure::Again {
                 wait: None,
                 message: dt::scrub(&e.without_url().to_string()),

@@ -8,11 +8,12 @@
 //! it all the same, so a restore is queued then. A new delete drops that restore. An item somebody else shared cannot be
 //! restored from here: its delete is taken back only while no try of it reached the server ([`NO_CONNECTION`]).
 
+use super::new_in_share::place_of_new_conn;
 use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
 use std::collections::HashSet;
 
-/// The trashes that wait for the deletes to end: never tried, with a time to come. A trash that failed has an attempt.
+/// The trashes that wait for the deletes to end: never tried, and due after `?1`. A trash that failed has an attempt.
 const HELD_TRASH_SQL: &str =
     "kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL AND paused_reason IS NULL AND next_retry_at > ?1";
 
@@ -20,7 +21,8 @@ const HELD_TRASH_SQL: &str =
 /// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the
 /// restores that wait. Found by `parent_id`,
 /// never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
-/// move to another folder was not sent, because the server still has it where it was, outside this folder perhaps. And
+/// move to another folder was not sent (its own trash may have ended that move), because the server still has it where it
+/// was, outside this folder perhaps. And
 /// a trash whose item has another operation on its way: that one's landing asks for it. Windows only: elsewhere the
 /// system deletes a folder as one item.
 pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -> Result<usize> {
@@ -33,6 +35,12 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
     tx.execute(
         "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
         params![folder_id],
+    )?;
+    // What an earlier trash of it ended is over, unless that one is still in the queue.
+    tx.execute(
+        "DELETE FROM sync_state WHERE key = ?1 || ?2
+            AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?2 AND kind = 'trash_file' AND op_id != ?3)",
+        params![super::new_in_share::ENDED_MOVES_KEY, folder_id, op.op_id],
     )?;
     // Also a folder someone shared with this person: its owner's Trash takes it in the same way. Only what is in it by the
     // account's list is of the same kind.
@@ -66,9 +74,10 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND claim_id IS NULL AND claimed_at IS NULL AND paused_reason IS NULL
                 AND file_id IN (SELECT file_id FROM inside)
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
-                                 WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)"
+                                 WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM sync_state WHERE key = ?4 || operation_queue.file_id)"
         ),
-        params![folder_id, op.op_id, kind],
+        params![folder_id, op.op_id, kind, super::new_in_share::ENDED_MOVES_KEY],
     )
 }
 
@@ -218,6 +227,7 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
         // As `flip_out_of_trash_conn`: moved to the Trash again it is a new trash.
         conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
         record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+        super::new_in_share::queue_ended_moves_again_conn(conn, &row.file_id)?;
     }
     Ok(())
 }
@@ -325,12 +335,14 @@ impl StateDb {
         rows_to_take_back_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
     }
 
-    /// Whether the trash of `file_id` in the queue was tried before.
+    /// Whether the trash of `file_id` in the queue was tried before, or was not sent because what replaces the item waits
+    /// itself ([`WAITS_FOR_ITEM_KEY`], no attempt): it can be hours old then.
     pub fn trash_was_tried(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0)",
-            params![file_id],
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'
+                              AND (attempts != 0 OR last_error = ?2))",
+            params![file_id, WAITS_FOR_ITEM_KEY],
             |row| row.get(0),
         )
     }
@@ -406,10 +418,11 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The person took back a delete made in the app of `file_id`, whose trash waits in the queue and was never tried: it
-    /// leaves the queue, and the item is live again, a folder with what went with it. The app took their entries out of
-    /// the sync folder itself, but for those of `stays`; `here` are the files whose bytes are wholly on this PC. `false`:
-    /// nothing is written; the trash was sent or tried, was folded into a folder's, or its folder is not live.
+    /// The person took back a delete made in the app of `file_id`, whose trash waits in the queue and of which no try
+    /// reached the server ([`NO_CONNECTION`]): it leaves the queue, and the item is live again, a folder with what
+    /// went with it. The app took their entries out of the sync folder itself, but for those of `stays`; `here` are
+    /// the files whose bytes are wholly on this PC. `false`: nothing is written; the trash may have reached the
+    /// server, was folded into a folder's, or its folder is not live.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn take_back_app_trash(
         &self,
@@ -424,8 +437,8 @@ impl StateDb {
         };
         let taken = tx.execute(
             "DELETE FROM operation_queue
-              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL",
-            params![file_id],
+              WHERE file_id = ?1 AND kind = 'trash_file' AND (attempts = 0 OR last_error = ?2) AND claim_id IS NULL",
+            params![file_id, NO_CONNECTION],
         )?;
         if taken == 0 || has_trash_conn(&tx, file_id)? {
             return Ok(false);
@@ -472,17 +485,38 @@ impl StateDb {
     }
 
     /// The shares, folders and files that others shared with this person, with a trash [`Self::keep_what_a_share_holds`]
-    /// would take back.
+    /// would take back. Also when only new items made here wait in it: their rows are own ones, found by the folder.
     pub fn shares_with_waiting_trashes(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
-            "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
-              WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
-                AND (o.attempts = 0 OR o.last_error = ?1 OR f.file_id = f.shared_root_id)
-                AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
-        )?
-        .query_map(params![NO_CONNECTION], |row| row.get(0))?
-        .collect()
+        let mut shares: Vec<String> = conn
+            .prepare_cached(
+                "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+                  WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
+                    AND (o.attempts = 0 OR o.last_error = ?1 OR f.file_id = f.shared_root_id)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![NO_CONNECTION], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let folders_of_new: Vec<String> = conn
+            .prepare_cached(
+                "SELECT DISTINCT f.parent_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+                  WHERE o.kind = 'trash_file' AND f.namespace = 'my_files' AND f.parent_id IS NOT NULL
+                    AND f.current_version <= 0 AND f.remote_updated_at <= 0
+                    AND (o.attempts = 0 OR o.last_error = ?1)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![NO_CONNECTION], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for folder in folders_of_new {
+            let PlaceOfNew::Share(shared) = place_of_new_conn(&conn, Some(&folder))? else {
+                continue;
+            };
+            let share: Option<String> = conn
+                .prepare_cached("SELECT shared_root_id FROM files WHERE file_id = ?1")?
+                .query_row(params![shared], |row| row.get(0))?;
+            shares.extend(share.filter(|share| !shares.contains(share)));
+        }
+        Ok(shares)
     }
 
     /// The server lists `file_id`, which went to the Trash here with its folder, in the folder `parent` (`None`: the top
@@ -516,18 +550,46 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
-    /// only when `in_shares`. Returns how many.
-    pub fn release_held_trashes(&self, now: i64, in_shares: bool) -> Result<usize> {
+    /// The trashes of `file_ids` that nobody tried yet are due at `due`: the wait of a delete in the app counts from the
+    /// moment its entries are gone, and in a press of many items from the last of them.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn set_trash_wait(&self, file_ids: &[&str], due: i64) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for file_id in file_ids {
+            tx.prepare_cached(
+                "UPDATE operation_queue SET next_retry_at = ?2, updated_at = ?3
+                  WHERE file_id = ?1 AND kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL
+                    AND paused_reason IS NULL",
+            )?
+            .execute(params![file_id, due, now_secs()])?;
+        }
+        tx.commit()
+    }
+
+    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared,
+    /// and of new items made here in a shared folder, only when `in_shares`. One that is due within
+    /// `wait` seconds goes by its own time: a delete in the app, which Undo can take back until then. So does one that is
+    /// due more than `longest` seconds from now. Returns how many.
+    pub fn release_held_trashes(&self, now: i64, wait: i64, longest: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             &format!(
-                "UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1
-                  WHERE {HELD_TRASH_SQL}
-                    AND (?2 OR NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
-                                              AND f.namespace = 'shared_with_me'))"
+                "UPDATE operation_queue SET next_retry_at = ?3, updated_at = ?3
+                  WHERE {HELD_TRASH_SQL} AND next_retry_at <= ?4
+                    AND (?2 OR NOT EXISTS (
+                        SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
+                           AND (f.namespace = 'shared_with_me'
+                                OR (f.current_version <= 0 AND f.remote_updated_at <= 0 AND EXISTS (
+                                    WITH RECURSIVE above(id) AS (
+                                        SELECT f.parent_id
+                                        UNION
+                                        SELECT p.parent_id FROM above CROSS JOIN files p ON p.file_id = above.id
+                                    )
+                                    SELECT 1 FROM above CROSS JOIN files p ON p.file_id = above.id
+                                     WHERE p.namespace = 'shared_with_me')))))"
             ),
-            params![now, in_shares],
+            params![now + wait, in_shares, now, now.saturating_add(longest)],
         )
     }
 }

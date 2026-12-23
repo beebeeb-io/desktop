@@ -927,6 +927,7 @@ pub fn storage_split(db: &StateDb) -> Result<(i64, i64, i64), DriveError> {
 pub struct SyncCounts {
     pub on_device: u32,
     pub online_only: u32,
+    /// Without the uploads that rest ([`StateDb::resting_uploads`]).
     pub moving: u32,
     pub conflicts: u32,
     pub on_hold: u32,
@@ -937,7 +938,9 @@ pub fn sync_counts(db: &StateDb) -> SyncCounts {
     SyncCounts {
         on_device: count(FileStatus::Local),
         online_only: count(FileStatus::CloudOnly),
-        moving: count(FileStatus::Downloading) + count(FileStatus::Uploading),
+        moving: count(FileStatus::Downloading)
+            + count(FileStatus::Uploading)
+                .saturating_sub(db.resting_uploads().map_or(0, |resting| resting.len() as u32)),
         conflicts: count(FileStatus::Conflict),
         on_hold: db.count_operations_on_hold().unwrap_or(0),
     }

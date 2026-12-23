@@ -193,8 +193,9 @@ fn toast_button(
     }
 }
 
-/// `again`: does a failure's message offer Try again (`State::offers_try_again`)?
-fn toast_of(kind: Toast, again: bool, t: &Theme) -> El {
+/// `again`: does a failure's message offer Try again (`State::offers_try_again`)? `can_undo`: does "Moved to Trash" offer
+/// Undo (not where it brings nothing back)?
+fn toast_of(kind: Toast, again: bool, can_undo: bool, t: &Theme) -> El {
     use toast::Lead;
     let plain = |words: &str, lead| toast::toast_with("toast", words, lead, None, t);
     match kind {
@@ -202,13 +203,15 @@ fn toast_of(kind: Toast, again: bool, t: &Theme) -> El {
             "toast",
             "Moved to Trash",
             Lead::None,
-            Some(toast_button(
-                concat!("Undo ", beebeeb_engine::primary_key!(), "Z"),
-                "Undo",
-                Some(crate::frames::files::key_label("Z")),
-                undo,
-                t,
-            )),
+            can_undo.then(|| {
+                toast_button(
+                    concat!("Undo ", beebeeb_engine::primary_key!(), "Z"),
+                    "Undo",
+                    Some(crate::frames::files::key_label("Z")),
+                    undo,
+                    t,
+                )
+            }),
             t,
         ),
         Toast::Duplicated => plain("Duplicated", Lead::Check),
@@ -477,7 +480,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
     if let Some(kind) = s.live_toast() {
         let again = matches!(kind, Toast::Failed(action, why) if s.offers_try_again(action, why));
-        main = main.child(toast::layer(toast_of(kind, again, &t)));
+        main = main.child(toast::layer(toast_of(kind, again, !s.actions.trash.for_good, &t)));
     }
 
     let crop = s.actions.board_crop_top;

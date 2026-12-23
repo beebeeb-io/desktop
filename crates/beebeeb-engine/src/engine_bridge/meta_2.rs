@@ -348,7 +348,7 @@ pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
 }
 
-/// `file_key`: the key that opens the served name (`shared_roots::key_of_served_shared_name`). `None`: none does, and
+/// `file_key`: the key that opens the served name (`EngineBridge::key_of_shared_version`). `None`: none does, and
 /// a file this PC knows keeps its name, version, size and times, so the copy here is not replaced by one that cannot be
 /// opened. It is marked until a name opens.
 pub(super) fn apply_shared_metadata_file_row(
@@ -455,6 +455,42 @@ pub(super) fn apply_shared_metadata_file_row(
     new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
     row_and_contract.finish()?;
     Ok(Some(entry))
+}
+
+/// The place of a file the list of the shared folder `root` names, whose version is not known to open yet: a row of that
+/// share follows the folder it is in, `parent_id` at `parent_rel_path`, under the name it has. Only the place changes, and
+/// a rename or move made here holds against it, as in [`apply_shared_metadata_file_row`].
+pub(super) fn shared_file_follows_its_folder(
+    db: &StateDb,
+    file_id: &str,
+    root: &SharedRootMapping,
+    parent_id: &str,
+    parent_rel_path: &str,
+) -> Result<(), EngineError> {
+    // Read and written in one transaction, as above.
+    let row_and_contract = db.write_batch(usize::MAX)?;
+    let Some(row) = db.get_file(file_id)? else {
+        return Ok(());
+    };
+    let Some(leaf) = kept_shared_leaf(&row) else {
+        return Ok(());
+    };
+    let path = format!("{}/{leaf}", parent_rel_path.trim_matches('/'));
+    if row.path.trim_matches('/') == path && row.parent_id.as_deref() == Some(parent_id) {
+        return Ok(());
+    }
+    let of_this_share = db.get_file_contract_state(file_id)?.is_some_and(|contract| {
+        contract.namespace == Namespace::SharedWithMe && contract.shared_root_id.as_deref() == Some(root.file_id.as_str())
+    });
+    if !of_this_share {
+        return Ok(());
+    }
+    crate::reject_unsafe_rel_path(&path).map_err(|e| anyhow::anyhow!("unsafe shared item path for {file_id}: {e}"))?;
+    let parent_id = Some(parent_id.to_string());
+    let entry = FileEntry { path, parent_id: parent_id.clone(), ..row };
+    db.upsert_shared_file_row(&entry, |contract| contract.parent_id = parent_id)?;
+    row_and_contract.finish()?;
+    Ok(())
 }
 
 /// The row of a shared folder was `before` and is at `path` now: the new items made here in it are at their place in it
@@ -832,7 +868,8 @@ pub(super) fn record_name_readability(
             }
         }
     } else if !path.is_empty() && db.set_name_unreadable(file_id, false)? {
-        tracing::info!(file_id = %file_id, "the name of this item can be read again");
+        // A line per file, and a shared folder whose keys are back can have many.
+        tracing::debug!(file_id = %file_id, "the name of this item can be read again");
     }
     Ok(())
 }

@@ -37,6 +37,48 @@ const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHER
         SELECT 1 FROM above CROSS JOIN operation_queue AS trash ON trash.file_id = above.id
          WHERE trash.kind = 'trash_file'))";
 
+/// Whether something of the shared item `?1` is open besides [`SHARED_ITEM_WAITS_SQL`]: something on its way into it, a
+/// held edit, an unsettled landing or save, a placeholder set aside.
+const SHARED_ITEM_OPEN_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE parent_id = ?1)
+    OR EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
+    OR EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
+    OR EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
+    OR EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1))";
+
+/// What is in `folder`, of the shared folder `root`, what is in a folder before that folder. `None`: not all of it is in
+/// `deleted`, still deleted here and with nothing open.
+fn only_deleted_in_conn(
+    conn: &Connection,
+    root: &str,
+    folder: &str,
+    deleted: &HashSet<String>,
+) -> Result<Option<Vec<PrunedRow>>> {
+    let (mut rows, mut folders) = (Vec::new(), vec![folder.to_string()]);
+    while let Some(id) = folders.pop() {
+        let inside: Vec<String> = conn
+            .prepare_cached("SELECT file_id FROM files WHERE parent_id = ?1")?
+            .query_map(params![id], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for item in inside {
+            let goes = deleted.contains(&item)
+                && conn
+                    .prepare_cached(&format!(
+                        "SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND shared_root_id = ?2
+                                          AND namespace = 'shared_with_me' AND status = 'trashing')
+                            AND NOT {SHARED_ITEM_WAITS_SQL} AND NOT {SHARED_ITEM_OPEN_SQL}"
+                    ))?
+                    .query_row(params![item, root], |row| row.get(0))?;
+            if !goes {
+                return Ok(None);
+            }
+            rows.extend(super::removals::pruned_row_conn(conn, &item)?);
+            folders.push(item);
+        }
+    }
+    rows.reverse();
+    Ok(Some(rows))
+}
+
 /// The held name of `held` (a row's path) in `folder`; `held` as it is stored while that is its folder already.
 pub(crate) fn held_name_in(held: &str, folder: &str) -> String {
     let own = held.trim_matches('/');
@@ -786,6 +828,78 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(changed)
+    }
+    /// The items in the shared folder `root` that are online only, and the folders in it that are not in the Trash.
+    pub(crate) fn shared_items_online_in(&self, root: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
+             FROM files
+             WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me'
+               AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
+        )?
+        .query_map(params![root], file_entry_from_path_row)?
+        .collect()
+    }
+    /// The items in the shared folder `root` that were deleted here.
+    pub(crate) fn shared_items_deleted_in(&self, root: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
+             FROM files
+             WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me' AND status = 'trashing'",
+        )?
+        .query_map(params![root], file_entry_from_path_row)?
+        .collect()
+    }
+    /// `items`, which the list of the shared folder `root` does not name any more, lose their rows. Each only while it is
+    /// still one of [`Self::shared_items_online_in`], nothing of it is open ([`Self::shared_item_back_online`]'s rule),
+    /// the person does not keep it on this PC, and nothing is in it or on its way into it. What is in `deleted` does not
+    /// keep a folder: it was deleted here before, and goes with it. Returns the rows that went, what is in a folder before
+    /// the folder.
+    pub(crate) fn forget_left_out_shared_items(
+        &self,
+        root: &str,
+        items: &[FileEntry],
+        deleted: &HashSet<String>,
+    ) -> Result<Vec<PrunedRow>> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut rows = Vec::new();
+        for item in items {
+            rows.extend(super::removals::pruned_row_conn(&tx, &item.file_id)?);
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
+        let mut gone = Vec::new();
+        let parent_of = |file_id: &str| -> Result<Option<String>> {
+            tx.query_row("SELECT parent_id FROM files WHERE file_id = ?1", params![file_id], |at| at.get(0))
+        };
+        for row in rows {
+            let Some(inside) = only_deleted_in_conn(&tx, root, &row.file_id, deleted)? else {
+                continue;
+            };
+            let parent = parent_of(&row.file_id)?;
+            let went = tx
+                .prepare_cached(&format!(
+                    "DELETE FROM files
+                     WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me' AND pin_state != 'pinned'
+                       AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
+                       AND NOT {SHARED_ITEM_WAITS_SQL} AND NOT {SHARED_ITEM_OPEN_SQL}"
+                ))?
+                .execute(params![row.file_id, root])?;
+            if went == 1 {
+                for item in inside {
+                    let folder = parent_of(&item.file_id)?;
+                    tx.execute("DELETE FROM files WHERE file_id = ?1", params![item.file_id])?;
+                    record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, folder)?;
+                    gone.push(item);
+                }
+                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, parent)?;
+                gone.push(row);
+            }
+        }
+        tx.commit()?;
+        Ok(gone)
     }
     /// The version the service names for a file shared on its own: the list of shares names none. Only a newer version
     /// (or the missing id of the same one) is written, and only on a row with nothing on its way: a change that is

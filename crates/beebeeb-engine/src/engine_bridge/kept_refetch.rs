@@ -351,7 +351,7 @@ impl EngineBridge {
             finder::tell_finder_of_kept(Vec::new());
         }
         if taken + refused > 0 {
-            tracing::info!(taken, refused, "kept files: the system was asked for their downloads");
+            tracing::info!(taken, refused, "kept files: the system was asked to download them");
         }
         Ok(taken)
     }

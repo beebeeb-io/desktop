@@ -10,7 +10,10 @@ impl EngineBridge {
     /// loop `EngineRunner` owns, so there is nothing external that should
     /// ever ask THIS instance to stop mid-call.
     pub fn new(identity: &'static crate::identity::EngineIdentity, db: Arc<StateDb>, api: Arc<ApiClient>) -> Self {
-        Self::new_with_stop_flag(identity, db, api, Arc::new(AtomicBool::new(false)))
+        Self {
+            is_the_engines: false,
+            ..Self::new_with_stop_flag(identity, db, api, Arc::new(AtomicBool::new(false)))
+        }
     }
 
     /// Like [`Self::new`], but shares an externally-owned stop flag —
@@ -32,9 +35,11 @@ impl EngineBridge {
             wire: WireCounters::new(),
             transfers: crate::transfer_progress::TransferBoard::new(),
             stopping,
+            is_the_engines: true,
             thumbnails_pending: std::sync::Mutex::new(HashSet::new()),
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
+            keys_of_pass: std::sync::Mutex::default(),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             not_placed: std::sync::Mutex::default(),
             newly_held: Default::default(),
@@ -422,6 +427,7 @@ impl EngineBridge {
             crate::windows_cf::upload_finalization::retry(&self.db, sync_root);
         }
         let mut due = DueOperations::new(self.db.list_due_operations(now)?);
+        let _keys_of_pass = self.keep_share_keys();
         // 0.9.4: since when this step lets changes that were never sent past a brake that is on.
         let mut asking_since: Option<std::time::Instant> = None;
 
@@ -459,6 +465,14 @@ impl EngineBridge {
             let Some(_in_flight) = self.begin_op(&op.op_id) else {
                 continue;
             };
+            // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
+            // read. Asked under the guard above, which is held until that time is set.
+            if op.kind == OperationKind::TrashFile
+                && let Some(trash) = self.db.get_operation(&op.op_id)?
+                && trash.next_retry_at > due.present(now)
+            {
+                continue;
+            }
             // The list is read once per pass, and an upload that lands moves
             // the later ops of its file along (`StateDb::apply_landing`),
             // so run each op as it is NOW: the claim re-reads it, enforces its
@@ -583,6 +597,28 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // New bytes are where this rename took a shared file from. No try is used up: the delete that ends a save
+                // takes back only a rename that was not tried. It is asked again after as long as it waits.
+                Err(error) if engine_cause::<super::shared_create::StepOfASave>(&error).is_some() => {
+                    let wait = now
+                        .saturating_sub(op.created_at)
+                        .clamp(retry_delay_seconds(1), retry_delay_seconds(i64::MAX));
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.attempts,
+                        now.saturating_add(wait),
+                        Some(crate::state_db::WAITS_FOR_ITEM_KEY),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
+                        tracing::info!(op_id = %op.op_id, "a rename of a shared item waits: a new file is at its old place");
+                    }
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 // The delete of a shared item was refused for good: it is dropped, and the item is here again.
                 Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
                     if !self.db.drop_refused_trash(&op, &claimed.claim_id)? {
@@ -591,7 +627,11 @@ impl EngineBridge {
                     }
                     // Its entry is made by the next tick's placeholder pass, one for all of them.
                     crate::state_db::note_places_freed();
-                    tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
+                        tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
+                    } else {
+                        tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }
                 // A stale base never becomes valid again: the server's version only grows
@@ -629,6 +669,10 @@ impl EngineBridge {
                 Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
                     let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
                         (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
+                    } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
+                        // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
+                        let longest = retry_delay_seconds(i64::MAX);
+                        (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))
                     } else {
                         let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
                         (attempts, retry_delay_seconds(attempts))
@@ -1071,6 +1115,7 @@ impl EngineBridge {
                     .file_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("metadata operation missing file_id"))?;
+                self.a_save_is_no_rename(op, sync_root)?;
                 // A19: a move out of a shared folder adopts every foreign item
                 // it takes with it (folders included) before the server hears
                 // of the move; otherwise the move is refused with the reason.
@@ -1079,7 +1124,31 @@ impl EngineBridge {
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
                 let shared = self.shared_material_of(op, file_id).await?;
-                if op.kind == OperationKind::MoveFile {
+                // A rename that is taken back in case it had reached the server (`take_back_a_save_rename`): it did not,
+                // or somebody renamed the item since, and that name stands.
+                let name_stands = shared.as_ref().is_some_and(|item| {
+                    metadata["takes_back"].as_str().is_some_and(|taken_back| !item.is_called(taken_back))
+                });
+                // The same for the folder of a move that is taken back (`vacated_parent_id`): the server has the item in
+                // another one than that, so it stays there.
+                let taken_from = metadata["vacated_parent_id"].as_str().filter(|_| metadata["takes_back"].is_string());
+                let folder_stands = match (shared.as_ref().and_then(|item| item.parent_id.as_deref()), taken_from) {
+                    (Some(served), Some(taken_from)) => {
+                        served != taken_from && self.db.resolve_alias(taken_from)?.as_deref() != Some(served)
+                    }
+                    _ => false,
+                };
+                // A move that kept the name has none to give back.
+                let nothing_to_send = match op.kind {
+                    OperationKind::RenameFile => name_stands,
+                    _ => folder_stands && (name_stands || metadata["takes_back"] == metadata["display_name"]),
+                };
+                if nothing_to_send {
+                    tracing::info!(op_id = %op.op_id, "a rename that was taken back is not at the server; nothing is sent");
+                    return Ok(OpDone::Remove { release: None });
+                }
+                // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
+                if op.kind == OperationKind::MoveFile && shared.is_none() {
                     self.adopt_foreign_subtree(
                         file_id,
                         metadata["vacated_parent_id"].as_str(),
@@ -1091,7 +1160,7 @@ impl EngineBridge {
                 // on the record the server holds now, which another device may have moved.
                 let name = match (&shared, metadata["name_encrypted"].as_str()) {
                     // A move that keeps the name sends none: the item may have a newer one by now.
-                    (Some(_), _) if metadata["name_changed"].as_bool() == Some(false) => None,
+                    (Some(_), _) if name_stands || metadata["name_changed"].as_bool() == Some(false) => None,
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;
@@ -1104,7 +1173,9 @@ impl EngineBridge {
                 // Spec §7.2 (final review): a rename leaves the parent alone; a move names its
                 // target, the top level (no parent) included.
                 let parent = match op.kind {
-                    OperationKind::MoveFile => crate::api_client::ParentChange::to(op.parent_id.as_deref()),
+                    OperationKind::MoveFile if !folder_stands => {
+                        crate::api_client::ParentChange::to(op.parent_id.as_deref())
+                    }
                     _ => crate::api_client::ParentChange::Unchanged,
                 };
                 self.api
@@ -1151,9 +1222,13 @@ impl EngineBridge {
                     && let Some(entry) = &activity_entry
                     && self.its_replacement_waits(sync_root, entry)?
                 {
+                    if Self::trash_was_never_sent(op) && self.is_saved_under_other_capitals(sync_root, entry)? {
+                        return Err(anyhow::Error::new(super::shared_create::SavedUnderOtherCapitals).into());
+                    }
                     return Err(upload_v2::item_key_not_here());
                 }
                 self.api.trash_file(file_id, whose).await?;
+                self.db.forget_ended_moves(file_id)?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
                 }

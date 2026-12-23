@@ -955,7 +955,8 @@ impl EngineBridge {
     /// under `C` while a rename by an old client seals the name under the
     /// derived string key, so the chunk-format pin must come from the name key
     /// (A9c). `meta` is the served metadata the download reads: a shared item whose name in it opens under this
-    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's.
+    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's. An
+    /// own name that names no version can be a rename alone: the content is then read with the key that opens it.
     pub(super) async fn file_keys_for_download(
         &self,
         file_id: &str,
@@ -969,18 +970,58 @@ impl EngineBridge {
         let shared = self
             .db
             .get_file_contract_state(file_id)?
-            .is_some_and(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
-        let own = meta["name_encrypted"]
-            .as_str()
-            .filter(|_| shared)
-            .and_then(|served| own_key_of_shared_name(self.api.master_key(), file_id, served));
+            .filter(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
+        let own = shared.zip(meta["name_encrypted"].as_str()).and_then(|(contract, served)| {
+            own_key_of_shared_name(self.api.master_key(), file_id, served).map(|own| (contract, own))
+        });
         let key = match own {
-            Some((key, _)) => key,
+            Some((contract, (own, opened))) => {
+                if opened.version.is_none()
+                    && let Some(from_share) = self.share_key_of_content(file_id, &contract, meta, &own, &opened).await?
+                {
+                    return Ok((from_share, own));
+                }
+                own
+            }
             None => self.file_key_for_download(file_id).await?,
         };
         // `FileKey` is not `Copy`; the content key keeps this instance.
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
         Ok((key, name_key))
+    }
+
+    /// The key of the share when that, and not `own`, opens the content `meta` names: the name alone is this account's
+    /// own. `None`: `own` is for the content as well, as far as can be told. An error is a request for the share that
+    /// failed, never the question itself.
+    async fn share_key_of_content(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+        meta: &serde_json::Value,
+        own: &beebeeb_core::kdf::FileKey,
+        opened: &beebeeb_core::encrypt::NameMetadata,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let Some(pin) = crate::download_pin::PinnedVersion::from_metadata(meta)? else {
+            return Ok(None);
+        };
+        if self.content_known_to_open(file_id, &pin.object_version_id, &[own]) == Some(Some(0)) {
+            return Ok(None);
+        }
+        let from_share = match self.shared_item_key(file_id, contract).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let error = land_error_to_anyhow(error);
+                if super::shared_roots::is_no_answer_about_keys(&error) {
+                    return Err(error.into());
+                }
+                return Ok(None);
+            }
+        };
+        let record = crate::content_record::ContentRecord::of(opened);
+        // Without an answer in time the file is opened with the own key, as one this account saved here needs it.
+        let opens = self.content_opens_with(file_id, &pin, record, &[&from_share, own]).await;
+        Ok((opens == Some(Some(0))).then_some(from_share))
     }
 
     pub(super) async fn file_key_for_download(&self, file_id: &str) -> Result<beebeeb_core::kdf::FileKey, EngineError> {
@@ -1016,14 +1057,34 @@ impl EngineBridge {
         file_id: &str,
         contract: &FileContractState,
     ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
-        if !contract.can_read() {
-            return Err(anyhow::anyhow!("shared item is not readable").into());
-        }
+        let share = self.open_share(share_of_readable(contract)?).await?;
+        self.key_in_share(&share, file_id, contract)
+    }
 
-        let share_id = contract
-            .share_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("shared item is missing invite id"))?;
+    /// [`Self::shared_item_key`] for a change of the queue: the changes of one pass ask for each share once
+    /// ([`super::shared_roots::KeysOfPass`]).
+    pub(super) async fn shared_item_key_in_pass(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let share_id = share_of_readable(contract)?;
+        let share = match self.kept_share(share_id) {
+            Some(share) => {
+                self.owner_key_scope().check()?;
+                share
+            }
+            None => {
+                let share = Arc::new(self.open_share(share_id).await?);
+                self.keep_share(share_id, &share);
+                share
+            }
+        };
+        self.key_in_share(&share, file_id, contract)
+    }
+
+    /// The share `share_id` as Beebeeb lists it now, with the keys of what is in it when it is a folder.
+    async fn open_share(&self, share_id: &str) -> Result<super::shared_roots::OpenShare, EngineError> {
         let body = self.api.list_shared_roots().await?;
         let invite = body
             .get("invites")
@@ -1037,33 +1098,50 @@ impl EngineBridge {
         if mapping.claimed {
             return Err(anyhow::anyhow!("shared invite {share_id} is still opening: its key has not arrived").into());
         }
+        if mapping.sender_public_key.is_none() {
+            return Err(anyhow::anyhow!("shared invite {share_id} is missing sender_public_key").into());
+        }
+        let folder = if mapping.is_folder {
+            Some(self.shared_folder_material(&mapping).await?)
+        } else {
+            None
+        };
+        Ok(super::shared_roots::OpenShare { mapping, folder })
+    }
+
+    /// The key of the item `file_id` in `share`. `None`: the shared folder lists no key for it.
+    fn key_in_share(
+        &self,
+        share: &super::shared_roots::OpenShare,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let mapping = &share.mapping;
+        if let Some((folder_key, folder_keys)) = &share.folder {
+            let Some(wrap) = encrypted_file_key_from_folder_keys_response(folder_keys, file_id) else {
+                return Ok(None);
+            };
+            return self
+                .shared_folder_child_key(
+                    folder_key,
+                    &mapping.file_id,
+                    file_id,
+                    if contract.item_kind == ItemKind::Folder { 2 } else { 1 },
+                    wrap,
+                    KeyCustody::from_folder_keys(folder_keys),
+                )
+                .map(Some);
+        }
+        let share_id = &mapping.invite_id;
         let sender_public_key = mapping
             .sender_public_key
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("shared invite {share_id} is missing sender_public_key"))?;
-
-        if mapping.is_folder {
-            let (folder_key, folder_keys) = self.shared_folder_material(&mapping).await?;
-            let Some(wrap) = encrypted_file_key_from_folder_keys_response(&folder_keys, file_id) else {
-                return Ok(None);
-            };
-            self.shared_folder_child_key(
-                &folder_key,
-                &mapping.file_id,
-                file_id,
-                if contract.item_kind == ItemKind::Folder { 2 } else { 1 },
-                wrap,
-                KeyCustody::from_folder_keys(&folder_keys),
-            )
-            .map(Some)
-        } else {
-            let encrypted_file_key = mapping
-                .encrypted_file_key
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("share invite {share_id} is missing encrypted_file_key"))?;
-            unwrap_direct_shared_file_key(self.api.master_key(), sender_public_key, file_id, encrypted_file_key)
-                .map(Some)
-        }
+        let encrypted_file_key = mapping
+            .encrypted_file_key
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("share invite {share_id} is missing encrypted_file_key"))?;
+        unwrap_direct_shared_file_key(self.api.master_key(), sender_public_key, file_id, encrypted_file_key).map(Some)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1583,6 +1661,15 @@ pub(super) enum ServerContent {
 /// Drive-complete 169 (task 1640): the candidate hash a streamed fetch records before its first byte,
 /// when the real hash is not known yet. Not hex, so no content ever hashes to it: never promoted.
 pub(super) const STREAMING_HASH: &str = "streaming:not-hashed-yet";
+
+/// The share the item of `contract` is from, when this account may read it.
+fn share_of_readable(contract: &FileContractState) -> Result<&str, EngineError> {
+    if !contract.can_read() {
+        return Err(anyhow::anyhow!("shared item is not readable").into());
+    }
+    let share_id = contract.share_id.as_deref();
+    Ok(share_id.ok_or_else(|| anyhow::anyhow!("shared item is missing invite id"))?)
+}
 
 /// Drive-complete 169: the streamed whole-file refetch holds a chunk at a time, never the file.
 #[cfg(test)]

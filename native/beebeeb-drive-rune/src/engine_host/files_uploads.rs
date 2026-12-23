@@ -284,6 +284,14 @@ impl<E: UploadsEngine> UploadCalls<E> {
         Ok(())
     }
 
+    /// Whether the row of this upload may be tried again: held, this stamp, stopped for what another try can change.
+    pub fn retries(&self, id: &str) -> bool {
+        self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())
+            && self
+                .row_of(id)
+                .is_some_and(|row| matches!(row.stands, UploadStands::Stopped { retryable: true, .. }))
+    }
+
     /// Whether the row of this upload may be cancelled: held, this stamp, a new file.
     pub fn cancels(&self, id: &str) -> bool {
         self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())

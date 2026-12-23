@@ -71,6 +71,9 @@ pub struct EngineBridge {
     /// entire in-progress due-operations batch, or a fresh watcher/File-
     /// Provider write landing mid-teardown, through unchecked.
     stopping: Arc<AtomicBool>,
+    /// `stopping` is the engine's: what this bridge starts beside a call may outlive the call, and ends with the engine.
+    /// A bridge made for one call holds copies of the token and the key that go when the call ends.
+    is_the_engines: bool,
     /// Files whose landed Finder write still waits for its new thumbnails (spec §5.6). The
     /// landing takes the op off the queue before they are uploaded, and until they are, the
     /// server holds the previous version's (one per file): [`Self::finder_thumbnail`] refuses.
@@ -81,6 +84,8 @@ pub struct EngineBridge {
     /// The owner's request keys, loaded once per account pass instead of once
     /// per download (P2-2).
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
+    /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
+    keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -134,6 +139,7 @@ mod upload_v2;
 use upload_v2::SharedMaterial;
 // A new file or folder in a folder somebody else shared with this account.
 mod shared_create;
+pub(crate) use shared_create::new_item_waits_on_disk_at;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
 pub(crate) mod backup_upload;
@@ -164,7 +170,7 @@ mod trashed_place;
 #[cfg(target_os = "windows")]
 mod trash_waits;
 #[cfg(target_os = "windows")]
-pub(crate) use trash_waits::take_back_waiting_trash;
+pub(crate) use trash_waits::{take_back_waiting_trash, trashes_wait};
 mod over_placeholder; // W4: a plain file put over an online-only one.
 mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};

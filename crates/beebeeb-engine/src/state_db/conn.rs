@@ -426,6 +426,22 @@ pub(super) fn move_row_with_entry_conn(
     Ok(())
 }
 
+/// A folder's row went from `old_path` to `new_path` for a change made on this PC: the places that waiting renames of what
+/// is in it left follow. Not `op_id`'s, the folder's own.
+pub(super) fn vacated_paths_follow_conn(conn: &Connection, old_path: &str, new_path: &str, op_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+             ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+         WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+           AND CASE WHEN json_valid(metadata_json)
+                    THEN json_extract(metadata_json, '$.local_rename') = 1
+                         AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                             = ?1 || '/' END",
+        params![old_path.trim_matches('/'), new_path.trim_matches('/'), op_id],
+    )?;
+    Ok(())
+}
+
 /// The entry of `file_id` is at `name` in the folder `folder` (`None`: `name` is its whole path), which is not its row's
 /// place: its line says so, whatever it said. It is moved from `due` (Unix seconds) on.
 pub(super) fn entry_is_at_conn(

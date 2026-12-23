@@ -9,7 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 /// Why a file is not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotSentHere {
-    /// The folder it is in is not one of the account and cannot be made one.
+    /// The folder it is in is not one of the account and cannot be made one, or takes no new file: it is at the place
+    /// somebody else's file was renamed away from here.
     NoFolder,
     /// A changed copy of an item whose own entry is at its own place.
     LeftBehind,
@@ -57,7 +58,8 @@ pub(super) fn looked_at(path: &Path, rel: &str, why: Option<NotSentHere>, now: i
     }
 }
 
-/// How long a file's folder may be unknown before the person hears of it: a folder made a moment ago is not one yet.
+/// How long a file's folder may be unknown before the person hears of it: a folder made a moment ago is not one yet, and
+/// a program that saves has not ended.
 const FOLDER_SETTLES: i64 = 60;
 
 /// The files that are still there, oldest first, at most `limit`.
