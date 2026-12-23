@@ -242,7 +242,8 @@ pub(super) fn insert_operation_conn(conn: &Connection, op: &PendingOperation) ->
             OperationPauseReason::FoundWhilePaused.as_str()
         ],
     )?;
-    Ok(())
+    // In the caller's transaction where there is one: an earlier save of the item is never overtaken by this op.
+    settling::end_waits_for_op_conn(conn, op)
 }
 
 /// Spec §7.2 (final review): the path sweeps' last step, in their transaction, after their

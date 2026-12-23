@@ -843,6 +843,12 @@ impl StateDb {
                  WHERE kind = 'move_file'
                     OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1;",
         )?;
+        // The saves that wait until their file rests (`settling.rs`): the trash of an item asks for those in it.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_settling ON operation_queue(next_retry_at)
+                 WHERE {} IS NOT NULL;",
+            settling::SINCE_SQL
+        ))?;
         Ok(())
     }
 }

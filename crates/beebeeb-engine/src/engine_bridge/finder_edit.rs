@@ -429,7 +429,7 @@ impl EngineBridge {
     }
 
     /// [`Self::start_item_modify`] for a change the sync folder's watcher found or the Files window asks for. `None`:
-    /// the name is one that is never sent ([`is_ignored_finder_name`]). The item on disk stays as it is.
+    /// the name is one that is never sent (`ignored_names.rs`). The item on disk stays as it is.
     fn start_finder_modify(
         &self,
         target: &FinderWriteTarget,
@@ -698,6 +698,10 @@ impl EngineBridge {
         if owner_only.is_some() {
             prepared.payload["owner_only"] = serde_json::Value::Bool(true);
             prepared.payload["owner_only_in"] = target.parent_id.clone().into();
+        }
+        // The system's own hand-over; a save made in the app is a whole one and is sent at once.
+        if skip_same_content {
+            wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
         }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;

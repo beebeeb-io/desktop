@@ -981,6 +981,7 @@ impl StateDb {
         if cfg!(target_os = "macos") {
             super::local_moves::resume_paused_renames_conn(&tx, now_secs())?;
         }
+        settling::shorten_waits_conn(&tx, now_secs())?;
         // §7.1: an alias is kept 30 days; the daily sweep is the runner's.
         tx.execute(
             "DELETE FROM id_aliases WHERE created_at < ?1",

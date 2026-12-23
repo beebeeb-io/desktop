@@ -265,7 +265,7 @@ impl StateDb {
         }
         // Before the base is read: what this write replaces is no predecessor of it. Rolled back with every
         // refusal below.
-        let replaced = match superseded {
+        let mut replaced = match superseded {
             Some(superseded) => retire_superseded_conn(&tx, superseded)?,
             None => Vec::new(),
         };
@@ -376,7 +376,7 @@ impl StateDb {
         };
         const MAX_ATTEMPTS: i64 = 25;
         let park = ParkReason::BaseUnknown.as_str();
-        let metadata_json = match parent_changed {
+        let mut metadata_json = match parent_changed {
             None => accept.metadata_json.to_string(),
             Some(changed) => {
                 let mut metadata: serde_json::Value = serde_json::from_str(accept.metadata_json)
@@ -389,13 +389,15 @@ impl StateDb {
                 metadata.to_string()
             }
         };
+        // A file an app is still writing: the save waits, and takes the place of one that still does.
+        let settled = settling::settle_conn(&tx, accept, after_write_id.as_deref(), &mut metadata_json)?;
         tx.execute(
             "INSERT INTO operation_queue (
                 op_id, kind, file_id, parent_id, target_path, metadata_json, payload_path,
                 base_version, base_object_version_id, attempts, max_attempts, next_retry_at,
                 last_error, last_error_class, paused_reason, backup_source_key, created_at, updated_at,
                 write_id, write_origin, after_write_id, base_pending
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15,
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?20, ?13, ?14, NULL, ?15,
                        ?12, ?12, ?16, ?17, ?18, ?19)",
             params![
                 accept.op_id,
@@ -421,8 +423,10 @@ impl StateDb {
                 WriteOrigin::Minted.as_str(),
                 after_write_id,
                 base_pending,
+                settled.due_at,
             ],
         )?;
+        replaced.extend(settling::take_the_place_conn(&tx, accept.op_id, &write_id, settled)?);
         if parked {
             settle_status_after_park_conn(&tx, accept.file_id)?;
         }
