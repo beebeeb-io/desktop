@@ -16,13 +16,13 @@ impl EngineBridge {
             )
             .into());
         }
-        let Some(contract) = self.db.get_file_contract_state(parent_id)? else {
+        let Some(share) = self.share_around(Some(parent_id))? else {
             return Ok(None);
         };
-        if contract.is_shared() && !contract.can_write() {
+        if !share.can_write() {
             return Err(anyhow::anyhow!("read-only shared folder cannot accept new Finder items").into());
         }
-        Ok(Some(contract).filter(|contract| contract.is_shared()))
+        Ok(Some(share))
     }
 
     pub(super) fn ensure_item_allows_shared_write(

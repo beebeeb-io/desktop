@@ -1021,6 +1021,10 @@ impl EngineBridge {
                 if self.folder_create_landed(op).await? {
                     return Ok(OpDone::Remove { release: None });
                 }
+                // Nothing of a new item in somebody else's folder is sent: it waits, listed as not sent.
+                if self.share_of_new_item(op)?.is_some() {
+                    return Err(upload_v2::item_key_not_here());
+                }
                 self.api
                     .create_folder(name, op.parent_id.as_deref(), op.file_id.as_deref())
                     .await?;

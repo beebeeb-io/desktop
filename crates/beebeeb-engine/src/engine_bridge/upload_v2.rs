@@ -278,7 +278,7 @@ pub(super) fn waits_for_its_items_key(error: &anyhow::Error) -> bool {
         || engine_cause::<crate::api_client::SharedWriteUnsupported>(error).is_some()
 }
 
-fn item_key_not_here() -> EngineError {
+pub(super) fn item_key_not_here() -> EngineError {
     anyhow::Error::new(ItemKeyNotHere).into()
 }
 
