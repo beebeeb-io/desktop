@@ -10,7 +10,7 @@
 //!   (ruling 1701). While nothing
 //!   can be searched, it says why when the engine refused this PC's local state as not this account's
 //!   (`Answer::NotThisAccounts`: the engine's own word, `LocalStateRefused::not_this_accounts`); any other refusal is
-//!   `Unavailable`.
+//!   `Unavailable`, but for a disk that is too full for the index: that is `NoRoom`, and Search says what helps.
 //! - `details`: the facts of a result of the last query (kind, size, changed, where, on this PC or online only).
 //! - `recent`, `remember`, `clear_recent` (DW-0801): the account's recent searches as the engine keeps them
 //!   in its own local state (`Engine::recent_searches_for` and its neighbours: per account, through the same
@@ -31,7 +31,8 @@
 //! and so does the word that the index was ready (a session and a number, no name).
 //!
 //! When it works (never from a draw): when Search opens (`opened`) the engine's index is brought up to date, behind the
-//! index that is already there; a query runs when the window says the words or the pill changed (`ask`), when the index
+//! index that is already there (a build that was refused for now is asked again every few seconds while Search is open;
+//! only Try again is a person's press, and does not wait for the engine's pause after a build that failed); a query runs when the window says the words or the pill changed (`ask`), when the index
 //! it waited for is ready, and again when the refresh lands (`pump`). `wired`, `search` and `details` only read what is
 //! held.
 //!
@@ -50,7 +51,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::desktop_search::{
-    DesktopSearchResult, Searched, is_database_busy, search_built, search_index_built,
+    DesktopSearchResult, SearchIndexRefresh, Searched, is_database_busy, search_built, search_index_built,
 };
 use beebeeb_engine::drive_v2::model::{ROOT_NAME, mime_for_name};
 use chrono::Local;
@@ -75,6 +76,36 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// At most this many results are shown.
 pub const SHOWN: usize = 100;
 
+/// Why there is no index to search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReady {
+    /// The engine refused this computer's local state, or cannot use it now.
+    State(LocalStateRefused),
+    /// The disk is too full to read every file into the index.
+    NoRoom,
+}
+
+impl From<LocalStateRefused> for NotReady {
+    fn from(refused: LocalStateRefused) -> Self {
+        NotReady::State(refused)
+    }
+}
+
+impl NotReady {
+    /// This PC's local state is not provably this account's (the engine's own word).
+    fn not_this_accounts(self) -> bool {
+        matches!(self, NotReady::State(refused) if refused.not_this_accounts())
+    }
+
+    /// The log's line.
+    fn words(self) -> &'static str {
+        match self {
+            NotReady::State(_) => "search: the list on this PC could not be read",
+            NotReady::NoRoom => "search: the disk is too full for the index",
+        }
+    }
+}
+
 /// What Search needs of the engine: whose session it is, the local index (disk work: a worker calls it), and a way
 /// to wake the window. The running app's is the engine handle; a test's reads a state database of its own.
 pub trait SearchHost: Send + Sync + 'static {
@@ -93,8 +124,9 @@ pub trait SearchHost: Send + Sync + 'static {
     }
     /// WRITES (disk work): bring the index of this computer's local state up to date. `Err`: why there is nothing to
     /// search, as the engine's account-bound handle says it (another account's local state, nothing synced yet, …); a
-    /// list that cannot be read is `Unreadable`.
-    fn prepare(&self) -> Result<(), LocalStateRefused>;
+    /// list that cannot be read is `Unreadable`, a disk that is too full `NoRoom`. `pressed`: a person asked for it (Try
+    /// again), so a build that just failed is begun again at once.
+    fn prepare(&self, pressed: bool) -> Result<(), NotReady>;
     /// The `limit` best files for `query` in that index, shared items left out (disk work, nothing written); `None`
     /// when `cancelled` said so. `Err` as for `prepare`; `NothingSynced` while the index is not whole.
     fn query(
@@ -146,12 +178,12 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
             == Ok(true)
     }
 
-    fn prepare(&self) -> Result<(), LocalStateRefused> {
+    fn prepare(&self, pressed: bool) -> Result<(), NotReady> {
         // Task 2488: the signed-in account's local state only; any refusal touches nothing, and keeps its kind.
         let written = self
             .local_state_for_search_index()
-            .and_then(|state| state.refresh_search_index_unless_busy());
-        if matches!(written, Ok(Ok(true))) {
+            .and_then(|state| state.refresh_search_index_unless_busy(pressed));
+        if matches!(written, Ok(Ok(SearchIndexRefresh::Done))) {
             return Ok(());
         }
         // Not brought up to date (the database is busy, a full disk): what is there is searched, if whole.
@@ -159,10 +191,11 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
             return Ok(());
         }
         Err(match written {
+            Ok(Ok(SearchIndexRefresh::NoRoom)) => NotReady::NoRoom,
             // Busy, or the engine is walking the files: getting ready, and asked again shortly.
-            Ok(Ok(_)) => LocalStateRefused::NothingSynced,
-            Ok(Err(_)) => LocalStateRefused::Unreadable,
-            Err(refused) => refused,
+            Ok(Ok(_)) => LocalStateRefused::NothingSynced.into(),
+            Ok(Err(_)) => LocalStateRefused::Unreadable.into(),
+            Err(refused) => refused.into(),
         })
     }
 
@@ -265,7 +298,7 @@ enum Landed<T> {
     Standing(u64, Session<T>),
     /// The index is ready or why not, and the session that was done in (`None`: the session was not the same after
     /// the work as before).
-    Built(u64, Option<Session<T>>, Result<(), LocalStateRefused>),
+    Built(u64, Option<Session<T>>, Result<(), NotReady>),
     /// How the account shares its items, read after a build, and the session it was read in (`None`: the session
     /// was not the same after the read as before).
     Shared(Option<Session<T>>, HashMap<String, String>),
@@ -311,9 +344,14 @@ pub struct EngineSearchSource<H: SearchHost> {
     watching: bool,
     /// The build on its way.
     building: Option<u64>,
+    /// A person's press on Try again waits for its answer, and whether the build on its way is the one for it (a press
+    /// during a build that was asked by itself gets the next).
+    pressed: Option<bool>,
     /// Why the last build of a session built nothing, and that session (`None`: it built, or none was refused). Said
     /// only to that session (`not_this_accounts`).
-    refused: Option<(Session<H::Turn>, LocalStateRefused)>,
+    refused: Option<(Session<H::Turn>, NotReady)>,
+    /// The refusal the log has: a refusal comes back every few seconds, and is said once.
+    said: Option<NotReady>,
     /// What the window asked for last: run again when a new index lands.
     wanted: Option<(String, Narrow)>,
     /// The query on its way.
@@ -366,7 +404,9 @@ impl<H: SearchHost> EngineSearchSource<H> {
             retry_after: RETRY_AFTER,
             watching: false,
             building: None,
+            pressed: None,
             refused: None,
+            said: None,
             wanted: None,
             asked: None,
             cancel: Arc::default(),
@@ -420,7 +460,29 @@ impl<H: SearchHost> EngineSearchSource<H> {
             && self
                 .refused
                 .as_ref()
-                .is_some_and(|(of, refused)| *of == now && matches!(refused, LocalStateRefused::NothingSynced))
+                .is_some_and(|(of, refused)| *of == now && *refused == LocalStateRefused::NothingSynced.into())
+    }
+
+    /// Nothing is held and the disk is too full for the index. Said until a build is done, also while one is asked again
+    /// by itself (the words would flicker every few seconds), but not while a person's press waits for its answer.
+    fn no_room(&self) -> bool {
+        let Some(now) = session_of(&*self.host) else {
+            return false;
+        };
+        self.current().is_none()
+            && self.pressed.is_none()
+            && self
+                .refused
+                .as_ref()
+                .is_some_and(|(of, refused)| *of == now && *refused == NotReady::NoRoom)
+    }
+
+    /// `refused` is why nothing can be searched; the log says it once.
+    fn refuse(&mut self, of: Session<H::Turn>, refused: NotReady) {
+        self.refused = Some((of, refused));
+        if self.said.replace(refused) != Some(refused) {
+            log(refused.words());
+        }
     }
 
     /// How far the first listing is, only while it is not whole.
@@ -464,8 +526,8 @@ impl<H: SearchHost> EngineSearchSource<H> {
         self.facts = Vec::new();
     }
 
-    /// Bring the index up to date on a worker, for the session of the moment.
-    fn build(&mut self) {
+    /// Bring the index up to date on a worker, for the session of the moment. `pressed`: a person asked for it.
+    fn build(&mut self, pressed: bool) {
         if self.building.is_some() || self.of.is_none() {
             return;
         }
@@ -481,14 +543,14 @@ impl<H: SearchHost> EngineSearchSource<H> {
                     let _ = answers.send(Landed::Standing(job, standing));
                     host.wake();
                 }
-                let ready = host.prepare();
+                let ready = host.prepare(pressed);
                 // The same session after the work as before it, or the answer is nobody's.
                 (
                     before.filter(|before| session_of(&*host).as_ref() == Some(before)),
                     ready,
                 )
             }));
-            let (of, ready) = built.unwrap_or((None, Err(LocalStateRefused::Unreadable)));
+            let (of, ready) = built.unwrap_or((None, Err(LocalStateRefused::Unreadable.into())));
             let built = of.is_some() && ready.is_ok();
             let _ = answers.send(Landed::Built(job, of, ready));
             host.wake();
@@ -509,7 +571,11 @@ impl<H: SearchHost> EngineSearchSource<H> {
         });
         if started.is_ok() {
             self.building = Some(job);
+            if pressed {
+                self.pressed = Some(true);
+            }
         } else {
+            self.pressed = None;
             log("search: could not start a thread for the index");
             self.built_at = Some(Instant::now());
         }
@@ -646,6 +712,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
                     return;
                 }
                 self.building = None;
+                let press_waits = self.pressed.take() == Some(false);
                 if of.is_none() || of != self.of {
                     // Built for a session that is gone, or across a change of session: dropped, never held. The
                     // session of the moment builds its own when Search opens.
@@ -669,6 +736,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
                             number: self.installed,
                         });
                         self.refused = None;
+                        self.said = None;
                         // The query runs again on what the refresh left; what is shown stays until it lands.
                         self.cancel_query();
                         self.run_wanted();
@@ -676,8 +744,10 @@ impl<H: SearchHost> EngineSearchSource<H> {
                     // Kept: the index ready before still answers its own session. None before: not wired, and why is
                     // kept for `search` to say (only to this session).
                     (Some(of), Err(refused)) => {
-                        self.refused = Some((of, refused));
-                        log("search: the list on this PC could not be read");
+                        self.refuse(of, refused);
+                        if press_waits {
+                            self.build(true);
+                        }
                     }
                     // Not reached: a build of no session returned above.
                     (None, _) => {}
@@ -709,8 +779,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
                         self.held = None;
                         self.drop_found();
                         self.built_at = Some(Instant::now());
-                        self.refused = Some((of, refused));
-                        log("search: the list on this PC could not be read");
+                        self.refuse(of, refused.into());
                     }
                 }
             }
@@ -739,7 +808,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
 impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
     /// An index of the current session is held, or is being built (a query then reads `Searching`). Reads only.
     fn wired(&self) -> bool {
-        self.current().is_some() || self.building_now() || self.getting_ready()
+        self.current().is_some() || (self.building_now() && !self.no_room()) || self.getting_ready()
     }
 
     /// The recent searches the engine answered for the session of the moment, newest first; none while it has not
@@ -780,7 +849,7 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         // A refusal is never "fresh": opening Search builds again.
         let fresh = self.built_at.is_some_and(|at| at.elapsed() < FRESH_FOR) && !self.refused_for_now();
         if !fresh {
-            self.build();
+            self.build(false);
         }
     }
 
@@ -800,11 +869,16 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         }
     }
 
-    /// Try again: build the index now, for the session of the moment (a build on its way is kept).
+    /// Try again: build the index now, for the session of the moment. A build on its way is kept: it answers, or the one
+    /// for this press comes right after it.
     fn rebuild(&mut self) {
         self.follow();
         self.watching = self.of.is_some();
-        self.build();
+        if self.building.is_some() {
+            self.pressed.get_or_insert(false);
+        } else {
+            self.build(true);
+        }
     }
 
     /// The words or the pill changed: the query runs on a worker (now, or when the index lands).
@@ -831,7 +905,7 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         // A refusal that passes (the first sync, a list that could not be read) is built again after a short wait.
         let waiting = self.watching && self.building.is_none() && self.current().is_none() && self.refused_for_now();
         if waiting && self.built_at.is_none_or(|at| at.elapsed() >= self.retry_after) {
-            self.build();
+            self.build(false);
         }
         Pumped {
             changed,
@@ -854,14 +928,17 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         self.building = None;
         self.built_at = None;
         self.watching = false;
+        self.pressed = None;
         self.refused = None;
+        self.said = None;
         self.recent = None;
         self.recent_out = None;
         self.recent_next.clear();
     }
 
     /// The result of THIS query on the current session's index, else `Searching` while it runs. With no index of this
-    /// session: `NotThisAccounts` when its build was refused as another account's local state, else `Unavailable`.
+    /// session: `NotThisAccounts` when its build was refused as another account's local state, `NoRoom` when the disk is
+    /// too full for it, else `Unavailable`.
     /// Reads only: the query is started by `ask`, never here.
     fn search(&self, query: &str, narrow: Narrow) -> Answer {
         if self.current().is_none() {
@@ -872,6 +949,8 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
                     hits: Arc::from([]),
                     loading: self.listing_now(),
                 }
+            } else if self.no_room() {
+                Answer::NoRoom
             } else if self.building_now() || self.getting_ready() {
                 Answer::Searching
             } else if self.not_this_accounts() {

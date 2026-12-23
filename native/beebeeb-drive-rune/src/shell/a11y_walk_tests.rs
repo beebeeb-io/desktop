@@ -18,7 +18,7 @@ fn areas() -> Vec<(&'static str, Vec<&'static [Scene<State>]>)> {
         ("shell", vec![SCENES]),
         ("files", vec![f::files::SCENES, f::files::scenes_waveb::SCENES, f::files::protected::SCENES,
             f::files::long_list::SCENES, f::files::session::SCENES, f::files::browse_states::SCENES]),
-        ("search", vec![f::search::FRAMES]),
+        ("search", vec![f::search::FRAMES, f::search::RENDER_SCENES]),
         ("global", vec![f::global::FRAMES]),
         ("settings", vec![f::settings::FRAMES]),
         ("account", vec![f::account::FRAMES, f::account::app_lock_password::SCENES]),

@@ -50,6 +50,7 @@ pub fn scenes(shell: &'static [Scene<State>]) -> &'static [Scene<State>] {
             files::session::SCENES,
             files::browse_states::SCENES,
             search::FRAMES,
+            search::RENDER_SCENES,
             global::FRAMES,
             settings::FRAMES,
             account::FRAMES,
