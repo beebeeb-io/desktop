@@ -160,6 +160,27 @@ fn test_1697_payload_carries_dates_and_folder_child_count() {
     assert_eq!(file_payload.child_item_count, None, "files have no child count");
 }
 
+/// The system takes a new content policy only with a new item version: keeping an item, and releasing it, changes the
+/// metadata version and never the content version. A released item has the version it had before the keep.
+#[test]
+fn a_keep_and_its_release_change_the_metadata_version_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let entry = live_file_entry(FileStatus::Local);
+    db.upsert_file(&entry).unwrap();
+    db.set_file_contract_state(&live_contract()).unwrap();
+    let read = || file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+    let before = read();
+    db.set_recursive_pin(&entry.file_id, true, 1).unwrap();
+    let kept = read();
+    db.set_recursive_pin(&entry.file_id, false, 2).unwrap();
+    let released = read();
+    assert!(kept.pinned && !released.pinned);
+    assert_ne!(kept.metadata_version, before.metadata_version);
+    assert_eq!(kept.content_version, before.content_version);
+    assert_eq!(released.metadata_version, before.metadata_version);
+}
+
 #[test]
 fn test_1697_version_split_content_vs_metadata() {
     let dir = tempfile::tempdir().unwrap();

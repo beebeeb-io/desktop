@@ -184,6 +184,8 @@ pub(crate) use kept_refetch::fetch_kept_placeholder;
 pub(crate) use kept_refetch::queue_kept_step;
 #[cfg(target_os = "windows")]
 pub(crate) use kept_refetch::spawn_kept_batch;
+#[cfg(target_os = "macos")]
+pub(crate) use kept_refetch::{press_waits, spawn_finder_step};
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };

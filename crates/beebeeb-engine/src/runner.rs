@@ -662,7 +662,6 @@ async fn run(
     // does not wait on it before sending (the File Provider sends its own saves), so only the pass reads this.
     let mut reconciled_this_run = false;
     // S6: the kept files' step, for this engine run (one batch at a time, each failing file's backoff).
-    #[cfg(not(target_os = "macos"))]
     let kept_refetch = Arc::new(crate::engine_bridge::KeptRefetch::default());
     // RC2-6b: the placeholder passes' gate and its own change-journal feed (opened on the first tick, off the async
     // workers; a second reader beside the scan's, with its own position).
@@ -1087,6 +1086,14 @@ async fn run(
                         if tick.reached_server && !send_phase.is_armed() {
                             crate::engine_bridge::queue_kept_step(&bridge, &sync_root, &kept_refetch).await;
                         }
+                        #[cfg(target_os = "macos")]
+                        if tick.reached_server && !send_phase.is_armed() {
+                            crate::engine_bridge::spawn_finder_step(
+                                bridge.clone(),
+                                kept_refetch.clone(),
+                                sync_paused.clone(),
+                            );
+                        }
                         drop(pull_and_passes);
                         if tick.reached_server
                             && last_refused_look
@@ -1335,6 +1342,11 @@ async fn run(
                 }
                 last_nudge_run = Some(now);
                 queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase).await;
+                // A press that changed what is kept: Finder is asked for the downloads now, not at the next tick.
+                #[cfg(target_os = "macos")]
+                if crate::engine_bridge::press_waits() && !send_phase.is_armed() {
+                    crate::engine_bridge::spawn_finder_step(bridge.clone(), kept_refetch.clone(), sync_paused.clone());
+                }
             }
         }
     }
@@ -1617,4 +1629,6 @@ pub use pass_gate::{PassGate, PassOutcome, RunWhy, TickWork};
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
 pub use working_set_signal::owe_working_set_signal;
+#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+pub(crate) use working_set_signal::OWED_SIGNAL_UNKNOWN_ID;
 use working_set_signal::*;

@@ -82,23 +82,49 @@ pub(crate) fn request_finder_download(item_id: &str) {
     if !local_copies_are_finders() {
         return;
     }
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
-        port.request_download(item_id);
-        return;
-    }
-    let Some(port) = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else {
-        return;
-    };
     let id = item_id.to_string();
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = std::thread::Builder::new()
         .name("beebeeb-keep-open".into())
         .spawn(move || {
-            port.request_download(&id);
+            request_download(&id);
         });
     #[cfg(any(test, feature = "test-support"))]
-    port.request_download(&id);
+    request_download(&id);
+}
+
+/// [`FileProviderPort::request_download`] through the installed port. `false`: refused, or no port is installed. Waits
+/// for the system: a worker's.
+pub(crate) fn request_download(item_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.request_download(item_id);
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    port.is_some_and(|port| port.request_download(item_id))
+}
+
+/// Whether Finder's own copy of `item_id` has its bytes on this Mac, by its attributes: nothing is opened, so nothing is
+/// downloaded by the look. `false` also when Finder names no place for it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac asks (and the tests, as one does)
+pub(crate) fn finder_holds_the_bytes(item_id: &str) -> bool {
+    let mut held = false;
+    with_finder_copy(item_id, &mut |path| {
+        held = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::macos::fs::MetadataExt;
+                /// `SF_DATALESS` (`sys/stat.h`): the file's bytes are not on this Mac.
+                const SF_DATALESS: u32 = 0x4000_0000;
+                meta.is_file() && meta.st_flags() & SF_DATALESS == 0
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                meta.is_file()
+            }
+        });
+    });
+    held
 }
 
 /// Pure decision core for the runner's signal path: an operation batch that
@@ -295,6 +321,18 @@ pub(crate) fn tell_finder(tell: FinderTell) {
     }
     #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
     signaller().push(tell);
+}
+
+/// Tells Finder that what is kept changed: the change rows are written. `containers`: the folder the change was made in.
+/// The ids are not carried (a kept folder may hold thousands): a signal that could not be sent is owed without them.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
+pub(crate) fn tell_finder_of_kept(containers: Vec<Container>) {
+    tell_finder(FinderTell {
+        working_set: true,
+        ids: vec![crate::runner::OWED_SIGNAL_UNKNOWN_ID.to_string()],
+        containers,
+    });
 }
 
 /// The one thread that tells Finder: what is asked while it is busy is merged and sent when it is free.

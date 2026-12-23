@@ -261,6 +261,13 @@ fn open_item(s: &mut State) -> Option<DriveItem> {
     if let Some(row) = s.listing.items.iter().find(|row| row.id == id) {
         return Some(row.clone());
     }
+    let pc_status = offline.then(|| {
+        if crate::source_engine::kept_is_here(&id) {
+            "available_offline".to_string()
+        } else {
+            "keeping".to_string()
+        }
+    });
     Some(DriveItem {
         id,
         parent_id: s.listing.folder.id.clone(),
@@ -273,7 +280,7 @@ fn open_item(s: &mut State) -> Option<DriveItem> {
         has_thumbnail: false,
         shared_type: None,
         shared_badges: Vec::new(),
-        pc_status: offline.then(|| "available_offline".to_string()),
+        pc_status,
         is_protected: false,
     })
 }

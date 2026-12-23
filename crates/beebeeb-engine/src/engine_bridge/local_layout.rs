@@ -271,8 +271,10 @@ impl EngineBridge {
     ///      enqueue our own out-of-band hydrate ops (the old DB-only model did,
     ///      because Windows was never told about the pin — that loop is dropped on
     ///      Windows). New children inherit the parent pin via CF_PIN_STATE_INHERIT.
-    ///    - **macOS/Linux**: there is no CF pin primitive, so we keep enqueuing an
+    ///    - **Linux**: there is no CF pin primitive, so we keep enqueuing an
     ///      explicit hydrate op per newly-pinned cloud-only file to materialise it.
+    ///    - **macOS**: Finder is told, and the kept files' step asks it for the
+    ///      downloads (`kept_refetch.rs`).
     pub fn set_recursive_pin(
         &self,
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] sync_root: &Path,
@@ -282,6 +284,14 @@ impl EngineBridge {
         let now = now_secs();
         let toggle = PinToggle::from_flag(pinned);
         let changed_item_ids = self.db.set_recursive_pin(file_id, pinned, now)?;
+        // On a Mac the copies are Finder's: it is told now (the change rows are written), and the runner asks it for
+        // the downloads (`kept_refetch`).
+        #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+        if crate::file_provider_port::local_copies_are_finders() {
+            let containers = crate::file_provider_port::containers_of(&self.db, &[file_id.to_string()], i64::MAX);
+            crate::file_provider_port::tell_finder_of_kept(containers);
+            super::kept_refetch::kept_changed_by_a_press();
+        }
         // Mutated only on the non-Windows hydrate-enqueue path below; on Windows
         // the OS (CfSetPinState) drives hydration, so this stays 0.
         #[cfg_attr(target_os = "windows", allow(unused_mut))]

@@ -26,11 +26,28 @@ pub struct DriveItem {
     pub shared_type: Option<String>,
     /// Letter-circle badges in the Shared column.
     pub shared_badges: Vec<SharedBadge>,
-    /// "on_this_pc", "online_only", "available_offline"; "name_shared" and "name_shared_but_case" when its place on
+    /// "on_this_pc", "online_only", "available_offline", "keeping" (kept, its bytes not here yet); "name_shared" and "name_shared_but_case" when its place on
     /// this PC is another item's (`source_engine::NAME_SHARED*`).
     pub pc_status: Option<String>,
     /// Protected folder (e.g. Backups): shows lock icon, can't be trashed.
     pub is_protected: bool,
+}
+
+impl DriveItem {
+    /// Is it kept on this PC (Available offline is on), with its bytes here or still to come?
+    pub fn is_kept(&self) -> bool {
+        is_kept_mark(self.pc_status.as_deref())
+    }
+
+    /// Are its bytes only in Beebeeb now, kept or not?
+    pub fn is_online_only(&self) -> bool {
+        matches!(self.pc_status.as_deref(), Some("online_only" | "keeping"))
+    }
+}
+
+/// The marks (`pc_status`) of an item that is kept.
+pub fn is_kept_mark(mark: Option<&str>) -> bool {
+    matches!(mark, Some("available_offline" | "keeping"))
 }
 
 #[derive(Debug, Clone)]

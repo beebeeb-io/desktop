@@ -1350,7 +1350,7 @@ impl<C: CredentialStores> EngineFilesSource<C> {
 fn local_items(items: &[DriveItem]) -> Vec<(String, bool)> {
     items
         .iter()
-        .map(|item| (item.id.clone(), item.pc_status.as_deref() == Some("available_offline")))
+        .map(|item| (item.id.clone(), item.is_kept()))
         .collect()
 }
 
