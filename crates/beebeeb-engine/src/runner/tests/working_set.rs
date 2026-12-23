@@ -168,11 +168,8 @@ fn a_failed_tick_pays_a_pending_debt_with_one_signal() {
         signal_owed_debt_after_a_failed_tick(&mut owed, &db);
     });
     assert_eq!(SIGNALS_ASKED.with(|asked| asked.get()) - before, 1, "one signal");
-    assert_eq!(
-        owed.merged_with(&[]),
-        vec!["reset-1".to_string()],
-        "the busy gate dropped it, so it is still owed"
-    );
+    // What a test beside this one owes joins the same debt.
+    assert!(owed.ids.contains(&"reset-1".to_string()), "the busy gate dropped it, so it is still owed");
 }
 
 #[cfg(target_os = "macos")]

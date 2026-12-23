@@ -220,8 +220,8 @@ fn the_migration_is_additive_and_idempotent() {
     drop(StateDb::open(&path).unwrap());
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        // A newer index asks for `write_id` in its condition: SQLite would refuse to drop the column.
-        conn.execute("DROP INDEX idx_operation_queue_refused_edit", []).unwrap();
+        // A newer index asks for `write_id` in its condition: SQLite would refuse to drop the column. A Mac has no such index.
+        conn.execute("DROP INDEX IF EXISTS idx_operation_queue_refused_edit", []).unwrap();
         for (table, column) in [
             ("files", "held_write_id"),
             ("files", "held_base"),

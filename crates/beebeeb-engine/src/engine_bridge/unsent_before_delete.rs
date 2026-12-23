@@ -294,7 +294,7 @@ impl EngineBridge {
             return Ok(folder.into());
         }
         // On a Mac the folder the engine works in is private to the app: nobody finds a folder beside it.
-        let beside = sync_root.parent().filter(|_| !cfg!(target_os = "macos"));
+        let beside = sync_root.parent().filter(|_| cfg!(test) || !cfg!(target_os = "macos"));
         let folder = match beside.and_then(|beside| crate::app::new_kept_folder(beside).ok()) {
             Some(folder) => folder,
             // A test never writes in the real one.

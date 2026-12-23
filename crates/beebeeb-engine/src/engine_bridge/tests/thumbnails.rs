@@ -237,13 +237,11 @@ async fn a_landing_with_no_content_type_keeps_the_rows() {
     );
 }
 
-/// Spec §8.7 S6: an engine start's sweep that runs between an accept's copy and its
-/// transaction (a stopping engine's handler still inside an accept) removes the unfinished
-/// copy and its row. The accept's transaction then finds the row gone, queues nothing, and the
-/// reply asks the system to hand the write over again.
+/// Spec §8.7 S6: an engine start's sweep that runs between a save's copy and its transaction (a stopping engine's handler
+/// still inside an accept) leaves the copy and its row alone: the save is queued with all its bytes.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn an_accept_whose_copy_the_start_sweep_removed_is_retried_later() {
+async fn a_start_sweep_leaves_the_copy_of_a_save_that_is_being_taken_in() {
     let (dir, _sync_root, server, bridge) = rule3_setup([168u8; 32]);
     seed_uploaded_row(&bridge, &server, "7051838c-b073-5630-90fc-7e9c7964ba46");
     let bases = FinderStagingBases {
@@ -263,7 +261,7 @@ async fn an_accept_whose_copy_the_start_sweep_removed_is_retried_later() {
         *swept_seen.lock().unwrap() = Some(sweep);
     });
     let contents = dir.path().join("save.txt");
-    std::fs::write(&contents, b"a save the sweep caught").unwrap();
+    std::fs::write(&contents, b"a save the sweep met").unwrap();
     let result = bridge.queue_file_provider_modify(finder_file_target(
         Some("7051838c-b073-5630-90fc-7e9c7964ba46"),
         "notes.txt",
@@ -276,37 +274,12 @@ async fn an_accept_whose_copy_the_start_sweep_removed_is_retried_later() {
         .unwrap()
         .take()
         .expect("the sweep ran between the copy and the accept");
-    assert_eq!(
-        sweep.unfinished, 1,
-        "precondition: it removed the unfinished copy: {sweep:?}"
-    );
-    assert!(
-        matches!(reply, crate::ipc_socket::IpcResponse::WriteRetryLater { .. }),
-        "{reply:?}"
-    );
-    assert!(
-        bridge
-            .db
-            .list_operations_for_file("7051838c-b073-5630-90fc-7e9c7964ba46")
-            .unwrap()
-            .is_empty(),
-        "nothing was queued"
-    );
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "no copy is left");
-    assert!(
-        bridge.db.staged_payloads_for_signout().unwrap().is_empty(),
-        "and no journal row"
-    );
-    assert_eq!(
-        bridge
-            .db
-            .get_file("7051838c-b073-5630-90fc-7e9c7964ba46")
-            .unwrap()
-            .unwrap()
-            .status,
-        FileStatus::Local,
-        "the row is as it was"
-    );
+    assert_eq!((sweep.unfinished, sweep.unjournalled), (0, 0), "{sweep:?}");
+    assert!(matches!(reply, crate::ipc_socket::IpcResponse::WriteQueued { .. }), "{reply:?}");
+    let queued = bridge.db.list_operations_for_file("7051838c-b073-5630-90fc-7e9c7964ba46").unwrap();
+    assert_eq!(queued.len(), 1, "the save is queued");
+    let copy = queued[0].payload_path.clone().expect("with its copy");
+    assert_eq!(std::fs::read(copy).unwrap(), b"a save the sweep met");
     drop(server.finish());
 }
 
