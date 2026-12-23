@@ -884,6 +884,7 @@ impl StateDb {
         // Read here, not by the caller: what is in a folder follows from where its row is now.
         if let Some(row) = get_file_conn(&tx, file_id)? {
             let was_at = super::moved_places::disk_path_conn(&tx, file_id, &row.path)?;
+            super::new_in_share::note_place_left_conn(&tx, &row)?;
             move_row_with_entry_conn(&tx, file_id, &row.path, new_path, new_parent_id)?;
             match entry_at {
                 Some((folder, name)) => entry_is_at_conn(&tx, file_id, folder.as_deref(), name, op.next_retry_at)?,
@@ -1198,7 +1199,7 @@ impl StateDb {
         Ok(false)
     }
     /// Where a line of `name` in `folder` (`None`: `name` is the whole path) points now. `None`: that folder is gone.
-    fn line_on_disk(&self, folder: Option<&str>, name: &str) -> Result<Option<String>> {
+    pub(super) fn line_on_disk(&self, folder: Option<&str>, name: &str) -> Result<Option<String>> {
         let Some(folder) = folder else {
             return Ok(Some(name.to_string()));
         };

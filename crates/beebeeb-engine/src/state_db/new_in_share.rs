@@ -189,17 +189,77 @@ impl StateDb {
         )
     }
 
-    /// Whether another item at `path`, the place of `file_id`, is a new one that waits because of a shared folder.
+    /// Whether another item at `path`, a place of `file_id`, is a new one whose create is in the queue. On a Mac: one that
+    /// waits because of a shared folder.
     pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM files f JOIN operation_queue o ON o.file_id = f.file_id
                                 WHERE f.path IN (?1, ?2) AND f.file_id != ?3 AND f.status != 'trashing'
-                                  AND {CREATE_OP_SQL} AND o.last_error = '{WAITS_FOR_ITEM_KEY}')"
+                                  AND {CREATE_OP_SQL} AND (?4 OR o.last_error = '{WAITS_FOR_ITEM_KEY}'))"
             ),
-            params![path, toggled_slash(path), file_id],
+            params![path, toggled_slash(path), file_id, cfg!(not(target_os = "macos"))],
             |row| row.get(0),
         )
     }
+
+    /// Where the entry of the shared file `file_id` was in the sync folder before it was renamed or moved here, the newest
+    /// first. Each by its folder, wherever that is now; one whose folder has no row any more is left out.
+    pub fn places_left(&self, file_id: &str) -> Result<Vec<String>> {
+        let left = places_left_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)?;
+        let mut places = Vec::with_capacity(left.len());
+        for (folder, name) in left {
+            places.extend(self.line_on_disk(folder.as_deref(), &name)?);
+        }
+        Ok(places)
+    }
+}
+
+/// `sync_state`: the places the entry of a shared file left (this and its id), a JSON list, each as a line of
+/// `moved_places` has it: the folder and the name in it, or no folder and the whole path. Kept until the row goes: once a
+/// rename was sent, nothing else says where the file was.
+const PLACES_LEFT_KEY: &str = "places_left:";
+const MOST_PLACES_LEFT: usize = 8;
+
+type PlaceLeft = (Option<String>, String);
+
+fn places_left_conn(conn: &Connection, file_id: &str) -> Result<Vec<PlaceLeft>> {
+    let left: Option<String> = conn
+        .prepare_cached("SELECT value FROM sync_state WHERE key = ?1 || ?2")?
+        .query_row(params![PLACES_LEFT_KEY, file_id], |row| row.get(0))
+        .optional()?;
+    Ok(left.and_then(|left| serde_json::from_str(&left).ok()).unwrap_or_default())
+}
+
+/// `row` is about to be renamed or moved with its entry: when it is a file somebody else shared, the place it leaves is
+/// written down.
+pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result<()> {
+    if row.is_dir() || !get_file_contract_state_conn(conn, &row.file_id)?.is_some_and(|item| item.is_shared()) {
+        return Ok(());
+    }
+    let place = match super::moved_places::place_conn(conn, &row.file_id)? {
+        Some(line) => (line.parent_id, line.name),
+        None if row.parent_id.is_some() => (row.parent_id.clone(), path_leaf(&row.path).to_string()),
+        None => (None, row.path.trim_matches('/').to_string()),
+    };
+    let mut left = places_left_conn(conn, &row.file_id)?;
+    left.retain(|other| *other != place);
+    left.insert(0, place);
+    left.truncate(MOST_PLACES_LEFT);
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![PLACES_LEFT_KEY, row.file_id, serde_json::json!(left).to_string()],
+    )?;
+    Ok(())
+}
+
+/// The places a file left go with its row.
+pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
+         BEGIN
+             DELETE FROM sync_state WHERE key = '{PLACES_LEFT_KEY}' || OLD.file_id;
+         END;"
+    ))
 }

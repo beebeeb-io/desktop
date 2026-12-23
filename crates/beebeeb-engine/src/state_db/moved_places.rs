@@ -276,7 +276,7 @@ pub struct WaitingPlace {
 
 const PLACE_COLUMNS: &str = "m.file_id, m.parent_id, m.name, m.wait, m.attempts, m.retry_at";
 
-fn place_conn(conn: &Connection, file_id: &str) -> Result<Option<MovedPlace>> {
+pub(super) fn place_conn(conn: &Connection, file_id: &str) -> Result<Option<MovedPlace>> {
     let place = conn
         .prepare_cached(&format!("SELECT {PLACE_COLUMNS} FROM moved_places AS m WHERE m.file_id = ?1"))
         .and_then(|mut place| place.query_row(params![file_id], place_from_row).optional());
