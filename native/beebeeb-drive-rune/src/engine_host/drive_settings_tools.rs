@@ -26,7 +26,7 @@ pub fn step_failed(step: SpeedStep, why: AccountCallError) -> String {
     };
     match why {
         AccountCallError::SessionEnded => format!("{named} Sign in again and try again."),
-        AccountCallError::ServerError | AccountCallError::Unreadable => {
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
             format!("{named} Beebeeb answered with an error. Try again later.")
         }
         AccountCallError::NotSignedIn | AccountCallError::Offline => {

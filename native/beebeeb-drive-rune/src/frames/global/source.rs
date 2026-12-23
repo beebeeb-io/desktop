@@ -143,6 +143,11 @@ pub struct GlobalStatus {
 }
 
 pub trait GlobalSource: Send + 'static {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     fn status(&self) -> GlobalStatus;
     /// Ask again whether there is a connection (Try again on a preview that needs one).
     /// `true`: there is one now.

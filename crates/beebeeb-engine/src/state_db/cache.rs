@@ -157,6 +157,7 @@ impl StateDb {
     /// transaction, and their ids are the answer, for Finder to be told. The first run in a state also logs every kept
     /// row once: an earlier build kept them without telling Finder. The marks an account switch saved for this account are
     /// set again first (`kept_marks`).
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn settle_inherited_pins(&self) -> Result<Vec<String>> {
         const TOLD: &str = "finder_told_of_kept";
         let mut conn = self.0.lock().expect("state_db mutex poisoned");

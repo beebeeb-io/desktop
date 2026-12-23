@@ -212,7 +212,7 @@ impl<C: CredentialStores> Engine<C> {
         if !other_account {
             if port.items_are_in_system_storage() {
                 // An answer that failed for the other account says nothing about this one.
-                self.set_changes_not_kept(false);
+                self.set_changes_not_kept(None);
             }
             return None;
         }
@@ -569,11 +569,43 @@ impl<C: CredentialStores> Engine<C> {
         self.keep_aside_on(sync_root, port)
     }
 
+    /// "Go on anyway" on a Mac, after [`LostFolderWord::Unreadable`] named the files that could not be read:
+    /// [`Engine::keep_aside_and_switch`] without them. One of them that can be read by now is kept like the rest; another
+    /// one that cannot is asked about first.
+    pub fn keep_the_rest_and_switch(&self, sync_root: PathBuf) -> Result<DiscardDone, DiscardRefused> {
+        crate::file_provider_port::install_from(&*self.host);
+        self.keep_the_rest_on(sync_root, &OsSyncRoots::new(self.identity))
+    }
+
+    /// [`Engine::keep_the_rest_and_switch`] with the OS's answers from `port`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keep_the_rest_and_switch_with(
+        &self,
+        sync_root: PathBuf,
+        port: &dyn SyncRootPort,
+    ) -> Result<DiscardDone, DiscardRefused> {
+        self.keep_the_rest_on(sync_root, port)
+    }
+
+    fn keep_the_rest_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        if !port.items_are_in_system_storage() {
+            return Err(DiscardRefused::Unsupported);
+        }
+        self.keep_unsent_and_switch(sync_root, port, &self.copies_told_unreadable())
+    }
+
     /// "Keep them aside" on a Mac: every change in the previous account's queue is copied into a new folder in the app's
     /// kept folder, that folder and what is in it are recorded, then its data goes and the start runs. What was kept, and
     /// what could not be, is told as a lost folder's changes are ([`Engine::lost_folder_word`]). `Err`: the queue and its
-    /// copies are as they were; after `KeepFailed` the question that opens again says so.
-    fn keep_unsent_and_switch(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+    /// copies are as they were; after `KeepFailed` the question that opens again says so, and names the files that could not
+    /// be read. `without`: the staged copies the person goes on without.
+    fn keep_unsent_and_switch(
+        &self,
+        sync_root: PathBuf,
+        port: &dyn SyncRootPort,
+        without: &[PathBuf],
+    ) -> Result<DiscardDone, DiscardRefused> {
+        let mut unreadable = None;
         let kept = self.runtime.block_on(async {
             let _step = self.transition.lock().await;
             let slot = self.acct.engine.lock().await;
@@ -590,8 +622,13 @@ impl<C: CredentialStores> Engine<C> {
                 .config
                 .state_dir
                 .join(format!("unsent-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-            let keeping = self.keep_what_waits(&db, &sync_root, &sealed_to, true, true).map_err(|why| {
-                tracing::warn!(why, "keep aside: nothing was removed");
+            let keeping = self.keep_what_waits(&db, &sync_root, &sealed_to, true, true, without).map_err(|nothing| {
+                tracing::warn!(
+                    why = nothing.why,
+                    unreadable = nothing.unreadable.names.len(),
+                    "keep aside: nothing was removed"
+                );
+                unreadable = Some(nothing.unreadable).filter(|files| !files.names.is_empty());
                 DiscardRefused::KeepFailed
             })?;
             if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept)) {
@@ -608,7 +645,8 @@ impl<C: CredentialStores> Engine<C> {
         });
         let kept = kept.inspect_err(|why| {
             tracing::warn!(kind = refusal_kind(why), "keep aside: refused");
-            self.set_changes_not_kept(*why == DiscardRefused::KeepFailed);
+            let word = unreadable.take().map_or(LostFolderWord::NotKept, LostFolderWord::Unreadable);
+            self.set_changes_not_kept((*why == DiscardRefused::KeepFailed).then_some(word));
         })?;
         tracing::info!(
             files = kept.files,
@@ -625,7 +663,7 @@ impl<C: CredentialStores> Engine<C> {
 
     fn keep_aside_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
         if port.items_are_in_system_storage() {
-            return self.keep_unsent_and_switch(sync_root, port);
+            return self.keep_unsent_and_switch(sync_root, port, &[]);
         }
         // S14: files found by a new install are no other account's; they have a way aside of their own.
         if let Some((kept_in, kept)) = self.keep_found_files_aside(&sync_root, port)? {

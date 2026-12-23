@@ -523,3 +523,39 @@ fn the_first_lists_waits_and_try_again_reach_the_log_file_in_its_own_words() {
         "no word of the file's own was masked: {text:?}"
     );
 }
+
+/// The window is told that a worker is done when its flag is already clear, so the look that follows shows the card.
+#[test]
+fn a_worker_that_is_done_tells_it_after_its_flag_is_clear() {
+    let (tell, told) = mpsc::channel::<()>();
+    let tell = std::sync::Mutex::new(tell);
+    let worker = StartWorker::telling(move || {
+        let _ = tell.lock().unwrap().send(());
+    });
+    let (release, released) = mpsc::channel::<()>();
+    worker
+        .ask(move || {
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        })
+        .expect("a thread");
+    assert!(worker.busy() && told.try_recv().is_err(), "not told while it runs");
+    release.send(()).unwrap();
+    told.recv_timeout(Duration::from_secs(5)).expect("it is told");
+    assert!(!worker.busy());
+}
+
+/// A Mac's question that opens again after files could not be read is the card that names them.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_that_cannot_be_read_turn_the_question_into_their_card() {
+    use beebeeb_engine::app::{LostFolderWord, SyncStartRefused, UnreadableFiles};
+    let view = SyncView {
+        start: Start::Refused(SyncStartRefused::LeftoverFilesOfAnotherAccount),
+        ..SyncView::default()
+    };
+    let mut files = UnreadableFiles::default();
+    files.names.push("Invented.txt".into());
+    let off = with_lost_folder_word(sync_refusal(&view, None), Some(LostFolderWord::Unreadable(files))).unwrap();
+    assert_eq!(off.kind, crate::frames::global::sync_off::Refused::OtherAccountsFilesUnreadable);
+    assert_eq!(off.unreadable.names, ["Invented.txt"]);
+}

@@ -12,14 +12,8 @@ impl ApiClient {
     /// thumbnail blob in the web/mobile envelope (`nonce(12) || ciphertext+tag`).
     /// The server stores it opaquely; plaintext thumbnail bytes must never reach
     /// this method.
-    pub async fn upload_thumbnail(
-        &self,
-        file_id: &str,
-        variant: &str,
-        encrypted: &[u8],
-        blurhash: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let url = self.thumbnail_upload_url(FileId::new(file_id), variant, blurhash);
+    pub async fn upload_thumbnail(&self, file_id: &str, variant: &str, encrypted: &[u8]) -> anyhow::Result<()> {
+        let url = self.thumbnail_upload_url(FileId::new(file_id), variant);
         let resp = self
             .send_paced(&self.client, || {
                 self.client

@@ -105,7 +105,7 @@ impl ConnLock {
     /// before this thread takes it again. A batch thread otherwise takes it back before the woken thread runs, and
     /// every other reader (the early placeholder passes, the status line) waits for the whole pull. Bounded: after
     /// 100 ms it goes on regardless.
-    fn let_one_in(&self) {
+    pub(crate) fn let_one_in(&self) {
         let owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if owner.2 == 0 || owner.0.is_some() {
             return;

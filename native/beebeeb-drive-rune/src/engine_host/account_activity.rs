@@ -89,6 +89,8 @@ pub(super) struct ActivityPart<C: CredentialStores> {
     reading: Option<u64>,
     read_at: Option<Instant>,
     failed_for: Option<SessionGeneration>,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     asked_for: Option<SessionGeneration>,
     /// A pane that shows the log is on screen: Sign-in activity, or the Security page (its last three).
     showing: bool,
@@ -109,6 +111,7 @@ impl<C: CredentialStores + 'static> ActivityPart<C> {
             reading: None,
             read_at: None,
             failed_for: None,
+            unreached: false,
             asked_for: None,
             showing: false,
             starting: None,
@@ -151,6 +154,15 @@ impl<C: CredentialStores + 'static> ActivityPart<C> {
 
     pub(super) fn reload(&mut self) {
         self.read();
+    }
+
+    /// Beebeeb was reached: the pane that shows is read again when its last read found no way to it.
+    pub(super) fn ask_again(&mut self) -> bool {
+        let due = self.showing && self.unreached && self.reading.is_none();
+        if due {
+            self.read();
+        }
+        due
     }
 
     /// Where the Sign-in activity page stands.
@@ -230,6 +242,7 @@ impl<C: CredentialStores + 'static> ActivityPart<C> {
             return;
         }
         self.reads += 1;
+        self.unreached = false;
         let number = self.reads;
         let turn = self.engine.session_turn();
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
@@ -340,6 +353,10 @@ impl<C: CredentialStores + 'static> ActivityPart<C> {
                             log(format!("account: the activity did not answer ({})", error.words()));
                             self.read_at = None;
                             self.failed_for = Some(made_for.0);
+                            self.unreached = matches!(
+                                error,
+                                ActionError::NotSignedIn | ActionError::Offline | ActionError::Unavailable
+                            );
                         }
                     }
                 }

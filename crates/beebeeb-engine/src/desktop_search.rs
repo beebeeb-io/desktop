@@ -1,25 +1,37 @@
-//! The local search index and its server sync: build it from `state.db`, rank results for a
+//! The local search index and its server sync: keep it in `state.db` (`names`), rank results for a
 //! query, and push/pull the encrypted shards. Must not touch the UI or decide Finder revealability.
+//!
+//! The index is read by query, never held in memory (drive-mac-093-10). The old one in memory is built by tests only
+//! (`in_memory`), to hold the query's answers and the push's pages against.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
 #[cfg(test)]
 use beebeeb_core::kdf::MasterKey;
-use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex, tokenize};
+use beebeeb_core::search_index::EncryptedShard;
+#[cfg(test)]
+use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, SearchIndex};
 use serde::Serialize;
 
 use crate::api_client::{ApiClient, SearchShardRef};
-use crate::state_db::{Namespace, StateDb};
+use crate::state_db::StateDb;
 
 mod digest;
+#[cfg(test)]
+mod in_memory;
+mod names;
+#[cfg(test)]
+mod names_tests;
 mod push;
 #[cfg(test)]
 mod push_tests;
 
 use digest::BucketDigests;
+#[cfg(test)]
+pub(crate) use in_memory::{LocalSearchIndex, LocalSearchRecord, build_local_index, query_local_index};
+pub(crate) use names::refresh_search_index_unless_busy;
+pub use names::{Searched, is_database_busy, refresh_search_index, search_built, search_index_built, search_local};
 use push::sync_local_index_to_store;
 pub use push::{
     CapReached, MAX_REQUESTS_PER_WINDOW, REQUEST_WINDOW, RequestBudget, SearchClock, SearchSyncState, SystemClock,
@@ -55,45 +67,6 @@ impl SearchShardStore for ApiClient {
 
     fn delete_shard<'a>(&'a self, bucket: u32, page: u32) -> StoreFuture<'a, ()> {
         Box::pin(async move { self.delete_search_shard(bucket, page).await })
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct LocalSearchRecord {
-    pub file_id: String,
-    pub name: String,
-    pub rel_path: String,
-    pub status: String,
-    pub size_bytes: i64,
-    pub modified_at: i64,
-    /// A row of the `SharedWithMe` namespace. Shared content is webapp-only by ruling 1701: it is not in Finder, so
-    /// quick search must not offer to show it there (task 1885, I3).
-    pub shared_with_me: bool,
-}
-
-/// Never the name, the path or the id: a record is a decrypted file name, and a `{:?}` must not print one.
-impl std::fmt::Debug for LocalSearchRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalSearchRecord")
-            .field("status", &self.status)
-            .field("size_bytes", &self.size_bytes)
-            .field("shared_with_me", &self.shared_with_me)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone)]
-pub struct LocalSearchIndex {
-    pub index: SearchIndex,
-    pub records: BTreeMap<String, LocalSearchRecord>,
-}
-
-/// How many records, never one of them (the index holds every decrypted name on this computer).
-impl std::fmt::Debug for LocalSearchIndex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalSearchIndex")
-            .field("records", &self.records.len())
-            .finish_non_exhaustive()
     }
 }
 
@@ -168,66 +141,15 @@ pub fn syncing_response(query: String) -> DesktopSearchResponse {
     }
 }
 
-/// Every searchable row of `state.db`, keyed by file id. One read of the key records (the blocked ones), never one
-/// lookup per file.
-fn collect_records(db: &StateDb) -> anyhow::Result<BTreeMap<String, LocalSearchRecord>> {
-    let mut records = BTreeMap::new();
-    // One read for every shared row (roots and their children): quick search must not offer them for Finder.
-    let shared: HashSet<String> = db
-        .list_contract_states_by_namespace(Namespace::SharedWithMe)?
-        .into_iter()
-        .map(|contract| contract.file_id)
-        .collect();
-    let blocked: HashSet<String> = db
-        .list_owned_key_records()?
-        .into_iter()
-        .filter(|record| record.blocked_fingerprint.is_some())
-        .map(|record| record.file_id)
-        .collect();
-    // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest in Backups is never offered.
-    let backups = crate::backup_protect::BackupsTree::read(db);
-    for entry in db.list_files()? {
-        if entry.is_dir() || backups.is_hidden(&entry.path) || blocked.contains(&entry.file_id) {
-            continue;
-        }
-        let name = leaf_name(&entry.path);
-        if name.trim().is_empty() {
-            continue;
-        }
-        let shared_with_me = shared.contains(&entry.file_id);
-        records.insert(
-            entry.file_id.clone(),
-            LocalSearchRecord {
-                file_id: entry.file_id,
-                name,
-                rel_path: entry.path,
-                status: entry.status.as_str().to_string(),
-                size_bytes: entry.size_bytes,
-                modified_at: entry.modified_at,
-                shared_with_me,
-            },
-        );
-    }
-    Ok(records)
-}
-
-pub fn build_local_index(db: &StateDb) -> anyhow::Result<LocalSearchIndex> {
-    let records = collect_records(db)?;
-    let pairs: Vec<(String, String)> = records.iter().map(|(id, r)| (id.clone(), r.name.clone())).collect();
-    Ok(LocalSearchIndex {
-        index: SearchIndex::build(&pairs, DEFAULT_NUM_SHARDS),
-        records,
-    })
-}
-
-/// The local index kept between ticks: [`refresh`](Self::refresh) applies only the rows that changed (added, renamed,
-/// removed) to the index instead of building it again.
+/// What the engine knows of the local index between ticks: how many files it has and what each bucket holds, as numbers.
+/// The names are in `state.db`; [`refresh`](Self::refresh) reads only the rows that changed.
 #[derive(Default)]
 pub struct IncrementalLocalIndex {
-    local: Option<LocalSearchIndex>,
+    /// Files in the index; `None` before the first refresh.
+    files: Option<usize>,
     /// Bumped when a name was added, renamed or removed: what the shard sync needs to run for.
     generation: u64,
-    /// What each bucket holds, kept in step with `local` (see [`BucketDigests`]): what the push compares.
+    /// What each bucket holds (see [`BucketDigests`]): what the push compares.
     digests: BucketDigests,
 }
 
@@ -236,60 +158,29 @@ impl IncrementalLocalIndex {
         Self::default()
     }
 
-    /// Bring the index up to date with `state.db`; returns how many names changed (0 = nothing to sync).
+    /// Bring the index up to date with `state.db`; returns how many names changed since anyone last did (0 = nothing
+    /// to sync).
     pub fn refresh(&mut self, db: &StateDb) -> anyhow::Result<usize> {
-        Ok(self.apply(collect_records(db)?))
+        self.refresh_unless(db, &|| false)
     }
 
-    /// The part of [`refresh`](Self::refresh) that needs no database: bring the index to the rows `fresh`.
-    fn apply(&mut self, fresh: BTreeMap<String, LocalSearchRecord>) -> usize {
-        let Some(local) = self.local.as_mut() else {
-            let changed = fresh.len();
-            let pairs: Vec<(String, String)> = fresh.iter().map(|(id, r)| (id.clone(), r.name.clone())).collect();
-            let local = LocalSearchIndex {
-                index: SearchIndex::build(&pairs, DEFAULT_NUM_SHARDS),
-                records: fresh,
-            };
-            self.digests = BucketDigests::scan(&local);
-            self.local = Some(local);
-            self.generation += 1;
-            return changed;
-        };
-        let LocalSearchIndex { index, records } = local;
-        let mut changed = 0usize;
-        let gone: Vec<String> = records.keys().filter(|id| !fresh.contains_key(*id)).cloned().collect();
-        for id in gone {
-            index.remove(&id);
-            if let Some(old) = records.remove(&id) {
-                self.digests.toggle(index, &id, &old.name);
-            }
-            changed += 1;
-        }
-        for (id, record) in fresh {
-            match records.get(&id) {
-                Some(old) if *old == record => {}
-                Some(old) if old.name == record.name => {
-                    records.insert(id, record);
-                }
-                old => {
-                    if let Some(old) = old {
-                        self.digests.toggle(index, &id, &old.name);
-                    }
-                    index.upsert(&id, &record.name);
-                    self.digests.toggle(index, &id, &record.name);
-                    records.insert(id, record);
-                    changed += 1;
-                }
-            }
-        }
-        if changed > 0 {
+    /// [`Self::refresh`] that ends in an error once `stop` says so, asked while it waits for its turn and between pages.
+    /// Nothing held here changes then.
+    pub(crate) fn refresh_unless(&mut self, db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
+        let changed = names::refresh(db, stop)?;
+        let digests = names::digests(db)?;
+        // A quick search may have read the changes first: the numbers then say it.
+        if self.files.is_none() || changed > 0 || digests != self.digests {
+            self.files = Some(db.search_name_count()?);
+            self.digests = digests;
             self.generation += 1;
         }
-        changed
+        Ok(changed)
     }
 
-    pub fn local(&self) -> Option<&LocalSearchIndex> {
-        self.local.as_ref()
+    /// How many files the index has; `None` before the first refresh.
+    pub fn file_count(&self) -> Option<usize> {
+        self.files
     }
 
     pub fn generation(&self) -> u64 {
@@ -298,51 +189,6 @@ impl IncrementalLocalIndex {
 
     pub(crate) fn digests(&self) -> &BucketDigests {
         &self.digests
-    }
-}
-
-/// `exclude_shared` drops shared-with-me rows BEFORE the result limit (task 1885 fix round 2, n1): a Mac's quick search
-/// offers only what Finder has, and a filter applied after `truncate(limit)` would let twelve shared matches ranked above
-/// the person's own files turn into "No matching files.".
-pub fn query_local_index(
-    local: &LocalSearchIndex,
-    query: &str,
-    limit: usize,
-    exclude_shared: bool,
-) -> DesktopSearchResponse {
-    let trimmed = query.trim();
-    let mut results: Vec<_> = if trimmed.is_empty() {
-        Vec::new()
-    } else {
-        local
-            .index
-            .query(trimmed)
-            .into_iter()
-            .filter_map(|file_id| local.records.get(&file_id))
-            .filter(|record| !(exclude_shared && record.shared_with_me))
-            .cloned()
-            .collect()
-    };
-
-    results.sort_by(|a, b| compare_records_for_query(a, b, trimmed));
-    results.truncate(limit);
-
-    DesktopSearchResponse {
-        query: query.to_string(),
-        index_state: DesktopSearchIndexState::Ready,
-        indexed_file_count: local.index.file_count(),
-        results: results
-            .into_iter()
-            .map(|r| DesktopSearchResult {
-                file_id: r.file_id,
-                name: r.name,
-                rel_path: r.rel_path,
-                status: r.status,
-                size_bytes: r.size_bytes,
-                modified_at: r.modified_at,
-                shared_with_me: r.shared_with_me,
-            })
-            .collect(),
     }
 }
 
@@ -372,49 +218,8 @@ async fn load_remote_index_from_store(store: &impl SearchShardStore) -> anyhow::
 
 /// Push the local names once, now, whatever the request cap: the whole index as this device has it, merged with what
 /// other devices put on the server. The engine's own push is [`SearchSyncState`].
-pub async fn sync_local_index_to_remote(
-    db: &StateDb,
-    local: &LocalSearchIndex,
-    api: &ApiClient,
-) -> anyhow::Result<SearchIndexSyncSummary> {
-    sync_local_index_to_store(db, local, api).await
-}
-
-fn compare_records_for_query(a: &LocalSearchRecord, b: &LocalSearchRecord, query: &str) -> Ordering {
-    let ar = rank_name(&a.name, query);
-    let br = rank_name(&b.name, query);
-    ar.cmp(&br)
-        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
-        .then_with(|| a.file_id.cmp(&b.file_id))
-}
-
-fn rank_name(name: &str, query: &str) -> u8 {
-    let n = tokenize(name);
-    let q = tokenize(query);
-    let needle = q.normalized.trim();
-    if needle.is_empty() {
-        return 9;
-    }
-    if n.normalized.trim() == needle {
-        return 0;
-    }
-    if n.normalized.starts_with(needle) {
-        return 1;
-    }
-    if q.tokens
-        .iter()
-        .any(|qt| n.tokens.iter().any(|nt| nt.as_str() == qt.as_str()))
-    {
-        return 2;
-    }
-    if q.tokens.iter().any(|qt| n.tokens.iter().any(|nt| nt.starts_with(qt))) {
-        return 3;
-    }
-    if n.normalized.contains(needle) {
-        return 4;
-    }
-    5
+pub async fn sync_local_index_to_remote(db: &StateDb, api: &ApiClient) -> anyhow::Result<SearchIndexSyncSummary> {
+    sync_local_index_to_store(db, api).await
 }
 
 fn leaf_name(path: &str) -> String {
@@ -474,13 +279,14 @@ mod tests {
         db.delete_file("b").expect("delete");
         assert_eq!(cache.refresh(&db).unwrap(), 3, "one added, one renamed, one removed");
         assert_ne!(cache.generation(), first);
-        let local = cache.local().unwrap();
         let fresh = super::build_local_index(&db).unwrap();
-        assert_eq!(local.records, fresh.records);
         for q in ["alpha", "beta", "gamma", "delta"] {
-            assert_eq!(local.index.query(q), fresh.index.query(q), "{q}");
+            assert!(
+                super::search_local(&db, q, 10, false).unwrap() == super::query_local_index(&fresh, q, 10, false),
+                "{q}"
+            );
         }
-        assert_eq!(local.index.file_count(), 2);
+        assert_eq!(cache.file_count(), Some(2));
     }
 
     /// A tenth of LargeAccount::REFERENCE (seeding rows one by one is slow); prints the first-build time, `--nocapture`.
@@ -699,11 +505,7 @@ mod tests {
             .build()
             .expect("runtime");
         let summary = rt
-            .block_on(super::sync_local_index_to_store(
-                &db,
-                &super::build_local_index(&db).unwrap(),
-                &store,
-            ))
+            .block_on(super::sync_local_index_to_store(&db, &store))
             .expect("sync local index");
 
         assert_eq!(summary.indexed_file_count, 2);

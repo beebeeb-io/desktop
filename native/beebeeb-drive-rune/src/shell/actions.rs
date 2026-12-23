@@ -117,6 +117,10 @@ pub trait EngineActions: Send + Sync {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
     }
+    /// macOS: [`Self::keep_aside_and_switch`] without the files the card named as unreadable.
+    fn keep_the_rest_and_switch(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("keep the rest"))
+    }
     /// win-35: the sync folder is gone. Make a new, empty one at the old path (the engine lets go of its record of the
     /// lost one, nothing is deleted anywhere) and start: sync fills it from Beebeeb. On a worker; `Ok` means "asked".
     fn make_new_sync_folder(&self) -> Result<(), ActionError> {
@@ -194,6 +198,10 @@ pub trait ShellActions: Send + Sync {
     /// See [`EngineActions::keep_aside_and_switch`].
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
+    }
+    /// See [`EngineActions::keep_the_rest_and_switch`].
+    fn keep_the_rest_and_switch(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("keep the rest"))
     }
     /// See [`EngineActions::make_new_sync_folder`].
     fn make_new_sync_folder(&self) -> Result<(), ActionError> {
@@ -298,6 +306,9 @@ impl ShellActions for HostActions {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.engine.keep_aside_and_switch()
     }
+    fn keep_the_rest_and_switch(&self) -> Result<(), ActionError> {
+        self.engine.keep_the_rest_and_switch()
+    }
     fn make_new_sync_folder(&self) -> Result<(), ActionError> {
         self.engine.make_new_sync_folder()
     }
@@ -333,6 +344,7 @@ pub enum FixtureCall {
     OpenInFileExplorer,
     StartSync,
     KeepAside,
+    KeepTheRest,
     StopForQuit,
     ResumeAfterCancelledQuit,
 }
@@ -502,6 +514,10 @@ impl EngineActions for FixtureEngine {
     }
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.lock().calls.push(FixtureCall::KeepAside);
+        Ok(())
+    }
+    fn keep_the_rest_and_switch(&self) -> Result<(), ActionError> {
+        self.lock().calls.push(FixtureCall::KeepTheRest);
         Ok(())
     }
     fn log_app_lock(&self) {

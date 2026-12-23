@@ -12,8 +12,8 @@ pub fn search(db: &StateDb, query: &str) -> Result<Vec<DriveItem>, DriveError> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let index = crate::desktop_search::build_local_index(db).map_err(|_| DriveError::Failed("search index"))?;
-    let response = crate::desktop_search::query_local_index(&index, query, 50, false);
+    let response =
+        crate::desktop_search::search_local(db, query, 50, false).map_err(|_| DriveError::Failed("search index"))?;
     let mut out = Vec::new();
     for hit in response.results {
         if let Ok(entry) = resolve(db, &hit.file_id) {

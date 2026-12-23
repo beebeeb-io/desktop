@@ -691,7 +691,7 @@ impl StateDb {
             return Ok(Some((Vec::new(), since_anchor.map(|bytes| bytes.to_vec()))));
         }
         let mut stmt = conn.prepare(
-            "SELECT seq, file_id, kind, old_parent_id, new_parent_id
+            "SELECT seq, file_id, kind, old_parent_id, new_parent_id, kept
              FROM fp_changes WHERE seq > ?1 ORDER BY seq ASC",
         )?;
         let changes = stmt
@@ -699,9 +699,7 @@ impl StateDb {
                 Ok(FileChange {
                     seq: row.get(0)?,
                     file_id: row.get(1)?,
-                    kind: FpChangeKind::from_str(&row.get::<_, String>(2)?).ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(2, "kind".to_string(), rusqlite::types::Type::Text)
-                    })?,
+                    kind: FpChangeKind::from_stored(&row.get::<_, String>(2)?, row.get(5)?),
                     old_parent_id: row.get(3)?,
                     new_parent_id: row.get(4)?,
                 })
@@ -736,7 +734,7 @@ impl StateDb {
         })?;
         check_anchor_not_ahead(&conn, since, tip_now)?;
         let mut stmt = conn.prepare(
-            "SELECT seq, file_id, kind, old_parent_id, new_parent_id
+            "SELECT seq, file_id, kind, old_parent_id, new_parent_id, kept
              FROM fp_changes WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
         )?;
         let changes = stmt
@@ -744,9 +742,7 @@ impl StateDb {
                 Ok(FileChange {
                     seq: row.get(0)?,
                     file_id: row.get(1)?,
-                    kind: FpChangeKind::from_str(&row.get::<_, String>(2)?).ok_or_else(|| {
-                        rusqlite::Error::InvalidColumnType(2, "kind".to_string(), rusqlite::types::Type::Text)
-                    })?,
+                    kind: FpChangeKind::from_stored(&row.get::<_, String>(2)?, row.get(5)?),
                     old_parent_id: row.get(3)?,
                     new_parent_id: row.get(4)?,
                 })
