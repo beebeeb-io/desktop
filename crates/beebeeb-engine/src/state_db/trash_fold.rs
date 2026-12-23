@@ -33,15 +33,19 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
         "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
         params![folder_id],
     )?;
-    let is_folder: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'folder' AND namespace = 'my_files')
-            AND EXISTS(SELECT 1 FROM operation_queue WHERE kind IN ('trash_file', 'restore_file') AND op_id != ?2)",
-        params![folder_id, op.op_id],
-        |row| row.get(0),
-    )?;
-    if !is_folder {
+    // Also a folder someone shared with this person: its owner's Trash takes it in the same way. Only what is in it by the
+    // account's list is of the same kind.
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT namespace FROM files WHERE file_id = ?1 AND item_kind = 'folder'
+                AND EXISTS(SELECT 1 FROM operation_queue WHERE kind IN ('trash_file', 'restore_file') AND op_id != ?2)",
+            params![folder_id, op.op_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(kind) = kind else {
         return Ok(0);
-    }
+    };
     const MOVE_UNSENT: &str = "EXISTS (SELECT 1 FROM operation_queue m WHERE m.file_id = f.file_id
                 AND (m.kind = 'move_file'
                      OR CASE WHEN json_valid(m.metadata_json)
@@ -51,10 +55,10 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
         &format!(
             "WITH RECURSIVE inside(file_id) AS (
                  SELECT f.file_id FROM files f
-                  WHERE f.parent_id = ?1 AND +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE f.parent_id = ?1 AND +f.namespace = ?3 AND NOT {MOVE_UNSENT}
                  UNION
                  SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
-                  WHERE +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE +f.namespace = ?3 AND NOT {MOVE_UNSENT}
              )
              DELETE FROM operation_queue
               WHERE (kind = 'restore_file' OR (kind = 'trash_file' AND attempts = 0)) AND op_id != ?2 AND file_id != ?1
@@ -63,7 +67,7 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                  WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)"
         ),
-        params![folder_id, op.op_id],
+        params![folder_id, op.op_id, kind],
     )
 }
 
