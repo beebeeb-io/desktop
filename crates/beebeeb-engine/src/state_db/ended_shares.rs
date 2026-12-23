@@ -12,7 +12,8 @@
 //!
 //! A change of a file of the share made in the sync folder needs none of this: the file with its bytes stays there, and the
 //! scan lists it. But when the file is only online again (its folder was deleted here and came back), the staged copy is
-//! the only one that has the change: it is kept as a save made in the app is.
+//! the only one that has the change: it is kept as a save made in the app is. After an attempt that failed the row does not
+//! say so any more; the caller looks at the file's place then ([`StateDb::failed_edits_of_ended_shares`]).
 
 use super::files::{ended_shared_rows_conn, purge_shared_rows_conn};
 use super::parked_exit::staged_copy_here;
@@ -29,8 +30,14 @@ pub struct EndedShares {
 
 impl StateDb {
     /// Remove what is here of the shares that are not in `active_shared_root_ids`, but for the changes that were not sent
-    /// (the module's doc).
-    pub fn purge_ended_shares(&self, active_shared_root_ids: &[String], now: i64) -> Result<EndedShares> {
+    /// (the module's doc). `only_staged`: the files of [`Self::failed_edits_of_ended_shares`] whose change is not in the
+    /// sync folder.
+    pub fn purge_ended_shares(
+        &self,
+        active_shared_root_ids: &[String],
+        only_staged: &[String],
+        now: i64,
+    ) -> Result<EndedShares> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut ended = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
@@ -41,13 +48,19 @@ impl StateDb {
         if !ids.is_empty() {
             kept = with_new_items_conn(&tx, &ids)?;
             waiting = files_with_saves_conn(&tx)?;
+            for file_id in only_staged {
+                if !waiting.contains(file_id) {
+                    waiting.push(file_id.clone());
+                }
+            }
         }
         // A row that stays for its own create keeps every change it has.
         waiting.retain(|file_id| ids.contains(file_id) && !kept.contains(file_id));
         let mut kept_changes = 0;
         for file_id in waiting {
             let above = folders_above_conn(&tx, &file_id)?;
-            if let Some(rest) = keep_its_saves_conn(&tx, &file_id, &above, &ids, now)? {
+            let edits_too = only_staged.contains(&file_id);
+            if let Some(rest) = keep_its_saves_conn(&tx, &file_id, &above, &ids, edits_too, now)? {
                 kept_changes += rest;
                 kept.extend(above);
                 kept.insert(file_id);
@@ -61,20 +74,45 @@ impl StateDb {
             kept_changes,
         })
     }
+
+    /// The files of the shares that are not in `active_shared_root_ids` with a queued edit from the sync folder that was
+    /// tried and failed (the row is `error` then, or still `uploading`), each with its path: whether the file is only
+    /// online is not in the row, so the caller looks at its place. Nearly always none.
+    pub fn failed_edits_of_ended_shares(&self, active_shared_root_ids: &[String]) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // By the status: few rows have one of these, while a share can hold very many.
+        let rows = conn
+            .prepare_cached(&format!(
+                "SELECT item.file_id, item.path, item.shared_root_id FROM files AS item
+                 WHERE item.status IN ('error', 'uploading') AND +item.namespace = 'shared_with_me'
+                   AND EXISTS (SELECT 1 FROM operation_queue
+                               WHERE operation_queue.file_id = item.file_id AND {SYNC_FOLDER_EDIT_SQL})"
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<(String, String, Option<String>)>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(file_id, _, root)| !active_shared_root_ids.contains(root.as_ref().unwrap_or(file_id)))
+            .map(|(file_id, path, _)| (file_id, path))
+            .collect())
+    }
 }
 
-/// An edit from the sync folder, on an `operation_queue` row, whose file is only online: its bytes are in its staged copy.
-const EDIT_ONLY_STAGED_SQL: &str = "write_id IS NULL AND kind = 'upload_version' AND origin IS NOT 'backup'
-    AND backup_source_key IS NULL AND payload_path IS NOT NULL
-    AND EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id AND files.status = 'cloud_only')";
+/// An edit from the sync folder, on an `operation_queue` row.
+const SYNC_FOLDER_EDIT_SQL: &str = "write_id IS NULL AND kind = 'upload_version' AND origin IS NOT 'backup'
+    AND backup_source_key IS NULL AND payload_path IS NOT NULL";
+
+/// The file of an `operation_queue` row is only online: the bytes of an edit are in its staged copy.
+const ONLY_ONLINE_SQL: &str =
+    "EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id AND files.status = 'cloud_only')";
 
 /// The files with an upload whose bytes may be nowhere else on this PC: a save made in the app, or an edit
-/// ([`EDIT_ONLY_STAGED_SQL`]).
+/// ([`SYNC_FOLDER_EDIT_SQL`]) whose file is only online.
 fn files_with_saves_conn(conn: &Connection) -> Result<Vec<String>> {
     conn.prepare_cached(&format!(
         "SELECT DISTINCT file_id FROM operation_queue
          WHERE file_id IS NOT NULL
-           AND ((write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')) OR ({EDIT_ONLY_STAGED_SQL}))"
+           AND ((write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')) OR ({SYNC_FOLDER_EDIT_SQL} AND {ONLY_ONLINE_SQL}))"
     ))?
     .query_map([], |row| row.get(0))?
     .collect()
@@ -131,11 +169,13 @@ fn folders_above_conn(conn: &Connection, file_id: &str) -> Result<Vec<String>> {
 /// The saves of `file_id`, a file of a share that ended (`ended`: all its rows), rest with a way out: how many of them do
 /// from now on. `None`: there is none that the person could still settle (its staged copy is gone or damaged, the file or a
 /// folder `above` it was deleted here, or a later change is in the sync folder), so nothing of the file is kept.
+/// `edits_too`: its edits from the sync folder are only in their staged copies, whatever its row says.
 fn keep_its_saves_conn(
     tx: &super::conn_lock::WriteTx<'_>,
     file_id: &str,
     above: &[String],
     ended: &HashSet<String>,
+    edits_too: bool,
     now: i64,
 ) -> Result<Option<usize>> {
     let of_the_share: Vec<&str> = std::iter::once(file_id)
@@ -172,9 +212,9 @@ fn keep_its_saves_conn(
     // An edit whose bytes are only in its staged copy is from here on what a save made in the app is, with its ways out.
     let edits: Vec<String> = tx
         .prepare_cached(&format!(
-            "SELECT op_id FROM operation_queue WHERE file_id = ?1 AND {EDIT_ONLY_STAGED_SQL}"
+            "SELECT op_id FROM operation_queue WHERE file_id = ?1 AND {SYNC_FOLDER_EDIT_SQL} AND (?2 OR {ONLY_ONLINE_SQL})"
         ))?
-        .query_map(params![file_id], |row| row.get(0))?
+        .query_map(params![file_id, edits_too], |row| row.get(0))?
         .collect::<Result<_>>()?;
     for op_id in &edits {
         tx.execute(

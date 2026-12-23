@@ -607,7 +607,10 @@ impl EngineBridge {
         let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
         #[cfg(not(target_os = "macos"))]
         let removed = {
-            let ended = self.db.purge_ended_shares(&active_shared_root_ids, now)?;
+            let mut only_staged = self.db.failed_edits_of_ended_shares(&active_shared_root_ids)?;
+            only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
+            let only_staged: Vec<String> = only_staged.into_iter().map(|(file_id, _)| file_id).collect();
+            let ended = self.db.purge_ended_shares(&active_shared_root_ids, &only_staged, now)?;
             if ended.kept_changes > 0 {
                 tracing::info!(
                     changes = ended.kept_changes,
@@ -701,6 +704,26 @@ fn nothing_at_its_place(db: &StateDb, row: &FileEntry) -> bool {
         at.is_none_or(|at| at.elapsed() >= GONE_FOR)
     });
     gone && !first
+}
+
+/// Whether the queued edit of the file `file_id` at `path` is not in the sync folder: nothing is there, or a placeholder
+/// that holds no bytes or no change. Asked of the system without fetching anything; one that cannot be read may hold it.
+#[cfg(target_os = "windows")]
+fn change_is_not_in_the_folder(db: &StateDb, file_id: &str, path: &str) -> bool {
+    use crate::windows_cf::placeholders::placeholder_local_entry;
+    crate::windows_cf::sync_root().is_some_and(|sync_root| {
+        sync_root.is_dir()
+            && entry_place(db, &sync_root, file_id, path).is_some_and(|place| match std::fs::symlink_metadata(&place) {
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => matches!(placeholder_local_entry(&place), LocalEntry::NothingLocal | LocalEntry::InSync),
+            })
+    })
+}
+
+/// The other systems have no placeholders: the row says it.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn change_is_not_in_the_folder(_db: &StateDb, _file_id: &str, _path: &str) -> bool {
+    false
 }
 
 /// Whether nothing is at `row`'s place in the sync folder now.
