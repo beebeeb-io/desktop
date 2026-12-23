@@ -186,8 +186,8 @@ impl EngineBridge {
         });
         if let Some(waits) = vacated.unwrap_or(Some(false)) {
             // The rename of somebody else's file is not sent while a new file is here (`a_save_is_no_rename`), which can be
-            // for good: the person sees the file.
-            if waits {
+            // for good: the person sees the file. Not an item's entry: that is no new file.
+            if waits && !matches!(entry_state(path).0, EntryIdentity::Names(_) | EntryIdentity::Nameless) {
                 *not_sent = Some(NotSentHere::NoFolder);
             }
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");

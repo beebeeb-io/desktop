@@ -1530,17 +1530,22 @@ pub fn reconcile_placeholder_state_with(
         |rel| native(rel).and_then(|path| placeholders::read_os_placeholder_state(&path)),
     );
     cursor.store(plan.next_cursor, Ordering::Relaxed);
-    // What was read at the place of a shared item can be the entry of a new one made there: the shared item stays online
-    // only until the place is free (`engine_bridge/shared_create.rs`).
+    // What was read at the place of a shared item can be the entry of a new one made there, or the ordinary file that is to
+    // become it: the shared item stays online only until the place is free (`engine_bridge/shared_create.rs`).
+    let is_a_new_items = |file_id: &str| -> rusqlite::Result<bool> {
+        let Some(row) = db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let rel = db.disk_path_of(file_id, &row.path)?;
+        if db.new_item_waits_at(&db.row_path_at_disk(&rel)?, file_id)? {
+            return Ok(true);
+        }
+        native(&rel).map_or(Ok(false), |place| crate::engine_bridge::names_another(db, &place, file_id))
+    };
     plan.deltas.retain(|(file_id, status, _)| {
         *status != Some(crate::state_db::FileStatus::Local)
             || !matches!(db.get_file_contract_state(file_id), Ok(Some(item)) if item.is_shared())
-            || !db
-                .get_file(file_id)
-                .ok()
-                .flatten()
-                .and_then(|row| crate::engine_bridge::entry_place(db, sync_root, file_id, &row.path))
-                .is_some_and(|place| matches!(crate::engine_bridge::names_another(db, &place, file_id), Ok(true)))
+            || !is_a_new_items(file_id).unwrap_or(false)
     });
 
     let now = std::time::SystemTime::now()
