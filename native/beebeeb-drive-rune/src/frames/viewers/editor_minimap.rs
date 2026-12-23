@@ -44,9 +44,10 @@ pub fn rows_for(lines: usize) -> usize {
     lines.clamp(1, MAX_ROWS)
 }
 
-/// The map's height in points for a file of `lines` lines in an editor `view` tall.
-pub fn height_for(lines: usize, view: f32) -> f32 {
-    (rows_for(lines) as f32 * ROW_H).min(view.max(ROW_H))
+/// The map's height in points for a file of `lines` lines with `room` points for it: the layout holds the picture to
+/// the same (`max_h`), so it follows the window without a new view.
+pub fn height_for(lines: usize, room: f32) -> f32 {
+    (rows_for(lines) as f32 * ROW_H).min(room.max(ROW_H))
 }
 
 /// The line a press at `y` of a map `h` tall lands on, in a file of `lines` lines.
@@ -149,14 +150,15 @@ pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -
         .a11y_hidden()
         .on_drag_any(move |d, tx| {
             if matches!(d.phase, rune::Phase::Down | rune::Phase::Move) {
-                let line = line_at(d.y, h, lines);
+                let line = line_at(d.y, height_for(lines, d.h), lines);
                 tx.scroll_to_y(SCROLL_KEY, scroll_for(line));
             }
         })
         .child(
             el().key("minimap-picture")
                 .w_full()
-                .h(h)
+                .h_full()
+                .max_h(rows_for(lines) as f32 * ROW_H)
                 .pixels(&pixels),
         )
         .child(
