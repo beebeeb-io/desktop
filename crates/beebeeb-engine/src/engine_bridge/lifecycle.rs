@@ -1154,6 +1154,7 @@ impl EngineBridge {
                     return Err(upload_v2::item_key_not_here());
                 }
                 self.api.trash_file(file_id, whose).await?;
+                self.db.forget_ended_moves(file_id)?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
                 }

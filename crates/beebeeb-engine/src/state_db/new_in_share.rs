@@ -4,7 +4,8 @@
 //! Such an item is not sent (`engine_bridge/shared_create.rs`); its create waits with [`WAITS_FOR_ITEM_KEY`]. Moved into a
 //! folder of the account's own it is a new own item: its create goes there, under the id it has.
 //!
-//! Also here: the moves of any item into a new folder that is not made yet, once the item left it again; and the places a
+//! Also here: the moves of any item into a new folder that is not made yet, once the item left it again (those a delete
+//! ended are kept, for when it is taken back); and the places a
 //! file of the share was renamed away from, which its delete asks about.
 
 use super::*;
@@ -164,7 +165,7 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
 /// own create is still in the queue were never sent (`DUE_PARENT_GATE_SQL`): the server has the item where the first of
 /// them took it from. They leave the queue. A move of `op` starts from that place then, and a name only they gave stays,
 /// as a rename. The edits made before `op` go to where the item is: `op`'s folder, or for a trash the one the server has it
-/// in. `false`: there are none, nothing is written.
+/// in. Those a trash ends are kept ([`queue_ended_moves_again_conn`]). `false`: there are none, nothing is written.
 pub(super) fn moves_into_a_new_folder_end_conn(conn: &Connection, op: &PendingOperation) -> Result<bool> {
     let is_move = op.kind == OperationKind::MoveFile;
     let into_a_new_folder = format!(
@@ -206,6 +207,9 @@ pub(super) fn moves_into_a_new_folder_end_conn(conn: &Connection, op: &PendingOp
             params![op.op_id, folder],
         )?;
     }
+    if !is_move && let Some(file_id) = op.file_id.as_deref() {
+        keep_ended_moves_conn(conn, file_id, moves.iter().map(|(move_id, ..)| move_id.as_str()))?;
+    }
     for (move_id, its, _) in &moves {
         if is_move && keeps_the_name(&metadata) && !keeps_the_name(&read(its.as_deref())) {
             conn.execute(
@@ -236,7 +240,124 @@ pub(super) fn moves_into_a_new_folder_end_conn(conn: &Connection, op: &PendingOp
     Ok(true)
 }
 
+/// `sync_state`: the renames and moves the trash of an item (this and its id) ended as it was claimed, a JSON list in queue
+/// order. The trash can still fail and be taken back, and the item is in the new folder again then. Until the trash landed.
+pub(super) const ENDED_MOVES_KEY: &str = "ended_moves:";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EndedMove {
+    op_id: String,
+    kind: String,
+    parent_id: Option<String>,
+    target_path: Option<String>,
+    metadata_json: Option<String>,
+    base_object_version_id: Option<String>,
+    max_attempts: i64,
+}
+
+fn ended_moves_conn(conn: &Connection, file_id: &str) -> Result<Vec<EndedMove>> {
+    let ended: Option<String> = conn
+        .prepare_cached("SELECT value FROM sync_state WHERE key = ?1 || ?2")?
+        .query_row(params![ENDED_MOVES_KEY, file_id], |row| row.get(0))
+        .optional()?;
+    Ok(ended.and_then(|ended| serde_json::from_str(&ended).ok()).unwrap_or_default())
+}
+
+fn keep_ended_moves_conn<'a>(conn: &Connection, file_id: &str, op_ids: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut ended = ended_moves_conn(conn, file_id)?;
+    for op_id in op_ids {
+        ended.push(conn.query_row(
+            "SELECT op_id, kind, parent_id, target_path, metadata_json, base_object_version_id, max_attempts
+               FROM operation_queue WHERE op_id = ?1",
+            params![op_id],
+            |row| {
+                Ok(EndedMove {
+                    op_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    parent_id: row.get(2)?,
+                    target_path: row.get(3)?,
+                    metadata_json: row.get(4)?,
+                    base_object_version_id: row.get(5)?,
+                    max_attempts: row.get(6)?,
+                })
+            },
+        )?);
+    }
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![ENDED_MOVES_KEY, file_id, serde_json::json!(ended).to_string()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn forget_ended_moves_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    conn.prepare_cached("DELETE FROM sync_state WHERE key = ?1 || ?2")?
+        .execute(params![ENDED_MOVES_KEY, file_id])?;
+    Ok(())
+}
+
+/// The trash of `file_id` was taken back or refused, and its row is live again, in the folder it was moved to: the renames
+/// and moves the trash ended are in the queue again, behind the restore that may go first. Not when the item is in another
+/// folder by now.
+pub(super) fn queue_ended_moves_again_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let ended = ended_moves_conn(conn, file_id)?;
+    let Some(last) = ended.iter().rfind(|ended| ended.kind == OperationKind::MoveFile.as_str()) else {
+        return Ok(());
+    };
+    forget_ended_moves_conn(conn, file_id)?;
+    // A folder made here can have the server's id since.
+    let folder_now = |id: Option<&str>| -> Result<Option<String>> {
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let server_id: Option<String> = conn
+            .query_row(
+                "SELECT server_id FROM id_aliases
+                  WHERE provisional_id = ?1 AND NOT EXISTS (SELECT 1 FROM files WHERE file_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(server_id.unwrap_or_else(|| id.to_string())))
+    };
+    let is_in = get_file_conn(&conn, file_id)?.and_then(|row| row.parent_id).filter(|id| !id.is_empty());
+    if folder_now(last.parent_id.as_deref())? != is_in {
+        return Ok(());
+    }
+    let now = now_secs();
+    for ended in &ended {
+        insert_operation_conn(
+            conn,
+            &PendingOperation {
+                op_id: ended.op_id.clone(),
+                kind: OperationKind::from_str(&ended.kind),
+                file_id: Some(file_id.to_string()),
+                parent_id: folder_now(ended.parent_id.as_deref())?,
+                target_path: ended.target_path.clone(),
+                metadata_json: ended.metadata_json.clone(),
+                payload_path: None,
+                base_version: None,
+                base_object_version_id: ended.base_object_version_id.clone(),
+                attempts: 0,
+                max_attempts: ended.max_attempts,
+                next_retry_at: now,
+                last_error: None,
+                backup_source_key: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )?;
+    }
+    tracing::info!(items = ended.len(), "a delete was taken back; the moves it ended are in the queue again");
+    Ok(())
+}
+
 impl StateDb {
+    /// The trash of `file_id` landed: the renames and moves it ended are over.
+    pub fn forget_ended_moves(&self, file_id: &str) -> Result<()> {
+        forget_ended_moves_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
     pub fn place_of_new(&self, parent_id: Option<&str>) -> Result<PlaceOfNew> {
         place_of_new_conn(&self.0.lock().expect("state_db mutex poisoned"), parent_id)
     }
@@ -336,12 +457,16 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
     Ok(())
 }
 
-/// The places a file left go with its row.
+/// The places a file left go with its row, and so do the moves its trash ended.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
          BEGIN
              DELETE FROM sync_state WHERE key = '{PLACES_LEFT_KEY}' || OLD.file_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS ended_moves_follow_delete AFTER DELETE ON files
+         BEGIN
+             DELETE FROM sync_state WHERE key = '{ENDED_MOVES_KEY}' || OLD.file_id;
          END;"
     ))
 }

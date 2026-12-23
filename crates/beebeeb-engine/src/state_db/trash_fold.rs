@@ -20,7 +20,8 @@ const HELD_TRASH_SQL: &str =
 /// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the
 /// restores that wait. Found by `parent_id`,
 /// never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
-/// move to another folder was not sent, because the server still has it where it was, outside this folder perhaps. And
+/// move to another folder was not sent (its own trash may have ended that move), because the server still has it where it
+/// was, outside this folder perhaps. And
 /// a trash whose item has another operation on its way: that one's landing asks for it. Windows only: elsewhere the
 /// system deletes a folder as one item.
 pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -> Result<usize> {
@@ -33,6 +34,12 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
     tx.execute(
         "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
         params![folder_id],
+    )?;
+    // What an earlier trash of it ended is over, unless that one is still in the queue.
+    tx.execute(
+        "DELETE FROM sync_state WHERE key = ?1 || ?2
+            AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?2 AND kind = 'trash_file' AND op_id != ?3)",
+        params![super::new_in_share::ENDED_MOVES_KEY, folder_id, op.op_id],
     )?;
     // Also a folder someone shared with this person: its owner's Trash takes it in the same way. Only what is in it by the
     // account's list is of the same kind.
@@ -66,9 +73,10 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND claim_id IS NULL AND claimed_at IS NULL AND paused_reason IS NULL
                 AND file_id IN (SELECT file_id FROM inside)
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
-                                 WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)"
+                                 WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM sync_state WHERE key = ?4 || operation_queue.file_id)"
         ),
-        params![folder_id, op.op_id, kind],
+        params![folder_id, op.op_id, kind, super::new_in_share::ENDED_MOVES_KEY],
     )
 }
 
@@ -218,6 +226,7 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
         // As `flip_out_of_trash_conn`: moved to the Trash again it is a new trash.
         conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
         record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+        super::new_in_share::queue_ended_moves_again_conn(conn, &row.file_id)?;
     }
     Ok(())
 }
