@@ -359,6 +359,13 @@ pub(super) const EARLIER_IN_QUEUE_SQL: &str = "earlier.rowid < this.rowid";
 pub(super) const EARLIER_IN_QUEUE_SQL: &str =
     "earlier.created_at < this.created_at OR (earlier.created_at = this.created_at AND earlier.rowid < this.rowid)";
 
+/// An op's place in [`DUE_ORDER_SQL`]'s order, as a value to compare: two columns, the first of which says nothing on macOS.
+#[cfg(target_os = "macos")]
+pub(super) const QUEUE_PLACE_SQL: &str = "0, rowid";
+
+#[cfg(not(target_os = "macos"))]
+pub(super) const QUEUE_PLACE_SQL: &str = "created_at, rowid";
+
 /// Task 2190 (plan §3.1, D2): a parked op the person may decide, as the alias `this`: a File
 /// Provider content write (it has a write id) parked on a stale base, unclaimed, with no completion
 /// recorded; nothing queued behind it for the file (D2: no newer save, and no trash, move or rename,

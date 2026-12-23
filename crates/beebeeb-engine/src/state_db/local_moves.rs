@@ -594,7 +594,9 @@ pub(super) enum PastSave {
 /// Whether the rename or move `op` made on this computer is sent before the file's saves. The account has no room for
 /// the first of them, and everything behind it would wait for that room: also the delete that makes it.
 ///
-/// A new file is not on the server, so nothing can be sent for it: its first upload goes to the new folder instead.
+/// - A new file is not on the server, so nothing can be sent for it: its first upload goes to the new folder instead.
+/// - A save of a file that was still being written (`settling.rs`) has bytes the new name must not stand for: the name
+///   waits for it, and only the folder is sent.
 pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -> Result<PastSave> {
     let metadata: serde_json::Value = op
         .metadata_json
@@ -605,41 +607,74 @@ pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -
         return Ok(PastSave::Waits);
     };
     let moves = op.kind == OperationKind::MoveFile;
-    match refused_save_conn(conn, file_id)? {
-        None => Ok(PastSave::Waits),
-        // A save before it moved the file too: that move goes first.
-        Some((_, false)) if moves && send_carried_move_conn(conn, file_id, op.updated_at)? => Ok(PastSave::Changed),
-        Some((_, false)) => Ok(PastSave::GoesAhead),
-        Some((create, true)) => {
-            let own_rowid = rowid_conn(conn, &op.op_id)?;
-            let to = op.parent_id.as_deref();
-            if !moves
-                || live_move_before_conn(conn, file_id, own_rowid, true)?
-                || !create_goes_to_conn(conn, &create, file_id, to, own_rowid)?
-            {
-                return Ok(PastSave::Waits);
-            }
-            if metadata["name_changed"] == false {
-                conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
-            } else {
-                // Only its name is left to send, after the upload.
-                let leaf = metadata["vacated_path"].as_str().map_or("", leaf_of);
-                conn.execute(
-                    "UPDATE operation_queue
-                        SET kind = 'rename_file', claim_id = NULL, claimed_at = NULL,
-                            metadata_json = json_remove(json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3),
-                                                        '$.owner_only')
-                      WHERE op_id = ?1",
-                    params![op.op_id, path_in_conn(conn, to, leaf)?, to],
-                )?;
-            }
-            Ok(PastSave::Changed)
-        }
+    let Some(save) = refused_save_conn(conn, file_id)? else {
+        return Ok(PastSave::Waits);
+    };
+    // A save before it moved the file too: that move goes first.
+    if !save.create && moves && send_carried_move_conn(conn, file_id, op.updated_at)? {
+        return Ok(PastSave::Changed);
     }
+    if !save.create && !save.settling {
+        return Ok(PastSave::GoesAhead);
+    }
+    let own = queue_place_conn(conn, &op.op_id)?;
+    if !moves || live_change_before_conn(conn, file_id, own, true)? {
+        return Ok(PastSave::Waits);
+    }
+    let to = op.parent_id.as_deref();
+    let keeps_the_name = metadata["name_changed"] == false || metadata["name_encrypted"].is_null();
+    if save.create {
+        if !create_goes_to_conn(conn, &save.op_id, file_id, to, own)? {
+            return Ok(PastSave::Waits);
+        }
+    } else {
+        if keeps_the_name && !live_change_before_conn(conn, file_id, own, false)? {
+            return Ok(PastSave::GoesAhead);
+        }
+        // A save whose own move can not be sent yet: that one is first.
+        let carried: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM operation_queue
+                   WHERE {SAVES_OF_FILE_SQL} AND ({QUEUE_PLACE_SQL}) < (?2, ?3) AND {CARRIES_MOVE_SQL})"
+            ),
+            params![file_id, own.0, own.1],
+            |row| row.get(0),
+        )?;
+        if carried {
+            return Ok(PastSave::Waits);
+        }
+        let first_name = renames_start_in_conn(conn, file_id, to, own)?;
+        let leaf = first_name.or_else(|| metadata["vacated_path"].as_str().map(|path| leaf_of(path).to_string()));
+        let from = metadata["vacated_parent_id"].as_str();
+        send_move_first_conn(conn, file_id, (from, to), &leaf.unwrap_or_default(), &metadata, op.updated_at)?;
+        saves_go_to_conn(conn, file_id, to, own)?;
+    }
+    if keeps_the_name {
+        conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+    } else {
+        // Only its name is left to send, after the upload.
+        let leaf = metadata["vacated_path"].as_str().map_or("", leaf_of);
+        conn.execute(
+            "UPDATE operation_queue
+                SET kind = 'rename_file', claim_id = NULL, claimed_at = NULL,
+                    metadata_json = json_remove(json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3),
+                                                '$.owner_only')
+              WHERE op_id = ?1",
+            params![op.op_id, path_in_conn(conn, to, leaf)?, to],
+        )?;
+    }
+    Ok(PastSave::Changed)
 }
 
-fn rowid_conn(conn: &Connection, op_id: &str) -> Result<i64> {
-    conn.query_row("SELECT rowid FROM operation_queue WHERE op_id = ?1", params![op_id], |row| row.get(0))
+/// Where an op is in the queue's order ([`QUEUE_PLACE_SQL`]).
+type QueuePlace = (i64, i64);
+
+fn queue_place_conn(conn: &Connection, op_id: &str) -> Result<QueuePlace> {
+    conn.query_row(
+        &format!("SELECT {QUEUE_PLACE_SQL} FROM operation_queue WHERE op_id = ?1"),
+        params![op_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 /// `leaf` in `folder`, as `vacated_path` has it.
@@ -650,43 +685,70 @@ fn path_in_conn(conn: &Connection, folder: Option<&str>, leaf: &str) -> Result<S
     })
 }
 
-/// The first save of `file_id` that is still to be sent, when the account refused it and it is not being sent now; and
-/// whether it is a new file's first upload.
-fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<(String, bool)>> {
-    let first: Option<(String, bool, bool)> = conn
+/// A save the account refused.
+struct RefusedSave {
+    op_id: String,
+    /// It is a new file's first upload.
+    create: bool,
+    /// The file was still being written when it was saved.
+    settling: bool,
+}
+
+/// The first save of `file_id` that is still to be sent, when the account refused it and it is not being sent now.
+fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedSave>> {
+    let first: Option<(bool, RefusedSave)> = conn
         .prepare_cached(&format!(
             "SELECT op_id,
-                    {EDITS_OF_FILE_SQL} AND claim_id IS NULL AND COALESCE({WAITS_FOR_THE_ACCOUNT_SQL}, 0)
+                    origin != 'backup' AND claim_id IS NULL AND COALESCE({WAITS_FOR_THE_ACCOUNT_SQL}, 0)
                     AND NOT EXISTS (SELECT 1 FROM upload_resume r
                                      WHERE r.op_id = operation_queue.op_id AND r.completed_version IS NOT NULL),
                     COALESCE(CASE WHEN json_valid(metadata_json)
-                                  THEN json_extract(metadata_json, '$.operation') END = 'create_file', 0)
+                                  THEN json_extract(metadata_json, '$.operation') END = 'create_file', 0),
+                    {} IS NOT NULL
              FROM operation_queue
              WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')
                AND attempts < max_attempts AND paused_reason IS NULL
-             ORDER BY rowid LIMIT 1"
+             {DUE_ORDER_SQL} LIMIT 1",
+            super::settling::SINCE_SQL
         ))?
-        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_row(params![file_id], |row| {
+            Ok((
+                row.get(1)?,
+                RefusedSave {
+                    op_id: row.get(0)?,
+                    create: row.get(2)?,
+                    settling: row.get(3)?,
+                },
+            ))
+        })
         .optional()?;
-    Ok(first.and_then(|(op_id, refused, create)| refused.then_some((op_id, create))))
+    Ok(first.and_then(|(refused, save)| refused.then_some(save)))
 }
 
-/// Whether a rename or move of `file_id` made here before `rowid` is still to be sent; `moves_only`: a move.
-fn live_move_before_conn(conn: &Connection, file_id: &str, rowid: i64, moves_only: bool) -> Result<bool> {
+/// Whether a rename or move of `file_id` made here before `place` is still to be sent; `moves_only`: a move.
+fn live_change_before_conn(conn: &Connection, file_id: &str, place: QueuePlace, moves_only: bool) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operation_queue
-           WHERE file_id = ?1 AND rowid < ?2 AND attempts < max_attempts
-             AND (paused_reason IS NULL OR paused_reason = 'auth')
-             AND (kind = 'move_file' OR (kind = 'rename_file' AND NOT ?3)))",
-        params![file_id, rowid, moves_only],
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE file_id = ?1 AND ({QUEUE_PLACE_SQL}) < (?2, ?3) AND attempts < max_attempts
+                 AND (paused_reason IS NULL OR paused_reason = 'auth')
+                 AND (kind = 'move_file' OR (kind = 'rename_file' AND NOT ?4)))"
+        ),
+        params![file_id, place.0, place.1, moves_only],
         |row| row.get(0),
     )
 }
 
 /// The first upload of a new file, which the server does not have, goes to the folder `to`, with the saves and renames
-/// queued before `rowid`; the session opened for the old folder is not continued. `false`: nothing is written, because
+/// queued before `place`; the session opened for the old folder is not continued. `false`: nothing is written, because
 /// one of the folders is somebody else's or is not known, or `to` is not made yet.
-fn create_goes_to_conn(conn: &Connection, create: &str, file_id: &str, to: Option<&str>, rowid: i64) -> Result<bool> {
+fn create_goes_to_conn(
+    conn: &Connection,
+    create: &str,
+    file_id: &str,
+    to: Option<&str>,
+    place: QueuePlace,
+) -> Result<bool> {
     use super::new_in_share::{PlaceOfNew, place_of_new_conn};
     let from: Option<String> =
         conn.query_row("SELECT parent_id FROM operation_queue WHERE op_id = ?1", params![create], |row| row.get(0))?;
@@ -696,27 +758,40 @@ fn create_goes_to_conn(conn: &Connection, create: &str, file_id: &str, to: Optio
     {
         return Ok(false);
     }
-    saves_go_to_conn(conn, file_id, to, rowid)?;
+    saves_go_to_conn(conn, file_id, to, place)?;
     conn.execute("UPDATE operation_queue SET parent_id = ?2 WHERE op_id = ?1", params![create, to])?;
     conn.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![create])?;
-    let renames: Vec<(String, String)> = conn
-        .prepare_cached(
-            "SELECT op_id, json_extract(metadata_json, '$.vacated_path') FROM operation_queue
-             WHERE file_id = ?1 AND rowid < ?2 AND kind = 'rename_file'
+    renames_start_in_conn(conn, file_id, to, place)?;
+    Ok(true)
+}
+
+/// The file is in the folder `to` before the renames of `file_id` queued before `place` are sent: they start there.
+/// Returns the name the first of them that is still to be sent took from the file.
+fn renames_start_in_conn(
+    conn: &Connection,
+    file_id: &str,
+    to: Option<&str>,
+    place: QueuePlace,
+) -> Result<Option<String>> {
+    let renames: Vec<(String, String, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT op_id, json_extract(metadata_json, '$.vacated_path'), attempts < max_attempts FROM operation_queue
+             WHERE file_id = ?1 AND ({QUEUE_PLACE_SQL}) < (?2, ?3) AND kind = 'rename_file'
                AND CASE WHEN json_valid(metadata_json)
-                   THEN json_type(metadata_json, '$.vacated_path') END = 'text'",
-        )?
-        .query_map(params![file_id, rowid], |row| Ok((row.get(0)?, row.get(1)?)))?
+                   THEN json_type(metadata_json, '$.vacated_path') END = 'text'
+             {DUE_ORDER_SQL}"
+        ))?
+        .query_map(params![file_id, place.0, place.1], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_>>()?;
-    for (rename, vacated) in renames {
+    for (rename, vacated, _) in &renames {
         conn.execute(
             "UPDATE operation_queue
                 SET metadata_json = json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3)
               WHERE op_id = ?1",
-            params![rename, path_in_conn(conn, to, leaf_of(&vacated))?, to],
+            params![rename, path_in_conn(conn, to, leaf_of(vacated))?, to],
         )?;
     }
-    Ok(true)
+    Ok(renames.into_iter().find(|(.., live)| *live).map(|(_, vacated, _)| leaf_of(&vacated).to_string()))
 }
 
 /// Whether the create of `folder` is still queued: the server refuses a move into it.
@@ -728,16 +803,54 @@ fn folder_not_made_conn(conn: &Connection, folder: Option<&str>) -> Result<bool>
     )
 }
 
-/// The edits of `file_id` queued before `rowid` are for the folder `to`, and move nothing themselves.
-fn saves_go_to_conn(conn: &Connection, file_id: &str, to: Option<&str>, rowid: i64) -> Result<()> {
+/// The edits of `file_id` queued before `place` are for the folder `to`, and move nothing themselves.
+fn saves_go_to_conn(conn: &Connection, file_id: &str, to: Option<&str>, place: QueuePlace) -> Result<()> {
     conn.execute(
         &format!(
             "UPDATE operation_queue
                 SET parent_id = ?2,
                     metadata_json = CASE WHEN {CARRIES_MOVE_SQL} THEN {WITHOUT_ITS_MOVE_SQL} ELSE metadata_json END
-              WHERE {EDITS_OF_FILE_SQL} AND rowid < ?3"
+              WHERE {EDITS_OF_FILE_SQL} AND ({QUEUE_PLACE_SQL}) < (?3, ?4)"
         ),
-        params![file_id, to, rowid],
+        params![file_id, to, place.0, place.1],
+    )?;
+    Ok(())
+}
+
+/// A move of `file_id` from one folder to the other, which keeps its name `leaf`, first in the queue: before every other
+/// change of the file, and before the trash of the folder it left. `said`: the metadata of the change it was part of.
+fn send_move_first_conn(
+    conn: &Connection,
+    file_id: &str,
+    (from, to): (Option<&str>, Option<&str>),
+    leaf: &str,
+    said: &serde_json::Value,
+    now: i64,
+) -> Result<()> {
+    let mut moved = serde_json::json!({
+        "operation": "metadata_update",
+        "name_encrypted": null,
+        "name_changed": false,
+        "local_rename": true,
+        "vacated_path": path_in_conn(conn, from, leaf)?,
+        "vacated_parent_id": from,
+    });
+    for field in ["owner_only", "owner_only_in", "shared_root_id", "share_id", "permission_bits"] {
+        if !said[field].is_null() {
+            moved[field] = said[field].clone();
+        }
+    }
+    let op_id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO operation_queue (op_id, kind, file_id, parent_id, target_path, metadata_json, attempts,
+                                      max_attempts, next_retry_at, created_at, updated_at)
+         VALUES (?1, 'move_file', ?2, ?3, ?4, ?5, 0, 25, ?6,
+                 COALESCE((SELECT MIN(created_at) FROM operation_queue WHERE file_id = ?2), ?6), ?6)",
+        params![op_id, file_id, to, leaf, moved.to_string(), now],
+    )?;
+    conn.execute(
+        "UPDATE operation_queue SET rowid = (SELECT MIN(rowid) FROM operation_queue) - 1 WHERE op_id = ?1",
+        params![op_id],
     )?;
     Ok(())
 }
@@ -745,28 +858,30 @@ fn saves_go_to_conn(conn: &Connection, file_id: &str, to: Option<&str>, rowid: i
 /// The account refused the first save of `file_id`, and one of its saves carries a move: the move leaves the save and is
 /// sent by itself, first in the queue, so the folder it left does not wait for space. `false`: nothing is written.
 pub(super) fn send_carried_move_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
-    let Some((first, create)) = refused_save_conn(conn, file_id)? else {
+    let Some(first) = refused_save_conn(conn, file_id)? else {
         return Ok(false);
     };
-    let carrying: Option<(i64, Option<String>, String, i64)> = conn
+    let carrying: Option<(String, Option<String>, String)> = conn
         .prepare_cached(&format!(
-            "SELECT rowid, parent_id, metadata_json, created_at FROM operation_queue
+            "SELECT op_id, parent_id, metadata_json FROM operation_queue
              WHERE {SAVES_OF_FILE_SQL} AND attempts < max_attempts AND paused_reason IS NULL AND {CARRIES_MOVE_SQL}
-             ORDER BY rowid LIMIT 1"
+             {DUE_ORDER_SQL} LIMIT 1"
         ))?
-        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    let Some((rowid, parent, metadata, created_at)) = carrying else {
+    let Some((carrying, parent, metadata)) = carrying else {
         return Ok(false);
     };
+    let place = queue_place_conn(conn, &carrying)?;
     let to = parent.as_deref();
-    if live_move_before_conn(conn, file_id, rowid, false)? || folder_not_made_conn(conn, to)? {
+    // A rename before it goes first, but for one that waits for the refused save itself.
+    if live_change_before_conn(conn, file_id, place, first.settling)? || folder_not_made_conn(conn, to)? {
         return Ok(false);
     }
     let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap_or_default();
     let left = metadata["vacated_parent_id"].as_str();
-    if create {
-        if !create_goes_to_conn(conn, &first, file_id, to, rowid)? {
+    if first.create {
+        if !create_goes_to_conn(conn, &first.op_id, file_id, to, place)? {
             return Ok(false);
         }
     } else {
@@ -777,31 +892,9 @@ pub(super) fn send_carried_move_conn(conn: &Connection, file_id: &str, now: i64)
         let Some(path) = path else {
             return Ok(false);
         };
-        let mut moved = serde_json::json!({
-            "operation": "metadata_update",
-            "name_encrypted": null,
-            "name_changed": false,
-            "local_rename": true,
-            "vacated_path": path_in_conn(conn, left, leaf_of(&path))?,
-            "vacated_parent_id": left,
-        });
-        for field in ["owner_only", "owner_only_in", "shared_root_id", "share_id", "permission_bits"] {
-            if !metadata[field].is_null() {
-                moved[field] = metadata[field].clone();
-            }
-        }
-        let op_id = uuid::Uuid::new_v4().to_string();
-        conn.execute(
-            "INSERT INTO operation_queue (op_id, kind, file_id, parent_id, target_path, metadata_json, attempts,
-                                          max_attempts, next_retry_at, created_at, updated_at)
-             VALUES (?1, 'move_file', ?2, ?3, ?4, ?5, 0, 25, ?6, ?7, ?6)",
-            params![op_id, file_id, to, leaf_of(&path), moved.to_string(), now, created_at],
-        )?;
-        conn.execute(
-            "UPDATE operation_queue SET rowid = (SELECT MIN(rowid) FROM operation_queue) - 1 WHERE op_id = ?1",
-            params![op_id],
-        )?;
-        saves_go_to_conn(conn, file_id, to, rowid)?;
+        let leaf = renames_start_in_conn(conn, file_id, to, place)?.unwrap_or_else(|| leaf_of(&path).to_string());
+        send_move_first_conn(conn, file_id, (left, to), &leaf, &metadata, now)?;
+        saves_go_to_conn(conn, file_id, to, place)?;
     }
     // The saves after it that repeat the same move.
     conn.execute(
@@ -817,7 +910,7 @@ pub(super) fn send_carried_move_conn(conn: &Connection, file_id: &str, now: i64)
 
 /// A rename or move made here that is about to leave the queue, for [`saves_follow_conn`].
 pub(super) struct SentChange {
-    rowid: i64,
+    place: QueuePlace,
     moves: bool,
     file_id: String,
     parent_id: Option<String>,
@@ -829,18 +922,19 @@ pub(super) struct SentChange {
 pub(super) fn sent_change_conn(conn: &Connection, op_id: &str) -> Result<Option<SentChange>> {
     let change = conn
         .prepare_cached(
-            "SELECT rowid, kind = 'move_file', file_id, parent_id, target_path, metadata_json FROM operation_queue
-             WHERE op_id = ?1 AND file_id IS NOT NULL AND kind IN ('rename_file', 'move_file')",
+            &format!("SELECT {QUEUE_PLACE_SQL}, kind = 'move_file', file_id, parent_id, target_path, metadata_json
+             FROM operation_queue
+             WHERE op_id = ?1 AND file_id IS NOT NULL AND kind IN ('rename_file', 'move_file')"),
         )?
         .query_row(params![op_id], |row| {
             Ok(SentChange {
-                rowid: row.get(0)?,
-                moves: row.get(1)?,
-                file_id: row.get(2)?,
-                parent_id: row.get(3)?,
-                target_path: row.get(4)?,
+                place: (row.get(0)?, row.get(1)?),
+                moves: row.get(2)?,
+                file_id: row.get(3)?,
+                parent_id: row.get(4)?,
+                target_path: row.get(5)?,
                 metadata: row
-                    .get::<_, Option<String>>(5)?
+                    .get::<_, Option<String>>(6)?
                     .and_then(|text| serde_json::from_str(&text).ok())
                     .unwrap_or_default(),
             })
@@ -856,7 +950,7 @@ pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<
         StateDb::request_resnapshot_conn(conn)?;
     }
     if sent.moves {
-        saves_go_to_conn(conn, &sent.file_id, sent.parent_id.as_deref(), sent.rowid)?;
+        saves_go_to_conn(conn, &sent.file_id, sent.parent_id.as_deref(), sent.place)?;
     }
     if sent.metadata["name_changed"] == false {
         return Ok(());
@@ -864,15 +958,16 @@ pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<
     conn.execute(
         &format!(
             "UPDATE operation_queue
-                SET target_path = CASE WHEN write_id IS NULL THEN target_path ELSE COALESCE(?3, target_path) END,
+                SET target_path = CASE WHEN write_id IS NULL THEN target_path ELSE COALESCE(?4, target_path) END,
                     metadata_json = json_set(metadata_json, '$.name_changed', json('false'),
-                        '$.name_encrypted', COALESCE(?4, json_extract(metadata_json, '$.name_encrypted')))
-              WHERE {EDITS_OF_FILE_SQL} AND rowid < ?2 AND json_valid(metadata_json)
+                        '$.name_encrypted', COALESCE(?5, json_extract(metadata_json, '$.name_encrypted')))
+              WHERE {EDITS_OF_FILE_SQL} AND ({QUEUE_PLACE_SQL}) < (?2, ?3) AND json_valid(metadata_json)
                 AND json_extract(metadata_json, '$.operation') IS NOT 'create_file'"
         ),
         params![
             sent.file_id,
-            sent.rowid,
+            sent.place.0,
+            sent.place.1,
             sent.target_path,
             sent.metadata["name_encrypted"].as_str()
         ],
@@ -881,9 +976,10 @@ pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<
         &format!(
             "UPDATE upload_resume SET acked_chunks = 0
               WHERE completed_version IS NULL
-                AND op_id IN (SELECT op_id FROM operation_queue WHERE {EDITS_OF_FILE_SQL} AND rowid < ?2)"
+                AND op_id IN (SELECT op_id FROM operation_queue
+                              WHERE {EDITS_OF_FILE_SQL} AND ({QUEUE_PLACE_SQL}) < (?2, ?3))"
         ),
-        params![sent.file_id, sent.rowid],
+        params![sent.file_id, sent.place.0, sent.place.1],
     )?;
     Ok(())
 }

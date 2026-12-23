@@ -679,3 +679,57 @@ fn a_change_made_elsewhere_during_the_wait_is_asked_for_afterwards() {
     assert!(bridge.db.peek_resnapshot_request().unwrap().is_some());
     drop(server.finish());
 }
+
+/// `op` was saved while its file was still being written.
+fn still_being_written(bridge: &EngineBridge, op: &PendingOperation) {
+    let mut said = metadata(op);
+    crate::state_db::settling::mark(&mut said, 1);
+    let marked = PendingOperation {
+        metadata_json: Some(said.to_string()),
+        ..op.clone()
+    };
+    bridge.db.enqueue_operation(&marked).unwrap();
+}
+
+/// There is no room for the last bytes of a download, and it gets its final name: the name waits for those bytes, so no
+/// other device sees half a file under it. A move goes ahead with the folder alone, past the renames too, and the old
+/// folder can be deleted.
+#[cfg(unix)]
+#[test]
+fn a_half_written_file_keeps_its_name_until_its_bytes_are_sent() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([170u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", DOCS, b"half", "1");
+    still_being_written(&bridge, &ops(&bridge, FILE)[0]);
+    move_file(&bridge, FILE, "film.txt", Some(DOCS));
+    move_file(&bridge, FILE, "last.txt", Some(OTHER));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    let queued = ops(&bridge, FILE);
+    no_room_for(&bridge, &queued[0].op_id);
+    assert!(waits(&bridge, &queued[1].op_id), "the name waits for the bytes");
+    assert!(waits(&bridge, &queued[2].op_id), "the move is taken apart");
+    let queued = ops(&bridge, FILE);
+    let kinds: Vec<_> = queued.iter().map(|op| op.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            OperationKind::MoveFile,
+            OperationKind::UploadVersion,
+            OperationKind::RenameFile,
+            OperationKind::RenameFile
+        ]
+    );
+    assert_eq!(queued[0].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(metadata(&queued[0])["name_changed"], false, "no name is sent");
+    assert_eq!(metadata(&queued[0])["vacated_path"], "Docs/notes.txt");
+    assert_eq!(queued[1].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(metadata(&queued[2])["vacated_path"], "Other/notes.txt");
+    assert_eq!(metadata(&queued[3])["vacated_path"], "Other/film.txt");
+    assert!(waits(&bridge, &trash));
+    lands(&bridge, &queued[0].op_id);
+    assert!(!waits(&bridge, &trash), "the delete that makes room goes");
+    assert!(waits(&bridge, &queued[2].op_id), "the names still wait");
+    assert_eq!(place(&bridge, FILE), at("Other/last.txt", Some(OTHER)));
+    drop(server.finish());
+}
