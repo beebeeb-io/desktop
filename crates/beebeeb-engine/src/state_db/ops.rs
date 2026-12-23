@@ -303,14 +303,15 @@ impl StateDb {
             |row| row.get(0),
         )
     }
-    /// 0.9.3: whether a sync-folder upload of `file_id` will still be sent by itself, as [`Self::has_waiting_trash`] says
-    /// it of a trash.
+    /// 0.9.3: whether a sync-folder upload of `file_id` is still to be sent: its next one waits behind it. 0.9.4: also one
+    /// that is paused, whatever for: it keeps its staged copy and its pause, and the newer bytes stay at the file's place
+    /// and go up after it. Not one that is parked or out of tries: nothing sends that by itself.
     pub fn has_waiting_upload(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM operation_queue
                            WHERE file_id = ?1 AND write_id IS NULL AND kind IN ('upload_version', 'upload_file')
-                             AND attempts < max_attempts AND (paused_reason IS NULL OR paused_reason = 'auth'))",
+                             AND (attempts < max_attempts OR paused_reason IS NOT NULL))",
             params![file_id],
             |row| row.get(0),
         )

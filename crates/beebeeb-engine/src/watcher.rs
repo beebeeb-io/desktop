@@ -854,7 +854,7 @@ fn fold_a_safe_save(
             Ok(crate::engine_bridge::SyncFolderContent::Agreed
                 | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
         ),
-        // `Error`: an attempt failed and the upload waits for the next one.
+        // `Error`: an attempt failed and the upload waits for the next one, or for what it is paused for.
         FileStatus::Uploading | FileStatus::Error => db.has_waiting_upload(&entry.file_id).unwrap_or(false),
         _ => false,
     };
