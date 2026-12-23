@@ -83,7 +83,8 @@ which both publishing workflows copy into the channel manifest (`scripts/native-
 
 - `<!-- app-notes X.Y.Z` and the closing `-->` each on a line of their own, one block per page.
 - At most 12 lines (empty ones count) and 1,200 characters. Changes only, one per line; do not wrap a line.
-- `**bold**`, `###` headings and list marks show as styles. Links are not opened.
+- `**bold**`, `###` headings and list marks show as styles from 0.9.4 on. Links are not opened. Older installs show
+  every mark as typed and cannot scroll: while they are offered the notes, write plain lines, and short ones.
 - A missing, empty or longer block, or one marked with another version, is refused.
 - Publishing an existing release older than 0.9.4 (a withdrawal or a promotion) needs no block: the manifest
   carries one fixed sentence.
