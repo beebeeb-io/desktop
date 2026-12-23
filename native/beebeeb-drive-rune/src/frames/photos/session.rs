@@ -104,6 +104,16 @@ impl Ui {
         }
     }
 
+    /// These photos are not the account's to delete: said, with nothing asked and nothing to try again.
+    fn not_ours_to_trash(&mut self, count: usize) {
+        self.toast = Some(Toast::Left {
+            what: What::Trash,
+            why: Left::Failed,
+            count,
+            again: Vec::new(),
+        });
+    }
+
     /// The open photo, as it is now, and the one that comes in when it leaves.
     fn open_and_next(&self) -> Option<(Viewing, Option<PhotoId>)> {
         let viewer = self.viewer.as_ref().filter(|viewer| viewer.gone.is_none())?;
@@ -123,6 +133,9 @@ impl Ui {
             return;
         };
         self.menu = None;
+        if !self.source.can_trash(was.id) {
+            return self.not_ours_to_trash(1);
+        }
         if !self.ask_trash(&[was.id]) {
             return;
         }
@@ -153,9 +166,12 @@ impl Ui {
         self.relayout();
     }
 
-    /// Move to Trash on a selection.
+    /// Move to Trash on a selection. What is not the account's to delete stays selected; the others go.
     pub fn trash_selected(&mut self) {
-        let ids = self.selected_ids();
+        let (ids, left): (Vec<_>, Vec<_>) = self.selected_ids().into_iter().partition(|id| self.source.can_trash(*id));
+        if !left.is_empty() {
+            self.not_ours_to_trash(left.len());
+        }
         if ids.is_empty() || !self.ask_trash(&ids) {
             return;
         }

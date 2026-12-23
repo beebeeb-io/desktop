@@ -486,8 +486,9 @@ pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError
     if backup_protect::protected_reason(db, &own, entry.path.trim_matches('/'), Mutation::Trash).is_some() {
         return Err(DriveError::ReadOnly);
     }
+    // What was shared itself is its owner's to delete, whatever this account may change in it.
     let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
-    if contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0) {
+    if contract.is_some_and(|c| c.is_share_root() || c.is_shared() && !c.can_write()) {
         return Err(DriveError::ReadOnly);
     }
     Ok(())

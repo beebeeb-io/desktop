@@ -1720,6 +1720,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.change_facts().is_some()
     }
 
+    /// A file whose facts were not read keeps the line: the engine refuses what is not the account's to delete.
+    fn can_trash(&self) -> bool {
+        self.change_facts().is_none_or(|(_, edit)| edit.can_trash)
+    }
+
     fn set_offline(&mut self, file_id: &str, on: bool) -> bool {
         self.start_offline(file_id, on)
     }

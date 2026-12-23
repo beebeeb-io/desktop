@@ -400,6 +400,11 @@ impl FileContractState {
     pub fn is_shared(&self) -> bool {
         self.namespace == Namespace::SharedWithMe
     }
+
+    /// What somebody shared itself (a folder, or a single file), not something in a shared folder: its owner's to delete.
+    pub fn is_share_root(&self) -> bool {
+        self.is_shared() && self.shared_root_id.as_deref() == Some(self.file_id.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

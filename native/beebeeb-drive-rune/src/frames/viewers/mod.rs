@@ -388,6 +388,11 @@ impl Ui {
         self.source.knows_offline()
     }
 
+    /// Whether Move to Trash is offered for the open file (`ViewerSource::can_trash`).
+    pub(crate) fn can_trash(&self) -> bool {
+        self.source.can_trash()
+    }
+
     /// A link in a note: to the web in the browser, else a file in Drive.
     pub fn follow_link(&mut self, dest: &str) {
         self.intent(if markdown::is_web(dest) {

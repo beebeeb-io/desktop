@@ -325,6 +325,10 @@ pub trait PhotosSource {
     fn kept_offline(&self, id: PhotoId) -> bool;
     /// `Ok`: made (a fixture) or accepted ([`Self::answers_later`]). `Err`: nothing was asked.
     fn keep_offline(&mut self, id: PhotoId, keep: bool) -> Result<(), Left>;
+    /// Whether the account may delete the photo: not one somebody shared itself, nor one shared to be looked at only.
+    fn can_trash(&self, _id: PhotoId) -> bool {
+        true
+    }
     /// Moves items to Beebeeb's Trash; `restore` brings them back (Undo). `Ok` and `Err` as [`Self::keep_offline`].
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
     fn restore(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
