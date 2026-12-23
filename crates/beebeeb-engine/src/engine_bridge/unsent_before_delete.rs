@@ -269,20 +269,29 @@ impl EngineBridge {
         Err("name")
     }
 
-    /// The dated folder the copies go in: today's, or the one of a delete that is not done yet. Written down before
-    /// anything is copied into it.
+    /// The dated folder the copies go in: the one of a delete that is not done yet, the one the person still has to be told
+    /// of (the card names one folder for all its files), else today's. Written down before anything is copied into it.
     fn folder_for_unsent(&self, sync_root: &Path) -> Result<PathBuf, &'static str> {
         let mut keeping = self.db.unsent_keeping().map_err(|_| "database")?;
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        if let Some(folder) = keeping.folder.as_deref().map(PathBuf::from).filter(|folder| {
-            let of_today = folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&today));
-            (keeping.busy || of_today) && folder.is_dir()
-        }) {
+        let there = |folder: &String| Path::new(folder).is_dir();
+        let of_today = |folder: &String| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            Path::new(folder).file_name().is_some_and(|name| name.to_string_lossy().starts_with(&today))
+        };
+        let folder = if keeping.busy {
+            keeping.folder.clone().filter(there)
+        } else {
+            let config = DesktopConfig::load_for(self.identity).ok();
+            let untold = config.and_then(|config| config.kept_unsent_untold?.folder);
+            untold.filter(there).or_else(|| keeping.folder.clone().filter(of_today).filter(there))
+        };
+        if let Some(folder) = folder {
             if !keeping.busy {
+                keeping.folder = Some(folder.clone());
                 keeping.busy = true;
                 self.db.set_unsent_keeping(&keeping).map_err(|_| "database")?;
             }
-            return Ok(folder);
+            return Ok(folder.into());
         }
         // On a Mac the folder the engine works in is private to the app: nobody finds a folder beside it.
         let beside = sync_root.parent().filter(|_| !cfg!(target_os = "macos"));
