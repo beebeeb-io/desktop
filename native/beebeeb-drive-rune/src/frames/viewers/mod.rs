@@ -690,13 +690,15 @@ impl Ui {
         true
     }
 
-    /// Put a question over the edit: the keyboard is the dialog's until it is answered.
+    /// Put a question over the edit: the keyboard is the dialog's until it is answered. The question a refused save
+    /// brings opens by itself, while the person types: the keyboard is on no button of it, so the next Enter or Space
+    /// of the text answers nothing.
     fn ask(&mut self, dialog: Dialog) {
         if let Some(editor) = self.editor.as_mut() {
             editor.edit.focused = false;
         }
+        self.focus = matches!(dialog, Dialog::Unsaved).then_some("dlg-btn-0");
         self.dialog = Some(dialog);
-        self.focus = Some("dlg-btn-0");
     }
 
     /// The engine's progress since the last call. `true`: the view must run again.
