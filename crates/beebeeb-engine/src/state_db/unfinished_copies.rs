@@ -5,10 +5,11 @@
 use super::*;
 use std::path::PathBuf;
 
-/// A row of `staged_payloads` that is nobody's.
+/// A row of `staged_payloads` that is nobody's. A session whose change is gone uploads nothing any more: the next engine
+/// start forgets it.
 const NOBODYS_SQL: &str = "completed = 0
     AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
-    AND path NOT IN (SELECT payload_path FROM upload_resume)
+    AND path NOT IN (SELECT payload_path FROM upload_resume WHERE op_id IN (SELECT op_id FROM operation_queue))
     AND path NOT IN (SELECT payload_path FROM upload_finalizations)";
 
 /// What the id of such a copy starts with where it is listed with the queue's changes. The copy's file name follows, so
@@ -139,7 +140,6 @@ impl StateDb {
     }
 
     /// The database's own file; `None` for one in memory.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn file_path(&self) -> Option<PathBuf> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.path().filter(|path| !path.is_empty()).map(PathBuf::from)

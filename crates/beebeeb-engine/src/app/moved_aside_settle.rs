@@ -5,17 +5,19 @@
 //! version left it): in the app's kept folder, told like a lost folder's. After that its content is needed for two more
 //! things: the check of the files on disk that a fresh database owes, and the sealed copies kept beside it. It goes when
 //! neither is left, or, whatever that check still owes, when the account's data was thrown away. A corrupt one cannot
-//! say what it had to send: it stays while a staging folder holds a copy nothing else names. Every doubt keeps it.
+//! say what it had to send: it stays while a staging folder holds a copy nothing names. Every doubt keeps it.
+//!
+//! The order, so that a stop in between loses nothing: the copies for the person, the note that tells of them, the mark
+//! in the database that says so, the staged copies, and the database itself last.
 
-use super::lost_folder_keep::LostFolderWord;
+use super::lost_folder_keep::{KeptFromLostFolder, LostFolderWord};
 use super::{CredentialStores, Engine};
 use crate::account_binding::{Identity, same_account};
 use crate::config::DesktopConfig;
 use crate::local_state::RebuiltCheck;
 use crate::moved_aside::{self, MovedAside, Why};
-use crate::sign_out::waiting::{WaitingChanges, WriteState, staged_copy_exists};
+use crate::sign_out::waiting::{WaitingChanges, WriteState};
 use crate::state_db::StateDb;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const UNREADABLE: &str = "a database moved aside could not be read";
@@ -25,15 +27,12 @@ impl<C: CredentialStores> Engine<C> {
     pub(super) fn settle_moved_aside(&self, live: &StateDb, session: &Identity, sync_root: &Path, thrown_away: bool) {
         let state_dir = &self.config.state_dir;
         let Ok(asides) = moved_aside::list(state_dir) else {
-            tracing::warn!("the databases moved aside could not be read");
+            tracing::warn!("a database moved aside could not be read");
             return;
         };
         let may_go = thrown_away || matches!(RebuiltCheck::read(state_dir), Ok(None));
         for aside in asides {
-            let removed = self
-                .copies_it_leaves(&aside, live, session, sync_root)
-                .and_then(|left| if may_go { self.remove_aside(&aside, &left).map(|()| true) } else { Ok(false) });
-            match removed {
+            match self.settle_one(&aside, live, session, sync_root, may_go) {
                 Ok(true) => tracing::info!("a database moved aside was removed"),
                 Ok(false) => {}
                 Err(reason) => tracing::info!(reason, "a database moved aside stays"),
@@ -41,31 +40,139 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// The staged copies that are left of `aside` and that nobody needs, once what it had to send is kept. `Err` (a
-    /// fixed word): it is still needed.
-    fn copies_it_leaves(
+    /// `true`: `aside` is gone. `Err` (a fixed word): it is still needed.
+    fn settle_one(
         &self,
         aside: &MovedAside,
         live: &StateDb,
         session: &Identity,
         sync_root: &Path,
-    ) -> Result<Vec<PathBuf>, &'static str> {
-        let opened = StateDb::open(&aside.path).and_then(|db| db.has_account_data().map(|_| db));
-        let left = match opened {
-            Ok(db) => self.keep_what_it_had_to_send(aside, &db, session, sync_root)?,
-            Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => Vec::new(),
+        mut may_go: bool,
+    ) -> Result<bool, &'static str> {
+        let mut named = moved_aside::copies_of(live).map_err(|_| "the local list could not be read")?;
+        let mut left = Vec::new();
+        // Closed again before its file goes.
+        let names_all = match StateDb::open(&aside.path).and_then(|db| db.has_account_data().map(|_| db)) {
+            Ok(db) => {
+                self.keep_what_it_had_to_send(aside, &db, session, sync_root)?;
+                left = self.its_copies(&db, live, sync_root)?;
+                named.extend(moved_aside::copies_of(&db).map_err(|_| UNREADABLE)?);
+                // The data in use is the session's own: what another account had here was thrown away, also when an
+                // answer did that before this start.
+                let owner = db.owner().map_err(|_| UNREADABLE)?;
+                may_go |= owner.is_some_and(|owner| same_account(&owner, session) == Some(false));
+                aside.why == Why::LostFolder
+            }
+            Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => false,
             Err(_) => return Err(UNREADABLE),
         };
-        // One that says it is the whole list is believed only for a lost folder's.
-        let may_not_know_all = aside.why == Why::Corrupt || left.is_empty();
-        let roots = crate::engine_bridge::finder_staging_candidates(self.identity);
-        if may_not_know_all && self.is_corrupt(aside) && moved_aside::has_loose_copies(live, &roots) {
+        let staging = crate::engine_bridge::finder_staging_candidates(self.identity);
+        if !names_all && moved_aside::has_loose_copies(&named, &staging) {
             return Err("staged copies are there that nothing names");
         }
         // Only an empty folder goes this way.
         match std::fs::remove_dir(aside.sealed_folder()) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err("sealed copies need it"),
-            _ => Ok(left),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err("sealed copies are still there"),
+            _ => {}
         }
+        if !may_go {
+            return Ok(false);
+        }
+        for copy in left {
+            match std::fs::remove_file(copy) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err("a staged copy stays"),
+                _ => {}
+            }
+        }
+        moved_aside::remove(&aside.path).map_err(|_| "it could not be removed")?;
+        Ok(true)
+    }
+
+    /// Keeps the changes of `db` that have a staged copy, once. A no-op when none has one: they were kept as the database
+    /// was moved.
+    fn keep_what_it_had_to_send(
+        &self,
+        aside: &MovedAside,
+        db: &StateDb,
+        session: &Identity,
+        sync_root: &Path,
+    ) -> Result<(), &'static str> {
+        if db.changes_kept_aside().map_err(|_| UNREADABLE)? {
+            return Ok(());
+        }
+        let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
+        // What is in the sync folder now was made or fetched since: it is no staged copy.
+        let has_copies = waiting.files.iter().flat_map(|file| &file.writes).any(|write| {
+            write.state == WriteState::Copied
+                && write.payload_path.as_deref().is_some_and(|copy| self.is_a_staged_copy(copy, sync_root))
+        });
+        if !has_copies {
+            return Ok(());
+        }
+        if self.a_word_waits() {
+            return Err("changes kept earlier are not shown yet");
+        }
+        let another = !matches!(db.owner(), Ok(Some(owner)) if same_account(&owner, session) == Some(true));
+        let keeping = self
+            .keep_what_waits(db, sync_root, &aside.sealed_folder(), true, another, &[])
+            .map_err(|nothing| nothing.why)?;
+        if self.note_for_the_person(&keeping.kept).is_err() {
+            keeping.undo();
+            return Err("the settings stay");
+        }
+        // Without the mark a copy that cannot be removed now is kept once more at the next start.
+        if db.note_changes_kept_aside().is_err() {
+            tracing::warn!("a database moved aside could not be marked");
+        }
+        self.drop_kept_staged_copies(&keeping);
+        self.tell_kept(keeping.kept);
+        Ok(())
+    }
+
+    /// The staged copies `db` names that are still there and that `live` does not name.
+    fn its_copies(&self, db: &StateDb, live: &StateDb, sync_root: &Path) -> Result<Vec<PathBuf>, &'static str> {
+        let used = moved_aside::copies_of(live).map_err(|_| UNREADABLE)?;
+        let names = db.staged_copy_names().map_err(|_| UNREADABLE)?;
+        let copies = names.into_iter().map(PathBuf::from).filter(|copy| {
+            copy.file_name().is_some_and(|name| !used.contains(name))
+                && copy.symlink_metadata().is_ok_and(|metadata| metadata.is_file())
+                && self.is_a_staged_copy(copy, sync_root)
+        });
+        Ok(copies.collect())
+    }
+
+    /// Whether `copy` is a file of the app's own, outside the sync folder.
+    pub(super) fn is_a_staged_copy(&self, copy: &Path, sync_root: &Path) -> bool {
+        !copy.starts_with(sync_root) && crate::is_disposable_cache_path(self.identity, copy)
+    }
+
+    /// Whether what was kept earlier is still to be told: one keep is told at a time.
+    pub(super) fn a_word_waits(&self) -> bool {
+        matches!(self.lost_folder_word(), Some(LostFolderWord::Kept(_)))
+            || !DesktopConfig::load_for(self.identity).is_ok_and(|config| config.kept_unsent_untold.is_none())
+    }
+
+    /// `kept` in desktop.toml, before anything of it is removed: told also after a restart.
+    pub(super) fn note_for_the_person(&self, kept: &KeptFromLostFolder) -> Result<(), String> {
+        let folder = kept.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
+        let note = kept.to_note();
+        DesktopConfig::update_for(self.identity, |config| {
+            if folder.is_some() {
+                config.kept_unsent_folder = folder;
+            }
+            config.kept_unsent_untold = Some(note);
+            (true, ())
+        })
+    }
+
+    pub(super) fn tell_kept(&self, kept: KeptFromLostFolder) {
+        tracing::info!(
+            files = kept.files,
+            others = kept.others,
+            sealed = kept.sealed,
+            damaged = kept.damaged,
+            "unsent changes were kept at the start"
+        );
+        self.set_lost_folder_word(Some(LostFolderWord::Kept(kept)));
     }
 }

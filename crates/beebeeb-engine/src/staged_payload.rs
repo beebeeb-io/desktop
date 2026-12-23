@@ -276,6 +276,9 @@ impl UnreferencedSweep {
 ///    rows read after it, unless nothing names it. Read the other way round, an accept that
 ///    journalled after the read and copied before the listing would lose its copy.
 ///
+/// Step 2 leaves the copies alone that a database moved aside still names, and every copy while one is there that cannot
+/// say what it named (`crate::moved_aside`).
+///
 /// A copy no row names is never the only copy of a save still to upload: it has a row from before it is made until its
 /// change is sent, or it was kept for the person. A copy whose op an older build's sign-out purged belongs to a save that
 /// sign-out already discarded.
@@ -313,6 +316,11 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
     sweep.unfinished = settled.gone;
     sweep.kept += settled.kept;
     sweep.failure = sweep.failure.or(settled.failure);
+    let state_dir = db.file_path().and_then(|file| file.parent().map(Path::to_path_buf));
+    let Some(named_aside) = state_dir.map_or(Some(Default::default()), |dir| crate::moved_aside::copies_named(&dir))
+    else {
+        return Ok(sweep);
+    };
     // 2. Files no row names. Every folder is listed before the rows are read: a copy is made only
     // after its journal row (`StagedPayload`), so a copy the listing saw is named by the rows read
     // after it unless nothing names it.
@@ -325,11 +333,8 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
     }
     #[cfg(any(test, feature = "test-support"))]
     run_between_listing_and_names();
-    let named: std::collections::HashSet<std::ffi::OsString> = db
-        .staged_copy_names()?
-        .iter()
-        .filter_map(|path| Path::new(path).file_name().map(std::ffi::OsStr::to_os_string))
-        .collect();
+    let mut named = crate::moved_aside::copies_of(db)?;
+    named.extend(named_aside);
     for (dir, names) in listings {
         for name in names.iter().filter(|name| !named.contains(*name)) {
             match dir.stat_entry(name) {

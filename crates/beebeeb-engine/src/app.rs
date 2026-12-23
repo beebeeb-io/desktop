@@ -62,6 +62,10 @@ mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
+// The previous account's staged copies a switch cannot ask about.
+mod copies_set_apart;
+// The databases that were moved aside, once their content is not needed any more.
+mod moved_aside_settle;
 pub use account_switch::SwitchRefused;
 // S14: files found in the sync folder of an install that never had an account's list.
 mod found_files;
@@ -973,8 +977,13 @@ impl<C: CredentialStores> Engine<C> {
             self.settle_older_backup_settings(&data, &identity)?;
             // Staged copies that hold nothing of their own keep no other account out.
             self.settle_unfinished_copies(&data.db);
+            if account_switch::discard_offered_on_this_os() && !port.items_are_in_system_storage() {
+                self.set_copies_apart(&data.db, &identity, &sync_root);
+            }
             // Another account's data goes first.
+            let owned = matches!(data.db.owner(), Ok(Some(_)));
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
+            let thrown_away = owned && matches!(data.db.owner(), Ok(None));
             // S14: files found in the folder of a new install are asked about before anything is recorded.
             self.refuse_found_files(&data, &identity, &sync_root, port)?;
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {
@@ -985,6 +994,7 @@ impl<C: CredentialStores> Engine<C> {
                 self.proof_owed_on(refused, &sync_root)
             })?;
             crate::app::bindings::backup_folders::retag_at_start(self.identity, &identity); // P3-5: re-tag to the id.
+            self.settle_moved_aside(&data.db, &identity, &sync_root, thrown_away);
             self.settle_an_interrupted_keep(data, &sync_root, &slot);
             // (8) The folder exists.
             crate::config::ensure_directory(&sync_root).map_err(|_| SyncStartRefused::Other)?;

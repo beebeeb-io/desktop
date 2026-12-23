@@ -231,6 +231,37 @@ fn an_edit_that_never_reached_the_queue_is_kept_like_one_that_did() {
     });
 }
 
+/// The start that throws the first account's data away also removes its database that was moved aside, whatever check of
+/// the files on disk is still owed. One that is there while the first account's data stays is not looked at.
+#[test]
+fn the_first_accounts_database_moved_aside_goes_with_its_data() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let state_dir = pc.engine.config.state_dir.clone();
+        let aside = state_dir.join("state.db.lost-folder");
+        let db = StateDb::open(&aside).unwrap();
+        row(&db, IDS[0], "Notes of A.txt", false, 3);
+        db.set_owner(&owner()).unwrap();
+        drop(db);
+        crate::local_state::RebuiltCheck::owe(&state_dir).unwrap();
+        let staged = an_unsent_edit(&pc, b"typed by A");
+
+        let port = MacPort::new(false);
+        assert_eq!(
+            pc.engine.start_sync_with(pc.root(), &port),
+            Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+        );
+        assert!(aside.exists());
+
+        let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+        assert_eq!((done.kept, done.start), (1, STARTED));
+        assert!(!staged.exists());
+        assert!(!aside.exists());
+    });
+}
+
 /// The app ends, or the disk refuses, at the last step: the first account still owns its data, the copy that was made
 /// stays, and the same answer finishes it later.
 #[test]

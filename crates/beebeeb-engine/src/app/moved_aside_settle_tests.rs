@@ -1,0 +1,141 @@
+//! What a start does with a database that was moved aside, and with the staged copies an account switch cannot ask about.
+//! Every name is invented.
+
+use super::*;
+use crate::app::{KeptFromLostFolder, LostFolderWord};
+use crate::config::{CONFIG_DIR_OVERRIDE, DesktopConfig};
+use crate::local_state::RebuiltCheck;
+
+/// Where the app stages: a file name of this test's own.
+fn staged(pc: &Pc, name: &str, bytes: &[u8]) -> PathBuf {
+    let folder = crate::local_state::disposable_cache_roots(&TEST)
+        .into_iter()
+        .next()
+        .unwrap()
+        .join(format!("moved-aside-{}", std::process::id()))
+        .join(pc.temp.path().file_name().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The database of a lost folder, with one edit that was never sent and whose copy was not kept.
+fn a_database_moved_aside(pc: &Pc, copy: &Path) -> PathBuf {
+    let aside = pc.engine.config.state_dir.join("state.db.lost-folder");
+    let db = StateDb::open(&aside).unwrap();
+    row(&db, IDS[0], "Letter.txt", false, 3);
+    db.set_owner(&owner()).unwrap();
+    db.enqueue_operation(&PendingOperation {
+        payload_path: Some(copy.to_string_lossy().into_owned()),
+        base_version: Some(3),
+        ..queued("op-aside", OperationKind::UploadVersion, IDS[0], None)
+    })
+    .unwrap();
+    aside
+}
+
+fn with_settings(test: impl FnOnce()) {
+    let settings = tempfile::tempdir().unwrap();
+    CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), test);
+}
+
+fn kept(pc: &Pc) -> KeptFromLostFolder {
+    match pc.engine.lost_folder_word() {
+        Some(LostFolderWord::Kept(kept)) => kept,
+        other => panic!("something was kept: {other:?}"),
+    }
+}
+
+#[test]
+fn what_a_database_moved_aside_had_to_send_is_kept_and_told_once_before_it_goes() {
+    with_settings(|| {
+        let pc = Pc::new();
+        pc.sign_in(&owner());
+        let copy = staged(&pc, "copy", b"typed, never sent");
+        let aside = a_database_moved_aside(&pc, &copy);
+        RebuiltCheck::owe(&pc.engine.config.state_dir).unwrap();
+
+        let _ = pc.start();
+        let told = kept(&pc);
+        assert_eq!((told.files, told.others, told.of_another_account), (1, 0, false));
+        let folder = told.folder.unwrap();
+        assert_eq!(std::fs::read(folder.join("Letter.txt")).unwrap(), b"typed, never sent");
+        assert!(!copy.exists());
+        assert!(aside.exists(), "the check of the files on disk is still owed");
+        let note = DesktopConfig::load_for(&TEST).unwrap().kept_unsent_untold;
+        assert_eq!(note.map(|note| note.files), Some(1), "told also after a restart");
+
+        pc.engine.forget_lost_folder_word();
+        RebuiltCheck::finish(&pc.engine.config.state_dir).unwrap();
+        let _ = pc.start();
+        assert!(!aside.exists());
+        assert_eq!(pc.engine.lost_folder_word(), None, "told once");
+        let files = listing(folder.parent().unwrap());
+        assert_eq!(files.iter().filter(|name| name.ends_with(".txt")).count(), 1, "kept once");
+    });
+}
+
+/// While what was kept earlier is still to be told, and while a sealed copy is beside it, a database stays.
+#[test]
+fn a_database_moved_aside_stays_while_something_needs_it() {
+    with_settings(|| {
+        let pc = Pc::new();
+        pc.sign_in(&owner());
+        let copy = staged(&pc, "copy", b"typed, never sent");
+        let aside = a_database_moved_aside(&pc, &copy);
+        let earlier = LostFolderWord::Kept(KeptFromLostFolder {
+            files: 2,
+            ..Default::default()
+        });
+        pc.engine.set_lost_folder_word(Some(earlier.clone()));
+        let _ = pc.start();
+        assert_eq!(pc.engine.lost_folder_word(), Some(earlier));
+        assert!(copy.exists() && aside.exists());
+
+        pc.engine.forget_lost_folder_word();
+        let sealed = pc.engine.config.state_dir.join("state.db.lost-folder.unsent");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(sealed.join("op.sealed"), b"BBSN").unwrap();
+        let _ = pc.start();
+        assert_eq!(kept(&pc).files, 1);
+        assert!(!copy.exists());
+        assert!(aside.exists());
+    });
+}
+
+/// The staged copies of the previous account nobody can be asked about by name: a save made in the app and a sealed
+/// document are kept and told; one with a file's name is left for the question.
+#[test]
+fn copies_without_a_name_or_sealed_are_set_apart() {
+    with_settings(|| {
+        let pc = Pc::new();
+        let db = pc.db();
+        db.set_owner(&owner()).unwrap();
+        let track = |copy: &Path, source: &str| {
+            db.track_staged_payload(&copy.to_string_lossy(), Some(source), false).unwrap();
+        };
+        let plain = staged(&pc, "11111111-plain", b"typed in the app");
+        track(&plain, "viewer-edit");
+        let sealed = staged(&pc, "22222222-sealed", b"BBSN\x01\x01 and more");
+        track(&sealed, "viewer-edit");
+        let named = staged(&pc, "33333333-named", b"typed in another app");
+        track(&named, &pc.root().join("Letter.txt").to_string_lossy());
+
+        pc.engine.set_copies_apart(&db, &owner(), &pc.root());
+        assert!(plain.exists() && sealed.exists(), "its own account's copies stay");
+
+        pc.engine.set_copies_apart(&db, &other(), &pc.root());
+        let told = kept(&pc);
+        assert_eq!((told.files, told.sealed, told.of_another_account), (1, 1, true));
+        let folder = told.folder.unwrap();
+        assert!(folder.starts_with(pc.temp.path()), "beside the sync folder");
+        assert_eq!(std::fs::read(folder.join("Unnamed 11111111")).unwrap(), b"typed in the app");
+        assert!(!plain.exists() && !sealed.exists());
+        assert!(named.exists());
+        let left: Vec<String> = db.unfinished_copies().unwrap().into_iter().map(|copy| copy.path).collect();
+        assert_eq!(left, [named.to_string_lossy().into_owned()]);
+        let apart = listing(&pc.engine.config.state_dir);
+        assert!(apart.iter().any(|name| name.ends_with("staged-copy-22222222-sealed.sealed")), "{apart:?}");
+    });
+}

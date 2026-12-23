@@ -91,7 +91,7 @@ pub fn unused_path(state_dir: &Path, why: Why) -> Result<PathBuf, String> {
             0 => state_dir.join(why.name()),
             n => state_dir.join(format!("{}-{n}", why.name())),
         })
-        .find(|path| ["", "-wal", "-shm"].iter().all(|suffix| !with_suffix(path, suffix).exists()))
+        .find(|path| ["", SIDES[0], SIDES[1]].iter().all(|suffix| !with_suffix(path, suffix).exists()))
         .ok_or_else(|| "no free name to move state.db to".to_string())
 }
 
@@ -105,7 +105,7 @@ pub fn move_state_db(state_dir: &Path, aside: &Path) -> Result<(), String> {
         tracing::warn!(%error, "state.db rebuilt: the check of the files on disk could not be asked for; they stay held");
     }
     let mut moved = Vec::new();
-    for suffix in ["-wal", "-shm", ""] {
+    for suffix in [SIDES[0], SIDES[1], ""] {
         let (from, to) = (with_suffix(&path, suffix), with_suffix(aside, suffix));
         match std::fs::rename(&from, &to) {
             Ok(()) => moved.push((from, to)),
@@ -172,20 +172,20 @@ pub fn copies_named(state_dir: &Path) -> Option<HashSet<OsString>> {
         if aside.why == Why::Corrupt {
             return None;
         }
-        names.extend(file_names(&StateDb::open(&aside.path).ok()?).ok()?);
+        names.extend(copies_of(&StateDb::open(&aside.path).ok()?).ok()?);
     }
     Some(names)
 }
 
-fn file_names(db: &StateDb) -> rusqlite::Result<HashSet<OsString>> {
+/// The file names of the staged copies `db` names.
+pub fn copies_of(db: &StateDb) -> rusqlite::Result<HashSet<OsString>> {
     let paths = db.staged_copy_names()?;
     Ok(paths.iter().filter_map(|path| Path::new(path).file_name().map(OsStr::to_os_string)).collect())
 }
 
-/// Whether a staging folder of `roots` holds a file `live` does not name: a corrupt database can be the one that named
+/// Whether a staging folder of `roots` holds a file that is not in `named`: a corrupt database can be the one that named
 /// it. A folder that cannot be read may hold one.
-pub fn has_loose_copies(live: &StateDb, roots: &[PathBuf]) -> bool {
-    let Ok(named) = file_names(live) else { return true };
+pub fn has_loose_copies(named: &HashSet<OsString>, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
         names_in(root).map_or(true, |names| {
             names.iter().any(|name| {
@@ -342,14 +342,14 @@ mod tests {
         let live = StateDb::open(dir.path().join("state.db")).unwrap();
         let root = dir.path().join("staging");
         let roots = [root.clone(), dir.path().join("not-there")];
-        assert!(!has_loose_copies(&live, &roots));
+        assert!(!has_loose_copies(&copies_of(&live).unwrap(), &roots));
         std::fs::create_dir_all(root.join("a-folder")).unwrap();
         write(&root.join(".hidden"), "the system's");
         write(&root.join("named"), "x");
         live.track_staged_payload(&root.join("named").to_string_lossy(), None, false)
             .unwrap();
-        assert!(!has_loose_copies(&live, &roots));
+        assert!(!has_loose_copies(&copies_of(&live).unwrap(), &roots));
         write(&root.join("loose"), "x");
-        assert!(has_loose_copies(&live, &roots));
+        assert!(has_loose_copies(&copies_of(&live).unwrap(), &roots));
     }
 }
