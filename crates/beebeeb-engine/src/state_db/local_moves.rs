@@ -628,7 +628,8 @@ pub(super) enum PastSave {
 /// - A save of a file that was still being written (`settling.rs`) has bytes the new name must not stand for: the name
 ///   waits for it, and only the folder is sent.
 ///
-/// `folder_goes`: the folder the move left is about to go to the Trash.
+/// `folder_goes`: the folder the move left is about to go to the Trash. Then a new file's first upload that is not on its
+/// way for another reason counts too.
 pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation, folder_goes: bool) -> Result<PastSave> {
     let metadata: serde_json::Value = op
         .metadata_json
@@ -639,7 +640,8 @@ pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation, f
         return Ok(PastSave::Waits);
     };
     let moves = op.kind == OperationKind::MoveFile;
-    let Some(save) = refused_save_conn(conn, file_id)? else {
+    let save = if folder_goes { resting_first_upload_conn(conn, file_id)? } else { refused_save_conn(conn, file_id)? };
+    let Some(save) = save else {
         return Ok(PastSave::Waits);
     };
     // A save before it moved the file too: that move goes first.
@@ -759,6 +761,37 @@ fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedS
         })
         .optional()?;
     Ok(first.and_then(|(refused, save)| refused.then_some(save)))
+}
+
+/// The first upload of the new file `file_id` when it is not on its way: the account refused it, it stopped, it is paused,
+/// or it was tried and waits for the next try. Not while a save of the file is being sent, nor when the server may have
+/// the whole file already.
+fn resting_first_upload_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedSave>> {
+    if let Some(refused) = refused_save_conn(conn, file_id)?.filter(|save| save.create) {
+        return Ok(Some(refused));
+    }
+    conn.prepare_cached(&format!(
+        "SELECT o.op_id FROM operation_queue AS o
+          WHERE o.file_id = ?1 AND o.kind != 'create_folder' AND {CREATE_OP_SQL} AND o.origin != 'backup'
+            AND (o.attempts > 0 OR o.paused_reason IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM operation_queue AS sent
+                             WHERE sent.file_id = o.file_id AND sent.kind IN ('upload_version', 'upload_file')
+                               AND sent.claim_id IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM upload_resume AS r
+                             WHERE r.op_id = o.op_id
+                               AND (r.completed_version IS NOT NULL
+                                    OR (r.acked_chunks >= r.chunk_count
+                                        AND o.attempts < o.max_attempts AND o.paused_reason IS NULL)))
+          LIMIT 1"
+    ))?
+    .query_row(params![file_id], |row| {
+        Ok(RefusedSave {
+            op_id: row.get(0)?,
+            create: true,
+            settling: false,
+        })
+    })
+    .optional()
 }
 
 /// Whether a rename or move of `file_id` made here before `place` is still to be sent; `moves_only`: a move.
@@ -1121,7 +1154,8 @@ impl MoveOut {
 /// - A move into a folder that is never made goes back, or to the top level.
 /// - A move carried by a save the account refused is sent by itself. So is that of a save that `stopped`; the save stays
 ///   as it is, with its contents and what is said about it.
-/// - A move of a new file there is no room for is no change for the server: the first upload goes where the file is.
+/// - A move of a new file whose first upload is not on its way is no change for the server: that upload goes where the
+///   file is, and stays stopped when it was.
 pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, stopped: bool, now: i64) -> Result<MoveOut> {
     let found: Option<(bool, bool)> = conn
         .query_row(
@@ -1259,10 +1293,10 @@ fn send_move_of_stopped_save_conn(
     Ok(MoveOut::Changed)
 }
 
-/// [`unblock_move_out_conn`] for the move `op` of a file whose first upload the account refused: that upload names the
+/// [`unblock_move_out_conn`] for the move `op` of a file whose first upload is not on its way: that upload names the
 /// folder whose trash waits, and nothing would ever send the move.
 fn unblock_move_of_new_file_conn(conn: &Connection, op: &PendingOperation, file_id: &str, now: i64) -> Result<bool> {
-    let Some(create) = refused_save_conn(conn, file_id)?.filter(|save| save.create) else {
+    let Some(create) = resting_first_upload_conn(conn, file_id)? else {
         return Ok(false);
     };
     // Both folders are in the Trash. A Mac takes the file to the top level, as it does with a move the server refuses;
@@ -1521,6 +1555,36 @@ mod tests {
         assert_eq!(create.parent_id.as_deref(), Some("b"));
         assert_eq!(create.target_path.as_deref(), Some("B/x.txt"));
         assert!(!waits(&db, "trash"));
+    }
+
+    /// The first upload stopped, or waits for the next try for a reason that is not the account's: the delete of the old
+    /// folder does not wait for it. It is for the new folder, and what is said about it stays.
+    #[test]
+    fn a_new_file_whose_first_upload_rests_does_not_hold_the_trash_of_the_folder_it_left() {
+        for attempts in [1, 25] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = StateDb::open(dir.path().join("state.db")).unwrap();
+            new_file_moved_out_of_a_deleted_folder(&db, "refused");
+            db.record_operation_attempt("create", attempts, 0, Some("refused")).unwrap();
+            assert!(waits(&db, "trash"), "the create is set right first");
+            assert!(db.get_operation("move").unwrap().is_none(), "the server has nothing to move");
+            let create = db.get_operation("create").unwrap().unwrap();
+            assert_eq!(create.parent_id.as_deref(), Some("b"));
+            assert_eq!((create.attempts, create.last_error.as_deref()), (attempts, Some("refused")));
+            assert!(!waits(&db, "trash"));
+        }
+    }
+
+    /// The same upload while it is being sent: the delete waits.
+    #[test]
+    fn a_first_upload_that_is_being_sent_keeps_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, "refused");
+        assert!(matches!(db.claim_operation("create", 5).unwrap(), ClaimOutcome::Claimed(_)));
+        assert!(waits(&db, "trash"));
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
+        assert!(db.get_operation("move").unwrap().is_some());
     }
 
     /// The same without the delete asking: the move, in its turn, does it.
