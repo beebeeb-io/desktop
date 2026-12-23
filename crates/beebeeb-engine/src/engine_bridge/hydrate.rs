@@ -955,7 +955,8 @@ impl EngineBridge {
     /// under `C` while a rename by an old client seals the name under the
     /// derived string key, so the chunk-format pin must come from the name key
     /// (A9c). `meta` is the served metadata the download reads: a shared item whose name in it opens under this
-    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's.
+    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's. An
+    /// own name that names no version can be a rename alone: the content is then read with the key that opens it.
     pub(super) async fn file_keys_for_download(
         &self,
         file_id: &str,
@@ -969,18 +970,56 @@ impl EngineBridge {
         let shared = self
             .db
             .get_file_contract_state(file_id)?
-            .is_some_and(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
-        let own = meta["name_encrypted"]
-            .as_str()
-            .filter(|_| shared)
-            .and_then(|served| own_key_of_shared_name(self.api.master_key(), file_id, served));
+            .filter(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
+        let own = shared.zip(meta["name_encrypted"].as_str()).and_then(|(contract, served)| {
+            own_key_of_shared_name(self.api.master_key(), file_id, served).map(|own| (contract, own))
+        });
         let key = match own {
-            Some((key, _)) => key,
+            Some((contract, (own, opened))) => {
+                if opened.version.is_none()
+                    && let Some(from_share) = self.share_key_of_content(file_id, &contract, meta, &own, &opened).await?
+                {
+                    return Ok((from_share, own));
+                }
+                own
+            }
             None => self.file_key_for_download(file_id).await?,
         };
         // `FileKey` is not `Copy`; the content key keeps this instance.
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
         Ok((key, name_key))
+    }
+
+    /// The key of the share when that, and not `own`, opens the content `meta` names: the name alone is this account's
+    /// own. `None`: `own` is for the content as well, as far as can be told. A request that failed is an error.
+    async fn share_key_of_content(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+        meta: &serde_json::Value,
+        own: &beebeeb_core::kdf::FileKey,
+        opened: &beebeeb_core::encrypt::NameMetadata,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let Some(pin) = crate::download_pin::PinnedVersion::from_metadata(meta)? else {
+            return Ok(None);
+        };
+        if super::shared_roots::content_known_to_open(&pin.object_version_id, &[own]) == Some(Some(0)) {
+            return Ok(None);
+        }
+        let from_share = match self.shared_item_key(file_id, contract).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let error = land_error_to_anyhow(error);
+                if super::shared_roots::is_no_answer_about_keys(&error) {
+                    return Err(error.into());
+                }
+                return Ok(None);
+            }
+        };
+        let record = crate::content_record::ContentRecord::of(opened);
+        let opens = self.content_opens_with(file_id, &pin, record, &[&from_share, own]).await?;
+        Ok((opens == Some(0)).then_some(from_share))
     }
 
     pub(super) async fn file_key_for_download(&self, file_id: &str) -> Result<beebeeb_core::kdf::FileKey, EngineError> {
