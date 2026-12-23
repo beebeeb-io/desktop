@@ -969,6 +969,15 @@ impl StateDb {
             params![FINDER_ACCEPTS_CLOSED_KEY],
         )?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // 0.9.4: the request of a trash that was being sent may have reached the server, its answer never written: it
+        // counts as tried, so an undo does not take it for one that was never sent (`trash_fold.rs`).
+        if !cfg!(target_os = "macos") {
+            tx.execute(
+                "UPDATE operation_queue SET attempts = MAX(attempts, 1), last_error = NULLIF(last_error, ?1)
+                  WHERE claim_id IS NOT NULL AND kind = 'trash_file'",
+                params![NO_CONNECTION],
+            )?;
+        }
         let claims_cleared = tx.execute(
             "UPDATE operation_queue SET claim_id = NULL, claimed_at = NULL WHERE claim_id IS NOT NULL",
             [],
