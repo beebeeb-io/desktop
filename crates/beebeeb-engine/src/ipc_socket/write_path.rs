@@ -155,7 +155,8 @@ pub(super) fn refresh_cached_write(
         return None;
     }
     let mut fresh = file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE);
-    if fresh.filename != item.filename {
+    // Moved since: the same request again (into the folder, out of it, and into it once more) is a new move.
+    if fresh.filename != item.filename || fresh.parent_identifier != item.parent_identifier {
         return None;
     }
     if presented {
@@ -200,6 +201,41 @@ pub(super) async fn dedup_write(
             },
         )
         .await
+}
+
+/// A modify names the item's name and parent as the system last knew them, also when the person changed neither. What
+/// was not changed is taken from the row instead: another device can have renamed or moved the item since, and a tag or
+/// a save must not undo that. `None`: the extension did not say, and the request is taken as it is.
+pub(super) fn keep_unchanged_place(
+    db: &crate::state_db::StateDb,
+    target: &mut crate::engine_bridge::FinderWriteTarget,
+    name_changed: Option<bool>,
+    parent_changed: Option<bool>,
+) {
+    if name_changed != Some(false) && parent_changed != Some(false) {
+        return;
+    }
+    let Some(id) = target.file_id.as_deref() else {
+        return;
+    };
+    let row = match db.get_file(id) {
+        Ok(None) => db
+            .resolve_alias(id)
+            .ok()
+            .flatten()
+            .and_then(|server_id| db.get_file(&server_id).ok().flatten()),
+        row => row.ok().flatten(),
+    };
+    // An item in the Trash is shown somewhere else than where its row is.
+    let Some(row) = row.filter(|row| row.status != crate::state_db::FileStatus::Trashing) else {
+        return;
+    };
+    if name_changed == Some(false) && super::payloads::has_file_name(&row.path) {
+        target.filename = super::payloads::filename_from_path(&row.path);
+    }
+    if parent_changed == Some(false) {
+        target.parent_id = row.parent_id;
+    }
 }
 
 pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentId> {

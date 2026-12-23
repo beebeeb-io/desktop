@@ -535,3 +535,54 @@ fn review_p3_1_an_accept_that_moves_a_row_records_the_vacated_parent() {
         Some(PRIVATE)
     );
 }
+
+/// Where the folder was is not known, but every foreign item in it already has the owner's own key, confirmed: nothing
+/// is left behind, and the move goes on.
+#[test]
+fn a_move_from_an_unknown_place_is_allowed_when_every_foreign_item_has_an_own_key() {
+    let (fixture, _seen) = world(false);
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bridge(temp.path(), &fixture);
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), None)).expect("adopted");
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, None, None)).expect("allowed on the confirmed keys");
+}
+
+/// A shared folder moves with what is in it: its custody key goes along, so its foreign items need no key of their own.
+#[test]
+fn a_shared_folder_inside_the_move_keeps_the_custody_of_its_items() {
+    let (fixture, seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    run(bridge.adopt_foreign_subtree(ROOT, None, Some(PRIVATE))).expect("the shared folder itself moves");
+    assert_eq!(count(&seen, "/api/v1/files/"), 0, "nothing to ask: {seen:?}");
+}
+
+/// The refusal has its own type, so the queue puts the item back at the first attempt.
+#[test]
+fn the_adoption_refusal_is_told_by_type() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    let error = run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), Some(PRIVATE))).expect_err("refused");
+    assert!(error.downcast_ref::<crate::owner_keys::MoveNeedsAdoption>().is_some(), "{error}");
+}
+
+/// An own item that comes into a shared folder is the person's alone to open, and that is said; a move inside the same
+/// shared folder, out of it, or of somebody else's item says nothing.
+#[test]
+fn a_move_into_a_shared_folder_says_only_you_can_open_it() {
+    const OWN: &str = "40000000-0000-4000-8000-0000000000c8";
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    seed(&bridge, OWN, ItemKind::File, Some(PRIVATE));
+    let notice = |id, from, to| bridge.owner_only_move_notice(id, from, to);
+    let said = Some(crate::owner_keys::OWNER_ONLY_NOTICE);
+    assert_eq!(notice(OWN, Some(PRIVATE), Some(ROOT)), said);
+    assert_eq!(notice(OWN, None, Some(OWNER_FOLDER)), said);
+    assert_eq!(notice(OWN, Some(ROOT_TWO), Some(ROOT)), said);
+    assert_eq!(notice(OWN, Some(ROOT), Some(OWNER_FOLDER)), None);
+    assert_eq!(notice(OWN, Some(ROOT), Some(PRIVATE)), None);
+    assert_eq!(notice(OWN, Some(ROOT), None), None);
+    assert_eq!(notice(GUEST, Some(PRIVATE), Some(ROOT)), None);
+}

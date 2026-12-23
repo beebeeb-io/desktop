@@ -543,15 +543,16 @@ impl StateDb {
         // Task 2204 S0.2: a Windows rename (`handle_rename`) re-keyed this file's row while the
         // op was queued, so the row's path and parent are where the file is now and the op's are
         // its queue-time ones. Read before the rekey loop moves the file's ops to the server id.
-        let renamed_since: bool = input.write_id.is_none()
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operation_queue
-                   WHERE file_id IN (?1, ?2) AND op_id != ?3
-                     AND kind IN ('rename_file', 'move_file')
-                     AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1)",
-                params![local.as_str(), server.as_str(), input.op_id],
-                |r| r.get(0),
-            )?;
+        // The same for a File Provider save: its item was moved or renamed in Finder or in the Files window after the
+        // accept, which gave the row its new place.
+        let renamed_since: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE file_id IN (?1, ?2) AND op_id != ?3
+                 AND kind IN ('rename_file', 'move_file')
+                 AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1)",
+            params![local.as_str(), server.as_str(), input.op_id],
+            |r| r.get(0),
+        )?;
         // The row and contract. The row's status, size and mtime are settled below, after
         // the chain step, because that step can park a later write (spec §9.1–§9.2).
         let existing_row = get_file_conn(&tx, local.as_str())?;
@@ -951,6 +952,13 @@ impl StateDb {
             .query_row(params![file_id], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();
+        // A refused one of the same kind, put back before (`put_back_refused_rename`): this is what the person wants now.
+        tx.execute(
+            "DELETE FROM operation_queue
+             WHERE file_id = ?1 AND kind = ?2 AND claim_id IS NULL AND attempts >= max_attempts
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.put_back') END = 1",
+            params![file_id, op.kind.as_str()],
+        )?;
         insert_operation_conn(&tx, op)?;
         move_row_with_entry_conn(&tx, file_id, old_path, new_path, new_parent_id)?;
         super::new_in_share::new_item_follows_its_row_conn(&tx, file_id, op.created_at)?;
@@ -972,108 +980,6 @@ impl StateDb {
         record_file_change_conn(&tx, file_id, kind, left)?;
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
-    }
-    /// Fix-all 2, item 17: the server refused the Files window's rename or move for good, or it was given up. The row
-    /// (and a folder's descendants, by path prefix, each in the form it is stored in) goes back where `op` found it
-    /// (`vacated_path`, `vacated_parent_id`), the change is logged for the working set, and the op stops holding the
-    /// row against the server's rows (`local_rename` off). The op itself stays in the queue, paused or out of attempts,
-    /// for the words the window already has for a change that was not sent. The row goes back only while it is still
-    /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
-    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
-    /// `true`: the row was put back. On Windows the entry then has a line, and is moved back to its row's place.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test, feature = "test-support")),
-        allow(dead_code)
-    )]
-    pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
-        let Some(file_id) = op.file_id.as_deref() else {
-            return Ok(false);
-        };
-        let Some(metadata) = op
-            .metadata_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        else {
-            return Ok(false);
-        };
-        if metadata["local_rename"] != serde_json::Value::Bool(true) {
-            return Ok(false);
-        }
-        let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // The op no longer holds the row: whatever the server says next about the item is read as any row.
-        tx.execute(
-            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
-             WHERE op_id = ?1 AND json_valid(metadata_json)",
-            params![op.op_id],
-        )?;
-        let vacated_parent = metadata["vacated_parent_id"].as_str();
-        let row: Option<(String, Option<String>)> = tx
-            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
-            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (Some(vacated_path), Some((current_path, current_parent))) = (metadata["vacated_path"].as_str(), row)
-        else {
-            tx.commit()?;
-            return Ok(false);
-        };
-        let leaf = current_path.trim_matches('/').rsplit('/').next().unwrap_or_default();
-        if current_parent != op.parent_id || op.target_path.as_deref() != Some(leaf) {
-            tx.commit()?;
-            return Ok(false);
-        }
-        tx.execute(
-            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
-            params![file_id, vacated_path, vacated_parent],
-        )?;
-        // Descendants take the old leading part back, as `enqueue_app_rename` gave them the new one: on the trimmed path,
-        // each row rebuilt in its own stored form.
-        let (current_trim, vacated_trim) = (current_path.trim_matches('/'), vacated_path.trim_matches('/'));
-        tx.execute(
-            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
-                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
-             WHERE file_id IN (WITH RECURSIVE d(id) AS (
-                      SELECT file_id FROM files WHERE parent_id = ?1
-                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
-                  SELECT id FROM d)
-               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
-            params![file_id, current_trim, vacated_trim],
-        )?;
-        // And so do the places waiting renames in the folder left in the account, as `enqueue_local_rename` gave them the
-        // new name. Not where entries are on disk: the folder's still has that name until the mover was there.
-        if super::files::RENAME_HOLDS_THE_NAME_ONLY {
-            tx.execute(
-                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
-                     ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
-                 WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
-                   AND EXISTS (SELECT 1 FROM files WHERE file_id = ?4 AND item_kind = 'folder')
-                   AND CASE WHEN json_valid(metadata_json)
-                            THEN json_extract(metadata_json, '$.local_rename') = 1
-                                 AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
-                                     = ?1 || '/' END",
-                params![current_trim, vacated_trim, op.op_id, file_id],
-            )?;
-        }
-        let kind = if current_parent.as_deref() == vacated_parent {
-            FpChangeKind::Modified
-        } else {
-            FpChangeKind::Reparented
-        };
-        record_file_change_conn(&tx, file_id, kind, current_parent)?;
-        tx.commit()?;
-        Ok(true)
-    }
-    /// mac-276: a create (folder, file or upload) for `file_id`, or for `parent_id` the item sits in, is still queued, so
-    /// the server may not know the item yet: a 404 for its rename is "not yet", not a refusal.
-    pub fn has_queued_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_queue
-               WHERE kind IN ('create_folder', 'upload_file')
-                 AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
-            params![file_id, parent_id],
-            |r| r.get::<_, bool>(0),
-        )
     }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.

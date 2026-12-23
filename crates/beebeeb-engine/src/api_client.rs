@@ -60,8 +60,9 @@ mod types;
 use types::*;
 pub use types::{
     AccountRefused, CreatedSession, DesktopUploadInitRequest, DesktopUploadInitResponse, HeartbeatBody, InitConflict,
-    InitConflictClass, ListFilesScope, MAX_SEARCH_SHARD_BLOB_BYTES, ParentChange, ParentTrashed, ProtectedFolderRefused,
-    RegisteredDevice, SearchShardRef, SharedWriteUnsupported, SyncOp, SyncOps, SyncSnapshot, UploadChunkResponse, UploadRefusalCode,
+    InitConflictClass, ListFilesScope, MAX_SEARCH_SHARD_BLOB_BYTES, MoveConflict, MoveConflictRefused, ParentChange,
+    ParentTrashed, ProtectedFolderRefused, RegisteredDevice, SearchShardRef, SharedWriteUnsupported, SyncOp, SyncOps,
+    SyncSnapshot, UploadChunkResponse, UploadRefusalCode,
     UploadRefused, classify_init_conflict,
 };
 /// Tests only: the engine's tests provoke and pin the server's two 409 init messages by name.

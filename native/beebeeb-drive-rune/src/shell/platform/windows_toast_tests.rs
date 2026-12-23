@@ -28,6 +28,7 @@ fn notices() -> Vec<Notice> {
             message: "C:\\Users\\anna\\Documents\\Private\\tax-return-2025.pdf was not deleted".into(),
         },
         Notice::ServiceFolderRefused,
+        Notice::MovedOwnerOnly,
     ]
 }
 
@@ -51,6 +52,7 @@ fn toast_honours_the_switch() {
     no_sync.sync_finished = false;
     assert!(!wanted(kind_of(&Notice::SyncComplete), &no_sync));
     assert!(wanted(kind_of(&Notice::ServiceFolderRefused), &no_sync));
+    assert!(wanted(kind_of(&Notice::MovedOwnerOnly), &no_sync));
     let mut no_decision = all(true);
     no_decision.needs_decision = false;
     assert!(!wanted(Kind::NeedsDecision, &no_decision));

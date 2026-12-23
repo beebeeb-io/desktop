@@ -92,4 +92,21 @@ func runProtectedItemChecks() {
         try expect(FileProviderItem(model: ordinary).decorations == nil, "an ordinary item has no badge")
         try expect(FileProviderItem(model: ordinary).capabilities.contains(.allowsWriting), "and is writable")
     }
+
+    check("write request: QueueFinderModify says whether the name and the parent were changed") {
+        for (fields, name, parent) in [
+            (NSFileProviderItemFields.parentItemIdentifier, false, true),
+            (NSFileProviderItemFields.filename, true, false),
+            ([.filename, .parentItemIdentifier], true, true),
+            ([.contents, .tagData], false, false),
+        ] {
+            let request = IPCWriteRequest.modify(
+                itemIdentifier: "a", parentIdentifier: "b", filename: "c", kind: "file", contentsPath: nil, contentType: nil,
+                baseVersionIdentifier: nil, changedFields: UInt64(fields.rawValue), contents: nil
+            )
+            let payload = try requestPayload(request, "QueueFinderModify")
+            try expect(payload["name_changed"] as? Bool == name, "name_changed for \(fields.rawValue)")
+            try expect(payload["parent_changed"] as? Bool == parent, "parent_changed for \(fields.rawValue)")
+        }
+    }
 }

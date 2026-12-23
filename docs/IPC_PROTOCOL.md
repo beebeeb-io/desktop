@@ -860,7 +860,18 @@ error. No error message ever contains raw reply bytes.
 | `template_identifier` | string, optional | the template's `itemIdentifier`, the item the deletion was for; sent only when `deletion_conflicted` is true |
 | `template_content_version` | string, optional | the template's `itemVersion.contentVersion`, decoded as a modify's base is; sent only when `deletion_conflicted` is true |
 
-All three are `#[serde(default)]`: an older daemon ignores them and keeps the
+`QueueFinderModify` also says what the person changed:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name_changed` | bool, optional | `changedFields` has the filename; `false`: the app keeps the name it has, `filename` is only what the system last knew |
+| `parent_changed` | bool, optional | the same for the parent and `parent_id` |
+
+A rename or move without contents gives the item its new place in the app's list in the same transaction that queues
+the change, so the reply names it. When the item cannot go there (the folder is gone, in the Trash, or inside the item
+itself) nothing is queued and the reply names the place the item has; the system puts it back there.
+
+All of these are `#[serde(default)]`: an older daemon ignores them and keeps the
 ordinary create. An older extension never sends them, and the new daemon then
 treats the request as an ordinary create.
 

@@ -443,7 +443,7 @@ impl StateDb {
                 params![op_id],
                 |row| row.get(0),
             )?;
-            if earlier {
+            if earlier || (op.kind == OperationKind::UploadVersion && save_move_waits_conn(&tx, op_id)?) {
                 return Ok(ClaimOutcome::Wait);
             }
         }
@@ -465,8 +465,10 @@ impl StateDb {
         // Task 2204 S0 (review-155 R1, P2): a Windows rename waits for the file's earlier
         // sync-folder uploads that can still run, so their queue-time name lands first and the
         // rename lands last; a trash of the file waits for its earlier Windows rename the same way.
-        // 0.9.4 (not on a Mac): it waits for an earlier rename or move of the item, and for the create of a folder, too:
+        // It waits for an earlier rename or move of the item too (0.9.4: and, not on a Mac, for the create of a folder):
         // one that failed and is tried again must not put its older name over the newest.
+        // A File Provider's save (it has a write id) is waited for as well: a file moved in Finder while it uploads
+        // reaches its new folder last.
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
         // delete may be what makes room.
         if matches!(
@@ -482,21 +484,24 @@ impl StateDb {
                         JOIN operation_queue AS earlier
                           ON earlier.file_id = this.file_id AND earlier.op_id != this.op_id
                         WHERE this.op_id = ?1
-                          AND this.write_id IS NULL AND earlier.write_id IS NULL
-                          AND earlier.attempts < earlier.max_attempts AND earlier.paused_reason IS NULL
+                          AND this.write_id IS NULL
+                          AND earlier.attempts < earlier.max_attempts
                           AND ({EARLIER_IN_QUEUE_SQL})
                           AND ((this.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(this.metadata_json)
                                     THEN json_extract(this.metadata_json, '$.local_rename') END = 1
-                                AND (earlier.kind IN ('upload_version', 'upload_file')
-                                     OR (?2 AND earlier.kind IN ('create_folder', 'rename_file', 'move_file'))))
-                            OR (this.kind = 'trash_file'
+                                AND ((earlier.paused_reason IS NULL
+                                      AND (earlier.kind IN ('upload_version', 'upload_file')
+                                           OR (?2 AND earlier.kind = 'create_folder')))
+                                     OR (earlier.kind IN ('rename_file', 'move_file')
+                                         AND (earlier.paused_reason IS NULL OR earlier.paused_reason = 'auth'))))
+                            OR (this.kind = 'trash_file' AND earlier.paused_reason IS NULL
                                 AND earlier.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(earlier.metadata_json)
                                     THEN json_extract(earlier.metadata_json, '$.local_rename') END = 1
                                 AND NOT EXISTS (
                                     SELECT 1 FROM operation_queue AS refused
-                                    WHERE refused.file_id = this.file_id AND refused.write_id IS NULL
+                                    WHERE refused.file_id = this.file_id
                                       AND refused.kind IN ('upload_version', 'upload_file')
                                       AND refused.{WAITS_FOR_THE_ACCOUNT_SQL} AND refused.claim_id IS NULL
                                       AND ({refused_before_it})))))"
