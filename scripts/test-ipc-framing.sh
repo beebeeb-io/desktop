@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-EXPECTED_TESTS=120
+EXPECTED_TESTS=121
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -109,9 +109,11 @@ xcrun swiftc \
   BeebeebFileProvider/ExtensionLog.swift \
   BeebeebFileProvider/ModifyFields.swift \
   BeebeebFileProvider/MayAlreadyExist.swift \
+  BeebeebFileProvider/ExcludedNames.swift \
   BeebeebFileProviderTests/AddedBySomeoneElseTests.swift \
   BeebeebFileProviderTests/ProtectedItemTests.swift \
   BeebeebFileProviderTests/MayAlreadyExistTests.swift \
+  BeebeebFileProviderTests/ExcludedNamesTests.swift \
   BeebeebFileProviderTests/FeatureChecks.swift \
   BeebeebFileProviderTests/main.swift
 
