@@ -427,7 +427,7 @@ impl Ui {
                 // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
                 self.later
                     .undo
-                    .extend(left.iter().filter(|item| item.1 != Left::ForGood).map(|item| item.0));
+                    .extend(left.iter().filter(|item| !matches!(item.1, Left::ForGood | Left::OwnersTrash)).map(|item| item.0));
                 self.say_left(What::Restore, &left);
             }
             Answered::Kept { id, keep, left } => match left {
@@ -476,7 +476,7 @@ impl Ui {
         let again: Vec<(PhotoId, Left)> = left
             .iter()
             .copied()
-            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood | Left::SomebodyElses))
+            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses))
             .collect();
         let Some(first) = again.first().or(left.first()) else {
             return;
@@ -629,6 +629,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
+            Left::OwnersTrash => ". It\u{2019}s in the owner\u{2019}s Trash, and only the owner can restore it.",
             Left::Failed | Left::InFlight | Left::ForGood | Left::SomebodyElses => "",
         };
         base + reason

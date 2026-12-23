@@ -457,6 +457,9 @@ pub enum SaveEnd {
     /// Stored on this PC; the upload is not done yet (it is sent as soon as Beebeeb can be reached). `base`: the
     /// version it was saved from (the one this save continued from, which the view's text is then based on).
     Queued { base: i64 },
+    /// Stored on this PC with the file, which is a new one in a folder somebody else shared: this version sends neither.
+    /// `base`: as for [`Self::Queued`].
+    OnlyHere { base: i64 },
     /// mac-254: stored on this PC for good (the sealed blob staged, the op queued) and on its way to Beebeeb in the
     /// background; the answer does not wait for the server. Its landing (or its refusal as stale) is told by the
     /// version the file is at, as an offline save's is. `base`: as for [`Self::Queued`].
@@ -854,12 +857,9 @@ impl<C: CredentialStores> Engine<C> {
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
         // A new item in a folder somebody else shared is not sent yet (`state_db/new_in_share.rs`): the save is stored
         // here with it, and there is no upload to wait for or to speak of.
-        if contract.current_version <= 0 && row.remote_updated_at <= 0 {
-            let parent = contract.parent_id.as_deref();
-            let place = state.with(|db| db.place_of_new(parent)).map_err(|_| EditRefused::NotSignedIn)?;
-            if matches!(place, Ok(crate::state_db::PlaceOfNew::Share(_))) {
-                return Ok(SaveEnd::Queued { base });
-            }
+        let only_here = state.with(|db| db.is_new_in_share(file_id)).map_err(|_| EditRefused::NotSignedIn)?;
+        if matches!(only_here, Ok(true)) {
+            return Ok(SaveEnd::OnlyHere { base });
         }
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op

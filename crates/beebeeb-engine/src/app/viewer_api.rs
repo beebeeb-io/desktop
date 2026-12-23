@@ -210,6 +210,8 @@ pub struct StagedSave {
     /// As far as this computer knows Beebeeb can be reached, so the upload goes on now. `false`: it waits for the
     /// connection.
     pub uploading: bool,
+    /// The file is a new one in a folder somebody else shared: this version does not send it, nor the save.
+    pub only_here: bool,
     /// The opening that read it carries the save on: its next save goes after it, and the version the save lands as
     /// is that opening's own ([`super::viewer_edit_api::EditFacts::own`]). `false`: read for no opening, or the save
     /// is held back (parked), and a save after it is refused until it is settled.

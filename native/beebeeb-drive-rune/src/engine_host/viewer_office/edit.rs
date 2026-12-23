@@ -260,6 +260,13 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
             },
             Some(base),
         ),
+        Ok(SaveEnd::OnlyHere { base }) => (
+            Settled::OnlyHere {
+                body: placeholder(),
+                version: u32::try_from(base).unwrap_or(0),
+            },
+            Some(base),
+        ),
         Ok(SaveEnd::Conflict { theirs, refused }) => (
             Settled::Conflict(Conflict {
                 from: String::new(),
@@ -568,6 +575,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let staged = self.office.shown.as_ref()?.staged?;
         Some(UnsentSave {
             uploading: staged.uploading,
+            only_here: staged.only_here,
         })
     }
 
@@ -694,7 +702,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 // Stored here only: the blob stays until the version is known to be in Beebeeb
                 // (`office_discard_when_landed`).
-                Settled::Queued { .. } | Settled::Uploading { .. } => {
+                Settled::Queued { .. } | Settled::Uploading { .. } | Settled::OnlyHere { .. } => {
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
@@ -910,14 +918,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let settled = self.take_settled(file_id)?;
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
-        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
+        let landed = matches!(
+            settled,
+            Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. } | Settled::OnlyHere { .. }
+        );
         let revision = self.office.work.revision.take();
         // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
         let copied = matches!(&settled, Settled::Saved { id, .. } if id != file_id);
         if let Some(saved) = revision.as_ref().filter(|_| !copied) {
             let answer = match settled {
                 Settled::Saved { .. } => SaveAnswer::Landed,
-                Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,
+                Settled::Queued { .. } | Settled::Uploading { .. } | Settled::OnlyHere { .. } => SaveAnswer::Queued,
                 _ => SaveAnswer::NotLanded,
             };
             if let Some(view) = self.office_view_mut(file_id) {
@@ -969,6 +980,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 body: Body::OfficeState(_),
                 version,
             } => Settled::Uploading {
+                body: view.body_now(),
+                version,
+            },
+            Settled::OnlyHere {
+                body: Body::OfficeState(_),
+                version,
+            } => Settled::OnlyHere {
                 body: view.body_now(),
                 version,
             },

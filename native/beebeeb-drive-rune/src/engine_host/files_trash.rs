@@ -225,7 +225,7 @@ impl<C: CredentialStores> TrashCalls<C> {
                     let left: HashSet<String> = answer
                         .items
                         .iter()
-                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach)))
+                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
                         .map(|item| item.id.clone())
                         .collect();
                     match &mut self.moved {
@@ -286,6 +286,7 @@ fn run<C: CredentialStores>(
                 _ => match engine.undo_trash_for(session, id) {
                     Ok(()) => Ok(()),
                     // Of this item alone: the ones after it are asked for.
+                    Err(NotPutBack::OwnersTrash) => return outcome(id, Some(ActionError::OwnersTrash)),
                     Err(NotPutBack::ForGood) => return outcome(id, Some(ActionError::OutOfReach)),
                     Err(NotPutBack::Call(kind)) => Err(NotTrashed::Call(kind)),
                 },

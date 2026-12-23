@@ -199,6 +199,8 @@ pub enum Left {
     InFlight,
     /// It was not done, and asking again changes nothing.
     ForGood,
+    /// Undo came too late: it is in the Trash of who shared it.
+    OwnersTrash,
     /// Somebody else shared it: only they can move or delete it.
     SomebodyElses,
 }

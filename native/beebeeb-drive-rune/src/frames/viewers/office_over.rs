@@ -297,6 +297,14 @@ impl Ui {
                 }
                 true
             }
+            Seen::OnlyHere => {
+                self.office.save = None;
+                self.office.over = None;
+                if let Some(edit) = self.office.edit.as_mut() {
+                    save::only_here(edit, &sent);
+                }
+                true
+            }
             Seen::Failed => {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {
@@ -333,6 +341,7 @@ impl Ui {
         if let Some(unsent) = self.source.unsent_save(&self.file.id) {
             edit.queued = Some(self.file.version);
             edit.uploading = unsent.uploading;
+            edit.only_here = unsent.only_here;
         }
         self.office.edit = Some(edit);
         self.office.recovery = self.source.recovery(&self.file.id);

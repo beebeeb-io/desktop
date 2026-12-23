@@ -98,6 +98,7 @@ impl State {
                     | ActionError::NameNotAllowed
                     | ActionError::PinLimit
                     | ActionError::OutOfReach
+                    | ActionError::OwnersTrash
                     | ActionError::SomebodyElses
             )
             && match action {

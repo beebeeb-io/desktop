@@ -172,6 +172,18 @@ impl Ui {
                 self.office_answer(Seen::Uploading);
                 self.toast = Some(crate::frames::office::edit::save::UPLOADING_TOAST.to_string());
             }
+            Settled::OnlyHere { body, version } => {
+                let file = OpenFile {
+                    body,
+                    version,
+                    ..self.file.clone()
+                };
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show_saved(file, true);
+                }
+                self.office_answer(Seen::OnlyHere);
+                self.toast = Some(crate::frames::office::edit::save::ONLY_HERE_TOAST.to_string());
+            }
             Settled::Opened { body, version } => {
                 let file = OpenFile {
                     body,

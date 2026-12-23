@@ -55,7 +55,7 @@ fn is_local(action: Action) -> bool {
 pub(super) fn says_most(reasons: impl Iterator<Item = ActionError>) -> Option<ActionError> {
     // Higher says more. A protected item has its own words (DW-1110); then what asking again cannot change, then
     // what the person can fix, then a plain failure. A reason not named here says least.
-    fn rank(why: ActionError) -> u8 {
+    fn rank(why: ActionError) -> i8 {
         match why {
             ActionError::Protected => 14,
             ActionError::SomebodyElses => 13,
@@ -71,8 +71,10 @@ pub(super) fn says_most(reasons: impl Iterator<Item = ActionError>) -> Option<Ac
             ActionError::NameTaken => 3,
             ActionError::Unavailable => 2,
             ActionError::Failed => 1,
+            // Below what Undo can still do for the others.
+            ActionError::OwnersTrash => 0,
             // NotAll is never the reason of one item; a reason added later says least until it is ranked here.
-            _ => 0,
+            _ => -1,
         }
     }
     reasons.max_by_key(|why| rank(*why))

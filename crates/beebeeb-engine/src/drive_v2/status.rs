@@ -196,6 +196,13 @@ fn leaf(path: &str) -> (String, String) {
 
 const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
 
+/// A new item in a folder somebody else shared ([`UnsentChange::new_in_share`]): nothing sends it, so nothing says so.
+const NEW_IN_SHARE: &str = concat!(
+    "This version can’t add files to a folder somebody else shared. The file is only on ",
+    device_word!(),
+    "."
+);
+
 /// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
 pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
 
@@ -225,6 +232,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         }
         "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",

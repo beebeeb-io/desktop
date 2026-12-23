@@ -18,6 +18,10 @@ pub const QUEUED_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!
 /// place to "saved as version N" when it lands). Not the offline words.
 pub const UPLOADING_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!(), ", uploading\u{2026}");
 
+/// The toast, and the status line, of a save in a new file that this version does not send (it is in a folder somebody
+/// else shared): it is on this PC, and nothing uploads it.
+pub const ONLY_HERE_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!(), " only");
+
 /// The status line says the same.
 pub const QUEUED_STATUS: &str = QUEUED_TOAST;
 
@@ -45,6 +49,8 @@ pub enum Seen {
     Queued,
     /// Kept on this PC and uploading now (online).
     Uploading,
+    /// Kept on this PC, and nothing sends it.
+    OnlyHere,
     Failed,
 }
 
@@ -60,6 +66,7 @@ pub fn landed(edit: &mut EditUi, sent: &Sent) {
     edit.saving = false;
     edit.queued = None;
     edit.uploading = false;
+    edit.only_here = false;
     edit.refusal_seen = false;
 }
 
@@ -75,10 +82,18 @@ pub fn uploading(edit: &mut EditUi, sent: &Sent) {
     edit.uploading = true;
 }
 
+/// The save of `sent` is kept on this PC and nothing sends it: the same as [`queued`], said as only here.
+pub fn only_here(edit: &mut EditUi, sent: &Sent) {
+    queued(edit, sent);
+    edit.only_here = true;
+}
+
 /// How the document is kept, as the status line says it after Encrypted (Word, sheet and deck alike).
 pub fn kept_words(edit: &EditUi, version: u32) -> String {
     if edit.unsaved() {
         "unsaved changes".to_string()
+    } else if edit.queued == Some(version) && edit.only_here {
+        ONLY_HERE_TOAST.to_string()
     } else if edit.queued == Some(version) && edit.uploading {
         UPLOADING_TOAST.to_string()
     } else if edit.queued == Some(version) {
@@ -116,6 +131,7 @@ pub fn keeping(ui: &Ui) -> Keeping {
         (Some(_), Some(Over::Conflict(_))) => Keeping::Conflict,
         (Some(edit), _) if edit.saving => Keeping::Saving,
         (Some(edit), _) if edit.unsaved() => Keeping::Unsaved,
+        (Some(edit), _) if edit.queued.is_some() && edit.only_here => Keeping::OnlyHere,
         (Some(edit), _) if edit.queued.is_some() && edit.uploading => Keeping::Uploading,
         (Some(edit), _) if edit.queued.is_some() => Keeping::Queued,
         _ => Keeping::Saved,

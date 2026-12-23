@@ -46,11 +46,32 @@ pub enum NotTrashed {
 /// Why an item was not put back from Trash ([`Engine::undo_trash_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotPutBack {
-    /// This account cannot put it back: it is in the Trash of who shared it, or in no Trash any more. Asking again
-    /// changes nothing.
+    /// Its delete was sent, and it is in the Trash of who shared it: only they can put it back.
+    OwnersTrash,
+    /// This account cannot put it back, and it is not known to be in its owner's Trash. Asking again changes nothing.
     ForGood,
     /// The call failed, by its kind.
     Call(AccountCallError),
+}
+
+/// The deletes of somebody else's items that wait or waited in the queue: the session of the press and when it was, by
+/// item. Kept beside the item's row, which goes soon after its delete is sent.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(super) struct SharedTrashes(std::sync::Mutex<std::collections::HashMap<String, (SessionGeneration, i64)>>);
+
+#[cfg(target_os = "windows")]
+impl SharedTrashes {
+    fn note(&self, session: SessionGeneration, id: &str, at: i64) {
+        let mut trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        trashes.retain(|_, (made_in, _)| *made_in == session);
+        trashes.insert(id.to_string(), (session, at));
+    }
+
+    fn since(&self, session: SessionGeneration, id: &str) -> Option<i64> {
+        let trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        trashes.get(id).filter(|(made_in, _)| *made_in == session).map(|(_, at)| *at)
+    }
 }
 
 /// How many items, never one of them: a listing holds decrypted names, and a `{:?}` must not print one.
@@ -137,7 +158,7 @@ impl<C: CredentialStores> Engine<C> {
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn restore_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), AccountCallError> {
         self.put_back(session, file_ids).map_err(|why| match why {
-            NotPutBack::ForGood => AccountCallError::ServerError,
+            NotPutBack::OwnersTrash | NotPutBack::ForGood => AccountCallError::ServerError,
             NotPutBack::Call(kind) => kind,
         })
     }
@@ -145,11 +166,15 @@ impl<C: CredentialStores> Engine<C> {
     /// WRITES: Undo of a move to Trash of `file_id` made in the app ([`Engine::trash_items_for`]), for the session of the
     /// press and no other. An own item is restored as [`Engine::restore_items_for`] does it. One in a folder somebody else
     /// shared goes to its owner's Trash, which this account cannot restore from: its delete is taken out of the queue
-    /// while it still waits there (Windows), and otherwise nothing is sent and the answer is [`NotPutBack::ForGood`].
+    /// while it still waits there (Windows). Otherwise nothing is sent, and the answer is [`NotPutBack::OwnersTrash`] when
+    /// the delete is known to have reached the server.
     ///
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn undo_trash_for(&self, session: SessionGeneration, file_id: &str) -> Result<(), NotPutBack> {
-        if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
+        let shared = matches!(self.whose_item(file_id), SealedFor::ItsOwner);
+        #[cfg(target_os = "windows")]
+        let shared = shared || self.shared_trashes.since(session, file_id).is_some();
+        if !shared {
             return self.put_back(session, &[file_id]);
         }
         if self.session_turn() != session {
@@ -157,8 +182,9 @@ impl<C: CredentialStores> Engine<C> {
         }
         #[cfg(target_os = "windows")]
         return self.take_back_waiting(session, file_id);
+        // Sent at the press ([`Engine::trash_items_for`]).
         #[cfg(not(target_os = "windows"))]
-        Err(NotPutBack::ForGood)
+        Err(NotPutBack::OwnersTrash)
     }
 
     /// Whether [`Engine::undo_trash_for`] can still bring `file_id` back, which was moved to Trash in the app: an own item,
@@ -309,12 +335,18 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return false;
         }
+        let pressed_at = super::uploads_api::unix_now();
         let queued = state.with_shared(|db| {
             let api = std::sync::Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
             crate::engine_bridge::EngineBridge::new(self.identity, db, api).queue_trash_that_waits(&root, id)
         });
         match queued {
-            Ok(Ok(queued)) => queued,
+            Ok(Ok(queued)) => {
+                if queued {
+                    self.shared_trashes.note(session, id, pressed_at);
+                }
+                queued
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "a delete in the app of a shared item could not be queued");
                 false
@@ -338,8 +370,8 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it
-    /// may have reached the server.
+    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::OwnersTrash`]:
+    /// the server took it. [`NotPutBack::ForGood`]: it is not in the queue as it was, and nothing says that it was sent.
     #[cfg(target_os = "windows")]
     fn take_back_waiting(&self, session: SessionGeneration, id: &str) -> Result<(), NotPutBack> {
         // Nothing was written, and asking again may do it: also while the delete is being tried, perhaps without a
@@ -355,7 +387,12 @@ impl<C: CredentialStores> Engine<C> {
                 self.nudge_runner();
                 Ok(())
             }
-            Ok(Ok(Some(false))) => Err(NotPutBack::ForGood),
+            Ok(Ok(Some(false))) => {
+                let accepted = self.shared_trashes.since(session, id).is_some_and(|at| {
+                    matches!(state.with(|db| db.trash_was_accepted_since(id, at)), Ok(Ok(true)))
+                });
+                Err(if accepted { NotPutBack::OwnersTrash } else { NotPutBack::ForGood })
+            }
             Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err(not_now),
         }
     }

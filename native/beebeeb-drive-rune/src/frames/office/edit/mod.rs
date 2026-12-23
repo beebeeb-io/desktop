@@ -51,6 +51,8 @@ pub struct EditUi {
     pub queued: Option<u32>,
     /// `queued` is uploading now (online), not waiting for Beebeeb to be reached (mac-259).
     pub uploading: bool,
+    /// ... or that nothing sends: the file is a new one in a folder somebody else shared.
+    pub only_here: bool,
     /// The person saw that a save of this document was refused (DW-1554), and no later save is stored: dropping the
     /// edit drops that save too.
     pub refusal_seen: bool,
@@ -91,6 +93,7 @@ impl EditUi {
             saving: false,
             queued: None,
             uploading: false,
+            only_here: false,
             refusal_seen: false,
             has_keyboard: false,
             preedit: None,
