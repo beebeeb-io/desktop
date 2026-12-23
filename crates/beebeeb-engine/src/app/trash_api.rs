@@ -250,6 +250,11 @@ impl<C: CredentialStores> Engine<C> {
             if matches!(whose, SealedFor::ItsOwner) && self.queue_shared_trash(session, id_str) {
                 continue;
             }
+            // The server still has something in it that was taken out here: nothing is sent until its move is.
+            if self.waits_for_a_stopped_move(session, id_str) {
+                outcome = Err(NotTrashed::Call(AccountCallError::Unavailable));
+                break;
+            }
             let sent = self.account_call_for(session, move |api| async move {
                 match api.trash_file_sent(&id, whose).await {
                     Ok(()) => Ok(true),
@@ -280,6 +285,29 @@ impl<C: CredentialStores> Engine<C> {
         #[cfg(target_os = "macos")]
         self.tell_finder_of_the_trash(moved);
         outcome
+    }
+
+    /// Whether a save that stopped moved its file out of the folder `id`, and the server has not heard of that. The move
+    /// is sent by itself then, so the same press works once it landed. Best effort without a local state, as a trash.
+    fn waits_for_a_stopped_move(&self, session: SessionGeneration, id: &str) -> bool {
+        let stopped = self.local_state().and_then(|state| state.with(|db| db.has_stopped_move_out_of(id)));
+        if !matches!(stopped, Ok(Ok(true))) {
+            return false;
+        }
+        let Ok(state) = self.local_state_for_changes() else {
+            return true;
+        };
+        if state.session() != session {
+            return true;
+        }
+        match state.with(|db| db.send_stopped_moves_out_of(id)) {
+            Ok(Ok(waits)) => waits,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the move of a stopped save could not be sent before its old folder is deleted");
+                true
+            }
+            Err(_) => true,
+        }
     }
 
     /// The delete of `id`, somebody else's item, waits in the queue now, under the session of the press. `false`: it does

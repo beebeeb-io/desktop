@@ -1,5 +1,6 @@
 //! The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`).
 
+use super::local_moves::MoveOut;
 use super::*;
 
 impl StateDb {
@@ -446,7 +447,10 @@ impl StateDb {
                 params![op_id],
                 |row| row.get(0),
             )?;
-            if earlier {
+            if earlier
+                || (op.kind == OperationKind::UploadVersion && save_move_waits_conn(&tx, op_id)?)
+                || super::local_moves::change_being_sent_conn(&tx, op_id)?
+            {
                 return Ok(ClaimOutcome::Wait);
             }
         }
@@ -468,10 +472,24 @@ impl StateDb {
         // Task 2204 S0 (review-155 R1, P2): a Windows rename waits for the file's earlier
         // sync-folder uploads that can still run, so their queue-time name lands first and the
         // rename lands last; a trash of the file waits for its earlier Windows rename the same way.
-        // 0.9.4 (not on a Mac): it waits for an earlier rename or move of the item, and for the create of a folder, too:
+        // It waits for an earlier rename or move of the item too (0.9.4: and, not on a Mac, for the create of a folder):
         // one that failed and is tried again must not put its older name over the newest.
+        // A File Provider's save (it has a write id) is waited for as well: a file moved in Finder while it uploads
+        // reaches its new folder last.
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
-        // delete may be what makes room.
+        // delete may be what makes room. Nor does the rename or move itself wait behind an edit like that.
+        let ahead = if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
+            match past_refused_save_conn(&tx, &op, false)? {
+                PastSave::Waits => false,
+                PastSave::GoesAhead => true,
+                PastSave::Changed => {
+                    tx.commit()?;
+                    return Ok(ClaimOutcome::Wait);
+                }
+            }
+        } else {
+            false
+        };
         if matches!(
             op.kind,
             OperationKind::RenameFile | OperationKind::MoveFile | OperationKind::TrashFile
@@ -485,26 +503,30 @@ impl StateDb {
                         JOIN operation_queue AS earlier
                           ON earlier.file_id = this.file_id AND earlier.op_id != this.op_id
                         WHERE this.op_id = ?1
-                          AND this.write_id IS NULL AND earlier.write_id IS NULL
-                          AND earlier.attempts < earlier.max_attempts AND earlier.paused_reason IS NULL
+                          AND this.write_id IS NULL
+                          AND earlier.attempts < earlier.max_attempts
                           AND ({EARLIER_IN_QUEUE_SQL})
                           AND ((this.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(this.metadata_json)
                                     THEN json_extract(this.metadata_json, '$.local_rename') END = 1
-                                AND (earlier.kind IN ('upload_version', 'upload_file')
-                                     OR (?2 AND earlier.kind IN ('create_folder', 'rename_file', 'move_file'))))
-                            OR (this.kind = 'trash_file'
+                                AND ((earlier.paused_reason IS NULL
+                                      AND ((earlier.kind IN ('upload_version', 'upload_file')
+                                            AND NOT (?3 AND earlier.origin != 'backup'))
+                                           OR (?2 AND earlier.kind = 'create_folder')))
+                                     OR (earlier.kind IN ('rename_file', 'move_file')
+                                         AND (earlier.paused_reason IS NULL OR earlier.paused_reason = 'auth'))))
+                            OR (this.kind = 'trash_file' AND earlier.paused_reason IS NULL
                                 AND earlier.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(earlier.metadata_json)
                                     THEN json_extract(earlier.metadata_json, '$.local_rename') END = 1
-                                AND NOT EXISTS (
+                                AND (earlier.claim_id IS NOT NULL OR NOT EXISTS (
                                     SELECT 1 FROM operation_queue AS refused
-                                    WHERE refused.file_id = this.file_id AND refused.write_id IS NULL
+                                    WHERE refused.file_id = this.file_id
                                       AND refused.kind IN ('upload_version', 'upload_file')
                                       AND refused.{WAITS_FOR_THE_ACCOUNT_SQL} AND refused.claim_id IS NULL
-                                      AND ({refused_before_it})))))"
+                                      AND ({refused_before_it}))))))"
                 ),
-                params![op_id, cfg!(not(target_os = "macos"))],
+                params![op_id, cfg!(not(target_os = "macos")), ahead],
                 |row| row.get(0),
             )?;
             if earlier || super::trash_fold::trash_waits_for_its_create_conn(&tx, &op)? {
@@ -513,6 +535,13 @@ impl StateDb {
                     tx.commit()?;
                     return Ok(ClaimOutcome::Dropped(released));
                 }
+                // An attempt that was cut off left its claim, and the file's saves wait for a claimed change.
+                tx.execute(
+                    "UPDATE operation_queue SET claim_id = NULL, claimed_at = NULL
+                      WHERE op_id = ?1 AND claim_id IS NOT NULL AND kind IN ('rename_file', 'move_file')",
+                    params![op_id],
+                )?;
+                tx.commit()?;
                 return Ok(ClaimOutcome::Wait);
             }
         }
@@ -539,19 +568,22 @@ impl StateDb {
         // Audit M5: only a folder has something moved out of it. Read in the transaction that claims, so no send lane
         // passes a move that is queued or being sent.
         if op.kind == OperationKind::TrashFile {
-            let waits: bool = tx.query_row(
-                &format!(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM operation_queue AS this
-                        JOIN operation_queue AS earlier ON earlier.op_id != this.op_id
-                        WHERE this.op_id = ?1
-                          AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
-                          AND ({EARLIER_IN_QUEUE_SQL})
-                          AND {MOVE_OUT_BEFORE_TRASH_SQL})"
-                ),
-                params![op_id],
-                |row| row.get(0),
-            )?;
+            let before: Vec<(String, bool)> = tx
+                .prepare_cached(&moves_before_trash_sql())?
+                .query_map(params![op_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_>>()?;
+            let (mut waits, mut changed) = (false, false);
+            for (move_out, stopped) in &before {
+                match unblock_move_out_conn(&tx, move_out, *stopped, now)? {
+                    MoveOut::Waits => waits = true,
+                    MoveOut::Changed => changed = true,
+                    MoveOut::Nothing => {}
+                }
+            }
+            if changed {
+                tx.commit()?;
+                return Ok(ClaimOutcome::Wait);
+            }
             if waits {
                 return Ok(ClaimOutcome::Wait);
             }
@@ -799,11 +831,15 @@ impl StateDb {
         let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let sent = sent_change_conn(&tx, op_id)?;
         let n = tx.execute(
             "DELETE FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2",
             params![op_id, claim.as_str()],
         )?;
         if n == 1 {
+            if let Some(sent) = &sent {
+                saves_follow_conn(&tx, sent)?;
+            }
             tx.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;
             if let Some(path) = release_payload {
                 tx.execute(

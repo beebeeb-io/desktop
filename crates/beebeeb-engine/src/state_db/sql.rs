@@ -361,6 +361,13 @@ pub(super) const EARLIER_IN_QUEUE_SQL: &str = "earlier.rowid < this.rowid";
 pub(super) const EARLIER_IN_QUEUE_SQL: &str =
     "earlier.created_at < this.created_at OR (earlier.created_at = this.created_at AND earlier.rowid < this.rowid)";
 
+/// An op's place in [`DUE_ORDER_SQL`]'s order, as a value to compare: two columns, the first of which says nothing on macOS.
+#[cfg(target_os = "macos")]
+pub(super) const QUEUE_PLACE_SQL: &str = "0, rowid";
+
+#[cfg(not(target_os = "macos"))]
+pub(super) const QUEUE_PLACE_SQL: &str = "created_at, rowid";
+
 /// Task 2190 (plan §3.1, D2): a parked op the person may decide, as the alias `this`: a File
 /// Provider content write (it has a write id) parked on a stale base, unclaimed, with no completion
 /// recorded; nothing queued behind it for the file (D2: no newer save, and no trash, move or rename,
@@ -396,17 +403,15 @@ pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND 
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
 
-/// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
-/// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
-/// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
-/// for good (`permission`), or sealed under a key that was replaced. Nothing makes a move wait for a trash.
-///
-/// The folder a move starts from is the one it recorded (`vacated_parent_id`; null: the top level). A plain Finder move
-/// recorded none and leaves its row there until the echo, so it is the row's. From there up by primary key, with
-/// [`DECIDABLE_PARKED_SQL`]'s depth cap.
-pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = "earlier.attempts < earlier.max_attempts
-    AND COALESCE(earlier.paused_reason, '') NOT IN ('permission', 'key_replaced')
-    AND earlier.kind IN ('move_file', 'upload_version', 'upload_file')
+/// The queue as `earlier`, for [`MOVE_OUT_BEFORE_TRASH_SQL`]: by the index of the moves alone. That text has the condition
+/// of the index word for word, or the index can not be used.
+pub(super) const EARLIER_MOVES_IN_QUEUE: &str = "operation_queue AS earlier INDEXED BY idx_operation_queue_moves_out";
+
+/// The part of [`MOVE_OUT_BEFORE_TRASH_SQL`] that says what `earlier` moved, and from where; without whether it is still to
+/// be sent.
+macro_rules! moved_out_of_this {
+    () => {
+        "earlier.kind IN ('move_file', 'upload_version', 'upload_file')
     AND (earlier.kind = 'move_file'
          OR CASE WHEN json_valid(earlier.metadata_json)
                  THEN json_extract(earlier.metadata_json, '$.parent_changed') END = 1)
@@ -420,7 +425,65 @@ pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = "earlier.attempts < earlier.m
             UNION ALL
             SELECT folder.parent_id, above.depth + 1 FROM files AS folder JOIN above ON folder.file_id = above.id
              WHERE above.depth < 512)
-        SELECT 1 FROM above WHERE above.id = this.file_id)";
+        SELECT 1 FROM above WHERE above.id = this.file_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM operation_queue AS made
+         WHERE made.file_id = earlier.file_id AND NULLIF(made.parent_id, '') IS NULLIF(earlier.parent_id, '')
+           AND (made.kind = 'create_folder'
+                OR (made.kind IN ('upload_version', 'upload_file')
+                    AND CASE WHEN json_valid(made.metadata_json)
+                             THEN json_extract(made.metadata_json, '$.operation') END = 'create_file')))"
+    };
+}
+
+/// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
+/// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
+/// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
+/// for good (`permission`), or sealed under a key that was replaced; nor the move of an item whose own create is still
+/// queued and already goes to the move's folder: the server makes it there, and never had it in this one. Nothing makes
+/// a move wait for a trash.
+///
+/// The folder a move starts from is the one it recorded (`vacated_parent_id`; null: the top level). A plain Finder move
+/// recorded none and leaves its row there until the echo, so it is the row's. From there up by primary key, with
+/// [`DECIDABLE_PARKED_SQL`]'s depth cap.
+pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = concat!(
+    "earlier.attempts < earlier.max_attempts
+    AND COALESCE(earlier.paused_reason, '') NOT IN ('permission', 'key_replaced')
+    AND ",
+    moved_out_of_this!()
+);
+
+/// Nothing sends `earlier` any more: it is out of attempts, was refused for good, or its key was replaced.
+const EARLIER_STOPPED_SQL: &str = "(earlier.attempts >= earlier.max_attempts
+        OR COALESCE(earlier.paused_reason, '') IN ('permission', 'key_replaced'))";
+
+/// The moves the trash `?1` of a folder waits for, as its claim reads them; kept in one place for its query-plan test. And
+/// the saves that moved their file out of the folder and stopped (second column): the server has the file in there, and
+/// nothing sends their move any more.
+pub(super) fn moves_before_trash_sql() -> String {
+    format!(
+        "SELECT earlier.op_id, {EARLIER_STOPPED_SQL}
+           FROM operation_queue AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE this.op_id = ?1 AND earlier.op_id != this.op_id
+            AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND ({EARLIER_IN_QUEUE_SQL})
+            AND (NOT {EARLIER_STOPPED_SQL} OR earlier.write_id IS NOT NULL)
+            AND {}",
+        moved_out_of_this!()
+    )
+}
+
+/// The stopped saves of [`moves_before_trash_sql`] for the folder `?1` itself, when its trash does not go through the queue.
+pub(super) fn stopped_moves_out_sql() -> String {
+    format!(
+        "SELECT earlier.op_id
+           FROM (SELECT ?1 AS file_id) AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND {EARLIER_STOPPED_SQL} AND earlier.write_id IS NOT NULL
+            AND {}",
+        moved_out_of_this!()
+    )
+}
 
 /// Task 2190: [`StateDb::list_held_edits`]'s read, kept in one place for its query-plan test.
 pub(super) const LIST_HELD_EDITS_SQL: &str = "SELECT held.file_id, file.path, held.reason, held.detected_at

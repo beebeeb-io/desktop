@@ -117,6 +117,7 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
     };
     let mut marked: Vec<PrunedRow> = Vec::new();
     if root.is_dir {
+        note_own_trash_of_moved_folders_conn(conn, file_id)?;
         for d in subtree_conn(conn, &root, Inside::OfItsKind)? {
             if mark_trashing_conn(conn, &d.file_id)? {
                 marked.push(d);
@@ -351,6 +352,7 @@ impl StateDb {
             Ok(())
         };
         if root.is_dir {
+            moves_into_deleted_go_back_conn(&tx, &root.file_id)?;
             for d in subtree_conn(&tx, &root, Inside::All)? {
                 // Spec §7.2 (final review): a row with a queued or parked Finder write is
                 // kept; it is re-homed below only if its own folder is gone.
@@ -733,6 +735,7 @@ impl StateDb {
             // FIRST (children-before-parent) and emit them ahead of the folder so
             // the Windows caller removes leaf placeholders before the directory.
             if row.is_dir {
+                moves_into_deleted_go_back_conn(&tx, &row.file_id)?;
                 // Descendants with a pending op / mid-upload are NOT excluded here: their
                 // parent is gone server-side, so the orphan must go too — any stale
                 // queued op against it is moot. Spec §7.2 (final review): except a queued

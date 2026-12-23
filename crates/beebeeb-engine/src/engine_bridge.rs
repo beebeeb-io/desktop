@@ -149,8 +149,10 @@ mod chunk_frames;
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
+mod finder_move;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
+use finder_move::SaveMovePutBack;
 mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
 mod entry_found;
@@ -309,12 +311,14 @@ mod tests {
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
     mod conflicts;
+    mod finder_move;
     mod finder_queue;
     mod heal_2446;
     mod hydration;
     mod metadata;
     mod shared;
     mod trash_ops;
+    mod unfinished_names;
     mod uploads;
     mod uploads_2;
     mod uploads_3;
@@ -637,9 +641,11 @@ use landing::*;
 pub use landing::{finder_staging_candidates, keep_both_name};
 mod staging_bases;
 pub use landing::{
-    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, is_ignored_finder_name, is_system_file_name,
-    version_conflict_feed_from_db,
+    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
+mod ignored_names;
+use ignored_names::{is_left_out_only_when_new, wait_for_an_unfinished_file};
+pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 
 pub mod syncflow;

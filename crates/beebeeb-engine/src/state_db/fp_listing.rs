@@ -40,7 +40,8 @@ const LISTED_COLUMNS: &str =
         f.pin_state, f.inherited_pin_state, f.last_sync_at, f.owner_email,
         f.held_write_id, f.held_base, f.held_version, f.held_object_version_id, f.version_filled,
         CASE WHEN f.item_kind = 'folder' THEN (SELECT COUNT(*) FROM files c WHERE c.parent_id = f.file_id) END,
-        (SELECT p.status FROM files p WHERE p.file_id = f.parent_id)";
+        (SELECT p.status FROM files p WHERE p.file_id = f.parent_id),
+        COALESCE(f.name_unreadable, 0) <> 0";
 
 impl StateDb {
     /// The rows of `container` as a Finder lists them, in no particular order (the extension sorts).
@@ -141,6 +142,7 @@ impl StateDb {
                     held_write_queued: false,
                     unparked_finder_upload,
                     parked_finder_upload,
+                    name_unreadable: row.get(31)?,
                     #[cfg(any(test, feature = "test-support"))]
                     version_filled,
                 },

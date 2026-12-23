@@ -234,3 +234,15 @@ fn turning_allow_on_asks_macos() {
     ask_permission();
     assert_eq!(spy.log.lock().unwrap().prompts, 1);
 }
+
+/// Finder shows nothing of a move's answer: the app says that only the person can open what they moved into a shared
+/// folder. A switch of another kind does not silence it.
+#[test]
+fn a_move_into_a_shared_folder_is_told_with_the_sentence_of_a_new_file() {
+    let spy = Spy::new(Auth::Allowed, true);
+    install(&spy);
+    with_switches(|c| c.notify_sync_complete = false, || drain_one(Notice::MovedOwnerOnly));
+    let posted = spy.posted();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].1, beebeeb_engine::owner_keys::OWNER_ONLY_NOTICE);
+}

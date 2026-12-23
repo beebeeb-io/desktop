@@ -72,6 +72,7 @@ xcrun swiftc -typecheck \
 | `XPCBridge.swift` | Typed daemon IPC client (enumerate, item, hydrate, write queue, changes, anchor, thumbnails), error mapping to `NSFileProviderErrorDomain`. |
 | `IPCFraming.swift` | Line-delimited JSON framing, timeouts, cancellation, write-request builder (checked by `scripts/check-ipc-timeouts.py`). |
 | `WorkingSetStore.swift` | App-Group persistence for sync anchors, materialized containers, change filtering. |
+| `ExcludedNames.swift` | Asks the system once per version of the app's list of names to offer the excluded files again. |
 | `Info.plist` | Extension declaration, pipeline depths, `NSFileProviderDecorations` + badge UTI declarations, domain usage string. |
 | `Resources/badge-*.png` | Badge icons referenced by `UTImportedTypeDeclarations`; generated deterministically by `scripts/gen-badge-pngs.py` and copied into `Contents/Resources` by the build script. |
 

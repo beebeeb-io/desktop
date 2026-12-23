@@ -950,7 +950,8 @@ async fn run(
                     ));
                 }
                 match pulled {
-                    Ok(tick) => {
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                    Ok(mut tick) => {
                         // `Ok` is not proof the session works: a refused pull also returns `Ok` (task 2521). Only a
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
@@ -1125,6 +1126,18 @@ async fn run(
                             bridge.learn_refusing_versions().await;
                         }
                         step_ended("refused files", 0);
+                        // Once per database, a batch a tick: Finder reads again which items may be moved. The ids
+                        // join the tick's one signal; nothing is asked of the server and nothing is downloaded.
+                        #[cfg(target_os = "macos")]
+                        match db.tell_movable_items(MOVABLE_ITEMS_PER_TICK) {
+                            Ok(told) => tick.applied_item_ids.extend(told),
+                            Err(error) => tracing::warn!(
+                                reason = crate::engine_bridge::error_category(&error),
+                                "the items that may be moved could not be told to Finder; next tick retries"
+                            ),
+                        }
+                        #[cfg(target_os = "macos")]
+                        step_ended("finder items", 0);
                         let completed_sync_work = queue_step(
                             &bridge,
                             &sync_root,
@@ -1292,6 +1305,10 @@ async fn run(
 
                         if should_notify_sync_complete && let Err(e) = app.notify(Notice::SyncComplete) {
                             tracing::warn!(error = %e, "notify_sync_complete failed");
+                        }
+                        #[cfg(target_os = "macos")]
+                        if crate::owner_keys::take_owner_only_move() && let Err(e) = app.notify(Notice::MovedOwnerOnly) {
+                            tracing::warn!(error = %e, "the notice of a move into a shared folder failed");
                         }
                     }
                     Err(e) => {
@@ -1466,6 +1483,10 @@ async fn run(
     }
     // _lock + bridge drop here; SQLite closes, lock file deleted.
 }
+
+/// The most items one tick tells Finder it may move (`StateDb::tell_movable_items`): 200,000 take 100 ticks.
+#[cfg(target_os = "macos")]
+const MOVABLE_ITEMS_PER_TICK: usize = 2000;
 
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
