@@ -13,7 +13,8 @@ pub const SORT_MENU_W: f32 = 190.0;
 /// - Backups and service folders offer Open, Preview, Show in File Explorer and Details only;
 /// - several selected items leave out Rename, Version history… and Details;
 /// - Make available offline reads Remove from this PC when the item already is;
-/// - Free up space follows it when something selected has a copy on this PC.
+/// - Free up space follows it when something selected has a copy on this PC;
+/// - a folder shared to be looked at only leaves out what would change or share its items, as Shared's own menu does.
 ///
 /// A folder's Preview stays in the menu, dimmed: it cannot be picked ("Open goes into it and Preview is dimmed").
 pub fn file_menu(s: &State) -> Vec<Entry> {
@@ -32,15 +33,16 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
     } else {
         Entry::item("keep-offline", "Make available offline")
     };
-    let mut entries = vec![
-        open,
-        preview,
-        Entry::Sep,
-        Entry::item("share", "Share\u{2026}"),
-        Entry::item("copy-link", "Copy link"),
-        Entry::Sep,
-        keep,
-    ];
+    let read_only = s.in_read_only_share();
+    let mut entries = vec![open, preview, Entry::Sep];
+    if !read_only {
+        entries.extend([
+            Entry::item("share", "Share\u{2026}"),
+            Entry::item("copy-link", "Copy link"),
+            Entry::Sep,
+        ]);
+    }
+    entries.push(keep);
     // Free up space, as File Explorer offers it: where something selected has a copy on this PC
     // (downloaded, or kept). Not on the board yet (PR 305, Decision: owner request 2026-11-12).
     if s.selection_is_on_this_pc() {
@@ -50,12 +52,17 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
     if !several {
         entries.push(details);
     }
-    entries.push(Entry::Sep);
     // A single folder can join the sidebar (the account's pins, as on the web).
-    match s.pin_state() {
-        Some(true) => entries.push(Entry::item("pin", "Unpin from sidebar")),
-        Some(false) => entries.push(Entry::item("pin", "Pin to sidebar")),
-        None => {}
+    let pin = s
+        .pin_state()
+        .map(|pinned| Entry::item("pin", if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }));
+    if !read_only || pin.is_some() {
+        entries.push(Entry::Sep);
+    }
+    entries.extend(pin);
+    if read_only {
+        super::open_with_menu::add_to(s, &mut entries);
+        return entries;
     }
     if !several {
         entries.push(Entry::keyed("rename", "Rename", "F2"));

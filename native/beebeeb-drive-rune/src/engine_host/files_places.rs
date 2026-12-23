@@ -1,5 +1,5 @@
 //! What the Files window says of the Backups tree on the real engine: [`Places`], the part of `EngineFilesSource`
-//! behind `folder_shown`, `protection` and `backup_entry`.
+//! behind `folder_shown`, `protection`, `read_only` (a shared folder to look at only) and `backup_entry`.
 //!
 //! - When the window shows a folder it tells the source (`folder_shown`, once per folder and per session); the
 //!   source reads, on a worker, the place of that folder and of its rows in the Backups tree
@@ -166,6 +166,14 @@ impl<C: CredentialStores> Places<C> {
             BackupPlace::Device { id, .. } => Some(Protection::DeviceBackup(id)),
             BackupPlace::Inside { device, .. } => Some(Protection::DeviceBackup(device)),
         }
+    }
+
+    /// `folder` (the one shown, or a row of it) is shared to be looked at only: nothing in it can be added or changed.
+    pub fn read_only(&self, folder: Option<&str>) -> bool {
+        self.current().is_some_and(|held| {
+            held.shared_read_only
+                && (folder == held.folder.as_deref() || held.rows.iter().any(|(id, _)| Some(id.as_str()) == folder))
+        })
     }
 
     /// This PC's own backup says so; another device's kind and status are not known here (they live in that

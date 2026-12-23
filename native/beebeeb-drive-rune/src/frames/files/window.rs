@@ -347,7 +347,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if super::session::blanks(s) {
         // The session ended and the rows are not to be shown (`session::KEEP_THE_LIST`): only the banner's ask.
         body = body.child(el().key("list-blank").grow(1.0).h_full());
-    } else if s.listing.items.is_empty() && s.list_error.is_none() && super::browse_states::first_listing(s) {
+    } else if s.listing.items.is_empty()
+        // A folder that is not in the list yet while the first one arrives is on its way, not gone.
+        && s.list_error.is_none_or(|error| error == crate::source::SourceError::NotFound)
+        && super::browse_states::first_listing(s)
+    {
         body = body.child(listing_folder(&t));
     } else if s.listing.items.is_empty()
         && s.list_error.is_none()

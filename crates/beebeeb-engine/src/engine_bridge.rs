@@ -100,6 +100,8 @@ pub struct EngineBridge {
     /// 0.9.4: items the person deleted or moved out of the sync folder at a place the account does not have them any
     /// more, each with that place on disk: undone, the entry is back there, and that is no move (`watcher::renames`).
     pub(crate) gone_from_old_place: std::sync::Mutex<HashMap<String, String>>,
+    /// 0.9.4: where a walk of this run found a second entry of an item, beside its own ([`Self::left_behind_takes_over`]).
+    left_behind: std::sync::Mutex<HashMap<String, PathBuf>>,
     /// Spec D11 (task 1888, review P2): the account's resume and pass requests, shared with the runner. A one-shot
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).

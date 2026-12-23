@@ -165,10 +165,12 @@ pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
                 ui.show_details = true;
             }
         }))
-        .child(action(3, "Trash", &media_icons::TRASH).on_press(|s: &mut State| {
-            if let Some(ui) = super::ui(s) {
-                ui.intent(Intent::Trash);
-            }
+        .children(ui.can_trash().then(|| {
+            action(3, "Trash", &media_icons::TRASH).on_press(|s: &mut State| {
+                if let Some(ui) = super::ui(s) {
+                    ui.intent(Intent::Trash);
+                }
+            })
         }));
     stage
         .child(

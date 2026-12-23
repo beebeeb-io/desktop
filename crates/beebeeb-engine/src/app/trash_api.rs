@@ -34,7 +34,8 @@ pub struct TrashListing {
 /// Why an item was not moved to Trash ([`Engine::trash_items_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotTrashed {
-    /// Beebeeb refuses it for what the item is (the Backups folder): asking again changes nothing.
+    /// It is refused for what the item is (the Backups folder, or what somebody shared with this account itself):
+    /// asking again changes nothing.
     Protected,
     /// The call failed, by its kind. `NotSignedIn`: the session of the press is gone, and nothing was sent.
     Call(AccountCallError),
@@ -173,6 +174,11 @@ impl<C: CredentialStores> Engine<C> {
         #[cfg(target_os = "macos")]
         let mut moved: Vec<String> = Vec::new();
         for id in file_ids {
+            // Its owner's to delete: nothing is sent.
+            if self.is_share_root(id) {
+                outcome = Err(NotTrashed::Protected);
+                break;
+            }
             let id_str = *id;
             let id = id.to_string();
             let whose = self.whose_item(id_str);
@@ -235,6 +241,14 @@ impl<C: CredentialStores> Engine<C> {
                 }
             });
         }
+    }
+
+    /// Whether this account's local state has `id` as what somebody shared itself: a folder, or a single file.
+    fn is_share_root(&self, id: &str) -> bool {
+        let read = self
+            .local_state()
+            .and_then(|state| state.with(|db| db.get_file_contract_state(id)));
+        matches!(read, Ok(Ok(Some(item))) if item.is_share_root())
     }
 
     /// 0.9.3 (Windows): after the server accepted a restore, the item is live in this account's local state at once, at

@@ -411,6 +411,8 @@ impl<C: CredentialStores> Engine<C> {
         if !away_locks_screen(app_lock) {
             return self.lock_state();
         }
+        // As at a lock by hand: read before the lock, so the open editors' unsaved work is still sealed after it.
+        let open = self.office_session_before_screen_lock();
         let locked = {
             let _writes = self.writes.write().unwrap_or_else(|p| p.into_inner());
             if measured_for.is_some_and(|turn| !self.acct.session_unchanged_since(turn)) {
@@ -428,6 +430,7 @@ impl<C: CredentialStores> Engine<C> {
             locked
         };
         if locked {
+            self.office_after_screen_lock(open);
             self.publish();
         }
         self.lock_state()

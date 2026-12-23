@@ -38,6 +38,14 @@ fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<
     Ok(with_places_conn(conn, row.into_iter().collect())?.pop())
 }
 
+/// Which rows in a folder [`subtree_conn`] gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inside {
+    OfItsKind,
+    /// The folder is gone for good: nothing in it has a place any more.
+    All,
+}
+
 /// Everything in the folder `root`, deepest path first (children before parents), without `root` itself.
 ///
 /// Backlog 1898: found by walking `parent_id` from the root's id, never by path alone. After a rename/move race, or
@@ -47,12 +55,19 @@ fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<
 /// are trimmed: a folder row can be stored leading-slash-first (`/docs`) on the degraded-decrypt path while its
 /// children are stored leading-slash-free (task 0806 review, high).
 ///
-/// `own_tree`: only rows of the person's own files (`namespace = 'my_files'`).
-fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite::Result<Vec<PrunedRow>> {
+/// [`Inside::OfItsKind`]: what went to the Trash or comes back with the folder, so the person's own files in an own folder,
+/// and in a shared one the files of that share. A row found by its path alone is always of the folder's kind.
+fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) -> rusqlite::Result<Vec<PrunedRow>> {
     let root_path = root.path.trim_matches('/');
     if root_path.is_empty() {
         return Ok(Vec::new());
     }
+    let (namespace, share): (String, Option<String>) = conn
+        .prepare_cached("SELECT namespace, shared_root_id FROM files WHERE file_id = ?1")?
+        .query_row(params![root.file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?
+        .unwrap_or_else(|| ("my_files".to_string(), None));
+    const OF_ITS_KIND: &str = "(namespace = ?4 AND (namespace = 'my_files' OR shared_root_id IS ?5))";
     let mut stmt = conn.prepare(&format!(
         "WITH RECURSIVE sub(file_id) AS (
              SELECT file_id FROM files WHERE parent_id = ?2
@@ -61,9 +76,8 @@ fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite
          )
          SELECT {PRUNED_ROW_COLUMNS} FROM files
          WHERE file_id != ?2
-           AND (?3 = 0 OR namespace = 'my_files')
-           AND (file_id IN (SELECT file_id FROM sub)
-                OR ((parent_id IS NULL OR parent_id = '')
+           AND ((file_id IN (SELECT file_id FROM sub) AND (?3 OR {OF_ITS_KIND}))
+                OR ((parent_id IS NULL OR parent_id = '') AND {OF_ITS_KIND}
                     AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
                     AND NOT EXISTS (
                         SELECT 1 FROM files o
@@ -72,7 +86,10 @@ fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite
          ORDER BY length(path) DESC, path DESC"
     ))?;
     let rows = stmt
-        .query_map(params![root_path, root.file_id, own_tree], pruned_row)?
+        .query_map(
+            params![root_path, root.file_id, inside == Inside::All, namespace, share],
+            pruned_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     with_places_conn(conn, rows)
 }
@@ -100,7 +117,7 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
     };
     let mut marked: Vec<PrunedRow> = Vec::new();
     if root.is_dir {
-        for d in subtree_conn(conn, &root, true)? {
+        for d in subtree_conn(conn, &root, Inside::OfItsKind)? {
             if mark_trashing_conn(conn, &d.file_id)? {
                 marked.push(d);
             }
@@ -158,7 +175,7 @@ pub(super) fn untrash_folder_conn(conn: &Connection, file_id: &str) -> Result<()
     let mut own_trash = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file')",
     )?;
-    for row in subtree_conn(conn, &root, true)?.iter().chain(std::iter::once(&root)) {
+    for row in subtree_conn(conn, &root, Inside::OfItsKind)?.iter().chain(std::iter::once(&root)) {
         if !own_trash.query_row(params![row.file_id], |r| r.get::<_, bool>(0))? {
             flip_out_of_trash_conn(conn, row)?;
         }
@@ -240,7 +257,7 @@ impl StateDb {
         let mut flipped: Vec<PrunedRow> = Vec::new();
 
         if root.is_dir {
-            for d in subtree_conn(&tx, &root, true)? {
+            for d in subtree_conn(&tx, &root, Inside::OfItsKind)? {
                 if flip_out_of_trash_conn(&tx, &d)? {
                     flipped.push(d);
                 }
@@ -334,7 +351,7 @@ impl StateDb {
             Ok(())
         };
         if root.is_dir {
-            for d in subtree_conn(&tx, &root, false)? {
+            for d in subtree_conn(&tx, &root, Inside::All)? {
                 // Spec §7.2 (final review): a row with a queued or parked Finder write is
                 // kept; it is re-homed below only if its own folder is gone.
                 if has_finder_write_conn(&tx, &d.file_id)? {
@@ -557,7 +574,7 @@ impl StateDb {
             if child.is_dir {
                 // Remove the folder's descendants first (children-before-parent
                 // ordering within this subtree), as `delete_file_subtree` finds them.
-                for d in subtree_conn(&tx, child, false)? {
+                for d in subtree_conn(&tx, child, Inside::All)? {
                     // Spec §7.2 (final review): kept, as in the other sweeps.
                     if has_finder_write_conn(&tx, &d.file_id)? {
                         continue;
@@ -725,7 +742,7 @@ impl StateDb {
                 // the server trash's content (recoverable), not dead rows; deleting them
                 // would erase the trash view's folder contents. 0.9.3: found by their parent
                 // (`subtree_conn`), so another folder at the same path keeps what is in it.
-                for d in subtree_conn(&tx, &row, true)? {
+                for d in subtree_conn(&tx, &row, Inside::OfItsKind)? {
                     if d.was_trashing {
                         continue;
                     }

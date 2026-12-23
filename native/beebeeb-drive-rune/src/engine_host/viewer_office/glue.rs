@@ -434,6 +434,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let engine = &self.engine;
         let same_account = engine.account() == shown.account;
         if !(engine.has_session() && engine.session_turn() == shown.session && same_account) {
+            // A lock of the screen is sealing the unsaved work (bounded): the editor it comes from ends after that.
+            if same_account && engine.has_session() && crate::engine_host::office_host::screen_flush_running() {
+                return Some(None);
+            }
             // A lock, a sign-out, another account: everything of it goes NOW, on the window's side.
             shown.end(if same_account && engine.has_session() {
                 CloseWhy::Locked

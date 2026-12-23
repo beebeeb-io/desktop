@@ -10,7 +10,9 @@
 //! 3. stops there when the server's version IS those bytes (the answer to an upload was lost): nothing to keep twice;
 //!    When the server has the staged copy instead, the edit had arrived too and the person saved again since: that save
 //!    is an ordinary edit of the version now there;
-//! 4. writes them beside the file, flushed, under a name made from the operation, never over an entry;
+//! 4. writes them beside the file, flushed, under a name made from the operation, never over an entry. The staged copy
+//!    too, when it is good and neither the place nor the server's version has its bytes: a file that a power cut or a
+//!    program cut short holds less than the edit did, and nothing in it says so;
 //! 5. ends the operation and records what the place holds as agreed at the OLD base, in one transaction.
 //!
 //! The stale-copy pass then brings the place to the current version, only while it still holds exactly those bytes, and
@@ -204,11 +206,13 @@ impl EngineBridge {
         let look = tokio::task::spawn_blocking(move || look(&bridge.db, &root, &of, gone))
             .await
             .map_err(|_| "failed")??;
-        let arrived = self.what_arrived(edit, &look, &server).await?;
+        let (arrived, staged) = self.what_arrived(edit, &look, &server).await?;
         let (bridge, root, of) = (self.clone(), sync_root.to_path_buf(), edit.clone());
-        let released = tokio::task::spawn_blocking(move || bridge.keep_and_retire(&root, &of, &look, &server, arrived))
-            .await
-            .map_err(|_| "failed")??;
+        let released = tokio::task::spawn_blocking(move || {
+            bridge.keep_and_retire(&root, &of, &look, &server, arrived, staged.as_ref())
+        })
+        .await
+        .map_err(|_| "failed")??;
         self.unlink_released(&released);
         if arrived == Arrived::Staged {
             // While the row read as failed the scan took the file for settled: nothing would name it again before the
@@ -268,27 +272,41 @@ impl EngineBridge {
         })
     }
 
-    /// Which bytes of this PC the server's version holds: then the edit arrived and its answer was lost.
-    async fn what_arrived(self: &Arc<Self>, edit: &RefusedEdit, look: &Look, server: &Refusing) -> Result<Arrived, &'static str> {
+    /// Which bytes of this PC the server's version holds: then the edit arrived and its answer was lost. With it the
+    /// staged copy that is to be kept as well (step 4).
+    async fn what_arrived(
+        self: &Arc<Self>,
+        edit: &RefusedEdit,
+        look: &Look,
+        server: &Refusing,
+    ) -> Result<(Arrived, Option<Keep>), &'static str> {
         let Some(keep) = &look.keep else {
-            return Ok(Arrived::No);
+            return Ok((Arrived::No, None));
         };
         let kept = self.server_hash(edit, keep.len, server).await?;
-        if kept.as_deref() == Some(keep.hash.as_str()) {
-            return Ok(Arrived::Kept);
-        }
+        let arrived = if kept.as_deref() == Some(keep.hash.as_str()) { Arrived::Kept } else { Arrived::No };
         if !matches!(look.place, Place::Edited(_)) {
-            return Ok(Arrived::No);
+            return Ok((arrived, None));
         }
         let (bridge, of) = (self.clone(), edit.clone());
         let staged =
             tokio::task::spawn_blocking(move || staged_bytes(&bridge.db, &of)).await.map_err(|_| "failed")?;
-        // A staged copy that cannot be read says nothing: the newest bytes are kept beside the file.
-        let Ok(Some(staged)) = staged else {
-            return Ok(Arrived::No);
+        let staged = match staged {
+            Ok(Some(staged)) if staged.hash != keep.hash => staged,
+            // The same bytes, none, or no longer what was staged: the place has all there is.
+            Ok(_) | Err(DAMAGED) => return Ok((arrived, None)),
+            // It may be the edit, and it goes with the operation: not without having read it.
+            Err(reason) => return Err(reason),
         };
-        let of_staged = if staged.len == keep.len { kept } else { self.server_hash(edit, staged.len, server).await? };
-        Ok(if of_staged == Some(staged.hash) { Arrived::Staged } else { Arrived::No })
+        if arrived == Arrived::No {
+            let of_staged =
+                if staged.len == keep.len { kept } else { self.server_hash(edit, staged.len, server).await? };
+            if of_staged.as_deref() == Some(staged.hash.as_str()) {
+                return Ok((Arrived::Staged, None));
+            }
+        }
+        // An empty copy holds nothing to keep.
+        Ok((arrived, (staged.len > 0).then_some(staged)))
     }
 
     /// The hash of the server's version when it is `len` bytes long. `None`: it is not, or it is too large to compare.
@@ -305,7 +323,7 @@ impl EngineBridge {
         }
     }
 
-    /// Steps 4 and 5, under one handle on the place. Returns the staged copies to unlink.
+    /// Steps 4 and 5, under one handle on the place; `staged_too` is kept as well. Returns the staged copies to unlink.
     fn keep_and_retire(
         &self,
         sync_root: &Path,
@@ -313,6 +331,7 @@ impl EngineBridge {
         look: &Look,
         server: &Refusing,
         arrived: Arrived,
+        staged_too: Option<&Keep>,
     ) -> Result<Vec<String>, &'static str> {
         let place = place_of(&self.db, sync_root, edit)?;
         // A copy that a stop left half written, whichever way this edit ends.
@@ -339,7 +358,8 @@ impl EngineBridge {
                 None
             }
         };
-        let mut beside = None;
+        // The copies, whether each was made now, and what is in it.
+        let mut beside = Vec::new();
         if let Some(keep) = look.keep.as_ref().filter(|_| arrived == Arrived::No) {
             let mut staged;
             let source = match (&look.place, held.as_mut()) {
@@ -350,15 +370,21 @@ impl EngineBridge {
                     &mut staged
                 }
             };
-            let copy = self.copy_beside(sync_root, edit, &place, source, &keep.hash)?;
+            let (copy, new) = self.copy_beside(sync_root, edit, &place, source, &keep.hash)?;
             // The copy was there already, so the place was not read for it: a save since the look is in no copy.
-            if !copy.1
+            if !new
                 && let (Place::Edited(hash), Some(held)) = (&look.place, held.as_mut())
                 && hash_of(&mut held.file)? != *hash
             {
                 return Err("changed");
             }
-            beside = Some((copy, keep.hash.as_str()));
+            beside.push((copy, new, keep.hash.as_str()));
+        }
+        if let Some(staged) = staged_too {
+            let path = edit.payload_path.as_deref().ok_or("staged")?;
+            let mut source = std::fs::File::open(path).map_err(|_| "staged")?;
+            let (copy, new) = self.copy_beside(sync_root, edit, &place, &mut source, &staged.hash)?;
+            beside.push((copy, new, staged.hash.as_str()));
         }
         let staged = if arrived == Arrived::Staged {
             Some(staged_bytes(&self.db, edit)?.ok_or("staged")?.hash)
@@ -381,20 +407,20 @@ impl EngineBridge {
             object_version_id: server.object_version_id.as_deref(),
             moved: server.moved,
         };
-        // An error leaves the copy: the next try finds it by its name and bytes.
+        // An error leaves the copies: the next try finds them by their name and bytes.
         match self.db.retire_refused_edit(edit, holds, &version).map_err(|_| "database")? {
             Some(released) => {
-                if let Some(((copy, _), _)) = &beside {
+                for (copy, _, _) in &beside {
                     self.note_kept_copy(sync_root, edit, copy);
                 }
                 Ok(released)
             }
             None => {
-                // The edit goes another way now, with its bytes where they were: the copy made for it goes again.
-                if let Some(((copy, true), hash)) = beside
-                    && sha256_file_hex(&copy).is_ok_and(|now| now == hash)
-                {
-                    let _ = std::fs::remove_file(&copy);
+                // The edit goes another way now, with its bytes where they were: the copies made for it go again.
+                for (copy, _, hash) in beside.iter().filter(|(_, new, _)| *new) {
+                    if sha256_file_hex(copy).is_ok_and(|now| now == *hash) {
+                        let _ = std::fs::remove_file(copy);
+                    }
                 }
                 Err("moved")
             }

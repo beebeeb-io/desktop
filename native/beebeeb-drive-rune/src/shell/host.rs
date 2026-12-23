@@ -944,6 +944,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         crate::frames::files::reset::end_search(s);
         changed |= outcome == Outcome::Changed;
     }
+    changed |= open_the_routes_folder(s);
     // A message that went takes what its Try again held with it.
     changed |= crate::frames::files::reset::poll(s);
     // Backups shows its own folder in the Files window (`frames::files::protected`, DW-0422).
@@ -951,6 +952,30 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // A link the source answered since: only this `Tx` can put it on the clipboard (`frames::files::link`).
     changed |= crate::frames::files::link::poll(s, tx);
     changed
+}
+
+/// A place that names a folder of Files (a shared folder opened from Shared, a kept one from This PC, a link): the Files
+/// window opens it, as it opens a pinned folder. Before `protected::poll`, which keeps the section and the folder shown
+/// together. `true`: the window changed.
+fn open_the_routes_folder(s: &mut State) -> bool {
+    let named =
+        matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files && route.folder.is_some());
+    // The gate's own read of the top of Files comes first: Back leads to it.
+    let gate_reads = s.folder_reads.pending.as_ref().is_some_and(|read| read.kind == ReadFor::Gate);
+    if !named || gate_reads || !super::session_gate::open(s) {
+        return false;
+    }
+    let Some(folder) = s.shell.app.take_folder() else {
+        return false;
+    };
+    crate::frames::files::reset::close_dialogs(s);
+    crate::frames::files::reset::end_search(s);
+    if s.listing.folder.id.as_ref() != Some(&folder) || s.list_error.is_some() {
+        let name = crate::frames::shared::actions_items::name_of(s, &folder)
+            .or_else(|| s.this_pc.kept().iter().find(|kept| kept.id == folder).map(|kept| kept.name.clone()));
+        s.open_folder_elsewhere(folder, name);
+    }
+    true
 }
 
 /// The ONE place capture exclusion is decided, at the end of every poll: the person's switch "Hide Beebeeb from
@@ -1470,6 +1495,10 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
+            // The lock seals what is typed: the last letters too.
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away
@@ -1478,6 +1507,9 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
         TrayEvent::Resumed { away } => {
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away

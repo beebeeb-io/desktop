@@ -744,6 +744,11 @@ pub(crate) async fn handle_delete_with(
         restore_protected(bridge, sync_root, &row_side, &words);
         return;
     }
+    // Before anything else is asked: its placeholder can be there again by now.
+    let share = identity.and_then(|id| item_id_of(bridge.db(), id).ok()).filter(|id| is_a_share(bridge.db(), id));
+    if let Some(share) = &share {
+        keep_a_share(bridge, sync_root, share);
+    }
     let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
         // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
@@ -772,6 +777,13 @@ pub(crate) async fn handle_delete_with(
         return;
     }
     if a_save_took_its_place(bridge, sync_root, &entry) {
+        return;
+    }
+    if is_a_share(bridge.db(), &entry.file_id) {
+        if share.as_ref() != Some(&entry.file_id) {
+            keep_a_share(bridge, sync_root, &entry.file_id);
+        }
+        left_the_folder(bridge, sync_root, &entry);
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
@@ -986,6 +998,10 @@ fn event_row(
         };
     };
     let id = item_id_of(db, identity)?;
+    // The app put this file in the Recycle Bin as its upload was cancelled: it never was an item of the account.
+    if crate::state_db::was_cancelled(&id) {
+        return Ok(None);
+    }
     let named = db.get_file(&id)?;
     // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
     // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
@@ -1025,6 +1041,14 @@ fn event_row(
             || names_it(EngineBridge::placeholder_path_under(sync_root, &own_place)))
     {
         tracing::debug!("upload driver: an entry of an item was removed, and the item still has one; nothing is sent");
+        return Ok(None);
+    }
+    if renamed_to.is_none()
+        && same_place(&row.path, rel)
+        && same_place(&own_place, rel)
+        && bridge.left_behind_takes_over(sync_root, &row)?
+    {
+        tracing::info!("upload driver: an entry of an item was removed, and the item has another one here; nothing is sent");
         return Ok(None);
     }
     if same_place(&row.path, rel) || same_place(&own_place, rel) {

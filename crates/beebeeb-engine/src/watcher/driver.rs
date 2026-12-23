@@ -107,7 +107,7 @@ pub(super) async fn debounce_loop(
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(DEBOUNCE_TICK);
     // 0.9.4: trashes the last run left waiting for more deletes: none come any more.
-    trash_hold::release(&bridge);
+    trash_hold::release(&bridge, &sync_root);
 
     loop {
         tokio::select! {
@@ -166,7 +166,7 @@ pub(super) async fn debounce_loop(
                 // delete whose NOTIFY never arrived can't shadow a later user delete.
                 prune_stale_engine_suppressions();
                 if bridge.trash_hold.ended() {
-                    trash_hold::release(&bridge);
+                    trash_hold::release(&bridge, &sync_root);
                 }
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
