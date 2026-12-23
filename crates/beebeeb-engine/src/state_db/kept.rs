@@ -328,8 +328,9 @@ mod tests {
             .unwrap();
         }
         let conn = db.0.lock().unwrap();
-        let mut words = conn.prepare("SELECT kind FROM fp_changes WHERE seq > ?1 ORDER BY seq").unwrap();
-        let words: Vec<String> = words.query_map([since], |row| row.get(0)).unwrap().collect::<Result<_>>().unwrap();
+        let mut stmt = conn.prepare("SELECT kind FROM fp_changes WHERE seq > ?1 ORDER BY seq").unwrap();
+        let words: Vec<String> = stmt.query_map([since], |row| row.get(0)).unwrap().collect::<Result<_>>().unwrap();
+        drop(stmt);
         drop(conn);
         assert_eq!(words, ["modified", "deleted", "modified", "of_a_later_version"]);
         let page = db.list_file_changes_paged(Some(since.to_string().as_bytes()), 100).unwrap().unwrap().0;

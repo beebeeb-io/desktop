@@ -7,8 +7,6 @@
 
 use super::*;
 
-pub(super) const TABLE: &str = "kept_marks";
-
 pub(super) fn create_table(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS kept_marks (user_id TEXT PRIMARY KEY, marks TEXT NOT NULL);")
 }
