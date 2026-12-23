@@ -969,6 +969,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             // (7) The local data is bound to the session's account (another account's data refuses, nothing reset).
             let data = self.local_data_for_start(&sync_root, &identity)?;
+            // A switch that stopped halfway: its account's staged copies are where the rows name them again.
+            crate::left_in_place::settle(&data.db, crate::engine_bridge::finder_staging_candidates(self.identity));
             // An older version's folder backups get their owner before anything records a new one (S13).
             self.settle_older_backup_settings(&data, &identity)?;
             // Another account's data goes first.

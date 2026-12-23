@@ -29,10 +29,10 @@ use rune::{Cx, El, Tx, row};
 use beebeeb_engine::app::UnreadableFiles;
 
 use crate::State;
-use crate::frames::signin::discard_switch::NAMES_SHOWN;
 use crate::shell::app::{Dialog, Event};
 use crate::shell::registry::{DialogFrame, FeedbackPolicy, FrameGroup};
 use crate::theme::tokens::{self, type_};
+use crate::ui::gate::Scene;
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::{banner, dialog, kit};
 
@@ -65,12 +65,14 @@ pub enum Refused {
     LostFolderNotKept,
     /// M11, no refusal: the lost folder was let go of. The files that were kept (`SyncOff::folder` names the folder
     /// they are in), the changes there was nothing to keep of, the documents that stay sealed, the files kept that may be
-    /// damaged, and whether they are not known to be the signed-in account's own.
+    /// damaged, the ones that can't be read and stay where they were (`SyncOff::in_place`), and whether they are not known
+    /// to be the signed-in account's own.
     LostFolderKept {
         files: usize,
         others: usize,
         sealed: usize,
         damaged: usize,
+        in_place: usize,
         of_another_account: bool,
     },
     /// No refusal (macOS): the Finder location went, and macOS kept files that hadn't been handed over yet
@@ -105,6 +107,7 @@ impl Refused {
             others: 2,
             sealed: 1,
             damaged: 1,
+            in_place: 0,
             of_another_account: false,
         },
         Refused::KeptByFinder,
@@ -129,6 +132,8 @@ pub struct SyncOff {
     pub kind: Refused,
     /// The name of the folder the start asked for (never its path); `None` when it is not known.
     pub folder: Option<String>,
+    /// The name of the folder where files that can't be read stay ([`Refused::LostFolderKept`]).
+    pub in_place: Option<String>,
     /// The files of [`Refused::OtherAccountsFilesUnreadable`]; none for every other kind.
     pub unreadable: UnreadableFiles,
 }
@@ -300,7 +305,7 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             ),
             LEFTOVER_ON_A_MAC,
         ),
-        Refused::OtherAccountsFilesUnreadable => unreadable_files(&off.unreadable.names, product),
+        Refused::OtherAccountsFilesUnreadable => unreadable_files(&off.unreadable, product),
         Refused::LeftoverFilesOfAnotherAccount => (
             "Files from another account are in the sync folder".to_string(),
             format!(
@@ -343,14 +348,23 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             sealed,
             damaged,
             of_another_account: false,
+            ..
         } => lost_folder_kept(files, others, sealed, damaged, &folder),
         Refused::LostFolderKept {
             files,
             others,
             sealed,
             damaged,
+            in_place,
             ..
-        } => another_accounts_lost_folder_kept(files, others, sealed, damaged, &folder),
+        } => another_accounts_lost_folder_kept(
+            files,
+            others,
+            sealed,
+            damaged,
+            &folder,
+            stays_in_place(in_place, off.in_place.as_deref()),
+        ),
         Refused::KeptByFinder => (
             format!("Files kept on {HERE}"),
             format!(
@@ -411,29 +425,43 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
     }
 }
 
+/// How many of the files that can't be read the card names, before "and N more".
+const UNREADABLE_SHOWN: usize = 3;
+
 /// The previous account's files that can't be read: which, that nothing was changed, and what going on costs.
-fn unreadable_files(names: &[String], product: &str) -> (String, String, String, &'static [Action]) {
-    let shown: Vec<String> = names.iter().take(NAMES_SHOWN).map(|name| format!("\u{201c}{name}\u{201d}")).collect();
-    let more = names.len().saturating_sub(shown.len());
+fn unreadable_files(files: &UnreadableFiles, product: &str) -> (String, String, String, &'static [Action]) {
+    let count = files.names.len();
+    let mut shown: Vec<String> =
+        files.names.iter().take(UNREADABLE_SHOWN).map(|name| format!("\u{201c}{name}\u{201d}")).collect();
+    let last = match count.saturating_sub(shown.len()) {
+        0 if count > 1 => shown.pop(),
+        0 => None,
+        more => Some(format!("{more} more")),
+    };
     let mut listed = shown.join(", ");
-    if more > 0 {
-        listed = format!("{listed} and {more} more");
+    if let Some(last) = last {
+        listed = format!("{listed} and {last}");
     }
-    let one = names.len() == 1;
-    let (title, lost) = if one {
-        ("1 file can\u{2019}t be read".to_string(), "The changes in that file may be lost.")
+    let title = match count {
+        1 => "1 file can\u{2019}t be read".to_string(),
+        n => format!("{n} files can\u{2019}t be read"),
+    };
+    let go_on = if files.other_files {
+        format!(
+            "If you go on, the other files are copied to a new folder in \u{201c}Changes not sent\u{201d} on {HERE}, and \
+             sync starts."
+        )
     } else {
-        (format!("{} files can\u{2019}t be read", names.len()), "The changes in those files may be lost.")
+        "If you go on, sync starts.".to_string()
     };
     (
         title,
         format!(
-            "The account that was signed in before on {HERE} has changes that were never sent, and {product} \
-             can\u{2019}t read: {listed}. Nothing was copied, uploaded or deleted."
+            "The account that was signed in before on {HERE} has changes that were never sent. {product} can\u{2019}t read \
+             {listed}. Nothing was copied, uploaded or deleted."
         ),
         format!(
-            "Go on anyway: the other files are copied to a new folder in \u{201c}Changes not sent\u{201d} on {HERE}, and sync \
-             starts. {lost} Or close this and sign in to that account again."
+            "{go_on} The changes in {listed} may be lost. You can also close this and sign in to that account again first."
         ),
         UNREADABLE,
     )
@@ -458,6 +486,16 @@ fn may_be_damaged(damaged: usize, files: usize, folder: &str) -> Option<String> 
         damaged,
         &format!("1 file may be damaged. It is in {place}, with \u{201c}may be damaged\u{201d} in its name."),
         &format!("{{n}} files may be damaged. They are in {place}, with \u{201c}may be damaged\u{201d} in their names."),
+    )
+}
+
+/// The files that can't be read and could not be moved: that they stay, and in which folder.
+fn stays_in_place(files: usize, folder: Option<&str>) -> Option<String> {
+    let place = folder.map(|name| format!(", in the folder \u{201c}{name}\u{201d}")).unwrap_or_default();
+    some(
+        files,
+        &format!("1 file can\u{2019}t be read. It stays on {HERE}{place}."),
+        &format!("{{n}} files can\u{2019}t be read. They stay on {HERE}{place}."),
     )
 }
 
@@ -517,6 +555,7 @@ fn another_accounts_lost_folder_kept(
     sealed: usize,
     damaged: usize,
     folder: &str,
+    in_place: Option<String>,
 ) -> (String, String, String, &'static [Action]) {
     let happened = [
         Some("The account that was signed in before had changes that were never sent.".to_string()),
@@ -526,6 +565,7 @@ fn another_accounts_lost_folder_kept(
             &format!("{{n}} files are now in a new folder in {folder}."),
         ),
         may_be_damaged(damaged, files, folder),
+        in_place.clone(),
         some(
             sealed,
             &format!("1 document is still encrypted and couldn\u{2019}t be opened. It stays on {HERE}."),
@@ -541,7 +581,7 @@ fn another_accounts_lost_folder_kept(
         "Another account\u{2019}s changes were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         "Nothing was changed in your account.".to_string(),
-        if files + damaged > 0 { KEPT } else { NO_FIX },
+        if files + damaged > 0 || in_place.is_some() { KEPT } else { NO_FIX },
     )
 }
 
@@ -560,13 +600,15 @@ pub const WIDE: f32 = 580.0;
 
 /// The card: the title, what happened, what to do, and the buttons (the fix first, Close last). It opens by itself, also
 /// while the person types in a document or a field: the keyboard is on no button and none is the default, so the next
-/// Enter or Space quits nothing and moves no file. Tab goes to the first button; Esc closes it (the shell's).
+/// Enter or Space quits nothing and moves no file. Where going on can cost changes, Close is the default: Enter closes the
+/// card, as Esc does. Tab goes to the first button; Esc closes it (the shell's).
 pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(crate::theme::dark(cx));
     let unknown = SyncOff {
         attempt: 0,
         kind: Refused::Other,
         folder: None,
+        in_place: None,
         unreadable: UnreadableFiles::default(),
     };
     let off = s.shell.sync_off().unwrap_or(&unknown);
@@ -579,15 +621,20 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
         kit::label("sync-off-happened", &words.happened, type_::BODY, t.text).wrap(),
         kit::label("sync-off-fix", &words.fix, type_::BODY, t.text_secondary).wrap(),
     ];
+    let close_is_default = off.kind == Refused::OtherAccountsFilesUnreadable;
+    let primary = if close_is_default { words.actions.len() - 1 } else { 0 };
     let only = words.actions.len() == 1;
     let mut foot = row().center_y().justify_end();
     for (index, action) in words.actions.iter().copied().enumerate() {
-        let weight = if index == 0 && (action != Action::Close || only) {
+        let weight = if index == primary && (action != Action::Close || only || close_is_default) {
             Weight::Primary
         } else {
             Weight::Quiet
         };
-        let button = settings_dialog::button(index, action.label(), weight, &t);
+        let mut button = settings_dialog::button(index, action.label(), weight, &t);
+        if close_is_default && action == Action::Close {
+            button = button.default_button();
+        }
         // Enter on a focused button presses that button.
         foot = foot.child(match action {
             Action::TryAgain => banner::pressable(button, |s: &mut State, _: &mut Tx| crate::shell::host::try_sync_again(s)),
@@ -661,6 +708,47 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
         &t,
     )
     .key("sync-off")
+}
+
+/// The question about files that can't be read, and the card after it, over the Files window. Every name is invented.
+pub const SCENES: &[Scene<State>] = &[
+    ("other-files-unreadable-one", |s| show(s, unreadable_scene(&["Budget 2026.xlsx"], true))),
+    ("other-files-unreadable-several", |s| {
+        show(s, unreadable_scene(&["Budget 2026.xlsx", "Letter to the school.docx", "Lisbon.jpg"], true))
+    }),
+    ("other-files-unreadable-many", |s| {
+        let names = ["Budget 2026.xlsx", "Letter to the school.docx", "Lisbon.jpg", "Notes.txt", "Recipe.pdf"];
+        show(s, unreadable_scene(&names, true))
+    }),
+    ("other-files-unreadable-only", |s| show(s, unreadable_scene(&["Budget 2026.xlsx"], false))),
+    // The second question: a file that turned unreadable after the first answer, with the one answered before.
+    ("other-files-unreadable-again", |s| {
+        show(s, unreadable_scene(&["Budget 2026.xlsx", "Letter to the school.docx"], true))
+    }),
+    ("other-files-kept", |s| show(s, kept_scene(4, 1, 0))),
+    ("other-files-kept-in-place", |s| show(s, kept_scene(4, 0, 1))),
+    ("other-files-in-place-only", |s| show(s, kept_scene(0, 0, 1))),
+];
+
+fn show(s: &mut State, off: SyncOff) {
+    crate::shell::host::show_refusal_for_scene(s, off);
+}
+
+fn unreadable_scene(names: &[&str], other_files: bool) -> SyncOff {
+    let mut unreadable = UnreadableFiles::default();
+    unreadable.names = names.iter().map(|name| name.to_string()).collect();
+    unreadable.other_files = other_files;
+    SyncOff { attempt: 1, kind: Refused::OtherAccountsFilesUnreadable, folder: None, in_place: None, unreadable }
+}
+
+fn kept_scene(files: usize, damaged: usize, in_place: usize) -> SyncOff {
+    SyncOff {
+        attempt: 1,
+        kind: Refused::LostFolderKept { files, others: 0, sealed: 0, damaged, in_place, of_another_account: true },
+        folder: Some("Changes not sent".into()),
+        in_place: (in_place > 0).then(|| "finder-writes".into()),
+        unreadable: UnreadableFiles::default(),
+    }
 }
 
 #[cfg(test)]
