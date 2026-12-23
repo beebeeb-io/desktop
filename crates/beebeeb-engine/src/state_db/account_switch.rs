@@ -63,7 +63,7 @@ impl StateDb {
     /// `None`, nothing changed: other work waits (see [`Self::work_in_the_folder`]).
     pub fn forget_work_in_the_folder(&self) -> Result<Option<Vec<String>>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if other_work_waits(&tx)? {
             return Ok(None);
         }

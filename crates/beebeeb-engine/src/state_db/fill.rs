@@ -95,7 +95,7 @@ impl StateDb {
     /// failed fetch wrote into it (the poison sweep's), or its row is mid-transfer, in conflict or gone.
     pub fn mark_unwritten_ranges_stale(&self, file_id: &str) -> Result<Option<bool>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let marked: Option<bool> = tx
             .query_row(
                 "SELECT minted_object_version_id IS ?2 FROM files

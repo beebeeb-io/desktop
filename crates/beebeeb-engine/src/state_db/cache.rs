@@ -74,7 +74,7 @@ impl StateDb {
     pub fn set_recursive_pin(&self, root_file_id: &str, pinned: impl Into<Pinned>, now: i64) -> Result<Vec<String>> {
         let pinned: Pinned = pinned.into();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // The subtree is identified by PATH PREFIX, not `parent_id`: live
         // `files` rows leave `parent_id` empty and encode the hierarchy only in
@@ -329,7 +329,7 @@ impl StateDb {
     }
     pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64) -> Result<Vec<String>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut total: i64 = tx.query_row(
             &format!("SELECT COALESCE(SUM(cache_bytes), 0) FROM files WHERE {DOWNLOADED_FILE} AND NOT ({PINNED_SQL})"),
             [],

@@ -230,7 +230,7 @@ impl StateDb {
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn finish_windows_signout(&self) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pending: i64 = tx.query_row("SELECT COUNT(*) FROM operation_queue", [], |r| r.get(0))?;
         if pending != 0 {
             return Err(rusqlite::Error::InvalidQuery);
@@ -636,9 +636,16 @@ impl StateDb {
     /// still closes). A recorded owner is never replaced. Returns whether anybody was adopted.
     pub fn adopt_owner_once(&self, candidate: Option<&crate::account_binding::Identity>) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version >= ADOPTION_CLOSED {
+        // Shut for good at nearly every start: no write lock is asked for then.
+        let shut = |conn: &Connection| -> Result<bool> {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            Ok(version >= ADOPTION_CLOSED)
+        };
+        if shut(&conn)? {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if shut(&tx)? {
             return Ok(false);
         }
         let adopted = match candidate.filter(|candidate| candidate.is_known()) {
@@ -689,8 +696,12 @@ impl StateDb {
     /// has compared `session` with. Returns whether it recorded.
     pub fn adopt_owner_for_startup_candidate(&self, session: &crate::account_binding::Identity) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
-        let adopted = session.is_known() && read_owner(&tx)?.is_none() && account_rows(&tx)? > 0;
+        // Nearly every start: an owner is on record, and no write lock is asked for.
+        if !session.is_known() || read_owner(&conn)?.is_some() {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let adopted = read_owner(&tx)?.is_none() && account_rows(&tx)? > 0;
         if adopted {
             write_owner(&tx, session)?;
         }
@@ -731,7 +742,7 @@ impl StateDb {
         first: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         first(&tx)?;
         for table in ACCOUNT_TABLES.iter().chain(DEVICE_TABLES.iter()) {
             tx.execute(&format!("DELETE FROM {table}"), [])?;

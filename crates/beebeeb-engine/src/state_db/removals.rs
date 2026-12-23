@@ -545,7 +545,7 @@ impl StateDb {
     /// the query is `WHERE parent_id = ?1` with a single bound parameter.
     pub fn delete_orphaned_children_of_absent_folder(&self, folder_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Find every direct child whose parent_id matches the absent folder.
         // Using `parent_id` (not path-prefix) because we have no path to start
@@ -671,7 +671,7 @@ impl StateDb {
     /// tree.
     pub fn prune_absent(&self, seen_file_ids: &HashSet<String>, snapshot_fetched_at: i64) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Candidate set: own-tree rows that are NOT pending an upload/op, not
         // mid-upload, and NOT stamped at/after the snapshot fetch time (a row a
         // recent local completion just touched can't be contradicted by an older
