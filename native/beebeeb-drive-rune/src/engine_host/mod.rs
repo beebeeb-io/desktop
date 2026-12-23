@@ -1980,6 +1980,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.pins.refresh();
     }
 
+    fn ask_pins_again(&mut self) -> bool {
+        self.pins.ask_again()
+    }
+
     fn item_of(&self, id: &str) -> Option<DriveItem> {
         // Not `local`: no sync root is needed to read one row, and a listing reads without one too.
         let state = self.engine.local_state_for_changes().ok()?;

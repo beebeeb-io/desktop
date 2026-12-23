@@ -459,6 +459,7 @@ impl<C: CredentialStores> Engine<C> {
         let mut view = self.view.read();
         view.paused = self.acct.sync_paused.load(Ordering::SeqCst);
         view.session_ended = self.acct.auth_health.is_expired();
+        view.server_answers = self.acct.auth_health.answers();
         view
     }
 

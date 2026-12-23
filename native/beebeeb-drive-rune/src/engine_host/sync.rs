@@ -153,6 +153,7 @@ pub fn tray_inputs_of(sync: &SyncView, status: &EngineStatusView) -> TrayInputs 
             .filter(|_| running && !sync.paused && status.is_syncing()),
         last_check: status.last_tick_ok_at.filter(|_| running),
         changes: status.changes.filter(|_| running),
+        server_answers: sync.server_answers,
         ..TrayInputs::default()
     }
 }
@@ -290,6 +291,20 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     /// Beebeeb (the Files window's banner, the Files list's error and Photos' empty state all come here).
     fn retry_list(&mut self) {
         self.engine.retry_first_list();
+    }
+
+    /// The plan question of this session (the No plan gate), on a worker.
+    fn ask_again(&mut self) -> bool {
+        if !self.engine.plan_unreached() {
+            return false;
+        }
+        let engine = self.engine.clone();
+        std::thread::Builder::new()
+            .name("plan-again".into())
+            .spawn(move || {
+                engine.ask_plan_again();
+            })
+            .is_ok()
     }
 }
 

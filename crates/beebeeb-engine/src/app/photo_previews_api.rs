@@ -72,7 +72,7 @@ fn from_call(error: AccountCallError) -> PreviewsRefused {
     match error {
         AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
         AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
-        AccountCallError::Offline => PreviewsRefused::Offline,
+        AccountCallError::Offline | AccountCallError::Unavailable => PreviewsRefused::Offline,
         AccountCallError::ServerError | AccountCallError::Unreadable => PreviewsRefused::Failed,
     }
 }
@@ -185,7 +185,7 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
             AccountCallError::Offline => "offline",
             AccountCallError::Unreadable => "unreadable",
             AccountCallError::NotSignedIn | AccountCallError::SessionEnded => "session_ended",
-            AccountCallError::ServerError => "server_error",
+            AccountCallError::ServerError | AccountCallError::Unavailable => "server_error",
         }
     };
     tracing::warn!(call, kind, status, "photo previews: a read failed");
@@ -511,7 +511,7 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) => {
                 return match super::settings_api::kind_of(&error) {
                     AccountCallError::NotSignedIn | AccountCallError::SessionEnded => moved,
-                    AccountCallError::Offline => stopped(Stopped::Offline),
+                    AccountCallError::Offline | AccountCallError::Unavailable => stopped(Stopped::Offline),
                     _ => stopped(Stopped::Failed),
                 };
             }

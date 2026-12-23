@@ -75,6 +75,8 @@ pub enum ActionError {
     /// An open editor holds edits that no save has landed: nothing was signed out (the host asks Save, Discard or
     /// Cancel; only [`Engine::sign_out_discarding_unsaved_for`] drops them).
     UnsavedEdits,
+    /// Something between this computer and Beebeeb answered that Beebeeb is away ([`AccountCallError::Unavailable`]).
+    Unavailable,
     /// Beebeeb answered with an error, an answer that did not read, or the engine did not finish (sign-out).
     Failed,
 }
@@ -86,6 +88,7 @@ impl ActionError {
             Self::NotSignedIn => "not signed in",
             Self::SessionEnded => "the session ended",
             Self::Offline => "offline",
+            Self::Unavailable => "the server is not available",
             Self::WrongPassword => "wrong password",
             Self::TooMany => "too many tries",
             Self::UnsavedEdits => "unsaved edits in an open document",
@@ -98,6 +101,7 @@ pub(super) fn from_call(error: AccountCallError) -> ActionError {
     match error {
         AccountCallError::NotSignedIn => ActionError::NotSignedIn,
         AccountCallError::Offline => ActionError::Offline,
+        AccountCallError::Unavailable => ActionError::Unavailable,
         AccountCallError::SessionEnded => ActionError::SessionEnded,
         AccountCallError::ServerError | AccountCallError::Unreadable => ActionError::Failed,
     }

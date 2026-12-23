@@ -178,6 +178,8 @@ pub(super) struct SecurityPart<C: CredentialStores> {
     failed_for: Option<SessionGeneration>,
     /// The last failure was Beebeeb out of reach.
     offline: bool,
+    /// The last read, or a part of it, got no answer from Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// The session the last read was asked for.
     asked_for: Option<SessionGeneration>,
     /// The session whose read found no session to ask under, and was asked again once for it.
@@ -199,6 +201,7 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
             started: None,
             failed_for: None,
             offline: false,
+            unreached: false,
             asked_for: None,
             retried_for: None,
             showing: false,
@@ -244,6 +247,15 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
         self.read();
     }
 
+    /// Beebeeb was reached: the page that shows is read again when its last read found no way to it.
+    pub(super) fn ask_again(&mut self) -> bool {
+        let due = self.showing && self.unreached && self.reading.is_none() && self.open();
+        if due {
+            self.read();
+        }
+        due
+    }
+
     fn read(&mut self) {
         if !self.can_ask() || self.reading.is_some() {
             return;
@@ -279,6 +291,7 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
             log("security: could not start a thread for a read");
             self.failed_for = Some(turn);
             self.offline = false;
+            self.unreached = false;
         }
     }
 
@@ -295,10 +308,9 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
             Ok(read) => {
                 let before = self.held.take().filter(|held| held.stamp == made_for);
                 let whole = read.security.is_ok() && read.score.is_ok();
-                self.offline = [read.security.as_ref().err(), read.score.as_ref().err()]
-                    .into_iter()
-                    .flatten()
-                    .any(|error| *error == AccountCallError::Offline);
+                let failed = [read.security.as_ref().err().copied(), read.score.as_ref().err().copied()];
+                self.offline = failed.contains(&Some(AccountCallError::Offline));
+                self.unreached = failed.into_iter().flatten().any(AccountCallError::asks_again);
                 // A part that failed keeps what was read for it before (this session's, this account's).
                 let held = Held {
                     stamp: made_for.clone(),
@@ -329,6 +341,7 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
                 log(format!("security: a read did not answer ({})", error.words()));
                 self.failed_for = Some(made_for.0);
                 self.offline = error == AccountCallError::Offline;
+                self.unreached = error.asks_again();
             }
         }
     }
@@ -363,6 +376,7 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
             self.started = None;
             self.failed_for = Some(self.engine.session_turn());
             self.offline = true;
+            self.unreached = true;
             changed = true;
         }
         while let Ok(answer) = self.rx.try_recv() {

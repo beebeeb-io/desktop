@@ -15,7 +15,8 @@
 //! under the session of the press, then re-read; a run makes JPEG previews of this PC's photos in the background
 //! (one run at a time, shared with the first run: [`shared_run`]). Off writes `enabled: false`, stops the run and
 //! deletes NOTHING. A run also starts once per unlocked session when the setting is on and JPEG (the engine reads
-//! the setting and decides). Never on a timer.
+//! the setting and decides); one that got no answer, or that lost the connection, is asked for again once Beebeeb was
+//! reached (`ask_again`). Never on a timer.
 //!
 //! Whose answer: every job carries the session and the account it was asked for and a generation; `pump` starts a
 //! new generation when the session turn, the gate or the account moved (a lock, an unlock, a sign-out, another
@@ -294,6 +295,8 @@ enum Answer {
     Chosen(Option<Measured>),
     /// A change was answered (`Err`: it was not made).
     Set(Result<(), PreviewsRefused>),
+    /// The session's own run could not be decided: Beebeeb did not answer.
+    StartUnreached,
 }
 
 struct Tagged {
@@ -330,6 +333,20 @@ pub struct PreviewsHost {
     toast: Option<&'static str>,
     /// Where the run stood at the last pump.
     last_run: RunState,
+    /// The session's own run got no answer from Beebeeb: asked for again once it was reached (`ask_again`).
+    start_unreached: bool,
+    /// The last run asked for here was a rebuild: one that stopped is the person's to start again (it begins at the
+    /// first photo).
+    rebuilding: bool,
+    /// How often a run that lost Beebeeb was started again since one went through, and when last: each waits twice as
+    /// long as the one before ([`resume_wait`]).
+    resumes: u32,
+    resumed_at: Option<Instant>,
+}
+
+/// How long after `resumes` starts in a row the next one waits: 30 seconds, doubled each time, half an hour at most.
+fn resume_wait(resumes: u32) -> Duration {
+    super::trash::RETRY_AFTER * (1 << resumes.saturating_sub(1).min(6))
 }
 
 impl PreviewsHost {
@@ -365,6 +382,10 @@ impl PreviewsHost {
             changing: false,
             toast: None,
             last_run: RunState::Idle,
+            start_unreached: false,
+            rebuilding: false,
+            resumes: 0,
+            resumed_at: None,
         }
     }
 
@@ -451,6 +472,32 @@ impl PreviewsHost {
         }
     }
 
+    /// Beebeeb was reached: the pane that shows is read again when its last read found no way to it, and the
+    /// session's run is asked for again when it did not start, or stopped, for want of Beebeeb (whatever pane shows).
+    pub fn ask_again(&mut self) -> bool {
+        if !self.mine() {
+            return false;
+        }
+        let read = self.open && !self.reading && matches!(self.failed, Some(READ_OFFLINE | CHANGE_LOCKED));
+        if read {
+            self.read();
+        }
+        let state = self.run_state();
+        let lost = state == RunState::Stopped(Stopped::Offline)
+            && self.resumed_at.is_none_or(|at| at.elapsed() >= resume_wait(self.resumes));
+        // Never over a run on its way (a start stops it), nor in place of a rebuild.
+        let run = !self.rebuilding && !matches!(state, RunState::Making { .. }) && (self.start_unreached || lost);
+        if run {
+            if lost {
+                self.resumes = self.resumes.saturating_add(1);
+                self.resumed_at = Some(Instant::now());
+            }
+            self.start_unreached = false;
+            self.send(Ask::SessionStart);
+        }
+        read || run
+    }
+
     /// Another pane opened.
     pub fn closed(&mut self) {
         self.open = false;
@@ -482,6 +529,10 @@ impl PreviewsHost {
             self.choosing = false;
             self.changing = false;
             self.toast = None;
+            self.start_unreached = false;
+            self.rebuilding = false;
+            self.resumes = 0;
+            self.resumed_at = None;
             if self.seen.is_some() {
                 self.send(Ask::SessionStart);
                 if self.open {
@@ -521,6 +572,7 @@ impl PreviewsHost {
                         facts.summary = summary;
                     }
                 }
+                Answer::StartUnreached => self.start_unreached = true,
                 Answer::Sample(sample) => self.sample = sample,
                 Answer::Chosen(picked) => {
                     self.choosing = false;
@@ -546,6 +598,10 @@ impl PreviewsHost {
             if matches!(self.last_run, RunState::Making { .. }) && !matches!(run, RunState::Making { .. }) && self.open
             {
                 self.read();
+            }
+            if run == RunState::Idle {
+                self.resumes = 0;
+                self.resumed_at = None;
             }
             self.last_run = run;
         }
@@ -679,6 +735,8 @@ impl PreviewsHost {
             return;
         }
         self.changing = true;
+        self.rebuilding = false;
+        self.start_unreached = false;
     }
 
     /// The switch. Off stops the run at once and deletes nothing; On makes previews in the background.
@@ -708,7 +766,9 @@ impl PreviewsHost {
     pub fn rebuild(&mut self) {
         if !self.mine() || !self.send(Ask::Rebuild) {
             self.toast = Some(CHANGE_LOCKED);
+            return;
         }
+        self.rebuilding = true;
     }
 
     /// Try again after a failed read.
@@ -771,7 +831,12 @@ fn work(engine: &Arc<dyn PreviewsEngine>, run: &PreviewRun, job: Job) -> Option<
                     start_run(engine.clone(), run, session, false)
                 }
                 Ok(_) => {}
-                Err(why) => log(format!("photo previews: the setting was not read ({})", why.kind())),
+                Err(why) => {
+                    log(format!("photo previews: the setting was not read ({})", why.kind()));
+                    if matches!(why, PreviewsRefused::Offline | PreviewsRefused::NotSignedIn) {
+                        return Some(Answer::StartUnreached);
+                    }
+                }
             }
             None
         }
