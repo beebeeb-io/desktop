@@ -958,7 +958,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
 /// window opens it, as it opens a pinned folder. Before `protected::poll`, which keeps the section and the folder shown
 /// together. `true`: the window changed.
 fn open_the_routes_folder(s: &mut State) -> bool {
-    let named = 
+    let named =
         matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files && route.folder.is_some());
     // The gate's own read of the top of Files comes first: Back leads to it.
     let gate_reads = s.folder_reads.pending.as_ref().is_some_and(|read| read.kind == ReadFor::Gate);
