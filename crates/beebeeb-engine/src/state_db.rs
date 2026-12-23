@@ -640,6 +640,9 @@ mod ops;
 mod photo_folders;
 mod removals;
 mod trash_fold;
+// 0.9.4: the deletes that were not done, listed for the person.
+mod refused_deletes;
+pub use refused_deletes::{DeleteEnd, RefusedDelete};
 mod trash_settle;
 mod schema;
 // drive-mac-093-10: the names the search index matches, read by query.

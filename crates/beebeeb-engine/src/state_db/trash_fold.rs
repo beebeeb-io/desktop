@@ -232,6 +232,40 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
     Ok(())
 }
 
+/// The trash `op_id` of `file_id` is not sent: it leaves the queue, and its item is live again, only online, with what
+/// went to the Trash with it. An item whose folder is in the Trash by now stays there with it, and is not listed.
+pub(super) fn end_trash_conn(
+    tx: &Connection,
+    op_id: &str,
+    file_id: &str,
+    listed: Option<super::DeleteEnd>,
+) -> Result<()> {
+    let before: String = tx.query_row(
+        "SELECT COALESCE(CASE WHEN json_valid(metadata_json)
+                              THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
+           FROM operation_queue WHERE op_id = ?1",
+        params![op_id],
+        |row| row.get(0),
+    )?;
+    tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+    let goes_with_its_folder: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
+                        WHERE f.file_id = ?1 AND p.status = 'trashing')",
+        params![file_id],
+        |row| row.get(0),
+    )?;
+    if goes_with_its_folder || has_trash_conn(tx, file_id)? {
+        return Ok(());
+    }
+    for row in rows_of_trash_conn(tx, file_id, &before)? {
+        take_back_conn(tx, &row, false, false)?;
+    }
+    if let Some(end) = listed {
+        super::refused_deletes::note_refused_delete_conn(tx, file_id, end)?;
+    }
+    Ok(())
+}
+
 /// The create, in the queue as `q`, was refused: by the account, for lack of permission or space, or it is out of tries. Or
 /// it is not sent at all: a new item in a folder somebody else shared.
 const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission', 'quota') OR q.attempts >= q.max_attempts
@@ -394,26 +428,25 @@ impl StateDb {
 
     /// The server refused the trash `op`, sent under `claim_id`, for good: it leaves the queue, and the item is live again,
     /// only online, with what went to the Trash with it. What was in the Trash before, or has a trash of its own in the
-    /// queue, stays there. `false`: the queue moved on, nothing is written.
-    pub fn drop_refused_trash(&self, op: &PendingOperation, claim_id: &str) -> Result<bool> {
+    /// queue, stays there. So it does with one whose tries are used up. `listed`: how it ended, for the person
+    /// ([`StateDb::refused_deletes`]); `None`: it was no delete of theirs. `false`: the queue moved on, nothing is written.
+    pub fn drop_refused_trash(
+        &self,
+        op: &PendingOperation,
+        claim_id: &str,
+        listed: Option<super::DeleteEnd>,
+    ) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let before: Option<String> = tx
-            .query_row(
-                "SELECT COALESCE(CASE WHEN json_valid(metadata_json)
-                                      THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
-                   FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2 AND kind = 'trash_file'",
-                params![op.op_id, claim_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let (Some(before), Some(file_id)) = (before, op.file_id.as_deref()) else {
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2 AND kind = 'trash_file')",
+            params![op.op_id, claim_id],
+            |row| row.get(0),
+        )?;
+        let Some(file_id) = op.file_id.as_deref().filter(|_| claimed) else {
             return Ok(false);
         };
-        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
-        for row in rows_of_trash_conn(&tx, file_id, &before)? {
-            take_back_conn(&tx, &row, false, false)?;
-        }
+        end_trash_conn(&tx, &op.op_id, file_id, listed)?;
         tx.commit()?;
         Ok(true)
     }
