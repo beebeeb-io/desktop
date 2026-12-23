@@ -69,7 +69,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         for containerItemIdentifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest
     ) throws -> NSFileProviderEnumerator {
-        FileProviderEnumerator(containerIdentifier: containerItemIdentifier, ipc: ipc)
+        FileProviderEnumerator(containerIdentifier: containerItemIdentifier, ipc: ipc, domain: domain)
     }
 
     func fetchContents(
@@ -744,10 +744,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     private let containerIdentifier: NSFileProviderItemIdentifier
     private let ipc: XPCBridge
+    private let domain: NSFileProviderDomain
 
-    init(containerIdentifier: NSFileProviderItemIdentifier, ipc: XPCBridge) {
+    init(containerIdentifier: NSFileProviderItemIdentifier, ipc: XPCBridge, domain: NSFileProviderDomain) {
         self.containerIdentifier = containerIdentifier
         self.ipc = ipc
+        self.domain = domain
         super.init()
     }
 
@@ -787,6 +789,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     containerIdentifier: containerIdentifier,
                     ipc: ipc
                 )
+                ExcludedNames.offerAgain(in: domain)
                 // Stable ordering: sort the FULL list once. Slicing a sorted
                 // list keeps every page's ordering stable across re-paging.
                 let sorted = models.sorted { lhs, rhs in
@@ -912,6 +915,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     },
                     page: { cursor in try ipc.listChanges(sinceAnchor: cursor, limit: limit) }
                 )
+                ExcludedNames.offerAgain(in: domain)
                 if !batch.updates.isEmpty {
                     observer.didUpdate(batch.updates)
                 }
@@ -1053,6 +1057,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             // for long (sendRequest times out at metadataTimeoutSeconds).
             var anchor: String?
             if let daemonAnchor = try? ipc.syncAnchor() {
+                ExcludedNames.offerAgain(in: domain)
                 // Task 1697 review fix: encode the daemon's raw decimal rowid
                 // into the wire form BEFORE handing it to the system or
                 // persisting it — a raw decimal fails decodeAnchor on the

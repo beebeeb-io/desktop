@@ -5,10 +5,14 @@
 //! Must not: say anything about an item the account already has: a rename to one of these names, or an edit under one,
 //! is the person's and is sent (`finder_edit.rs`, `finder_move.rs`).
 //!
-//! On a Mac an ignored item is excluded from sync: the system keeps it on disk. The list there holds only what the
-//! system, Office and LibreOffice make for themselves, by exact name, so a file is never left out for how its name
-//! ends or because of a space around it. Windows and Linux also leave out every unfinished name: there the file simply
-//! stays in the folder.
+//! On a Mac an ignored item is excluded from sync: the system keeps it on disk. The list there holds what the system,
+//! Office and LibreOffice make for themselves, by exact name, and a text editor's swap files; a file is never left out
+//! for another ending or because of a space around its name. Windows and Linux also leave out every unfinished name:
+//! there the file simply stays in the folder. A name left out for its ending only is left out for a new file
+//! ([`is_left_out_only_when_new`]).
+//!
+//! When this list gets shorter on a Mac, `ExcludedNames.rule` of the extension goes up by one, so the files that were
+//! left out are looked at again.
 
 use super::*;
 
@@ -24,6 +28,16 @@ pub fn is_system_file_name(name: &str) -> bool {
 /// A name that is never sent.
 pub fn is_ignored_finder_name(name: &str) -> bool {
     ignored_name(name, ON_A_MAC)
+}
+
+/// A name that is never sent for a new file, only because of its ending: an item the account has keeps such a name, and
+/// its edits are sent.
+pub(super) fn is_left_out_only_when_new(name: &str) -> bool {
+    left_out_only_when_new(name, ON_A_MAC)
+}
+
+fn left_out_only_when_new(name: &str, mac: bool) -> bool {
+    left_out_for_its_ending(name, mac) && !made_for_itself(name, mac) && !crate::follow_places::is_temporary_name(name)
 }
 
 /// The name of a file an app is still writing, or keeps beside another one: a browser's download, an editor's swap,
@@ -57,6 +71,20 @@ fn system_file_name(name: &str, mac: bool) -> bool {
 }
 
 fn ignored_name(name: &str, mac: bool) -> bool {
+    made_for_itself(name, mac) || left_out_for_its_ending(name, mac)
+}
+
+/// On a Mac the swap files of a text editor: they hold text that was not saved, and go when the editor closes.
+fn left_out_for_its_ending(name: &str, mac: bool) -> bool {
+    if !mac {
+        return is_unfinished_name(name);
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".swp") || lower.ends_with(".swo")
+}
+
+/// A file the system, an Office app or the engine makes for itself.
+fn made_for_itself(name: &str, mac: bool) -> bool {
     let read = read_as(name, mac);
     read.is_empty()
         || system_file_name(read, mac)
@@ -68,12 +96,8 @@ fn ignored_name(name: &str, mac: bool) -> bool {
         // LibreOffice/OpenOffice lock file: `.~lock.<name>#`
         || (read.starts_with(".~lock.") && read.ends_with('#'))
         || is_engine_partial_name(read)
-        || if mac {
-            // The file that holds a folder's own icon.
-            read == "Icon\r"
-        } else {
-            is_unfinished_name(read)
-        }
+        // The file that holds a folder's own icon.
+        || (mac && read == "Icon\r")
 }
 
 /// A file the engine itself is writing, by the exact names it makes: `.beebeeb-new-{pid}-{n}-{attempt}.part`
@@ -103,12 +127,10 @@ fn is_engine_partial_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    const UNFINISHED: [&str; 9] = [
+    const UNFINISHED: [&str; 7] = [
         "notes.temp",
         "budget.tmp",
         "letter.txt~",
-        ".report.swp",
-        ".report.swo",
         "song.part",
         "video.crdownload",
         "VIDEO.CRDOWNLOAD",
@@ -148,6 +170,33 @@ mod tests {
             assert!(is_unfinished_name(name), "{name:?}");
             assert!(!ignored_name(name, true), "{name:?} on a Mac");
             assert!(ignored_name(name, false), "{name:?} elsewhere, as before");
+        }
+    }
+
+    #[test]
+    fn a_swap_file_is_left_out_everywhere() {
+        for name in [".report.swp", ".report.swo", "Notes.SWP"] {
+            assert!(ignored_name(name, true), "{name:?} on a Mac");
+            assert!(ignored_name(name, false), "{name:?} elsewhere");
+            assert!(left_out_only_when_new(name, true) && left_out_only_when_new(name, false), "{name:?}");
+        }
+        assert!(!ignored_name("notes.swp.txt", true));
+    }
+
+    #[test]
+    fn only_an_ending_is_a_reason_that_ends_once_the_account_has_the_item() {
+        for name in UNFINISHED {
+            assert!(left_out_only_when_new(name, false), "{name:?}");
+        }
+        for name in [
+            "~$budget.tmp",
+            "._report.part",
+            "Thumbs.db",
+            "report.pdf",
+            ".report.9f8e7d6c-1234-4abc-9def-0123456789ab.tmp",
+            ".bb-moving-9f8e7d6c-1234-4abc-9def-0123456789ab.tmp",
+        ] {
+            assert!(!left_out_only_when_new(name, false), "{name:?}");
         }
     }
 

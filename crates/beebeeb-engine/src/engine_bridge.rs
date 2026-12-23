@@ -644,7 +644,7 @@ pub use landing::{
     FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
 mod ignored_names;
-use ignored_names::wait_for_an_unfinished_file;
+use ignored_names::{is_left_out_only_when_new, wait_for_an_unfinished_file};
 pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 
