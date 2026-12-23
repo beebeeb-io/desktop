@@ -10,6 +10,7 @@
 - **Dragging between Beebeeb folders in Finder (Mac):** this makes a copy instead of moving the item. Move it in the app for now. The next version fixes this.
 - **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` stays on your Mac and is not sent until it gets another name.
 - **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
+- **A second account on the same Mac:** once an account has synced on a Mac, another account can sign in there but does not sync. The first account keeps working as before.
 - **Going back:** if you go back to 0.9.2, turn the backup of your folders on again in Backups, and once more after you update.
 - **Linux:** the Linux app cannot sign in yet.
 
@@ -35,22 +36,26 @@
 - **Quitting while Beebeeb is locked:** your unsaved changes are kept, and offered when you open the file again.
 - **Files Beebeeb does not send (Mac):** a file such as `notes.tmp` that you put in the Beebeeb folder stays on your Mac. Before, macOS removed it.
 - **Version history:** a long list scrolls, so every Restore button can be reached, and the list shows as soon as it is loaded.
+- **Signing out right after creating an account:** you get the sign-in form again. Before, the window stayed on "Your account is ready".
+- **Text editor:** the overview beside a short text is as tall as the text. The Mac's app menu says Beebeeb.
 - **A file's date:** Free up space and the storage limit no longer change it.
 - **Background work:** one file with a name Windows does not allow made the app go through all your files every 30 seconds. It no longer does. The app also no longer reads your whole file list every 20 seconds.
 - **Large libraries:** a file moved to the Trash on another device no longer makes the app read all your other files.
 
 ### Verification
 
-- Test suite: run on Windows, Linux and macOS before the merge. Of the Mac tests, one timing test passed only on a second run, and those of the install service ran on our own Mac.
-- Real hardware smoke test: one run on a Windows 11 test machine, installed over an earlier build. Saving the way Word, Excel and Notepad do, deleting with the Delete key, Undo, renaming, moving and using the name of a deleted item again all reached the server with the right content.
+- Tests on macOS, on the final code: sync engine 3929 pass / 0 fail (its library alone: `test result: ok. 3799 passed`), app 4333 pass / 0 fail, updater 104 pass / 0 fail, install service 23 pass / 0 fail, Finder extension 119 pass / 0 fail. Seven of these failed in the first run because of the tests themselves; those tests were corrected and run again.
+- Tests on Linux, before the last small Mac changes: sync engine 3981 pass / 0 fail, app 4093 pass / 0 fail, updater 105 pass / 0 fail. Six outdated tests were corrected and run again. The final code was compiled again for Linux and Windows.
+- By hand on a Mac: one run on a test Mac (a virtual machine), installed over an earlier build. Sign-up with the master key saved and printed, sign-in and sign-out, unsaved text after the app was killed, saving, restoring an older version, renaming, moving, the Trash and undo, quitting with unsaved text, and light and dark in every window.
+- By hand on Windows: one run on a Windows 11 test machine, installed over an earlier build. Saving the way Word, Excel and Notepad do, deleting with the Delete key, Undo, renaming, moving and using the name of a deleted item again all reached the server with the right content.
 - Known on that machine, which has no graphics card: the open window uses about a fifth of one processor core while nothing happens, and the Storage page takes 1.9 seconds to open.
-- Not verified: the Mac version was reviewed, compiled and tested automatically, but not used by hand. Linux on real hardware. Memory use with a large library.
+- Not verified: the in-app update on a Mac from start to end. The part that replaces and restarts the app was proven on a test Mac with two test versions; pressing the button in 0.9.3 itself waits for the next version. Linux on real hardware. Memory use with a large library.
 
 ### Install / Update
 
 This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
 
-On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
+On macOS, 0.9.2 cannot install an update by itself: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
