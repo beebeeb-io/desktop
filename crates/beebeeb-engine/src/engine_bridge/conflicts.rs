@@ -63,13 +63,17 @@ impl EngineBridge {
             .as_ref()
             .and_then(|contract| contract.content_type.clone())
             .or_else(|| beebeeb_core::media::guess_mime_type(&file_name).map(str::to_string));
-        let name_encrypted = owned_metadata_for_name(
-            &self.db,
-            self.api.master_key(),
-            file_id,
-            &file_name,
-            content_type.as_deref(),
-        )?;
+        // An item from a share: sealed when it is sent, with the item's key from the share.
+        let name_encrypted = match shared_contract {
+            Some(_) => None,
+            None => Some(owned_metadata_for_name(
+                &self.db,
+                self.api.master_key(),
+                file_id,
+                &file_name,
+                content_type.as_deref(),
+            )?),
+        };
 
         let local_path = try_entry_place(&self.db, sync_root, file_id, &entry.path)?;
         // Task 2407 (core 2404): through a name that reaches a different file (a Windows 8.3 short name), "mine" is

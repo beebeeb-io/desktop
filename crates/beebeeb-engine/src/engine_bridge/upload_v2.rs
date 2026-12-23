@@ -256,7 +256,138 @@ pub(crate) enum RestoreSent {
     Yes,
 }
 
+/// A change that is not sent now: the key of its item is not on this device yet. It stays queued with its bytes, is
+/// listed as not sent, and is asked again on the queue's backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ItemKeyNotHere;
+
+impl std::fmt::Display for ItemKeyNotHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::state_db::WAITS_FOR_ITEM_KEY)
+    }
+}
+
+impl std::error::Error for ItemKeyNotHere {}
+
+fn item_key_not_here() -> EngineError {
+    anyhow::Error::new(ItemKeyNotHere).into()
+}
+
+/// What a change of an item from a share is sealed with: the item's key, and the record and sealed name of its
+/// current version. The name opens under the key.
+pub(super) struct SharedMaterial {
+    pub(super) key: FileKey,
+    pub(super) record: ContentRecord,
+    pub(super) name: String,
+}
+
+impl SharedMaterial {
+    /// The item's new `name`, on its current record and in the type its sealed name carries. A name that only stands
+    /// in for one this device could not read yet is not a new name: the item keeps the one it has.
+    pub(super) fn seal_new_name(&self, name: &str) -> Result<String, EngineError> {
+        if [ItemKind::File, ItemKind::Folder]
+            .iter()
+            .any(|kind| name == shared_placeholder_name(kind) || name == shared_claimed_name(kind))
+        {
+            return Ok(self.name.clone());
+        }
+        let current = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, &self.name)?;
+        let mime = current
+            .mime_type
+            .map(|current| beebeeb_core::media::guess_mime_type(name).map_or(current, str::to_string));
+        Ok(self.record.seal_name(&self.key, name, mime.as_deref())?)
+    }
+
+    /// Whether `sealed` opens under the item's key.
+    pub(super) fn opens(&self, sealed: &str) -> bool {
+        beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, sealed).is_ok()
+    }
+}
+
 impl EngineBridge {
+    /// What a change of `id` is sealed with when the item is from a share (`None`: an own item). Asked before anything
+    /// is sent; without the item's key it is [`ItemKeyNotHere`].
+    pub(super) async fn shared_material_of(
+        &self,
+        op: &PendingOperation,
+        id: &str,
+    ) -> Result<Option<SharedMaterial>, EngineError> {
+        if is_shared_item(&self.db, id)? {
+            return self.shared_row_material(&self.api, id).await.map(Some);
+        }
+        // Queued for an item of a share whose row is not here (any more): not an own item.
+        if super::parent_trashed::is_shared(op) {
+            return Err(item_key_not_here());
+        }
+        Ok(None)
+    }
+
+    /// The key of `id` from its share, as a read takes it, with the record and name the server holds now. The served
+    /// name must open under that key. An item the share has no key for is this account's own upload into the shared
+    /// folder when the served name is this account's ([`name_opens`]). An item with a key record is this account's own,
+    /// whatever its row says now: it takes no other key than its own.
+    async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
+        let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
+        let from_share = match self.shared_item_key(id, &contract).await {
+            Ok(key) => key,
+            Err(error) => {
+                let error = land_error_to_anyhow(error);
+                // A request that failed is the queue's to judge, as any other.
+                if error_http_status(&error).is_some() || has_transport_cause(&error) {
+                    return Err(error.into());
+                }
+                tracing::debug!(file_id = %id, "the item's key is not here yet");
+                return Err(item_key_not_here());
+            }
+        };
+        // Read last: what is sent is sealed on the record the server holds just before it.
+        let row = api.get_file(id).await?;
+        let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
+        let key = match from_share {
+            Some(key) => key,
+            None if name_opens(self.api.master_key(), id, served) => {
+                new_item_material(&self.db, self.api.master_key(), id)?.0
+            }
+            None => return Err(item_key_not_here()),
+        };
+        if self.db.get_owned_key_record(id)?.is_some()
+            && !owned_key_and_record(&self.db, self.api.master_key(), id)
+                .is_ok_and(|(own, _)| own.as_bytes() == key.as_bytes())
+        {
+            return Err(item_key_not_here());
+        }
+        let opened =
+            beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).map_err(|_| item_key_not_here())?;
+        let record = ContentRecord::of(&opened);
+        if let Some(version) = record.version {
+            self.db.observe_file_version(id, version.counter, None)?;
+        }
+        let (key, record, name) = newest_material(&self.db, id, key, record, Some(served.to_string()))?;
+        Ok(SharedMaterial {
+            key,
+            record,
+            name: name.unwrap_or_else(|| served.to_string()),
+        })
+    }
+
+    /// The key and current record an upload of `id` seals with: the share's for an item from a share, the new item's
+    /// own for a create, else the own item's.
+    pub(super) fn upload_material(
+        &self,
+        shared: Option<&SharedMaterial>,
+        is_create: bool,
+        id: &str,
+    ) -> Result<(FileKey, ContentRecord), EngineError> {
+        match shared {
+            Some(item) => {
+                let key = FileKey::from_bytes(*item.key.as_bytes());
+                newest_material(&self.db, id, key, item.record, None).map(|(key, record, _)| (key, record))
+            }
+            None if is_create => new_item_material(&self.db, self.api.master_key(), id),
+            None => owned_key_and_record(&self.db, self.api.master_key(), id),
+        }
+    }
+
     /// `POST .../versions/{version}/restore` for `file_id`, with the fresh metadata a protected file
     /// needs ([`restore_metadata`]). The server publishes that name in the transaction that makes the
     /// restored version current, and nothing is sent after it, as in core's client: each restore
@@ -358,13 +489,18 @@ impl EngineBridge {
     ///
     /// With `local_when_unreadable`, a read the server refuses with 403, 404 or 410 (the row is gone,
     /// or is not this account's to read) and a served name that does not open under this device's key (a request
-    /// row's, a blocked row's) give the local record.
+    /// row's, a blocked row's) give the local record. Without a key record here such a name says that the item's key is
+    /// not known ([`ItemKeyNotHere`]).
     pub(super) async fn row_material(
         &self,
         api: &ApiClient,
         id: &str,
         local_when_unreadable: bool,
     ) -> Result<(FileKey, ContentRecord, Option<String>), EngineError> {
+        if is_shared_item(&self.db, id)? {
+            let item = self.shared_row_material(api, id).await?;
+            return Ok((item.key, item.record, Some(item.name)));
+        }
         let (key, local, local_name) = owned_material(&self.db, self.api.master_key(), id)?;
         let row = match api.get_file(id).await {
             Ok(row) => row,
@@ -376,6 +512,13 @@ impl EngineBridge {
             }
             Err(error) => return Err(error.into()),
         };
+        if local_when_unreadable
+            && let Some(served) = row["name_encrypted"].as_str().filter(|served| served.starts_with('{'))
+            && beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_err()
+            && self.db.get_owned_key_record(id)?.is_none()
+        {
+            return Err(item_key_not_here());
+        }
         // A folder has no content and so no record to carry.
         if row["is_folder"].as_bool() == Some(true) {
             return Ok((key, local, local_name));

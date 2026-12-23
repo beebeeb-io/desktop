@@ -129,6 +129,7 @@ mod lifecycle;
 mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
+use upload_v2::{ItemKeyNotHere, SharedMaterial};
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
 pub(crate) mod backup_upload;
@@ -416,7 +417,7 @@ mod tests {
     use uploads_3::{ResumableUploadMock, ResumeMockMode, count_requests, init_item_id, resumable_create_op};
     #[cfg(target_os = "macos")] // the one test that restores over a landed save
     use uploads_5::list_seeded_version_as_protected;
-    use uploads_5::{fp_save, protect_seeded_row, queue_save, seed_uploaded_db_row, seed_uploaded_row};
+    use uploads_5::{fp_save, protect_seeded_row, purge_as_revoked, queue_save, seed_uploaded_db_row, seed_uploaded_row};
     #[cfg(unix)]
     use uploads_7::{land_one_save, remote_update};
     use uploads_8::{assert_kept_uploading, failing_passes};

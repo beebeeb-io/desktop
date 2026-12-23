@@ -306,10 +306,6 @@ async fn upload_purged_after_the_server_completed(during_complete: bool, master_
     seed_uploaded_row(&bridge, &server, PURGED);
     fp_save(&bridge, dir.path(), PURGED, "notes.txt", b"a save in a share", "1");
     let op_id = bridge.db.list_operations_for_file(PURGED).unwrap().remove(0).op_id;
-    let mut contract = bridge.db.get_file_contract_state(PURGED).unwrap().unwrap();
-    contract.namespace = Namespace::SharedWithMe;
-    contract.shared_root_id = Some("purged-root".into());
-    bridge.db.set_file_contract_state(&contract).unwrap();
     let mut outcome = None;
     let logs = if during_complete {
         // The server completes at once and answers 400 ms later; the share goes away
@@ -340,7 +336,7 @@ async fn upload_purged_after_the_server_completed(during_complete: bool, master_
                     })
                     .await
                     .expect("complete never reached the mock");
-                    bridge.db.purge_revoked_shared_content(&[]).unwrap();
+                    purge_as_revoked(&bridge.db, PURGED, "purged-root");
                 }
             );
         })
@@ -349,7 +345,7 @@ async fn upload_purged_after_the_server_completed(during_complete: bool, master_
         let db = bridge.db.clone();
         bridge.seams.arm("landing:after_complete", move || {
             run_competing(move || {
-                db.purge_revoked_shared_content(&[]).unwrap();
+                purge_as_revoked(&db, PURGED, "purged-root");
             })
         });
         capture_logs_async(async {

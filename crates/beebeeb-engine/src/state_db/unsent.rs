@@ -45,9 +45,10 @@ pub struct UnsentChange {
     /// A backup of a folder on this computer (LD-0113), not a change in the sync folder.
     pub backup: bool,
     /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `folder_in_trash`
-    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `not_marked_synced`,
-    /// `account_refused` (the account takes no changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`,
-    /// anything else as `other`). `quota` is also a change that waits for space and is tried again.
+    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `waiting_for_key` (not sent: the
+    /// key of its item is not here yet; asked again by the engine), `not_marked_synced`, `account_refused` (the account
+    /// takes no changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`, anything else as `other`). `quota`
+    /// is also a change that waits for space and is tried again.
     pub group: String,
     /// Unix seconds it was queued (for `not_marked_synced`, when it was held for review; 0 = not recorded).
     pub queued_at: i64,
@@ -169,6 +170,7 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_PARENT_TRASHED}'
                              THEN 'folder_in_trash'
                          WHEN q.attempts >= q.max_attempts THEN 'gave_up'
+                         WHEN q.last_error = '{WAITS_FOR_ITEM_KEY}' AND q.claim_id IS NULL THEN 'waiting_for_key'
                          {held_folder_case}
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
@@ -265,7 +267,7 @@ impl StateDb {
                     let claimed: bool = row.get(11)?;
                     // Spec D8: any class is a park, as the reconcile pass reads it; a held row keeps its own action.
                     let parked = !paused && error_class.is_some();
-                    let waits = !paused && matches!(group.as_str(), "waiting" | "quota" | WAITS_FOR_ACCOUNT);
+                    let waits = !paused && matches!(group.as_str(), "waiting" | "waiting_for_key" | "quota" | WAITS_FOR_ACCOUNT);
                     let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
                     let failed = !claimed && (backing_off || refused || (!parked && group == "gave_up"));

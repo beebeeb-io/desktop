@@ -14,6 +14,8 @@ pub mod fake_rest;
 pub mod fake_search_shards;
 pub mod fake_sessions;
 pub mod fake_sharing;
+#[cfg(test)]
+pub mod fake_shared;
 pub mod fake_signup;
 pub mod fake_uploads;
 pub mod large_account;

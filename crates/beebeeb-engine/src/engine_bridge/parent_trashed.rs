@@ -36,7 +36,7 @@ fn makes_an_item(op: &PendingOperation) -> bool {
 }
 
 /// A change in a folder shared with this account: never sent into a folder of its own instead.
-fn is_shared(op: &PendingOperation) -> bool {
+pub(super) fn is_shared(op: &PendingOperation) -> bool {
     operation_metadata(op).is_ok_and(|metadata| {
         ["shared_root_id", "share_id"]
             .iter()

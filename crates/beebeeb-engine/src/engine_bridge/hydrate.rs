@@ -991,6 +991,18 @@ impl EngineBridge {
                 .map(|key| beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes()))
                 .map_err(EngineError::from);
         }
+        self.shared_item_key(file_id, &contract)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("folder share is missing the child key").into())
+    }
+
+    /// The key of an item somebody else shared with this account, from its share. `None`: the shared folder lists no
+    /// key for it.
+    pub(super) async fn shared_item_key(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
         if !contract.can_read() {
             return Err(anyhow::anyhow!("shared item is not readable").into());
         }
@@ -1019,22 +1031,25 @@ impl EngineBridge {
 
         if mapping.is_folder {
             let (folder_key, folder_keys) = self.shared_folder_material(&mapping).await?;
-            let wrap = encrypted_file_key_from_folder_keys_response(&folder_keys, file_id)
-                .ok_or_else(|| anyhow::anyhow!("folder share is missing the child key"))?;
+            let Some(wrap) = encrypted_file_key_from_folder_keys_response(&folder_keys, file_id) else {
+                return Ok(None);
+            };
             self.shared_folder_child_key(
                 &folder_key,
                 &mapping.file_id,
                 file_id,
-                1,
+                if contract.item_kind == ItemKind::Folder { 2 } else { 1 },
                 wrap,
                 KeyCustody::from_folder_keys(&folder_keys),
             )
+            .map(Some)
         } else {
             let encrypted_file_key = mapping
                 .encrypted_file_key
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("share invite {share_id} is missing encrypted_file_key"))?;
             unwrap_direct_shared_file_key(self.api.master_key(), sender_public_key, file_id, encrypted_file_key)
+                .map(Some)
         }
     }
 

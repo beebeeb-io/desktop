@@ -186,21 +186,7 @@ impl EngineBridge {
             staged.retain();
             Ok(outcome)
         } else {
-            let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
-            self.enqueue_finder_operation(
-                kind,
-                Some(file_id),
-                target.parent_id,
-                Some(target.filename),
-                payload,
-                None,
-                None,
-                item_contract
-                    .as_ref()
-                    .and_then(|contract| contract.current_object_version_id.clone()),
-                crate::state_db::QueuedRow::Unchanged,
-            )
-            .map_err(land_error_to_anyhow)
+            self.queue_finder_metadata(target, file_id, item_contract)
         }
     }
 
@@ -223,7 +209,7 @@ impl EngineBridge {
             item_contract
                 .as_ref()
                 .and_then(|contract| contract.current_object_version_id.clone()),
-            None,
+            crate::state_db::QueuedRow::Unchanged,
         )
         .map_err(land_error_to_anyhow)
     }
@@ -236,13 +222,17 @@ impl EngineBridge {
         target: &FinderWriteTarget,
         item_contract: Option<&crate::state_db::FileContractState>,
     ) -> Result<(OperationKind, serde_json::Value), EngineError> {
-        let name_encrypted = owned_metadata_for_rename(
-            &self.db,
-            self.api.master_key(),
-            file_id,
-            &target.filename,
-            target.content_type.as_deref(),
-        )?;
+        // An item from a share: the name is sealed when it is sent, with the item's key from the share.
+        let name_encrypted = match item_contract {
+            Some(_) => None,
+            None => Some(owned_metadata_for_rename(
+                &self.db,
+                self.api.master_key(),
+                file_id,
+                &target.filename,
+                target.content_type.as_deref(),
+            )?),
+        };
         // Spec §7.2 (final review): a move is a change of parent, read against the row, so a
         // move to the top level (no parent) is a move too, and a rename in a folder is a
         // rename. With no row, a parent means a move, as before.
@@ -563,7 +553,11 @@ impl EngineBridge {
             .content_type
             .as_deref()
             .or_else(|| beebeeb_core::media::guess_mime_type(&target.filename));
-        let name_encrypted = owned_metadata_for_name(&self.db, self.api.master_key(), file_id, &target.filename, mime)?;
+        // An item from a share: sealed when it is sent, with the item's key from the share.
+        let name_encrypted = match item_contract {
+            Some(_) => None,
+            None => Some(owned_metadata_for_name(&self.db, self.api.master_key(), file_id, &target.filename, mime)?),
+        };
         let mut payload = serde_json::json!({
             "operation": Op::UploadVersion.as_str(),
             "name_encrypted": name_encrypted,

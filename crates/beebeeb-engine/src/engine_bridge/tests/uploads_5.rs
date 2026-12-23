@@ -270,6 +270,15 @@ impl VersionedServerState {
     }
 }
 
+/// The purge of a revoked share takes `file_id`, as content of the share `root`.
+pub(super) fn purge_as_revoked(db: &StateDb, file_id: &str, root: &str) {
+    let mut contract = db.get_file_contract_state(file_id).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    contract.shared_root_id = Some(root.into());
+    db.set_file_contract_state(&contract).unwrap();
+    db.purge_revoked_shared_content(&[]).unwrap();
+}
+
 /// A row the server holds at version 1 (seeded on the mock too).
 pub(super) fn seed_uploaded_row(bridge: &EngineBridge, server: &VersionedServerMock, file_id: &str) {
     server.seed_file(file_id, 1);

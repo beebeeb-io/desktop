@@ -261,6 +261,9 @@ pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 /// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
 pub const WAITS_FOR_SPACE: &str = "quota_exceeded";
 pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
+/// The `last_error` of a change that was not sent because the key of its item is not on this device yet. It is asked
+/// again on the queue's backoff.
+pub const WAITS_FOR_ITEM_KEY: &str = "item_key_not_here";
 
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
