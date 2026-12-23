@@ -21,6 +21,15 @@ pub struct FilledVersion {
     pub agreed_version: Option<i64>,
 }
 
+fn mark_ranges_stale_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    super::sql::fold_agreed_into_candidate_conn(conn, file_id)?;
+    conn.execute(
+        "UPDATE files SET minted_object_version_id = ?2 WHERE file_id = ?1 AND item_kind = 'file'",
+        params![file_id, STALE_RANGES],
+    )?;
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl StateDb {
     /// What `file_id`'s row records of its placeholder's bytes; empty when there is no row.
@@ -75,12 +84,47 @@ impl StateDb {
     pub fn mark_ranges_stale(&self, file_id: &str) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
-        super::sql::fold_agreed_into_candidate_conn(&tx, file_id)?;
-        tx.execute(
-            "UPDATE files SET minted_object_version_id = ?2 WHERE file_id = ?1 AND item_kind = 'file'",
-            params![file_id, STALE_RANGES],
-        )?;
+        mark_ranges_stale_conn(&tx, file_id)?;
         tx.commit()
+    }
+
+    /// [`Self::mark_ranges_stale`] for a file that only the engine marked as changed
+    /// (`windows_cf::fill_guard::marked_by_the_engine`); the edit held for it is released in the same transaction, since
+    /// the pass skips a file with one. A row that is marked already is not written again, so its `content_seq` stays.
+    /// `Some`: marked, `true` when it was not yet. `None`: nothing was written, since an operation waits for the file, a
+    /// failed fetch wrote into it (the poison sweep's), or its row is mid-transfer, in conflict or gone.
+    pub fn mark_unwritten_ranges_stale(&self, file_id: &str) -> Result<Option<bool>> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction()?;
+        let marked: Option<bool> = tx
+            .query_row(
+                "SELECT minted_object_version_id IS ?2 FROM files
+                 WHERE file_id = ?1 AND item_kind = 'file' AND status IN ('local', 'cloud_only', 'error')
+                   AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+                   AND NOT EXISTS (SELECT 1 FROM cf_poison p WHERE p.file_id = files.file_id)",
+                params![file_id, STALE_RANGES],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(marked) = marked else {
+            return Ok(None);
+        };
+        if !marked {
+            mark_ranges_stale_conn(&tx, file_id)?;
+        }
+        tx.execute("DELETE FROM held_edits WHERE file_id = ?1", params![file_id])?;
+        tx.commit()?;
+        Ok(Some(!marked))
+    }
+
+    /// Whether the placeholder of an online-only file may hold bytes: a fetch recorded some, or nobody can say.
+    pub fn may_hold_fetched_bytes(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND fetched_min_version != 0)",
+            params![file_id],
+            |row| row.get(0),
+        )
     }
 
     /// A streamed download ended whole: its candidate, recorded under `placeholder_hash` before its first byte, gets

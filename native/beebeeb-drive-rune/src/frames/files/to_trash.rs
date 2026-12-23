@@ -73,7 +73,7 @@ impl State {
             self.actions.toast_until = None;
         }
         // Refused before the source is asked (`protected.rs`).
-        let asked = if self.protects(&items) {
+        let asked = if self.keeps_unchanged(&items) {
             Err(ActionError::Protected)
         } else {
             self.actions.source.trash(&items)

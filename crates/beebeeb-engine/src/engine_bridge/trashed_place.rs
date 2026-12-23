@@ -421,6 +421,21 @@ impl EngineBridge {
         }
     }
 
+    /// 0.9.4: whether `error` refuses the trash `op` for good, of an item somebody else shared with this person or that
+    /// this person put in their folder. Not a refusal that ends by itself or by what the person does about the account.
+    pub(super) fn is_refused_shared_trash(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
+        let refused = error_http_status(error) == Some(403)
+            || engine_cause::<crate::api_client::ProtectedFolderRefused>(error).is_some();
+        let Some(file_id) = op.file_id.as_deref().filter(|_| refused && op.kind == OperationKind::TrashFile) else {
+            return false;
+        };
+        let shared = |id: &str| is_shared_item(&self.db, id).unwrap_or(false);
+        engine_cause::<crate::api_client::AccountRefused>(error).is_none()
+            && (super::parent_trashed::is_shared(op)
+                || shared(file_id)
+                || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
+    }
+
     /// Whether a person put the entry at `path` there: no row of the account and no leftover of a trashed item. A
     /// folder counts when it is a new one or something in it is new. What cannot be read counts as not new.
     fn is_new_here(&self, sync_root: &Path, path: &Path, depth: usize) -> bool {

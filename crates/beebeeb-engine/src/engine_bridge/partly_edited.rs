@@ -6,7 +6,8 @@
 //! - Bytes on disk are never written over ([`gaps`]): a program can write to a part that arrived while the rest is
 //!   still coming.
 //! - A change in a file that is not whole cannot be sent (its other bytes are not here), and nothing may be fetched
-//!   over it: it is held, in the list of held edits ([`hold`]), and the bytes stay.
+//!   over it: it is held, in the list of held edits ([`hold`]), and the bytes stay. A file that only the engine marked
+//!   as changed holds none (`fill_guard::marked_by_the_engine`): it is emptied, and opens again.
 
 use super::*;
 
@@ -139,8 +140,9 @@ pub(super) fn judge_unsettled(bridge: &EngineBridge, path: &Path, row: &FileEntr
                 LocalPathVerdict::Settled
             }
         }
-        // A download that was cut off leaves its record and part of the file; any other online-only file holds nothing.
-        FileStatus::CloudOnly if matches!(bridge.db.fetched_content(&row.file_id), Ok(Some(_))) => {
+        // A download that was cut off leaves its record and part of the file, and a file of unknown content may be partly
+        // here; any other online-only file holds nothing.
+        FileStatus::CloudOnly if matches!(bridge.db.may_hold_fetched_bytes(&row.file_id), Ok(true)) => {
             hold_if_edited(bridge, path, &row.file_id);
             LocalPathVerdict::Settled
         }

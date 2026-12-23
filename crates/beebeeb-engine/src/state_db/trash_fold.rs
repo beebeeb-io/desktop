@@ -33,15 +33,19 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
         "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
         params![folder_id],
     )?;
-    let is_folder: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'folder' AND namespace = 'my_files')
-            AND EXISTS(SELECT 1 FROM operation_queue WHERE kind IN ('trash_file', 'restore_file') AND op_id != ?2)",
-        params![folder_id, op.op_id],
-        |row| row.get(0),
-    )?;
-    if !is_folder {
+    // Also a folder someone shared with this person: its owner's Trash takes it in the same way. Only what is in it by the
+    // account's list is of the same kind.
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT namespace FROM files WHERE file_id = ?1 AND item_kind = 'folder'
+                AND EXISTS(SELECT 1 FROM operation_queue WHERE kind IN ('trash_file', 'restore_file') AND op_id != ?2)",
+            params![folder_id, op.op_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(kind) = kind else {
         return Ok(0);
-    }
+    };
     const MOVE_UNSENT: &str = "EXISTS (SELECT 1 FROM operation_queue m WHERE m.file_id = f.file_id
                 AND (m.kind = 'move_file'
                      OR CASE WHEN json_valid(m.metadata_json)
@@ -51,10 +55,10 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
         &format!(
             "WITH RECURSIVE inside(file_id) AS (
                  SELECT f.file_id FROM files f
-                  WHERE f.parent_id = ?1 AND +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE f.parent_id = ?1 AND +f.namespace = ?3 AND NOT {MOVE_UNSENT}
                  UNION
                  SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
-                  WHERE +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE +f.namespace = ?3 AND NOT {MOVE_UNSENT}
              )
              DELETE FROM operation_queue
               WHERE (kind = 'restore_file' OR (kind = 'trash_file' AND attempts = 0)) AND op_id != ?2 AND file_id != ?1
@@ -63,7 +67,7 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                  WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)"
         ),
-        params![folder_id, op.op_id],
+        params![folder_id, op.op_id, kind],
     )
 }
 
@@ -141,7 +145,7 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
                  SELECT ?1, 0
                  UNION
                  SELECT f.file_id, inside.depth + 1 FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
-                  WHERE inside.depth < 512 AND +f.status = 'trashing' AND +f.namespace = 'my_files'
+                  WHERE inside.depth < 512 AND +f.status = 'trashing'
                     AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                      WHERE o.file_id = f.file_id AND o.kind = 'trash_file')
                     AND f.file_id NOT IN (SELECT value FROM json_each(?2))
@@ -155,14 +159,18 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
 }
 
 /// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that waits (it is being sent, or was
-/// refused), or the folder it was in is not live.
+/// refused), or the folder it was in is not live. Nor for an item someone shared with this person once its trash was
+/// tried: it may be in its owner's Trash by then.
 fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
     let before: Option<String> = conn
         .prepare_cached(
             "SELECT COALESCE(CASE WHEN json_valid(o.metadata_json)
                                   THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
                FROM operation_queue o JOIN files f ON f.file_id = o.file_id
-              WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing' AND f.namespace = 'my_files'
+              WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing'
+                AND (f.namespace = 'my_files'
+                     OR NOT EXISTS (SELECT 1 FROM operation_queue t
+                                     WHERE t.file_id = ?1 AND t.kind = 'trash_file' AND t.attempts != 0))
                 AND (COALESCE(f.parent_id, '') = ''
                      OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND p.status != 'trashing'))
                 AND NOT EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = ?1 AND t.kind = 'trash_file'
@@ -311,6 +319,20 @@ impl StateDb {
         )
     }
 
+    /// Whether something was moved out of the folder `file_id` and the server does not know yet: what a queued trash of the
+    /// folder waits for (`claim_operation`), for a trash that does not go through the queue.
+    pub fn has_unsent_move_out_of(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM (SELECT ?1 AS file_id) AS this CROSS JOIN operation_queue AS earlier
+                                WHERE {MOVE_OUT_BEFORE_TRASH_SQL})"
+            ),
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
     /// The person took the delete of `file_id` back before its trash was sent: the trash leaves the queue and the item
     /// is live again, a folder with what went with it. `here`: the files whose bytes are wholly on this PC. `false`:
     /// nothing is written; the trash is being sent, was folded into a folder's, or its folder is not live. One that was
@@ -340,6 +362,80 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The server refused the trash `op`, sent under `claim_id`, for good: it leaves the queue, and the item is live again,
+    /// only online, with what went to the Trash with it. What was in the Trash before, or has a trash of its own in the
+    /// queue, stays there. `false`: the queue moved on, nothing is written.
+    pub fn drop_refused_trash(&self, op: &PendingOperation, claim_id: &str) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(CASE WHEN json_valid(metadata_json)
+                                      THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
+                   FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2 AND kind = 'trash_file'",
+                params![op.op_id, claim_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (Some(before), Some(file_id)) = (before, op.file_id.as_deref()) else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+        for row in rows_of_trash_conn(&tx, file_id, &before)? {
+            take_back_conn(&tx, &row, false, false)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
+    /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
+    /// only online. So does one of `share` itself. Found by `parent_id`, so with the new files made here that the account
+    /// does not list yet. Returns how many trashes there were.
+    pub fn keep_what_a_share_holds(&self, share: &str) -> Result<usize> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let waiting: Vec<(String, String, String)> = tx
+            .prepare_cached(
+                "WITH RECURSIVE inside(file_id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+                 )
+                 SELECT o.op_id, o.file_id, COALESCE(CASE WHEN json_valid(o.metadata_json)
+                                                         THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
+                   FROM inside CROSS JOIN operation_queue o ON o.file_id = inside.file_id
+                  WHERE o.kind = 'trash_file' AND (o.attempts = 0 OR o.file_id = ?1)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![share], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_>>()?;
+        for (_, file_id, before) in &waiting {
+            for row in rows_of_trash_conn(&tx, file_id, before)? {
+                take_back_conn(&tx, &row, false, false)?;
+            }
+        }
+        for (op_id, ..) in &waiting {
+            tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+        }
+        tx.commit()?;
+        Ok(waiting.len())
+    }
+
+    /// The shares, folders and files that others shared with this person, with a trash [`Self::keep_what_a_share_holds`]
+    /// would take back.
+    pub fn shares_with_waiting_trashes(&self) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+              WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
+                AND (o.attempts = 0 OR f.file_id = f.shared_root_id)
+                AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
     }
 
     /// The server lists `file_id`, which went to the Trash here with its folder, in the folder `parent` (`None`: the top

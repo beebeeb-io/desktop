@@ -722,7 +722,7 @@ pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
 use superseded::retire_superseded_conn;
 use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
-pub use unsent_cancel::{CancelDone, CancelNew};
+pub use unsent_cancel::{CancelDone, CancelNew, was_cancelled};
 
 mod types;
 use types::*;

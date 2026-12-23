@@ -21,16 +21,17 @@ pub const SORT_BY: usize = 6;
 pub fn entries(s: &State) -> Vec<Entry> {
     let grid = crate::frames::global::grid::on(s);
     // A protected folder takes no new folder, no upload and keeps its owner's order: the entries are shown, dimmed
-    // (DW-0414), as the toolbar's Sort menu does.
+    // (DW-0414), as the toolbar's Sort menu does. A folder shared to be looked at only takes nothing new either.
     let fixed = s.in_protected_folder();
+    let takes_nothing = fixed || s.in_read_only_share();
     vec![
-        Entry::keyed("new-folder", "New folder", crate::frames::files::key_label("Shift+N")).dimmed(fixed),
+        Entry::keyed("new-folder", "New folder", crate::frames::files::key_label("Shift+N")).dimmed(takes_nothing),
         Entry::keyed(
             "upload-files",
             "Upload files\u{2026}",
             crate::frames::files::key_label("O"),
         )
-        .dimmed(fixed),
+        .dimmed(takes_nothing),
         Entry::Sep,
         Entry::check("view-list", "as List", !grid),
         Entry::check("view-grid", "as Grid", grid),

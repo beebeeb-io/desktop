@@ -49,6 +49,8 @@ pub struct BackupPlaces {
     /// The folder asked about (`None`: the root of Files).
     pub folder: Option<String>,
     pub of_folder: BackupPlace,
+    /// The folder is one someone shared to be looked at only (or is in one): nothing in it can be added or changed.
+    pub shared_read_only: bool,
     /// Each row listed in the folder (hidden rows left out), with its place.
     pub rows: Vec<(String, BackupPlace)>,
 }
@@ -99,11 +101,18 @@ impl<C: CredentialStores> Engine<C> {
             return Err(LocalStateRefused::SessionChanged);
         }
         let folder = folder_id.map(str::to_string);
-        let (of_folder, rows) = state.with(|db| read_places(db, folder_id))??;
+        let ((of_folder, rows), shared_read_only) = state.with(|db| {
+            let shared_read_only = match folder_id {
+                Some(id) => crate::file_ops::is_shared_read_only(db, id).map_err(|_| LocalStateRefused::Unreadable)?,
+                None => false,
+            };
+            Ok((read_places(db, folder_id)?, shared_read_only))
+        })??;
         Ok(BackupPlaces {
             session,
             folder,
             of_folder,
+            shared_read_only,
             rows,
         })
     }

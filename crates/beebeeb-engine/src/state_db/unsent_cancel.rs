@@ -4,8 +4,22 @@
 //! desktop#423, P1 #2.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// The new files whose upload was cancelled in this run. The row of each is gone, and Windows still reports that its file
+/// went to the Recycle Bin: read by its place alone, that would be the delete of another item with the same name.
+static CANCELLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether the upload of the new file `file_id` was cancelled in this run ([`StateDb::cancel_new_upload`]).
+pub fn was_cancelled(file_id: &str) -> bool {
+    CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).contains(file_id)
+}
+
+fn not_cancelled(file_id: &str) {
+    CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).remove(file_id);
+}
 
 /// What the decision of [`StateDb::cancel_new_upload`] says of a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,11 +125,14 @@ impl StateDb {
             )?;
         }
         delete_file_conn(&tx, &file_id)?;
+        // Before the move: its events can be handled before the commit.
+        CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).insert(file_id.clone());
         if recycle(&path).is_err() {
+            not_cancelled(&file_id);
             tx.rollback()?;
             return Ok(CancelDone::NotMoved);
         }
-        tx.commit()?;
+        tx.commit().inspect_err(|_| not_cancelled(&file_id))?;
         Ok(CancelDone::Cancelled)
     }
 }

@@ -380,6 +380,7 @@ impl EngineBridge {
                     return LocalPathVerdict::Settled;
                 }
                 if os_in_sync == Some(true) {
+                    self.note_left_behind(&row.file_id, path);
                     return LocalPathVerdict::Settled;
                 }
                 let content = if whole {
@@ -388,7 +389,10 @@ impl EngineBridge {
                     Ok(SyncFolderContent::Unknown)
                 };
                 match content {
-                    Ok(SyncFolderContent::Agreed) => LocalPathVerdict::Settled,
+                    Ok(SyncFolderContent::Agreed) => {
+                        self.note_left_behind(&row.file_id, path);
+                        LocalPathVerdict::Settled
+                    }
                     Ok(SyncFolderContent::Changed { .. } | SyncFolderContent::Unknown) => {
                         *not_sent = Some(NotSentHere::LeftBehind);
                         LocalPathVerdict::Settled

@@ -174,10 +174,13 @@ fn refuse_if_protected(db: &StateDb, rel: &str, mutation: Mutation) -> Result<()
 
 fn refuse_if_shared_read_only(db: &StateDb, entry: Option<&FileEntry>) -> Result<(), DriveError> {
     let Some(entry) = entry else { return Ok(()) };
-    let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
-    let read_only =
-        contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0);
-    if read_only { Err(DriveError::ReadOnly) } else { Ok(()) }
+    if is_shared_read_only(db, &entry.file_id)? { Err(DriveError::ReadOnly) } else { Ok(()) }
+}
+
+/// Whether the item is someone else's, shared to be looked at only.
+pub(crate) fn is_shared_read_only(db: &StateDb, id: &str) -> Result<bool, DriveError> {
+    let contract = db.get_file_contract_state(id).map_err(DriveError::db)?;
+    Ok(contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +477,8 @@ fn unused_child_path(dir: &Path, name: &str) -> Result<PathBuf, DriveError> {
 }
 
 /// A file or folder that the server knows (has been synced), that is not mid-upload or in
-/// conflict, outside the protected Backups tree, and not read-only shared.
+/// conflict, outside the protected Backups tree, and not read-only shared. 0.9.4: nor a folder something was moved out of
+/// while that move is still to be sent: the server has it in the folder until then, and would trash it too.
 pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError> {
     if entry.remote_updated_at == 0 || matches!(entry.status, FileStatus::Uploading | FileStatus::Conflict) {
         return Err(DriveError::Conflict);
@@ -483,9 +487,13 @@ pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError
     if backup_protect::protected_reason(db, &own, entry.path.trim_matches('/'), Mutation::Trash).is_some() {
         return Err(DriveError::ReadOnly);
     }
+    // What was shared itself is its owner's to delete, whatever this account may change in it.
     let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
-    if contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0) {
+    if contract.is_some_and(|c| c.is_share_root() || c.is_shared() && !c.can_write()) {
         return Err(DriveError::ReadOnly);
+    }
+    if entry.is_dir() && db.has_unsent_move_out_of(&entry.file_id).map_err(DriveError::db)? {
+        return Err(DriveError::Conflict);
     }
     Ok(())
 }

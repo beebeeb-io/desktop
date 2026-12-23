@@ -35,7 +35,7 @@ impl State {
         }
         let rows = self.selected_rows();
         let [row] = rows[..] else { return false };
-        if self.protects(std::slice::from_ref(&self.listing.items[row])) {
+        if self.keeps_unchanged(std::slice::from_ref(&self.listing.items[row])) {
             self.failed(Action::Rename, ActionError::Protected, tx);
             return true;
         }
