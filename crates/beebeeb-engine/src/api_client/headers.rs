@@ -39,7 +39,8 @@ pub(super) const CLIENT_VERSION_HEADER_VALUE: &str = match option_env!("BEEBEEB_
 // server behaviour it gates, never globally. For this client those are the upload session (init, chunk,
 // complete) and the metadata update (`PATCH /api/v1/files/{id}`): the server refuses a v2-protocol write
 // without `file-write-v2` once v1 writes end, and a new name for a version-protected file without
-// `version-metadata-v1`. A write into an item somebody else shared adds one word ([`SealedFor`]). The value is the one core's own client sends (`beebeeb-client`
+// `version-metadata-v1`. A write into an item somebody else shared adds one word ([`SealedFor`]). The value is the one
+// core's own client sends (`beebeeb-client`
 // `NATIVE_CAPABILITIES`, `beebeeb-transfer` `V2_WRITE_CAPABILITIES`); neither constant is public, so it
 // is spelled here and pinned by a test.
 pub(super) const CAPABILITIES_HEADER_NAME: &str = beebeeb_core::direct_transfer::CAPABILITIES_HEADER;
@@ -51,10 +52,10 @@ const SHARED_WRITE_CAPABILITIES: &str = "file-write-v2, version-metadata-v1, sha
 
 const SHARED_WRITE_CAPABILITY: &str = "shared-write-v1";
 
-/// Who can open what a write call sends. The server takes a write into an item of somebody else only from a call that
-/// declares `shared-write-v1`: the promise that every name and all content it carries is sealed with the key the item's
-/// owner has. So this is not a guess about the item: a call takes [`SealedFor::ItsOwner`] only together with the key
-/// from the share (`engine_bridge`'s `SharedMaterial`), or when it carries nothing sealed at all (a trash).
+/// Who can open what a write call sends. A write into an item of somebody else declares `shared-write-v1`: the promise
+/// that every name and all content it carries is sealed with the key the item's owner has. So this is not a guess about
+/// the item: a call takes [`SealedFor::ItsOwner`] only together with the key from the share (`engine_bridge`'s
+/// `SharedMaterial`), or when it carries nothing sealed at all (a trash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealedFor {
     /// An item of this account, sealed with its own key. Never declared as anything else.

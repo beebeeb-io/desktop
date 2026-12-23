@@ -156,9 +156,8 @@ impl ApiClient {
     /// (reaped, completed, not this account's): the caller asks only to decide whether the file's
     /// in-flight upload is its own. A request that did not arrive, and a server error, is an error.
     ///
-    /// It never declares a write into somebody else's item: the session it asks about is one that will not be continued.
-    /// The server refuses the call for such an item and ends the session, so the next upload of it can start at once
-    /// (only the item's owner may abandon an upload).
+    /// It never declares a write into somebody else's item: the session it asks about is one that will not be continued,
+    /// and for such an item it is over with this question.
     pub async fn upload_session_is_live(&self, upload_session_id: &str) -> anyhow::Result<bool> {
         let url = format!(
             "{}/heartbeat",

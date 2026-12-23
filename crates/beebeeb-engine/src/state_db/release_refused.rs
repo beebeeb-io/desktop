@@ -153,8 +153,7 @@ const SHARED_KEY: &str = "refused_shared_changes_released";
 const SHARED_DONE: &str = "done";
 
 /// The edits, renames and moves of items somebody else shared that rest because the server refused them (403): paused,
-/// or parked with their class. Older versions sealed them with a key of this account, and the server takes no change of
-/// such an item from a version that does not say what it is sealed with.
+/// or parked with their class. They can go as they are: what is sent is sealed at sending.
 ///
 /// Never a delete: it is taken back ([`resting_shared_trash_sql`]). Nor a new file or folder: [`stopped_sql`] has those.
 const REFUSED_SHARED_SQL: &str = "origin IS NOT 'backup' AND claim_id IS NULL
@@ -290,10 +289,11 @@ fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&
     Ok(resting.len())
 }
 
-/// The shared item `file_id`, whose delete is not sent (and that has no other one in the queue), is only online again, so the placeholder pass makes its entry.
-/// With what is below it in the same share, found by `parent_id`, never an own row: what is in the Trash here, but not an
-/// item with a delete of its own in the queue or one of `before` (a JSON list of ids: there before the folder's delete);
-/// and what is no longer on this PC because the folder went, unless something of it is open.
+/// The shared item `file_id`, whose delete is not sent (and that has no other one in the queue), is only online again,
+/// so the placeholder pass makes its entry. With what is below it in the same share, found by `parent_id`, never an own
+/// row: what is in the Trash here, but not an item with a delete of its own in the queue or one of `before` (a JSON list
+/// of ids: there before the folder's delete); and what is no longer on this PC because the folder went, unless something
+/// of it is open.
 fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: &dyn Fn(&str) -> bool) -> Result<()> {
     // `CROSS JOIN` and `+` fix the plan: by `parent_id`.
     let rows: Vec<(String, String, String)> = tx
@@ -321,10 +321,13 @@ fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: 
         {
             continue;
         }
-        // As `set_status`: a row made online only has no bytes here. A new file that was not sent yet is an upload again.
+        // As `set_status`: a row made online only has no bytes here. A new file that was not sent yet is an upload again,
+        // and such a folder is only here.
         tx.execute(
             "UPDATE files SET content_hash = NULL, cache_path = NULL, cache_bytes = 0,
                  status = CASE WHEN EXISTS (
+                     SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id AND o.kind = 'create_folder')
+                 THEN 'local' WHEN EXISTS (
                      SELECT 1 FROM operation_queue o
                       WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
                         AND CASE WHEN json_valid(o.metadata_json)

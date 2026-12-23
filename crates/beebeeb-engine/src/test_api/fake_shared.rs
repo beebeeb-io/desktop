@@ -146,9 +146,8 @@ fn named(req: &Request) -> (Option<String>, Option<String>) {
     }
 }
 
-/// The server's rule for a write into somebody else's item: only from a call that declares it, asked before anything
-/// else. An undeclared delete by this app has its own answer, and what was shared itself is its owner's to delete. The
-/// server does not look at the declaration on an item of the caller's own; here it is a fault, because it is not true.
+/// Whether `req` declares what it is as this app has to: a write into somebody else's item says so, a write into an
+/// item of the caller's own does not. What was shared itself is its owner's to delete.
 fn refused_undeclared(req: &Request, member: bool) -> Option<Reply> {
     let (id, session) = named(req);
     let writes = match req.method.as_str() {
