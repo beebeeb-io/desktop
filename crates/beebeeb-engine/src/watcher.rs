@@ -986,6 +986,10 @@ fn event_row(
         };
     };
     let id = item_id_of(db, identity)?;
+    // The app put this file in the Recycle Bin as its upload was cancelled: it never was an item of the account.
+    if crate::state_db::was_cancelled(&id) {
+        return Ok(None);
+    }
     let named = db.get_file(&id)?;
     // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
     // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
