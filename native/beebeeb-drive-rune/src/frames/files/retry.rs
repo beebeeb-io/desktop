@@ -87,7 +87,8 @@ impl State {
         offers_try_again(action)
             && !matches!(
                 why,
-                ActionError::NotOnThisSystem
+                ActionError::Protected
+                    | ActionError::NotOnThisSystem
                     | ActionError::HoldsKept
                     | ActionError::NotYet
                     | ActionError::NotAFile

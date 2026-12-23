@@ -233,7 +233,8 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
 }
 
 /// The trash `op_id` of `file_id` is not sent: it leaves the queue, and its item is live again, only online, with what
-/// went to the Trash with it. An item whose folder is in the Trash by now stays there with it, and is not listed.
+/// went to the Trash with it. An item whose folder is in the Trash by now stays there with it, and is not listed: it comes
+/// back with its folder ([`goes_with_its_folder_conn`]).
 pub(super) fn end_trash_conn(
     tx: &Connection,
     op_id: &str,
@@ -254,8 +255,11 @@ pub(super) fn end_trash_conn(
         params![file_id],
         |row| row.get(0),
     )?;
-    if goes_with_its_folder || has_trash_conn(tx, file_id)? {
+    if has_trash_conn(tx, file_id)? {
         return Ok(());
+    }
+    if goes_with_its_folder {
+        return goes_with_its_folder_conn(tx, file_id);
     }
     for row in rows_of_trash_conn(tx, file_id, &before)? {
         take_back_conn(tx, &row, false, false)?;
@@ -263,6 +267,28 @@ pub(super) fn end_trash_conn(
     if let Some(end) = listed {
         super::refused_deletes::note_refused_delete_conn(tx, file_id, end)?;
     }
+    Ok(())
+}
+
+/// The delete of `file_id` ended, and it is in a folder that is in the Trash: the waiting trash of that folder, the nearest
+/// above that has one, does not count it as in the Trash before any more ([`note_trashed_before_conn`]).
+fn goes_with_its_folder_conn(tx: &Connection, file_id: &str) -> Result<()> {
+    // `CROSS JOIN` fixes the plan: up by the key of each row.
+    tx.prepare_cached(
+        "WITH RECURSIVE above(id, depth) AS (
+             SELECT parent_id, 1 FROM files WHERE file_id = ?1
+             UNION ALL
+             SELECT f.parent_id, above.depth + 1 FROM above CROSS JOIN files f ON f.file_id = above.id
+              WHERE above.depth < 512 AND f.status = 'trashing'
+         )
+         UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.trashed_before', json(
+                (SELECT json_group_array(value) FROM json_each(operation_queue.metadata_json, '$.trashed_before')
+                  WHERE value != ?1)))
+          WHERE op_id = (SELECT o.op_id FROM above CROSS JOIN operation_queue o ON o.file_id = above.id
+                          WHERE o.kind = 'trash_file' ORDER BY above.depth LIMIT 1)
+            AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json, '$.trashed_before') END = 'array'",
+    )?
+    .execute(params![file_id])?;
     Ok(())
 }
 

@@ -34,7 +34,7 @@ impl EngineBridge {
             return Ok(None);
         };
         if contract.is_shared() && !contract.can_write() {
-            return Err(anyhow::Error::new(SharedReadOnly { operation }).into());
+            return Err(anyhow::Error::new(SharedReadOnly { operation, share_root: contract.is_share_root() }).into());
         }
         Ok(Some(contract).filter(|contract| contract.is_shared()))
     }

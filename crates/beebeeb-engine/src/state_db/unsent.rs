@@ -73,7 +73,7 @@ pub struct UnsentChange {
     /// choice checks again (`state_db::parked_exit`). Empty when not parked, or when nothing in this build settles it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<super::ParkExit>,
-    /// The item is somebody else's.
+    /// The item is what somebody else shared itself, not something in a shared folder.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
     /// Task 2530: for a parked change with a way out, the file's version when the list was read: the version a choice
@@ -180,7 +180,7 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
                          ELSE 'waiting' END,
                     q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
-                    COALESCE(f.namespace = 'shared_with_me', 0)
+                    COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
              FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
              WHERE {UNSENT_KINDS_SQL}
              UNION ALL

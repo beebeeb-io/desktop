@@ -289,6 +289,9 @@ pub(super) fn send_rename(
             tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
             return Rename::Later;
         }
+        if !folder_stays(&was) && is_a_share(db, file_id) {
+            crate::engine_bridge::tell_refused(true);
+        }
         tracing::info!("upload driver: a rename or move that is not allowed is not sent; it is put back");
         return Rename::Known;
     }
@@ -382,7 +385,7 @@ pub(super) fn send_rename(
         if let Some(words) = refused {
             crate::backup_protect::note_refusal(&words);
         }
-        if refused_as_shared && !same_folder {
+        if refused_as_shared && !same_folder && is_a_share(db, file_id) {
             crate::engine_bridge::tell_refused(true);
         }
         tracing::info!(read_only, leaves_its_share, "upload driver: a rename or move that is not allowed is not sent; it is put back");
@@ -636,6 +639,7 @@ pub(super) fn keep_shares_that_are_gone(bridge: &EngineBridge, sync_root: &Path)
         if row.status == FileStatus::Trashing || (gone() && sync_root.is_dir()) {
             keep_a_share(bridge, sync_root, &row.file_id);
             crate::state_db::note_places_freed();
+            crate::engine_bridge::tell_refused(true);
         }
     }
 }

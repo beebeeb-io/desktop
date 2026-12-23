@@ -367,7 +367,7 @@ impl State {
         let for_photos = m.purpose == Purpose::PhotosMove;
         match self.actions.source.move_to(&m.items, target.id.as_deref()) {
             Ok(()) if for_photos => self.photos.moved(),
-            Err(why) if for_photos && why != ActionError::NameTaken => self.photos.move_left(),
+            Err(why) if for_photos && why != ActionError::NameTaken => self.photos.move_left(why),
             Ok(()) => {
                 self.forget_undo();
                 if self.listing.folder.id != target.id {

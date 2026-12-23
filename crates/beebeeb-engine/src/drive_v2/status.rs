@@ -199,6 +199,13 @@ const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will
 /// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
 pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
 
+/// A change this account may not make, refused by the server or here: its bytes stay.
+const NO_PERMISSION: &str = concat!(
+    "Not sent: this account can no longer change this item in Beebeeb. Your change stays on ",
+    device_word!(),
+    ". Nothing was lost."
+);
+
 /// Why a change did not sync, in plain words (DW-0428: "never a raw error code"). `None` when it has not stopped.
 pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if let Some(block) = change.blocked {
@@ -220,9 +227,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         }
         "permission" if change.shared && matches!(change.kind, "delete" | "move") => SOMEBODY_ELSES,
         // Also a new folder, a rename, a move or a delete: never "this file".
-        "permission" => {
-            concat!("Not sent: this account can no longer change this item in Beebeeb. Your change stays on ", device_word!(), ". Nothing was lost.")
-        }
+        "permission" => NO_PERMISSION,
         "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
         "waiting_for_key" => WILL_TRY_AGAIN,
@@ -455,6 +460,7 @@ fn held_reason(reason: &str, keep_both: bool) -> &'static str {
                 ". Nothing was lost."
             )
         }
+        "read_only_share" => NO_PERMISSION,
         _ => concat!("Not sent: ", device_word!(), " is holding this change back."),
     }
 }
@@ -538,6 +544,7 @@ fn not_sent_here_words(why: NotSentHere) -> &'static str {
             device_word!(),
             ". Nothing was lost."
         ),
+        NotSentHere::ReadOnlyShare => NO_PERMISSION,
     }
 }
 
@@ -559,7 +566,7 @@ pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
                 at: (file.since > 0).then(|| super::model::iso(file.since)),
                 // A new file in a folder that cannot be synced would not be sent either: the person moves it.
                 exits: match file.why {
-                    NotSentHere::NoFolder => Vec::new(),
+                    NotSentHere::NoFolder | NotSentHere::ReadOnlyShare => Vec::new(),
                     NotSentHere::LeftBehind | NotSentHere::NoItem => vec![Exit::UploadAsNew],
                 },
                 version: None,
@@ -582,7 +589,7 @@ pub fn refused_delete_problems(deletes: &[RefusedDelete]) -> Vec<SyncProblem> {
                 file_id: Some(delete.file_id.clone()),
                 name,
                 folder,
-                reason: match (delete.end.shared, delete.end.refused) {
+                reason: match (delete.end.share_root, delete.end.refused) {
                     (true, true) => SOMEBODY_ELSES,
                     // As `reason_for` has it, but for the change that stays: this one does not.
                     (false, true) => {

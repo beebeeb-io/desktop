@@ -308,6 +308,9 @@ pub(super) const HELD_BASE_UNKNOWN: &str = "base_unknown";
 
 pub(super) const HELD_CONTENT_UNKNOWN: &str = "content_unknown";
 
+/// 0.9.4: an edit of an item somebody else shared to be looked at only. Sent as any other once the account may change it.
+pub(super) const HELD_READ_ONLY_SHARE: &str = "read_only_share";
+
 /// [`SyncFolderContent`] of `file_id`'s bytes at `path`. `os_in_sync` is the Cloud Files in-sync
 /// state of its placeholder (Windows; `None` elsewhere): the platform clears it when the bytes
 /// change, and this engine sets it only on agreed content, so `Some(true)` is agreed without

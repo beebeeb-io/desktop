@@ -14,8 +14,8 @@ const KEY_END: &str = "refused_delete;";
 pub struct DeleteEnd {
     /// The server refused it. `false`: its tries are used up.
     pub refused: bool,
-    /// The item is somebody else's.
-    pub shared: bool,
+    /// The item is what somebody else shared itself, not something in a shared folder.
+    pub share_root: bool,
     pub at: i64,
 }
 
@@ -40,7 +40,7 @@ pub(super) fn note_refused_delete_conn(conn: &Connection, file_id: &str, end: De
         params![
             KEY,
             file_id,
-            serde_json::json!({ "refused": end.refused, "shared": end.shared, "at": end.at }).to_string()
+            serde_json::json!({ "refused": end.refused, "share_root": end.share_root, "at": end.at }).to_string()
         ],
     )?;
     Ok(())
@@ -62,7 +62,7 @@ impl StateDb {
                 is_dir: row.get(2)?,
                 end: DeleteEnd {
                     refused: end["refused"].as_bool().unwrap_or(true),
-                    shared: end["shared"].as_bool().unwrap_or(false),
+                    share_root: end["share_root"].as_bool().unwrap_or(false),
                     at: end["at"].as_i64().unwrap_or(0),
                 },
             })
@@ -92,7 +92,8 @@ impl StateDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stopped: Vec<(String, String, bool, bool)> = tx
             .prepare(&format!(
-                "SELECT q.op_id, q.file_id, q.paused_reason IS NOT NULL, COALESCE(f.namespace = 'shared_with_me', 0)
+                "SELECT q.op_id, q.file_id, q.paused_reason IS NOT NULL,
+                        COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
                    FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
                   WHERE q.kind = 'trash_file' AND q.origin IS NOT 'backup' AND q.claim_id IS NULL
                     AND q.file_id IS NOT NULL
@@ -106,8 +107,8 @@ impl StateDb {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<_>>()?;
-        for (op_id, file_id, refused, shared) in &stopped {
-            let end = DeleteEnd { refused: *refused, shared: *shared, at: now };
+        for (op_id, file_id, refused, share_root) in &stopped {
+            let end = DeleteEnd { refused: *refused, share_root: *share_root, at: now };
             super::trash_fold::end_trash_conn(&tx, op_id, file_id, Some(end))?;
         }
         tx.commit()?;

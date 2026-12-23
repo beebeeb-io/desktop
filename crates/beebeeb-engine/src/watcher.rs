@@ -798,7 +798,7 @@ pub(crate) async fn handle_delete_with(
     // Somebody else's, to be looked at only: nothing is queued, and it comes back at its place.
     if matches!(crate::file_ops::is_shared_read_only(bridge.db(), &entry.file_id), Ok(true)) {
         left_the_folder(bridge, sync_root, &entry);
-        crate::engine_bridge::tell_refused(true);
+        crate::engine_bridge::tell_refused(false);
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
@@ -1320,6 +1320,9 @@ pub async fn handle_rename_with(
         }
     };
     let Some(target_rel) = target_rel else {
+        if check == ProtectionCheck::Check && is_a_share(bridge.db(), &existing.file_id) {
+            crate::engine_bridge::tell_refused(true);
+        }
         left_the_folder(bridge, sync_root, &existing);
         return;
     };

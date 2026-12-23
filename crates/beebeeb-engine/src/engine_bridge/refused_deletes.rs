@@ -1,25 +1,29 @@
 //! 0.9.4: a delete that ends without being sent: the item is here again, it is listed (`state_db/refused_deletes.rs`),
-//! and the person is told. So is a move out of a folder somebody else shared.
+//! and the person is told. So is a move of what somebody else shared itself.
 
 use super::*;
 use crate::state_db::DeleteEnd;
 use std::sync::atomic::AtomicBool;
 
-/// A refusal nobody was told of yet: of an own item, and of somebody else's. The runner's pulse says each once
-/// ([`take_untold`]), however many items there were.
+/// A refusal nobody was told of yet: of any item, and of what somebody else shared itself. The runner's pulse says each
+/// once ([`take_untold`]), however many items there were.
 static OWN_UNTOLD: AtomicBool = AtomicBool::new(false);
 static SHARED_UNTOLD: AtomicBool = AtomicBool::new(false);
 
 /// A change of an item somebody else shared to be looked at only, refused before anything is queued.
 #[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct SharedReadOnly {
     pub operation: &'static str,
+    /// The item is what was shared itself, not something in it.
+    pub share_root: bool,
 }
 
 impl SharedReadOnly {
-    /// What the person is told in place of the text, for a delete or a move.
+    /// What the person is told in place of the text, for a delete or a move of what was shared itself.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn words(&self) -> Option<&'static str> {
-        matches!(self.operation, "delete" | "move").then_some(crate::drive_v2::status::SOMEBODY_ELSES)
+        (self.share_root && matches!(self.operation, "delete" | "move")).then_some(crate::drive_v2::status::SOMEBODY_ELSES)
     }
 }
 
@@ -34,12 +38,18 @@ impl std::error::Error for SharedReadOnly {}
 /// How many stopped deletes one transaction takes back.
 const BATCH: usize = 256;
 
-/// A delete was not done, or a move of an item somebody else shared. A flag: never waits, also in a callback.
-pub(crate) fn tell_refused(shared: bool) {
-    if shared { &SHARED_UNTOLD } else { &OWN_UNTOLD }.store(true, Ordering::SeqCst);
+/// A delete was not done, or (`share_root`) a delete or move of what somebody else shared itself. A flag: never waits, also
+/// in a callback.
+pub(crate) fn tell_refused(share_root: bool) {
+    if share_root { &SHARED_UNTOLD } else { &OWN_UNTOLD }.store(true, Ordering::SeqCst);
 }
 
-/// What was not told since the last call: `(an own item, somebody else's)`.
+/// Whether `file_id` is what somebody else shared itself.
+pub(super) fn is_share_root(db: &StateDb, file_id: &str) -> bool {
+    matches!(db.get_file_contract_state(file_id), Ok(Some(item)) if item.is_share_root())
+}
+
+/// What was not told since the last call: `(any item, what somebody else shared itself)`.
 pub(crate) fn take_untold() -> (bool, bool) {
     (
         OWN_UNTOLD.swap(false, Ordering::SeqCst),
@@ -65,18 +75,15 @@ impl EngineBridge {
         claim_id: &str,
         refused: bool,
     ) -> Result<bool, EngineError> {
-        let shared = super::parent_trashed::is_shared(op)
-            || op.file_id.as_deref().is_some_and(|id| {
-                is_shared_item(&self.db, id).unwrap_or(false) || self.is_in_a_share(id).unwrap_or(false)
-            });
-        let end = DeleteEnd { refused, shared, at: now_secs() };
+        let share_root = op.file_id.as_deref().is_some_and(|id| is_share_root(&self.db, id));
+        let end = DeleteEnd { refused, share_root, at: now_secs() };
         if !self.db.drop_refused_trash(op, claim_id, Some(end))? {
             return Ok(false);
         }
         // Its entry is made by the next tick's placeholder pass, one for all of them.
         crate::state_db::note_places_freed();
-        tell_refused(shared);
-        tracing::info!(op_id = %op.op_id, refused, shared, "a delete was not done; the item is put back");
+        tell_refused(share_root);
+        tracing::info!(op_id = %op.op_id, refused, shared = share_root, "a delete was not done; the item is put back");
         Ok(true)
     }
 

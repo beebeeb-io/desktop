@@ -812,7 +812,7 @@ impl EngineBridge {
                             if refused_rename {
                                 self.put_back_a_refused_rename(&op, &mut outcome);
                                 if op.kind == OperationKind::MoveFile
-                                    && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(false))
+                                    && op.file_id.as_deref().is_some_and(|id| super::refused_deletes::is_share_root(&self.db, id))
                                 {
                                     super::refused_deletes::tell_refused(true);
                                 }

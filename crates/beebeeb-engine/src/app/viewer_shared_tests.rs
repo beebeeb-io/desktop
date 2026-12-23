@@ -261,7 +261,7 @@ fn a_change_an_older_version_stopped_is_sent_once() {
         pc.send();
         assert_eq!(pc.drive.changes_sent(), Vec::<String>::new(), "{uploaded:?}: they rest");
 
-        assert_eq!(pc.start_again(), Some(RefusedShared { released: 2, taken_back: 0 }), "{uploaded:?}");
+        assert_eq!(pc.start_again(), Some(RefusedShared { released: 2, taken_back: 0, listed: 0 }), "{uploaded:?}");
         pc.send();
         assert_eq!(pc.shared_differs(NOTES, "notes.txt", edited.as_bytes()), None, "{uploaded:?}");
         assert_eq!(pc.shared_differs(PLAN, "renamed.txt", CONTENT), None, "{uploaded:?}");
@@ -284,7 +284,7 @@ fn a_stopped_edit_never_goes_over_a_newer_version() {
     pc.edit(PLAN, mine);
     pc.stopped(PLAN);
     pc.drive.owner.push_newer_version(PLAN, theirs.as_bytes()).unwrap();
-    assert_eq!(pc.start_again(), Some(RefusedShared { released: 1, taken_back: 0 }));
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 1, taken_back: 0, listed: 0 }));
     pc.send();
     let opened = pc.drive.opened_by(&pc.drive.owner, PLAN);
     assert_eq!(opened, Ok(("plan.txt".into(), theirs.as_bytes().to_vec())));
@@ -301,7 +301,7 @@ fn a_delete_an_older_version_stopped_is_taken_back() {
     pc.delete(PLAN);
     let op = pc.stopped(PLAN);
     assert_eq!(pc.db.retry_unsent_change(&op, pc.now.get()).unwrap(), RetryOutcome::Held);
-    assert_eq!(pc.start_again(), Some(RefusedShared { released: 0, taken_back: 1 }));
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 0, taken_back: 1, listed: 1 }));
     pc.send();
     assert_eq!(pc.drive.changes_sent(), Vec::<String>::new());
     assert!(pc.db.list_operations_for_file(PLAN).unwrap().is_empty());
