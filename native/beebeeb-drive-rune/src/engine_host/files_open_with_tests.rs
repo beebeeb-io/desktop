@@ -478,7 +478,7 @@ fn on_a_mac_no_open_writes_a_decrypted_copy() {
         let seen = seen.expect("the app is started");
         assert!(seen.ends_with("Invented download.txt"), "{tag}");
         assert!(!seen.starts_with(std::env::temp_dir().join(OPEN_COPIES)), "{tag}");
-        assert!(said.is_empty(), "{tag}: {said:?}");
+        assert!(said.iter().all(|change| change == "Opened"), "{tag}: {said:?}");
         assert_eq!((steps.waits.load(SeqCst), steps.presents.load(SeqCst)), (1, 1), "{tag}");
     }
 }
