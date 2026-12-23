@@ -271,16 +271,7 @@ impl StateDb {
     /// Whether another item at `path`, a place of `file_id`, is a new one whose create is in the queue. On a Mac: one that
     /// waits because of a shared folder.
     pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM files f JOIN operation_queue o ON o.file_id = f.file_id
-                                WHERE f.path IN (?1, ?2) AND f.file_id != ?3 AND f.status != 'trashing'
-                                  AND {CREATE_OP_SQL} AND (?4 OR o.last_error = '{WAITS_FOR_ITEM_KEY}'))"
-            ),
-            params![path, toggled_slash(path), file_id, cfg!(not(target_os = "macos"))],
-            |row| row.get(0),
-        )
+        new_item_is_at_conn(&self.0.lock().expect("state_db mutex poisoned"), path, file_id)
     }
 
     /// Where the entry of the shared file `file_id` was in the sync folder before it was renamed or moved here, the newest
@@ -293,6 +284,18 @@ impl StateDb {
         }
         Ok(places)
     }
+}
+
+pub(super) fn new_item_is_at_conn(conn: &Connection, path: &str, file_id: &str) -> Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN operation_queue o ON o.file_id = f.file_id
+                            WHERE f.path IN (?1, ?2) AND f.file_id != ?3 AND f.status != 'trashing'
+                              AND {CREATE_OP_SQL} AND (?4 OR o.last_error = '{WAITS_FOR_ITEM_KEY}'))"
+        ),
+        params![path, toggled_slash(path), file_id, cfg!(not(target_os = "macos"))],
+        |row| row.get(0),
+    )
 }
 
 /// `sync_state`: the places the entry of a shared file left (this and its id), a JSON list, each as a line of

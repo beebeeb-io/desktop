@@ -210,7 +210,10 @@ impl StateDb {
     /// Make the next `limit` changes of [`REFUSED_SHARED_SQL`] due again, each looked at as it is now, and after the last
     /// of them take the deletes that rest ([`resting_shared_trash_sql`]) out of the queue, `limit` at a time, their items
     /// only online again. `None` when this database is done with it: what comes to rest after that rests as any other.
-    /// `gone`: nothing is at this path of the sync folder.
+    /// `gone`: nothing is at this path of the sync folder. `ordinary`: a file that is no placeholder is.
+    ///
+    /// A rename that was a step of a save is never sent: it leaves the queue ([`take_back_a_save_rename_conn`]). One that
+    /// stays where it is no longer holds the item's name against what the owner's list says.
     ///
     /// Once per change, also when the app is stopped halfway: how far it is, is written in the same transaction. What is
     /// sent is sealed at sending, so the name such a change was queued with is not used.
@@ -219,6 +222,7 @@ impl StateDb {
         limit: usize,
         now: i64,
         gone: &dyn Fn(&str) -> bool,
+        ordinary: &dyn Fn(&str) -> bool,
     ) -> Result<Option<RefusedShared>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -239,9 +243,24 @@ impl StateDb {
             })?
             .collect::<Result<_>>()?;
         let mut released = 0;
+        let mut put_back = false;
         for (_, op_id, kind) in &batch {
             let goes = match OperationKind::from_str(kind) {
-                OperationKind::RenameFile | OperationKind::MoveFile => new_place_still_stands_conn(&tx, op_id)?,
+                OperationKind::RenameFile | OperationKind::MoveFile => {
+                    if take_back_a_save_rename_conn(&tx, op_id, gone, ordinary)? {
+                        put_back = true;
+                        continue;
+                    }
+                    let stands = new_place_still_stands_conn(&tx, op_id)?;
+                    if !stands && cfg!(not(target_os = "macos")) {
+                        tx.execute(
+                            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+                             WHERE op_id = ?1 AND json_valid(metadata_json)",
+                            params![op_id],
+                        )?;
+                    }
+                    stands
+                }
                 _ => may_be_sent_conn(&tx, op_id, REFUSED_SHARED_SQL, true)?,
             };
             if goes {
@@ -262,12 +281,156 @@ impl StateDb {
             params![SHARED_KEY, reached],
         )?;
         tx.commit()?;
+        if put_back {
+            note_places_freed();
+        }
         Ok(Some(RefusedShared { released, taken_back }))
     }
 }
 
-/// Take the next `limit` deletes of [`resting_shared_trash_sql`] out of the queue. Any other change of the item keeps its
-/// place there. Returns how many.
+/// A rename or move made in the sync folder that waits in the queue, with where its item is by its row.
+struct WaitingRename {
+    file_id: String,
+    name_only: bool,
+    /// The name it gives, and the folder a move takes the item to.
+    name: String,
+    into: Option<String>,
+    vacated_path: String,
+    vacated_parent_id: Option<String>,
+    path: String,
+    parent_id: Option<String>,
+}
+
+fn folder_of(path: &str) -> &str {
+    path.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn in_folder(folder: &str, name: &str) -> String {
+    let folder = folder.trim_matches('/');
+    if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
+}
+
+impl WaitingRename {
+    /// `None`: it does not say where the item was, or not by the row's path alone.
+    fn read_conn(conn: &Connection, op_id: &str) -> Result<Option<Self>> {
+        conn.prepare_cached(
+            "SELECT f.file_id, o.kind = 'rename_file', o.target_path, NULLIF(o.parent_id, ''),
+                    json_extract(o.metadata_json, '$.vacated_path'),
+                    NULLIF(json_extract(o.metadata_json, '$.vacated_parent_id'), ''), f.path, NULLIF(f.parent_id, '')
+               FROM operation_queue o JOIN files f ON f.file_id = o.file_id
+              WHERE o.op_id = ?1 AND o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL
+                AND CASE WHEN json_valid(o.metadata_json)
+                         THEN json_extract(o.metadata_json, '$.local_rename') = 1
+                              AND json_type(o.metadata_json, '$.vacated_path') = 'text'
+                              AND json_type(o.metadata_json, '$.vacated_line') IS NOT 'object' END",
+        )?
+        .query_row(params![op_id], |row| {
+            Ok(Self {
+                file_id: row.get(0)?,
+                name_only: row.get(1)?,
+                name: path_leaf(&row.get::<_, String>(2)?).to_string(),
+                into: row.get(3)?,
+                vacated_path: row.get(4)?,
+                vacated_parent_id: row.get(5)?,
+                path: row.get(6)?,
+                parent_id: row.get(7)?,
+            })
+        })
+        .optional()
+    }
+
+    /// Whether the row is where this change put it.
+    fn is_at_target(&self) -> bool {
+        path_leaf(&self.path) == self.name && (self.name_only || self.parent_id == self.into)
+    }
+
+    /// The row goes back to where this change took it from: a rename's only to the name it had, in the folder it is in now.
+    fn put_back_conn(&self, conn: &Connection) -> Result<()> {
+        let (path, parent_id) = if self.name_only && self.parent_id != self.vacated_parent_id {
+            (in_folder(folder_of(&self.path), path_leaf(&self.vacated_path)), self.parent_id.as_deref())
+        } else {
+            (self.vacated_path.clone(), self.vacated_parent_id.as_deref())
+        };
+        move_row_with_entry_conn(conn, &self.file_id, &self.path, &path, parent_id)?;
+        super::moved_places::forget_place_conn(conn, &self.file_id)
+    }
+}
+
+/// The rename or move `op_id` of a file was a step of a save when the place it left has a file again, an ordinary one or a
+/// new item whose create is in the queue, and nothing is where it took the item: the program deleted that. It is not sent
+/// and leaves the queue, and the item is at its old place again, where the new bytes are. `false`: it was none.
+fn take_back_a_save_rename_conn(
+    tx: &Connection,
+    op_id: &str,
+    gone: &dyn Fn(&str) -> bool,
+    ordinary: &dyn Fn(&str) -> bool,
+) -> Result<bool> {
+    if !cfg!(any(target_os = "windows", test)) {
+        return Ok(false);
+    }
+    let Some(rename) = WaitingRename::read_conn(tx, op_id)? else {
+        return Ok(false);
+    };
+    let Some(row) = get_file_conn(tx, &rename.file_id)?.filter(|row| !row.is_dir()) else {
+        return Ok(false);
+    };
+    let on_disk = |path: &str| super::moved_places::disk_path_conn(tx, &row.file_id, path);
+    let old_place_taken = ordinary(&on_disk(&rename.vacated_path)?)
+        || super::new_in_share::new_item_is_at_conn(tx, &rename.vacated_path, &row.file_id)?;
+    if !old_place_taken {
+        return Ok(false);
+    }
+    let target = if rename.is_at_target() {
+        row.path.clone()
+    } else if rename.name_only {
+        in_folder(folder_of(&rename.vacated_path), &rename.name)
+    } else {
+        let folder = match &rename.into {
+            Some(into) => match get_file_conn(tx, into)? {
+                Some(folder) => folder.path,
+                None => return Ok(false),
+            },
+            None => String::new(),
+        };
+        in_folder(&folder, &rename.name)
+    };
+    if !gone(&on_disk(&target)?) {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+    if rename.is_at_target() {
+        rename.put_back_conn(tx)?;
+        record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
+    }
+    tracing::info!(op_id = %op_id, "engine start: a refused rename of a shared item was a step of a save; it is not sent");
+    Ok(true)
+}
+
+/// The delete of `file_id` is not sent, so its renames and moves that rest are not either: they leave the queue, and the
+/// item is where the first of them took it from.
+fn take_back_resting_renames_conn(tx: &Connection, file_id: &str) -> Result<()> {
+    let resting: Vec<String> = tx
+        .prepare_cached(&format!(
+            "SELECT op_id FROM operation_queue
+              WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file') AND claim_id IS NULL
+                AND (paused_reason IN {REFUSAL_PAUSES_SQL} OR (paused_reason IS NULL AND attempts >= max_attempts))
+              ORDER BY created_at DESC, rowid DESC"
+        ))?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    for op_id in resting {
+        if let Some(rename) = WaitingRename::read_conn(tx, &op_id)? {
+            tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+            if rename.is_at_target() {
+                rename.put_back_conn(tx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Take the next `limit` deletes of [`resting_shared_trash_sql`] out of the queue, with the renames of the item that rest
+/// too. Any other change of the item keeps its place there. Returns how many.
 fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&str) -> bool) -> Result<usize> {
     let resting: Vec<(String, Option<String>, String)> = tx
         .prepare(&format!(
@@ -283,6 +446,7 @@ fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&
     for (op_id, file_id, before) in &resting {
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         if let Some(file_id) = file_id {
+            take_back_resting_renames_conn(tx, file_id)?;
             shared_item_is_back_conn(tx, file_id, before, gone)?;
         }
     }

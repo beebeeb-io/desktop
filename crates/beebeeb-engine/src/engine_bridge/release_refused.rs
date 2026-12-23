@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::state_db::RefusedShared;
+use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
 /// How many changes one transaction takes, so the database is never held for a whole long queue.
 const BATCH: usize = 256;
@@ -86,9 +87,16 @@ impl EngineBridge {
     pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
         let gone = |rel: &str| cfg!(any(target_os = "windows", test)) && nothing_is_at(sync_root, rel);
+        let ordinary = |rel: &str| {
+            cfg!(any(target_os = "windows", test))
+                && crate::stored_path::path_under(sync_root, rel).is_some_and(|place| {
+                    std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_file())
+                        && entry_identity_at(&place) == EntryIdentity::NotPlaceholder
+                })
+        };
         let mut done: Option<RefusedShared> = None;
         while !self.is_stopping()
-            && let Some(more) = self.db.release_refused_shared_changes(BATCH, now, &gone)?
+            && let Some(more) = self.db.release_refused_shared_changes(BATCH, now, &gone, &ordinary)?
         {
             let so_far = done.unwrap_or_default();
             done = Some(RefusedShared {
