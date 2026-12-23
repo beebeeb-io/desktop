@@ -23,6 +23,14 @@ const NOTHING_OPEN_SQL: &str = "NOT EXISTS (SELECT 1 FROM operation_queue WHERE 
        AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
        AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)";
 
+/// Whether nothing of the item `file_id` is open: [`NOTHING_OPEN_SQL`], and no edit of it is held.
+pub(super) fn nothing_open_conn(tx: &Connection, file_id: &str) -> Result<bool> {
+    tx.prepare_cached(&format!(
+        "SELECT {NOTHING_OPEN_SQL} AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)"
+    ))?
+    .query_row(params![file_id], |row| row.get(0))
+}
+
 /// Whether the item, or a folder it is in, has its entry at another place than its row says (`moved_places`, which a
 /// database of this version may not have): then "not at the row's place" says nothing.
 pub(super) fn placed_elsewhere_conn(tx: &Connection, file_id: &str) -> Result<bool> {

@@ -1,14 +1,15 @@
 //! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
 //! what the person wanted then may not be what they want now, so those stay listed under "Not sent". A refused rename or
-//! move of an item somebody else shared is: the server refused every change an older version made to such an item
-//! ([`EngineBridge::release_refused_shared_changes`]).
+//! move of an item somebody else shared is, and a delete of one is taken back: the server refused every change an older
+//! version made to such an item ([`EngineBridge::release_refused_shared_changes`]).
 //!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
 //! due, and an edit still goes up over the version it was made on.
 
 use super::*;
+use crate::state_db::RefusedShared;
 
 /// How many changes one transaction takes, so the database is never held for a whole long queue.
 const BATCH: usize = 256;
@@ -70,15 +71,28 @@ impl EngineBridge {
         Ok(Some(released))
     }
 
-    /// Make the changes of items somebody else shared that the server refused due again, once per database: `Some(how
-    /// many)` the one time it is done, `None` after that. A start that was cut goes on where it was.
-    pub fn release_refused_shared_changes(&self, now: i64) -> Result<Option<usize>, EngineError> {
-        let mut released = None;
+    /// Make the changes of items somebody else shared that the server refused due again, and take back their deletes that
+    /// rest, once per database: `Some(how many)` the one time it is done, `None` after that. A start that was cut goes on
+    /// where it was. The placeholder pass of this start makes the entries of what came back.
+    pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
+        // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
+        let folder_is_here = cfg!(any(target_os = "windows", test)) && sync_root.is_dir();
+        let gone = |rel: &str| {
+            folder_is_here
+                && crate::stored_path::path_under(sync_root, rel).is_some_and(|place| {
+                    std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+        };
+        let mut done: Option<RefusedShared> = None;
         while !self.is_stopping()
-            && let Some(more) = self.db.release_refused_shared_changes(BATCH, now)?
+            && let Some(more) = self.db.release_refused_shared_changes(BATCH, now, &gone)?
         {
-            released = Some(released.unwrap_or(0) + more);
+            let so_far = done.unwrap_or_default();
+            done = Some(RefusedShared {
+                released: so_far.released + more.released,
+                taken_back: so_far.taken_back + more.taken_back,
+            });
         }
-        Ok(released)
+        Ok(done)
     }
 }

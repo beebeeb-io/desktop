@@ -47,9 +47,9 @@ pub(super) const DECIDABLE_PARKED_ANY_SQL: &str = "this.kind = 'upload_version' 
 const KEEP_BOTH_ONLY_SQL: &str = "this.last_error_class = 'predecessor_lost'";
 
 /// A park Try again may make due again, as the alias `this`: one that could not be prepared, or one the server refused
-/// (it is asked again, with the same base: a file that changed since then stops it as a stale base).
+/// (it is asked again, with the same base: a file that changed since then stops it as a stale base). Never a delete.
 const TRY_AGAIN_PARKED_SQL: &str = "(this.last_error_class = 'rekey_failed'
-         OR (this.last_error_class = 'permission_denied'
+         OR (this.last_error_class = 'permission_denied' AND this.kind != 'trash_file'
              AND EXISTS (SELECT 1 FROM files AS file WHERE file.file_id = this.file_id AND file.status != 'trashing')))
     AND this.attempts >= this.max_attempts AND this.paused_reason IS NULL AND this.claim_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume

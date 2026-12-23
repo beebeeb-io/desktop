@@ -106,7 +106,8 @@ pub enum RetryOutcome {
     AlreadyQueued,
     /// No such change in the queue (sent meanwhile, or never there), or a download.
     Unknown,
-    /// Paused for a sign-in, a key or a decision: it keeps its own action.
+    /// Paused for a sign-in, a key or a decision: it keeps its own action. Or an old delete of a shared item, which the
+    /// engine takes back at its start.
     Held,
     /// Parked: trying it again sends nothing new.
     Parked,
@@ -294,7 +295,9 @@ impl StateDb {
         // Task 2414: Try again's own checks (spec D8, the reconcile pass's), so the list never offers it for a change
         // the command would refuse, and says why instead. Only the failed rows on this page, by primary key.
         for item in items.iter_mut().filter(|item| item.retryable) {
-            if let Some(block) = presend_block_conn(&tx, &item.id)? {
+            if super::release_refused::is_taken_back_first_conn(&tx, &item.id)? {
+                item.retryable = false;
+            } else if let Some(block) = presend_block_conn(&tx, &item.id)? {
                 item.retryable = false;
                 item.blocked = Some(blocked_word(block));
             }
@@ -399,7 +402,8 @@ impl StateDb {
             return Ok(RetryOutcome::Unknown);
         };
         let refused = paused.as_deref().is_some_and(is_refusal_pause);
-        if paused.is_some() && !refused {
+        // A delete that is still to be taken back is held too, whatever it rests for.
+        if (paused.is_some() && !refused) || super::release_refused::is_taken_back_first_conn(&tx, op_id)? {
             return Ok(RetryOutcome::Held);
         }
         // Spec D8: a park (any `last_error_class`) is never re-armed, whatever its attempts. A pause records its own.

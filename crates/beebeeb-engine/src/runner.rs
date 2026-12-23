@@ -440,12 +440,17 @@ async fn run(
     }
     // The changes of items from a share that the server refused an older version: once, too.
     {
-        let bridge = bridge.clone();
-        let release = move || bridge.release_refused_shared_changes(now_secs());
+        let (bridge, sync_root) = (bridge.clone(), sync_root.clone());
+        let release = move || bridge.release_refused_shared_changes(&sync_root, now_secs());
         match tokio::task::spawn_blocking(release).await {
-            Ok(Ok(None | Some(0))) => {}
-            Ok(Ok(Some(released))) => {
-                tracing::info!(released, "engine start: refused changes of shared items are sent again");
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(done))) if done == crate::state_db::RefusedShared::default() => {}
+            Ok(Ok(Some(done))) => {
+                tracing::info!(
+                    released = done.released,
+                    taken_back = done.taken_back,
+                    "engine start: refused changes of shared items are sent again, old deletes of them are taken back"
+                );
             }
             Ok(Err(e)) => tracing::warn!(
                 reason = crate::engine_bridge::error_category(&e),

@@ -155,9 +155,7 @@ const SHARED_DONE: &str = "done";
 /// or parked with their class. Older versions sealed them with a key of this account, and the server takes no change of
 /// such an item from a version that does not say what it is sealed with.
 ///
-/// Never a delete: it can be the end of a save (rename the file away, write a new one, delete the old one) whose other
-/// steps were refused as well, and would leave the owner without the file. It stays listed, with Try again. Nor a new
-/// file or folder: [`stopped_sql`] has those.
+/// Never a delete: it is taken back ([`RESTING_SHARED_TRASH_SQL`]). Nor a new file or folder: [`stopped_sql`] has those.
 const REFUSED_SHARED_SQL: &str = "origin IS NOT 'backup' AND claim_id IS NULL
     AND kind IN ('upload_version', 'upload_file', 'rename_file', 'move_file')
     AND COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operation') END, '') != 'create_file'
@@ -166,13 +164,62 @@ const REFUSED_SHARED_SQL: &str = "origin IS NOT 'backup' AND claim_id IS NULL
     AND EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id
                    AND files.namespace = 'shared_with_me' AND files.status != 'trashing')";
 
+/// The deletes of items somebody else shared that rest: refused and paused, or out of tries. A delete is never sent long
+/// after it was made: the owner's file would go to the Trash after all. It can also be the end of a save (rename the file
+/// away, write a new one, delete the old one) whose other steps were refused. So it is taken back, once.
+///
+/// One that is due, waits its time or for a sign-in, or is being sent does not rest, and one held for the key or for a
+/// decision has its own way out.
+fn resting_shared_trash_sql() -> String {
+    format!(
+        "kind = 'trash_file' AND origin IS NOT 'backup' AND claim_id IS NULL
+         AND (paused_reason IN {REFUSAL_PAUSES_SQL} OR (paused_reason IS NULL AND attempts >= max_attempts))
+         AND (EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id
+                         AND files.namespace = 'shared_with_me')
+              OR (NOT EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id)
+                  AND COALESCE(CASE WHEN json_valid(metadata_json)
+                                    THEN COALESCE(NULLIF(json_extract(metadata_json, '$.shared_root_id'), ''),
+                                                  json_extract(metadata_json, '$.share_id')) END, '') != ''))"
+    )
+}
+
+/// Whether `op_id` is a delete that [`StateDb::release_refused_shared_changes`] still has to take back: it stays where it
+/// is until then, and Try again does not send it.
+pub(super) fn is_taken_back_first_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM sync_state WHERE key = ?2 AND value = ?3)
+                AND EXISTS (SELECT 1 FROM operation_queue WHERE op_id = ?1 AND {})",
+            resting_shared_trash_sql()
+        ),
+        params![op_id, SHARED_KEY, SHARED_DONE],
+        |row| row.get(0),
+    )
+}
+
+/// What one step of [`StateDb::release_refused_shared_changes`] did. Counts only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedShared {
+    /// Changes that are due again.
+    pub released: usize,
+    /// Deletes that were taken back.
+    pub taken_back: usize,
+}
+
 impl StateDb {
-    /// Make the next `limit` changes of [`REFUSED_SHARED_SQL`] due again, each looked at as it is now: how many, or `None`
-    /// when this database is done with it. A refusal that comes after that rests as any other.
+    /// Make the next `limit` changes of [`REFUSED_SHARED_SQL`] due again, each looked at as it is now, and after the last
+    /// of them take the deletes that rest ([`resting_shared_trash_sql`]) out of the queue, `limit` at a time, their items
+    /// only online again. `None` when this database is done with it: what comes to rest after that rests as any other.
+    /// `gone`: nothing is at this path of the sync folder.
     ///
     /// Once per change, also when the app is stopped halfway: how far it is, is written in the same transaction. What is
     /// sent is sealed at sending, so the name such a change was queued with is not used.
-    pub fn release_refused_shared_changes(&self, limit: usize, now: i64) -> Result<Option<usize>> {
+    pub fn release_refused_shared_changes(
+        &self,
+        limit: usize,
+        now: i64,
+        gone: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<RefusedShared>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at: Option<String> = tx
@@ -201,17 +248,94 @@ impl StateDb {
                 released += usize::from(send_again_conn(&tx, op_id, now)?);
             }
         }
+        let mut taken_back = 0;
         let reached = match batch.last() {
             Some((last, ..)) if batch.len() == limit => last.to_string(),
-            _ => SHARED_DONE.to_string(),
+            // The deletes last: a change of an item that is in the Trash here is not sent, also not when it comes back.
+            _ => {
+                taken_back = take_back_resting_trashes_conn(&tx, limit, gone)?;
+                if taken_back == limit { i64::MAX.to_string() } else { SHARED_DONE.to_string() }
+            }
         };
         tx.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SHARED_KEY, reached],
         )?;
         tx.commit()?;
-        Ok(Some(released))
+        Ok(Some(RefusedShared { released, taken_back }))
     }
+}
+
+/// Take the next `limit` deletes of [`resting_shared_trash_sql`] out of the queue. Any other change of the item keeps its
+/// place there. Returns how many.
+fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&str) -> bool) -> Result<usize> {
+    let resting: Vec<(String, Option<String>, String)> = tx
+        .prepare(&format!(
+            "SELECT op_id, file_id, COALESCE(CASE WHEN json_valid(metadata_json)
+                                                  THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
+             FROM operation_queue WHERE {} ORDER BY rowid LIMIT ?1",
+            resting_shared_trash_sql()
+        ))?
+        .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<_>>()?;
+    for (op_id, file_id, before) in &resting {
+        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+        if let Some(file_id) = file_id {
+            shared_item_is_back_conn(tx, file_id, before, gone)?;
+        }
+    }
+    Ok(resting.len())
+}
+
+/// The shared item `file_id`, whose delete is not sent, is only online again, so the placeholder pass makes its entry.
+/// With what is below it in the same share, found by `parent_id`, never an own row: what is in the Trash here, but not an
+/// item with a delete of its own in the queue or one of `before` (a JSON list of ids: there before the folder's delete);
+/// and what is no longer on this PC because the folder went, unless something of it is open.
+fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: &dyn Fn(&str) -> bool) -> Result<()> {
+    // `CROSS JOIN` and `+` fix the plan: by `parent_id`.
+    let rows: Vec<(String, String, String)> = tx
+        .prepare_cached(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT file_id FROM files WHERE file_id = ?1 AND namespace = 'shared_with_me'
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.id
+                  WHERE +f.namespace = 'shared_with_me'
+                    AND +f.shared_root_id IS (SELECT shared_root_id FROM files WHERE file_id = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = f.file_id AND o.kind = 'trash_file')
+                    AND f.file_id NOT IN (SELECT value FROM json_each(?2))
+             )
+             SELECT f.file_id, f.path, f.status FROM inside CROSS JOIN files f ON f.file_id = inside.id
+              WHERE f.status IN ('trashing', 'local')",
+        )?
+        .query_map(params![file_id, before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_>>()?;
+    for (id, path, status) in &rows {
+        if status == FileStatus::Local.as_str()
+            && (!gone(path)
+                || super::missing_files::placed_elsewhere_conn(tx, id)?
+                || !super::missing_files::nothing_open_conn(tx, id)?)
+        {
+            continue;
+        }
+        // As `set_status`: a row made online only has no bytes here. A new file that was not sent yet is an upload again.
+        tx.execute(
+            "UPDATE files SET content_hash = NULL, cache_path = NULL, cache_bytes = 0,
+                 status = CASE WHEN EXISTS (
+                     SELECT 1 FROM operation_queue o
+                      WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                        AND CASE WHEN json_valid(o.metadata_json)
+                                 THEN json_extract(o.metadata_json, '$.operation') END = 'create_file')
+                 THEN 'uploading' ELSE 'cloud_only' END
+             WHERE file_id = ?1",
+            params![id],
+        )?;
+        // Moved to the Trash again it is a new trash.
+        tx.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![id])?;
+        record_file_change_conn(&tx, id, FpChangeKind::Modified, None)?;
+    }
+    Ok(())
 }
 
 /// Whether the rename or move `op_id` is still what the item needs. A name has no version to compare, so its place is
