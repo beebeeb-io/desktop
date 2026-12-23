@@ -293,6 +293,17 @@ pub fn display_name(file_meta: &Value, id: &str, master_key: &[u8; 32]) -> Optio
     Some(display).filter(|name| safe_display_name(name))
 }
 
+/// Whether the encrypted name of the served `row` of the own item `id` opens under one of the keys an own item can have
+/// and be written with.
+pub(crate) fn own_name_opens(master_key: &[u8; 32], id: &str, row: &Value) -> bool {
+    let master = MasterKey::from_bytes(*master_key);
+    row["name_encrypted"].as_str().is_some_and(|name| {
+        matches!(class_of(id), Ok(ItemClass::Owner))
+            && keys::resolve_owned_key(&master, id, row_kind(row), None, None, name, None)
+                .is_ok_and(|resolved| resolved.write_target.is_some() && authenticate(&resolved.key, name).is_ok())
+    })
+}
+
 pub fn safe_display_name(name: &str) -> bool {
     crate::reject_unsafe_rel_path(name).is_ok() && !name.contains('/') && !name.contains('\\')
 }

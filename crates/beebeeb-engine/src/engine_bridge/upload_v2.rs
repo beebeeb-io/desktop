@@ -498,8 +498,8 @@ impl EngineBridge {
     ///
     /// With `local_when_unreadable`, a read the server refuses with 403, 404 or 410 (the row is gone,
     /// or is not this account's to read) and a served name that does not open under this device's key (a request
-    /// row's, a blocked row's) give the local record. Without a key record here such a name says that the item's key is
-    /// not known ([`ItemKeyNotHere`]).
+    /// row's, a blocked row's) give the local record. Without a key record here such a name makes one, when it opens
+    /// under another key of this account's; else the item's key is not known ([`ItemKeyNotHere`]).
     pub(super) async fn row_material(
         &self,
         api: &ApiClient,
@@ -510,7 +510,7 @@ impl EngineBridge {
             let item = self.shared_row_material(api, id).await?;
             return Ok((item.key, item.record, Some(item.name)));
         }
-        let (key, local, local_name) = owned_material(&self.db, self.api.master_key(), id)?;
+        let (mut key, mut local, mut local_name) = owned_material(&self.db, self.api.master_key(), id)?;
         let row = match api.get_file(id).await {
             Ok(row) => row,
             // The row is gone, or is not this account's to read: the local record. Any other failure
@@ -526,7 +526,16 @@ impl EngineBridge {
             && beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_err()
             && self.db.get_owned_key_record(id)?.is_none()
         {
-            return Err(item_key_not_here());
+            // The row says which of the item's keys its name is under, and the key record made from it is what everything
+            // else about the item reads from now on.
+            if !crate::owner_keys::own_name_opens(self.api.master_key(), id, &row) {
+                return Err(item_key_not_here());
+            }
+            self.prepare_owned_rows(std::slice::from_ref(&row)).await?;
+            (key, local, local_name) = owned_material(&self.db, self.api.master_key(), id)?;
+            if beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_err() {
+                return Err(item_key_not_here());
+            }
         }
         // A folder has no content and so no record to carry.
         if row["is_folder"].as_bool() == Some(true) {
@@ -572,7 +581,23 @@ impl EngineBridge {
     /// A name sealed when its op was queued, as it is SENT ([`queued_name_for_sending`]), on the
     /// item's record as the server holds it now ([`Self::row_material`]).
     pub(super) async fn queued_name_on_the_served_record(&self, id: &str, queued: &str) -> Result<String, EngineError> {
+        // A request row has its own key for a new name and no content of this account's (`owned_metadata_for_rename`).
+        if let Some(record) = self.db.get_owned_key_record(id)?
+            && record.request_row
+            && record.blocked_fingerprint.is_none()
+        {
+            let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key());
+            let (key, pin) = crate::owner_keys::rename_material(&master, id, &record)?;
+            return Ok(reseal_queued_name(&key, ContentRecord::pin_only(pin), queued));
+        }
         let (key, current, _) = self.row_material(&self.api, id, true).await?;
+        // Queued before the item had a key record here, under the key its id gives: sealed again under the item's own.
+        if beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, queued).is_err()
+            && let Ok((derived, ..)) = own_derived_material(self.api.master_key(), id)
+            && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&derived, queued)
+        {
+            return Ok(current.seal_name(&key, &opened.name, opened.mime_type.as_deref())?);
+        }
         Ok(reseal_queued_name(&key, current, queued))
     }
 

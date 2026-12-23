@@ -219,7 +219,7 @@ fn stored_material(
 }
 
 /// The key of an own item without a key record: derived from its id.
-fn own_derived_material(
+pub(super) fn own_derived_material(
     master: &[u8; 32],
     id: &str,
 ) -> Result<
