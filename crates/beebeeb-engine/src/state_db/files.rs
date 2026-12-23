@@ -1150,7 +1150,7 @@ impl StateDb {
     /// informational elsewhere); the NEW parent is read from the current
     /// `files` row when it exists (for `Deleted` it was captured by the caller
     /// BEFORE `delete_file` — see `delete_file_for_fp`).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn record_file_change(&self, file_id: &str, kind: FpChangeKind, old_parent_id: Option<String>) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         record_file_change_conn(&conn, file_id, kind, old_parent_id)

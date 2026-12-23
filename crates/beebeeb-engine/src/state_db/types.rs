@@ -207,6 +207,9 @@ pub enum FpChangeKind {
     Modified,
     Deleted,
     Reparented,
+    /// Whether the item is kept on this Mac changed (on or off), or Finder must know it for something kept in it. The
+    /// extension reports it whatever folder it is in.
+    Kept,
 }
 
 impl FpChangeKind {
@@ -216,6 +219,7 @@ impl FpChangeKind {
             FpChangeKind::Modified => "modified",
             FpChangeKind::Deleted => "deleted",
             FpChangeKind::Reparented => "reparented",
+            FpChangeKind::Kept => "kept",
         }
     }
 
@@ -225,6 +229,7 @@ impl FpChangeKind {
             "modified" => Some(FpChangeKind::Modified),
             "deleted" => Some(FpChangeKind::Deleted),
             "reparented" => Some(FpChangeKind::Reparented),
+            "kept" => Some(FpChangeKind::Kept),
             _ => None,
         }
     }

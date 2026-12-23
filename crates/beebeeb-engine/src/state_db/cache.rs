@@ -45,7 +45,7 @@ fn log_kept_changes_conn<C: std::ops::Deref<Target = Connection>>(
     let mut changed: Vec<String> = now.symmetric_difference(kept_before).cloned().collect();
     changed.sort_unstable();
     for id in &changed {
-        record_file_change_conn(tx, id, FpChangeKind::Modified, None)?;
+        record_file_change_conn(tx, id, FpChangeKind::Kept, None)?;
     }
     Ok(changed)
 }

@@ -611,7 +611,7 @@ final class XPCBridge {
     /// and nil for deletions.
     struct DaemonChange {
         let fileID: String
-        /// created | modified | deleted | reparented
+        /// created | modified | deleted | reparented | kept
         let kind: String
         let oldParentID: String?
         let newParentID: String?
