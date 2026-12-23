@@ -32,6 +32,7 @@
 - **Dragging between Beebeeb folders in Finder (Mac):** this moves the item now, instead of making a copy.
 - **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` is sent like any other file, once it has not changed for a minute.
 - **Search:** it uses much less of your computer's memory, on Windows and on a Mac, also with very many files.
+- **Starting with very many files:** after a start or an update the app is done much sooner, and it reads much less from your disk when nothing changes.
 - **Changing accounts:** changes that were never sent are kept, and Beebeeb asks what to do with them.
 - **Deleting your account:** the app says that a plan bought through Apple goes on until you cancel it with Apple.
 - **After a lost connection:** lists that could not load are asked for again by themselves.
