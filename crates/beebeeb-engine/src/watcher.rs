@@ -744,6 +744,11 @@ pub(crate) async fn handle_delete_with(
         restore_protected(bridge, sync_root, &row_side, &words);
         return;
     }
+    // Before anything else is asked: its placeholder can be there again by now.
+    let share = identity.and_then(|id| item_id_of(bridge.db(), id).ok()).filter(|id| is_a_share(bridge.db(), id));
+    if let Some(share) = &share {
+        keep_a_share(bridge, sync_root, share);
+    }
     let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
         // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
@@ -772,6 +777,13 @@ pub(crate) async fn handle_delete_with(
         return;
     }
     if a_save_took_its_place(bridge, sync_root, &entry) {
+        return;
+    }
+    if is_a_share(bridge.db(), &entry.file_id) {
+        if share.as_ref() != Some(&entry.file_id) {
+            keep_a_share(bridge, sync_root, &entry.file_id);
+        }
+        left_the_folder(bridge, sync_root, &entry);
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).

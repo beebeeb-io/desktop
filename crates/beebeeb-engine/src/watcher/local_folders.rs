@@ -484,6 +484,10 @@ fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
         Ok(_) => return false,
         Err(_) => return true,
     };
+    // Nothing goes to the Trash with a folder someone shared (`keep_a_share`), and the deletes of what was in it wait for it.
+    if is_a_share(db, &row.file_id) {
+        return false;
+    }
     if walk_owed || bridge.renames_waiting().holds(&row.file_id) {
         return true;
     }

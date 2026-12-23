@@ -574,6 +574,55 @@ pub(super) fn left_the_folder(bridge: &EngineBridge, sync_root: &Path, row: &Fil
     tracing::info!(online_only, "upload driver: an item was moved out of the sync folder; it stays in the account");
 }
 
+/// Whether `file_id` is what someone shared with this person, the folder or file itself and nothing in it.
+pub(super) fn is_a_share(db: &StateDb, file_id: &str) -> bool {
+    matches!(db.get_file_contract_state(file_id),
+        Ok(Some(item)) if item.is_shared() && item.shared_root_id.as_deref() == Some(file_id))
+}
+
+/// The entry of `share` ([`is_a_share`]) was deleted here. Nothing of it goes to its owner's Trash: a person who wants the
+/// folder off this PC deletes it as any other, and only its owner could restore it. Windows reports what was in it
+/// first, so those trashes wait still (`trash_hold`) and are taken back. The folders in it went by the same delete, so
+/// what the change journal says of them is no delete of their own.
+pub(super) fn keep_a_share(bridge: &EngineBridge, sync_root: &Path, share: &str) {
+    let db = bridge.db();
+    match db.keep_what_a_share_holds(share) {
+        Ok(0) => {}
+        Ok(kept) => tracing::info!(kept, "upload driver: a shared folder was deleted here; the deletes of what is in it are not sent"),
+        Err(e) => tracing::warn!(error = %e, "upload driver: the deletes of what is in a shared folder could not be taken back"),
+    }
+    let mut folders = db.live_folders_inside(share).unwrap_or_default();
+    folders.push(share.to_string());
+    for row in folders.iter().filter_map(|id| db.get_file(id).ok().flatten()).filter(FileEntry::is_dir) {
+        if let Some(place) = entry_place(db, sync_root, &row.file_id, &row.path).filter(|place| is_gone(place)) {
+            note_engine_removed_folder(&place);
+        }
+    }
+}
+
+/// The waiting trashes are about to be sent. A share whose own entry is not here was deleted as a whole, and its own
+/// delete did not arrive, or the app ended before it did ([`keep_a_share`]). A trash of the share itself is an older
+/// version's.
+pub(super) fn keep_shares_that_are_gone(bridge: &EngineBridge, sync_root: &Path) {
+    let db = bridge.db();
+    let shares = db.shares_with_waiting_trashes().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "upload driver: the waiting deletes of shared items could not be read");
+        Vec::new()
+    });
+    for row in shares.iter().filter_map(|share| db.get_file(share).ok().flatten()) {
+        let gone = || entry_place(db, sync_root, &row.file_id, &row.path).is_some_and(|place| is_gone(&place));
+        if row.status == FileStatus::Trashing || (gone() && sync_root.is_dir()) {
+            keep_a_share(bridge, sync_root, &row.file_id);
+            crate::state_db::note_places_freed();
+        }
+    }
+}
+
+/// Nothing is at `place`: not found, and not merely unreadable.
+fn is_gone(place: &Path) -> bool {
+    std::fs::symlink_metadata(place).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The entry of `row` is thrown away, or moved out of the sync folder, where its line has it: that place is kept for
 /// [`came_from_outside`] before the line goes.
 pub(super) fn note_gone_from_old_place(bridge: &EngineBridge, row: &FileEntry) {

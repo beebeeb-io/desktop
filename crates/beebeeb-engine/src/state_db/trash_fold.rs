@@ -364,6 +364,54 @@ impl StateDb {
         Ok(true)
     }
 
+    /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
+    /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
+    /// only online. So does one of `share` itself, which an older version queued. Found by `parent_id`, so with the new
+    /// files made here that the account does not list yet. Returns how many trashes there were.
+    pub fn keep_what_a_share_holds(&self, share: &str) -> Result<usize> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let waiting: Vec<(String, String, String)> = tx
+            .prepare_cached(
+                "WITH RECURSIVE inside(file_id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+                 )
+                 SELECT o.op_id, o.file_id, COALESCE(CASE WHEN json_valid(o.metadata_json)
+                                                         THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
+                   FROM inside CROSS JOIN operation_queue o ON o.file_id = inside.file_id
+                  WHERE o.kind = 'trash_file' AND (o.attempts = 0 OR o.file_id = ?1)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![share], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_>>()?;
+        for (_, file_id, before) in &waiting {
+            for row in rows_of_trash_conn(&tx, file_id, before)? {
+                take_back_conn(&tx, &row, false, false)?;
+            }
+        }
+        for (op_id, ..) in &waiting {
+            tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+        }
+        tx.commit()?;
+        Ok(waiting.len())
+    }
+
+    /// The shares, folders and files that others shared with this person, with a trash [`Self::keep_what_a_share_holds`]
+    /// would take back.
+    pub fn shares_with_waiting_trashes(&self) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+              WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
+                AND (o.attempts = 0 OR f.file_id = f.shared_root_id)
+                AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
+    }
+
     /// The server lists `file_id`, which went to the Trash here with its folder, in the folder `parent` (`None`: the top
     /// level): it was moved out elsewhere before the trash reached the server, which left it alone. It is live again,
     /// with what is in it. `false`: nothing is written; it has a trash or a move of its own that was not sent, `parent`
