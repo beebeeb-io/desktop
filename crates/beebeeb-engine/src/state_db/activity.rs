@@ -161,7 +161,8 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // D7: an upload waiting for a held folder is not sent until the hold ends, so it is not transfer work; counted,
         // it would keep the engine "syncing" for as long as the hold lasts. One waiting for a folder still on its way
-        // is (`DUE_PARENT_GATE_SQL` holds it for that folder's landing only).
+        // is (`DUE_PARENT_GATE_SQL` holds it for that folder's landing only). Nor is a save made in the app of a file whose
+        // create is not sent.
         #[cfg(target_os = "macos")]
         let not_held = "";
         #[cfg(not(target_os = "macos"))]
@@ -176,6 +177,10 @@ impl StateDb {
                  WHERE q.kind IN ('upload_file', 'upload_version')
                    AND q.next_retry_at <= ?1
                    AND q.paused_reason IS NULL AND q.attempts < q.max_attempts
+                   AND (q.write_id IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM operation_queue o
+                                       WHERE o.file_id = q.file_id AND o.op_id != q.op_id
+                                         AND o.last_error = '{WAITS_FOR_ITEM_KEY}'))
                    {not_held}"
             ),
             params![now],

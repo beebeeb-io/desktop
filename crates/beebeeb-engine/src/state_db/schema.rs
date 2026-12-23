@@ -543,8 +543,9 @@ impl StateDb {
         // the summary's group leaves the downloads out (`UNSENT_KINDS_SQL`); it replaces `idx_operation_queue_parent`.
         #[cfg(not(target_os = "macos"))]
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_operation_queue_create_folder
-                 ON operation_queue(parent_id, file_id, paused_reason, attempts, max_attempts)
+            "DROP INDEX IF EXISTS idx_operation_queue_create_folder;
+             CREATE INDEX IF NOT EXISTS idx_operation_queue_new_folder
+                 ON operation_queue(parent_id, file_id, paused_reason, attempts, max_attempts, last_error)
                  WHERE kind = 'create_folder';
              DROP INDEX IF EXISTS idx_operation_queue_parent;
              CREATE INDEX IF NOT EXISTS idx_operation_queue_parent_kind

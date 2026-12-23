@@ -893,6 +893,7 @@ impl StateDb {
                     super::over_placeholder::came_along_conn(&tx, file_id)?;
                 }
             }
+            super::new_in_share::new_item_follows_its_row_conn(&tx, file_id, op.created_at)?;
             if row.is_dir() {
                 tx.execute(
                     "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
@@ -951,6 +952,7 @@ impl StateDb {
             .flatten();
         insert_operation_conn(&tx, op)?;
         move_row_with_entry_conn(&tx, file_id, old_path, new_path, new_parent_id)?;
+        super::new_in_share::new_item_follows_its_row_conn(&tx, file_id, op.created_at)?;
         if !crate::stored_path::has_place_on_windows(&super::moved_places::disk_path_conn(&tx, file_id, new_path)?) {
             super::moved_places::forget_place_conn(&tx, file_id)?;
         }

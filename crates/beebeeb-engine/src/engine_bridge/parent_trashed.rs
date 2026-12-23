@@ -30,7 +30,7 @@ pub struct StrandedOps {
 }
 
 /// Whether `op` makes a new item, as against a change of one the server has.
-fn makes_an_item(op: &PendingOperation) -> bool {
+pub(super) fn makes_an_item(op: &PendingOperation) -> bool {
     op.kind == OperationKind::CreateFolder
         || operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata))
 }

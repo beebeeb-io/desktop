@@ -35,10 +35,12 @@ impl EngineBridge {
         let shared = if is_create {
             // Nothing of a new item in somebody else's folder is sent: it waits with its bytes, listed as not sent. One
             // the server has completely is only written down here.
-            if self.share_of_new_item(op)?.is_some()
-                && self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none())
+            if self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none())
+                && let Err(waits) = self.wait_for_new_in_share(op)
             {
-                return Err(upload_v2::item_key_not_here());
+                // Not on its way: as after any attempt that ended without an upload.
+                self.db.set_status_if(local_file_id, FileStatus::Uploading, FileStatus::Error)?;
+                return Err(waits);
             }
             None
         } else {

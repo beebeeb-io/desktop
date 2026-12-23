@@ -235,14 +235,14 @@ pub(super) const DUE_PARENT_GATE_SQL: &str = "";
 pub(super) const DUE_PARENT_GATE_SQL: &str = "AND NOT EXISTS (SELECT 1 FROM operation_queue p
                      WHERE p.kind = 'create_folder' AND p.file_id = operation_queue.parent_id)";
 
-/// D7: the folders whose create cannot land until the person or a pass acts: paused or out of attempts, and every folder
-/// made inside one of them, at any depth. A change in one waits for its folder (`waiting_for_folder`) and is no
-/// transfer work. For `WITH RECURSIVE`; reads `idx_operation_queue_create_folder` alone.
+/// D7: the folders whose create cannot land until the person or a pass acts: paused, out of attempts or not sent
+/// ([`WAITS_FOR_ITEM_KEY`]: made in a folder somebody else shared), and every folder made inside one of them, at any depth. A change in one waits for its folder (`waiting_for_folder`) and is no
+/// transfer work. For `WITH RECURSIVE`; reads `idx_operation_queue_new_folder` alone.
 #[cfg(not(target_os = "macos"))]
 pub(super) const HELD_FOLDER_CTE: &str = "held_folder(file_id) AS (
          SELECT file_id FROM operation_queue
          WHERE kind = 'create_folder' AND file_id IS NOT NULL
-           AND (paused_reason IS NOT NULL OR attempts >= max_attempts)
+           AND (paused_reason IS NOT NULL OR attempts >= max_attempts OR last_error = 'item_key_not_here')
          UNION
          SELECT inner_create.file_id FROM held_folder
          JOIN operation_queue inner_create
@@ -713,7 +713,6 @@ pub(super) const KEPT_DIR_KEY: &str = "found_while_paused.kept_dir";
 
 /// an op (aliased `o`) that creates its item on the server: a folder's
 /// create, or an upload whose metadata says it creates the file (`engine_bridge::is_create_file_operation`).
-#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) const CREATE_OP_SQL: &str = "(o.kind = 'create_folder'
      OR (o.kind IN ('upload_version', 'upload_file')
          AND COALESCE(CASE WHEN json_valid(o.metadata_json) THEN json_extract(o.metadata_json, '$.operation') END = 'create_file', 0)))";

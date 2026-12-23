@@ -707,6 +707,9 @@ pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 mod unsent_cancel;
 mod superseded;
 pub use superseded::Superseded;
+// New files and folders in a folder somebody else shared: where they are, and their move.
+mod new_in_share;
+pub use new_in_share::PlaceOfNew;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
 // A refused edit in the sync folder: kept both.

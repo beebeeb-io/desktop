@@ -213,9 +213,10 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
     Ok(())
 }
 
-/// The create, in the queue as `q`, was refused: by the account, for lack of permission or space, or it is out of tries.
+/// The create, in the queue as `q`, was refused: by the account, for lack of permission or space, or it is out of tries. Or
+/// it is not sent at all: a new item in a folder somebody else shared.
 const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission', 'quota') OR q.attempts >= q.max_attempts
-      OR COALESCE(q.last_error, '') IN ('quota_exceeded', 'account_refused'))";
+      OR COALESCE(q.last_error, '') IN ('quota_exceeded', 'account_refused', 'item_key_not_here'))";
 
 /// The trash `op` waits for the create of an item the server never had, and that create is not on its way: both go, with
 /// the item's row, and nothing is sent. Returns the staged copies released, to unlink after the commit. `None`: not so,
