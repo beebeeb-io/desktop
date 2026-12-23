@@ -21,6 +21,9 @@ const QUIET_IN_A_SHARE: Duration = Duration::from_secs(3 * 60);
 /// The retry time a waiting trash gets, for when nothing releases it. Far past [`LONGEST`]: the deletes of a large folder
 /// can take longer than that to handle, and none of them may be sent before the folder's own is.
 pub(crate) const HELD_SECS: i64 = 60 * 60;
+/// The retry time of what a press in the app deleted while more items of it are to go: longer than [`HELD_SECS`], so that
+/// the end of the deletes in the sync folder does not release it.
+pub(crate) const HELD_BY_A_PRESS_SECS: i64 = 2 * HELD_SECS;
 
 #[derive(Debug)]
 struct Burst {
@@ -113,13 +116,18 @@ impl TrashHold {
 }
 
 /// The trashes that waited are due now, but for those in a shared folder that was deleted as a whole.
-/// `in_shares`: those of shared items too, else they wait on. A failure leaves them to their own time.
-pub(super) fn release(bridge: &EngineBridge, sync_root: &Path, in_shares: bool) {
+/// `in_shares`: those of shared items too, else they wait on. `at_start`: also those of a press in the app
+/// ([`HELD_BY_A_PRESS_SECS`]), which ended with the last run. A failure leaves them to their own time.
+pub(super) fn release(bridge: &EngineBridge, sync_root: &Path, in_shares: bool, at_start: bool) {
     keep_shares_that_are_gone(bridge, sync_root);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
-    match bridge.db().release_held_trashes(now, QUIET.as_secs() as i64, in_shares) {
+    let longest = if at_start { i64::MAX } else { HELD_SECS };
+    match bridge
+        .db()
+        .release_held_trashes(now, QUIET.as_secs() as i64, longest, in_shares)
+    {
         Ok(0) => {}
         Ok(released) => tracing::info!(released, "upload driver: the deletes ended; their trashes are due"),
         Err(e) => tracing::warn!(error = %e, "upload driver: the waiting trashes could not be made due; they go later"),

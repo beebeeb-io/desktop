@@ -24,7 +24,7 @@ pub enum PlaceOfNew {
 
 /// A folder made here reads as an own one until the share's list names it, so the folders above it are asked too. By the
 /// key of each row: as many reads as there are folders above it.
-fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> Result<PlaceOfNew> {
+pub(super) fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> Result<PlaceOfNew> {
     let mut stmt = conn.prepare_cached("SELECT namespace = 'shared_with_me', parent_id FROM files WHERE file_id = ?1")?;
     let mut above = parent_id.map(str::to_string);
     for _ in 0..MOST_FOLDERS_UP {

@@ -317,20 +317,21 @@ impl<C: CredentialStores> Engine<C> {
     /// may have reached the server.
     #[cfg(target_os = "windows")]
     fn take_back_waiting(&self, session: SessionGeneration, id: &str) -> Result<(), NotPutBack> {
-        // Nothing was read or written: asking again may do it.
+        // Nothing was written, and asking again may do it: also while the delete is being tried, perhaps without a
+        // connection.
         let not_now = NotPutBack::Call(AccountCallError::ServerError);
         let state = self.local_state_for_changes().map_err(|_| not_now)?;
         if state.session() != session {
             return Err(NotPutBack::Call(AccountCallError::NotSignedIn));
         }
         match state.with(|db| crate::engine_bridge::take_back_waiting_trash(db, id)) {
-            Ok(Ok(true)) => {
+            Ok(Ok(Some(true))) => {
                 // The runner makes its entry again.
                 self.nudge_runner();
                 Ok(())
             }
-            Ok(Ok(false)) => Err(NotPutBack::ForGood),
-            Ok(Err(_)) | Err(_) => Err(not_now),
+            Ok(Ok(Some(false))) => Err(NotPutBack::ForGood),
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err(not_now),
         }
     }
 

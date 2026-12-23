@@ -8,6 +8,7 @@
 //! it all the same, so a restore is queued then. A new delete drops that restore. An item somebody else shared cannot be
 //! restored from here: its delete is taken back only while no try of it reached the server ([`NO_CONNECTION`]).
 
+use super::new_in_share::place_of_new_conn;
 use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
 use std::collections::HashSet;
@@ -475,17 +476,38 @@ impl StateDb {
     }
 
     /// The shares, folders and files that others shared with this person, with a trash [`Self::keep_what_a_share_holds`]
-    /// would take back.
+    /// would take back. Also when only new items made here wait in it: their rows are own ones, found by the folder.
     pub fn shares_with_waiting_trashes(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
-            "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
-              WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
-                AND (o.attempts = 0 OR o.last_error = ?1 OR f.file_id = f.shared_root_id)
-                AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
-        )?
-        .query_map(params![NO_CONNECTION], |row| row.get(0))?
-        .collect()
+        let mut shares: Vec<String> = conn
+            .prepare_cached(
+                "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+                  WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
+                    AND (o.attempts = 0 OR o.last_error = ?1 OR f.file_id = f.shared_root_id)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![NO_CONNECTION], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let folders_of_new: Vec<String> = conn
+            .prepare_cached(
+                "SELECT DISTINCT f.parent_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
+                  WHERE o.kind = 'trash_file' AND f.namespace = 'my_files' AND f.parent_id IS NOT NULL
+                    AND f.current_version <= 0 AND f.remote_updated_at <= 0
+                    AND (o.attempts = 0 OR o.last_error = ?1)
+                    AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
+            )?
+            .query_map(params![NO_CONNECTION], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for folder in folders_of_new {
+            let PlaceOfNew::Share(shared) = place_of_new_conn(&conn, Some(&folder))? else {
+                continue;
+            };
+            let share: Option<String> = conn
+                .prepare_cached("SELECT shared_root_id FROM files WHERE file_id = ?1")?
+                .query_row(params![shared], |row| row.get(0))?;
+            shares.extend(share.filter(|share| !shares.contains(share)));
+        }
+        Ok(shares)
     }
 
     /// The server lists `file_id`, which went to the Trash here with its folder, in the folder `parent` (`None`: the top
@@ -538,13 +560,14 @@ impl StateDb {
 
     /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared,
     /// and of new items made here in a shared folder, only when `in_shares`. One that is due within
-    /// `wait` seconds goes by its own time: a delete in the app, which Undo can take back until then. Returns how many.
-    pub fn release_held_trashes(&self, now: i64, wait: i64, in_shares: bool) -> Result<usize> {
+    /// `wait` seconds goes by its own time: a delete in the app, which Undo can take back until then. So does one that is
+    /// due more than `longest` seconds from now. Returns how many.
+    pub fn release_held_trashes(&self, now: i64, wait: i64, longest: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             &format!(
                 "UPDATE operation_queue SET next_retry_at = ?3, updated_at = ?3
-                  WHERE {HELD_TRASH_SQL}
+                  WHERE {HELD_TRASH_SQL} AND next_retry_at <= ?4
                     AND (?2 OR NOT EXISTS (
                         SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
                            AND (f.namespace = 'shared_with_me'
@@ -557,7 +580,7 @@ impl StateDb {
                                     SELECT 1 FROM above CROSS JOIN files p ON p.file_id = above.id
                                      WHERE p.namespace = 'shared_with_me')))))"
             ),
-            params![now + wait, in_shares, now],
+            params![now + wait, in_shares, now, now.saturating_add(longest)],
         )
     }
 }

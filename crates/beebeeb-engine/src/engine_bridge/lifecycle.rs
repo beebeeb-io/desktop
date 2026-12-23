@@ -459,6 +459,14 @@ impl EngineBridge {
             let Some(_in_flight) = self.begin_op(&op.op_id) else {
                 continue;
             };
+            // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
+            // read. Asked under the guard above, which is held until that time is set.
+            if op.kind == OperationKind::TrashFile
+                && let Some(trash) = self.db.get_operation(&op.op_id)?
+                && trash.next_retry_at > due.present(now)
+            {
+                continue;
+            }
             // The list is read once per pass, and an upload that lands moves
             // the later ops of its file along (`StateDb::apply_landing`),
             // so run each op as it is NOW: the claim re-reads it, enforces its

@@ -82,19 +82,25 @@ impl EngineBridge {
 /// The deletes [`EngineBridge::queue_trash_that_waits`] queued of `file_ids` wait their time from now. `more`: other items
 /// of the same press are still to go, so they wait far longer, until this is called again after the last.
 pub(crate) fn trashes_wait(db: &StateDb, file_ids: &[&str], more: bool) -> Result<(), rusqlite::Error> {
-    let wait = if more { crate::watcher::TRASH_HELD_SECS } else { crate::watcher::TRASH_WAITS.as_secs() as i64 };
+    let wait = if more { crate::watcher::HELD_BY_A_PRESS_SECS } else { crate::watcher::TRASH_WAITS.as_secs() as i64 };
     db.set_trash_wait(file_ids, now_secs() + wait)
 }
 
 /// Undo of a delete [`EngineBridge::queue_trash_that_waits`] queued: it leaves the queue unsent, and the item is live
-/// again, a folder with what went with it. The placeholder pass makes their entries. `false`: it may have
-/// reached the server.
-pub(crate) fn take_back_waiting_trash(db: &StateDb, file_id: &str) -> Result<bool, rusqlite::Error> {
+/// again, a folder with what went with it. The placeholder pass makes their entries. `Some(false)`: it may have
+/// reached the server. `None`: it is being tried right now, and whether it reached the server is known after that.
+pub(crate) fn take_back_waiting_trash(db: &StateDb, file_id: &str) -> Result<Option<bool>, rusqlite::Error> {
     let _landing = trash_landing();
-    let undone = db.take_back_app_trash(file_id, &HashSet::new(), &HashSet::new())?;
-    if undone {
-        crate::state_db::note_places_freed();
-        tracing::info!("a delete in the app was taken back before it was sent");
+    // Twice: a try can end between the two questions, and then the delete can be taken back after all.
+    for _ in 0..2 {
+        if db.take_back_app_trash(file_id, &HashSet::new(), &HashSet::new())? {
+            crate::state_db::note_places_freed();
+            tracing::info!("a delete in the app was taken back before it was sent");
+            return Ok(Some(true));
+        }
+        if db.trash_is_being_sent(file_id)? {
+            return Ok(None);
+        }
     }
-    Ok(undone)
+    Ok(Some(false))
 }
