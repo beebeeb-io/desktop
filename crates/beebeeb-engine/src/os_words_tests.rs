@@ -13,17 +13,17 @@ const SENTENCE: &str = concat!(
 #[cfg(target_os = "windows")]
 mod os {
     pub const W: [&str; 5] = ["this PC", "This PC", "File Explorer", "Windows Hello", "Ctrl+"];
-    pub const SC: [&str; 2] = ["Ctrl+C", "Ctrl+Shift+N"];
+    pub const SC: [&str; 3] = ["Ctrl+C", "Ctrl+Shift+N", "Delete"];
 }
 #[cfg(target_os = "macos")]
 mod os {
     pub const W: [&str; 5] = ["this Mac", "This Mac", "Finder", "Touch ID", "⌘"];
-    pub const SC: [&str; 2] = ["⌘C", "⇧⌘N"];
+    pub const SC: [&str; 3] = ["⌘C", "⇧⌘N", "⌘⌫"];
 }
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod os {
     pub const W: [&str; 5] = ["this computer", "This computer", "Files", "", "Ctrl+"];
-    pub const SC: [&str; 2] = ["Ctrl+C", "Ctrl+Shift+N"];
+    pub const SC: [&str; 3] = ["Ctrl+C", "Ctrl+Shift+N", "Delete"];
 }
 
 #[test]
@@ -55,6 +55,7 @@ fn concat_const_compiles() {
 fn shortcut_per_os() {
     assert_eq!(shortcut("C"), os::SC[0]);
     assert_eq!(shortcut("Shift+N"), os::SC[1]);
+    assert_eq!(shortcut("Delete"), os::SC[2]);
 }
 
 #[test]
@@ -65,5 +66,7 @@ fn for_this_os_maps_words() {
     assert_eq!(for_this_os("Windows Hello"), os::W[3]);
     assert_eq!(for_this_os("Ctrl+C"), os::SC[0]);
     assert_eq!(for_this_os("Ctrl+Shift+N"), os::SC[1]);
+    assert_eq!(for_this_os("Delete"), os::SC[2]);
+    assert_eq!(for_this_os("Delete permanently"), "Delete permanently");
     assert_eq!(for_this_os("Nothing to map, Ctrlx."), "Nothing to map, Ctrlx.");
 }

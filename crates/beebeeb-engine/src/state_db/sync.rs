@@ -7,8 +7,34 @@ thread_local! {
     static SNAPSHOT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Set while a full list is fetched and applied ([`StateDb::list_runs`]).
+const LIST_RUNS_KEY: &str = "snapshot_runs";
+
+/// A full list runs. Dropped, it takes its mark away: when the list came, failed, or was stopped with the engine. Only a
+/// process that dies (or a panic) inside the list leaves the mark, for [`StateDb::note_list_never_ended`].
+#[must_use]
+pub struct ListRuns<'a>(&'a StateDb);
+
+impl Drop for ListRuns<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Ok(conn) = self.0.0.lock() {
+            let _ = conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY]);
+        }
+    }
+}
+
 /// Changes after an anchor, plus the anchor to resume from.
 type ChangePage = (Vec<FileChange>, Option<Vec<u8>>);
+
+/// The file beside the database at `db` that says the last run ended because the person quit.
+fn quit_note(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".quit");
+    name.into()
+}
 
 impl StateDb {
     // ── /sync delta-engine cursor + prune (task 0789) ──────────────────────────
@@ -21,11 +47,11 @@ impl StateDb {
     // deletion-reconciliation bug (the snapshot path prunes server-deleted
     // rows; the ops path applies trash/delete ops).
     const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
-    const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
+    pub(super) const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
     /// mac-250: the key tag the unreadable names were last tried under.
     pub(super) const UNREADABLE_TRIED_KEY: &'static str = "unreadable_names_tried_key";
     /// mac-250: who first asked for the pending re-snapshot (call site), kept across a restart so the log names why.
-    const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
+    pub(super) const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
     /// Read the persisted `/sync/ops` cursor (highest applied `seq_id`).
     /// `Ok(None)` when unset (fresh DB / never bootstrapped) — the caller treats
     /// that as "needs a full snapshot". A stored-but-unparseable value is also
@@ -433,7 +459,7 @@ impl StateDb {
         tx.commit()?;
         Ok(outcome)
     }
-    fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
+    pub(super) fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
         conn.query_row(
             "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
             params![key],
@@ -441,7 +467,7 @@ impl StateDb {
         )
         .optional()
     }
-    fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
+    pub(super) fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -473,6 +499,35 @@ impl StateDb {
         Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
         Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
         Ok(wait)
+    }
+    /// 0.9.3: a full list starts now; its mark stays until the returned value is dropped.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn list_runs(&self) -> Result<ListRuns<'_>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::set_sync_state_i64(&conn, LIST_RUNS_KEY, 1)?;
+        Ok(ListRuns(self))
+    }
+    /// 0.9.3: the person quits. A list the quit cuts short did not fail, which the next start reads from this note.
+    /// A file, not a row: the quit may not wait for the write lock.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn note_quit(db: &std::path::Path) -> std::io::Result<()> {
+        std::fs::write(quit_note(db), [])
+    }
+    /// 0.9.3, at the start of an engine run: when the last run's process died inside a full list, that list counts as a
+    /// failed one, once. On a Mac its request is kept, so each start asked for it again at once. Returns the seconds the
+    /// next list waits.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn note_list_never_ended(&self, now: i64) -> Result<Option<i64>> {
+        let (left, quit) = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            // Taken at every start, so an old note never excuses a later crash.
+            let quit = conn.path().is_some_and(|db| std::fs::remove_file(quit_note(db.as_ref())).is_ok());
+            (conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0, quit)
+        };
+        if !left || quit {
+            return Ok(None);
+        }
+        self.note_snapshot_failed(now, None).map(Some)
     }
     /// Fix-all 2 (row 04-first-sync): the account's FIRST list failed at `now` because the line or the server did not
     /// answer. The next try waits the next rung of [`crate::first_list_retry::LADDER_SECS`] (2 s, 5 s, 10 s, 20 s, 40 s,

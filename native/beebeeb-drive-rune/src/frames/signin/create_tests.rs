@@ -187,6 +187,28 @@ fn a_source_without_sign_up_keeps_the_first_screen_and_makes_no_call() {
     assert!(!ui(&mut rt).start_create());
 }
 
+/// The account made here is signed out again in the same run: the form, not the last page of the sign-up, whose
+/// Continue leads nowhere without a session.
+#[test]
+fn signing_out_after_a_sign_up_shows_the_form_again() {
+    use crate::shell::app::GateState;
+    let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
+    press(&mut rt, Key::Enter);
+    assert_eq!(at(&mut rt), Step::Ready);
+    assert!(!ui(&mut rt).follow_gate(GateState::NoPlan));
+    assert_eq!(at(&mut rt), Step::Ready);
+    assert!(ui(&mut rt).follow_gate(GateState::SignedOut));
+    assert_eq!(ui(&mut rt).screen, Screen::SignIn);
+    assert_eq!(ui(&mut rt).email.text, board::EMAIL, "the address stays");
+    assert!(ui(&mut rt).password.text.is_empty());
+
+    // An earlier step keeps its place whatever the gate says.
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    ui(&mut rt).follow_gate(GateState::Ready);
+    assert!(!ui(&mut rt).follow_gate(GateState::SignedOut));
+    assert_eq!(at(&mut rt), Step::Phrase);
+}
+
 #[test]
 fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
     let (mut rt, calls) = walked_to(Step::Device, SignUpScript::default());
@@ -540,16 +562,11 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
     assert!(ui(&mut rt).create.phrase_copy.is_some(), "Copy copied");
     tab_to(&mut rt, "btn-1");
     space(&mut rt);
-    // A Mac draws no Print (it has no print path there, and a button that does nothing is not drawn).
-    let expected = if cfg!(target_os = "macos") {
-        vec![Intent::SavePhraseAsFile]
-    } else {
-        tab_to(&mut rt, "btn-2");
-        space(&mut rt);
-        vec![Intent::SavePhraseAsFile, Intent::PrintPhrase]
-    };
+    tab_to(&mut rt, "btn-2");
+    space(&mut rt);
+    assert_eq!(said(&rt, "btn-2").as_deref(), Some("Print"));
     let intents = ui(&mut rt).take_intents();
-    assert_eq!(intents, expected);
+    assert_eq!(intents, vec![Intent::SavePhraseAsFile, Intent::PrintPhrase]);
     let said = format!("{intents:?}");
     assert!(board::WORDS.iter().all(|w| !said.contains(w)));
     // Back out of sign-up altogether: the clipboard's copy is cleared with it.
@@ -773,7 +790,7 @@ fn signin_wipe_closing_the_window_while_the_key_is_being_recorded_leaves_it_to_t
 }
 
 /// SIN-09: "Save as file" asks the platform's save panel for a place and writes the twelve words to it, and nothing
-/// else lands on disk; closing the panel writes nothing. (Print is not drawn on a Mac.)
+/// else lands on disk; closing the panel writes nothing.
 #[cfg(target_os = "macos")]
 #[test]
 fn save_as_file_writes_the_words_to_the_chosen_path_and_nothing_else() {
@@ -783,7 +800,7 @@ fn save_as_file_writes_the_words_to_the_chosen_path_and_nothing_else() {
     rt.update(|s, _| s.shell.use_platform(fake.clone()));
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("key.txt");
-    assert!(!has(&rt, "btn-2"), "Print is not drawn on a Mac");
+    assert!(has(&rt, "btn-2"), "Print stands beside Save as file");
     // The panel closed without a place: nothing is written.
     tab_to(&mut rt, "btn-1");
     space(&mut rt);
@@ -797,6 +814,73 @@ fn save_as_file_writes_the_words_to_the_chosen_path_and_nothing_else() {
     shell_poll(&mut rt);
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), format!("{}\n", board::WORDS.join(" ")));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no other file on disk");
+}
+
+/// Print's words are wiped however the panel ends: closed, not opened, a lock, or an attempt that ends under it.
+/// A second press while it is up does nothing, and printing never ticks "saved".
+#[test]
+fn print_holds_the_words_only_while_its_panel_is_up() {
+    use crate::shell::platform::{PrintJob, fake::FakePlatform};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    fn waited(job: &Arc<PrintJob>) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while job.answer().is_none() {
+            assert!(std::time::Instant::now() < until, "the panel never closed");
+            std::thread::yield_now();
+        }
+        assert!(job.with_sheet(|_| ()).is_none(), "words held after the panel closed");
+    }
+    fn pressed(open: bool, fails: bool) -> (Runtime<State>, Arc<FakePlatform>, Arc<PrintJob>) {
+        let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+        let fake = Arc::new(FakePlatform::default());
+        fake.print_open.store(open, Ordering::SeqCst);
+        fake.print_fails.store(fails, Ordering::SeqCst);
+        rt.update(|s, _| s.shell.use_platform(fake.clone()));
+        click(&mut rt, "btn-2");
+        shell_poll(&mut rt);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fake.prints.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until, "no panel was asked for");
+            std::thread::yield_now();
+        }
+        let job = fake.prints.lock().unwrap()[0].clone();
+        (rt, fake, job)
+    }
+
+    // Closed by the person (printed or cancelled), and a panel that could not open.
+    for fails in [false, true] {
+        let (mut rt, _, job) = pressed(false, fails);
+        waited(&job);
+        ui(&mut rt).follow_print(false);
+        assert!(ui(&mut rt).create.print.is_none());
+        assert_eq!(ui(&mut rt).print_failed(), fails);
+        assert!(!ui(&mut rt).phrase_saved(), "printing never ticks saved");
+        rt.invalidate();
+        rt.frame(0.0);
+        let column = info(&rt, "au-col").rect;
+        assert!(column[1] >= 0.0 && column[1] + column[3] <= 638.0, "cut off: {column:?}");
+        assert_eq!(at(&mut rt), Step::Phrase);
+    }
+
+    let (mut rt, fake, job) = pressed(true, false);
+    assert_eq!(job.with_sheet(|s| s.words().count()), Some(12));
+    assert!(ui(&mut rt).begin_print().is_none(), "one panel at a time");
+    click(&mut rt, "btn-2");
+    shell_poll(&mut rt);
+    assert_eq!(fake.prints.lock().unwrap().len(), 1);
+    ui(&mut rt).follow_print(true);
+    waited(&job);
+
+    // The attempt ends: Back to the terms, the window closed, sign-up left.
+    let ends: [fn(&mut Ui); 3] = [Ui::create_back, Ui::window_closed, Ui::end_print];
+    for end in ends {
+        let (mut rt, _, job) = pressed(true, false);
+        end(ui(&mut rt));
+        assert!(job.stopped());
+        waited(&job);
+    }
 }
 
 /// SIN-04: the three exits open their web pages (addresses from `web_pages` only).

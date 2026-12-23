@@ -345,6 +345,7 @@ impl OfficeHost {
             Err(EncodeError::TextTooLong) => return Err(EditRefused::TooMuchText),
             Err(_) => return Err(EditRefused::Invalid),
         }
+        super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.send_edit(Message::Edit(edit)))
     }
 
@@ -381,6 +382,7 @@ impl OfficeHost {
         if bytes.is_empty() || bytes.len() as u64 > check::MAX_INPUT_BYTES {
             return Err(EditRefused::BadImage);
         }
+        super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = self.next_id();
         self.command(Command::Edit(EditCommand::Image { id, bytes, png }));
         Ok(id)
@@ -398,7 +400,14 @@ impl OfficeHost {
     /// The save handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again, so a lock
     /// seals them (`Worker::on_flush`) and a sign-out counts them (`unsaved_count`).
     pub fn save_not_landed(&self) {
+        self.shared.sealed.store(false, std::sync::atomic::Ordering::SeqCst);
         self.shared.unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Nothing is unsaved, or the last flush sealed all of it: ending this session now loses nothing.
+    pub fn draft_sealed(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.shared.unsaved.load(Ordering::SeqCst) || self.shared.sealed.load(Ordering::SeqCst)
     }
 
     /// The editor's answers since the last call (call [`OfficeHost::poll`] first: it moves them here). Never blocks.
@@ -767,8 +776,9 @@ impl<S: Starter> Worker<S> {
         }
         if self.rs.flush_id == Some(id) {
             // The snapshot a lock asked for: sealed here, on this thread, before the window could poll it.
-            if let Some(sink) = self.shared.flush_sink() {
-                sink(&bytes, Some(content));
+            let sealed = self.shared.flush_sink().is_some_and(|sink| sink(&bytes, Some(content)));
+            if sealed && self.rs.save_started == self.rs.edit_seq {
+                self.shared.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             self.flush_complete();
         }

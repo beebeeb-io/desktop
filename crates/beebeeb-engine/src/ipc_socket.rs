@@ -464,6 +464,8 @@ fn write_outcome_response_classified(
         Err(error) => return refused_write_reply(op, error),
     };
     match outcome {
+        // A create of a name that is never sent, or a delete of an unknown item; never a modify. The extension
+        // reports such a create as `excludedFromSync`: the item stays on disk.
         crate::engine_bridge::FinderWriteOutcome::Ignored { message } => IpcResponse::WriteQueued {
             item: None,
             ignored: true,
@@ -485,7 +487,7 @@ fn write_outcome_response_classified(
                     }
                     item
                 });
-            // §7.3: a create or modify reply always carries an item unless the write was ignored:
+            // §7.3: a create or modify reply always carries an item unless the create was ignored:
             // for a modify, the system reads a nil item as "delete the item on disk"
             // (REPL.h:629-634). When the row cannot be read back, the write is still queued and
             // uploads with its bytes kept. The reply is an `Error`, which the extension reports as

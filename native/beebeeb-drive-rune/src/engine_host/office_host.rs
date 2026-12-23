@@ -41,7 +41,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -250,9 +250,21 @@ pub fn on_session_end(ending: beebeeb_engine::app::office_session_end::SessionEn
     }
 }
 
+/// The edits sent to an editor so far, of every host of the process: two reads that agree say nothing was typed between.
+static EDITS_SENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn edits_sent() -> u64 {
+    EDITS_SENT.load(Ordering::SeqCst)
+}
+
 /// How many live editors of the process hold edits that no save has landed: what a sign-out asks about.
 pub fn unsaved_count() -> usize {
     unsaved_count_in(&PROCESS)
+}
+
+/// A screen lock's seal is still under way ([`on_session_end`]).
+pub fn screen_flush_running() -> bool {
+    lock(&PROCESS.screen).running > 0
 }
 
 pub(crate) fn unsaved_count_in(registry: &Registry) -> usize {
@@ -826,6 +838,8 @@ struct Shared {
     flush: (Mutex<Flush>, Condvar),
     /// Edits are held that no save has landed (the worker's `unsaved`, read by [`unsaved_count`] for a sign-out).
     unsaved: AtomicBool,
+    /// The last flush sealed every edit made so far ([`OfficeHost::draft_sealed`]); the next edit clears it.
+    sealed: AtomicBool,
     /// Dm-158: the longest side a picture is decoded at (the `max_px` of its `Open`); read when the first message is
     /// built. 0 for a document that is not a picture.
     picture_px: u32,
@@ -836,7 +850,8 @@ pub const PICTURE_DEFAULT_PX: u32 = 2048;
 
 /// Where a snapshot the worker takes for a lock is sealed: the file's recovery blob (called on the worker's thread)
 /// with the snapshot's bytes and the editor content id they were taken at (`None`: a held copy whose id is unknown).
-pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>, Option<u64>) + Send + Sync>;
+/// `false`: not sealed.
+pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>, Option<u64>) -> bool + Send + Sync>;
 
 #[derive(Default)]
 struct Flush {
@@ -1531,6 +1546,7 @@ fn open_mode_sized<S: Starter>(
         frames_wiped: AtomicUsize::new(0),
         flush: (Mutex::new(Flush::default()), Condvar::new()),
         unsaved: AtomicBool::new(false),
+        sealed: AtomicBool::new(false),
         picture_px,
     });
     let host = OfficeHost {

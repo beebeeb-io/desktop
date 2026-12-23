@@ -111,7 +111,15 @@ impl ViewerEngine for Counting {
         self.count(|c| &mut c.begin_opening);
         7
     }
-    fn save_copy(&self, _: SessionGeneration, _: &str, _: &str, _: &str, _: &str) -> Result<NewCopy, EditRefused> {
+    fn save_copy(
+        &self,
+        _: SessionGeneration,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<NewCopy, EditRefused> {
         self.count(|c| &mut c.save_copy);
         Err(EditRefused::Failed)
     }
@@ -166,7 +174,7 @@ fn trash_preview_reads_from_beebeeb_only() {
     assert!(only.set_kept(session, "t1", true).is_err());
     assert!(only.save_text(session, "t1", "words", 1, 7).is_err());
     assert_eq!(only.begin_opening(session, "t1"), 0);
-    assert!(only.save_copy(session, "t1", "words", "PC", "10:00").is_err());
+    assert!(only.save_copy(session, "t1", "words", "PC", "10:00", 7).is_err());
     assert_eq!(engine.calls().fetch, 1);
     assert_eq!(
         Calls {

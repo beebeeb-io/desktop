@@ -274,6 +274,7 @@ mod tests {
     }
 
     mod files_and_purge;
+    mod trashed_names;
 
     fn seed_contract_row(
         db: &StateDb,
@@ -634,6 +635,7 @@ mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+mod trash_settle;
 mod schema;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
 mod search_push;
@@ -684,6 +686,9 @@ mod held_overview;
 pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 // What the Uploads panel cancels: a NEW file never in Beebeeb (its change, its row), and the sizes it shows.
 mod unsent_cancel;
+mod superseded;
+pub use superseded::Superseded;
+use superseded::retire_superseded_conn;
 use unsent::{NOT_DOWNLOADED_SQL, UNSENT_KINDS_SQL};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
 pub use unsent_cancel::{CancelDone, CancelNew};
@@ -698,7 +703,7 @@ pub use types::{
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
-    QueueDiagnostics, RetireParked, RevokedSharedCache, SnapshotVersion, TookOver, TransferActivity,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
 };
 
@@ -734,6 +739,7 @@ mod ids;
 use ids::*;
 pub use ids::{LocalFileId, ServerFileId, VersionId};
 
+mod parent_trashed;
 mod reconcile;
 pub use reconcile::RECONCILE_UNITS_PER_TX;
 use reconcile::*;

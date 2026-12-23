@@ -766,3 +766,35 @@ jobs:
           # Not the count guard: it wants every test binary to run tests, and the Windows-only ones are empty here.
           [ "$cargo_exit" -eq 0 ] || exit "$cargo_exit"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/helper-test.log"
+
+  # The Mac app's install service (native/beebeeb-update-install) and the bundle it ships in. The service replaces the
+  # installed app, so its tests decide the check: a refusal changes nothing, a failed swap keeps the old app. Only a Mac
+  # compiles its XPC part and has the exchange of two folders; the bundle test signs ad hoc, without a secret.
+  mac-install-service:
+    name: Mac install service (tests, bundle)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: clippy
+
+      - name: Test and lint
+        working-directory: native/beebeeb-update-install
+        run: |
+          set -uo pipefail
+          cargo_exit=0
+          CARGO_TERM_COLOR=never cargo test --locked > "$RUNNER_TEMP/install-service-test.log" 2>&1 || cargo_exit=$?
+          cat "$RUNNER_TEMP/install-service-test.log"
+          python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/install-service-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_update_install-
+          set -e
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: The app bundle (ad hoc signed, never launched)
+        run: scripts/tests/test-macos-bundle.sh

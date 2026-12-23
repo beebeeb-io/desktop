@@ -370,3 +370,40 @@ fn a_new_row_a_pull_brings_names_only_its_folder() {
         vec![Some(FOLDER.to_string())]
     );
 }
+
+/// 2026-12-22: a name Windows allows no file to have (a quotation mark from a Mac or the web) has nothing on a Windows
+/// disk to rename. The Files window queues the rename there too: the row takes the new name at once, for a file, and
+/// for a folder with what is under it, and one rename each is on its way.
+#[test]
+fn a_file_and_a_folder_with_a_name_windows_refuses_are_renamed_through_the_queue() {
+    use crate::drive_v2::case_place::windows_allows;
+    use crate::file_ops::{queued, resolve};
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), "http://127.0.0.1:9".into(), KEY);
+    let snapshot = serde_json::from_value(serde_json::json!({
+        "seq_id": 7,
+        "nodes": [
+            snap_node(&KEY, FOLDER, "The \"best\" of", None, true, 100),
+            snap_node(&KEY, CHILD, "notes.txt", Some(FOLDER), false, 100),
+            snap_node(&KEY, TOP, "say \"hi\".txt", None, false, 100),
+        ],
+    }))
+    .unwrap();
+    pull(&bridge, &dir, &snapshot);
+    for id in [FOLDER, CHILD, TOP] {
+        assert!(!windows_allows(&path(&bridge, id)), "{id}");
+    }
+
+    let row = |id: &str| resolve(bridge.db(), id).unwrap();
+    queued::rename(&bridge, &row(TOP), "say hi.txt").unwrap();
+    queued::rename(&bridge, &row(FOLDER), "The best of").unwrap();
+
+    assert_eq!(path(&bridge, TOP), "say hi.txt");
+    assert_eq!(path(&bridge, FOLDER), "The best of");
+    assert_eq!(path(&bridge, CHILD), "The best of/notes.txt");
+    for id in [TOP, FOLDER] {
+        assert!(bridge.db().has_queued_local_rename(id).unwrap(), "{id}");
+    }
+    // The new name follows the same rules.
+    assert!(queued::rename(&bridge, &row(TOP), "still \"wrong\".txt").is_err());
+}

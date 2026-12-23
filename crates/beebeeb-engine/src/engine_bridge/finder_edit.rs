@@ -185,22 +185,32 @@ impl EngineBridge {
             staged.retain();
             Ok(outcome)
         } else {
-            let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
-            self.enqueue_finder_operation(
-                kind,
-                Some(file_id),
-                target.parent_id,
-                Some(target.filename),
-                payload,
-                None,
-                None,
-                item_contract
-                    .as_ref()
-                    .and_then(|contract| contract.current_object_version_id.clone()),
-                None,
-            )
-            .map_err(land_error_to_anyhow)
+            self.queue_finder_metadata(target, file_id, item_contract)
         }
+    }
+
+    /// A modify without contents: the item's new name or folder.
+    fn queue_finder_metadata(
+        &self,
+        target: FinderWriteTarget,
+        file_id: String,
+        item_contract: Option<FileContractState>,
+    ) -> anyhow::Result<FinderWriteOutcome> {
+        let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
+        self.enqueue_finder_operation(
+            kind,
+            Some(file_id),
+            target.parent_id,
+            Some(target.filename),
+            payload,
+            None,
+            None,
+            item_contract
+                .as_ref()
+                .and_then(|contract| contract.current_object_version_id.clone()),
+            None,
+        )
+        .map_err(land_error_to_anyhow)
     }
 
     /// A metadata-only modify's kind and payload: a move is a change of parent, read against
@@ -351,21 +361,29 @@ impl EngineBridge {
         }
     }
 
-    /// What every Finder modify checks first: the file id, and the item's contract when it
-    /// is shared. `None`: the name is one Finder writes for itself, which is ignored.
+    /// [`Self::start_item_modify`] for a change the sync folder's watcher found or the Files window asks for. `None`:
+    /// the name is one that is never sent ([`is_ignored_finder_name`]). The item on disk stays as it is.
     fn start_finder_modify(
         &self,
         target: &FinderWriteTarget,
         guard: crate::backup_protect::DriveGuard,
     ) -> Result<Option<(String, Option<FileContractState>)>, EngineError> {
+        if !self.is_stopping() && is_ignored_finder_name(&target.filename) {
+            return Ok(None);
+        }
+        self.start_item_modify(target, guard).map(Some)
+    }
+
+    /// What every Finder modify checks first: the file id, and the item's contract when it is shared.
+    fn start_item_modify(
+        &self,
+        target: &FinderWriteTarget,
+        guard: crate::backup_protect::DriveGuard,
+    ) -> Result<(String, Option<FileContractState>), EngineError> {
         // see `queue_finder_create`'s identical guard.
         if self.is_stopping() {
             return Err(anyhow::anyhow!("engine is stopping; refusing to enqueue a new local write").into());
         }
-        if is_ignored_finder_name(&target.filename) {
-            return Ok(None);
-        }
-
         let file_id = target
             .file_id
             .clone()
@@ -374,7 +392,7 @@ impl EngineBridge {
         if guard == crate::backup_protect::DriveGuard::Check {
             self.refuse_protected_drive_change(&file_id, target, item_contract.as_ref())?;
         }
-        Ok(Some((file_id, item_contract)))
+        Ok((file_id, item_contract))
     }
 
     /// LD-0113 (Amendment 6): a drive surface never queues a rename or move of an item in the Backups
@@ -522,8 +540,8 @@ impl EngineBridge {
     /// The id is resolved first (spec §7.2): a provisional id whose create has landed acts
     /// on the server file, and the reply is presented under the provisional id. An id with
     /// no row and no alias is refused with [`UnknownItem`] before anything is staged, for a
-    /// content and a metadata modify alike (§7.3). A name Finder writes for itself stays
-    /// ignored, as before, whatever its id.
+    /// content and a metadata modify alike (§7.3). The item's name is never a reason to leave
+    /// the change out: the system reads an answer without an item as "delete it on disk".
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-support"))), allow(dead_code))]
     pub fn queue_file_provider_modify_from(
         &self,
@@ -566,9 +584,7 @@ impl EngineBridge {
         skip_same_content: bool,
     ) -> anyhow::Result<FpWrite> {
         let mut present_as = None;
-        if let Some(requested_id) = target.file_id.clone()
-            && !is_ignored_finder_name(&target.filename)
-        {
+        if let Some(requested_id) = target.file_id.clone() {
             let (file_id, presented) = self.resolve_provisional(&requested_id, "modify")?;
             if self.db.get_file(&file_id)?.is_none() {
                 return Err(anyhow::Error::new(UnknownItem { requested_id }));
@@ -577,17 +593,16 @@ impl EngineBridge {
             present_as = presented;
         }
         let Some(contents_path) = target.contents_path.clone() else {
-            return self.queue_finder_modify_from(target, contents).map(|outcome| FpWrite {
+            let (file_id, item_contract) =
+                self.start_item_modify(&target, crate::backup_protect::DriveGuard::Check)?;
+            return self.queue_finder_metadata(target, file_id, item_contract).map(|outcome| FpWrite {
                 outcome,
                 token: None,
                 present_as,
             });
         };
-        let Some((file_id, item_contract)) =
-            self.start_finder_modify(&target, crate::backup_protect::DriveGuard::Check)?
-        else {
-            return Ok(FpWrite::plain(ignored_finder_item(&target.filename)));
-        };
+        let (file_id, item_contract) =
+            self.start_item_modify(&target, crate::backup_protect::DriveGuard::Check)?;
         if skip_same_content
             && sealed.is_none()
             && self.modify_changes_nothing(&file_id, &target, &contents_path, contents)
@@ -612,7 +627,7 @@ impl EngineBridge {
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&target.filename);
         self.seam("accept:before_tx");
-        let accepted = self.db.accept_finder_write_after(
+        let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
                 retire_parked: None,
                 op_id: &op_id,
@@ -631,7 +646,9 @@ impl EngineBridge {
             },
             &|entry, contract| legacy_item_identifiers(entry, contract).to_vec(),
             &self.chain_after,
+            Some(&self.superseded()),
         )?;
+        self.unlink_released(&replaced);
         let token = match accepted {
             crate::state_db::AcceptOutcome::Queued { token, .. } => token,
             crate::state_db::AcceptOutcome::ParkedAtOnce { token, reason } => {

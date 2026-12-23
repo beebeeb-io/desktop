@@ -19,7 +19,9 @@ use beebeeb_office_protocol::office::{
 };
 use zeroize::Zeroizing;
 
-use super::viewer_office::{EditShips, Host, HostEdit, HostEvent, OfficeView, TEXTURE_CAP_BYTES};
+use super::viewer_office::{
+    EditShips, Host, HostEdit, HostEvent, OfficeView, TEXTURE_CAP_BYTES, wait_for_dropped_saves,
+};
 use super::*;
 use crate::engine_host::office_host::{
     CannotOpen, CellData, CellRange, CloseWhy, NoPreview as HostNoPreview, OfficeState as HostState, PageSize, Rect,
@@ -384,6 +386,14 @@ struct EngineState {
     vault_closed: bool,
     /// The version the opening's latest save became once ITS upload landed (`ViewerEngine::save_landed`); `None` until it has.
     landed: Option<i64>,
+    /// The engine's openings handed out, in order (1, 2, ...).
+    openings: u64,
+    /// The openings that went on from an earlier one: (earlier, the new one).
+    carried: Vec<(u64, u64)>,
+    /// The refused saves that were dropped (Keep theirs): the opening, and which ones.
+    discarded: Vec<(u64, Vec<String>)>,
+    /// The opening each Keep both copy was asked under.
+    copied_under: Vec<u64>,
 }
 
 struct TestEngine {
@@ -414,6 +424,10 @@ impl TestEngine {
                 locked: false,
                 vault_closed: false,
                 landed: None,
+                openings: 0,
+                carried: Vec::new(),
+                discarded: Vec::new(),
+                copied_under: Vec::new(),
             }),
         })
     }
@@ -452,6 +466,27 @@ impl TestEngine {
 }
 
 impl ViewerEngine for TestEngine {
+    fn begin_opening(&self, _session: SessionGeneration, _file_id: &str) -> u64 {
+        let mut s = self.s();
+        s.openings += 1;
+        s.openings
+    }
+
+    fn carry_saves(&self, _file_id: &str, earlier: u64, opening: u64) {
+        self.s().carried.push((earlier, opening));
+    }
+
+    fn discard_saves(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+        opening: u64,
+        refused: &[String],
+    ) -> Result<(), EditRefused> {
+        self.s().discarded.push((opening, refused.to_vec()));
+        Ok(())
+    }
+
     fn session_turn(&self) -> SessionGeneration {
         SessionGeneration::for_test(self.s().turn)
     }
@@ -549,6 +584,7 @@ impl ViewerEngine for TestEngine {
         _text: &str,
         _device: &str,
         _hhmm: &str,
+        _opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.s().writes += 1;
         Err(EditRefused::Failed)
@@ -578,12 +614,12 @@ impl ViewerEngine for TestEngine {
         _opening: u64,
     ) -> Result<SaveEnd, EditRefused> {
         let mut s = self.s();
-        if let Some(says) = s.save_says {
+        if let Some(says) = s.save_says.clone() {
             return says;
         }
         let now = s.versions.get(file_id).copied().unwrap_or(3);
         if base < now {
-            return Ok(SaveEnd::Conflict { theirs: now });
+            return Ok(SaveEnd::Conflict { theirs: now, refused: None });
         }
         s.stored.push((file_id.to_string(), bytes.to_vec(), base));
         s.versions.insert(file_id.to_string(), now + 1);
@@ -597,8 +633,10 @@ impl ViewerEngine for TestEngine {
         bytes: &Zeroizing<Vec<u8>>,
         _device: &str,
         _hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         let mut s = self.s();
+        s.copied_under.push(opening);
         s.copies.push((file_id.to_string(), bytes.to_vec()));
         Ok(NewCopy {
             id: "copy1".into(),
@@ -1084,6 +1122,64 @@ fn a_save_from_a_stale_base_answers_conflict_and_the_three_answers_work() {
     e.fake.set(pages(2));
     assert!(matches!(e.source.poll("f1"), Some(Body::Doc(_))));
     assert!(e.source.can_edit("f1"), "a new session on the file's bytes");
+}
+
+/// S5: the answers name the opening whose refused save they replace or drop. Keep both asks under the opening that
+/// is open; Keep theirs drops the one before the file was opened again, never the new one, and nothing when it was not.
+#[test]
+fn the_conflict_answers_name_the_opening_whose_save_they_replace() {
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 5);
+    let first = e.engine.s().openings;
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Both),
+        SaveOutcome::Working
+    ));
+    e.fake.saved(b"mine", 1);
+    until_settled(&mut e.source, "f1", || {});
+    assert_eq!(e.engine.s().copied_under, vec![first]);
+    assert!(e.engine.s().discarded.is_empty(), "the copy replaced it, nothing was dropped");
+
+    // Asked before anything was stored: dropping the edit drops no save.
+    e.source.discard_refused("f1");
+    wait_for_dropped_saves();
+    assert!(e.engine.s().discarded.is_empty());
+
+    // A file that cannot be opened again keeps the edit, and its save.
+    e.source.note_refused("f1", "op-refused");
+    let files = std::mem::take(&mut e.engine.s().files);
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Theirs),
+        SaveOutcome::Failed
+    ));
+    assert!(e.engine.s().discarded.is_empty());
+    e.engine.s().files = files;
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Theirs),
+        SaveOutcome::Opened(_)
+    ));
+    wait_for_dropped_saves();
+    assert_eq!(e.engine.s().discarded, vec![(first, vec!["op-refused".to_string()])]);
+    assert!(e.engine.s().openings > first);
+    assert!(e.engine.s().carried.is_empty(), "a file opened again takes nothing over");
+}
+
+/// S5: a lock of the screen keeps the editor's document, so the opening after the unlock takes over the saves of the
+/// one before it.
+#[test]
+fn an_unlock_hands_the_earlier_openings_saves_to_the_one_that_goes_on() {
+    use crate::frames::viewers::source::ViewerSource;
+    let mut e = editor("Invented.docx", false);
+    let first = e.engine.s().openings;
+    e.engine.lock_the_screen();
+    assert_eq!(e.source.poll("f1"), None);
+    assert!(e.source.kept_across_lock("f1"));
+    e.engine.open_the_screen();
+    e.source.poll("f1");
+    let now = e.engine.s().openings;
+    assert!(now > first, "a new opening of the engine's");
+    assert_eq!(e.engine.s().carried.first(), Some(&(first, first + 1)));
+    assert_eq!(e.engine.s().carried.last().map(|carried| carried.1), Some(now));
 }
 
 /// Every way a save can fail before the engine is asked settles as not done and ends the busy state; no stale answer

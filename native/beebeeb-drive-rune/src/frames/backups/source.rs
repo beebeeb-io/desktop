@@ -72,7 +72,8 @@ pub struct Folder {
     /// One of Windows' six known folders (a switch), or one the person chose (Remove).
     pub chosen_by_you: bool,
     pub on: bool,
-    /// "Today, 09:30"; `None` while it is off.
+    /// "Today, 09:30"; `None` before the first backup and while it is off. A folder that is off for a reason the
+    /// person did not choose says it here ("off: ...").
     pub last_backup: Option<String>,
 }
 

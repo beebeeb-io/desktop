@@ -147,7 +147,7 @@ fn once_the_earlier_openings_save_landed_the_new_openings_save_answers_conflict(
     land_viewer_save(&db, &op.op_id, 4, 5);
     let again = engine.viewer_opening(session, NOTE);
     let second = engine.save_text_for(session, NOTE, "another invented edit, of version 4\n", 4, again);
-    assert_eq!(second, Ok(SaveEnd::Conflict { theirs: 5 }), "the person decides");
+    assert_eq!(second, Ok(SaveEnd::Conflict { theirs: 5, refused: None }), "the person decides");
     assert!(db.list_operations_for_file(NOTE).unwrap().is_empty(), "nothing queued");
 }
 

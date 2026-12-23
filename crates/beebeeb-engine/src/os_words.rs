@@ -66,8 +66,12 @@ pub const fn primary_key() -> &'static str {
 }
 
 /// A shortcut in this OS's notation. `key` is the key with optional `Shift+` / `Alt+` prefixes
-/// ("C", "Shift+N"): "⌘C" / "Ctrl+C", "⇧⌘N" / "Ctrl+Shift+N".
+/// ("C", "Shift+N"): "⌘C" / "Ctrl+C", "⇧⌘N" / "Ctrl+Shift+N". "Delete" alone is the key of Move to Trash:
+/// "⌘⌫" / "Delete".
 pub fn shortcut(key: &str) -> String {
+    if key == "Delete" {
+        return if cfg!(target_os = "macos") { "⌘⌫" } else { "Delete" }.to_string();
+    }
     let mut rest = key;
     let (mut shift, mut alt) = (false, false);
     loop {
@@ -101,9 +105,13 @@ pub fn shortcut(key: &str) -> String {
     }
 }
 
-/// Turn a Windows board sentence (goldens, FRAMES.md) into this OS's words.
+/// Turn a Windows board sentence (goldens, FRAMES.md) into this OS's words. "Delete" as the whole text is the key,
+/// not a button's word.
 #[cfg(any(test, feature = "test-support"))]
 pub fn for_this_os(board_text: &str) -> String {
+    if board_text == "Delete" {
+        return shortcut(board_text);
+    }
     let mut s = board_text.to_string();
     if cfg!(target_os = "macos") {
         s = s.replace("Ctrl+Alt+Shift+", "⌥⇧⌘");

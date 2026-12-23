@@ -4,7 +4,7 @@ use super::*;
 
 /// A `files` row as the reconcile pass reads it ([`crate::held_queue::Row`]): these columns, through [`reconcile_row`].
 const RECONCILE_ROW_COLUMNS: &str = "file_id, NULLIF(parent_id, ''), path, item_kind = 'folder',
-     current_version > 0 OR remote_updated_at > 0, current_version";
+     current_version > 0 OR remote_updated_at > 0, current_version, status = 'trashing'";
 
 fn reconcile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::held_queue::Row> {
     Ok(crate::held_queue::Row {
@@ -13,6 +13,7 @@ fn reconcile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::held_queue:
         path: row.get(2)?,
         is_folder: row.get(3)?,
         server_known: row.get(4)?,
+        trashed: row.get(6)?,
         current_version: row.get(5)?,
     })
 }

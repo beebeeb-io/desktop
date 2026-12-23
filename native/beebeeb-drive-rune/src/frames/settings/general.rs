@@ -61,8 +61,10 @@ fn check_says(ui: &SettingsUi, version: &str) -> String {
         UpdateCheck::Checking => "Checking…".into(),
         UpdateCheck::Failed => "Couldn't check for updates. Try again in a moment".into(),
         UpdateCheck::Working(words) => words.clone(),
-        UpdateCheck::Checked(_) => match ui.source.general().update {
+        check => match ui.source.general().update {
             Update::Available { .. } => format!("Version {version} · update available"),
+            // The notice above the page says the rest ([`refused_notice`]).
+            Update::Current if matches!(check, UpdateCheck::Said(_)) => format!("Version {version}"),
             Update::Current => format!("Version {version} · up to date"),
         },
     }
@@ -255,6 +257,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let mut body = Vec::new();
     if let Update::Available { version, press, says } = &g.update {
         body.push(update_card(version, *press, says.as_deref(), t));
+    } else if let UpdateCheck::Said(words) = &a.check {
+        body.push(refused_notice(words, t));
     }
     body.extend([appearance, updates, help]);
 
@@ -268,16 +272,27 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     (grid_kit::page(header, body, t), overlay)
 }
 
+/// Why an update was not installed while no newer version is known (offline, or the launch check has not answered): the
+/// update card says it otherwise. A row's line is cut at one line, so it is not said there.
+fn refused_notice(words: &str, t: &Theme) -> El {
+    let notice = grid_kit::Notice {
+        tone: grid_kit::NoticeTone::Error,
+        text: words.into(),
+        action: None,
+    };
+    grid_kit::notice("general-update-refused", notice, t)
+}
+
 /// The update card: the one primary action of this view, Amber. One press, Restart to update: download, check,
 /// install (owner ruling 2026-11-15); while it is worked on the button waits and the line says the step it is at.
-/// After a step failed the symbol is red and the button says Try again.
+/// After a step failed the symbol is red and the button says Try again, or Open download page where that cannot help.
 fn update_card(version: &str, press: Press, says: Option<&str>, t: &Theme) -> El {
-    let failed = press == Press::Retry;
+    let failed = matches!(press, Press::Retry | Press::DownloadPage);
     let mut action = controls::button(0, press.label(), None, Emphasis::Primary, t);
     action = if press == Press::Wait {
         action.disabled(true).focusable(false)
     } else {
-        action.on_press(move |s: &mut State| s.settings.press_update(press))
+        action.on_press(move |s: &mut State| super::press_update_asking(s, press))
     };
     let symbol = if failed {
         el().key("summary-update-symbol")

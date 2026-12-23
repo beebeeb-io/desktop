@@ -62,6 +62,7 @@ mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
+pub use account_switch::SwitchRefused;
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;
@@ -89,8 +90,7 @@ pub mod setup_api;
 pub mod speed_test_api;
 // Storage use and quota from the server.
 mod new_file_api;
-// The Files window's changes on a Mac, through the Finder-write queue.
-#[cfg(target_os = "macos")]
+// The Files window's changes on a Mac, through the Finder-write queue; on Windows the rename of an item it allows no file for.
 pub mod queued_files_api;
 mod storage_usage_api;
 pub mod support_bundle_api;
@@ -951,6 +951,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             // (7) The local data is bound to the session's account (another account's data refuses, nothing reset).
             let data = self.local_data_for_start(&sync_root, &identity)?;
+            // An older version's folder backups get their owner before anything records a new one (S13).
+            self.settle_older_backup_settings(&data, &identity)?;
             // Another account's data goes first.
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {
@@ -1067,6 +1069,19 @@ impl<C: CredentialStores> Engine<C> {
         stopped
     }
 
+    /// A quit cuts a running full list short, which is no failure of that list. Said before [`Self::stop_for_quit`],
+    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts. A Mac only, and
+    /// without the database's write lock, which a running list takes again after every batch.
+    pub fn forget_running_list(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+            if path.exists() && StateDb::note_quit(&path).is_err() {
+                tracing::warn!("quit: the quit could not be noted for the next start");
+            }
+        }
+    }
+
     /// mac-282: the stop for a quit. The runner's teardown skips the final heartbeat and the peer waits (the process
     /// ends right after), then the stop is the normal one. Each phase is timed on stderr and in the log.
     pub fn stop_for_quit(&self) -> SyncStop {
@@ -1159,7 +1174,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// [`Self::sign_out_holding_step`]. An open editor with edits no save has landed refuses the sign-out (nothing
-    /// is stopped, wiped or sent) unless `discard_unsaved`: only the person's explicit Discard drops them.
+    /// is wiped or sent) unless `discard_unsaved`: only the person's explicit Discard drops them.
     async fn sign_out_holding_step_as(&self, discard_unsaved: bool) -> Result<(), String> {
         if !discard_unsaved && self.office_unsaved_count() > 0 {
             return Err(UNSAVED_EDITS.to_string());
@@ -1176,12 +1191,20 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 tracing::warn!("sign-out: the engine stop was not confirmed, and the session is already refused; going on");
             }
+            // The stop takes a while and the window works on: what was typed meanwhile refuses it too. Sync stopped;
+            // the host starts it again.
+            if !discard_unsaved && self.office_unsaved_count() > 0 {
+                return Err(UNSAVED_EDITS.to_string());
+            }
             // Past the gate (a refused sign-out deletes nothing), the session still in memory: its recent searches.
             let _ = self.delete_own_recent_searches_at_session_end(self.acct.session_generation());
             // Every Office recovery blob of this account goes with the session (not a waiting save).
             // The Office host ends its helpers first, so no snapshot lands after the wipe below.
             self.office_before_session_end(office_session_end::SessionEnding::SignOut);
             self.wipe_office_recovery_at_session_end();
+            if let Some(user_id) = self.own_account_id() {
+                self.wipe_office_recovery_aside(&user_id);
+            }
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();

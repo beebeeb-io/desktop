@@ -320,7 +320,7 @@ pub fn cover(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The window before Files: DW-0009 when `is_locked`, else DW-0014.
 fn drawn(s: &State, cx: &mut Cx<State>, is_locked: bool) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     cx.web_focus();
     let current_gate = s.shell.app.gate();
     // Windows Hello's last answer on the lock screen, when it was not a yes (`super::lock`); never on the cover.

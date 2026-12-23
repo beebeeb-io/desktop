@@ -239,7 +239,7 @@ impl StateDb {
             |row| row.get(0),
         )
     }
-    pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64, now: i64) -> Result<Vec<String>> {
+    pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64) -> Result<Vec<String>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
         let mut total: i64 = tx.query_row(
@@ -273,14 +273,14 @@ impl StateDb {
             if total <= max_unpinned_cache_bytes.max(0) {
                 break;
             }
+            // Not `modified_at`: it is the file's date, and an eviction changes no file. The status says what happened.
             tx.execute(
                 "UPDATE files
                  SET cache_path = NULL,
                      cache_bytes = 0,
-                     status = 'cloud_only',
-                     modified_at = ?2
+                     status = 'cloud_only'
                  WHERE file_id = ?1",
-                params![file_id, now],
+                params![file_id],
             )?;
             total = total.saturating_sub(bytes);
             evicted.push(file_id);
@@ -352,8 +352,9 @@ impl StateDb {
     /// the dehydration target is the placeholder (addressed by `file_id` +
     /// reconstructed path), not the stale `cache_path`. Pinned files are
     /// excluded by the predicate so a caller bug can never dehydrate-then-mark
-    /// a pinned file.
-    pub fn mark_cloud_only_after_dehydrate(&self, file_ids: &[String], now: i64) -> Result<usize> {
+    /// a pinned file. The file itself did not change, so its date stays: it was set to the time of the call, and every
+    /// file freed read "changed Today" until its next change on the server.
+    pub fn mark_cloud_only_after_dehydrate(&self, file_ids: &[String]) -> Result<usize> {
         if file_ids.is_empty() {
             return Ok(0);
         }
@@ -365,12 +366,11 @@ impl StateDb {
                 "UPDATE files
                  SET cache_path = NULL,
                      cache_bytes = 0,
-                     status = 'cloud_only',
-                     modified_at = ?2
+                     status = 'cloud_only'
                  WHERE file_id = ?1
                    AND status = 'local'
                    AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))",
-                params![file_id, now],
+                params![file_id],
             )?;
         }
         tx.commit()?;

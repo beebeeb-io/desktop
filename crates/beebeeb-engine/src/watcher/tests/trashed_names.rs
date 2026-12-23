@@ -1,0 +1,511 @@
+//! `trashed_names` tests (0.9.3): the row of an item in the Trash stays in the state DB with its old path. A new item
+//! of that name is a new item, and every change of it acts on it, never on the trashed one.
+
+use super::*;
+use crate::state_db::{FileEntry, ItemKind, Namespace, PendingOperation};
+use crate::unknown_check::identity_for_tests::names;
+use std::path::{Path, PathBuf};
+
+const OLD: &str = "00000000-0000-4000-8000-0000000d0001";
+const OLD_CHILD: &str = "00000000-0000-4000-8000-0000000d0002";
+const NEW: &str = "00000000-0000-4000-8000-0000000e0001";
+const NEW_CHILD: &str = "00000000-0000-4000-8000-0000000e0002";
+
+struct Fixture {
+    db: Arc<StateDb>,
+    bridge: EngineBridge,
+    root: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sync-root");
+        fs::create_dir_all(&root).unwrap();
+        let api = Arc::new(ApiClient::new("http://127.0.0.1:9".into(), "token".into(), [17u8; 32]));
+        let db = Arc::new(StateDb::open(temp.path().join("state.db")).unwrap());
+        let bridge = EngineBridge::new(&crate::identity::TEST, db.clone(), api);
+        db.set_sync_cursor(1).unwrap();
+        Self {
+            db,
+            bridge,
+            root,
+            _temp: temp,
+        }
+    }
+
+    fn row(&self, id: &str, path: &str, parent: Option<&str>, kind: ItemKind, status: FileStatus, size: i64) {
+        self.db
+            .upsert_file_with_contract(
+                &FileEntry {
+                    file_id: id.into(),
+                    path: path.into(),
+                    status,
+                    size_bytes: size,
+                    modified_at: 1,
+                    content_hash: None,
+                    remote_updated_at: 1,
+                    parent_id: None,
+                    item_kind: kind.clone(),
+                },
+                |contract| {
+                    contract.namespace = Namespace::MyFiles;
+                    contract.parent_id = parent.map(str::to_string);
+                    contract.item_kind = kind.clone();
+                    contract.current_version = 1;
+                },
+            )
+            .unwrap();
+    }
+
+    fn file(&self, id: &str, path: &str, parent: Option<&str>, status: FileStatus, size: i64) {
+        self.row(id, path, parent, ItemKind::File, status, size);
+    }
+
+    fn folder(&self, id: &str, path: &str, parent: Option<&str>, status: FileStatus) {
+        self.row(id, path, parent, ItemKind::Folder, status, 0);
+    }
+
+    fn agreed(&self, id: &str, hash: &str) {
+        let mut contract = self.db.get_file_contract_state(id).unwrap().unwrap();
+        contract.local_hash = Some(hash.into());
+        self.db.set_file_contract_state(&contract).unwrap();
+        self.db.record_local_baseline(id, 1, hash).unwrap();
+    }
+
+    /// The trash of `id` is still in the queue.
+    fn trash_queued(&self, id: &str) {
+        self.db
+            .enqueue_operation(&PendingOperation {
+                op_id: "trash-op".into(),
+                kind: OperationKind::TrashFile,
+                file_id: Some(id.into()),
+                parent_id: None,
+                target_path: None,
+                metadata_json: None,
+                payload_path: None,
+                base_version: None,
+                base_object_version_id: None,
+                attempts: 0,
+                max_attempts: 8,
+                next_retry_at: 0,
+                last_error: None,
+                backup_source_key: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn scan(&self) {
+        run_one_scan(&self.bridge, &self.root);
+    }
+
+    /// Every queued op, in the order it was queued: also one that is not due while its new folder is still to be made.
+    fn ops(&self) -> Vec<PendingOperation> {
+        let conn = rusqlite::Connection::open(self._temp.path().join("state.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue ORDER BY rowid").unwrap();
+        let ids: Vec<String> = stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        ids.iter().map(|id| self.db.get_operation(id).unwrap().unwrap()).collect()
+    }
+
+    /// (kind, file id, parent id) of every queued op at `rel` (its target path).
+    fn at(&self, rel: &str) -> Vec<PendingOperation> {
+        self.ops()
+            .into_iter()
+            .filter(|op| op.target_path.as_deref() == Some(rel))
+            .collect()
+    }
+
+    fn status(&self, id: &str) -> FileStatus {
+        self.db.get_file(id).unwrap().unwrap().status
+    }
+
+    fn path_of(&self, id: &str) -> String {
+        self.db.get_file(id).unwrap().unwrap().path
+    }
+
+    async fn deleted(&self, path: &Path, identity: Option<&str>) {
+        handle_delete_with(&self.bridge, &self.root, path, identity, ProtectionCheck::Check).await;
+    }
+
+    async fn renamed(&self, from: &Path, to: &Path, identity: Option<&str>) {
+        handle_rename_with(&self.bridge, &self.root, from, to, identity, ProtectionCheck::Check).await;
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// 1. New folders.
+
+#[test]
+fn a_new_folder_with_a_trashed_folders_name_is_a_new_folder_and_takes_its_files() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.folder(OLD_CHILD, "Reports/Q1", Some(OLD), FileStatus::Trashing);
+    f.write("Reports/a.txt", b"new file");
+    f.write("Reports/Q1/b.txt", b"deeper");
+    f.scan();
+
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_ne!(live.file_id, OLD, "a new folder, not the trashed one");
+    let inner = f.db.get_file_by_path("Reports/Q1").unwrap().unwrap();
+    assert_ne!(inner.file_id, OLD_CHILD);
+    let creates: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::CreateFolder).collect();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(f.at("Reports")[0].file_id.as_deref(), Some(live.file_id.as_str()));
+    assert_eq!(f.at("Reports/Q1")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+    assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+    assert_eq!(f.at("Reports/Q1/b.txt")[0].parent_id.as_deref(), Some(inner.file_id.as_str()));
+    // A second pass makes nothing twice.
+    let before = f.ops().len();
+    f.scan();
+    assert_eq!(f.ops().len(), before);
+}
+
+/// The change feed or a close names only the file: its folder is made first, never skipped to the top level.
+#[test]
+fn a_file_named_alone_in_a_remade_folder_makes_the_folder_first() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    let path = f.write("Reports/a.txt", b"new file");
+    assert!(dispatch_local_create(&f.bridge, &f.root, &path, "notify"));
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_ne!(live.file_id, OLD);
+    assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+}
+
+/// What the trashed folder left behind (its own placeholder, with its own files) is no new folder.
+#[test]
+fn a_leftover_of_a_trashed_folder_is_not_made_again() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    let path = f.write("Reports/a.txt", b"hello");
+    names(&f.root.join("Reports"), OLD);
+    names(&path, OLD_CHILD);
+    f.scan();
+    assert!(!dispatch_local_create(&f.bridge, &f.root, &path, "notify"));
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A folder made on this PC is a plain folder: with only the trashed files' placeholders in it, it is a leftover too.
+#[test]
+fn a_plain_leftover_with_only_the_trashed_files_is_not_made_again() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/Q1/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    f.folder(NEW, "Reports/Q1", Some(OLD), FileStatus::Trashing);
+    let path = f.write("Reports/Q1/a.txt", b"hello");
+    names(&path, OLD_CHILD);
+    f.scan();
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A new file put in a leftover of a trashed folder is a person's: it goes up, in a new folder, never at the top level.
+#[test]
+fn a_new_file_in_a_leftover_of_a_trashed_folder_makes_a_new_folder() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    let left = f.write("Reports/a.txt", b"hello");
+    names(&f.root.join("Reports"), OLD);
+    names(&left, OLD_CHILD);
+    f.write("Reports/new.txt", b"new bytes");
+    f.scan();
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_ne!(live.file_id, OLD);
+    assert_eq!(f.at("Reports/new.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+    assert!(f.at("Reports/a.txt").is_empty(), "the leftover is not sent");
+}
+
+#[test]
+fn an_empty_new_folder_with_a_trashed_folders_name_is_made() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    fs::create_dir(f.root.join("Reports")).unwrap();
+    f.scan();
+    assert_eq!(f.at("Reports").len(), 1);
+    assert_ne!(f.at("Reports")[0].file_id.as_deref(), Some(OLD));
+}
+
+/// Deleted and put back while the trash waits: made and sent once the trash landed, with no change to name the folder.
+#[test]
+fn a_folder_put_back_while_its_trash_waits_goes_up_once_it_landed() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    f.trash_queued(OLD);
+    f.write("Reports/a.txt", b"hello");
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    assert_eq!(f.ops().len(), 1, "only the trash: {:?}", f.ops());
+    f.db.remove_operation("trash-op").unwrap();
+    struct Quiet;
+    impl crate::watcher::ChangeFeed for Quiet {
+        fn take(&mut self) -> crate::watcher::Changes {
+            crate::watcher::Changes::Nothing
+        }
+    }
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut Quiet);
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+}
+
+/// The leftover placeholder of a trashed file is not an edit of the new file that has its name.
+#[test]
+fn a_leftover_placeholder_is_not_an_edit_of_the_live_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    let path = f.write("a.txt", b"hello");
+    names(&path, OLD);
+    f.scan();
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+#[test]
+fn a_live_folder_beside_a_trashed_one_of_its_name_gets_the_files() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.folder(NEW, "Reports", None, FileStatus::Local);
+    f.write("Reports/a.txt", b"bytes");
+    f.scan();
+    assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(NEW));
+}
+
+// 2. New files.
+
+#[test]
+fn the_same_bytes_put_back_after_the_trash_landed_are_a_new_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.agreed(OLD, &sha(b"hello"));
+    f.write("a.txt", b"hello");
+    f.scan();
+    let ops = f.at("a.txt");
+    assert_eq!(ops.len(), 1, "sent as a new file");
+    assert_ne!(ops[0].file_id.as_deref(), Some(OLD));
+}
+
+#[test]
+fn the_same_bytes_at_the_path_of_a_trash_still_queued_wait_for_it() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.trash_queued(OLD);
+    f.write("a.txt", b"hello");
+    let mut memo = ScanMemo::default();
+    run_one_scan_with(&f.bridge, &f.root, &mut memo);
+    assert!(f.at("a.txt").is_empty(), "it may be the item on its way to the trash");
+    // The trash lands: the row stays, the op goes. The next pass sends the file.
+    f.db.remove_operation("trash-op").unwrap();
+    run_one_scan_with(&f.bridge, &f.root, &mut memo);
+    assert_eq!(f.at("a.txt").len(), 1);
+}
+
+#[test]
+fn a_file_of_the_same_size_in_a_remade_folder_is_a_new_file() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    f.write("Reports/a.txt", b"other");
+    f.scan();
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    let ops = f.at("Reports/a.txt");
+    assert_eq!(ops.len(), 1);
+    assert_ne!(ops[0].file_id.as_deref(), Some(OLD_CHILD));
+    assert_eq!(ops[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+}
+
+// 3. Changes of the new item.
+
+#[test]
+fn an_edit_of_the_new_file_is_sent_for_the_new_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.agreed(OLD, &sha(b"first"));
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    f.write("a.txt", b"edited bytes");
+    f.scan();
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0].file_id.as_deref(), Some(NEW));
+}
+
+/// Bytes that happen to be the trashed file's old ones, saved over the new file, are an edit of the new one.
+#[test]
+fn the_trashed_files_bytes_saved_over_the_new_file_are_an_edit_of_it() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.agreed(OLD, &sha(b"first"));
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    f.write("a.txt", b"first");
+    f.scan();
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0].file_id.as_deref(), Some(NEW));
+}
+
+#[tokio::test]
+async fn deleting_the_new_file_trashes_the_new_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.deleted(&f.root.join("a.txt"), None).await;
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1);
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::TrashFile, Some(NEW)));
+    assert_eq!(f.status(NEW), FileStatus::Trashing);
+}
+
+#[tokio::test]
+async fn deleting_at_the_path_of_a_trashed_item_alone_queues_nothing() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.deleted(&f.root.join("a.txt"), None).await;
+    assert!(f.ops().is_empty(), "it is in the trash already");
+}
+
+#[tokio::test]
+async fn deleting_a_leftover_of_the_trashed_file_leaves_the_new_one() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::CloudOnly, 6);
+    f.deleted(&f.root.join("a.txt"), Some(OLD)).await;
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+    assert_eq!(f.status(NEW), FileStatus::CloudOnly);
+}
+
+/// The placeholder names the item: with two live files at one path (a restore beside a new one) the deleted one goes.
+#[tokio::test]
+async fn a_delete_acts_on_the_item_its_placeholder_names() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::CloudOnly, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.deleted(&f.root.join("a.txt"), Some(NEW)).await;
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].file_id.as_deref(), Some(NEW));
+    assert_eq!(f.status(OLD), FileStatus::CloudOnly);
+}
+
+#[tokio::test]
+async fn renaming_the_new_file_renames_the_new_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    let to = f.write("b.txt", b"second");
+    f.renamed(&f.root.join("a.txt"), &to, None).await;
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1);
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::RenameFile, Some(NEW)));
+    assert_eq!((f.path_of(NEW).as_str(), f.path_of(OLD).as_str()), ("b.txt", "a.txt"));
+}
+
+#[tokio::test]
+async fn renaming_a_leftover_of_the_trashed_file_leaves_the_new_one() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::CloudOnly, 6);
+    f.renamed(&f.root.join("a.txt"), &f.root.join("b.txt"), Some(OLD)).await;
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+    assert_eq!(f.path_of(NEW), "a.txt");
+}
+
+#[tokio::test]
+async fn a_file_renamed_to_a_trashed_files_name_moves_its_row() {
+    let f = Fixture::new();
+    f.file(OLD, "b.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    let to = f.write("b.txt", b"second");
+    f.renamed(&f.root.join("a.txt"), &to, None).await;
+    assert_eq!(f.ops()[0].file_id.as_deref(), Some(NEW));
+    assert_eq!(f.path_of(NEW), "b.txt", "a new file at a.txt is a new file at once");
+    assert_eq!(f.db.get_file_by_path("b.txt").unwrap().unwrap().file_id, NEW);
+}
+
+#[tokio::test]
+async fn a_file_moved_into_a_remade_folder_moves_into_the_new_folder() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    let to = f.write("Reports/a.txt", b"second");
+    f.renamed(&f.root.join("a.txt"), &to, None).await;
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_ne!(live.file_id, OLD);
+    let moved: Vec<_> = f.ops().into_iter().filter(|op| op.file_id.as_deref() == Some(NEW)).collect();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].kind, OperationKind::MoveFile);
+    assert_eq!(moved[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+    assert_eq!(f.path_of(NEW), "Reports/a.txt");
+}
+
+/// The entry an item left at its old place (it moved elsewhere, and its new entry is there) is not the item.
+#[tokio::test]
+async fn deleting_what_a_moved_item_left_behind_does_not_trash_it() {
+    let f = Fixture::new();
+    f.file(OLD, "Moved/a.txt", None, FileStatus::CloudOnly, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    let now_at = f.write("Moved/a.txt", b"hello");
+    names(&now_at, OLD);
+    f.deleted(&f.root.join("a.txt"), Some(OLD)).await;
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A row whose path is behind (a child of a folder just renamed) is still the item its placeholder names.
+#[tokio::test]
+async fn deleting_an_item_whose_row_is_behind_trashes_that_item() {
+    let f = Fixture::new();
+    f.folder(NEW_CHILD, "Before", None, FileStatus::Local);
+    f.file(NEW, "Before/a.txt", Some(NEW_CHILD), FileStatus::Local, 6);
+    f.renamed(&f.root.join("Before"), &f.root.join("After"), Some(NEW_CHILD)).await;
+    f.deleted(&f.root.join("After/a.txt"), Some(NEW)).await;
+    let trashed: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].file_id.as_deref(), Some(NEW));
+}
+
+/// An old child left live inside a folder deleted in Explorer was matched to a file of the folder made again.
+#[tokio::test]
+async fn a_folder_deleted_in_explorer_takes_everything_in_it_to_the_trash_view() {
+    let f = Fixture::new();
+    f.folder(NEW, "Reports", None, FileStatus::Local);
+    f.file(NEW_CHILD, "Reports/a.txt", Some(NEW), FileStatus::Local, 6);
+    f.deleted(&f.root.join("Reports"), None).await;
+    assert_eq!(f.status(NEW), FileStatus::Trashing);
+    assert_eq!(f.status(NEW_CHILD), FileStatus::Trashing);
+    assert_eq!(f.ops().len(), 1, "one trash, the folder's");
+}
+
+/// 7. Hundreds of rows of trashed items: one pass right after the update makes the new folder and sends every file.
+#[test]
+fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    for n in 0..800 {
+        let id = format!("00000000-0000-4000-8000-0000001{n:05}");
+        f.file(&id, &format!("Reports/{n}.txt"), Some(OLD), FileStatus::Trashing, 5);
+    }
+    for n in 0..20 {
+        f.write(&format!("Reports/{n}.txt"), b"hello");
+    }
+    f.scan();
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    let sent: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::UploadVersion).collect();
+    assert_eq!(sent.len(), 20);
+    assert!(sent.iter().all(|op| op.parent_id.as_deref() == Some(live.file_id.as_str())));
+}

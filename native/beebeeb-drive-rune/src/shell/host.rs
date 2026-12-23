@@ -19,7 +19,7 @@ use super::flyout_window::FlyoutState;
 use super::instance::{self, Forwarded};
 use super::platform::{self, Platform, PlatformError, TrayEvent, TrayHandler, TrayIcon};
 use super::surfaces::WindowKind;
-use super::tray::{EngineState, LeftClick, MenuAction, TrayInputs, TrayModel, tray_model};
+use super::tray::{EngineState, LeftClick, MenuAction, ReadAgain, TrayInputs, TrayModel, tray_model};
 use super::tray_tip_window::{self, TipState};
 use super::window_state::{self, Observed, SavedWindows};
 use super::{registry, surfaces};
@@ -117,7 +117,7 @@ pub struct Shell {
     /// What the flyout was last told of the away lock's cover (`registry::covered`): `Some(sync runs)` while covered.
     pub(crate) flyout_covered: Option<bool>,
     /// The engine finished a check since [`poll`] last looked (the b's engine state turned Idle, or it reported a new
-    /// `TrayInputs::changes`: a check that changed something): Photos reads its library again, and the Files window the folder it shows
+    /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
@@ -210,7 +210,6 @@ impl Shell {
 
     /// Tests: put a fake OS seam under a shell that was made on the real one.
     #[cfg(test)]
-    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn use_platform(&mut self, platform: Arc<dyn Platform>) {
         self.platform = platform;
     }
@@ -285,12 +284,13 @@ impl Shell {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
         let inputs = self.actions.tray_inputs();
         if inputs != self.tray_inputs {
-            // A finished check: the engine's state turned Idle, or it reported a check that changed something (one
-            // that moved no file stays Idle throughout; what another device changed comes in that way). RC2-6b: not
-            // every check: on a large idle account the lists read after each one were 16 MB of state.db every 30 s.
-            let another_check = inputs.changes.is_some() && inputs.changes != self.tray_inputs.changes;
-            let turned_idle = inputs.engine == EngineState::Idle && self.tray_inputs.engine != EngineState::Idle;
-            self.check_finished |= another_check || turned_idle;
+            // RC2-6b: not every check: on a large idle account the lists read after each one were 16 MB of state.db
+            // every 30 s.
+            match self.tray_inputs.read_again(&inputs) {
+                ReadAgain::Nothing => {}
+                ReadAgain::Folder => self.files_reread_due = true,
+                ReadAgain::Everything => self.check_finished = true,
+            }
             // The flyout reads the inputs themselves (counts), not only what the b shows.
             self.tray_inputs = inputs;
             self.flyout_behind = true;
@@ -412,10 +412,12 @@ impl Shell {
     pub(crate) fn open_main(&self) {
         if let Some(main) = &self.wiring.main {
             // A Mac: the Dock icon goes on before the window shows; `open` shows it and activates the app after
-            // (`macos_lifecycle::open_steps`). Rune's `open` unhides a hidden app itself.
+            // (`macos_lifecycle::open_steps`).
             if macos_lifecycle::open_steps(cfg!(target_os = "macos"), false).contains(&macos_lifecycle::Step::DockIconOn) {
                 main.set_dock_icon(true);
             }
+            // A Mac: a hidden app (Cmd+H) stays hidden through `open`, and the window may hold a question.
+            super::macos_quit::unhide();
             main.open();
         }
     }
@@ -630,6 +632,12 @@ pub fn request(s: &mut State, intent: Intent) -> Outcome {
     request_as(s, intent, false)
 }
 
+/// This start follows an update that was not installed (`--update-refused`): Settings, General says why. While the gate
+/// is closed it waits, as every ask from outside does.
+pub(crate) fn show_refused_update(s: &mut State) {
+    dispatch(s, Event::Request(Intent::Settings(SettingsPane::General)));
+}
+
 /// [`request`] for a `beebeeb://` link (`link`): held under the wake cover the same way, but kept across a lock of the
 /// same account (`intents::after_the_cover`: a link only opens a view).
 fn request_as(s: &mut State, intent: Intent, link: bool) -> Outcome {
@@ -659,6 +667,7 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= super::redraw::follow_engine(s, changed);
     #[cfg(target_os = "macos")]
     follow_menu(s);
+    super::frame_stats::note(&s.shell, changed);
     changed
 }
 
@@ -688,6 +697,9 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::frames::files::create_file::poll(s, tx);
     // The engine's answers that arrive between presses (a sign-in that took a second, the other device).
     changed |= crate::frames::signin::poll(s, tx);
+    // Sign-up's print panel: a lock of the app ends it; one that could not open is said on the screen.
+    let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
+    changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
@@ -1016,6 +1028,33 @@ fn save_phrase(s: &mut State) {
     }
 }
 
+/// Sign-up's "Print": the platform's print panel with the one-page key sheet, on a worker of its own (the call
+/// blocks until the panel closed). The words travel in the job only and are wiped when it ends.
+fn print_phrase(s: &mut State) {
+    let platform = s.shell.platform();
+    if !platform.can_print_key_sheet() {
+        log("NotWired(sign-up: print the phrase)");
+        return;
+    }
+    let Some(job) = s.signin.as_mut().and_then(crate::frames::signin::Ui::begin_print) else {
+        return;
+    };
+    let window = unpoisoned(&s.shell.wiring.window).clone();
+    let main = s.shell.wiring.main.clone();
+    let shown = job.clone();
+    let worker = std::thread::Builder::new().name("print-secret".into()).spawn(move || {
+        let answer = platform.print_key_sheet(window, &shown);
+        shown.finish(answer);
+        if let Some(main) = main {
+            main.wake();
+        }
+    });
+    if worker.is_err() {
+        job.finish(super::platform::PrintAnswer::Failed);
+        log("the print could not start");
+    }
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -1040,7 +1079,7 @@ pub fn drain_signin_intents(s: &mut State) -> bool {
             SignIn::OpenTerms => open_web_page(super::web_pages::TERMS_PAGE),
             SignIn::OpenPrivacy => open_web_page(super::web_pages::PRIVACY_PAGE),
             SignIn::SavePhraseAsFile => save_phrase(s),
-            SignIn::PrintPhrase => log("NotWired(sign-up: print the phrase)"),
+            SignIn::PrintPhrase => print_phrase(s),
             SignIn::WriteToSupport => open_web_page(&super::web_pages::support_mailto("Help signing in")),
             // The web app holds these three; the addresses are `web_pages`' only.
             SignIn::CancelBilling => open_named_page("plan"),
@@ -1329,6 +1368,8 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if registry::dialog_group_for(&s.shell.app).is_none() && crate::ui::focus::cycle(ev, tx) {
         return true;
     }
+    let delete = trash_key(ev, cfg!(target_os = "macos")).filter(|_| list_in_front(s));
+    let ev = delete.as_ref().unwrap_or(ev);
     // A dialog in front takes the keys; the frame behind it gets none.
     let keys = match registry::dialog_group_for(&s.shell.app) {
         Some(dialog) => registry::dialog_frame(dialog).and_then(|frame| frame.on_key),
@@ -1338,6 +1379,29 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some(keys) => keys(s, ev, tx),
         None => false,
     }
+}
+
+/// ⌘⌫, the Mac's Move to Trash, as the plain Delete the lists know. `None`: another key, or not a Mac. A text field never
+/// gets here with it (Rune's editor takes it, also when the field is empty), and a list's own handler leaves it to the
+/// shell (`frames::files::keys::goes_back`).
+fn trash_key(ev: &KeyEvent, mac: bool) -> Option<KeyEvent> {
+    let m = ev.mods;
+    let cmd_alone = m.cmd && !m.ctrl && !m.alt && !m.shift;
+    (mac && cmd_alone && ev.key == Key::Backspace).then(|| KeyEvent {
+        key: Key::Delete,
+        mods: rune::Mods::default(),
+    })
+}
+
+/// A list that takes Delete is what the window shows, with no dialog, name being typed, or open menu in front of it.
+/// An open file, Settings and the dialogs keep ⌘⌫ as it was pressed.
+fn list_in_front(s: &State) -> bool {
+    use registry::FrameGroup;
+    let list = matches!(
+        registry::group_for(&s.shell.app),
+        FrameGroup::Section(Section::Files | Section::Shared | Section::Photos | Section::Backups | Section::Trash)
+    );
+    list && s.shell.app.dialog().is_none() && !files_modal(s) && !crate::frames::account::switcher::is_open()
 }
 
 /// Something modal of the Files window is in front: its dialog, a name typed in a row, an open menu, a message.
@@ -1386,7 +1450,13 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
             }
         }
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
-        TrayEvent::CloseRequested => quit_now(tx),
+        // It asks as every quit does; who asked may not wait for the answer, so what is unsaved is sealed first.
+        TrayEvent::CloseRequested => {
+            seal_drafts(s);
+            if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+                quit_now(tx);
+            }
+        }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             let shell = &mut s.shell;
@@ -1421,10 +1491,13 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
             #[cfg(not(windows))]
             let _ = (verb, item);
         }
-        // The normal quit path: `on_quit` stops the engine, then the app exits.
+        // The normal quit path: `on_quit` stops the engine, then the app exits. An installer run by hand can ask
+        // while the window holds something unsaved: that asks first.
         Request::QuitForUpdate => {
             s.shell.hide_flyout();
-            quit_now(tx);
+            if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+                quit_now(tx);
+            }
         }
     }
 }
@@ -1467,6 +1540,14 @@ const QUIT_HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// window leaves the b running"); with no b to come back through, closing quits.
 pub fn on_close(s: &mut State, tx: &mut Tx) {
     s.shell.save_window_place();
+    // A window that hides keeps its editor: the last letters are the draft's to keep too.
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
+    // Closing the window over a Mac quit's question is its Cancel: else the quit waits with nothing on screen.
+    if super::macos_quit::answer(false) {
+        s.viewer.leave = None;
+    }
     // A Mac: the window is gone, so the Dock icon goes with it and the b stays (`macos_lifecycle::dock_icon_wanted`).
     if cfg!(target_os = "macos")
         && !macos_lifecycle::dock_icon_wanted(false)
@@ -1508,10 +1589,15 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     // then cancels leaves its Unlock working), and Windows is asked to close every prompt before the process ends. A
     // prompt whose owner is gone stays on screen with nobody to answer.
     crate::frames::signin::on_quit(s);
+    if let Some(ui) = s.signin.as_mut() {
+        ui.end_print();
+    }
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
-    // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
+    // mac-256: an edited document's draft (a text's, an office document's) is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
-    flush_office_drafts();
+    seal_drafts(s);
+    // An edit the person just dropped is not offered again at the next start.
+    crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
     s.shell.actions.stop_for_quit();
     s.shell.stopped_for_quit = true;
     if let Some(tray) = &s.shell.tray {
@@ -1536,11 +1622,15 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     }
 }
 
-/// The durable steps every quit finishes, in one place for the Windows path: an edited office document's draft.
-fn flush_office_drafts() {
+/// The durable steps every quit finishes, in one place for the Windows path: what is unsaved in an open editor is sealed
+/// as its draft, on the disk when this returns.
+fn seal_drafts(s: &State) {
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("flush"));
-    crate::engine_host::office_host::on_session_end(beebeeb_engine::app::office_session_end::SessionEnding::Lock);
+    crate::engine_host::viewer::viewer_office::text_draft::seal_for_quit();
 }
 
 /// mac-256: the quit's clock. `QUIT_EVENT` is the first moment this shell saw (the b's Quit, the installer's

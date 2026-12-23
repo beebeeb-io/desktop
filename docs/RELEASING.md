@@ -81,9 +81,11 @@ under the authored notes). It is written by hand as the hidden `<!-- changelog .
 1. Author the block with the notes, in plain user-facing language: what a customer sees, not what changed in code.
 2. Commit it with the notes. The `release-native-windows.yml` job `publish-release` fails closed, with an `::error`
    naming the file, when the block is missing; that is late (after the build), so check for it before dispatching.
-3. After the release is published, the site team turns the block into the website entry from the site repo:
-   `bun scripts/changelog-publish.ts --release desktop desktop-v<version>` (dry run: validates and prints), then
-   `--create` for a draft or `--publish`. Never publish the entry before the GitHub release is published.
+3. After the release is published, whoever cut the release turns the block into the website entry, from the site
+   repo (there is no separate site team): `bun scripts/changelog-publish.ts --release desktop desktop-v<version>`
+   (dry run: validates and prints), then `--create` for a draft and `--publish`. It needs the tunnel and token
+   described in that repo's `scripts/changelog-publish/README.md`. Never publish the entry before the GitHub
+   release is published.
 
 The release workflow enforces these rules (`node scripts/release-channel-checks.mjs notes <version> <channel>`,
 tested in `tests/releaseChannelChecks.test.ts`):
@@ -91,12 +93,15 @@ tested in `tests/releaseChannelChecks.test.ts`):
 - **Channel.** When `channel` is `alpha` or `beta`, notes that promise automatic delivery to existing installs
   fail. desktop-v0.8.3, a security fix, shipped with the unconditional stable wording while it was only ever
   published to `alpha.json`.
-- **macOS (task 2176), on every channel.** On macOS the in-app update cannot install, because the App Sandbox denies
-  replacing the bundle. desktop-v0.8.13 to v0.8.20 (8 releases) still said "Existing desktop installs receive this
+- **macOS (task 2176), on every channel.** A Mac on 0.9.2 or earlier cannot install an update itself (the App Sandbox
+  denies the app replacing its own bundle). Native builds after 0.9.2 install through a bundled service
+  (`native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md` §3), so the first update a Mac installs by itself is
+  the one after 0.9.3. The notes' line and its check stay as they are while releases reach Macs that cannot; changing them
+  is a change to `scripts/release-channel-checks.mjs`. desktop-v0.8.13 to v0.8.20 (8 releases) still said "Existing desktop installs receive this
   release through the in-app updater automatically", which was false for every Mac. So:
   - The `### Install / Update` section must exist and must contain the macOS line above **word for word**
     (`MAC_INSTALL_LINE` in the script; hard wraps are fine). The line is true on every channel and for every
-    installed build. Builds up to 0.8.20 offer "Restart to update", which fails under the sandbox. Later builds
+    installed build up to 0.9.2. Builds up to 0.8.20 offer "Restart to update", which fails under the sandbox. Later builds
     offer a download on stable and the release page on alpha/beta (`src/macUpdateOffer.ts`).
   - Any other sentence in that section about updating, the updater or automatic delivery must name Windows and
     must not name macOS. A Linux-scoped sentence fails on purpose, until in-app delivery on Linux is verified.
@@ -110,7 +115,7 @@ tested in `tests/releaseChannelChecks.test.ts`):
 
   (`MACOS_NOT_IN_RELEASE_LINE` in `scripts/release-channel-checks.mjs`.) The 0.8.x `release.yml`
   workflow detects the binding `[macOS]` items automatically and passes `--no-macos` to the
-  validator; `release-native-windows.yml` always passes it (a native release is Windows only).
+  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS).
   `scripts/test-release-blockers-check.sh` and `scripts/tests/releaseChannelChecks.test.ts`
   cover both branches. In both modes a sentence about updating or automatic delivery must name Windows and
   not macOS (LD-0077); only the macOS line and the not-in-this-release line are exempt.
@@ -442,7 +447,7 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 `docs/superpowers/specs/2026-11-11-native-installer-updater.md`. **Status: the workflow has never run.**
 
 - Same inputs (`version`, `channel`, `publish_existing`); a version below 0.9.0 is refused. Same gates: authored
-  `RELEASE_NOTES.md` (validated with `--no-macos`: a native release is Windows only), `RELEASE_BLOCKERS.md`, the
+  `RELEASE_NOTES.md` (with the macOS install line: one set of notes for Windows and macOS), `RELEASE_BLOCKERS.md`, the
   branch-point check, the Authenticode gate (1 installer, no MSI), the updater-signature key guard.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
@@ -463,6 +468,13 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   `releases.beebeeb.io` is served from (repository variable `DESKTOP_RELEASE_PUBLISH_TARGET`; default: the
   `beebeeb-io/releases` checkout). Installs on 0.8.24 or older never see a native release: they first update to
   0.8.25, the bridge (`docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`).
+- **0.9.3, folder backups belong to one account.** The 0.9.3 `RELEASE_NOTES.md` says: "Folder backup now belongs to
+  one account. If more than one account has used Beebeeb on this PC, open Backups and check which folders are on. If a
+  folder you backed up is off after the update, switch it on again in Backups."
+- **Going back from 0.9.3 to 0.9.2** (a withdrawal, or the older installer by hand) turns off the backup of Desktop,
+  Documents, Pictures, Music, Videos and Downloads for every account on the PC, and it stays off after the next update:
+  the folders are switched on again in Backups. The 0.9.3 notes say so under the known limitations: "If you go back to
+  0.9.2, turn the backup of your folders on again in Backups, and once more after you update."
 - GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
 
 ## Style Notes

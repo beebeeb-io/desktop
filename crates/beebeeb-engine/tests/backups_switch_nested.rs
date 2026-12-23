@@ -43,13 +43,14 @@ fn a_chosen_folder_is_not_switched_on_over_one_that_is_backed_up() {
             chosen("Papers", outer.clone(), mine.clone()),
             chosen("Recipes", apart.clone(), mine.clone()),
         ];
-        config.set_known_folder("custom:Letters", true);
-        config.set_known_folder("custom:Papers", false);
-        config.set_known_folder("custom:Recipes", false);
+        config.set_backup_for(None, "custom:Letters", true);
+        config.set_backup_for(None, "custom:Papers", false);
+        config.set_backup_for(None, "custom:Recipes", false);
         (true, ())
     })
     .unwrap();
-    let on = |key: &str| DesktopConfig::load_for(&TEST).unwrap().known_folder_enabled(key);
+    let me = s.this_account();
+    let on = |key: &str| DesktopConfig::load_for(&TEST).unwrap().backup_enabled_for(Some(&me), key);
 
     assert_eq!(
         s.engine.set_backup_folder("custom:Papers", true),

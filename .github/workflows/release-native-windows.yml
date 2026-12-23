@@ -128,14 +128,14 @@ jobs:
           fi
           echo "RELEASE_BLOCKERS.md lists no item for windows"
 
-      # A native release is Windows only: the notes carry the "macOS: not in this release" line (--no-macos), and
-      # every sentence about updating names Windows. Authored notes stay mandatory (docs/RELEASING.md).
+      # A native release is for Windows and macOS, with one set of notes: they carry the macOS install line, and every
+      # other sentence about updating names Windows. Authored notes stay mandatory (docs/RELEASING.md).
       - name: Validate authored release notes
         shell: bash
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
-        run: node scripts/release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md --no-macos
+        run: node scripts/release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md
 
   test:
     name: Run release test gate
@@ -197,16 +197,7 @@ jobs:
           REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
           MAIN_REF: origin/main
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          # ONE-TIME WAIVER, this branch only (maintainer, 2026-12-20): release/desktop-0.9.2 starts on v2-native
-          # (PR #518 merge 0ed46d9cf), which is not on main, so the guard cannot pass. The guard script is
-          # unchanged and still runs for every other release/* branch and version.
-          if [[ "$REF" == "refs/heads/release/desktop-0.9.2" && "$RELEASE_VERSION" == "0.9.2" ]]; then
-            echo "::warning::verify-release-branch-point WAIVED for release/desktop-0.9.2 (version 0.9.2), one time, by the maintainer's go of 2026-12-20"
-            exit 0
-          fi
-          bash scripts/verify-release-branch-point.sh
+        run: bash scripts/verify-release-branch-point.sh
 
   build:
     name: Build native Windows

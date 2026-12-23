@@ -54,6 +54,7 @@ pub mod unsupported;
 mod style;
 mod table;
 mod text;
+pub(crate) mod text_draft;
 pub(crate) mod unsaved_guard;
 pub mod refusal_text;
 pub mod video;
@@ -141,6 +142,8 @@ pub const NOT_REOPENED: &str = "Couldn't open this file again. Go back to Files 
 /// What Show it says while a change of the open file is still on its way (a save, or the Available offline switch):
 /// nothing is opened meanwhile.
 pub const NOT_WHILE_SAVING: &str = "Newer version not opened yet: your last change is still on its way";
+/// Edit was pressed while a save is still on its way.
+pub const EDIT_WHILE_SAVING: &str = "Your last change is still on its way";
 
 /// What Show it says when the newer version did not open: the version on screen stays, and why.
 pub fn not_shown(why: OpenError) -> String {
@@ -185,16 +188,41 @@ impl Intent {
 /// The file being edited (DW-1523): the text as typed, and the text it started from.
 pub struct Editor {
     pub edit: rune::TextEdit,
+    /// The text as it was handed to the save on its way; what is typed after it stays unsaved.
+    sent: Option<zeroize::Zeroizing<String>>,
+    /// A save landed under newer typing, so the editor stayed (the leave question words itself by it).
+    pub(crate) typed_since: bool,
     base: String,
     /// Why the last save was refused behind an earlier change to the file on this PC (the engine's words), while it
     /// is the last answer: its banner offers Save a copy (task 2530, item 1). It goes with the edit.
     refused: Option<String>,
+    /// The person saw that a save of this edit was refused (DW-1526): dropping the edit drops that save too.
+    refusal_seen: bool,
+    /// The version the edit goes on from when that is not the file's on screen (a restored draft typed on an earlier
+    /// one): a save from there asks when the file moved on meanwhile.
+    from: Option<u32>,
 }
 
 impl Editor {
-    /// The text differs from the version it started from.
+    /// The editor with `text` in it; `base` is the text it started from.
+    pub(super) fn new(text: String, base: String) -> Editor {
+        let mut edit = rune::TextEdit::new(text.clone());
+        edit.set_caret(text.len());
+        Editor {
+            edit,
+            sent: None,
+            typed_since: false,
+            base,
+            refused: None,
+            refusal_seen: false,
+            from: None,
+        }
+    }
+
+    /// The text differs from the version it started from, or from what the save on its way holds (typed back to the
+    /// old text while that save runs is a change too).
     pub fn dirty(&self) -> bool {
-        self.edit.text != self.base
+        self.edit.text != self.base || self.sent.as_ref().is_some_and(|sent| self.edit.text != **sent)
     }
 
     /// The line the caret is on, from 0.
@@ -257,6 +285,12 @@ pub struct Ui {
     /// The screen locked and this file was held across the lock ([`lock_covers`]); read once by the notice after the
     /// unlock, which says nothing of a document that never left its editor ([`Ui::take_kept_over_lock`]).
     kept_over_lock: bool,
+    /// What may go when the app quits for an update ([`unsaved_guard`]).
+    pub(crate) consent: Option<unsaved_guard::Consent>,
+    /// The draft this PC kept of the open text, until the person answers its band (`text_draft.rs`).
+    text_offer: Option<source::KeptText>,
+    /// Whether that was asked of the source for this open.
+    text_offer_read: bool,
     /// The toolbar's "…" menu, while it is open (`more_menu.rs`).
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
@@ -303,6 +337,9 @@ impl Ui {
             focus: None,
             caret_to_show: false,
             kept_over_lock: false,
+            consent: None,
+            text_offer: None,
+            text_offer_read: false,
             more: None,
             more_open_with: None,
             intents: Vec::new(),
@@ -466,18 +503,24 @@ impl Ui {
         if self.editor.is_some() {
             return;
         }
+        // A save still out (its edit was discarded meanwhile) puts its own text on screen when it lands: an edit
+        // started now would be lost with it.
+        if self.source.saving() {
+            self.toast = Some(EDIT_WHILE_SAVING.to_string());
+            return;
+        }
         // An edit that cannot be saved is not offered: the press says so.
         if !self.source.can_save() {
             self.intent(Intent::Edit);
             return;
         }
-        let mut edit = rune::TextEdit::new(text.clone());
-        edit.set_caret(text.len());
-        self.editor = Some(Editor {
-            edit,
-            base: text,
-            refused: None,
-        });
+        // What was typed earlier waits for its answer: a new edit would take its draft's place.
+        if self.text_offer.is_some() {
+            self.toast = Some(text_draft::ANSWER_FIRST.to_string());
+            return;
+        }
+        self.source.draft_begin(&self.file.id, &text, &text, self.file.version, false);
+        self.editor = Some(Editor::new(text.clone(), text));
         self.toast = None;
         self.focus = Some(EDITOR_KEY);
     }
@@ -489,6 +532,8 @@ impl Ui {
 
     /// Leave the editor for the reader on `file`.
     fn show(&mut self, file: OpenFile) {
+        // Saved, kept as a copy, or dropped for the other version: nothing of it is left to keep.
+        self.source.draft_end();
         self.replace(file);
         self.editor = None;
         self.dialog = None;
@@ -523,16 +568,33 @@ impl Ui {
         let Some(editor) = &self.editor else { return };
         if !editor.dirty() {
             // Nothing to save: back to the reader, no new version.
+            self.source.draft_end();
             self.editor = None;
             self.dialog = None;
             return;
         }
-        let outcome = self.source.save(&self.file.id, &editor.edit.text, self.file.version);
+        let base = editor.from.unwrap_or(self.file.version);
+        let outcome = self.source.save(&self.file.id, &editor.edit.text, base);
+        self.note_sent(&outcome);
         self.outcome(outcome);
+    }
+
+    /// A save was handed to the engine: the text it holds is kept, to be compared with when it lands. A press the
+    /// engine did not take leaves the earlier one.
+    fn note_sent(&mut self, outcome: &source::SaveOutcome) {
+        self.consent = None;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.typed_since = false;
+            if matches!(outcome, source::SaveOutcome::Working) {
+                editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
+            }
+        }
     }
 
     /// DW-1525's Discard changes: the edit is dropped, the saved version stays (DW-1513).
     pub fn discard(&mut self) {
+        self.discard_refused();
+        self.source.draft_end();
         self.editor = None;
         self.dialog = None;
         self.focus = Some("tb-btn-0");
@@ -540,16 +602,50 @@ impl Ui {
 
     /// Keep editing / Cancel / Esc: back to the edit, still not saved.
     pub fn keep_editing(&mut self) {
+        self.note_refusal_seen();
         self.dialog = None;
         if self.editor.is_some() {
             self.focus = Some(EDITOR_KEY);
         }
     }
 
+    /// The question about a refused save is up, so the person knows of it. Asked before that question closes, or
+    /// another goes over it. A save refused without the person seeing it is never dropped with the edit.
+    pub(crate) fn note_refusal_seen(&mut self) {
+        let mut asked = None;
+        if let Some(Dialog::Conflict(other)) = &self.dialog
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.refusal_seen = true;
+            asked = other.refused.clone();
+        }
+        if let Some(office_over::Over::Conflict(other)) = &self.office.over
+            && let Some(edit) = self.office.edit.as_mut()
+        {
+            edit.refusal_seen = true;
+            asked = other.refused.clone().or(asked);
+        }
+        // Only the save the question is about: another one that waits is not the edit's to drop.
+        if let Some(save) = asked {
+            self.source.note_refused(&self.file.id, &save);
+        }
+    }
+
+    /// The person drops the edit: a save of it they saw refused goes too, so it is not asked about again.
+    pub(crate) fn discard_refused(&mut self) {
+        let seen = self.editor.as_ref().is_some_and(|editor| editor.refusal_seen)
+            || self.office.edit.as_ref().is_some_and(|edit| edit.refusal_seen);
+        if seen {
+            self.source.discard_refused(&self.file.id);
+        }
+    }
+
     /// DW-1526: which side stays. Either way the other version stays in version history.
     pub fn resolve(&mut self, keep: Keep) {
+        self.note_refusal_seen();
         let Some(editor) = &self.editor else { return };
         let outcome = self.source.resolve(&self.file.id, &editor.edit.text, keep);
+        self.note_sent(&outcome);
         self.outcome(outcome);
     }
 
@@ -764,6 +860,10 @@ pub fn open_item(s: &mut State, item: &crate::source::DriveItem) -> bool {
     if crate::shell::session_gate::refuse(s) {
         return true;
     }
+    // Unsaved changes in the file that is open: it stays, with its question.
+    if ui(s).is_some_and(Ui::hold_for_changes) {
+        return true;
+    }
     if let Some(Ok(ui)) = route_source(s).map(|source| Ui::open_or_say_why(source, &item.id)) {
         sync(s);
         host::dispatch(s, Event::OpenItem(item.id.clone()));
@@ -842,6 +942,7 @@ pub fn lock_covers(s: &mut State) {
     }
     ui.caret_to_show = ui.editor.is_some();
     ui.kept_over_lock = true;
+    ui.consent = None;
 }
 
 /// Drop the open file once the route left it (the shell's Esc and Back run before this group's
@@ -1072,7 +1173,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             }
         }
     let Some(ui) = ui(s) else { return had || new_file };
-    let changed = ui.pump() | ui.refind() | ui.say_open_with();
+    let changed = ui.pump() | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open);
     // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
     // mounted again from the top, and the caret's line is shown.
     if gate_open && ui.caret_to_show {
@@ -1130,7 +1231,7 @@ pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
         Some(ui) if here.as_deref() == Some(ui.file.id.as_str()) => {
             let page = view(s, ui, cx);
             // Share and Version history of the open file are Files' dialogs: they stand over the viewer.
-            let theme = tokens::theme(cx.system_dark());
+            let theme = tokens::theme(crate::theme::dark(cx));
             match crate::frames::files::window::dialog_over_viewer(s, &theme) {
                 Some(dialog) => rune::el().key("viewer-root").w_full().h_full().child(page).child(dialog),
                 None => page,
@@ -1152,7 +1253,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
         Body::Sheet(_) | Body::Deck(_) | Body::Doc(_) | Body::OfficeState(_) => return office_glue::window(s, cx, ui),
         _ => {}
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     if let Some(editor) = &ui.editor {
         let dirty = editor.dirty();
         let unsaved = format!("Changes not saved yet \u{00B7} version {}", ui.file.version);
@@ -1199,7 +1300,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
             status
         }
     };
-    let banner = text::newer_banner(&ui.file, &t);
+    let banner = text_draft::band(ui, &t).or_else(|| text::newer_banner(&ui.file, &t));
     if let Body::Text(doc) = &ui.file.body {
         return chrome::window(
             s,

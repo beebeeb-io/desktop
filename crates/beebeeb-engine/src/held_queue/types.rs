@@ -9,6 +9,8 @@ pub struct Row {
     pub is_folder: bool,
     /// `current_version > 0 OR remote_updated_at > 0` (spec §3, corrected).
     pub server_known: bool,
+    /// 0.9.3: the item is in the Trash. Its row keeps the old path, and its name is free: never a twin, never a parent.
+    pub trashed: bool,
     pub current_version: i64,
 }
 

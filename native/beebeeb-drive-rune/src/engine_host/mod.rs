@@ -759,18 +759,40 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     /// and an unsent file of it is offered "Discard and switch" by the sync-off banner). A gate that is not open
     /// (the account's own app lock) starts nothing here: its unlock does.
     fn switch_to(&self, id: &str) -> Result<(), String> {
-        self.engine.switch_account(id).map_err(|why| why.words().to_string())?;
+        refuse_over_unsaved_window()?;
+        self.engine.switch_account(id).map_err(|why| self.refused_switch(why))?;
         let _ = self.start_sync();
         Ok(())
     }
 
     fn add_another(&self) -> Result<(), String> {
-        self.engine.add_another_account().map_err(|why| why.words().to_string())
+        refuse_over_unsaved_window()?;
+        self.engine.add_another_account().map_err(|why| self.refused_switch(why))
     }
 
     fn sign_out(&self, id: &str) -> Result<(), String> {
         self.engine.sign_out_parked_account(id).map_err(|why| why.words().to_string())
     }
+}
+
+impl<C: CredentialStores + 'static> LiveEngine<C> {
+    /// The words of a refused switch. One refused for unsaved changes may have stopped sync already (they were typed
+    /// while it ran): that starts again; a sync that still runs stays as it is.
+    fn refused_switch(&self, why: beebeeb_engine::app::SwitchRefused) -> String {
+        if why == beebeeb_engine::app::SwitchRefused::UnsavedEdits {
+            let _ = self.start_sync();
+        }
+        why.words().to_string()
+    }
+}
+
+/// A switch and an add leave this session, and the engine only counts the office editors: the window's own answer
+/// covers the text editor too.
+fn refuse_over_unsaved_window() -> Result<(), String> {
+    if crate::frames::viewers::unsaved_guard::window_holds() {
+        return Err(beebeeb_engine::app::SwitchRefused::UnsavedEdits.words().to_string());
+    }
+    Ok(())
 }
 
 /// Sync anyway on `engine`: the lift is asked, then a tick wakes to apply it. Shared by the tray and Settings.
@@ -964,6 +986,8 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         let engine = self.engine.clone();
         let started = std::time::Instant::now();
         let done = bounded(QUIT_STOP_BUDGET, move || {
+            // First: the stop may outlast the budget, and the next start must not take this quit for a failed list.
+            engine.forget_running_list();
             let _ = engine.stop_for_quit();
         });
         let ms = started.elapsed().as_millis() as u64;
@@ -1571,13 +1595,13 @@ impl<C: CredentialStores> EngineFilesSource<C> {
                 };
                 start(&path, &still)
             });
-            if let Err(why) = started
-                && still()
-            {
-                failed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(Change::Failed(action, why));
+            let change = match started {
+                Err(why) => Change::Failed(action, why),
+                Ok(()) if action == files_source::Action::Open => Change::Opened,
+                Ok(()) => return,
+            };
+            if still() {
+                failed.lock().unwrap_or_else(PoisonError::into_inner).push(change);
                 engine.wake_host();
             }
         };
@@ -1989,7 +2013,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
                 }
             })?;
             self.uploads.ask();
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2141,11 +2165,22 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             .local(|_, _| Ok(()))
             .and_then(|()| self.engine.queued_rename(&item.id, name).map_err(map_drive_err));
         #[cfg(not(target_os = "macos"))]
-        return self.local(|db, sync_root| {
-            let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
-            file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
-            Ok(())
-        });
+        {
+            // Renamed on disk, where the item is, unless Windows allows no file with its name: then nothing is on
+            // disk, and the rename of its row is queued as on a Mac.
+            let on_disk = self.local(|db, sync_root| {
+                let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
+                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::windows_allows(&entry.path) {
+                    return Ok(false);
+                }
+                file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
+                Ok(true)
+            })?;
+            if on_disk {
+                return Ok(());
+            }
+            self.engine.queued_rename(&item.id, name).map_err(map_drive_err)
+        }
     }
 
     fn move_to(&mut self, items: &[DriveItem], folder: Option<&str>) -> Result<(), ActionError> {

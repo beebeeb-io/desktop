@@ -342,7 +342,7 @@ pub fn install(app: App<State>) -> App<State> {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    s.feedback.dark.set(cx.system_dark());
+    s.feedback.dark.set(crate::theme::dark(cx));
     let app = (inner().view)(s, cx);
     ui::wrap(s, cx, app)
 }

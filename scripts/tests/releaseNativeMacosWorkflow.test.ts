@@ -20,9 +20,14 @@ describe('release-native-macos workflow', () => {
     }
   })
 
-  test('the signing job names the desktop-release-macos environment, not the Windows one', () => {
-    expect(wf.jobs['publish-manifest'].environment).toBe('desktop-release-macos')
-    expect(text).not.toMatch(/environment:\s*desktop-release\s*$/m)
+  test('one set of notes for Windows and macOS: the Windows workflow never asks for the "not in this release" line', () => {
+    expect(windowsText).toContain('release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md\n')
+    expect(windowsText).not.toContain('--no-macos')
+  })
+
+  test('the signing job names the desktop-release environment, the one place the updater key is kept', () => {
+    expect(wf.jobs['publish-manifest'].environment).toBe('desktop-release')
+    expect(text).not.toContain('desktop-release-macos')
   })
 
   test('secrets appear only in env: blocks, never in run: or with: text', () => {

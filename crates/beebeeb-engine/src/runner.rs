@@ -383,6 +383,18 @@ async fn run(
         }
     };
 
+    // 0.9.3: what an older version left of trashed items, once, before anything on disk is judged by the rows. On a Mac
+    // too: there the wrongly marked items are missing from their folder and show in Finder's Trash.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    match db.settle_trash_once() {
+        Ok(None) => {}
+        Ok(Some(marked)) => tracing::info!(marked, "engine start: rows of trashed items settled; the list is asked once"),
+        Err(e) => tracing::warn!(
+            reason = crate::engine_bridge::error_category(&e),
+            "engine start: rows of trashed items could not be settled"
+        ),
+    }
+
     // The token's buffer MOVES into the client (nothing is copied); the key is copied into it once. Both
     // wrappers are dropped right here, so the wiped originals do not live as long as this task.
     let binding_started = std::time::Instant::now();
@@ -602,6 +614,9 @@ async fn run(
     let mut upload_staging_sweep_tick_count: u64 = 1;
     // Spec §7.1: aliases older than 30 days go once a day (engine start sweeps them too).
     let mut last_alias_sweep = std::time::Instant::now();
+    // When the refused saves without choices were last looked at: at the first tick that reached the server, then every
+    // ten minutes.
+    let mut last_refused_look: Option<std::time::Instant> = None;
     // Spec 2026-10-10 §6.2: when the send phase's wake last ran the queue step.
     let mut last_phase_run: Option<std::time::Instant> = None;
     // Task 2409: when a Try again's nudge last ran the queue step.
@@ -625,6 +640,17 @@ async fn run(
     let mut awaiting_first_list = first_list_owed(&db);
     // Fix-all 2 (04-first-sync): a new run asks for the list at once; the wait the last run left is not this run's.
     crate::first_list_retry::fresh_start(&db, awaiting_first_list, now_secs());
+    // 0.9.3: but a list the last run's process died in counts as a failed one (after the line above, which lifts waits):
+    // the next waits 1 to 30 minutes, as after any other failure.
+    #[cfg(target_os = "macos")]
+    match db.note_list_never_ended(now_secs()) {
+        Ok(None) => {}
+        Ok(Some(wait_secs)) => tracing::warn!(wait_secs, "engine start: the last list never ended; the next one waits"),
+        Err(e) => tracing::warn!(
+            reason = crate::engine_bridge::error_category(&e),
+            "engine start: the mark of a list that never ended could not be read"
+        ),
+    }
     transfers.set_first_list(if awaiting_first_list {
         crate::transfer_progress::FirstList::Awaited
     } else {
@@ -775,18 +801,14 @@ async fn run(
                 // An unreadable config runs no pass, as the mirror did.
                 match crate::config::DesktopConfig::load_for(identity) {
                     Ok(cfg) => {
-                        let mut sources = crate::backup::sources::backup_sources(
+                        // The folders of the account this local data is bound to, and no other's (S13, P3-8).
+                        let sources = crate::backup::sources_for_database(
                             &db,
-                            &cfg.known_folder_backup,
-                            &cfg.known_folder_source,
-                        );
-                        // DW-0737: the folders the person chose, passed like a known folder: this local data's
-                        // owner's alone (P3-8; an untagged one is nobody's).
-                        sources.extend(crate::backup::sources::chosen_sources(
-                            &crate::app::bindings::backup_folders::runner_chosen(&db, &cfg),
-                            &cfg.known_folder_backup,
+                            &cfg,
+                            Some(&db),
                             Some(&sync_root),
-                        ));
+                            crate::backup::kfm::known_folder_paths,
+                        );
                         // LD-0113 §6.2: a moved original (a Known Folder Move) or a newly resolved device folder
                         // changes what is protected; the folder switch refreshes at once (`set_known_folder_backup`).
                         crate::backup_protect::set_own_backups(crate::backup::own_backups_for(&db, &sources));
@@ -898,6 +920,14 @@ async fn run(
                         // gate keeps a ghost's children waiting), as before this pass existed. Only at a tick whose
                         // pull came back: `Ok` alone is also a swallowed `/sync/ops` failure (offline, a
                         // 5xx, a 401), which proves no token and leaves the rows the pass plans against stale.
+                        // 0.9.3: after the pull (it says which folders are in the Trash), and before the pass and the
+                        // queue step: a change whose folder is in the Trash gets the live folder of its name.
+                        #[cfg(target_os = "windows")]
+                        if tick.reached_server
+                            && let Err(error) = bridge.repair_ops_under_trashed(&sync_root, now_secs()).await
+                        {
+                            tracing::warn!(%error, "queued changes whose folder is in the Trash: not set right; next tick retries");
+                        }
                         let reconcile_started = std::time::Instant::now();
                         if tick.reached_server
                             && let Err(error) = bridge
@@ -977,6 +1007,13 @@ async fn run(
                             crate::engine_bridge::queue_kept_step(&bridge, &sync_root, &kept_refetch).await;
                         }
                         drop(pull_and_passes);
+                        if tick.reached_server
+                            && last_refused_look
+                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600))
+                        {
+                            last_refused_look = Some(std::time::Instant::now());
+                            bridge.learn_refusing_versions().await;
+                        }
                         let completed_sync_work = queue_step(
                             &bridge,
                             &sync_root,

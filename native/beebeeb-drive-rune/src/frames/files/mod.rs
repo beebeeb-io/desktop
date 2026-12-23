@@ -5,8 +5,8 @@
 //! Data: the listing comes from `crate::source::DriveSource`, everything else from `source::FilesSource`
 //! (counts, the account, the sync state; every action is a call on it, answered in a toast).
 
-/// A shortcut label in this OS's notation ("Ctrl+Shift+N" on Windows, "\u{21E7}\u{2318}N" on macOS), as the
-/// `&'static str` the menu entries and hints hold. Each distinct key is built once and kept.
+/// A shortcut label in this OS's notation ("Ctrl+Shift+N" on Windows, "\u{21E7}\u{2318}N" on macOS; "Delete" is the key
+/// of Move to Trash), as the `&'static str` the menu entries and hints hold. Each distinct key is built once and kept.
 pub(crate) fn key_label(key: &'static str) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -238,6 +238,10 @@ impl Toast {
             }
             ActionError::NameSharedButCase => {
                 concat!(" Another item here has the same name except for capital letters. Rename one on the web to use it on \
+                 ", beebeeb_engine::device_word!(), ".")
+            }
+            ActionError::NameNotAllowed => {
+                concat!(" Windows doesn't allow this name, or the name of a folder it is in. Rename that one to use it on \
                  ", beebeeb_engine::device_word!(), ".")
             }
             _ => "",

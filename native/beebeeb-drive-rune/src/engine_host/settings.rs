@@ -313,6 +313,8 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
                 ThemeChoice::System
             }
         };
+        // Every window draws in it from here on, also while locked or signed out.
+        crate::theme::set_choice(theme);
         let alerts = NotificationsPart::new(engine.clone(), identity, config.as_ref());
         let updates = updates::UpdatesPart::for_this_pc(&engine, identity, config.as_ref());
         let (answers, inbox) = mpsc::channel();
@@ -616,6 +618,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                     } else if self.saving == 0 {
                         // The last write failed: back to what the file holds.
                         self.theme = self.saved_theme;
+                        crate::theme::set_choice(self.theme);
                         pumped.toast = Some(THEME_NOT_SAVED);
                     }
                 }
@@ -650,6 +653,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
         pumped.toast = pumped.toast.or(updates.toast);
         pumped.busy = self.reading || self.writing || self.saving > 0 || waiting_to_say || busy || updates.busy;
         pumped.restart = updates.restart;
+        pumped.restart_by = updates.restart_by;
         pumped.start_sync = updates.start_sync;
         pumped
     }
@@ -676,6 +680,17 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
         if let Some(updates) = self.updates.as_mut() {
             updates.restart_to_update();
         }
+    }
+    fn update_refused_before_asking(&mut self) -> bool {
+        self.updates.as_ref().is_some_and(|updates| updates.refused_before_asking())
+    }
+    fn update_held_back(&mut self, unsaved: bool) {
+        if let Some(updates) = self.updates.as_mut() {
+            updates.held_back(unsaved);
+        }
+    }
+    fn update_under_way(&self) -> bool {
+        self.updates.as_ref().is_some_and(|updates| updates.updating().is_some())
     }
     fn recent_alerts(&self) -> Vec<(String, Vec<RecentAlert>)> {
         self.alerts.recent_alerts()
@@ -788,6 +803,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
         let sent = self.theme_writer().is_some_and(|writer| writer.send(theme).is_ok());
         if sent {
             self.theme = theme;
+            crate::theme::set_choice(theme);
             self.saving += 1;
         } else {
             log("settings: the theme could not be saved (no writer)");

@@ -179,6 +179,9 @@ fn restore_press(s: &mut State) {
 
 fn restore_now(s: &mut State) -> bool {
     let Some(ui) = viewers::ui(s) else { return false };
+    if ui.has_text_offer() {
+        return ui.restore_text();
+    }
     let (source, id) = ui.edit_source();
     let id = id.to_string();
     let restored = source.restore(&id);
@@ -200,6 +203,7 @@ fn discard_press(s: &mut State) {
         let id = id.to_string();
         source.discard_unsaved(&id, "banner");
         ui.office.recovery = None;
+        ui.end_text_offer();
     }
 }
 
@@ -219,9 +223,9 @@ pub fn on_unlocked(s: &mut State, tx: &mut Tx) {
     // The document a lock of the screen held open is still in its editing session: its text is in the editor, and the
     // copy kept for it is that session's own (the snapshot, the lock's last text), gone with a save or a discard.
     // Nothing was set aside, so nothing is said about it (a vault lock closes the document: its copy is announced).
+    // A text's editor keeps what was typed at every lock.
     if let Some(ui) = viewers::ui(s)
-        && ui.take_kept_over_lock()
-        && ui.office.edit.is_some()
+        && ((ui.take_kept_over_lock() && ui.office.edit.is_some()) || ui.editor.is_some())
     {
         let open = ui.file.id.clone();
         pending.retain(|(id, _)| *id != open);

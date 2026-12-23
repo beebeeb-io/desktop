@@ -46,7 +46,9 @@ pub fn entries(ui: &Ui) -> Vec<Entry> {
     ));
     out.push(Entry::Sep);
     out.push(Entry::keyed("rename", "Rename", "F2"));
-    out.push(Entry::danger("trash", "Move to Trash", "Delete"));
+    let trash = Entry::danger("trash", "Move to Trash", "Delete");
+    // On a Mac no key is named: ⌘⌫ moves to Trash from a list, not from an open file.
+    out.push(if cfg!(target_os = "macos") { trash.unkeyed() } else { trash });
     out
 }
 

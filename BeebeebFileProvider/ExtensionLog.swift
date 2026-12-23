@@ -53,12 +53,13 @@ enum ExtensionLog {
         return prefix.count == 12 && prefix.allSatisfy({ $0.isHexDigit }) ? prefix : nil
     }
 
-    /// mac-258: how a create was answered. `error` whenever the completion carried an error.
+    /// mac-258: how a create was answered. `error` whenever the completion carried an error, except for
+    /// an ignored create, whose error (`excludedFromSync`) is its answer.
     enum CreateOutcome: String {
         case queued
         case existing
         case newVersion = "new_version"
-        /// A temporary Finder item the app does not sync: nothing queued, no item.
+        /// A name the app never sends: nothing queued, and the system keeps the item on disk, not synced.
         case ignored
         case error
     }
@@ -83,7 +84,7 @@ enum ExtensionLog {
     static func createAnsweredLine(ms: Int, outcome: CreateOutcome, error: Error?) -> CreateAnsweredLine {
         CreateAnsweredLine(
             ms: max(0, ms),
-            outcome: (error == nil ? outcome : .error).rawValue,
+            outcome: (error == nil || outcome == .ignored ? outcome : .error).rawValue,
             error: error.map(errorFields)
         )
     }

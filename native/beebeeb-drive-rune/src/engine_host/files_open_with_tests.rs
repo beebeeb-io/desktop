@@ -395,7 +395,11 @@ fn open_file_downloads_a_cloud_only_file_before_it_opens() {
     };
     assert!(!seen.0.starts_with(&root), "the copy is outside the Beebeeb folder");
     assert_eq!(seen.1, b"invented bytes of the notes", "the app sees the whole file");
-    assert!(set.source.changes().is_empty(), "no failure was said");
+    let said = set.source.changes();
+    assert!(
+        said.iter().all(|change| matches!(change, crate::frames::files::source::Change::Opened)),
+        "no failure was said: {said:?}"
+    );
 }
 
 /// Dm-91: a Mac's open of a cloud-only file with these Finder steps: what the app was handed (if anything), the
@@ -474,7 +478,7 @@ fn on_a_mac_no_open_writes_a_decrypted_copy() {
         let seen = seen.expect("the app is started");
         assert!(seen.ends_with("Invented download.txt"), "{tag}");
         assert!(!seen.starts_with(std::env::temp_dir().join(OPEN_COPIES)), "{tag}");
-        assert!(said.is_empty(), "{tag}: {said:?}");
+        assert!(said.iter().all(|change| change == "Opened"), "{tag}: {said:?}");
         assert_eq!((steps.waits.load(SeqCst), steps.presents.load(SeqCst)), (1, 1), "{tag}");
     }
 }

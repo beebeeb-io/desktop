@@ -166,13 +166,17 @@ fn parse_id(id: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-/// Turn the backup of these categories off in the settings (the same switch the person uses). `Ok(false)`: the
-/// settings could not be written; the stop notice still stands and no pass runs for a folder whose category folder
+/// Turn `owner`'s backup of these categories off in the settings (the same switch the person uses; never another
+/// account's, S13). `false`: the settings could not be written; the stop notice still stands and no pass runs for a folder whose category folder
 /// is forgotten.
-pub fn switch_off_in_settings(identity: &'static crate::identity::EngineIdentity, keys: &[String]) -> bool {
+pub fn switch_off_in_settings(
+    identity: &'static crate::identity::EngineIdentity,
+    owner: Option<&crate::account_binding::Identity>,
+    keys: &[String],
+) -> bool {
     crate::config::DesktopConfig::update_for(identity, |cfg| {
         for key in keys {
-            cfg.set_known_folder(key, false);
+            cfg.set_backup_for(owner, key, false);
         }
         (true, ())
     })
@@ -180,9 +184,9 @@ pub fn switch_off_in_settings(identity: &'static crate::identity::EngineIdentity
 }
 
 /// Whether the switch `key` in the PC's settings file is the local data's owner's to turn off (the per-account rule
-/// of P3-8): a known folder's switch is the PC's; a chosen folder's (`custom:<name>`) only when the folder is one of
+/// of P3-8): a known folder's switch is kept per account and only that account's is written (S13); a chosen folder's (`custom:<name>`) only when the folder is one of
 /// `owners_chosen` (`backup_folders::runner_chosen`: tagged with that owner; an untagged one is nobody's). Every
-/// account's chosen folders share the one backup set, so a stop or a reconcile here never turns off another
+/// account's chosen folders share the one `custom:` set, so a stop or a reconcile here never turns off another
 /// account's. A key that names no category: never.
 pub fn owners_switch(key: &str, owners_chosen: &[crate::backup::sources::ChosenFolder]) -> bool {
     match Category::from_key(key) {
@@ -1172,7 +1176,7 @@ impl DesktopBackupHost {
                 // is not this device's backup of this account, and its switch is not this stop's to turn off.
                 let owners = crate::app::bindings::backup_folders::runner_chosen(db, &cfg);
                 for category in cfg
-                    .known_folder_backup
+                    .backup_keys_of(db)
                     .iter()
                     .filter(|key| owners_switch(key, &owners))
                     .filter_map(|key| Category::from_key(key))
@@ -1226,7 +1230,8 @@ impl DesktopBackupHost {
             marks: &marks,
         })
         .map_err(db_error("turn_off"))?;
-        let switched = switch_off_in_settings(self.bridge.identity, &keys);
+        let owner = db.owner().ok().flatten();
+        let switched = switch_off_in_settings(self.bridge.identity, owner.as_ref(), &keys);
         tracing::info!(
             turned_off = keys.len(),
             switched,

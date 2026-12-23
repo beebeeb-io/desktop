@@ -249,6 +249,26 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn begin_opening(&self, _session: SessionGeneration, _file_id: &str) -> u64 {
         0
     }
+    /// [`Engine::viewer_opening_continues`]: the opening `opening` goes on from `earlier` with the person's edit still
+    /// in the window, so the saves of `earlier` are its own to replace. Never for a fresh open or Show theirs.
+    fn carry_saves(&self, _file_id: &str, _earlier: u64, _opening: u64) {}
+    /// [`Engine::viewer_discard_saves`]: the person drops the edit, and the saves of the opening `opening` they were
+    /// asked about (`refused`) go.
+    fn discard_saves(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+        _opening: u64,
+        _refused: &[String],
+    ) -> Result<(), EditRefused> {
+        Ok(())
+    }
+    /// [`Engine::viewer_waiting_save`]: the opening's latest save, while it is still queued.
+    fn waiting_save(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<String> {
+        None
+    }
+    /// [`Engine::viewer_opening_starts_over`]: Keep theirs, the window holds nothing of the opening's earlier saves.
+    fn starts_over(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) {}
     /// [`Engine::save_office_for`], under the engine's opening `opening`. A worker's.
     fn save_office(
         &self,
@@ -260,7 +280,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<SaveEnd, EditRefused> {
         Err(EditRefused::Failed)
     }
-    /// [`Engine::save_office_copy_for`]. A worker's.
+    /// [`Engine::save_office_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_office_copy(
         &self,
         _session: SessionGeneration,
@@ -268,6 +288,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _bytes: &zeroize::Zeroizing<Vec<u8>>,
         _device: &str,
         _hhmm: &str,
+        _opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -328,7 +349,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         Err(beebeeb_engine::app::office_recovery::RecoveryRefused::NotSignedIn)
     }
-    /// [`Engine::save_text_copy_for`]. A worker's.
+    /// [`Engine::save_text_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_copy(
         &self,
         _session: SessionGeneration,
@@ -336,6 +357,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _text: &str,
         _device: &str,
         _hhmm: &str,
+        _opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -664,12 +686,35 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         text: &str,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
-        self.engine.save_text_copy_for(session, file_id, text, device, hhmm)
+        self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
     }
 
     fn begin_opening(&self, session: SessionGeneration, file_id: &str) -> u64 {
         self.engine.viewer_opening(session, file_id)
+    }
+
+    fn carry_saves(&self, file_id: &str, earlier: u64, opening: u64) {
+        self.engine.viewer_opening_continues(file_id, earlier, opening);
+    }
+
+    fn discard_saves(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+        refused: &[String],
+    ) -> Result<(), EditRefused> {
+        self.engine.viewer_discard_saves(session, file_id, opening, refused)
+    }
+
+    fn waiting_save(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<String> {
+        self.engine.viewer_waiting_save(session, file_id, opening)
+    }
+
+    fn starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
+        self.engine.viewer_opening_starts_over(session, file_id, opening)
     }
 
     fn save_office(
@@ -690,8 +735,9 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         bytes: &zeroize::Zeroizing<Vec<u8>>,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
-        self.engine.save_office_copy_for(session, file_id, bytes, device, hhmm)
+        self.engine.save_office_copy_for(session, file_id, bytes, device, hhmm, opening)
     }
 
     fn create_office(
@@ -713,9 +759,9 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn office_install_session_end_hook(&self) {
         self.engine
-            .set_office_session_end_hook(std::sync::Arc::new(crate::engine_host::office_host::on_session_end));
+            .set_office_session_end_hook(std::sync::Arc::new(viewer_office::text_draft::on_session_end));
         self.engine
-            .set_office_unsaved_probe(std::sync::Arc::new(crate::engine_host::office_host::unsaved_count));
+            .set_office_unsaved_probe(std::sync::Arc::new(viewer_office::text_draft::unsaved_count));
     }
 
     fn recovery_put(
@@ -823,6 +869,8 @@ struct Opening {
     serial: u64,
     /// The engine's number for this opening ([`ViewerEngine::begin_opening`]): only saves made under it are its own.
     epoch: u64,
+    /// The refused saves the person was asked about since the last one that was stored: a dropped edit drops these.
+    refused: Vec<String>,
     /// How the file is shown, and its name (a Keep both names the copy after it).
     shows: Shows,
     name: String,
@@ -838,6 +886,8 @@ pub struct EngineViewerSource<E: ViewerEngine> {
     media: viewer_media::Media,
     /// The Office file on screen: its switches, its read and its renderer (`viewer_office`).
     office: viewer_office::Office,
+    /// The text editor's draft, while the text editor is open (`viewer_office/text_draft.rs`).
+    draft: Option<viewer_office::text_draft::TextDraft>,
 }
 
 impl<C: CredentialStores + 'static> EngineViewerSource<LiveViewerEngine<C>> {
@@ -1124,6 +1174,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             changes: change::Changes::default(),
             media: viewer_media::Media::default(),
             office: viewer_office::Office::default(),
+            draft: None,
         }
     }
 
@@ -1187,6 +1238,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             origin: Origin::Beebeeb,
             ended: false,
             resumable: false,
+            refused: Vec::new(),
             // Read for the session of this open, from the local state alone, BEFORE the content: the version the
             // view is labelled with is never newer than its bytes.
             edit: self.engine.edit_facts(session, file_id, epoch),
@@ -1742,6 +1794,51 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_unsaved(&mut self, file_id: &str, how: &str) {
         self.office_discard_unsaved(file_id, how)
+    }
+
+    fn note_refused(&mut self, file_id: &str, save: &str) {
+        if let Some(opening) = self.open.as_mut().filter(|opening| opening.file_id == file_id)
+            && !opening.refused.iter().any(|known| known == save)
+        {
+            opening.refused.push(save.to_string());
+        }
+    }
+
+    fn discard_refused(&mut self, file_id: &str) {
+        self.drop_refused_of_open(file_id)
+    }
+
+    fn draft_begin(&mut self, file_id: &str, saved: &str, text: &str, base: u32, restored: bool) {
+        self.text_draft_begin(file_id, saved, text, base, restored)
+    }
+
+    fn draft_note(&self, text: &str, unsaved: bool) {
+        self.text_draft_note(text, unsaved)
+    }
+
+    fn draft_saved(&mut self, sent: &str, base: u32) {
+        if let Some(draft) = &self.draft {
+            draft.saved(sent, i64::from(base));
+        }
+    }
+
+    fn draft_end(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            draft.discard();
+        }
+    }
+
+    fn draft_safe(&self, file_id: &str) -> bool {
+        self.draft_is_safe(file_id)
+    }
+
+    fn kept_text(&self, file_id: &str, opened: &str) -> Result<Option<crate::frames::viewers::source::KeptText>, ()> {
+        let kept = self.text_draft_kept(file_id, opened).map_err(|_| ())?;
+        Ok(kept.map(|kept| crate::frames::viewers::source::KeptText {
+            text: kept.text,
+            base: u32::try_from(kept.base).unwrap_or(0),
+            at: kept.at,
+        }))
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {

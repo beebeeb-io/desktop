@@ -19,6 +19,7 @@ use crate::theme::{icons, icons_settings};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::settings_list::VALUE_MONO;
 use crate::ui::settings_shell::SUB;
+use crate::ui::skin;
 use crate::ui::view_state::{self, ViewState};
 use crate::ui::{button, dialog, field, kit};
 use rune::{Color, El, KeyEvent, TextEdit, TextStyle, Tx, col, el, row};
@@ -593,7 +594,74 @@ pub(super) fn shell(name: &str, width: f32, title: &str, sub: Option<&str>, body
     // the title stays on one line. Under the caption: the window can still be moved and closed
     // (`.mk-scrim`).
     let card = dialog::card(name, width, title, sub.map(dialog::Sub::Truncate), body, foot, t);
-    let scrim = dialog::scrim(32.0, card, t);
+    layered(name, dialog::scrim(32.0, card, t))
+}
+
+/// [`shell`] for a body that may be taller than the window: the body scrolls, the head and the foot stay, and the card
+/// keeps 24 pt clear of the scrim's top and bottom.
+pub(super) fn shell_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<El>, foot: El, t: &Theme) -> El {
+    if skin::current() == skin::Skin::Mac {
+        return sheet_scrolling(name, width, title, sub, body, foot, t);
+    }
+    let card = dialog::dialog(
+        dialog::Dialog {
+            scroll: true,
+            head: dialog::Head::Title {
+                title,
+                sub: sub.map(dialog::Sub::Truncate),
+            },
+            body,
+            foot: dialog::Foot::Custom(foot),
+            ..dialog::Dialog::new("dlg", name, width)
+        },
+        t,
+    );
+    layered(name, dialog::scrim(32.0, card, t).py(scale::space::S24))
+}
+
+/// [`shell_scrolling`] on a Mac: the board's `.mk-sheet` (DM-0413), hanging from the title bar.
+fn sheet_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<El>, foot: El, t: &Theme) -> El {
+    let mut head = col().key("dlg-head").gap(scale::space::S2).pt(scale::space::S16).px(scale::space::S20).pb(scale::space::S6).child(
+        kit::label("dlg-title", title, settings_dialog::DIALOG_TITLE, t.text)
+            .role("heading")
+            .level(2)
+            .w_full(),
+    );
+    if let Some(sub) = sub {
+        head = head.child(kit::label("dlg-sub", sub, dialog::ATTACHED_SUB, t.text_secondary).truncate());
+    }
+    let mut inner = col().w_full().pt(scale::space::S8).px(scale::space::S20).pb(scale::space::S14).gap(scale::space::S12);
+    for child in body {
+        inner = inner.child(child);
+    }
+    let foot = foot
+        .py(scale::space::S12)
+        .px(scale::space::S20)
+        .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
+        .border_layout();
+    let card = dialog::dialog(
+        dialog::Dialog {
+            surface: dialog::Surface::Sheet,
+            scroll: true,
+            head: dialog::Head::Raw(head),
+            body: vec![inner],
+            foot: dialog::Foot::Custom(foot),
+            ..dialog::Dialog::new("dlg", name, width)
+        },
+        t,
+    );
+    let scrim = col()
+        .key("scrim")
+        .pin(Some(0.0), Some(32.0), Some(0.0), Some(0.0))
+        .items_center()
+        .pb(scale::space::S24)
+        .fill(settings_dialog::scrim_color(t))
+        .child(card);
+    layered(name, scrim)
+}
+
+/// The scrim and its card as the window's modal layer.
+fn layered(name: &str, scrim: El) -> El {
     // The modal layer has the dialog's own key: one dialog opened from another (New folder from
     // Move to) is a new modal, so the keyboard goes to ITS first field. A modal's keys are heard
     // on the modal itself, not on the window under it.

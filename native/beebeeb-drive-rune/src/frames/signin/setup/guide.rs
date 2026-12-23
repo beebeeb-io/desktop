@@ -599,7 +599,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         Step::Tray => return behind,
         Step::Tip(n) => n,
     };
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let layer = el().key("window-with-guide").w_full().h_full().child(behind);
     let Some(spot) = spot(n, s) else { return layer };
     // Where the real control is in the window now (a row moves when its list scrolls). Unknown

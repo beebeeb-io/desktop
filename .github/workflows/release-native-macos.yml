@@ -7,7 +7,7 @@ name: Desktop release (native macOS)
 # the channel manifest (keeping the Windows entries, native-channel-manifest.mjs --existing), signs and verifies the
 # manifest, and publishes.
 #
-# Its own GitHub environment, `desktop-release-macos`, holds the updater key as the secrets UPDATER_V2_PRIVATE_KEY and
+# The `desktop-release` environment (shared with Windows, behind the release approval) holds the updater key as the secrets UPDATER_V2_PRIVATE_KEY and
 # UPDATER_V2_PRIVATE_KEY_PASSWORD. Secrets appear only in `env:` of the step that uses them, never on a command line.
 # It shares the concurrency group of release-native-windows.yml: both write the same channel file, one at a time.
 # It fails closed while RELEASE_BLOCKERS.md lists a macOS item.
@@ -113,7 +113,7 @@ jobs:
     name: Sign and publish the macOS entry
     needs: gate
     runs-on: ubuntu-latest
-    environment: desktop-release-macos
+    environment: desktop-release
     # Shared with release-native-windows.yml (publish-manifest): both rewrite the same channel file, so one at a time.
     concurrency:
       group: desktop-native-publish-manifest
@@ -210,6 +210,27 @@ jobs:
           fi
           echo "tarball sha256 matches the dispatched hash: $actual"
 
+      - name: Refuse a test build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/scan
+          tar -xzf "work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" -C work/scan
+          app=work/scan/Beebeeb.app
+          test -f "$app/Contents/MacOS/beebeeb-drive"
+          test -f "$app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
+          rc=0
+          grep -r -a -q -F -- 'beebeeb-updater-test-key' "$app" || rc=$?
+          if [[ $rc -eq 0 ]]; then
+            echo "::error::the tarball holds beebeeb-updater-test-key: it is a test build. Refusing to sign."
+            exit 1
+          fi
+          if [[ $rc -ne 1 ]]; then
+            echo "::error::grep exited $rc while reading the tarball's app. Refusing to sign."
+            exit 1
+          fi
+          rm -rf work/scan
+
       # This step runs the signer and nothing else: the key reaches it through the environment only.
       - name: Sign the tarball with the updater key
         working-directory: desktop-src
@@ -220,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
-            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release-macos environment."
+            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release environment."
             exit 1
           fi
           ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" > /dev/null
@@ -267,7 +288,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
-            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release-macos environment."
+            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release environment."
             exit 1
           fi
           ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../stage/desktop/v2/$MANIFEST_FILE" > /dev/null

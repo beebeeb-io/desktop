@@ -42,6 +42,8 @@ mod source;
 mod source_engine;
 mod text_kit;
 mod theme;
+#[cfg(test)]
+mod theme_every_window_tests;
 mod ui;
 mod uninstall_hook;
 mod windows_floor;

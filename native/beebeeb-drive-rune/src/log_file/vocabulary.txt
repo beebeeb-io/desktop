@@ -50,6 +50,7 @@ ahead
 alac
 alias
 all
+allow
 alone
 already
 already-tracked
@@ -226,6 +227,7 @@ codec
 coinitializeex
 column
 com
+come
 comes
 commit
 commits
@@ -618,6 +620,7 @@ layout
 ld-0105
 lease
 left
+leftover
 legacy
 legacy_state_dir
 len
@@ -712,6 +715,7 @@ modify
 more
 move
 moved
+moved_back
 moved_files
 moved_items
 moved_legacy_device_identity
@@ -757,6 +761,7 @@ not_moved
 not_queued
 not_there
 not_wholly_on_disk
+noted
 nothing
 notices
 notification
@@ -919,6 +924,7 @@ post-queue
 pre-upload
 presentation_read_failed
 presented
+presents
 preserved
 preserving
 presses
@@ -1025,6 +1031,7 @@ refusing
 register
 registered
 registration
+rehomed
 reimport
 rejected
 rejecting
@@ -1080,6 +1087,7 @@ resume
 resumed
 ret
 retained
+retired
 retried
 retries
 retry
@@ -1088,6 +1096,7 @@ retrying
 returned
 review
 revoked
+right
 rms_1s
 role
 root
@@ -1143,10 +1152,12 @@ session
 session_id
 session_moved
 sessions
+sessions_own
 set
 setting
 settings
 settled
+settles
 settling
 setup
 several
@@ -1250,6 +1261,7 @@ sweep
 switch
 switched
 switcher
+switches
 symlink
 sync
 sync-root
@@ -1314,6 +1326,7 @@ top-level
 torn
 total
 total_ms
+totals
 touch
 transfer
 transfer_data

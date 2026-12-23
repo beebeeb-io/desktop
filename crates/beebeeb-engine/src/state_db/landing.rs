@@ -208,13 +208,28 @@ impl StateDb {
         legacy_identifiers: &dyn Fn(&FileEntry, &FileContractState) -> Vec<String>,
         chain: &crate::write_token::ChainAfter,
     ) -> Result<AcceptOutcome> {
+        self.accept_finder_write_superseding(accept, legacy_identifiers, chain, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::accept_finder_write_after`], for a write that replaces the window's own refused saves: they are
+    /// retired in this same transaction ([`superseded`](super::superseded)), before the base is decided. The second
+    /// value: their staged copies, released in the journal, for the caller to unlink. An accept that writes nothing
+    /// retires nothing.
+    pub fn accept_finder_write_superseding(
+        &self,
+        accept: &FinderAccept<'_>,
+        legacy_identifiers: &dyn Fn(&FileEntry, &FileContractState) -> Vec<String>,
+        chain: &crate::write_token::ChainAfter,
+        superseded: Option<&Superseded<'_>>,
+    ) -> Result<(AcceptOutcome, Vec<String>)> {
         use crate::write_token::{BaseDecision, WriteToken, decide_base, mint_write_id};
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Spec 2026-10-10 §15 question 3: a sign-out's keep step closed accepts after its engine stop. Read in this
         // transaction, so an accept that outlived the stop either committed before the close or queues nothing.
         if finder_accepts_closed_conn(&tx)? {
-            return Ok(AcceptOutcome::AcceptsClosed);
+            return Ok((AcceptOutcome::AcceptsClosed, Vec::new()));
         }
         // §8.7 S6: the copy must still be journalled as unfinished. An engine-start sweep deletes
         // such a row, guarded, before it unlinks the copy, so either this transaction comes first
@@ -226,7 +241,7 @@ impl StateDb {
             |row| row.get(0),
         )?;
         if !journalled {
-            return Ok(AcceptOutcome::CopyGone);
+            return Ok((AcceptOutcome::CopyGone, Vec::new()));
         }
         // Task 2190 (review-169 #3): a create that takes a parked write's place is written only while
         // that write is still decidable at the version shown, in this transaction (task 2530: the stale base, or Keep
@@ -234,8 +249,14 @@ impl StateDb {
         if let Some(retire) = accept.retire_parked
             && !settleable_at_conn(&tx, retire.op_id, retire.shown_version, ParkedSettle::KeepBoth)?
         {
-            return Ok(AcceptOutcome::ParkedMoved);
+            return Ok((AcceptOutcome::ParkedMoved, Vec::new()));
         }
+        // Before the base is read: what this write replaces is no predecessor of it. Rolled back with every
+        // refusal below.
+        let replaced = match superseded {
+            Some(superseded) => retire_superseded_conn(&tx, superseded)?,
+            None => Vec::new(),
+        };
         // The parent the op carries: the template's (§7.2).
         let parent_id = accept.parent_id.map(str::to_string);
         // A modify's record, for the upload's metadata step, of whether it moved the file.
@@ -281,13 +302,13 @@ impl StateDb {
                     get_file_conn(&tx, accept.file_id)?,
                     get_file_contract_state_conn(&tx, accept.file_id)?,
                 ) else {
-                    return Ok(AcceptOutcome::UnknownItem);
+                    return Ok((AcceptOutcome::UnknownItem, Vec::new()));
                 };
                 // §7.2 (final review): an item in the trash takes no save, as a create in the
                 // trash is refused: the system holds it there, and a reply would describe it
                 // somewhere else. Refused before anything is written, in this transaction.
                 if entry.status == FileStatus::Trashing || parent_id.as_deref().is_some_and(is_file_provider_trash) {
-                    return Ok(AcceptOutcome::InTrash);
+                    return Ok((AcceptOutcome::InTrash, Vec::new()));
                 }
                 let facts = base_facts_conn(&tx, accept.file_id, &contract, legacy_identifiers(&entry, &contract))?;
                 let decision = decide_base(&facts, *incoming_base);
@@ -296,7 +317,7 @@ impl StateDb {
                 if let BaseDecision::After { write_id, .. } = &decision
                     && !chain.allows(write_id)
                 {
-                    return Ok(AcceptOutcome::BehindAnotherWrite);
+                    return Ok((AcceptOutcome::BehindAnotherWrite, Vec::new()));
                 }
                 record_local_write_conn(&tx, accept.file_id, accept.size_bytes, accept.modified_at)?;
                 let moved = entry.parent_id != parent_id;
@@ -390,19 +411,25 @@ impl StateDb {
             Some(retire) => Some(retire_parked_conn(&tx, retire.op_id)?),
             None => None,
         };
+        if !replaced.is_empty() && matches!(accept.kind, FinderAcceptKind::Create { .. }) {
+            // Keep both: the first file is the server's again, but its row still has the refused save's size and time,
+            // and the pull passed over the version that refused it.
+            Self::request_resnapshot_conn(&tx)?;
+        }
         tx.commit()?;
         let token = WriteToken { base: b, write_id }.render();
         if let Some(released) = released {
-            return Ok(AcceptOutcome::QueuedRetiring { token, released });
+            return Ok((AcceptOutcome::QueuedRetiring { token, released }, replaced));
         }
-        Ok(if parked {
+        let outcome = if parked {
             AcceptOutcome::ParkedAtOnce {
                 token,
                 reason: ParkReason::BaseUnknown,
             }
         } else {
             AcceptOutcome::Queued { token, decision }
-        })
+        };
+        Ok((outcome, replaced))
     }
     /// §8.6.1: the completion the server confirmed, recorded before any local bookkeeping, only
     /// while the claimed op exists (S4). `false`: the op moved since the claim and nothing was
@@ -685,9 +712,17 @@ impl StateDb {
             // `Local`: no later write. The save-time presentation is split off (spec §12).
             // §9.1 (m-8): a Finder write's landing leaves a `Trashing` row in the trash until its
             // trash op finishes; it never becomes writable or evictable on the way out.
-            // Write-keyed (`?5`): other landings keep today's status.
+            // Write-keyed (`?5`): other landings keep today's status, except (0.9.3) of an item deleted here before its
+            // upload landed, or whose folder is in the Trash: it stays in the trash too, so what a person puts back at
+            // its path is a new file, and a restore of the folder brings it back.
             tx.execute(
-                "UPDATE files SET status = CASE WHEN status = 'trashing' AND ?5 THEN status ELSE ?2 END,
+                "UPDATE files SET status = CASE WHEN status = 'trashing'
+                                      AND (?5 OR EXISTS (SELECT 1 FROM operation_queue
+                                                         WHERE file_id = ?1 AND kind = 'trash_file')
+                                              OR EXISTS (SELECT 1 FROM files AS folder
+                                                         WHERE folder.file_id = files.parent_id
+                                                           AND folder.status = 'trashing'))
+                                    THEN status ELSE ?2 END,
                                   size_bytes = ?3, modified_at = ?4
                  WHERE file_id = ?1",
                 params![
@@ -962,6 +997,62 @@ impl StateDb {
         )?
         .query_row(params![file_id], |r| r.get(0))
     }
+    /// 0.9.3: the renames and moves still queued of `file_id` and of every folder it is in whose row has not followed
+    /// yet: the path the row of the moved item has, and the new name the op gives it. Not one the server refused or that
+    /// is given up: its item has its old place in the account for good.
+    pub fn queued_moves_at_or_above(&self, file_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.parent_id FROM files f JOIN up ON f.file_id = up.id
+                  WHERE f.parent_id IS NOT NULL AND f.parent_id != '')
+             SELECT f.path, o.target_path FROM up
+             JOIN files f ON f.file_id = up.id
+             JOIN operation_queue o ON o.file_id = up.id
+             WHERE o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL
+               AND o.attempts < o.max_attempts AND (o.paused_reason IS NULL OR o.paused_reason = 'auth')
+               AND COALESCE(CASE WHEN json_valid(o.metadata_json)
+                                 THEN json_extract(o.metadata_json, '$.local_rename') END, 0) != 1",
+        )?
+        .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    }
+    /// 0.9.3: the queued renames of `file_id` that moved no row (made in a folder renamed here and not pulled yet), oldest
+    /// first: the op and the name it gives.
+    pub fn queued_plain_renames(&self, file_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT op_id, target_path FROM operation_queue
+             WHERE file_id = ?1 AND kind = 'rename_file' AND target_path IS NOT NULL
+               AND IFNULL(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END, 0) != 1
+             ORDER BY rowid",
+        )?
+        .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    }
+    /// 0.9.3: take the rename `op_id` off the queue, unless it is being sent.
+    pub fn drop_unsent_rename(&self, op_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM operation_queue WHERE op_id = ?1 AND kind = 'rename_file' AND claim_id IS NULL",
+            params![op_id],
+        )?;
+        Ok(())
+    }
+    /// 0.9.3: whether something of the folder `folder_id` was put on this PC: an item made or downloaded here, or a
+    /// placeholder made for it (also when it is in the Trash since).
+    pub fn has_items_put_in(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE parent_id = ?1
+               AND (status NOT IN ('cloud_only', 'trashing') OR local_hash IS NOT NULL
+                    OR minted_object_version_id IS NOT NULL))",
+            params![folder_id],
+            |r| r.get(0),
+        )
+    }
     /// Task 2204 S0.4: `path` was vacated by a Windows rename that is still waiting to be sent
     /// (unclaimed, not parked or paused). A file there waits too: a safe save may still fold
     /// back onto the original ([`Self::fold_local_rename`]).
@@ -977,13 +1068,15 @@ impl StateDb {
             |r| r.get(0),
         )
     }
-    /// The path this file's pending Windows rename vacated, if one is still waiting to be sent.
+    /// The path this file's pending Windows rename vacated, if one is still waiting to be sent. Of several, the newest:
+    /// the one a program's save just made.
     pub fn pending_local_rename_vacated(&self, file_id: &str) -> Result<Option<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
                 "SELECT json_extract(metadata_json, '$.vacated_path') FROM operation_queue
-                 WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1 LIMIT 1"
+                 WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1
+                 ORDER BY rowid DESC LIMIT 1"
             ),
             params![file_id],
             |r| r.get::<_, Option<String>>(0),

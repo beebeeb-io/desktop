@@ -7,7 +7,7 @@
 
 use super::{
     ConfigError, ConfigHost, ConfigMode, DesktopConfig, DesktopSettings, DesktopTheme, HeldConfig, KnownFolderBackup,
-    ReleaseChannel, UpdateError, default_sync_root_suggestion,
+    KnownFolderSource, ReleaseChannel, UpdateError, default_sync_root_suggestion,
 };
 use std::path::{Path, PathBuf};
 
@@ -142,30 +142,83 @@ fn known_folder_backup_defaults_empty() {
     // v1 default-OFF: a fresh config opts into nothing.
     let cfg = DesktopConfig::default();
     assert!(cfg.known_folder_backup.is_empty());
-    assert!(!cfg.known_folder_enabled("documents"));
+    assert!(cfg.backup_accounts.is_empty());
+    assert!(!cfg.backup_enabled_for(Some(&backup_owner()), "documents"));
+}
+
+fn backup_owner() -> crate::account_binding::Identity {
+    crate::account_binding::Identity::new(Some("u-invented-owner"), Some("owner@example.eu"))
 }
 
 #[test]
 fn known_folder_backup_set_is_idempotent_and_dedupes() {
     let mut cfg = DesktopConfig::default();
+    let me = backup_owner();
+    let me = Some(&me);
 
     // Enable twice → present exactly once.
-    cfg.set_known_folder("documents", true);
-    cfg.set_known_folder("documents", true);
-    assert!(cfg.known_folder_enabled("documents"));
-    assert_eq!(cfg.known_folder_backup.iter().filter(|k| *k == "documents").count(), 1);
+    assert!(cfg.set_backup_for(me, "documents", true));
+    assert!(!cfg.set_backup_for(me, "documents", true));
+    assert_eq!(cfg.backup_keys_for(me), ["documents"]);
 
     // A second key coexists.
-    cfg.set_known_folder("pictures", true);
-    assert!(cfg.known_folder_enabled("pictures"));
-    assert_eq!(cfg.known_folder_backup.len(), 2);
+    cfg.set_backup_for(me, "pictures", true);
+    assert_eq!(cfg.backup_keys_for(me), ["documents", "pictures"]);
 
     // Disable removes only that key; disabling an absent key is a no-op.
-    cfg.set_known_folder("documents", false);
-    cfg.set_known_folder("documents", false);
-    assert!(!cfg.known_folder_enabled("documents"));
-    assert!(cfg.known_folder_enabled("pictures"));
-    assert_eq!(cfg.known_folder_backup.len(), 1);
+    assert!(cfg.set_backup_for(me, "documents", false));
+    assert!(!cfg.set_backup_for(me, "documents", false));
+    assert_eq!(cfg.backup_keys_for(me), ["pictures"]);
+    cfg.set_backup_for(me, "pictures", false);
+    assert!(cfg.backup_accounts.is_empty(), "an account with nothing on leaves no entry");
+}
+
+/// S13: a switch and an answer are one account's; no id, nothing read and nothing written.
+#[test]
+fn a_known_folder_switch_is_read_and_written_for_one_account_alone() {
+    let mut cfg = DesktopConfig::default();
+    let me = backup_owner();
+    let other = crate::account_binding::Identity::new(Some("u-invented-other"), None);
+    let by_email = crate::account_binding::Identity::new(None, Some("owner@example.eu"));
+    cfg.set_backup_for(Some(&me), "documents", true);
+    assert!(cfg.set_backup_source_for(&me, "documents", KnownFolderSource::OneDrive));
+    for who in [Some(&other), Some(&by_email), None] {
+        assert!(cfg.backup_keys_for(who).is_empty(), "{who:?}");
+        assert!(cfg.backup_sources_chosen_for(who).is_empty(), "{who:?}");
+    }
+    assert!(!cfg.set_backup_for(Some(&by_email), "pictures", true));
+    assert!(!cfg.set_backup_for(None, "pictures", true));
+    assert!(!cfg.set_backup_source_for(&by_email, "pictures", KnownFolderSource::Default));
+    assert!(!cfg.set_backup_for(Some(&other), "documents", false), "B's off is not A's");
+    assert_eq!(cfg.backup_keys_for(Some(&me)), ["documents"]);
+}
+
+/// S13: an older version's switches and answers back up nothing for anybody until they are settled to one account,
+/// which keeps what it chose since.
+#[test]
+fn an_older_versions_switches_are_nobodys_until_settled_to_one_account() {
+    let older = "known_folder_backup = [\"documents\", \"pictures\", \"custom:Maps\"]\n\n\
+                 [known_folder_source]\ndocuments = \"onedrive\"\npictures = \"onedrive\"\n";
+    let mut cfg: DesktopConfig = toml::from_str(older).expect("parse");
+    let me = backup_owner();
+    assert!(cfg.has_unowned_backups());
+    assert!(cfg.backup_keys_for(Some(&me)).is_empty());
+    assert!(cfg.backup_sources_chosen_for(Some(&me)).is_empty());
+
+    cfg.set_backup_source_for(&me, "pictures", KnownFolderSource::Default);
+    let mut dropped = cfg.clone();
+    cfg.settle_unowned_backups(Some(&me));
+    assert_eq!(cfg.backup_keys_for(Some(&me)), ["documents", "pictures"]);
+    let answers = cfg.backup_sources_chosen_for(Some(&me));
+    assert_eq!(answers["documents"], KnownFolderSource::OneDrive);
+    assert_eq!(answers["pictures"], KnownFolderSource::Default, "the account's own answer stays");
+    assert_eq!(cfg.known_folder_backup, ["custom:Maps"]);
+    assert!(!cfg.has_unowned_backups());
+
+    dropped.settle_unowned_backups(None);
+    assert!(dropped.backup_keys_for(Some(&me)).is_empty());
+    assert_eq!(dropped.known_folder_backup, ["custom:Maps"]);
+    assert!(!dropped.has_unowned_backups());
 }
 
 #[test]
@@ -226,15 +279,18 @@ fn known_folder_backup_round_trips_through_toml() {
     let cfg: DesktopConfig = toml::from_str("").expect("parse empty toml");
     assert!(cfg.known_folder_backup.is_empty());
 
-    // A populated list survives a serialise/parse round-trip.
+    // A populated list survives a serialise/parse round-trip, and the file holds no id or address in clear.
     let mut cfg = DesktopConfig::default();
-    cfg.set_known_folder("desktop", true);
-    cfg.set_known_folder("pictures", true);
+    let me = backup_owner();
+    cfg.set_backup_for(Some(&me), "desktop", true);
+    cfg.set_backup_for(Some(&me), "pictures", true);
+    cfg.set_backup_source_for(&me, "pictures", KnownFolderSource::OneDrive);
     let s = toml::to_string_pretty(&cfg).expect("serialize");
+    assert!(!s.contains("u-invented-owner") && !s.contains("owner@example.eu"), "{s}");
     let back: DesktopConfig = toml::from_str(&s).expect("parse");
-    assert!(back.known_folder_enabled("desktop"));
-    assert!(back.known_folder_enabled("pictures"));
-    assert_eq!(back.known_folder_backup.len(), 2);
+    assert_eq!(back.backup_keys_for(Some(&me)), ["desktop", "pictures"]);
+    assert_eq!(back.backup_sources_chosen_for(Some(&me))["pictures"], KnownFolderSource::OneDrive);
+    assert_eq!(back.backup_accounts, cfg.backup_accounts);
 }
 
 #[test]
@@ -970,12 +1026,14 @@ fn known_folder_backup_names_the_two_states_and_reads_a_command_boolean() {
     assert_eq!(KnownFolderBackup::from(false), KnownFolderBackup::Disabled);
 
     let mut cfg = DesktopConfig::default();
-    cfg.set_known_folder("documents", KnownFolderBackup::Enabled);
-    assert!(cfg.known_folder_enabled("documents"));
-    cfg.set_known_folder("documents", KnownFolderBackup::Disabled);
-    assert!(!cfg.known_folder_enabled("documents"));
-    cfg.set_known_folder("pictures", true);
-    assert!(cfg.known_folder_enabled("pictures"));
+    let me = backup_owner();
+    let me = Some(&me);
+    cfg.set_backup_for(me, "documents", KnownFolderBackup::Enabled);
+    assert!(cfg.backup_enabled_for(me, "documents"));
+    cfg.set_backup_for(me, "documents", KnownFolderBackup::Disabled);
+    assert!(!cfg.backup_enabled_for(me, "documents"));
+    cfg.set_backup_for(me, "pictures", true);
+    assert!(cfg.backup_enabled_for(me, "pictures"));
 }
 
 /// The scrub is the macOS-only migration; naming the host makes the branch

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Assemble the native macOS app: <out>/<Product>.app from a built beebeeb-drive binary.
 # Spec: native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md §1, §2, §6.
-#   scripts/macos/bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--sign]
+#   scripts/macos/bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--sign]
 # The Office helper is built here, from its own workspace, unless --office-helper names one already built (the bundle
 # test hands a stub). It ships as the app's XPC service, Contents/XPCServices/<bundle id>.office-render.xpc, never
 # beside the app's executable: the system starts a service in a sandbox of its own (crates/beebeeb-office-sandbox).
+# The install service (native/beebeeb-update-install) is built and bundled the same way, as
+# Contents/XPCServices/<bundle id>.update-install.xpc: it replaces the app with an update, so it has no sandbox.
 # Nothing here launches the app. Signing is scripts/macos/sign-app.sh (run with --sign, or by hand).
 # Provisioning: MACOS_APP_PROVISION_PROFILE / MACOS_FILE_PROVIDER_PROVISION_PROFILE (a path) or the
 # *_BASE64 twin; with neither, an empty placeholder is embedded and preflight.sh rejects it.
@@ -13,13 +15,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-IDENTITY="" BINARY="" OUT="" OFFICE_HELPER="" SIGN=0
+IDENTITY="" BINARY="" OUT="" OFFICE_HELPER="" INSTALL_SERVICE="" SIGN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --identity) IDENTITY="${2:-}"; shift 2 ;;
     --binary) BINARY="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
     --office-helper) OFFICE_HELPER="${2:-}"; shift 2 ;;
+    --install-service) INSTALL_SERVICE="${2:-}"; shift 2 ;;
     --sign) SIGN=1; shift ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -29,7 +32,7 @@ done
 case "$IDENTITY" in
   real) BUNDLE_ID="io.beebeeb.app"; PRODUCT="Beebeeb"; SCHEME="beebeeb" ;;
   test) BUNDLE_ID="io.beebeeb.app.test"; PRODUCT="Beebeeb Test"; SCHEME="beebeeb-test" ;;
-  *) printf 'usage: bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--sign]\n' >&2; exit 2 ;;
+  *) printf 'usage: bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--sign]\n' >&2; exit 2 ;;
 esac
 [[ -f "$BINARY" ]] || { printf 'binary not found: %s\n' "${BINARY:-<unset>}" >&2; exit 1; }
 [[ -n "$OUT" ]] || { printf '--out is required\n' >&2; exit 2; }
@@ -67,6 +70,23 @@ chmod 755 "$OFFICE_XPC/Contents/MacOS/$OFFICE_EXE"
 sed -e "s|@EXECUTABLE@|$OFFICE_EXE|g" -e "s|@BUNDLE_ID@|$OFFICE_ID|g" -e "s|@VERSION@|$VERSION|g" \
     packaging/macos/office-render-Info.plist > "$OFFICE_XPC/Contents/Info.plist"
 plutil -lint "$OFFICE_XPC/Contents/Info.plist" >/dev/null
+
+# The install service, as the app's second XPC service.
+INSTALL_EXE="beebeeb-update-install"
+INSTALL_ID="$BUNDLE_ID.update-install"
+if [[ -z "$INSTALL_SERVICE" ]]; then
+  INSTALL_TARGET="aarch64-apple-darwin"
+  (cd native/beebeeb-update-install && cargo build --release --locked --target "$INSTALL_TARGET")
+  INSTALL_SERVICE="$(cd native/beebeeb-update-install && cd "${CARGO_TARGET_DIR:-target}" && pwd)/$INSTALL_TARGET/release/$INSTALL_EXE"
+fi
+[[ -f "$INSTALL_SERVICE" ]] || { printf 'install service not found: %s\n' "$INSTALL_SERVICE" >&2; exit 1; }
+INSTALL_XPC="$CONTENTS/XPCServices/$INSTALL_ID.xpc"
+mkdir -p "$INSTALL_XPC/Contents/MacOS"
+cp "$INSTALL_SERVICE" "$INSTALL_XPC/Contents/MacOS/$INSTALL_EXE"
+chmod 755 "$INSTALL_XPC/Contents/MacOS/$INSTALL_EXE"
+sed -e "s|@EXECUTABLE@|$INSTALL_EXE|g" -e "s|@BUNDLE_ID@|$INSTALL_ID|g" -e "s|@VERSION@|$VERSION|g" \
+    packaging/macos/update-install-Info.plist > "$INSTALL_XPC/Contents/Info.plist"
+plutil -lint "$INSTALL_XPC/Contents/Info.plist" >/dev/null
 
 cp packaging/macos/icon.icns "$CONTENTS/Resources/icon.icns"
 cp packaging/macos/tray-template.png packaging/macos/tray-template@2x.png "$CONTENTS/Resources/"

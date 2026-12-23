@@ -155,6 +155,7 @@ impl Ui {
     /// A live editor's save (`keep`: the answer to a conflict, else a plain save): the revision it holds is kept
     /// until the answer comes, so what is typed meanwhile stays unsaved.
     fn office_ask(&mut self, keep: Option<Keep>) {
+        self.consent = None;
         let Some(edit) = self.office.edit.as_ref() else { return };
         // One save at a time (the source refuses a second). A Save pressed meanwhile is kept on the one on its way and
         // asked when that one answers (`office_settle_save`): it was dropped here, and what was typed stayed unsaved.
@@ -271,8 +272,10 @@ impl Ui {
                 if let Some(edit) = self.office.edit.as_mut() {
                     save::landed(edit, &sent);
                 }
-                // Keep both: the window is on the copy now, another file. The editor was the first file's.
+                // Keep both: the window is on the copy now, another file. The editor was the first file's, and the copy
+                // holds all of it: its draft goes too.
                 if sent.id != self.file.id {
+                    self.source.discard_recovery(&sent.id);
                     self.office.edit = None;
                     self.office.recovery = None;
                 }
@@ -372,6 +375,7 @@ impl Ui {
     /// the page's caret, the sheet's current cell, the slide (RC2-11), never the ribbon's search. The About card
     /// hands it back to the status line's About itself (its `focus_return`).
     pub fn office_close_over(&mut self) {
+        self.note_refusal_seen();
         let was = self.office.over.take();
         if !matches!(was, Some(Over::Licence)) {
             self.office_focus_document();
@@ -717,6 +721,7 @@ pub(super) fn discard_changes(s: &mut State) {
         && ui.office.edit.is_some()
     {
         ui.office_discard_draft("prompt");
+        ui.discard_refused();
         if let Some(edit) = ui.office.edit.as_mut() {
             save::dropped(edit);
         }
@@ -1593,6 +1598,7 @@ mod tests {
             from: "Anna's iPhone".into(),
             at: "09:14".into(),
             version: 8,
+            refused: None,
         };
         settled.borrow_mut().push_back(Settled::Conflict(other));
         assert!(ui.pump());

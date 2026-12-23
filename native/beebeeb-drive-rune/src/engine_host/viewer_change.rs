@@ -285,6 +285,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         };
         self.changes.openings += 1;
         opening.session = session;
+        // The window still holds the edit of the earlier opening: its refused saves are this one's to replace.
+        engine.carry_saves(file_id, opening.epoch, epoch);
         opening.epoch = epoch;
         opening.edit = Some(edit);
         opening.serial = self.changes.openings;
@@ -324,6 +326,15 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
     }
 
+    /// The refused saves of `file_id`, the open file, the person was asked about.
+    pub(super) fn refused_of(&self, file_id: &str) -> Vec<String> {
+        self.open
+            .as_ref()
+            .filter(|opening| opening.file_id == file_id)
+            .map(|opening| opening.refused.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn start_resolve(&mut self, file_id: &str, text: &str, keep: Keep) -> SaveOutcome {
         self.resume(file_id);
         let Some(stamp) = self.stamp_of(file_id) else {
@@ -340,6 +351,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             file_id.to_string(),
         );
         let text = Zeroizing::new(text.to_string());
+        let refused = self.refused_of(file_id);
         let started = self.spawn(file_id, stamp, move |engine| match keep {
             // Mine becomes the newest version: saved from the version the file is at now.
             Keep::Mine => match engine.edit_facts(session, &id, epoch) {
@@ -371,13 +383,22 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     return (Settled::Failed, None);
                 }
                 match content_of(shows, &bytes, &cancel).body.take() {
-                    Some(body) => (
-                        Settled::Opened {
+                    Some(body) => {
+                        let opened = Settled::Opened {
                             body,
                             version: u32::try_from(now.version).unwrap_or(0),
-                        },
-                        Some(now.version),
-                    ),
+                        };
+                        // Only once the other version is here: with the refused save gone the file is no longer
+                        // unsettled, and a read could take the copy in the sync folder. Not dropped: the edit stays
+                        // open, and the question can be answered again.
+                        if engine.discard_saves(session, &id, epoch, &refused).is_err() {
+                            wipe(opened);
+                            return (Settled::Failed, None);
+                        }
+                        // A save that still waits is not in the text on screen any more.
+                        engine.starts_over(session, &id, epoch);
+                        (opened, Some(now.version))
+                    }
                     None => (Settled::Failed, None),
                 }
             }
@@ -385,7 +406,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // does not move.
             Keep::Both => {
                 let at = hhmm();
-                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at) {
+                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at, epoch) {
                     Ok(copy) => match body_of_text(&text, shows) {
                         Some(body) => Settled::Saved {
                             id: copy.id,
@@ -434,6 +455,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                     if current && self.opening_as(message.opening).is_some() {
                         self.hold(message.opening, holds);
+                        self.stored(message.opening, &settled);
                         found = Some(settled);
                     } else if current {
                         // Begun under an earlier opening of this file (delta check of #432): it never replaces what
@@ -494,6 +516,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     fn hold(&mut self, serial: u64, holds: Option<i64>) {
         if let (Some(version), Some(opening)) = (holds, self.opening_as(serial)) {
             opening.seen = opening.seen.max(version);
+        }
+    }
+
+    /// A save of the opening `serial` was stored, or the edit was dropped: the refusals before it are answered.
+    fn stored(&mut self, serial: u64, settled: &Settled) {
+        let answered = matches!(
+            settled,
+            Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. } | Settled::Opened { .. }
+        );
+        if let Some(opening) = self.opening_as(serial).filter(|_| answered) {
+            opening.refused.clear();
         }
     }
 
@@ -618,7 +651,7 @@ fn settle_save(
         Ok(SaveEnd::Saved { version }) => tracing::info!(version, "viewer save: sent"),
         Ok(SaveEnd::Queued { base }) => tracing::warn!(base, "viewer save: stored on this PC, not sent yet"),
         Ok(SaveEnd::Uploading { base }) => tracing::info!(base, "viewer save: stored on this PC, uploading"),
-        Ok(SaveEnd::Conflict { theirs }) => tracing::info!(theirs, "viewer save: a newer version exists, asked"),
+        Ok(SaveEnd::Conflict { theirs, .. }) => tracing::info!(theirs, "viewer save: a newer version exists, asked"),
         Err(refused) => tracing::warn!(?refused, "viewer save: not saved"),
     }
     match saved {
@@ -657,11 +690,12 @@ fn settle_save(
         },
         // Who saved the other version is not known (the engine cannot tell another device from an earlier opening of
         // this one): `from` stays empty, and the question is worded without it.
-        Ok(SaveEnd::Conflict { theirs }) => (
+        Ok(SaveEnd::Conflict { theirs, refused }) => (
             Settled::Conflict(Conflict {
                 from: String::new(),
                 at: hhmm(),
                 version: u32::try_from(theirs).unwrap_or(0),
+                refused,
             }),
             None,
         ),

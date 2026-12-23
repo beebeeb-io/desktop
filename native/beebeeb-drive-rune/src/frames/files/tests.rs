@@ -356,6 +356,11 @@ fn a_right_click_the_menu_key_and_shift_f10_open_the_file_menu() {
             "Move to Trash"
         ]
     );
+    let trash_key = rt.state.menu_entries(MenuKind::File).iter().find_map(|e| match e {
+        crate::ui::menu::Entry::Item { id: "trash", shortcut, .. } => *shortcut,
+        _ => None,
+    });
+    assert_eq!(trash_key, Some(beebeeb_engine::os_words::for_this_os("Delete").as_str()));
     press(&mut rt, Key::Escape, NONE);
     assert!(find(&rt, "menu").is_none(), "Escape closes it");
     assert_eq!(rt.state.selected, Some(7), "and the selection stays");

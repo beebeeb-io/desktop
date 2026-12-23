@@ -1,7 +1,7 @@
 //! The macOS menu bar (`docs/macos/menu-bar-and-windows.md` §1, F1-F15): ONE table of the app's own items, each with
 //! its words, its key and the shell action the Windows tray or Settings already has. Rune's `native_menu` draws it
 //! (`menu_item`, key equivalents); `App::standard_menus` draws Edit and Window; AppKit's default app menu keeps
-//! About, Hide, Hide Others, Show All and Quit (⌘Q, which runs `host::on_quit`). An item whose action is not built
+//! About, Hide, Hide Others, Show All and Quit (⌘Q: `macos_quit` asks about unsaved changes first, then `host::on_quit`). An item whose action is not built
 //! on macOS yet is not in the table at all: a dead item is worse than none (Upload Files…, New Folder…, Zoom,
 //! Documentation and Service status come back with the work that builds them).
 //!
@@ -273,6 +273,13 @@ static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown {
     paused: false,
     nav: Nav::OFF,
 });
+
+/// The app's name for the system's own menu items (About, Hide, Quit): those take the process's name, which is the
+/// binary's until it is set. Before the first menu is made.
+#[cfg(target_os = "macos")]
+pub fn name_process(name: &str) {
+    objc2_foundation::NSProcessInfo::processInfo().setProcessName(&objc2_foundation::NSString::from_str(name));
+}
 
 /// Installs the menu on the main app (macOS only): Edit and Window from rune, the rest from [`items`]. The steps start
 /// off: the window's first poll turns on what its arrows can do.

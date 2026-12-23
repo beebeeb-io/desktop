@@ -129,7 +129,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 /// clear of every edge; in a window too low for it the lists scroll and the card never grows
 /// past the window (`max-height: calc(100% - 48px)`).
 pub fn card(_dialog: &AppDialog, s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let lists = lists(s);
     let names: Vec<&str> = lists.iter().map(|list| list.name).collect();
     let label = format!("{TITLE}: {}", names.join(", "));
@@ -252,6 +252,8 @@ fn mac_home(board: &str) -> Option<&'static str> {
         "Alt+\u{2190}" => "\u{2318}[",
         "Alt+\u{2192}" => "\u{2318}]",
         "Alt+\u{2191}" => "\u{2318}\u{2191}",
+        // Move to Trash.
+        "Delete" => crate::frames::files::key_label("Delete"),
         _ => return None,
     })
 }

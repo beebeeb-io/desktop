@@ -260,11 +260,12 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
             },
             Some(base),
         ),
-        Ok(SaveEnd::Conflict { theirs }) => (
+        Ok(SaveEnd::Conflict { theirs, refused }) => (
             Settled::Conflict(Conflict {
                 from: String::new(),
                 at: hhmm(),
                 version: u32::try_from(theirs).unwrap_or(0),
+                refused,
             }),
             None,
         ),
@@ -282,7 +283,53 @@ fn forget_unsent(shown: &mut Option<super::glue::Shown>, file_id: &str) {
     }
 }
 
+/// The workers that take saves the person dropped out of the queue.
+static DROPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// How long a quit or a sign-out waits for them, in all.
+const DROP_WAIT: Duration = Duration::from_secs(3);
+
+/// Wait, bounded, until the saves the person dropped are out of the queue: before the process or the session ends. One
+/// that is not done by then stays listed in Sync history.
+pub(crate) fn wait_for_dropped_saves() {
+    let workers = std::mem::take(&mut *DROPPING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let deadline = Instant::now() + DROP_WAIT;
+    while workers.iter().any(|worker| !worker.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl<E: ViewerEngine> EngineViewerSource<E> {
+    /// The saves `refused` of the opening `epoch` of `file_id` (the person was asked about them) leave the queue, on a
+    /// worker (the state database may be busy). A drop that fails leaves them listed in Sync history.
+    fn drop_refused(&self, file_id: &str, epoch: u64, refused: Vec<String>) {
+        if refused.is_empty() {
+            return;
+        }
+        let (engine, session, id) = (self.engine.clone(), self.engine.session_turn(), file_id.to_string());
+        let started = std::thread::Builder::new().name("viewer-discard".into()).spawn(move || {
+            if engine.discard_saves(session, &id, epoch, &refused).is_err() {
+                tracing::warn!("viewer save: an earlier save could not be retired; it stays listed");
+            }
+            engine.wake();
+        });
+        match started {
+            Ok(worker) => {
+                let mut workers = DROPPING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                workers.retain(|worker| !worker.is_finished());
+                workers.push(worker);
+            }
+            Err(_) => tracing::warn!("viewer save: an earlier save could not be retired; it stays listed"),
+        }
+    }
+
+    /// [`Self::drop_refused`] for the opening of `file_id` that is open now.
+    pub(in crate::engine_host::viewer) fn drop_refused_of_open(&self, file_id: &str) {
+        if let Some(opening) = self.open.as_ref().filter(|opening| opening.file_id == file_id) {
+            self.drop_refused(file_id, opening.epoch, opening.refused.clone());
+        }
+    }
+
     pub(in crate::engine_host::viewer) fn office_can_edit(&self, file_id: &str) -> bool {
         self.office_view(file_id).is_some_and(OfficeView::can_edit)
     }
@@ -359,13 +406,25 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         match keep {
             // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
             // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
-            Keep::Theirs => match self.begin(file_id) {
-                Ok(file) => {
-                    self.office_discard_unsaved(file_id, "reopen");
-                    SaveOutcome::Opened(file)
+            Keep::Theirs => {
+                // Named before the new opening takes its place: the saves the person was asked about are this one's.
+                let dropped = self
+                    .open
+                    .as_ref()
+                    .filter(|opening| opening.file_id == file_id)
+                    .map(|opening| (opening.epoch, opening.refused.clone()));
+                match self.begin(file_id) {
+                    Ok(file) => {
+                        // Only once the file is open again. A drop that fails leaves the save listed in Sync history.
+                        if let Some((epoch, refused)) = dropped {
+                            self.drop_refused(file_id, epoch, refused);
+                        }
+                        self.office_discard_unsaved(file_id, "reopen");
+                        SaveOutcome::Opened(file)
+                    }
+                    Err(_) => SaveOutcome::Failed,
                 }
-                Err(_) => SaveOutcome::Failed,
-            },
+            }
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),
             Keep::Both => self.office_ask_save(file_id, 0, How::Both),
         }
@@ -491,10 +550,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         } else if !facts.own && facts.version > base {
             // The head moved past the base and is not this opening's own: the upload landed as a conflict.
             *slot = None;
+            let refused = self.engine.waiting_save(session, file_id, epoch);
             self.office.work.after_revision = Some(Settled::Conflict(Conflict {
                 from: String::new(),
                 at: hhmm(),
                 version: u32::try_from(facts.version).unwrap_or(0),
+                refused,
             }));
             forget_unsent(&mut self.office.shown, file_id);
         }
@@ -608,7 +669,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 // does not move.
                 How::Both => {
                     let at = hhmm();
-                    match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at) {
+                    match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at, epoch) {
                         Ok(copy) => (
                             Settled::Saved {
                                 id: copy.id,
@@ -624,6 +685,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
             };
             match end.0 {
+                // A copy is another file: this one's blob goes when the window moves to the copy (it may have been
+                // typed in since).
+                Settled::Saved { .. } if how == How::Both => {}
                 // The server confirmed it: the file's recovery blob is not needed any more.
                 Settled::Saved { .. } => {
                     let _ = engine.recovery_discard(session, &id);
@@ -849,7 +913,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
         let revision = self.office.work.revision.take();
         // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
-        if let Some(saved) = &revision {
+        let copied = matches!(&settled, Settled::Saved { id, .. } if id != file_id);
+        if let Some(saved) = revision.as_ref().filter(|_| !copied) {
             let answer = match settled {
                 Settled::Saved { .. } => SaveAnswer::Landed,
                 Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,

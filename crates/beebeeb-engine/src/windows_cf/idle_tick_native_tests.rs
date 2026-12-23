@@ -196,6 +196,69 @@ fn w36_an_idle_tick_keeps_no_handle_and_does_no_work_per_row() {
     assert_eq!((after_move.visited, after_move.created), (1, 1), "{after_move:?}");
 }
 
+/// 2026-12-21, a real PC after 4 days: 176,067 Process handles and both passes in full on every tick, from 38 rows named
+/// with a `"` (allowed on a Mac and the web). They get no create call, ask for no retry, and hide no other row.
+#[test]
+fn rows_with_a_name_windows_refuses_get_no_call_and_no_retry() {
+    let r = Root::new();
+    r.track("notes", ItemKind::Folder);
+    r.track("notes/plain.txt", ItemKind::File);
+    for name in ["say \"hi\".txt", "a:b.txt", "what?.txt", "a|b.txt", "a<b.txt", "a>b.txt", "a*b.txt", "a\\b.txt", "tab\t.txt"] {
+        r.track(&format!("notes/{name}"), ItemKind::File);
+    }
+    r.track("Q: \"why\"", ItemKind::Folder);
+    r.track("Q: \"why\"/inside.txt", ItemKind::File);
+    let mut memo = populate::PlacedMemo::default();
+
+    let first = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((first.created, first.refused, first.create_errors), (2, 11, 0), "{first:?}");
+    assert_eq!(first.ensure_dir_errors + first.name_check_errors, 0, "{first:?}");
+    assert!(r.root.join("notes").join("plain.txt").exists());
+    // `a:b.txt` made no stream on a file `a`, and the refused folder made nothing.
+    assert_eq!(names_of(&r.root.join("notes")), ["plain.txt"]);
+    assert_eq!(names_of(&r.root), ["notes"]);
+
+    let mut least = i64::MAX;
+    for _ in 0..5 {
+        let before = handles();
+        let idle = populate_placeholders(&r.db, &r.root, &mut memo);
+        least = least.min(handles() - before);
+        assert_eq!((idle.create_calls, idle.visited, idle.refused), (0, 0, 11), "{idle:?}");
+    }
+    assert!(least < 3, "an idle pass kept {least} handles");
+
+    // The other pass asks for no retry either: the refused folder holds a file and cannot be listed.
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let reconciled = reconcile_placeholder_state_with(&r.db, &r.root, &cursor);
+    assert_eq!((reconciled.counts.list_errors, reconciled.deltas.len()), (0, 0), "{:?}", reconciled.counts);
+
+    // Renamed to a name Windows takes: placed.
+    let id = "notes/say \"hi\".txt";
+    let mut fixed = r.db.get_file(id).unwrap().unwrap();
+    fixed.path = "notes/say hi.txt".into();
+    r.db.upsert_file(&fixed).unwrap();
+    let after = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((after.created, after.refused), (1, 10), "{after:?}");
+}
+
+/// Windows' own answer is typed, from one call and from a batch, and the rest of the batch is made.
+#[test]
+fn a_name_windows_refuses_is_answered_as_refused() {
+    let r = Root::new();
+    let refused = |made: &anyhow::Result<bool>| made.as_ref().is_err_and(|e| e.is::<placeholders::NameRefused>());
+    assert!(refused(&placeholders::mint(&r.root, "id-1", "a?.txt", 1, 1, false, false)));
+    let spec = |file_id, name| placeholders::MintSpec {
+        file_id,
+        name,
+        size_bytes: 1,
+        modified_at: 1_700_000_000,
+        is_dir: false,
+        read_only: false,
+    };
+    let made = placeholders::mint_batch(&r.root, &[spec("id-2", "b\"b.txt"), spec("id-3", "fine.txt")]);
+    assert!(refused(&made[0]) && made[1].as_ref().is_ok_and(|made| *made), "{made:?}");
+}
+
 /// The 8.3 short name of the entry at `path`; `None` when the volume gave it none.
 fn short_name_of(path: &std::path::Path) -> Option<String> {
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;

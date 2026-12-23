@@ -636,6 +636,7 @@ fn regression_1640_a_round_two_database_reads_every_row_as_unknown() {
                  DROP TRIGGER IF EXISTS files_unknown_marks_after_insert_any_status;
                  DROP TRIGGER IF EXISTS files_unknown_marks_after_update;
                  DROP TRIGGER IF EXISTS files_content_seq_follows_content;
+                 DROP INDEX IF EXISTS idx_files_unknown;
                  ALTER TABLE files DROP COLUMN fetched_min_version;
                  ALTER TABLE files ADD COLUMN fetched_version INTEGER NOT NULL DEFAULT 0;
                  INSERT INTO files (file_id, path, status) VALUES ('old', 'old.txt', 'local');",
@@ -677,6 +678,8 @@ fn regression_1640_a_retry_never_removes_a_file_the_server_lists_again() {
             db.set_status("folder-docs", FileStatus::Local).unwrap();
             db.set_status("file-notes", FileStatus::Local).unwrap();
         } else {
+            // The entry left there is still the deleted file's: its placeholder names it.
+            crate::unknown_check::identity_for_tests::names(&docs.join("notes.txt"), "file-notes");
             db.delete_file_subtree("folder-docs").unwrap();
             db.upsert_file(&FileEntry {
                 file_id: "fe32d353-1497-59d2-a4df-b3cbef768941".into(),

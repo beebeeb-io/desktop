@@ -55,3 +55,12 @@ fn pressing_row_two_of_a_hundred_lines() {
     assert_eq!(line_at(1e9, 100.0, 100), 99);
     assert_eq!(line_at(-5.0, 100.0, 100), 0);
 }
+
+/// A short file has a short map: its lines are not stretched over the editor's height.
+#[test]
+fn the_map_is_as_tall_as_its_lines_and_never_taller_than_the_editor() {
+    assert_eq!(height_for(2, 600.0), 4.0);
+    assert_eq!(height_for(100, 600.0), 200.0);
+    assert_eq!(height_for(10_000, 600.0), 600.0);
+    assert_eq!(line_at(199.0, height_for(100, 600.0), 100), 99);
+}

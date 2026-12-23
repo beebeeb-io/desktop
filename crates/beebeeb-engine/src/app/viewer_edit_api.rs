@@ -154,6 +154,10 @@ struct LatestSave {
 pub(crate) struct ViewerSavesStore(
     Mutex<HashMap<String, ViewerSaves>>,
     Mutex<Vec<tokio::task::AbortHandle>>,
+    /// By opening epoch: the file and the queued ops of the opening's saves, oldest first. Op ids only, no byte and no
+    /// key, so it outlives [`Self::clear`] and every `forget_save`: an answer given after a lock still names the save
+    /// it replaces. An epoch is never handed out twice, so another account's ids are never asked for.
+    Mutex<HashMap<u64, (String, Vec<String>)>>,
 );
 
 impl ViewerSavesStore {
@@ -169,6 +173,60 @@ impl ViewerSavesStore {
             }
         }
         clear_saved_copy();
+    }
+
+    /// The opening `epoch` of `file_id` queued `op_id` (or carries it on).
+    fn note_op(&self, file_id: &str, epoch: u64, op_id: &str) {
+        if let Ok(mut all) = self.2.lock() {
+            let (file, ops) = all.entry(epoch).or_insert_with(|| (file_id.to_string(), Vec::new()));
+            if file == file_id && !ops.iter().any(|op| op == op_id) {
+                ops.push(op_id.to_string());
+            }
+        }
+    }
+
+    /// The ops the opening `epoch` of `file_id` queued, oldest first.
+    fn ops_of(&self, file_id: &str, epoch: u64) -> Vec<String> {
+        self.2
+            .lock()
+            .ok()
+            .and_then(|all| all.get(&epoch).filter(|(file, _)| file == file_id).map(|(_, ops)| ops.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Every save this app queued, of any opening.
+    fn all_ops(&self) -> std::collections::HashSet<String> {
+        let all = self.2.lock();
+        all.map(|all| all.values().flat_map(|(_, ops)| ops.iter().cloned()).collect()).unwrap_or_default()
+    }
+
+    /// The ops of the opening `epoch` queued before `op_id`.
+    fn ops_before(&self, file_id: &str, epoch: u64, op_id: &str) -> Vec<String> {
+        let mut ops = self.ops_of(file_id, epoch);
+        let at = ops.iter().position(|op| op == op_id).unwrap_or(0);
+        ops.truncate(at);
+        ops
+    }
+
+    /// The opening `to` continues `from` with what was typed still in the window: `from`'s ops are its own too.
+    fn carry_ops(&self, file_id: &str, from: u64, to: u64) {
+        let mut ops = self.ops_of(file_id, from);
+        if ops.is_empty() {
+            return;
+        }
+        ops.extend(self.ops_of(file_id, to));
+        if let Ok(mut all) = self.2.lock() {
+            all.insert(to, (file_id.to_string(), ops));
+        }
+    }
+
+    /// The opening `epoch` of `file_id` holds nothing any more of the saves it queued.
+    fn forget_ops(&self, file_id: &str, epoch: u64) {
+        if let Ok(mut all) = self.2.lock()
+            && all.get(&epoch).is_some_and(|(file, _)| file == file_id)
+        {
+            all.remove(&epoch);
+        }
     }
 
     /// A landing watch started for this store: [`Self::clear`] stops it.
@@ -231,6 +289,8 @@ fn with_saves(
 /// ended stay, each with its own write.
 fn remember_queued(store: &ViewerSavesStore, file_id: &str, record: QueuedSave) -> bool {
     let (session, epoch) = (record.session, record.epoch);
+    // Kept apart from the record below, which a lock or a later opening drops.
+    store.note_op(file_id, epoch, &record.op_id);
     with_saves(store, file_id, session, epoch, |saves| {
         // This save is the opening's latest from now on: an earlier one's landing is not what the window waits for.
         saves.latest = Some(LatestSave {
@@ -388,7 +448,7 @@ pub enum EditRefused {
 }
 
 /// What a save came to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveEnd {
     /// Stored and sent: the file's new version.
     Saved { version: i64 },
@@ -399,8 +459,9 @@ pub enum SaveEnd {
     /// background; the answer does not wait for the server. Its landing (or its refusal as stale) is told by the
     /// version the file is at, as an offline save's is. `base`: as for [`Self::Queued`].
     Uploading { base: i64 },
-    /// The file is already past the version the edit began from; nothing was written.
-    Conflict { theirs: i64 },
+    /// The file is already past the version the edit began from. `refused`: the save the server refused, which stays
+    /// stored on this PC until the person's answer or Sync history settles it. `None`: nothing was written.
+    Conflict { theirs: i64, refused: Option<String> },
 }
 
 #[path = "viewer_edit_held.rs"]
@@ -410,6 +471,9 @@ mod viewer_edit_landing;
 #[cfg(test)]
 #[path = "viewer_edit_landing_tests.rs"]
 mod viewer_edit_landing_tests;
+#[cfg(test)]
+#[path = "viewer_edit_superseded_tests.rs"]
+mod viewer_edit_superseded_tests;
 
 /// The file Keep both made.
 #[derive(Clone, PartialEq, Eq)]
@@ -518,6 +582,74 @@ impl<C: CredentialStores> Engine<C> {
                 token: Some(token),
             },
         )
+    }
+
+    /// The opening `opening` of `file_id` goes on from `earlier` with the person's edit still in the window (the same
+    /// open document after a lock of the screen): the saves `earlier` queued are its own to replace. Never for a fresh
+    /// open, Try again or Show theirs, whose window holds nothing of those saves.
+    pub fn viewer_opening_continues(&self, file_id: &str, earlier: u64, opening: u64) {
+        self.acct.viewer_saves.carry_ops(file_id, earlier, opening);
+    }
+
+    /// The queue ids of the saves made in this app's own editors since it started: they are queued as a save from Finder
+    /// is, and this tells them apart.
+    pub fn viewer_own_saves(&self) -> std::collections::HashSet<String> {
+        self.acct.viewer_saves.all_ops()
+    }
+
+    /// The person drops the edit of the opening `opening`: the saves they were asked about (`refused`, the ids
+    /// [`SaveEnd::Conflict`] and [`Self::viewer_waiting_save`] gave) leave the queue, with their staged copies, as far
+    /// as the file moved on past them. Only those: any other save the opening queued stays where it is, and nothing
+    /// else of the queue is touched (`state_db/superseded.rs`). A worker's: it may wait for the engine's writes.
+    /// `Err`: nothing was dropped.
+    pub fn viewer_discard_saves(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+        refused: &[String],
+    ) -> Result<(), EditRefused> {
+        if refused.is_empty() {
+            return Ok(());
+        }
+        // It writes, and waits for the engine's own writes as a save does.
+        let state = self.local_state_for_save().map_err(|_| EditRefused::Unavailable)?;
+        if state.session() != session {
+            return Err(EditRefused::NotSignedIn);
+        }
+        let mut ops = self.acct.viewer_saves.ops_of(file_id, opening);
+        ops.retain(|op| refused.contains(op));
+        state
+            .with(|db| {
+                let dropped = crate::state_db::Superseded { file_id, op_ids: &ops };
+                for path in db.retire_dropped_saves(&dropped)? {
+                    crate::staged_payload::remove_or_log(db, std::path::Path::new(&path));
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .map_err(|_| EditRefused::NotSignedIn)?
+            .map_err(|_| EditRefused::Unavailable)
+    }
+
+    /// The latest save the opening `opening` queued (or carries on), while it is still in the queue: the one a newer
+    /// version of the file is a question about. `None`: it landed, or there is none.
+    pub fn viewer_waiting_save(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<String> {
+        let state = self.local_state().ok().filter(|state| state.session() == session)?;
+        let latest = self.acct.viewer_saves.ops_of(file_id, opening).pop()?;
+        let queued = state.with(|db| db.get_operation(&latest)).ok()?.ok()?;
+        queued.map(|_| latest)
+    }
+
+    /// Keep theirs: the window of the opening `opening` shows the other version now and holds nothing of the saves the
+    /// opening queued before. One that still waits is no longer its own to replace: it stays for Sync history, and a
+    /// later save of the opening is made on the version now shown.
+    pub fn viewer_opening_starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
+        let saves = &self.acct.viewer_saves;
+        saves.forget_ops(file_id, opening);
+        with_saves(saves, file_id, session, opening, |saves| {
+            saves.queued.clear();
+            saves.latest = None;
+        });
     }
 
     /// The upload of a save that waits in the queue goes on now: sync runs and the link monitor has no failure since
@@ -636,6 +768,7 @@ impl<C: CredentialStores> Engine<C> {
         if contract.current_version != base {
             return Ok(SaveEnd::Conflict {
                 theirs: contract.current_version,
+                refused: None,
             });
         }
         let path = row.path.trim_matches('/').to_string();
@@ -669,11 +802,14 @@ impl<C: CredentialStores> Engine<C> {
         })
         .flatten();
         let chain = own_write.map_or(ChainAfter::Nothing, ChainAfter::Only);
+        // A save this opening made that the server refused is replaced by this one, in the accept's transaction.
+        let replaces = saves.ops_of(file_id, opening);
         let (outcome, write_token) = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 let queued = EngineBridge::new(self.identity, db.clone(), api)
                     .with_chain_after(chain)
+                    .with_superseded(file_id, replaces)
                     .queue_modify_for_save(target, held.as_ref(), bytes, seal_kind)
                     .map(|write| (write.outcome, write.token));
                 // Refused behind an earlier write: ONE read, after the refused accept, picks which refusal it is (held
@@ -754,6 +890,8 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);
+                    // Best effort: the save landed, whatever becomes of the earlier ones' rows.
+                    let _ = state.with(|db| retire_overtaken(db, saves, file_id, &queued));
                     keep_saved_copy(session, file_id, version, bytes);
                     let landed_ms = began.elapsed().as_millis() as u64;
                     tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
@@ -763,9 +901,12 @@ impl<C: CredentialStores> Engine<C> {
                     return Ok(SaveEnd::Saved { version });
                 }
                 Ok(Ok(Fate::Conflict { theirs })) => {
-                    // The refused save is out of the queue: the person's choice starts from the file as it is.
+                    // The refused save stays parked with its copy until the answer (or Sync history) settles it.
                     forget();
-                    return Ok(SaveEnd::Conflict { theirs });
+                    return Ok(SaveEnd::Conflict {
+                        theirs,
+                        refused: Some(queued.op_id.clone()),
+                    });
                 }
                 Ok(Ok(Fate::Failed)) => {
                     forget();
@@ -782,8 +923,8 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::ParkedStale)) => {
                     parked_stale = true;
                     // The server refused the upload as stale (409): final. This PC's pull learns the newer version at
-                    // its next tick (30 s); the server is asked now (once a second), and its head settles the refused
-                    // save in the next look, so the person is asked at once.
+                    // its next tick (30 s); the server is asked now (once a second), and its head makes the next
+                    // look a conflict, so the person is asked at once.
                     if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         asked = Some(Instant::now());
                         head = self
@@ -816,10 +957,12 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// mac-254: the landing of a save answered [`SaveEnd::Uploading`], watched on the runtime (bounded; a worker's, it
-    /// returns at once). The landing keeps the saved bytes as the file's local copy and prints the timing; a refusal as
-    /// stale is settled as a Conflict save is (the server's head is taken in, so the open viewer is asked); a save
+    /// returns at once). The landing keeps the saved bytes as the file's local copy and prints the timing; after a
+    /// refusal as stale the server's head is taken in, so the open viewer is asked, and the save stays parked with its
+    /// staged copy until an answer replaces it (This PC's Sync history offers the choices meanwhile); a save
     /// that cannot land leaves no claim on the file. If the engine stops first, the op stays queued and the upload
-    /// resumes at the next start (the watch is not needed for that).
+    /// resumes at the next start. The watch is not needed for that, nor for a refusal it does not see: the queue step
+    /// asks for the version that refused the save (`EngineBridge::learn_refusing_version`), so the choices are there.
     #[allow(clippy::too_many_arguments)]
     fn watch_landing(
         &self,
@@ -851,6 +994,7 @@ impl<C: CredentialStores> Engine<C> {
                 match look_with_head(&db, &file_id, &queued, base, head) {
                     Err(_) => return,
                     Ok(Fate::Landed(version)) => {
+                        retire_overtaken(&db, &acct.viewer_saves, &file_id, &queued);
                         // Refused: the session moved (lock, sign-out); nothing of it is kept.
                         if !note_landed(&acct.viewer_saves, &file_id, &queued, version) {
                             return;
@@ -1004,7 +1148,8 @@ impl<C: CredentialStores> Engine<C> {
         });
     }
 
-    /// See the module's doc: Keep both. `device` and `hhmm` name the copy as every conflict copy is named.
+    /// See the module's doc: Keep both. `device` and `hhmm` name the copy as every conflict copy is named. `opening`:
+    /// the viewer's opening that answers; its save of `file_id` that the server refused is replaced by the copy.
     pub fn save_text_copy_for(
         &self,
         session: SessionGeneration,
@@ -1012,8 +1157,9 @@ impl<C: CredentialStores> Engine<C> {
         text: &str,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
-        self.save_bytes_copy_for(session, file_id, text.as_bytes(), device, hhmm)
+        self.save_bytes_copy_for(session, file_id, text.as_bytes(), device, hhmm, opening)
     }
 
     /// [`Self::save_text_copy_for`] for any bytes (shared with the Office save's Keep both).
@@ -1024,6 +1170,7 @@ impl<C: CredentialStores> Engine<C> {
         bytes: &[u8],
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         let (token, key) = self.edit_credentials(session)?;
         let state = self.local_state_for_changes().map_err(|_| EditRefused::Unavailable)?;
@@ -1068,6 +1215,7 @@ impl<C: CredentialStores> Engine<C> {
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 EngineBridge::new(self.identity, db, api)
+                    .with_superseded(file_id, self.acct.viewer_saves.ops_of(file_id, opening))
                     .queue_file_provider_create_from(target, Some(&held))
                     .map(|write| write.outcome)
             })
@@ -1090,6 +1238,24 @@ impl<C: CredentialStores> Engine<C> {
         .ok()
         .flatten()
         .ok_or(EditRefused::NotSignedIn)
+    }
+}
+
+/// `queued` landed: the earlier saves of its opening that are still parked as stale are held by the version it became,
+/// and go. A failure leaves them listed, which loses nothing.
+fn retire_overtaken(db: &crate::state_db::StateDb, store: &ViewerSavesStore, file_id: &str, queued: &QueuedSave) {
+    let earlier = store.ops_before(file_id, queued.epoch, &queued.op_id);
+    let overtaken = crate::state_db::Superseded {
+        file_id,
+        op_ids: &earlier,
+    };
+    match db.retire_overtaken_saves(&overtaken) {
+        Ok(released) => {
+            for path in released {
+                crate::staged_payload::remove_or_log(db, std::path::Path::new(&path));
+            }
+        }
+        Err(error) => tracing::warn!(%error, "viewer save: an earlier save could not be retired; it stays listed"),
     }
 }
 

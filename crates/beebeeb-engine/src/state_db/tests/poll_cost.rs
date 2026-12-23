@@ -138,7 +138,53 @@ fn task_2243_the_hold_summary_reads_an_index_not_the_held_operations() {
         ]
     );
     assert!(
-        reads <= 40,
+        reads <= 60, // of the hundreds the held operations take; the open reads the schema, which grows with it
         "the hold summary (the open and its reads) read {reads} pages from disk"
     );
+}
+
+/// The Windows check of files of unknown content lists them every minute. It reads those files alone, never the whole
+/// files table: on an account of 341k files that was every page of a 729 MB database, each minute.
+#[test]
+fn listing_the_files_of_unknown_content_does_not_read_the_whole_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    seeded_state_db(&path, &[("cloud_only", 6000)]);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE files SET fetched_min_version = 0 WHERE file_id NOT IN ('cloud_only-7', 'cloud_only-3000', 'cloud_only-5999')",
+            [],
+        )
+        .unwrap();
+    let db = StateDb::open(&path).unwrap();
+    let before = db.page_reads();
+    let ids: Vec<String> = db.list_guarded().unwrap().into_iter().map(|row| row.file_id).collect();
+    let read = db.page_reads() - before;
+    assert_eq!(ids, ["cloud_only-7", "cloud_only-3000", "cloud_only-5999"], "in the order they were added");
+    assert!(read <= 20, "listing 3 files of 6000 read {read} pages");
+}
+
+/// Asked on every tick on Windows, mostly with no mark pending: it reads the marks, never the files of unknown content.
+#[test]
+fn listing_the_pending_marks_does_not_read_the_files_of_unknown_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    seeded_state_db(&path, &[("local", 6000)]);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE unknown_checks SET mark_pending = 0;
+             INSERT INTO unknown_checks (file_id, mark_pending, updated_at) VALUES ('local-42', 1, 5)
+                 ON CONFLICT(file_id) DO UPDATE SET mark_pending = 1, updated_at = 5;",
+        )
+        .unwrap();
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(db.list_guarded().unwrap().len(), 6000, "all of unknown content");
+    let db = StateDb::open(&path).unwrap();
+    let before = db.page_reads();
+    let ids: Vec<String> = db.list_mark_pending(2000).unwrap().into_iter().map(|row| row.file_id).collect();
+    let read = db.page_reads() - before;
+    assert_eq!(ids, ["local-42"]);
+    assert!(read <= 40, "one pending mark among 6000 files read {read} pages");
 }

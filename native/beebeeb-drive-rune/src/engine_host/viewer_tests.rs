@@ -396,7 +396,7 @@ impl ViewerEngine for Fake {
         // As the engine: a Queued answer names the base it saved from, and is remembered until it lands; a saved
         // version is the viewer's own. Both only for the opening the record is of (checked when the save ends).
         let this_opening = opening == s.epoch;
-        match s.save_answer {
+        match s.save_answer.clone() {
             Ok(SaveEnd::Queued { .. }) => {
                 if this_opening {
                     s.queued_save = Some(opening);
@@ -420,6 +420,7 @@ impl ViewerEngine for Fake {
         text: &str,
         _: &str,
         _: &str,
+        _: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.hold();
         let mut s = self.s();

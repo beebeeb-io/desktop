@@ -8,6 +8,20 @@ use super::*;
 #[cfg(any(windows, test))]
 pub(crate) type StartInstaller = Box<dyn FnMut(&VerifiedInstaller, EngineStopped) -> bool>;
 
+/// A Mac's start: the verified archive goes to the install service (`updates_mac::hand_over`). `true`: this app now
+/// has to quit.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) type HandOver = Box<dyn FnMut(&VerifiedInstaller, &Offer, EngineStopped) -> bool>;
+
+/// What starts the update, per system.
+#[cfg(any(windows, target_os = "macos", test))]
+enum Start {
+    #[cfg(any(windows, test))]
+    Installer(StartInstaller),
+    #[cfg(any(target_os = "macos", test))]
+    Service(HandOver),
+}
+
 /// Windows: the crate's passive NSIS start (`VerifiedInstaller::start_nsis`, the only way to start one). Elsewhere
 /// nothing is started.
 #[cfg(any(windows, test))]
@@ -27,7 +41,7 @@ fn start_installer(installer: &VerifiedInstaller, stopped: EngineStopped) -> boo
 
 /// "Restart to update": the engine stops before the installer starts, and the installer is the crate's
 /// `VerifiedInstaller`, verified again and held at this moment by the machine.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct EngineApply<C: CredentialStores> {
     engine: Arc<Engine<C>>,
     identity: &'static EngineIdentity,
@@ -39,12 +53,16 @@ pub(crate) struct EngineApply<C: CredentialStores> {
     stopped_running: bool,
     /// The person and the session the press was taken in: asked again right before the installer starts.
     presence: Arc<Presence>,
-    start: StartInstaller,
+    start: Start,
+    /// A Mac: the download page, its way out after a refusal.
+    #[cfg(any(target_os = "macos", test))]
+    page: Option<MacApply>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<C: CredentialStores> EngineApply<C> {
     /// The release's hand-off, with the real installer start ([`start_installer`]).
+    #[cfg(any(windows, test))]
     #[cfg_attr(all(windows, test), allow(dead_code))]
     pub(crate) fn new(
         engine: Arc<Engine<C>>,
@@ -55,12 +73,38 @@ impl<C: CredentialStores> EngineApply<C> {
         Self::starting_with(engine, identity, sync_back, presence, Box::new(start_installer))
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn starting_with(
         engine: Arc<Engine<C>>,
         identity: &'static EngineIdentity,
         sync_back: SyncBack,
         presence: Arc<Presence>,
         start: StartInstaller,
+    ) -> Self {
+        Self::with(engine, identity, sync_back, presence, Start::Installer(start))
+    }
+
+    /// A Mac's hand-off: the install service, and the download page as the way out.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn handing_over(
+        engine: Arc<Engine<C>>,
+        identity: &'static EngineIdentity,
+        sync_back: SyncBack,
+        presence: Arc<Presence>,
+        hand_over: HandOver,
+        page: MacApply,
+    ) -> Self {
+        let mut apply = Self::with(engine, identity, sync_back, presence, Start::Service(hand_over));
+        apply.page = Some(page);
+        apply
+    }
+
+    fn with(
+        engine: Arc<Engine<C>>,
+        identity: &'static EngineIdentity,
+        sync_back: SyncBack,
+        presence: Arc<Presence>,
+        start: Start,
     ) -> Self {
         Self {
             engine,
@@ -69,6 +113,8 @@ impl<C: CredentialStores> EngineApply<C> {
             stopped_running: false,
             presence,
             start,
+            #[cfg(any(target_os = "macos", test))]
+            page: None,
         }
     }
 
@@ -82,7 +128,7 @@ impl<C: CredentialStores> EngineApply<C> {
 /// machine resumed sync): the sync this hand-off stopped is asked back, so no "sync is off" is left behind by an
 /// update that did not happen. The window takes it in `pump` with the worker's end. (The release profile unwinds:
 /// no crate here sets `panic = "abort"`.)
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<C: CredentialStores> Drop for EngineApply<C> {
     fn drop(&mut self) {
         if std::mem::take(&mut self.stopped_running) {
@@ -92,7 +138,7 @@ impl<C: CredentialStores> Drop for EngineApply<C> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<C: CredentialStores> Apply for EngineApply<C> {
     /// The quit path's stop (`EngineActions::stop_for_quit` calls the same `Engine::stop`): the runner stops before
     /// its next operation and the queue in `state.db` stays as it is, so an upload that was cut is sent again by
@@ -149,8 +195,23 @@ impl<C: CredentialStores> Apply for EngineApply<C> {
             self.presence.note_refused_at_launch();
             return false;
         }
-        if !(self.start)(installer, stopped) {
+        // The download and the stop take a while: an edit made meanwhile keeps the installer from starting. The
+        // verified file stays, the sync this stop ended is started again, and the row says why.
+        if !self.presence.nothing_unsaved() {
             return false;
+        }
+        let started = match &mut self.start {
+            #[cfg(any(windows, test))]
+            Start::Installer(start) => start(installer, stopped),
+            #[cfg(any(target_os = "macos", test))]
+            Start::Service(hand_over) => hand_over(installer, offer, stopped),
+        };
+        if !started {
+            return false;
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(self.start, Start::Service(_)) {
+            self.presence.note_accepted();
         }
         self.stopped_running = false;
         let served = match offer.channel {
@@ -182,10 +243,16 @@ impl<C: CredentialStores> Apply for EngineApply<C> {
             self.sync_back.ask();
         }
     }
+
+    /// Only a Mac's trust asks for it.
+    #[cfg(any(target_os = "macos", test))]
+    fn open_download_page(&mut self, offer: &Offer) -> bool {
+        self.page.as_mut().is_some_and(|page| page.open(offer))
+    }
 }
 
-/// A Mac only downloads updates: nothing stops, nothing is installed, no installer is started. The one thing it does
-/// is open the release's download page in the browser (NSWorkspace, never `/usr/bin/open`).
+/// The release's download page, a Mac's way out after a refusal: opened in the browser (NSWorkspace, never
+/// `/usr/bin/open`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct MacApply {
     /// Opens an address in the browser and says whether it opened. A test hands in its own: no test opens a page.
@@ -203,23 +270,9 @@ impl MacApply {
     pub(crate) fn opening_with(open: Box<dyn FnMut(&str) -> bool>) -> Self {
         Self { open }
     }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Apply for MacApply {
-    /// Never reached (the machine refuses an install on a Mac first): no proof is minted, so no installer starts.
-    fn stop_engine(&mut self) -> Option<EngineStopped> {
-        None
-    }
-
-    fn launch(&mut self, _installer: &VerifiedInstaller, _offer: &Offer, _stopped: EngineStopped) -> bool {
-        false
-    }
-
-    fn resume_engine(&mut self) {}
 
     /// The address is the offer's own, which the policy only accepts on the release host over https.
-    fn open_download_page(&mut self, offer: &Offer) -> bool {
+    pub(crate) fn open(&mut self, offer: &Offer) -> bool {
         offer.url.starts_with("https://") && (self.open)(&offer.url)
     }
 }

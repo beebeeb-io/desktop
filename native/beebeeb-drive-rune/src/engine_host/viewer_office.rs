@@ -53,10 +53,13 @@ use crate::frames::viewers::source::{Body, EditAnswer, Stopped};
 mod cells;
 #[path = "viewer_office/edit.rs"]
 mod edit;
+pub(crate) use edit::wait_for_dropped_saves;
 #[path = "viewer_office/glue.rs"]
 mod glue;
 #[path = "viewer_office/recovery.rs"]
 mod recovery;
+#[path = "viewer_office/text_draft.rs"]
+pub(crate) mod text_draft;
 #[cfg(test)]
 #[path = "viewer_office/typing_latency_tests.rs"]
 mod typing_latency_tests;
@@ -133,6 +136,10 @@ pub(crate) trait Host: Send {
     /// The save the helper handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again,
     /// so a lock seals them and a sign-out counts them. Default: nothing.
     fn save_not_landed(&mut self) {}
+    /// Nothing is unsaved, or a lock sealed all of it. Default: not known.
+    fn draft_sealed(&self) -> bool {
+        false
+    }
 }
 
 /// What an editing session answered. Every payload passed the protocol's check in the host.
@@ -362,6 +369,10 @@ impl Host for Live {
 
     fn save_not_landed(&mut self) {
         self.host.save_not_landed();
+    }
+
+    fn draft_sealed(&self) -> bool {
+        self.host.draft_sealed()
     }
 
     fn guarded(&self) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
@@ -1135,6 +1146,11 @@ impl OfficeView {
         if let Some(tap) = &mut self.tap {
             tap.discarded();
         }
+    }
+
+    /// What is unsaved here is sealed on this PC ([`Host::draft_sealed`]).
+    pub(crate) fn draft_sealed(&self) -> bool {
+        self.host.borrow().as_ref().is_some_and(|host| host.draft_sealed())
     }
 
     /// The window's wake for this session: rung when typing pauses and the words are due.

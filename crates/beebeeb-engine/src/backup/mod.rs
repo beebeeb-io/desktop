@@ -32,15 +32,31 @@ use crate::state_db::StateDb;
 /// resolved the device folder is `None`.
 pub fn own_backups(identity: &'static crate::identity::EngineIdentity, db: &StateDb) -> Option<OwnBackups> {
     let cfg = crate::config::DesktopConfig::load_for(identity).ok()?;
-    let mut on = sources::backup_sources_quiet(&cfg.known_folder_backup, &cfg.known_folder_source);
-    // The folders the person chose (DW-0737) are protected like the known ones while they are on: the ones the runner
-    // passes for this local data's owner (P3-8).
-    on.extend(sources::chosen_sources(
-        &crate::app::bindings::backup_folders::runner_chosen(db, &cfg),
-        &cfg.known_folder_backup,
-        None,
-    ));
+    let on = sources_for_database(db, &cfg, None, None, kfm::known_folder_paths);
     Some(own_backups_for(db, &on))
+}
+
+/// What the settings back up for the account the local data in `db` is bound to (S13): its switched-on known folders,
+/// read from where its answers say, then its own chosen folders (DW-0737, P3-8; an untagged one is nobody's). A state
+/// with no owner backs up nothing. The runner's passes (`questions`: where a moved folder's question is asked and
+/// settled; `sync_root`: a chosen folder that lies over it is not passed) and the drive protection's quiet read.
+pub(crate) fn sources_for_database(
+    db: &StateDb,
+    cfg: &crate::config::DesktopConfig,
+    questions: Option<&StateDb>,
+    sync_root: Option<&std::path::Path>,
+    paths: impl Fn(&str) -> kfm::KnownFolderPaths,
+) -> Vec<scheduler::BackupSource> {
+    let owner = db.owner().ok().flatten();
+    let keys = cfg.backup_keys_for(owner.as_ref());
+    let answers = cfg.backup_sources_chosen_for(owner.as_ref());
+    let mut on = sources::backup_sources_with(questions, &keys, &answers, paths).sources;
+    on.extend(sources::chosen_sources(
+        &crate::app::bindings::backup_folders::runner_chosen(db, cfg),
+        &keys,
+        sync_root,
+    ));
+    on
 }
 
 pub fn own_backups_for(db: &StateDb, sources: &[scheduler::BackupSource]) -> OwnBackups {

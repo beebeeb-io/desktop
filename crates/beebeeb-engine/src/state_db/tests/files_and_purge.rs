@@ -843,12 +843,25 @@ fn test_cache_eviction_preserves_pinned_and_uploading_files() {
 
     // Win-16: the figure counts the local files only (700 + 600), as the list the limit picks from: the uploading
     // file's 900 bytes are never counted against a limit that cannot free them. Freeing "old" is enough.
-    let evicted = db.evict_unpinned_cache_until_under(1_000, 50).unwrap();
+    let evicted = db.evict_unpinned_cache_until_under(1_000).unwrap();
     assert_eq!(evicted, vec!["old".to_string()]);
     assert_eq!(db.get_file("old").unwrap().unwrap().status, FileStatus::CloudOnly);
     assert_eq!(db.get_file("new").unwrap().unwrap().status, FileStatus::Local);
     assert_eq!(db.get_file("pinned").unwrap().unwrap().status, FileStatus::Local);
     assert_eq!(db.get_file("uploading").unwrap().unwrap().status, FileStatus::Uploading);
+}
+
+/// 2026-12-22, Windows: after Free up space 32 files read "changed Today, 12:14", three days after their last change.
+#[test]
+fn freeing_a_files_space_keeps_its_date() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_contract_row(&db, "film", "/Film.mov", None, FileStatus::Local, 800);
+    let before = db.get_file("film").unwrap().unwrap();
+    assert_eq!(db.mark_cloud_only_after_dehydrate(&["film".to_string()]).unwrap(), 1);
+    let after = db.get_file("film").unwrap().unwrap();
+    assert_eq!(after.status, FileStatus::CloudOnly);
+    assert_eq!(after.modified_at, before.modified_at);
 }
 
 #[test]
@@ -891,6 +904,24 @@ fn test_disposable_cache_cleanup_candidates_skip_pinned_and_uploading_files() {
             .as_deref(),
         Some("/cache/uploading")
     );
+}
+
+/// A file the storage limit makes online-only keeps its own date: Files, date sort and Photos read it.
+#[test]
+fn test_cache_eviction_keeps_the_file_date() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_contract_row(&db, "old", "/Old.txt", None, FileStatus::Local, 700);
+    let mut row = db.get_file("old").unwrap().unwrap();
+    row.modified_at = 1_700_000_100;
+    db.upsert_file(&row).unwrap();
+    db.mark_cached("old", "/cache/old", 700, 30).unwrap();
+
+    let evicted = db.evict_unpinned_cache_until_under(0).unwrap();
+    assert_eq!(evicted, vec!["old".to_string()]);
+    let row = db.get_file("old").unwrap().unwrap();
+    assert_eq!(row.status, FileStatus::CloudOnly);
+    assert_eq!(row.modified_at, 1_700_000_100);
 }
 
 /// Task 1538 finding 1 + 2: sign-out must purge EVERY queued operation
