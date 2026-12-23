@@ -669,6 +669,7 @@ impl StateDb {
         super::moved_places::create_table(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;
+        super::search::create_tables(conn)?;
         super::backup_digest_cache::create_table(conn)?;
         super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;
