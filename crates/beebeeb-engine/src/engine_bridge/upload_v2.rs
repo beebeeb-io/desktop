@@ -282,8 +282,15 @@ pub(super) struct SharedMaterial {
 }
 
 impl SharedMaterial {
-    /// The item's new `name`, on its current record and in the type its sealed name carries.
+    /// The item's new `name`, on its current record and in the type its sealed name carries. A name that only stands
+    /// in for one this device could not read yet is not a new name: the item keeps the one it has.
     pub(super) fn seal_new_name(&self, name: &str) -> Result<String, EngineError> {
+        if [ItemKind::File, ItemKind::Folder]
+            .iter()
+            .any(|kind| name == shared_placeholder_name(kind) || name == shared_claimed_name(kind))
+        {
+            return Ok(self.name.clone());
+        }
         let current = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, &self.name)?;
         let mime = current
             .mime_type
@@ -317,17 +324,12 @@ impl EngineBridge {
 
     /// The key of `id` from its share, as a read takes it, with the record and name the server holds now. The served
     /// name must open under that key. An item the share has no key for is this account's own upload into the shared
-    /// folder when the served name is this account's ([`name_opens`]).
+    /// folder when the served name is this account's ([`name_opens`]). An item with a key record is this account's own,
+    /// whatever its row says now: it takes no other key than its own.
     async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
         let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
-        let row = api.get_file(id).await?;
-        let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
-        let key = match self.shared_item_key(id, &contract).await {
-            Ok(Some(key)) => key,
-            Ok(None) if name_opens(self.api.master_key(), id, served) => {
-                new_item_material(&self.db, self.api.master_key(), id)?.0
-            }
-            Ok(None) => return Err(item_key_not_here()),
+        let from_share = match self.shared_item_key(id, &contract).await {
+            Ok(key) => key,
             Err(error) => {
                 let error = land_error_to_anyhow(error);
                 // A request that failed is the queue's to judge, as any other.
@@ -338,6 +340,22 @@ impl EngineBridge {
                 return Err(item_key_not_here());
             }
         };
+        // Read last: what is sent is sealed on the record the server holds just before it.
+        let row = api.get_file(id).await?;
+        let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
+        let key = match from_share {
+            Some(key) => key,
+            None if name_opens(self.api.master_key(), id, served) => {
+                new_item_material(&self.db, self.api.master_key(), id)?.0
+            }
+            None => return Err(item_key_not_here()),
+        };
+        if self.db.get_owned_key_record(id)?.is_some()
+            && !owned_key_and_record(&self.db, self.api.master_key(), id)
+                .is_ok_and(|(own, _)| own.as_bytes() == key.as_bytes())
+        {
+            return Err(item_key_not_here());
+        }
         let opened =
             beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).map_err(|_| item_key_not_here())?;
         let record = ContentRecord::of(&opened);
