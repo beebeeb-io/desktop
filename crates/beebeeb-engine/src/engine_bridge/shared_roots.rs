@@ -756,10 +756,14 @@ impl EngineBridge {
                     .ok()
                 });
                 let listed = encrypted.is_some() && !is_folder;
-                // Without an answer the row stays as it is, with the copy it has here: the next refresh asks again.
+                // Without an answer the row stays as it is, with the copy it has here, but for the folder it is in: the next
+                // refresh asks again.
                 let Ok(child_file_key) =
                     self.key_of_shared_version(&child_id, &child, from_share, listed, &mut asks).await
                 else {
+                    if !is_folder {
+                        shared_file_follows_its_folder(&self.db, &child_id, root, &db_parent_id, &parent_path)?;
+                    }
                     continue;
                 };
                 let Some(entry) = apply_shared_metadata_file_row(

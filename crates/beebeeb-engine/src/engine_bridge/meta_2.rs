@@ -457,6 +457,42 @@ pub(super) fn apply_shared_metadata_file_row(
     Ok(Some(entry))
 }
 
+/// The place of a file the list of the shared folder `root` names, whose version is not known to open yet: a row of that
+/// share follows the folder it is in, `parent_id` at `parent_rel_path`, under the name it has. Only the place changes, and
+/// a rename or move made here holds against it, as in [`apply_shared_metadata_file_row`].
+pub(super) fn shared_file_follows_its_folder(
+    db: &StateDb,
+    file_id: &str,
+    root: &SharedRootMapping,
+    parent_id: &str,
+    parent_rel_path: &str,
+) -> Result<(), EngineError> {
+    // Read and written in one transaction, as above.
+    let row_and_contract = db.write_batch(usize::MAX)?;
+    let Some(row) = db.get_file(file_id)? else {
+        return Ok(());
+    };
+    let Some(leaf) = kept_shared_leaf(&row) else {
+        return Ok(());
+    };
+    let path = format!("{}/{leaf}", parent_rel_path.trim_matches('/'));
+    if row.path.trim_matches('/') == path && row.parent_id.as_deref() == Some(parent_id) {
+        return Ok(());
+    }
+    let of_this_share = db.get_file_contract_state(file_id)?.is_some_and(|contract| {
+        contract.namespace == Namespace::SharedWithMe && contract.shared_root_id.as_deref() == Some(root.file_id.as_str())
+    });
+    if !of_this_share {
+        return Ok(());
+    }
+    crate::reject_unsafe_rel_path(&path).map_err(|e| anyhow::anyhow!("unsafe shared item path for {file_id}: {e}"))?;
+    let parent_id = Some(parent_id.to_string());
+    let entry = FileEntry { path, parent_id: parent_id.clone(), ..row };
+    db.upsert_shared_file_row(&entry, |contract| contract.parent_id = parent_id)?;
+    row_and_contract.finish()?;
+    Ok(())
+}
+
 /// The row of a shared folder was `before` and is at `path` now: the new items made here in it are at their place in it
 /// still.
 pub(super) fn new_items_follow_a_shared_folder(
