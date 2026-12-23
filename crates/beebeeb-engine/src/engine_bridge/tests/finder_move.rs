@@ -841,6 +841,33 @@ fn a_second_edit_that_moved_the_file_on_leaves_from_where_the_server_has_it() {
     drop(server.finish());
 }
 
+/// The same when the server has the first edit's move, and its upload is gone (a restart, a give-up): the file is in the
+/// second folder there, and the delete of that one waits for the move out of it.
+#[cfg(unix)]
+#[test]
+fn a_second_edit_leaves_from_the_folder_the_first_one_already_reached() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([177u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let first = fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", THIRD, b"edited again", &first.token.unwrap());
+    bridge.queue_finder_delete(OTHER, None).unwrap();
+    let edits = ops(&bridge, FILE);
+    bridge.db.set_upload_resume_metadata_applied(&edits[0].op_id).unwrap();
+    bridge.db.clear_upload_resume(&edits[0].op_id).unwrap();
+    stops(&bridge, &edits[0].op_id);
+    stops(&bridge, &edits[1].op_id);
+    let left = ops(&bridge, FILE);
+    assert_eq!(left.len(), 1, "the second took the first one's place");
+    assert_eq!(metadata(&left[0])["vacated_parent_id"], OTHER);
+    let trash = ops(&bridge, OTHER).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    let moved = ops(&bridge, FILE).remove(0);
+    assert_eq!((&moved.kind, moved.parent_id.as_deref()), (&OperationKind::MoveFile, Some(THIRD)));
+    lands(&bridge, &moved.op_id);
+    assert!(!waits(&bridge, &trash));
+    drop(server.finish());
+}
+
 /// An edit moved the file, and the folder it went to is deleted for good on another device: the file goes to the top
 /// level, and the edit still says which folder the server has it in.
 #[cfg(unix)]

@@ -1020,13 +1020,24 @@ impl StateDb {
         )?;
         Ok(())
     }
+    /// The server has the move this upload carries. The save says so itself too (`moved_to`): its session goes at every
+    /// restart, and the server still has the file in the new folder.
     pub fn set_upload_resume_metadata_applied(&self, op_id: &str) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE upload_resume SET metadata_applied = 1, updated_at = strftime('%s','now') WHERE op_id = ?1",
             params![op_id],
         )?;
-        Ok(())
+        tx.execute(
+            &format!(
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.moved_to', NULLIF(parent_id, ''))
+                  WHERE op_id = ?1 AND {}",
+                super::local_moves::CARRIES_MOVE_SQL
+            ),
+            params![op_id],
+        )?;
+        tx.commit()
     }
     /// The sealed name `complete` publishes for this session's upload (chunk format v2: it carries the version
     /// commitment). Stored before the first chunk is sent, so a session with a chunk on the server and no name

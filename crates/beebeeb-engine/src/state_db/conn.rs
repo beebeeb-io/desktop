@@ -815,15 +815,26 @@ fn with_the_move_of_conn(
     if w_metadata["parent_changed"] != true || left == n.parent_id.as_deref() {
         return Ok(n.metadata_json.clone());
     }
-    let sent: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM upload_resume WHERE op_id = ?1 AND metadata_applied != 0)",
-        params![w.op_id],
-        |row| row.get(0),
-    )?;
+    // W's session, or W itself once that is gone (null: the top level).
+    let folder = |parent: &Option<String>| parent.clone().filter(|id| !id.is_empty());
+    let moved_to = w_metadata.get("moved_to").map(|to| to.as_str().map(str::to_string));
+    let sent = moved_to == Some(folder(&w.parent_id))
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_resume WHERE op_id = ?1 AND metadata_applied != 0)",
+            params![w.op_id],
+            |row| row.get::<_, bool>(0),
+        )?;
     let metadata = n.metadata_json.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-    let Some(mut metadata) = metadata.filter(|metadata| !sent && metadata.is_object()) else {
+    let Some(mut metadata) = metadata.filter(serde_json::Value::is_object) else {
         return Ok(n.metadata_json.clone());
     };
+    if sent {
+        // N is for the folder the server has the file in: a save after N asks N.
+        if folder(&n.parent_id) == folder(&w.parent_id) {
+            metadata["moved_to"] = serde_json::json!(folder(&n.parent_id));
+        }
+        return Ok(Some(metadata.to_string()));
+    }
     metadata["parent_changed"] = serde_json::json!(true);
     // Null: the top level.
     metadata["vacated_parent_id"] = serde_json::json!(left);

@@ -603,7 +603,7 @@ const EDITS_OF_FILE_SQL: &str = "file_id = ?1 AND origin != 'backup' AND kind IN
 const SAVES_OF_FILE_SQL: &str = "file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')";
 
 /// The save says it moved its file.
-const CARRIES_MOVE_SQL: &str =
+pub(super) const CARRIES_MOVE_SQL: &str =
     "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1";
 
 /// The same metadata with the move taken out.
@@ -732,14 +732,16 @@ struct RefusedSave {
     settling: bool,
 }
 
-/// The first save of `file_id` that is still to be sent, when the account refused it and it is not being sent now.
+/// The first save of `file_id` that is still to be sent, when the account refused it and it is not being sent now. Not a
+/// new file with an upload open at the server: that one is in the folder it was opened for, and its trash takes it along.
 fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedSave>> {
     let first: Option<(bool, RefusedSave)> = conn
         .prepare_cached(&format!(
             "SELECT op_id,
                     origin != 'backup' AND claim_id IS NULL AND COALESCE({WAITS_FOR_THE_ACCOUNT_SQL}, 0)
                     AND NOT EXISTS (SELECT 1 FROM upload_resume r
-                                     WHERE r.op_id = operation_queue.op_id AND r.completed_version IS NOT NULL),
+                                     WHERE r.op_id = operation_queue.op_id
+                                       AND (r.completed_version IS NOT NULL OR r.is_create != 0)),
                     COALESCE(CASE WHEN json_valid(metadata_json)
                                   THEN json_extract(metadata_json, '$.operation') END = 'create_file', 0),
                     {} IS NOT NULL
@@ -763,9 +765,10 @@ fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedS
     Ok(first.and_then(|(refused, save)| refused.then_some(save)))
 }
 
-/// The first upload of the new file `file_id` when it is not on its way: the account refused it, it stopped, it is paused,
-/// or it was tried and waits for the next try. Not while a save of the file is being sent, nor when the server may have
-/// the whole file already.
+/// The first upload of the new file `file_id` when it is not on its way: the account refused it, it stopped, or it is paused
+/// for more than a sign-in. Not while a save of the file is being sent, nor when the server may have the whole file already.
+/// One that goes again by itself is on its way: a try that broke off can have left the new file in the old folder at the
+/// server, also when nothing here says so any more, and the folder's trash would take it along on every device.
 fn resting_first_upload_conn(conn: &Connection, file_id: &str) -> Result<Option<RefusedSave>> {
     if let Some(refused) = refused_save_conn(conn, file_id)?.filter(|save| save.create) {
         return Ok(Some(refused));
@@ -773,15 +776,12 @@ fn resting_first_upload_conn(conn: &Connection, file_id: &str) -> Result<Option<
     conn.prepare_cached(&format!(
         "SELECT o.op_id FROM operation_queue AS o
           WHERE o.file_id = ?1 AND o.kind != 'create_folder' AND {CREATE_OP_SQL} AND o.origin != 'backup'
-            AND (o.attempts > 0 OR o.paused_reason IS NOT NULL)
+            AND (o.attempts >= o.max_attempts OR COALESCE(o.paused_reason, 'auth') != 'auth')
             AND NOT EXISTS (SELECT 1 FROM operation_queue AS sent
                              WHERE sent.file_id = o.file_id AND sent.kind IN ('upload_version', 'upload_file')
                                AND sent.claim_id IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM upload_resume AS r
-                             WHERE r.op_id = o.op_id
-                               AND (r.completed_version IS NOT NULL
-                                    OR (r.acked_chunks >= r.chunk_count
-                                        AND o.attempts < o.max_attempts AND o.paused_reason IS NULL)))
+                             WHERE r.op_id = o.op_id AND r.completed_version IS NOT NULL)
           LIMIT 1"
     ))?
     .query_row(params![file_id], |row| {
@@ -1557,22 +1557,73 @@ mod tests {
         assert!(!waits(&db, "trash"));
     }
 
-    /// The first upload stopped, or waits for the next try for a reason that is not the account's: the delete of the old
-    /// folder does not wait for it. It is for the new folder, and what is said about it stays.
+    /// The first upload stopped: the delete of the old folder does not wait for it. It is for the new folder, and what is
+    /// said about it stays.
     #[test]
-    fn a_new_file_whose_first_upload_rests_does_not_hold_the_trash_of_the_folder_it_left() {
-        for attempts in [1, 25] {
+    fn a_new_file_whose_first_upload_stopped_does_not_hold_the_trash_of_the_folder_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, "refused");
+        db.record_operation_attempt("create", 25, 0, Some("refused")).unwrap();
+        assert!(waits(&db, "trash"), "the create is set right first");
+        assert!(db.get_operation("move").unwrap().is_none(), "the server has nothing to move");
+        let create = db.get_operation("create").unwrap().unwrap();
+        assert_eq!(create.parent_id.as_deref(), Some("b"));
+        assert_eq!((create.attempts, create.last_error.as_deref()), (25, Some("refused")));
+        assert!(!waits(&db, "trash"));
+    }
+
+    /// The first upload was tried and goes again by itself: the server can have the new file in the old folder, with an
+    /// upload that is known here or not, and the delete of that folder waits.
+    #[test]
+    fn a_first_upload_that_goes_again_keeps_its_folder() {
+        for attempts in [1, 24] {
             let dir = tempfile::tempdir().unwrap();
             let db = StateDb::open(dir.path().join("state.db")).unwrap();
-            new_file_moved_out_of_a_deleted_folder(&db, "refused");
-            db.record_operation_attempt("create", attempts, 0, Some("refused")).unwrap();
-            assert!(waits(&db, "trash"), "the create is set right first");
-            assert!(db.get_operation("move").unwrap().is_none(), "the server has nothing to move");
-            let create = db.get_operation("create").unwrap().unwrap();
-            assert_eq!(create.parent_id.as_deref(), Some("b"));
-            assert_eq!((create.attempts, create.last_error.as_deref()), (attempts, Some("refused")));
-            assert!(!waits(&db, "trash"));
+            new_file_moved_out_of_a_deleted_folder(&db, "the connection broke");
+            db.record_operation_attempt("create", attempts, 0, Some("the connection broke")).unwrap();
+            assert!(waits(&db, "trash"));
+            assert!(waits(&db, "trash"));
+            assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
+            assert!(db.get_operation("move").unwrap().is_some());
         }
+    }
+
+    /// There was no more room halfway through the first upload: the server has the new file in the old folder. The delete
+    /// waits for the next try, which ends that upload before it asks for room.
+    #[test]
+    fn a_refused_first_upload_open_at_the_server_keeps_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_SPACE);
+        db.put_upload_resume(&UploadResume {
+            op_id: "create".into(),
+            payload_path: "/staged/x".into(),
+            payload_size: 2,
+            payload_mtime_ns: 1,
+            upload_session_id: "session".into(),
+            server_file_id: "x".into(),
+            object_version_id: "object".into(),
+            chunk_size_bytes: 1,
+            chunk_count: 2,
+            acked_chunks: 1,
+            metadata_applied: false,
+            is_create: true,
+            self_minted: true,
+            completed_version: None,
+            completed_object_version_id: None,
+            completed_mime_type: None,
+        })
+        .unwrap();
+        assert!(waits(&db, "trash"));
+        assert!(waits(&db, "trash"));
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
+        assert!(db.get_operation("move").unwrap().is_some());
+        // The next try ended it, and was refused at once.
+        db.clear_upload_resume("create").unwrap();
+        assert!(waits(&db, "trash"), "the create is set right first");
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("b"));
+        assert!(!waits(&db, "trash"));
     }
 
     /// The same upload while it is being sent: the delete waits.
@@ -1624,6 +1675,24 @@ mod tests {
         assert!(waits(&db, "trash"));
         assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("b"));
         assert!(!waits(&db, "trash"));
+    }
+
+    /// Without a connection it is only tried again: the new file goes up in its old folder, and the move and the delete of
+    /// that folder follow. In the share it would wait for a key, also when the connection is back.
+    #[test]
+    fn a_new_file_moved_into_a_share_without_a_connection_is_still_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, "no connection");
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE files SET namespace = 'shared_with_me' WHERE file_id = 'b'", [])
+            .unwrap();
+        assert!(waits(&db, "trash"));
+        let create = db.get_operation("create").unwrap().unwrap();
+        assert_eq!((create.parent_id.as_deref(), create.last_error.as_deref()), (Some("a"), Some("no connection")));
+        assert!(db.get_operation("move").unwrap().is_some());
+        assert!(waits(&db, "trash"));
     }
 
     /// The folder the new file was moved to went to the Trash too: its first upload is not pointed at that folder. The
