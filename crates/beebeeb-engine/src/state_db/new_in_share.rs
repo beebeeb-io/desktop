@@ -3,6 +3,9 @@
 //!
 //! Such an item is not sent (`engine_bridge/shared_create.rs`); its create waits with [`WAITS_FOR_ITEM_KEY`]. Moved into a
 //! folder of the account's own it is a new own item: its create goes there, under the id it has.
+//!
+//! Also here: the moves of any item into a new folder that is not made yet, once the item left it again; and the places a
+//! file of the share was renamed away from, which its delete asks about.
 
 use super::*;
 
@@ -157,6 +160,82 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
     Ok(true)
 }
 
+/// `op`, a move or the trash of an item, is about to be claimed. The earlier moves of the item into other folders whose
+/// own create is still in the queue were never sent (`DUE_PARENT_GATE_SQL`): the server has the item where the first of
+/// them took it from. They leave the queue. A move of `op` starts from that place then, and a name only they gave stays,
+/// as a rename. The edits made before `op` go to where the item is: `op`'s folder, or for a trash the one the server has it
+/// in. `false`: there are none, nothing is written.
+pub(super) fn moves_into_a_new_folder_end_conn(conn: &Connection, op: &PendingOperation) -> Result<bool> {
+    let is_move = op.kind == OperationKind::MoveFile;
+    let into_a_new_folder = format!(
+        "FROM operation_queue AS this CROSS JOIN operation_queue AS earlier ON earlier.file_id = this.file_id
+         WHERE this.op_id = ?1 AND ({EARLIER_IN_QUEUE_SQL}) AND earlier.claim_id IS NULL AND earlier.origin != 'backup'
+           AND (this.kind = 'trash_file' OR earlier.parent_id IS NOT this.parent_id)
+           AND EXISTS (SELECT 1 FROM operation_queue AS made
+                        WHERE made.kind = 'create_folder' AND made.file_id = earlier.parent_id)"
+    );
+    let moves: Vec<(String, Option<String>, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT earlier.op_id, earlier.metadata_json, earlier.kind = 'move_file' {into_a_new_folder}
+               AND (earlier.kind = 'move_file' OR (earlier.kind = 'rename_file' AND this.kind = 'trash_file'))
+               AND earlier.attempts = 0 AND earlier.claimed_at IS NULL AND earlier.paused_reason IS NULL
+               AND earlier.write_id IS NULL
+             ORDER BY earlier.created_at, earlier.rowid"
+        ))?
+        .query_map(params![op.op_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_>>()?;
+    let read = |raw: Option<&str>| -> serde_json::Value {
+        raw.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| serde_json::json!({}))
+    };
+    let Some(first) = moves.iter().find(|(.., is_move)| *is_move).map(|(_, metadata, _)| read(metadata.as_deref())) else {
+        return Ok(false);
+    };
+    let mut metadata = read(op.metadata_json.as_deref());
+    let keeps_the_name = |metadata: &serde_json::Value| metadata["name_changed"].as_bool() == Some(false);
+    let folder = if is_move { op.parent_id.clone() } else { first["vacated_parent_id"].as_str().map(str::to_string) };
+    // The other changes made in that folder: only their folder is another one.
+    if is_move || first.get("vacated_parent_id").is_some() {
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue SET parent_id = ?2 WHERE op_id IN (
+                     SELECT earlier.op_id {into_a_new_folder}
+                        AND earlier.kind IN ('upload_version', 'upload_file', 'rename_file')
+                        AND COALESCE(CASE WHEN json_valid(earlier.metadata_json)
+                                          THEN json_extract(earlier.metadata_json, '$.operation') END, '') != 'create_file')"
+            ),
+            params![op.op_id, folder],
+        )?;
+    }
+    for (move_id, its, _) in &moves {
+        if is_move && keeps_the_name(&metadata) && !keeps_the_name(&read(its.as_deref())) {
+            conn.execute(
+                "UPDATE operation_queue SET kind = 'rename_file', parent_id = ?2 WHERE op_id = ?1",
+                params![move_id, folder],
+            )?;
+        } else {
+            conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![move_id])?;
+        }
+    }
+    if is_move && first.get("vacated_path").is_some() {
+        for field in ["vacated_path", "vacated_parent_id", "vacated_line"] {
+            match first.get(field) {
+                Some(value) => metadata[field] = value.clone(),
+                None => {
+                    if let Some(metadata) = metadata.as_object_mut() {
+                        metadata.remove(field);
+                    }
+                }
+            }
+        }
+        conn.execute(
+            "UPDATE operation_queue SET metadata_json = ?2 WHERE op_id = ?1",
+            params![op.op_id, metadata.to_string()],
+        )?;
+    }
+    tracing::info!(op_id = %op.op_id, items = moves.len(), "a move into a new folder that is not made yet is not sent; the item left it again");
+    Ok(true)
+}
+
 impl StateDb {
     pub fn place_of_new(&self, parent_id: Option<&str>) -> Result<PlaceOfNew> {
         place_of_new_conn(&self.0.lock().expect("state_db mutex poisoned"), parent_id)
@@ -189,17 +268,77 @@ impl StateDb {
         )
     }
 
-    /// Whether another item at `path`, the place of `file_id`, is a new one that waits because of a shared folder.
+    /// Whether another item at `path`, a place of `file_id`, is a new one whose create is in the queue. On a Mac: one that
+    /// waits because of a shared folder.
     pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM files f JOIN operation_queue o ON o.file_id = f.file_id
                                 WHERE f.path IN (?1, ?2) AND f.file_id != ?3 AND f.status != 'trashing'
-                                  AND {CREATE_OP_SQL} AND o.last_error = '{WAITS_FOR_ITEM_KEY}')"
+                                  AND {CREATE_OP_SQL} AND (?4 OR o.last_error = '{WAITS_FOR_ITEM_KEY}'))"
             ),
-            params![path, toggled_slash(path), file_id],
+            params![path, toggled_slash(path), file_id, cfg!(not(target_os = "macos"))],
             |row| row.get(0),
         )
     }
+
+    /// Where the entry of the shared file `file_id` was in the sync folder before it was renamed or moved here, the newest
+    /// first. Each by its folder, wherever that is now; one whose folder has no row any more is left out.
+    pub fn places_left(&self, file_id: &str) -> Result<Vec<String>> {
+        let left = places_left_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)?;
+        let mut places = Vec::with_capacity(left.len());
+        for (folder, name) in left {
+            places.extend(self.line_on_disk(folder.as_deref(), &name)?);
+        }
+        Ok(places)
+    }
+}
+
+/// `sync_state`: the places the entry of a shared file left (this and its id), a JSON list, each as a line of
+/// `moved_places` has it: the folder and the name in it, or no folder and the whole path. Kept until the row goes: once a
+/// rename was sent, nothing else says where the file was.
+const PLACES_LEFT_KEY: &str = "places_left:";
+const MOST_PLACES_LEFT: usize = 8;
+
+type PlaceLeft = (Option<String>, String);
+
+fn places_left_conn(conn: &Connection, file_id: &str) -> Result<Vec<PlaceLeft>> {
+    let left: Option<String> = conn
+        .prepare_cached("SELECT value FROM sync_state WHERE key = ?1 || ?2")?
+        .query_row(params![PLACES_LEFT_KEY, file_id], |row| row.get(0))
+        .optional()?;
+    Ok(left.and_then(|left| serde_json::from_str(&left).ok()).unwrap_or_default())
+}
+
+/// `row` is about to be renamed or moved with its entry: when it is a file somebody else shared, the place it leaves is
+/// written down.
+pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result<()> {
+    if row.is_dir() || !get_file_contract_state_conn(conn, &row.file_id)?.is_some_and(|item| item.is_shared()) {
+        return Ok(());
+    }
+    let place = match super::moved_places::place_conn(conn, &row.file_id)? {
+        Some(line) => (line.parent_id, line.name),
+        None if row.parent_id.is_some() => (row.parent_id.clone(), path_leaf(&row.path).to_string()),
+        None => (None, row.path.trim_matches('/').to_string()),
+    };
+    let mut left = places_left_conn(conn, &row.file_id)?;
+    left.retain(|other| *other != place);
+    left.insert(0, place);
+    left.truncate(MOST_PLACES_LEFT);
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![PLACES_LEFT_KEY, row.file_id, serde_json::json!(left).to_string()],
+    )?;
+    Ok(())
+}
+
+/// The places a file left go with its row.
+pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
+         BEGIN
+             DELETE FROM sync_state WHERE key = '{PLACES_LEFT_KEY}' || OLD.file_id;
+         END;"
+    ))
 }

@@ -447,6 +447,21 @@ impl StateDb {
                 return Ok(ClaimOutcome::Wait);
             }
         }
+        // Not on a Mac, as [`DUE_PARENT_GATE_SQL`]: a move into a new folder that is not made yet was never sent, and must
+        // not hold back a later move out of it, or the delete.
+        if cfg!(not(target_os = "macos")) {
+            match op.kind {
+                OperationKind::MoveFile if super::new_in_share::moves_into_a_new_folder_end_conn(&tx, &op)? => {
+                    tx.commit()?;
+                    return Ok(ClaimOutcome::Wait);
+                }
+                // Written with the claim only: until then the delete can still be taken back.
+                OperationKind::TrashFile => {
+                    super::new_in_share::moves_into_a_new_folder_end_conn(&tx, &op)?;
+                }
+                _ => {}
+            }
+        }
         // Task 2204 S0 (review-155 R1, P2): a Windows rename waits for the file's earlier
         // sync-folder uploads that can still run, so their queue-time name lands first and the
         // rename lands last; a trash of the file waits for its earlier Windows rename the same way.

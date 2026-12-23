@@ -819,7 +819,8 @@ pub(crate) async fn handle_delete_with(
 ///
 /// 0.9.4: the new bytes are where the entry was on disk. `at_old_place`: the deleted entry was not where the account has
 /// the item. Its delete trashes nothing, so the save folds back whatever is known of its content: what cannot be sent is
-/// held and listed.
+/// held and listed. The same goes for an item somebody else shared: its delete would go to the owner while the new bytes
+/// wait here.
 fn fold_a_safe_save(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -862,7 +863,7 @@ fn fold_a_safe_save(
     let takes_the_bytes = match entry.status {
         FileStatus::Trashing => false,
         FileStatus::CloudOnly => at_old_place && vacated.had_line,
-        _ if at_old_place => true,
+        _ if at_old_place || is_somebody_elses(db, &entry.file_id) => true,
         FileStatus::Local => matches!(
             crate::engine_bridge::sync_folder_content(db, &entry.file_id, &new_bytes, None),
             Ok(crate::engine_bridge::SyncFolderContent::Agreed
@@ -880,9 +881,14 @@ fn fold_a_safe_save(
     true
 }
 
+/// Whether somebody else shared `file_id` with this account, by its row.
+fn is_somebody_elses(db: &crate::state_db::StateDb, file_id: &str) -> bool {
+    matches!(db.get_file_contract_state(file_id), Ok(Some(item)) if item.is_shared())
+}
+
 /// 0.9.4: a program saved by delete and write (or by delete and rename), and the new bytes are at `entry`'s own place
-/// already: they are its newest save, and nothing goes to the Trash. Only when they can be sent as its edit, and no other
-/// item of this PC is there. A program that writes later is met by `saved_over_a_delete`, while the trash waits.
+/// already: they are its newest save, and nothing goes to the Trash. Only when they can be sent as its edit (what cannot,
+/// for an item somebody else shared, is held and listed), and no other item of this PC is there. A program that writes later is met by `saved_over_a_delete`, while the trash waits.
 fn a_save_took_its_place(bridge: &EngineBridge, sync_root: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
     use crate::state_db::FileStatus;
     if entry.is_dir() || !matches!(entry.status, FileStatus::Local | FileStatus::Uploading | FileStatus::Error) {
@@ -900,7 +906,9 @@ fn a_save_took_its_place(bridge: &EngineBridge, sync_root: &std::path::Path, ent
                     row.file_id == entry.file_id || matches!(row.status, FileStatus::Trashing | FileStatus::CloudOnly)
                 })
             });
-    if !its_alone || !bridge.can_be_its_edit(&entry.file_id, &place).unwrap_or(false) {
+    if !its_alone
+        || !(is_somebody_elses(db, &entry.file_id) || bridge.can_be_its_edit(&entry.file_id, &place).unwrap_or(false))
+    {
         return false;
     }
     tracing::info!("upload driver: a deleted file has new bytes at its place; they are its edit, nothing is trashed");

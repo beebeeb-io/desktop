@@ -1146,10 +1146,10 @@ impl EngineBridge {
                 } else {
                     crate::api_client::SealedFor::ThisAccount
                 };
-                // A new item that is not sent has its place: its owner would be left with neither of the two.
+                // What replaces it is not sent: its owner would be left with neither of the two.
                 if whose == crate::api_client::SealedFor::ItsOwner
                     && let Some(entry) = &activity_entry
-                    && self.db.new_item_waits_at(&entry.path, file_id)?
+                    && self.its_replacement_waits(sync_root, entry)?
                 {
                     return Err(upload_v2::item_key_not_here());
                 }

@@ -1,11 +1,12 @@
 //! A new file or folder in a folder somebody else shared with this account: nothing of it is sent. Its create waits, listed
 //! as not sent, with its bytes; what is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item waits. Must not: send anything or decide to retry (the queue does). Where an item
+//! Owns: whether the create of a new item waits, and whether what replaces a deleted item does. Must not: send anything or decide to retry (the queue does). Where an item
 //! is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests: `app/viewer_shared_tests.rs`.
 
 use super::*;
 use crate::state_db::PlaceOfNew;
+use crate::unknown_check::{EntryIdentity, entry_identity_at};
 use upload_v2::item_key_not_here;
 
 /// How long such a create waits until it is looked at again: a move of the item makes it due, waiting alone does not.
@@ -18,6 +19,62 @@ impl EngineBridge {
             PlaceOfNew::Share(folder) => self.db.get_file_contract_state(&folder)?,
             PlaceOfNew::OwnDrive | PlaceOfNew::Unknown => None,
         })
+    }
+
+    /// Whether what replaces `entry`, an item somebody else shared whose delete is about to be sent, is on this PC only: at
+    /// its place, or at one it was renamed away from here ([`StateDb::places_left`]). That is a new item whose create is
+    /// in the queue, or (Windows) an ordinary file that is no item of the account yet. Where another item the server has
+    /// is by now, two items changed places, and the delete is one.
+    pub(super) fn its_replacement_waits(&self, sync_root: &Path, entry: &FileEntry) -> Result<bool, EngineError> {
+        if self.db.new_item_waits_at(&entry.path, &entry.file_id)? {
+            return Ok(true);
+        }
+        if cfg!(target_os = "macos") {
+            return Ok(false);
+        }
+        let mut places = self.db.places_left(&entry.file_id)?;
+        places.push(self.db.disk_path_of(&entry.file_id, &entry.path)?);
+        for place in places {
+            if self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, &entry.file_id)?
+                || (!entry.is_dir() && self.new_bytes_are_at(sync_root, &place, &entry.file_id)?)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether an ordinary file is at `place` in the sync folder, and no item the server has, other than `file_id`, is
+    /// there. One that cannot be read now may be that.
+    fn new_bytes_are_at(&self, sync_root: &Path, place: &str, file_id: &str) -> Result<bool, EngineError> {
+        // Elsewhere the bytes of a file are not in the sync folder.
+        if !cfg!(any(target_os = "windows", test)) {
+            return Ok(false);
+        }
+        let Some(path) = crate::stored_path::path_under(sync_root, place) else {
+            return Ok(false);
+        };
+        let new_bytes = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => match entry_identity_at(&path) {
+                EntryIdentity::NotPlaceholder => meta.is_file(),
+                EntryIdentity::Unreadable => true,
+                EntryIdentity::Names(_) | EntryIdentity::Nameless => false,
+            },
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if !new_bytes {
+            return Ok(false);
+        }
+        for row in self.db.file_rows_at_disk(place)? {
+            if row.file_id != file_id
+                && row.status != FileStatus::Trashing
+                && (row.remote_updated_at > 0
+                    || self.db.get_file_contract_state(&row.file_id)?.is_some_and(|item| item.current_version > 0))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Ends the attempt of `op`, the create of a new item, when the item is in somebody else's folder: by the folder the
