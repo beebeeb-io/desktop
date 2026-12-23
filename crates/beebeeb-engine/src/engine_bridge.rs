@@ -171,6 +171,7 @@ mod operations;
 mod release_refused;
 mod retry_rule;
 mod shared_roots;
+pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
 #[cfg(all(target_os = "windows", test))]

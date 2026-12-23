@@ -23,6 +23,44 @@ const VERSIONS_ASKED_AT_ONCE: usize = 20;
 static VERSION_ASKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// The name of an approved incoming folder, as far as this computer's own state holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KnownFolderName {
+    /// The sync side opened it.
+    Named(String),
+    /// The sync side had the folder's key material and it did not open.
+    Unreadable,
+    /// The sync side has not read this folder since it was approved.
+    NotRead,
+}
+
+/// The name of the shared folder `file_id` in the row [`EngineBridge::refresh_shared_roots`] keeps of it. Reads the
+/// database only.
+pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFolderName {
+    let shared = |id: &str| {
+        db.get_file_contract_state(id)
+            .ok()
+            .flatten()
+            .is_some_and(|contract| contract.namespace == Namespace::SharedWithMe)
+    };
+    let Some(leaf) = db
+        .get_file(file_id)
+        .ok()
+        .flatten()
+        .filter(|_| shared(file_id))
+        .and_then(|row| row.path.strip_prefix("Shared with me/").map(str::to_string))
+    else {
+        return KnownFolderName::NotRead;
+    };
+    if leaf == shared_claimed_name(&ItemKind::Folder) {
+        KnownFolderName::NotRead
+    } else if leaf == shared_placeholder_name(&ItemKind::Folder) {
+        KnownFolderName::Unreadable
+    } else {
+        KnownFolderName::Named(leaf)
+    }
+}
+
 impl EngineBridge {
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
         let sender_public_key = root.sender_public_key.as_deref()?;
@@ -362,11 +400,19 @@ impl EngineBridge {
                     }
                 }
             }
-            let display_name = self.shared_root_display_name(
+            let mut display_name = self.shared_root_display_name(
                 root,
                 folder_material.as_ref().map(|(folder_key, _)| &**folder_key),
                 folder_material.as_ref().map(|(_, keys_response)| keys_response),
             );
+            // Keys that did not come now say nothing of the name: the folder keeps the one it has, here and on disk.
+            if root.is_folder
+                && !root.claimed
+                && folder_material.is_none()
+                && let KnownFolderName::Named(name) = known_shared_folder_name(&self.db, &root.file_id)
+            {
+                display_name = name;
+            }
             let root_path = format!("Shared with me/{display_name}");
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
