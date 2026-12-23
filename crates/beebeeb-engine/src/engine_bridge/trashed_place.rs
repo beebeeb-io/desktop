@@ -395,6 +395,10 @@ impl EngineBridge {
             let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
                 return Ok(None);
             };
+            // Only its owner can restore a shared item, and a request that waits would keep it away when they do.
+            if self.db.get_file_contract_state(&id)?.is_some_and(|item| item.is_shared()) {
+                return Ok(None);
+            }
             Ok((row.status == FileStatus::Trashing
                 && same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
                 && (!self.db.has_pending_trash(&id)? || self.db.trash_is_being_sent(&id)?))
