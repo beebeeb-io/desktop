@@ -15,6 +15,8 @@ struct Seen {
     /// An Office document the engine counts as unsaved: an edit still on its way, and whether it counts at all.
     on_its_way: Cell<bool>,
     counts: Cell<bool>,
+    /// An edit of a document is taken.
+    takes_edits: Cell<bool>,
 }
 
 struct Drafts {
@@ -52,6 +54,12 @@ impl ViewerSource for Drafts {
             self.seen.counts.set(false);
         }
         self.seen.counts.get()
+    }
+    fn edit(&mut self, _: &str, op: beebeeb_office_protocol::office::EditOp) -> bool {
+        self.seen.calls.borrow_mut().push(format!("edit {op:?}"));
+        self.seen.on_its_way.set(self.seen.takes_edits.get());
+        self.seen.counts.set(self.seen.takes_edits.get());
+        self.seen.takes_edits.get()
     }
     fn draft_safe(&self, _: &str) -> bool {
         self.seen.safe.get()
@@ -170,6 +178,31 @@ fn the_no_plan_sign_out_goes_on_with_a_document_that_only_seemed_changed() {
     editor.expect("the editor").stopped = true;
     assert!(ask(&mut state, Then::GateSignOut), "what was typed last is not known");
     assert!(poll(&mut state, &mut tx), "the question says the editor stopped");
+    crate::shell::host::dispatch(&mut state, Event::Gate(GateState::NoPlan));
+    super::super::sync(&mut state);
+    assert!(state.viewer.ui.is_some(), "it stays open under the question");
     assert!(!poll(&mut state, &mut tx));
     assert!(state.viewer.leave.as_ref().is_some_and(|leave| leave.stopped.is_some()), "it waits for the person");
+}
+
+/// Words in a cell nobody pressed Enter on: the no-plan screen makes them the cell's. Words the editor did not take are
+/// asked about at the sign-out.
+#[test]
+fn words_typed_in_a_cell_are_kept_behind_the_no_plan_screen() {
+    use crate::frames::office::edit::{EditUi, sheet};
+    use beebeeb_office_protocol::office::EditKind;
+    for taken in [true, false] {
+        let mut state = crate::init();
+        let (source, seen) = source(None);
+        assert!(super::super::open_from(&mut state, source, board::BUDGET));
+        state.viewer.ui.as_mut().expect("the workbook is open").office.edit = Some(EditUi::new(EditKind::Xlsx));
+        let mut tx = rune::Tx::default();
+        assert!(sheet::begin(&mut state, &mut tx, sheet::Begin::Typed("Total 1200".into())));
+        seen.takes_edits.set(taken);
+        crate::shell::host::dispatch(&mut state, Event::Gate(GateState::NoPlan));
+        super::super::keep_without_plan(&mut state);
+        assert!(seen.calls.borrow().iter().any(|call| call.contains("SetCell")), "sent as Enter sends it");
+        assert_eq!(sheet::editing(&state).is_none(), taken);
+        assert!(ask(&mut state, Then::GateSignOut), "taken: {taken}");
+    }
 }

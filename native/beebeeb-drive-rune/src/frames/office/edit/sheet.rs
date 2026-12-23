@@ -516,6 +516,25 @@ pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
     true
 }
 
+/// The no-plan screen comes over the window: the words typed so far become the cell's, so they are in the draft and
+/// count as unsaved. Words the helper did not take stay in the editor ([`editing`] still says so).
+pub fn keep_typed(s: &mut State) {
+    let Some(at) = editing(s) else { return };
+    let op = EditOp::SetCell {
+        sheet: at.sheet,
+        row: at.cell.row,
+        col: at.cell.col,
+        text: typed(s),
+    };
+    if send(s, op) {
+        with(s, |g| {
+            g.edit.clear();
+            g.edit.focused = false;
+            g.editing = None;
+        });
+    }
+}
+
 /// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels. The
 /// rest are the field's. `true`: taken.
 pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {

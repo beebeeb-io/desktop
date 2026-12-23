@@ -680,11 +680,12 @@ impl Ui {
         std::mem::take(&mut self.kept_over_lock)
     }
 
-    /// A text with changes, or an Office document in its editor.
+    /// A text with changes, or an Office document in its editor: also one whose editor stopped, whose last changes the
+    /// person was not asked about yet.
     fn holds_an_editor(&self) -> bool {
         self.dirty()
             || (!matches!(self.file.body, Body::Stopped(_))
-                && self.office.edit.as_ref().is_some_and(|edit| !edit.stopped))
+                && self.office.edit.is_some())
     }
 
     /// Another screen covers the file: where the person was in it is kept.
@@ -966,6 +967,8 @@ pub fn keep_without_plan(s: &mut State) {
         ui.note_draft();
         ui.keep_for_later();
     }
+    // Before the seal is asked for, so it is in it.
+    crate::frames::office::edit::sheet::keep_typed(s);
     crate::engine_host::viewer::viewer_office::text_draft::keep_without_plan();
 }
 

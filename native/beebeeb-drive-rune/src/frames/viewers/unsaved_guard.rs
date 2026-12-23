@@ -273,8 +273,12 @@ fn stopped(s: &State) -> bool {
 }
 
 /// The engine would refuse the no-plan screen's sign-out for the open Office document, though [`holds`] says nothing: an
-/// edit is not answered yet, or the editor stopped. A document that is the saved one again counts no more after this.
+/// edit is not answered yet, or the editor stopped. Words still in a cell's editor are asked about too. A document that is
+/// the saved one again counts no more after this.
 fn refused_for_the_editor(s: &mut State) -> bool {
+    if crate::frames::office::edit::sheet::editing(s).is_some() {
+        return true;
+    }
     s.viewer.ui.as_mut().is_some_and(|ui| {
         let Some(edit) = ui.office.edit.as_ref() else {
             return false;
@@ -379,7 +383,7 @@ pub(crate) fn words(name: &str, saving: bool) -> String {
 /// An end of the editor was asked for. `true`: there are unsaved changes, so the question is up over the window and
 /// the caller stops; `false`: nothing is unsaved, the caller goes on.
 pub(crate) fn ask(s: &mut State, then: Then) -> bool {
-    if !holds(s) && !(then == Then::GateSignOut && refused_for_the_editor(s)) {
+    if !holds(s) && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
         return false;
     }
     if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
