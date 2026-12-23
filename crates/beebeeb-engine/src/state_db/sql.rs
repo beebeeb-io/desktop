@@ -394,9 +394,9 @@ pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND 
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
 
-/// The queue, for [`MOVE_OUT_BEFORE_TRASH_SQL`]: by the index of the moves alone. Its condition is, word for word, the one
-/// that index has, or the index is not used.
-pub(super) const MOVES_IN_QUEUE: &str = "operation_queue INDEXED BY idx_operation_queue_moves_out";
+/// The queue as `earlier`, for [`MOVE_OUT_BEFORE_TRASH_SQL`]: by the index of the moves alone. That text has the condition
+/// of the index word for word, or the index can not be used.
+pub(super) const EARLIER_MOVES_IN_QUEUE: &str = "operation_queue AS earlier INDEXED BY idx_operation_queue_moves_out";
 
 /// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
 /// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
@@ -423,6 +423,18 @@ pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = "earlier.attempts < earlier.m
             SELECT folder.parent_id, above.depth + 1 FROM files AS folder JOIN above ON folder.file_id = above.id
              WHERE above.depth < 512)
         SELECT 1 FROM above WHERE above.id = this.file_id)";
+
+/// The moves the trash `?1` of a folder waits for, as its claim reads them; kept in one place for its query-plan test.
+pub(super) fn moves_before_trash_sql() -> String {
+    format!(
+        "SELECT earlier.op_id
+           FROM operation_queue AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE this.op_id = ?1 AND earlier.op_id != this.op_id
+            AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND ({EARLIER_IN_QUEUE_SQL})
+            AND {MOVE_OUT_BEFORE_TRASH_SQL}"
+    )
+}
 
 /// Task 2190: [`StateDb::list_held_edits`]'s read, kept in one place for its query-plan test.
 pub(super) const LIST_HELD_EDITS_SQL: &str = "SELECT held.file_id, file.path, held.reason, held.detected_at

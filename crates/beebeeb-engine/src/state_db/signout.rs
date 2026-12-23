@@ -1034,6 +1034,7 @@ impl StateDb {
 
         tx.commit()?;
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::owner_keys::forget_owner_only_moves();
         Ok(LocalStatePurge {
             queued_ops_purged,
             payload_paths,

@@ -586,3 +586,68 @@ fn a_move_into_a_shared_folder_says_only_you_can_open_it() {
     assert_eq!(notice(OWN, Some(ROOT), None), None);
     assert_eq!(notice(GUEST, Some(PRIVATE), Some(ROOT)), None);
 }
+
+/// A folder in the shared one was shared by itself once: the key that opened what a guest added went with that, so the
+/// guest's item needs an own key of the owner before it leaves the shared folder.
+#[test]
+fn a_folder_that_was_shared_once_does_not_carry_a_guests_item_out() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    bridge.db().remember_folder_custody_at_revision(OWNER_FOLDER, 0).unwrap();
+    let error = run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), Some(PRIVATE))).expect_err("refused");
+    assert!(error.downcast_ref::<crate::owner_keys::MoveNeedsAdoption>().is_some(), "{error}");
+}
+
+/// The bound counts what others added: a folder with more of the owner's own items than that moves out.
+#[test]
+fn a_folder_with_many_own_items_moves_out() {
+    let (fixture, _seen) = world(false);
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bridge(temp.path(), &fixture);
+    for index in 0..20_001u32 {
+        let id = format!("40000000-0000-4000-8000-{index:012x}");
+        seed(&bridge, &id, ItemKind::File, Some(OWNER_FOLDER));
+    }
+    run(bridge.adopt_foreign_subtree(OWNER_FOLDER, Some(ROOT), None)).expect("only the guest's item is counted");
+}
+
+/// Shared now: an invite or a link that stands, on the folder or on one above it. What ended does not count.
+#[test]
+fn a_folder_is_shared_while_an_invite_or_a_link_stands() {
+    let (fixture, _seen) = bare_world();
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    let invited = |status: &str| json!({"invites": [{"file_id": ROOT, "status": status}]});
+    let linked = |revoked: bool| json!({"shares": [{"file_id": ROOT, "revoked": revoked}]});
+    let shared = |folder: &str, invites: &Value, links: &Value| bridge.is_shared_by(folder, invites, links).unwrap();
+    let none = json!({});
+    for standing in ["invited", "claimed", "approved"] {
+        assert!(shared(OWNER_FOLDER, &invited(standing), &none), "{standing}");
+    }
+    assert!(!shared(OWNER_FOLDER, &invited("revoked"), &none));
+    assert!(shared(ROOT, &none, &linked(false)));
+    assert!(!shared(ROOT, &none, &linked(true)));
+    assert!(!shared(PRIVATE, &invited("approved"), &linked(false)));
+}
+
+/// One drag is told once, however many rounds it lands over; a move long after it is told again.
+#[test]
+fn moves_that_follow_each_other_are_told_once() {
+    use std::time::{Duration, Instant};
+    let mut moves = crate::owner_keys::OwnerOnlyMoves::NONE;
+    let start = Instant::now();
+    assert!(!moves.take(start));
+    moves.landed(start);
+    moves.landed(start);
+    assert!(moves.take(start));
+    assert!(!moves.take(start));
+    let soon = start + Duration::from_secs(500);
+    moves.landed(soon);
+    assert!(!moves.take(soon), "the same drag");
+    moves.landed(soon + Duration::from_secs(500));
+    assert!(!moves.take(soon + Duration::from_secs(500)), "each one counts from the last");
+    let later = soon + Duration::from_secs(1_200);
+    moves.landed(later);
+    assert!(moves.take(later));
+}

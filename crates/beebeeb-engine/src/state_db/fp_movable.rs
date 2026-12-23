@@ -1,11 +1,11 @@
-//! Items an earlier version listed in Finder without the right to be moved, told to the system again: once per
-//! database, a batch at a time.
+//! Items an earlier version listed in Finder without the right to be moved, told to the system again: once for each
+//! version that runs, a batch at a time. A version without that right may have run in between.
 //!
 //! Their metadata version changed (`ipc_socket/payloads.rs`), but the system asks for a change only when the change
 //! log names the item. Named are the items it holds: those at the top level and in a folder it has listed. A folder it
 //! lists later is read as it then is.
 //!
-//! Owns: the place this got to (`sync_state`).
+//! Owns: the place this got to, and for which version (`sync_state`).
 //! Must not: write anything but the change log and that place.
 //! Tests: this file.
 
@@ -16,17 +16,26 @@ use super::*;
 const KEY: &str = "fp_movable_told";
 const DONE: &str = "done";
 const DONE_TOP: &str = "done_top";
+/// The version [`KEY`] is about. Another one, or none: not begun.
+const VERSION_KEY: &str = "fp_movable_told_by";
 
 impl StateDb {
     /// The next `most` items, logged as modified; their ids, for the working-set signal. Empty: nothing is left.
     pub fn tell_movable_items(&self, most: usize) -> Result<Vec<String>> {
+        self.tell_movable_items_of(most, crate::api_client::CLIENT_VERSION_HEADER_VALUE)
+    }
+
+    fn tell_movable_items_of(&self, most: usize, version: &str) -> Result<Vec<String>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let stored: Option<String> = tx
-            .query_row("SELECT value FROM sync_state WHERE key = ?1", params![KEY], |row| {
-                row.get(0)
+        let read = |key: &str| {
+            tx.query_row("SELECT value FROM sync_state WHERE key = ?1", params![key], |row| {
+                row.get::<_, String>(0)
             })
-            .optional()?;
+            .optional()
+        };
+        let same_version = read(VERSION_KEY)?.as_deref() == Some(version);
+        let stored = if same_version { read(KEY)? } else { None };
         if stored.as_deref() == Some(DONE) {
             return Ok(Vec::new());
         }
@@ -55,10 +64,12 @@ impl StateDb {
             _ if folders_known => DONE.to_string(),
             _ => DONE_TOP.to_string(),
         };
-        tx.execute(
-            "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![KEY, place],
-        )?;
+        for (key, value) in [(KEY, place.as_str()), (VERSION_KEY, version)] {
+            tx.execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
         tx.commit()?;
         Ok(rows.into_iter().map(|(_, file_id)| file_id).collect())
     }
@@ -122,5 +133,21 @@ mod tests {
         db.set_materialized_containers(&["listed".into()]).unwrap();
         assert_eq!(db.tell_movable_items(10).unwrap(), ["top", "in"]);
         assert!(db.tell_movable_items(10).unwrap().is_empty());
+    }
+
+    /// Another version begins again from the first item, also where the last one had stopped halfway.
+    #[test]
+    fn another_version_tells_them_all_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        seed(&db, "one", None, FileStatus::CloudOnly);
+        seed(&db, "two", Some("listed"), FileStatus::CloudOnly);
+        db.set_materialized_containers(&["listed".into()]).unwrap();
+        assert_eq!(db.tell_movable_items_of(10, "1.0.0").unwrap(), ["one", "two"]);
+        assert!(db.tell_movable_items_of(10, "1.0.0").unwrap().is_empty());
+        assert_eq!(db.tell_movable_items_of(1, "1.0.1").unwrap(), ["one"]);
+        assert_eq!(db.tell_movable_items_of(1, "1.0.2").unwrap(), ["one"]);
+        assert_eq!(db.tell_movable_items_of(1, "1.0.2").unwrap(), ["two"]);
+        assert!(db.tell_movable_items_of(1, "1.0.2").unwrap().is_empty());
     }
 }

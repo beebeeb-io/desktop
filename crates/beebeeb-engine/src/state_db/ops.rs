@@ -473,7 +473,7 @@ impl StateDb {
         // A File Provider's save (it has a write id) is waited for as well: a file moved in Finder while it uploads
         // reaches its new folder last.
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
-        // delete may be what makes room. Nor does the rename or move itself wait behind a File Provider's save like that.
+        // delete may be what makes room. Nor does the rename or move itself wait behind an edit like that.
         let ahead = if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
             match past_refused_save_conn(&tx, &op)? {
                 PastSave::Waits => false,
@@ -507,7 +507,7 @@ impl StateDb {
                                     THEN json_extract(this.metadata_json, '$.local_rename') END = 1
                                 AND ((earlier.paused_reason IS NULL
                                       AND ((earlier.kind IN ('upload_version', 'upload_file')
-                                            AND NOT (?3 AND earlier.write_id IS NOT NULL))
+                                            AND NOT (?3 AND earlier.origin != 'backup'))
                                            OR (?2 AND earlier.kind = 'create_folder')))
                                      OR (earlier.kind IN ('rename_file', 'move_file')
                                          AND (earlier.paused_reason IS NULL OR earlier.paused_reason = 'auth'))))
@@ -565,14 +565,7 @@ impl StateDb {
         // passes a move that is queued or being sent.
         if op.kind == OperationKind::TrashFile {
             let before: Vec<String> = tx
-                .prepare_cached(&format!(
-                    "SELECT earlier.op_id
-                       FROM operation_queue AS this CROSS JOIN {MOVES_IN_QUEUE} AS earlier
-                      WHERE this.op_id = ?1 AND earlier.op_id != this.op_id
-                        AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
-                        AND ({EARLIER_IN_QUEUE_SQL})
-                        AND {MOVE_OUT_BEFORE_TRASH_SQL}"
-                ))?
+                .prepare_cached(&moves_before_trash_sql())?
                 .query_map(params![op_id], |row| row.get(0))?
                 .collect::<Result<_>>()?;
             if !before.is_empty() {

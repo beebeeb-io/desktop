@@ -283,8 +283,30 @@ fn the_trash_of_a_folder_does_not_wait_for_what_was_moved_into_it() {
     drop(server.finish());
 }
 
-/// A save of a file that waits for space, the file moved, and then deleted: the delete is what makes room, so it waits
-/// for neither.
+/// The account has no room for `op_id`: it waits, and is asked again.
+fn no_room_for(bridge: &EngineBridge, op_id: &str) {
+    bridge
+        .db
+        .record_operation_attempt(op_id, 1, 0, Some(crate::state_db::WAITS_FOR_SPACE))
+        .unwrap();
+}
+
+/// `op_id` is claimed for its attempt; the claim.
+fn being_sent(bridge: &EngineBridge, op_id: &str) -> String {
+    match bridge.db.claim_operation(op_id, now_secs()).unwrap() {
+        ClaimOutcome::Claimed(claimed) => claimed.claim_id,
+        other => panic!("not sent: {other:?}"),
+    }
+}
+
+/// `op_id` is sent, and the server took it.
+fn lands(bridge: &EngineBridge, op_id: &str) {
+    let claim = being_sent(bridge, op_id);
+    assert!(bridge.db.finish_claimed(op_id, &claim, None).unwrap());
+}
+
+/// A save of a file that waits for space, the file moved, and then deleted: neither the move nor the delete waits for
+/// it, as the delete is what makes room. The delete waits only while the move is being sent.
 #[cfg(unix)] // `fp_save`
 #[test]
 fn a_delete_does_not_wait_for_a_move_behind_a_save_the_account_refused() {
@@ -295,12 +317,13 @@ fn a_delete_does_not_wait_for_a_move_behind_a_save_the_account_refused() {
     bridge.queue_finder_delete(FILE, None).unwrap();
     let queued = ops(&bridge, FILE);
     assert_eq!(queued.len(), 3);
-    assert!(waits(&bridge, &queued[2].op_id), "the save is on its way: the changes go in their order");
-    bridge
-        .db
-        .record_operation_attempt(&queued[0].op_id, 1, 0, Some(crate::state_db::WAITS_FOR_SPACE))
-        .unwrap();
-    assert!(waits(&bridge, &queued[1].op_id));
+    assert!(waits(&bridge, &queued[1].op_id), "the save is on its way: the changes go in their order");
+    assert!(waits(&bridge, &queued[2].op_id));
+    no_room_for(&bridge, &queued[0].op_id);
+    let claim = being_sent(&bridge, &queued[1].op_id);
+    assert!(waits(&bridge, &queued[2].op_id), "the move is being sent");
+    assert!(waits(&bridge, &queued[0].op_id), "and so waits the save");
+    assert!(bridge.db.record_attempt_claimed(&queued[1].op_id, &claim, 1, 0, Some("later")).unwrap());
     assert!(!waits(&bridge, &queued[2].op_id));
     drop(server.finish());
 }
@@ -389,4 +412,270 @@ async fn only_a_final_answer_puts_a_move_back() {
         assert_eq!(lifecycle::is_final_refusal(class, &error), last, "{code}");
     }
     server.finish();
+}
+
+/// There is no room for an edit, its file is moved and renamed, and the old folder deleted to make room: the move is sent
+/// first, the folder follows, and the edit goes to the file's new place under its new name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_move_goes_ahead_of_an_edit_there_is_no_room_for() {
+    let (dir, sync_root, server, bridge) = rule3_setup([158u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", DOCS, b"edited", "1");
+    move_file(&bridge, FILE, "renamed.txt", Some(OTHER));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    let queued = ops(&bridge, FILE);
+    no_room_for(&bridge, &queued[0].op_id);
+    assert!(waits(&bridge, &trash), "the folder never takes the file along");
+    lands(&bridge, &queued[1].op_id);
+    assert!(!waits(&bridge, &trash), "the folder does not wait for space");
+    bridge.db.remove_operation(&trash).unwrap();
+    let edit = ops(&bridge, FILE).remove(0);
+    assert_eq!(edit.parent_id.as_deref(), Some(OTHER));
+    assert_eq!(edit.target_path.as_deref(), Some("renamed.txt"));
+    assert_eq!(metadata(&edit)["parent_changed"], false);
+    assert_eq!(metadata(&edit)["name_changed"], false);
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, FILE).is_empty(), "the edit was sent");
+    assert_eq!(place(&bridge, FILE), at("Other/renamed.txt", Some(OTHER)));
+    assert!(patched_parents(&server.finish(), FILE).iter().all(Option::is_none));
+}
+
+/// The edit there is no room for moved its file itself: the move is sent by itself, first, and the folder it left waits
+/// for that only. The edit after it that repeats the move does not bring it back.
+#[cfg(unix)]
+#[test]
+fn the_move_of_an_edit_there_is_no_room_for_is_sent_by_itself() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([159u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited again", "1");
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    assert!(ops(&bridge, FILE).iter().all(|op| op.kind == OperationKind::UploadVersion), "on their way");
+    no_room_for(&bridge, &ops(&bridge, FILE)[0].op_id);
+    assert!(waits(&bridge, &trash));
+    let queued = ops(&bridge, FILE);
+    assert_eq!(queued.len(), 3);
+    assert_eq!((&queued[0].kind, queued[0].parent_id.as_deref()), (&OperationKind::MoveFile, Some(OTHER)));
+    assert_eq!(metadata(&queued[0])["vacated_path"], "Docs/notes.txt");
+    assert_eq!(metadata(&queued[0])["vacated_parent_id"], DOCS);
+    for edit in &queued[1..] {
+        assert_eq!(edit.parent_id.as_deref(), Some(OTHER));
+        assert_eq!(metadata(edit)["parent_changed"], false);
+    }
+    assert!(waits(&bridge, &trash));
+    lands(&bridge, &queued[0].op_id);
+    assert!(!waits(&bridge, &trash));
+    drop(server.finish());
+}
+
+/// The same move, refused: the file and its edit go to the top level, as the old folder is on its way to the Trash.
+#[cfg(unix)]
+#[test]
+fn a_refused_move_taken_out_of_an_edit_brings_the_edit_along() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([160u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    no_room_for(&bridge, &ops(&bridge, FILE)[0].op_id);
+    assert!(waits(&bridge, &ops(&bridge, DOCS)[0].op_id));
+    let moved = ops(&bridge, FILE).remove(0);
+    assert_eq!(moved.kind, OperationKind::MoveFile);
+    assert!(bridge.db.revert_app_rename(&moved).unwrap());
+    assert_eq!(place(&bridge, FILE), at("notes.txt", None));
+    let queued = ops(&bridge, FILE);
+    assert_eq!((queued[0].parent_id.as_deref(), queued[0].attempts), (None, 0));
+    assert_eq!(queued[1].parent_id, None);
+    assert!(waits(&bridge, &ops(&bridge, DOCS)[0].op_id), "it waits for the move to the top level");
+    drop(server.finish());
+}
+
+/// A new file there is no room for, moved and renamed: the server has nothing to move, so the file is made in the new
+/// folder later, and the old folder goes at once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_file_there_is_no_room_for_is_made_in_the_folder_it_was_moved_to() {
+    let (dir, sync_root, server, bridge) = rule3_setup([161u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let id = fp_create_in(&bridge, dir.path(), DOCS, "new.txt", b"new").outcome_file_id();
+    move_file(&bridge, &id, "other.txt", Some(OTHER));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    let queued = ops(&bridge, &id);
+    no_room_for(&bridge, &queued[0].op_id);
+    assert!(waits(&bridge, &trash));
+    assert!(waits(&bridge, &queued[1].op_id));
+    let queued = ops(&bridge, &id);
+    assert_eq!(queued[0].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(queued[1].kind, OperationKind::RenameFile, "only the name is left to send");
+    assert_eq!(metadata(&queued[1])["vacated_path"], "Other/new.txt");
+    assert!(!waits(&bridge, &trash));
+    bridge.db.remove_operation(&trash).unwrap();
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, &id).is_empty(), "both were sent");
+    assert_eq!(place(&bridge, &id), at("Other/other.txt", Some(OTHER)));
+    assert!(patched_parents(&server.finish(), &id).iter().all(Option::is_none), "it was never anywhere else");
+}
+
+/// An edit found in the sync folder (no write id): the move goes ahead of it too, and it follows its file.
+#[test]
+fn a_move_goes_ahead_of_a_sync_folder_edit_there_is_no_room_for() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([162u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let edit = PendingOperation {
+        op_id: "sync-folder-edit".into(),
+        kind: OperationKind::UploadVersion,
+        file_id: Some(FILE.into()),
+        parent_id: Some(DOCS.into()),
+        target_path: Some("Docs/notes.txt".into()),
+        metadata_json: Some(serde_json::json!({ "name_encrypted": "sealed" }).to_string()),
+        payload_path: Some("/staged/edit".into()),
+        base_version: Some(1),
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    bridge.db.enqueue_operation(&edit).unwrap();
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    let move_op = ops(&bridge, FILE).remove(1).op_id;
+    assert!(waits(&bridge, &move_op));
+    no_room_for(&bridge, &edit.op_id);
+    lands(&bridge, &move_op);
+    assert_eq!(ops(&bridge, FILE)[0].parent_id.as_deref(), Some(OTHER));
+    drop(server.finish());
+}
+
+/// A file moved into a new folder the server never gets, and the old folder deleted: the file goes to the top level, and
+/// the delete waits for that only.
+#[test]
+fn a_move_into_a_folder_that_is_never_made_does_not_hold_the_trash() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([163u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let made = PendingOperation {
+        op_id: "make-other".into(),
+        kind: OperationKind::CreateFolder,
+        file_id: Some(OTHER.into()),
+        parent_id: None,
+        target_path: Some("Other".into()),
+        metadata_json: Some(serde_json::json!({ "name_encrypted": "sealed" }).to_string()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 25,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    bridge.db.enqueue_operation(&made).unwrap();
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    assert_eq!(place(&bridge, FILE), at("notes.txt", None));
+    let to_top = ops(&bridge, FILE).remove(0);
+    assert_eq!((to_top.parent_id.as_deref(), to_top.attempts), (None, 0));
+    lands(&bridge, &to_top.op_id);
+    assert!(!waits(&bridge, &trash));
+    drop(server.finish());
+}
+
+/// The new folder was deleted for good on another device before the server heard of the move: the file is back in its old
+/// folder, live, and nothing is left to send. What was moved into a folder that goes back stays in there.
+#[test]
+fn an_item_whose_new_folder_is_gone_for_good_goes_back() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([164u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(THIRD));
+    send(&bridge, THIRD, "Third", Some(OTHER), FinderWriteItemKind::Folder);
+    bridge.db.mark_subtree_trashing(OTHER).unwrap();
+    bridge.db.delete_file_subtree(OTHER).unwrap();
+    assert!(bridge.db.get_file(OTHER).unwrap().is_none());
+    assert_eq!(place(&bridge, THIRD), at("Third", None));
+    assert_eq!(status(&bridge, THIRD), FileStatus::CloudOnly);
+    assert!(ops(&bridge, THIRD).is_empty());
+    assert_eq!(place(&bridge, FILE), at("Third/notes.txt", Some(THIRD)));
+    assert_eq!(status(&bridge, FILE), FileStatus::CloudOnly);
+    assert_eq!(ops(&bridge, FILE).len(), 1, "its own move is still to be sent");
+    assert!(bridge.db.peek_resnapshot_request().unwrap().is_some());
+    drop(server.finish());
+}
+
+/// The same when the server's list no longer has the new folder.
+#[test]
+fn an_item_whose_new_folder_is_not_in_the_list_goes_back() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([165u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    let listed = [DOCS, THIRD, FILE].map(str::to_string).into_iter().collect();
+    bridge.db.prune_absent(&listed, i64::MAX).unwrap();
+    assert!(bridge.db.get_file(OTHER).unwrap().is_none());
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    assert!(ops(&bridge, FILE).is_empty());
+    drop(server.finish());
+}
+
+/// A folder comes back from the Trash because its move was refused: what was in the Trash in it before stays there.
+#[test]
+fn what_was_in_the_trash_on_its_own_stays_there() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([166u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    send(&bridge, THIRD, "Third", Some(DOCS), FinderWriteItemKind::Folder);
+    bridge.db.mark_subtree_trashing(FILE).unwrap();
+    send(&bridge, DOCS, "Docs", Some(OTHER), FinderWriteItemKind::Folder);
+    bridge.db.mark_subtree_trashing(OTHER).unwrap();
+    let op = ops(&bridge, DOCS).remove(0);
+    assert!(bridge.db.revert_app_rename(&op).unwrap());
+    assert_eq!(status(&bridge, DOCS), FileStatus::CloudOnly);
+    assert_eq!(status(&bridge, THIRD), FileStatus::CloudOnly);
+    assert_eq!(status(&bridge, FILE), FileStatus::Trashing);
+    drop(server.finish());
+}
+
+/// Two moves given up, and the engine stopped before either was put back: at the start the file goes to where the server
+/// has it, not to where the second one began.
+#[test]
+fn moves_that_were_given_up_are_put_back_at_the_start() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([167u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    move_file(&bridge, FILE, "notes.txt", Some(THIRD));
+    assert_eq!(bridge.db.put_back_given_up_renames().unwrap(), 0, "both are still to be sent");
+    for op in ops(&bridge, FILE) {
+        bridge.db.record_operation_attempt(&op.op_id, op.max_attempts, 0, Some("refused")).unwrap();
+    }
+    assert_eq!(bridge.db.put_back_given_up_renames().unwrap(), 2);
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    assert_eq!(bridge.db.put_back_given_up_renames().unwrap(), 0, "once");
+    drop(server.finish());
+}
+
+/// Another device moved the file while a move made here waits: the server's list is asked for once this one is sent. The
+/// place the file had, or goes to, is no such change.
+#[test]
+fn a_change_made_elsewhere_during_the_wait_is_asked_for_afterwards() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([168u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    let moved_elsewhere = || metadata(&ops(&bridge, FILE)[0])["server_moved"] == true;
+    for known in [DOCS, OTHER] {
+        bridge.db.note_change_elsewhere(FILE, Some("notes.txt"), Some(known)).unwrap();
+    }
+    assert!(!moved_elsewhere());
+    bridge.db.note_change_elsewhere(FILE, Some("notes.txt"), Some(THIRD)).unwrap();
+    assert!(moved_elsewhere());
+    assert!(bridge.db.peek_resnapshot_request().unwrap().is_none());
+    lands(&bridge, &ops(&bridge, FILE)[0].op_id);
+    assert!(bridge.db.peek_resnapshot_request().unwrap().is_some());
+    drop(server.finish());
 }

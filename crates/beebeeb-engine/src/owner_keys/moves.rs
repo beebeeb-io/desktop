@@ -109,6 +109,17 @@ impl crate::engine_bridge::EngineBridge {
         let (Ok(invites), Ok(links)) = asked else {
             return Ok(());
         };
+        shared_now::set(folder, self.is_shared_by(folder, &invites, &links)?);
+        Ok(())
+    }
+
+    /// Whether `folder`, or one above it, is in the server's lists of the invites and the links that still stand.
+    pub(super) fn is_shared_by(
+        &self,
+        folder: &str,
+        invites: &serde_json::Value,
+        links: &serde_json::Value,
+    ) -> anyhow::Result<bool> {
         let mut shared: HashSet<&str> = HashSet::new();
         for invite in invites["invites"].as_array().into_iter().flatten() {
             if matches!(invite["status"].as_str(), Some("invited" | "claimed" | "approved")) {
@@ -124,13 +135,11 @@ impl crate::engine_bridge::EngineBridge {
         for _ in 0..512 {
             let Some(id) = current else { break };
             if shared.contains(id.as_str()) {
-                shared_now::set(folder, true);
-                return Ok(());
+                return Ok(true);
             }
             current = self.db().get_file(&id)?.and_then(|row| row.parent_id);
         }
-        shared_now::set(folder, false);
-        Ok(())
+        Ok(false)
     }
 
     /// Whether `id` is in a shared folder that is `top` or inside it: a walk of the rows, ending at `top`.

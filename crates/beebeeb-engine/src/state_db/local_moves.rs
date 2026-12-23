@@ -4,7 +4,7 @@
 //! Owns: the undo of the row's new place, what a save that also moved its file waits for, and how a rename or move goes
 //! ahead of a save the account cannot take now (`ops.rs` asks both).
 //! Must not: queue a change the person did not make (`landing.rs` `enqueue_app_rename` queues theirs), or touch the disk.
-//! Tests: engine_bridge/tests/finder_move.rs, engine_bridge/tests/app_rename_pull.rs
+//! Tests: this file (the plan, the start), engine_bridge/tests/finder_move.rs, engine_bridge/tests/app_rename_pull.rs
 
 use super::*;
 
@@ -243,7 +243,8 @@ impl StateDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let given_up = local_changes_conn(&tx, "(attempts >= max_attempts OR paused_reason = 'permission')", params![])?;
         for op in &given_up {
-            put_back_refused_rename_conn(&tx, op, false)?;
+            // Read again: the one before it may have changed where this one starts.
+            put_back_refused_rename_conn(&tx, &queued_conn(&tx, &op.op_id)?, false)?;
         }
         tx.commit()?;
         Ok(given_up.len())
@@ -554,6 +555,21 @@ pub(super) fn save_move_waits_conn(conn: &Connection, op_id: &str) -> Result<boo
     )
 }
 
+/// `op_id` as the queue has it now.
+fn queued_conn(conn: &Connection, op_id: &str) -> Result<PendingOperation> {
+    conn.query_row(
+        &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
+        params![op_id],
+        pending_operation_from_row,
+    )
+}
+
+/// The edits of a file (`?1`) that go where the file is: the File Provider's saves, a new file's first upload included,
+/// and the sync folder's edits, which send no name and no folder. Not its first upload from there: that brings both.
+const EDITS_OF_FILE_SQL: &str = "file_id = ?1 AND origin != 'backup' AND kind IN ('upload_version', 'upload_file')
+     AND (write_id IS NOT NULL
+          OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operation') END IS NOT 'create_file')";
+
 /// The File Provider saves of a file (`?1`), a new file's first upload included.
 const SAVES_OF_FILE_SQL: &str = "file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')";
 
@@ -639,16 +655,16 @@ fn path_in_conn(conn: &Connection, folder: Option<&str>, leaf: &str) -> Result<S
 fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<(String, bool)>> {
     let first: Option<(String, bool, bool)> = conn
         .prepare_cached(&format!(
-            "SELECT q.op_id,
-                    q.write_id IS NOT NULL AND q.claim_id IS NULL AND COALESCE(q.{WAITS_FOR_THE_ACCOUNT_SQL}, 0)
+            "SELECT op_id,
+                    {EDITS_OF_FILE_SQL} AND claim_id IS NULL AND COALESCE({WAITS_FOR_THE_ACCOUNT_SQL}, 0)
                     AND NOT EXISTS (SELECT 1 FROM upload_resume r
-                                     WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL),
-                    COALESCE(CASE WHEN json_valid(q.metadata_json)
-                                  THEN json_extract(q.metadata_json, '$.operation') END = 'create_file', 0)
-             FROM operation_queue q
-             WHERE q.file_id = ?1 AND q.kind IN ('upload_version', 'upload_file')
-               AND q.attempts < q.max_attempts AND q.paused_reason IS NULL
-             ORDER BY q.rowid LIMIT 1"
+                                     WHERE r.op_id = operation_queue.op_id AND r.completed_version IS NOT NULL),
+                    COALESCE(CASE WHEN json_valid(metadata_json)
+                                  THEN json_extract(metadata_json, '$.operation') END = 'create_file', 0)
+             FROM operation_queue
+             WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')
+               AND attempts < max_attempts AND paused_reason IS NULL
+             ORDER BY rowid LIMIT 1"
         ))?
         .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
@@ -712,14 +728,14 @@ fn folder_not_made_conn(conn: &Connection, folder: Option<&str>) -> Result<bool>
     )
 }
 
-/// The saves of `file_id` queued before `rowid` are for the folder `to`, and move nothing themselves.
+/// The edits of `file_id` queued before `rowid` are for the folder `to`, and move nothing themselves.
 fn saves_go_to_conn(conn: &Connection, file_id: &str, to: Option<&str>, rowid: i64) -> Result<()> {
     conn.execute(
         &format!(
             "UPDATE operation_queue
                 SET parent_id = ?2,
                     metadata_json = CASE WHEN {CARRIES_MOVE_SQL} THEN {WITHOUT_ITS_MOVE_SQL} ELSE metadata_json END
-              WHERE {SAVES_OF_FILE_SQL} AND rowid < ?3"
+              WHERE {EDITS_OF_FILE_SQL} AND rowid < ?3"
         ),
         params![file_id, to, rowid],
     )?;
@@ -833,7 +849,7 @@ pub(super) fn sent_change_conn(conn: &Connection, op_id: &str) -> Result<Option<
     Ok(change.filter(|change| change.metadata["local_rename"] == true))
 }
 
-/// The server has the rename or move `sent`, which went ahead of saves queued before it: they are for the folder and the
+/// The server has the rename or move `sent`, which went ahead of edits queued before it: they are for the folder and the
 /// name the file has now. One that has all its bytes on the server starts again: it sealed the old name.
 pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<()> {
     if sent.metadata["server_moved"] == true {
@@ -848,10 +864,11 @@ pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<
     conn.execute(
         &format!(
             "UPDATE operation_queue
-                SET target_path = COALESCE(?3, target_path),
+                SET target_path = CASE WHEN write_id IS NULL THEN target_path ELSE COALESCE(?3, target_path) END,
                     metadata_json = json_set(metadata_json, '$.name_changed', json('false'),
                         '$.name_encrypted', COALESCE(?4, json_extract(metadata_json, '$.name_encrypted')))
-              WHERE {SAVES_OF_FILE_SQL} AND rowid < ?2 AND json_valid(metadata_json)"
+              WHERE {EDITS_OF_FILE_SQL} AND rowid < ?2 AND json_valid(metadata_json)
+                AND json_extract(metadata_json, '$.operation') IS NOT 'create_file'"
         ),
         params![
             sent.file_id,
@@ -864,20 +881,20 @@ pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<
         &format!(
             "UPDATE upload_resume SET acked_chunks = 0
               WHERE completed_version IS NULL
-                AND op_id IN (SELECT op_id FROM operation_queue WHERE {SAVES_OF_FILE_SQL} AND rowid < ?2)"
+                AND op_id IN (SELECT op_id FROM operation_queue WHERE {EDITS_OF_FILE_SQL} AND rowid < ?2)"
         ),
         params![sent.file_id, sent.rowid],
     )?;
     Ok(())
 }
 
-/// Whether a rename or move of the save's file is being sent right now: the save waits until it landed.
+/// Whether a rename or move of the edit's file is being sent right now: the edit waits until it landed.
 pub(super) fn change_being_sent_conn(conn: &Connection, op_id: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM operation_queue AS this
             JOIN operation_queue AS sent ON sent.file_id = this.file_id AND sent.op_id != this.op_id
-            WHERE this.op_id = ?1 AND this.write_id IS NOT NULL AND sent.kind IN ('rename_file', 'move_file')
+            WHERE this.op_id = ?1 AND this.origin != 'backup' AND sent.kind IN ('rename_file', 'move_file')
               AND sent.claim_id IS NOT NULL AND sent.attempts < sent.max_attempts AND sent.paused_reason IS NULL
               AND CASE WHEN json_valid(sent.metadata_json) THEN json_extract(sent.metadata_json, '$.local_rename') END = 1)",
         params![op_id],
@@ -926,26 +943,30 @@ fn folder_never_made_conn(conn: &Connection, folder: Option<&str>) -> Result<boo
 /// trash does not wait for ever and takes nothing along that the person moved out:
 /// - A move into a folder that is never made goes back, or to the top level.
 /// - A move carried by a save the account refused is sent by itself.
+/// - A new file's first upload carries none: the server never had the file in the folder.
 ///
 /// `false`: nothing to set right, the move is still to be sent.
 pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
-    let op = conn.query_row(
-        &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
-        params![op_id],
-        pending_operation_from_row,
-    )?;
+    let op = queued_conn(conn, op_id)?;
     let being_sent: bool = conn.query_row(
         "SELECT claim_id IS NOT NULL FROM operation_queue WHERE op_id = ?1",
         params![op_id],
         |row| row.get(0),
     )?;
     let is_move = op.kind == OperationKind::MoveFile;
-    // Not on Windows: there the entry on disk goes along, and `moves_into_a_new_folder_end_conn` does this.
+    // Not where entries are on disk: the move waits there until its folder can be made (`HELD_FOLDER_CTE`), and the
+    // window names the folder it waits for.
     if cfg!(any(target_os = "macos", test)) && !being_sent && folder_never_made_conn(conn, op.parent_id.as_deref())? {
         return match is_move {
             // `false` when the row has its place already; the op ended or changed all the same.
             true => put_back_refused_rename_conn(conn, &op, false).map(|_| true),
-            false => put_back_move_of_save_conn(conn, &op),
+            false if put_back_move_of_save_conn(conn, &op)? => Ok(true),
+            false => conn
+                .execute(
+                    &format!("UPDATE operation_queue SET metadata_json = {WITHOUT_ITS_MOVE_SQL} WHERE op_id = ?1 AND {CARRIES_MOVE_SQL}"),
+                    params![op_id],
+                )
+                .map(|changed| changed == 1),
         };
     }
     match op.file_id.as_deref() {
@@ -972,27 +993,25 @@ pub(super) fn moves_into_deleted_go_back_conn(conn: &Connection, folder_id: &str
         params![folder_id],
     )?;
     for op in moved {
-        // Read again: the one before it may have changed where this one starts.
-        let op = conn.query_row(
-            &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
-            params![op.op_id],
-            pending_operation_from_row,
-        )?;
-        let from_a_live_folder: bool = conn.query_row(
+        // Read again: the one before it may have changed where this one starts, or taken its folder along.
+        let op = queued_conn(conn, &op.op_id)?;
+        let goes_back: bool = conn.query_row(
             &format!(
-                "SELECT ?2 IS NULL OR (EXISTS(SELECT 1 FROM files WHERE file_id = ?2)
-                                       AND ?2 NOT IN ({INSIDE} SELECT id FROM inside))"
+                "SELECT ?3 IN ({INSIDE} SELECT id FROM inside)
+                        AND (?2 IS NULL OR (EXISTS(SELECT 1 FROM files WHERE file_id = ?2)
+                                            AND ?2 NOT IN ({INSIDE} SELECT id FROM inside)))"
             ),
             params![
                 folder_id,
                 op.metadata_json
                     .as_deref()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-                    .and_then(|metadata| metadata["vacated_parent_id"].as_str().map(str::to_string))
+                    .and_then(|metadata| metadata["vacated_parent_id"].as_str().map(str::to_string)),
+                op.parent_id
             ],
             |row| row.get(0),
         )?;
-        if !from_a_live_folder {
+        if !goes_back {
             continue;
         }
         put_back_refused_rename_conn(conn, &op, false)?;
@@ -1039,4 +1058,64 @@ pub(super) fn note_own_trash_of_moved_folders_conn(conn: &Connection, folder_id:
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn move_op(op_id: &str) -> PendingOperation {
+        PendingOperation {
+            op_id: op_id.into(),
+            kind: OperationKind::MoveFile,
+            file_id: Some(format!("file-of-{op_id}")),
+            parent_id: None,
+            target_path: Some("notes.txt".into()),
+            metadata_json: Some(serde_json::json!({ "local_rename": true }).to_string()),
+            payload_path: None,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 25,
+            next_retry_at: 0,
+            last_error: None,
+            backup_source_key: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    /// A folder's trash reads only the moves in the queue, however many uploads wait in it.
+    #[test]
+    fn the_trash_of_a_folder_reads_the_moves_by_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", moves_before_trash_sql()))
+            .unwrap();
+        let steps = stmt.query_map(params!["trash"], |row| row.get::<_, String>(3)).unwrap();
+        let plan = steps.map(Result::unwrap).collect::<Vec<_>>().join("\n");
+        assert!(plan.contains("idx_operation_queue_moves_out"), "{plan}");
+        assert!(!plan.contains("SCAN this"), "{plan}");
+        assert!(!plan.contains("SCAN files") && !plan.contains("SCAN folder"), "{plan}");
+    }
+
+    /// What an older version paused for a busy database or a full account is due again at the start; a sign-in that is
+    /// needed and a refusal stay what they are.
+    #[test]
+    fn a_move_an_older_version_paused_is_due_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        for reason in ["locked", "quota", "auth", "permission"] {
+            db.enqueue_operation(&move_op(reason)).unwrap();
+            db.0.lock()
+                .unwrap()
+                .execute("UPDATE operation_queue SET paused_reason = ?1 WHERE op_id = ?1", params![reason])
+                .unwrap();
+        }
+        assert_eq!(resume_paused_renames_conn(&db.0.lock().unwrap(), 5).unwrap(), 2);
+        let due: Vec<String> = db.list_due_operations(5).unwrap().into_iter().map(|op| op.op_id).collect();
+        assert_eq!(due, ["locked", "quota"]);
+    }
 }

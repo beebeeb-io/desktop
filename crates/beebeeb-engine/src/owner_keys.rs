@@ -1213,15 +1213,32 @@ pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the w
 
 /// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
 /// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
-static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves {
-    untold: false,
-    last: None,
-});
+static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves::NONE);
 
 struct OwnerOnlyMoves {
     untold: bool,
     /// The last such move, once the person was told: those that follow it soon are the same drag, or the same work.
     last: Option<std::time::Instant>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl OwnerOnlyMoves {
+    const NONE: Self = Self { untold: false, last: None };
+
+    fn landed(&mut self, now: std::time::Instant) {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < TOLD_AGAIN_AFTER => self.last = Some(now),
+            _ => self.untold = true,
+        }
+    }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let untold = std::mem::take(&mut self.untold);
+        if untold {
+            self.last = Some(now);
+        }
+        untold
+    }
 }
 
 /// This long without such a move, the next one is told again.
@@ -1240,27 +1257,18 @@ pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
     {
         return;
     }
-    let mut moves = owner_only_moves();
-    match moves.last {
-        Some(last) if last.elapsed() < TOLD_AGAIN_AFTER => moves.last = Some(std::time::Instant::now()),
-        _ => moves.untold = true,
-    }
+    owner_only_moves().landed(std::time::Instant::now());
 }
 
 /// Whether such a move landed that nobody was told of yet; the caller tells it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn take_owner_only_move() -> bool {
-    let mut moves = owner_only_moves();
-    let untold = std::mem::take(&mut moves.untold);
-    if untold {
-        moves.last = Some(std::time::Instant::now());
-    }
-    untold
+    owner_only_moves().take(std::time::Instant::now())
 }
 
 /// The account's data left this device: the next account is told nothing of its moves.
 pub(crate) fn forget_owner_only_moves() {
-    *owner_only_moves() = OwnerOnlyMoves { untold: false, last: None };
+    *owner_only_moves() = OwnerOnlyMoves::NONE;
     moves::shared_now::forget();
 }
 
