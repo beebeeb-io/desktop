@@ -13,18 +13,23 @@
 //! kept, and where; and when they could not be kept, that nothing was changed.
 //!
 //! macOS: the previous account's synced files are the system's, so what can be left of it is changes that were never
-//! sent. "Keep them aside" copies those into the app's kept folder, and the card above says what was kept. A card of the
+//! sent. "Keep them aside" copies those into the app's kept folder, and the card above says what was kept. A file that
+//! can't be read is named first, and the person goes on without it or closes the card: nothing is lost before. A card of the
 //! same kind names the folder macOS kept files in when it took a Finder location out.
 //!
 //! The shell opens it once per refused attempt (`shell::host::poll`) and draws it over whatever the window shows
 //! (`registry::DIALOGS`); this file is its words and its card, drawn with the one dialog card (`ui::dialog`). The
 //! board has no frame for it: a UI test and a look at the headless render stand in for a frame gate.
 //!
-//! The folder appears by its name only, never its path; nothing else of the person's is shown.
+//! The folder appears by its name only, never its path, and so do files that can't be read; nothing else of the person's
+//! is shown.
 
 use rune::{Cx, El, Tx, row};
 
+use beebeeb_engine::app::UnreadableFiles;
+
 use crate::State;
+use crate::frames::signin::discard_switch::NAMES_SHOWN;
 use crate::shell::app::{Dialog, Event};
 use crate::shell::registry::{DialogFrame, FeedbackPolicy, FrameGroup};
 use crate::theme::tokens::{self, type_};
@@ -51,6 +56,9 @@ pub enum Refused {
     LeftoverFilesOfAnotherAccount,
     /// macOS: the previous account's unsent changes could not be copied when the person asked for it.
     OtherAccountsChangesNotKept,
+    /// macOS: files of the previous account that were never sent can't be read (`SyncOff::unreadable`): go on without
+    /// them, or not.
+    OtherAccountsFilesUnreadable,
     /// S14: a new install found files in the sync folder.
     FilesFoundInFolder,
     /// M11: the folder is gone and its unsent changes could not be copied, so it was not let go of.
@@ -78,7 +86,7 @@ pub enum Refused {
 
 impl Refused {
     /// Every kind, for the tests (a code where one is carried).
-    pub const ALL: [Refused; 17] = [
+    pub const ALL: [Refused; 18] = [
         Refused::FolderOfAnotherProvider,
         Refused::FolderUnreadable,
         Refused::FolderMissing,
@@ -89,6 +97,7 @@ impl Refused {
         Refused::UnsentFileOfAnotherAccount,
         Refused::LeftoverFilesOfAnotherAccount,
         Refused::OtherAccountsChangesNotKept,
+        Refused::OtherAccountsFilesUnreadable,
         Refused::FilesFoundInFolder,
         Refused::LostFolderNotKept,
         Refused::LostFolderKept {
@@ -120,6 +129,8 @@ pub struct SyncOff {
     pub kind: Refused,
     /// The name of the folder the start asked for (never its path); `None` when it is not known.
     pub folder: Option<String>,
+    /// The files of [`Refused::OtherAccountsFilesUnreadable`]; none for every other kind.
+    pub unreadable: UnreadableFiles,
 }
 
 /// What a button of the modal does.
@@ -137,6 +148,8 @@ pub enum Action {
     ChooseAnotherFolder,
     /// dc-RC-b: the previous account's files move into a dated folder beside the sync folder, then one start.
     KeepAside,
+    /// macOS: the same without the files that can't be read.
+    KeepTheRest,
     /// M11: open the folder the lost folder's unsent files are in.
     ShowKept,
     Close,
@@ -149,6 +162,7 @@ impl Action {
             Action::Quit => "Quit",
             Action::DiscardAndSwitch => "Discard and switch",
             Action::KeepAside => "Keep them aside",
+            Action::KeepTheRest => "Go on anyway",
             Action::ShowKept if cfg!(target_os = "macos") => "Show in Finder",
             Action::ShowKept => "Show in File Explorer",
             Action::MakeNewFolder => "Make a new folder",
@@ -177,6 +191,7 @@ const UNSENT: &[Action] = &[Action::TryAgain, Action::DiscardAndSwitch, Action::
 const LEFTOVER: &[Action] = &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close];
 /// A Mac: the changes are copies outside any folder of a person's, so a discard would keep the same copies.
 const LEFTOVER_ON_A_MAC: &[Action] = &[Action::KeepAside, Action::Close];
+const UNREADABLE: &[Action] = &[Action::KeepTheRest, Action::Close];
 const FOUND: &[Action] = &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close];
 const KEPT: &[Action] = &[Action::ShowKept, Action::Close];
 const LOST: &[Action] = &[
@@ -285,6 +300,7 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             ),
             LEFTOVER_ON_A_MAC,
         ),
+        Refused::OtherAccountsFilesUnreadable => unreadable_files(&off.unreadable.names, product),
         Refused::LeftoverFilesOfAnotherAccount => (
             "Files from another account are in the sync folder".to_string(),
             format!(
@@ -393,6 +409,34 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         fix,
         actions,
     }
+}
+
+/// The previous account's files that can't be read: which, that nothing was changed, and what going on costs.
+fn unreadable_files(names: &[String], product: &str) -> (String, String, String, &'static [Action]) {
+    let shown: Vec<String> = names.iter().take(NAMES_SHOWN).map(|name| format!("\u{201c}{name}\u{201d}")).collect();
+    let more = names.len().saturating_sub(shown.len());
+    let mut listed = shown.join(", ");
+    if more > 0 {
+        listed = format!("{listed} and {more} more");
+    }
+    let one = names.len() == 1;
+    let (title, lost) = if one {
+        ("1 file can\u{2019}t be read".to_string(), "The changes in that file may be lost.")
+    } else {
+        (format!("{} files can\u{2019}t be read", names.len()), "The changes in those files may be lost.")
+    };
+    (
+        title,
+        format!(
+            "The account that was signed in before on {HERE} has changes that were never sent, and {product} \
+             can\u{2019}t read: {listed}. Nothing was copied, uploaded or deleted."
+        ),
+        format!(
+            "Go on anyway: the other files are copied to a new folder in \u{201c}Changes not sent\u{201d} on {HERE}, and sync \
+             starts. {lost} Or close this and sign in to that account again."
+        ),
+        UNREADABLE,
+    )
 }
 
 /// One sentence for a count, never a zero.
@@ -523,6 +567,7 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
         attempt: 0,
         kind: Refused::Other,
         folder: None,
+        unreadable: UnreadableFiles::default(),
     };
     let off = s.shell.sync_off().unwrap_or(&unknown);
     if let Some(pending) = crate::frames::signin::discard_switch::CONFIRMATION.for_attempt(off.attempt) {
@@ -566,6 +611,12 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
             Action::KeepAside => banner::pressable(button, |s: &mut State, _: &mut Tx| {
                 let actions = s.shell.actions.clone();
                 if let Err(error) = actions.keep_aside_and_switch() {
+                    tracing::warn!(?error, "keep aside was not asked");
+                }
+                crate::shell::host::dispatch(s, Event::Escape);
+            }),
+            Action::KeepTheRest => banner::pressable(button, |s: &mut State, _: &mut Tx| {
+                if let Err(error) = s.shell.actions.clone().keep_the_rest_and_switch() {
                     tracing::warn!(?error, "keep aside was not asked");
                 }
                 crate::shell::host::dispatch(s, Event::Escape);
