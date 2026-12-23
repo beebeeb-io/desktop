@@ -15,8 +15,10 @@
 //!    folder is removed and nothing else was touched.
 //! 3. It starts itself once more in a session of its own (the finisher), answers [`Accepted`], and the app quits.
 //! 4. The finisher waits for that, swaps the two apps in one step and starts the new one with `--updated-from`
-//!    ([`finish`]). The old copy goes only once the new one runs; if it does not, the old one is swapped back and
-//!    started with `--update-refused`.
+//!    ([`finish`]). A copy the person opened in the meantime counts as that start. The old copy goes only once the new
+//!    one runs; if it does not, what still runs of it is ended, and the old one is swapped back and started with
+//!    `--update-refused`. When it cannot be swapped back, or the system does not say whether the new one runs, the old
+//!    one is started from the folder beside the app, which then stays until the installed app's next update.
 //!
 //! Why a finisher: measured on macOS 26.6.2 (board/evidence/drive-mac-093/service-proof.md in the workspace), an app's
 //! service gets SIGTERM about a second after the app has gone and is killed 5 s after that, open transaction or not.
@@ -29,9 +31,9 @@ mod mac;
 pub mod stage;
 mod sys;
 
+pub use beebeeb_updater::MacRefusal;
 #[cfg(target_os = "macos")]
 pub use mac::{client, serve};
-pub use beebeeb_updater::MacRefusal;
 
 use std::fs::File;
 use std::path::Path;

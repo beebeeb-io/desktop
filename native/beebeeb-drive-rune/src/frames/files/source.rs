@@ -249,6 +249,8 @@ pub enum Change {
     Made { item: Box<DriveItem> },
     /// An accepted action did not work after all.
     Failed(Action, ActionError),
+    /// The start of a file in another app worked.
+    Opened,
     /// A change of what this PC holds (`KeepOffline`, `RemoveOffline`, `FreeUpSpace`) was tried: per item asked,
     /// what the engine says of it now and whether the change was made. Never inferred from the action.
     Local { action: Action, items: Vec<LocalOutcome> },

@@ -108,6 +108,10 @@ pub enum Press {
     /// A step of the press failed and nothing was installed: "Try again" runs the press again (the words in the
     /// caption's place say what failed).
     Retry,
+    /// A Mac refused the update for a reason another press cannot cure (the words say which): "Open download page"
+    /// opens the site's page in the browser. Check now starts afresh.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    DownloadPage,
     /// The press is being worked on (downloading, checking the signature, handing off), or no press can install now
     /// (a stop of sync that was not confirmed: the words say to restart Beebeeb): the button waits.
     Wait,
@@ -118,6 +122,7 @@ impl Press {
     pub fn label(self) -> &'static str {
         match self {
             Self::Retry => "Try again",
+            Self::DownloadPage => "Open download page",
             Self::Restart | Self::Wait => "Restart to update",
         }
     }
@@ -213,6 +218,8 @@ pub enum UpdateCheck {
     Checking,
     /// The update's press is being worked on: the step it is at, in the row's words. Check now waits.
     Working(String),
+    /// Why an update was not installed, in fixed words. It stands until the next check or press.
+    Said(String),
     /// The last check did not get an answer.
     Failed,
 }
@@ -222,7 +229,7 @@ impl UpdateCheck {
     /// (`src/macSettingsModel.ts`, `updateRow`), which the board's rule cites.
     pub fn says(&self) -> &str {
         match self {
-            Self::Checked(words) | Self::Working(words) => words,
+            Self::Checked(words) | Self::Working(words) | Self::Said(words) => words,
             Self::Checking => "Checking…",
             Self::Failed => "Couldn’t check for updates. Try again in a moment.",
         }
@@ -377,6 +384,8 @@ pub struct Pumped {
     /// "Restart to update" started the verified installer: the app quits now (the installer waits for that, puts
     /// the new version in place and starts it).
     pub restart: bool,
+    /// A Mac, with `restart`: until when a quit still installs the update. After it the app stays as it is.
+    pub restart_by: Option<std::time::Instant>,
     /// The installer did not start after the hand-off stopped a running sync: the shell starts sync again, so no
     /// "sync is off" is left behind by an update that did not happen.
     pub start_sync: bool,
@@ -455,8 +464,13 @@ pub trait SettingsSource {
     fn update_refused_before_asking(&mut self) -> bool {
         false
     }
-    /// Engine: the window did not quit for the update (`Pumped::restart`): it has unsaved changes to ask about.
-    fn update_held_back(&mut self) {}
+    /// Engine: the window did not quit for the update (`Pumped::restart`). `unsaved`: it has unsaved changes to ask
+    /// about.
+    fn update_held_back(&mut self, _unsaved: bool) {}
+    /// Engine: a press of "Restart to update" is being worked on.
+    fn update_under_way(&self) -> bool {
+        false
+    }
     /// Engine: the account's notifications, newest first, grouped by day ("Today",
     /// "Yesterday", "3 Nov"). Empty: nothing to show.
     fn recent_alerts(&self) -> Vec<(String, Vec<RecentAlert>)>;
@@ -552,6 +566,13 @@ impl BoardSettings {
     #[cfg(test)]
     pub fn with_check_failed(mut self) -> Self {
         self.about.check = UpdateCheck::Failed;
+        self
+    }
+
+    /// An update was refused, and no newer version is known (yet).
+    #[cfg(test)]
+    pub fn with_update_refused(mut self, words: &str) -> Self {
+        self.about.check = UpdateCheck::Said(words.into());
         self
     }
 

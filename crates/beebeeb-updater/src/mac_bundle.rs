@@ -40,11 +40,16 @@ pub enum MacRefusal {
     Translocated,
     DiskImage,
     SwapFailed,
+    /// The disk is full.
+    NoSpace,
+    /// The old version could not be put back in its place, or nobody knows whether the new one runs: the old one is
+    /// started from beside the app.
+    Stuck,
     ServiceUnavailable,
 }
 
 impl MacRefusal {
-    pub const ALL: [MacRefusal; 11] = [
+    pub const ALL: [MacRefusal; 13] = [
         Self::BadArchive,
         Self::BadSignature,
         Self::WrongTeam,
@@ -55,6 +60,8 @@ impl MacRefusal {
         Self::Translocated,
         Self::DiskImage,
         Self::SwapFailed,
+        Self::NoSpace,
+        Self::Stuck,
         Self::ServiceUnavailable,
     ];
 
@@ -71,6 +78,8 @@ impl MacRefusal {
             Self::Translocated => "translocated",
             Self::DiskImage => "disk_image",
             Self::SwapFailed => "swap_failed",
+            Self::NoSpace => "no_space",
+            Self::Stuck => "stuck",
             Self::ServiceUnavailable => "service_unavailable",
         }
     }

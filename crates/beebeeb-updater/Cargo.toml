@@ -36,9 +36,9 @@ tempfile = "3"
 ed25519-dalek = "2"
 # The local TLS server of `net_tests` (feature `net`): a pure-Rust server (rustls), so it runs the same on Linux, macOS
 # and Windows, with a test root and a server certificate made inside the test, never committed. The CLIENT under
-# test keeps the OS TLS stack (Schannel on Windows).
+# test keeps the OS TLS stack (Schannel on Windows; Secure Transport on a Mac, which speaks TLS 1.2 at most).
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [features]
 # The HTTPS client for the shell (`net::HttpsClient`). Off by default so the rules are tested without a TLS stack.

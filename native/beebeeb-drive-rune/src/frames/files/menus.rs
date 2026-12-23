@@ -66,7 +66,11 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
         entries.push(Entry::item("versions", "Version history\u{2026}"));
     }
     entries.push(Entry::Sep);
-    entries.push(Entry::danger("trash", "Move to Trash", "Delete"));
+    entries.push(Entry::danger(
+        "trash",
+        "Move to Trash",
+        crate::frames::files::key_label("Delete"),
+    ));
     // An Office file the viewer shows: "Open (Beebeeb)" and "Open With ›" (DW-1562).
     super::open_with_menu::add_to(s, &mut entries);
     entries

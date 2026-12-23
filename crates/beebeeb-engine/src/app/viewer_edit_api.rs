@@ -194,6 +194,12 @@ impl ViewerSavesStore {
             .unwrap_or_default()
     }
 
+    /// Every save this app queued, of any opening.
+    fn all_ops(&self) -> std::collections::HashSet<String> {
+        let all = self.2.lock();
+        all.map(|all| all.values().flat_map(|(_, ops)| ops.iter().cloned()).collect()).unwrap_or_default()
+    }
+
     /// The ops of the opening `epoch` queued before `op_id`.
     fn ops_before(&self, file_id: &str, epoch: u64, op_id: &str) -> Vec<String> {
         let mut ops = self.ops_of(file_id, epoch);
@@ -211,6 +217,15 @@ impl ViewerSavesStore {
         ops.extend(self.ops_of(file_id, to));
         if let Ok(mut all) = self.2.lock() {
             all.insert(to, (file_id.to_string(), ops));
+        }
+    }
+
+    /// The opening `epoch` of `file_id` holds nothing any more of the saves it queued.
+    fn forget_ops(&self, file_id: &str, epoch: u64) {
+        if let Ok(mut all) = self.2.lock()
+            && all.get(&epoch).is_some_and(|(file, _)| file == file_id)
+        {
+            all.remove(&epoch);
         }
     }
 
@@ -433,7 +448,7 @@ pub enum EditRefused {
 }
 
 /// What a save came to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveEnd {
     /// Stored and sent: the file's new version.
     Saved { version: i64 },
@@ -444,8 +459,9 @@ pub enum SaveEnd {
     /// background; the answer does not wait for the server. Its landing (or its refusal as stale) is told by the
     /// version the file is at, as an offline save's is. `base`: as for [`Self::Queued`].
     Uploading { base: i64 },
-    /// The file is already past the version the edit began from; nothing was written.
-    Conflict { theirs: i64 },
+    /// The file is already past the version the edit began from. `refused`: the save the server refused, which stays
+    /// stored on this PC until the person's answer or Sync history settles it. `None`: nothing was written.
+    Conflict { theirs: i64, refused: Option<String> },
 }
 
 #[path = "viewer_edit_held.rs"]
@@ -575,21 +591,34 @@ impl<C: CredentialStores> Engine<C> {
         self.acct.viewer_saves.carry_ops(file_id, earlier, opening);
     }
 
-    /// Keep theirs: the person drops the edit of the opening `opening`, so the saves it queued that the server refused
-    /// (the file moved on) leave the queue, with their staged copies. Nothing else of the queue is touched
-    /// (`state_db/superseded.rs`). A worker's: it may wait for the engine's writes. `Err`: nothing was dropped.
+    /// The queue ids of the saves made in this app's own editors since it started: they are queued as a save from Finder
+    /// is, and this tells them apart.
+    pub fn viewer_own_saves(&self) -> std::collections::HashSet<String> {
+        self.acct.viewer_saves.all_ops()
+    }
+
+    /// The person drops the edit of the opening `opening`: the saves they were asked about (`refused`, the ids
+    /// [`SaveEnd::Conflict`] and [`Self::viewer_waiting_save`] gave) leave the queue, with their staged copies, as far
+    /// as the file moved on past them. Only those: any other save the opening queued stays where it is, and nothing
+    /// else of the queue is touched (`state_db/superseded.rs`). A worker's: it may wait for the engine's writes.
+    /// `Err`: nothing was dropped.
     pub fn viewer_discard_saves(
         &self,
         session: SessionGeneration,
         file_id: &str,
         opening: u64,
+        refused: &[String],
     ) -> Result<(), EditRefused> {
+        if refused.is_empty() {
+            return Ok(());
+        }
         // It writes, and waits for the engine's own writes as a save does.
         let state = self.local_state_for_save().map_err(|_| EditRefused::Unavailable)?;
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
-        let ops = self.acct.viewer_saves.ops_of(file_id, opening);
+        let mut ops = self.acct.viewer_saves.ops_of(file_id, opening);
+        ops.retain(|op| refused.contains(op));
         state
             .with(|db| {
                 let dropped = crate::state_db::Superseded { file_id, op_ids: &ops };
@@ -600,6 +629,27 @@ impl<C: CredentialStores> Engine<C> {
             })
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)
+    }
+
+    /// The latest save the opening `opening` queued (or carries on), while it is still in the queue: the one a newer
+    /// version of the file is a question about. `None`: it landed, or there is none.
+    pub fn viewer_waiting_save(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<String> {
+        let state = self.local_state().ok().filter(|state| state.session() == session)?;
+        let latest = self.acct.viewer_saves.ops_of(file_id, opening).pop()?;
+        let queued = state.with(|db| db.get_operation(&latest)).ok()?.ok()?;
+        queued.map(|_| latest)
+    }
+
+    /// Keep theirs: the window of the opening `opening` shows the other version now and holds nothing of the saves the
+    /// opening queued before. One that still waits is no longer its own to replace: it stays for Sync history, and a
+    /// later save of the opening is made on the version now shown.
+    pub fn viewer_opening_starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
+        let saves = &self.acct.viewer_saves;
+        saves.forget_ops(file_id, opening);
+        with_saves(saves, file_id, session, opening, |saves| {
+            saves.queued.clear();
+            saves.latest = None;
+        });
     }
 
     /// The upload of a save that waits in the queue goes on now: sync runs and the link monitor has no failure since
@@ -718,6 +768,7 @@ impl<C: CredentialStores> Engine<C> {
         if contract.current_version != base {
             return Ok(SaveEnd::Conflict {
                 theirs: contract.current_version,
+                refused: None,
             });
         }
         let path = row.path.trim_matches('/').to_string();
@@ -852,7 +903,10 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Conflict { theirs })) => {
                     // The refused save stays parked with its copy until the answer (or Sync history) settles it.
                     forget();
-                    return Ok(SaveEnd::Conflict { theirs });
+                    return Ok(SaveEnd::Conflict {
+                        theirs,
+                        refused: Some(queued.op_id.clone()),
+                    });
                 }
                 Ok(Ok(Fate::Failed)) => {
                     forget();

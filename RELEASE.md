@@ -13,7 +13,7 @@ app (`native/beebeeb-drive-rune` on the engine `crates/beebeeb-engine`), Windows
 1. Validates the version and channel: plain semver, 0.9.0 or later. A 0.8.x version is refused.
 2. Refuses while `RELEASE_BLOCKERS.md` lists an item that binds Windows.
 3. Checks the authored release notes (job `validate-release-notes`): `RELEASE_NOTES.md` must name the version and
-   carry the "macOS: not in this release" line (`scripts/release-channel-checks.mjs … --no-macos`). Authored notes
+   carry the macOS install line (`scripts/release-channel-checks.mjs`): one set of notes for Windows and macOS. Authored notes
    are mandatory; an auto-generated changelog is never enough. The notes also end with the hidden
    `<!-- changelog ... -->` block the website changelog is built from (`docs/RELEASING.md` → "Changelog step").
 4. Verifies the release branch point (the reviewed head of `main` or a `release/*` branch; a `release/*` branch

@@ -254,6 +254,8 @@ pub fn run() {
         launch.updated_from.as_deref(),
         launch.update_refused.as_deref(),
     );
+    #[cfg(target_os = "macos")]
+    macos_menu::name_process(identity.product_name());
     // Made here only so a refusal below can show the start-refusal box; nothing is started with it yet.
     let platform = platform::current();
     // The server of this run, before anything else exists: a `--api-base` the app may not talk to ends the start
@@ -573,9 +575,13 @@ pub fn run() {
             let handle = main.clone();
             main.update(move |_, _| macos_quit::install(handle));
         }
-        main.update(|s, _| {
+        let update_refused = launch.update_refused.is_some();
+        main.update(move |s, _| {
             s.shell.start_tray();
             s.shell.start_sync();
+            if update_refused {
+                host::show_refused_update(s);
+            }
         });
         // From here a later launch's request reaches the window thread.
         *control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());

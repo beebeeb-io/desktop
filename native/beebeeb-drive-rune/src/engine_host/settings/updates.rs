@@ -111,7 +111,12 @@ pub const STOPPED_DOWNLOAD: &str = "The download stopped before it was complete.
 /// resume, so these words are a download's alone).
 pub const NOT_SENT: &str = "The release server did not send the update. Nothing was installed. Try again in a moment.";
 pub const OFFER_CHANGED: &str = "The version on offer changed. Nothing was installed.";
-pub const NO_DISK: &str = concat!("The update could not be saved on ", beebeeb_engine::device_word!(), ". Nothing was installed.");
+/// Any write of the download that failed; a full disk is the usual one.
+pub const NO_DISK: &str = concat!(
+    "The update could not be saved on ",
+    beebeeb_engine::device_word!(),
+    ". Check that there is enough free space, then try again. Nothing was installed."
+);
 /// The hand-off's stop was not confirmed. On Windows this is also a stop whose task ended while File Explorer's
 /// connection did not let go (the engine says `Unconfirmed` for both): so these words never say that sync runs, nor
 /// that it stopped, only what is known. A new start of sync needs a restart of Beebeeb in both cases.
@@ -130,6 +135,20 @@ pub const RESTARTING: &str = "Restarting to update…";
 pub const UNSAVED: &str = "A document has unsaved changes. Save or close it, then press Try again.";
 /// The quit for an update was held back by the unsaved-changes question. The installer waits only so long.
 pub const HELD_BACK: &str = "The update waits for your unsaved changes. If it does not install, save them, restart Beebeeb and choose Restart to update.";
+/// [`HELD_BACK`] on a Mac, until the install service has given up and the press is offered again.
+pub const HELD_BACK_MAC: &str = "The update waits for your unsaved changes. If it does not install, you can try again in a few minutes.";
+/// A Mac: the install service gave up on that wait.
+pub const HELD_TOO_LONG: &str = "The update did not install because a document had unsaved changes. Press Try again.";
+/// A Mac: how long after the install service took the update a quit still counts for it. Well inside the service's own
+/// wait, so that the app has really quit by then.
+pub(crate) const QUIT_WITHIN: Duration = Duration::from_secs(90);
+/// A Mac: from when the service takes an update again: its wait is over and its files are cleared.
+const SERVICE_FREE_AFTER: Duration = Duration::from_secs(130);
+#[cfg(target_os = "macos")]
+const _: () = {
+    let bound = beebeeb_update_install::finish::QUIT_BOUND.as_secs();
+    assert!(QUIT_WITHIN.as_secs() + 30 <= bound && bound + 10 <= SERVICE_FREE_AFTER.as_secs());
+};
 /// [`HANDING_OFF`] on a Mac, where no installer starts: the install service takes the file.
 pub const HANDING_OFF_MAC: &str = "Signature checked. Stopping sync, then installing…";
 /// The press's hand-off did not run: Beebeeb was locked, or the session changed (a sign-out, another sign-in) since
@@ -339,6 +358,8 @@ pub(crate) struct UpdatesPart {
     quit_asked: bool,
     /// That quit was held back ([`UpdatesPart::held_back`]).
     held_back: bool,
+    /// A Mac: when the install service has given up on that quit.
+    gives_up_at: Option<Instant>,
     /// This part serves a Mac.
     mac: bool,
     /// This start is the one after an installed update (`--updated-from`): the row says so.
@@ -377,19 +398,16 @@ fn busy(state: &State) -> bool {
 }
 
 /// Fixed words for the updater's log (no path, no URL, no server words: only a status number).
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_TEST: &str = "updater: no updater: test build";
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_NOT_RELEASE: &str = "updater: no updater: not a release build";
 
 /// The line for a build that has no updater (a test build, or a build that is not a release).
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) fn no_updater_words() -> &'static str {
     if cfg!(test) { LOG_NO_UPDATER_TEST } else { LOG_NO_UPDATER_NOT_RELEASE }
 }
 
 /// Where the channel a start used came from.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> &'static str {
     match config {
@@ -406,7 +424,7 @@ pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<Relea
 }
 
 /// The start line of a build with an updater, or of one that has none (`NotARelease`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn setup_words(setup: &ReleaseSetup, version: Option<&str>, channel: Channel, origin: &str) -> String {
     match setup {
         ReleaseSetup::NotARelease => no_updater_words().to_string(),
@@ -474,10 +492,10 @@ pub(crate) fn end_words(event: &Event, state: &State) -> Option<String> {
     }
 }
 
-/// An open document holds edits no save has landed: an editor's own word, or the window's.
+/// An open document holds edits no save has landed and nobody agreed to drop.
 #[cfg(all(any(windows, target_os = "macos"), not(test)))]
 fn unsaved_now() -> bool {
-    crate::engine_host::office_host::unsaved_count() > 0 || crate::frames::viewers::unsaved_guard::window_holds()
+    crate::frames::viewers::unsaved_guard::update_loses_edits()
 }
 
 #[path = "updates_worker.rs"]
@@ -556,11 +574,26 @@ impl UpdatesPart {
         {
             use beebeeb_updater::host::{BUILD_MARK, BUILD_NOT_BEFORE};
             std::hint::black_box(BUILD_MARK);
-            let (channel, from) = channels(config, None);
+            let built = built_channel();
+            if let Ok(path) = DesktopConfig::path_for(identity)
+                && !seed_mac_first_run(&path, built)
+            {
+                log("settings: the release channel of a fresh install was not written down");
+            }
+            let followed = config.cloned().map(|mut config| {
+                let chosen = config.release_channel != ReleaseChannel::Stable;
+                let origin = channel_origin(Some(&config), built.filter(|_| !chosen));
+                follow_build(&mut config, built);
+                (config, origin)
+            });
+            let (channel, from) = channels(followed.as_ref().map(|(config, _)| config), None);
+            let origin = followed.as_ref().map_or_else(|| channel_origin(None, built), |(_, origin)| *origin);
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "macos"));
             let started = updates_mac::take_started_after();
-            match mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder) {
+            let setup = mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder);
+            log(setup_words(&setup, option_env!("BEEBEEB_RELEASE_VERSION"), channel, origin));
+            match setup {
                 ReleaseSetup::NotARelease => None,
                 ReleaseSetup::Broken => {
                     log("settings: this release build could not set its updater up");
@@ -577,10 +610,7 @@ impl UpdatesPart {
                         updates_mac::refusal_now(
                             &asked,
                             updates_mac::place_refusal,
-                            || {
-                                crate::engine_host::office_host::unsaved_count()
-                                    + usize::from(crate::frames::viewers::unsaved_guard::window_holds())
-                            },
+                            || usize::from(unsaved_now()),
                         )
                     });
                     presence.guard_unsaved(unsaved_now);
@@ -692,6 +722,7 @@ impl UpdatesPart {
             presence: Presence::closed(),
             quit_asked: false,
             held_back: false,
+            gives_up_at: None,
             mac: false,
             updated: false,
         }
@@ -755,7 +786,7 @@ impl UpdatesPart {
     }
 
     /// The press's order is out: its version.
-    fn updating(&self) -> Option<Version> {
+    pub(crate) fn updating(&self) -> Option<Version> {
         match self.asked {
             Some(Asked {
                 kind: Kind::Update(version),
@@ -787,7 +818,7 @@ impl UpdatesPart {
     /// nothing here sends). The press is taken in the session of now ([`Presence::press`]): the hand-off runs only in
     /// that one, with its lock open.
     pub(crate) fn restart_to_update(&mut self) {
-        if self.press() == Press::Wait {
+        if matches!(self.press(), Press::Wait | Press::DownloadPage) {
             return;
         }
         let Some(version) = self.upgrade().map(|offer| offer.version).or_else(|| self.retry()) else {
@@ -824,7 +855,7 @@ impl UpdatesPart {
     /// Writes the channel to this PC's settings file on a worker; the menu shows it, and the new channel is checked,
     /// only once the file took it. A refusal keeps the old channel and says so. Not while the press's order runs.
     pub(crate) fn set_channel(&mut self, channel: Channel) {
-        if self.updating().is_some() {
+        if self.updating().is_some() || self.gives_up_at.is_some() {
             self.toast_next = Some(UPDATE_UNDER_WAY);
             return;
         }
@@ -836,15 +867,13 @@ impl UpdatesPart {
             return;
         }
         let (identity, saves) = (self.identity, self.saves.clone());
+        let from = self.mac.then(|| release_channel(self.from));
         let started = std::thread::Builder::new()
             .name("settings-channel".into())
             .spawn(move || {
                 let saved = std::panic::catch_unwind(|| {
                     DesktopConfig::update_for(identity, |config| {
-                        let wanted = release_channel(channel);
-                        let changed = config.release_channel != wanted;
-                        config.release_channel = wanted;
-                        (changed, ())
+                        (choose_channel(config, release_channel(channel), from), ())
                     })
                     .is_ok()
                 })
@@ -859,9 +888,11 @@ impl UpdatesPart {
         }
     }
 
-    /// The window did not quit for the started installer: the rows say the update waits.
-    pub(crate) fn held_back(&mut self) {
-        self.held_back = true;
+    /// The window did not quit for the started installer: with something `unsaved`, the rows say the update waits. A
+    /// Mac's service gives up after a while, and the press is offered again then.
+    pub(crate) fn held_back(&mut self, unsaved: bool) {
+        self.held_back = unsaved;
+        self.gives_up_at = self.mac.then(|| self.presence.accepted_at() + SERVICE_FREE_AFTER);
     }
 
     /// Take what the worker and the channel's writer answered; and, from the hand-off, the quit (the installer
@@ -882,6 +913,10 @@ impl UpdatesPart {
                 log("settings: the release channel was not saved");
                 toast = toast.or(Some(CHANNEL_NOT_SAVED));
             }
+        }
+        if self.gives_up_at.is_some_and(|at| Instant::now() >= at) {
+            self.gives_up_at = None;
+            self.send(Work::Event(Event::AppStayed));
         }
         let mut ended = false;
         let mut restarting = false;
@@ -923,12 +958,20 @@ impl UpdatesPart {
         let working = matches!(self.mode, Mode::Live(_)) && self.last.as_ref().is_none_or(|report| busy(&report.state));
         let restart = restarting && !self.quit_asked;
         self.quit_asked |= restart;
+        // The machine left `Restarting` ([`Event::AppStayed`]): the next press may quit the app again.
+        if self.quit_asked && matches!(self.last, Some(Report { state: State::Failed { .. }, .. })) {
+            self.quit_asked = false;
+            if std::mem::take(&mut self.held_back) {
+                self.presence.say(HELD_TOO_LONG);
+            }
+        }
         let start_sync = self.sync_back.take();
         Pumped {
             changed: changed || restart || start_sync,
             toast,
-            busy: self.asked.is_some() || self.saving.is_some() || working,
+            busy: self.asked.is_some() || self.saving.is_some() || self.gives_up_at.is_some() || working,
             restart,
+            restart_by: (restart && self.mac).then(|| self.presence.accepted_at() + QUIT_WITHIN),
             start_sync,
         }
     }
@@ -989,13 +1032,14 @@ impl UpdatesPart {
 
     /// What the update's button does now: wait while an order or a channel is out, while the machine works, and after
     /// a stop of sync that was not confirmed in this process (no press can install until Beebeeb restarts); "Try
-    /// again" after a step of the press failed; otherwise the one press.
+    /// again" after a step of the press failed, or the download page where trying again cannot help; otherwise the one
+    /// press.
     fn press(&self) -> Press {
         if self.asked.is_some() || self.saving.is_some() || self.sync_unconfirmed || !self.presence.lock_open() {
             return Press::Wait;
         }
-        if self.presence.said().is_some() {
-            return Press::Retry;
+        if let Some(words) = self.presence.said() {
+            return if page_only(words) { Press::DownloadPage } else { Press::Retry };
         }
         match self.shown() {
             // A verified file at rest: the press's hand-off waited for the person (the session changed or locked).
@@ -1069,7 +1113,7 @@ impl UpdatesPart {
             Mode::Live(_) => {}
         }
         if self.held_back {
-            return UpdateCheck::Checked(HELD_BACK.into());
+            return UpdateCheck::Checked(if self.mac { HELD_BACK_MAC } else { HELD_BACK }.into());
         }
         // The press's order says its step, never "Checking…" for the whole of it.
         if self.updating().is_some() {
@@ -1077,7 +1121,7 @@ impl UpdatesPart {
         }
         // Why a Mac did not install, also before the launch check after a refused update has answered.
         if let Some(words) = self.presence.said() {
-            return UpdateCheck::Checked(words.into());
+            return UpdateCheck::Said(words.into());
         }
         if self.asked.is_some() || self.saving.is_some() {
             return UpdateCheck::Checking;
@@ -1126,6 +1170,19 @@ impl UpdatesPart {
             } => checked(NOT_SENT.into()),
             State::Failed { failure, .. } => failed(*failure, report.freshness),
         }
+    }
+}
+
+/// A Mac's refusal that no further press can cure (`updates_mac`).
+fn page_only(words: &str) -> bool {
+    #[cfg(any(target_os = "macos", test))]
+    {
+        updates_mac::only_the_page_helps(words)
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    {
+        let _ = words;
+        false
     }
 }
 
@@ -1199,14 +1256,15 @@ pub(crate) fn refused(refusal: Refusal) -> &'static str {
     }
 }
 
-/// The channel a new install of this build follows (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow from its
-/// `starts_on` input, stable unless it says otherwise), when it names one. Not the channel the build is published to.
-#[cfg(all(windows, not(test)))]
+/// The channel a new install of this build follows (`BEEBEEB_RELEASE_CHANNEL`), when it names one. On Windows the release
+/// workflow sets it from its `starts_on` input, stable unless it says otherwise: not the channel the build is published
+/// to. The Mac script uses its one channel for both.
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 fn built_channel() -> Option<ReleaseChannel> {
     parse_built(option_env!("BEEBEEB_RELEASE_CHANNEL"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn parse_built(word: Option<&str>) -> Option<ReleaseChannel> {
     match word?.trim() {
         "stable" => Some(ReleaseChannel::Stable),
@@ -1258,6 +1316,40 @@ pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChanne
         (true, ())
     })
     .is_ok()
+}
+
+/// The first start of a Mac install: it follows the channel its build was cut on, and that is written down as the
+/// installed channel. 0.9.2 kept a choice without one, so an alpha or beta in the file is the person's and stays.
+/// Stable there is also what a file nobody chose in says, and is taken for that. `true` when `config` changed.
+#[cfg(any(target_os = "macos", test))]
+fn follow_build(config: &mut DesktopConfig, built: Option<ReleaseChannel>) -> bool {
+    let Some(built) = built.filter(|_| config.installed_release_channel.is_none()) else {
+        return false;
+    };
+    if config.release_channel == ReleaseChannel::Stable {
+        config.release_channel = built;
+    }
+    config.installed_release_channel = Some(built);
+    true
+}
+
+/// [`follow_build`] on the settings file. `false`: the file did not take it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seed_mac_first_run(path: &std::path::Path, built: Option<ReleaseChannel>) -> bool {
+    built.is_none() || DesktopConfig::update_at(path, |config| (follow_build(config, built), ())).is_ok()
+}
+
+/// The person's choice of a channel. A Mac hands in the channel its build came from: written down with the choice when
+/// the first start could not, so the next start does not take the choice for a fresh install's. `true` when `config`
+/// changed.
+fn choose_channel(config: &mut DesktopConfig, wanted: ReleaseChannel, from: Option<ReleaseChannel>) -> bool {
+    let unrecorded = from.is_some() && config.installed_release_channel.is_none();
+    if unrecorded {
+        config.installed_release_channel = from;
+    }
+    let changed = config.release_channel != wanted;
+    config.release_channel = wanted;
+    changed || unrecorded
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1418,6 +1510,12 @@ impl UpdatesPart {
     /// Sends any single event to the worker, as an order the window waits on (never the press's chain).
     pub(crate) fn send_for_test(&mut self, event: Event) {
         self.send(Work::Event(event));
+    }
+
+    /// The install service's wait is over now.
+    pub(crate) fn service_gave_up_for_test(&mut self) {
+        assert!(self.gives_up_at.is_some_and(|at| at > Instant::now()), "it still waits");
+        self.gives_up_at = Some(Instant::now());
     }
 
     pub(crate) fn state_for_test(&self) -> Option<&State> {

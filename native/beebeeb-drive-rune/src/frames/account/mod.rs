@@ -514,7 +514,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     if let Some((all, answer)) = answered {
         s.account.signing_out.waiting = None;
-        security_overview::settle_sign_out(s, all, answer);
+        sign_out::settle_late(s, all, answer);
         return true;
     }
     if let Some(frame) = named {
@@ -750,6 +750,7 @@ pub fn go(s: &mut State, frame: &'static str) {
     form::arrive(&mut s.account);
     app_lock::arrive(&mut s.account);
     security_overview::arrive(&mut s.account);
+    sign_out::read_kept(s);
     if plan::arrive(&mut s.account) {
         // Nothing can say what the plan is: the website can.
         s.settings.ask(settings::Intent::Web(plan::PLAN_PAGE));
@@ -771,6 +772,7 @@ pub(super) fn act(f: fn(&mut AccountUi) -> Option<&'static str>) -> impl Fn(&mut
 pub(super) fn ask(s: &mut State, dialog: Dialog) {
     s.account.dialog = Some(dialog);
     form::arrive(&mut s.account);
+    sign_out::read_kept(s);
 }
 
 /// Ask to sign out the device `id` (DW-A56).

@@ -115,7 +115,7 @@ tested in `tests/releaseChannelChecks.test.ts`):
 
   (`MACOS_NOT_IN_RELEASE_LINE` in `scripts/release-channel-checks.mjs`.) The 0.8.x `release.yml`
   workflow detects the binding `[macOS]` items automatically and passes `--no-macos` to the
-  validator; `release-native-windows.yml` always passes it (a native release is Windows only).
+  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS).
   `scripts/test-release-blockers-check.sh` and `scripts/tests/releaseChannelChecks.test.ts`
   cover both branches. In both modes a sentence about updating or automatic delivery must name Windows and
   not macOS (LD-0077); only the macOS line and the not-in-this-release line are exempt.
@@ -447,7 +447,7 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 `docs/superpowers/specs/2026-11-11-native-installer-updater.md`. **Status: the workflow has never run.**
 
 - Same inputs (`version`, `channel`, `publish_existing`) and one more, `starts_on`; a version below 0.9.0 is refused. Same gates: authored
-  `RELEASE_NOTES.md` (validated with `--no-macos`: a native release is Windows only), `RELEASE_BLOCKERS.md`, the
+  `RELEASE_NOTES.md` (with the macOS install line: one set of notes for Windows and macOS), `RELEASE_BLOCKERS.md`, the
   branch-point check, the Authenticode gate (1 installer, no MSI), the updater-signature key guard.
 - `channel` is where the build is **published**; `starts_on` (default `stable`) is the channel a **new install** of it
   follows. They differ on purpose: the same installer goes to alpha first and to stable later, and whoever downloads

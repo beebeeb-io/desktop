@@ -67,6 +67,29 @@ fn go(rt: &mut Runtime<State>, section: Section) {
     settle(rt);
 }
 
+/// A start after a refused update opens where the reason is said; behind a lock, once that opens.
+#[test]
+fn a_start_after_a_refused_update_opens_settings_general() {
+    let general = Screen::Settings(SettingsPane::General);
+    let (_, _, mut rt) = fixture();
+    rt.update(|s, _| show_refused_update(s));
+    settle(&mut rt);
+    assert_eq!(rt.state.shell.app.screen(), general);
+
+    let (_, _, mut rt) = fixture();
+    rt.update(|s, _| {
+        dispatch(s, Event::Gate(GateState::Locked));
+        show_refused_update(s);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.shell.app.screen(), Screen::Gate(GateState::Locked));
+    rt.update(|s, _| {
+        dispatch(s, Event::Gate(GateState::Ready));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.shell.app.screen(), general);
+}
+
 #[test]
 fn files_is_the_registered_frame_and_draws_dw_0401() {
     let (_, _, rt) = fixture();

@@ -1349,7 +1349,115 @@ fn a_text_save_still_in_flight_keeps_the_quit_question_waiting() {
     edit_and_type(&mut rt);
     assert!(ask(&mut rt.state, Then::Quit));
     calls.borrow_mut().push("saving".into());
+    assert_eq!(save_state(&rt.state), Some(false), "another change of the file is not the text's save");
+    let editor = rt.state.viewer.ui.as_mut().and_then(|ui| ui.editor.as_mut()).expect("the editor");
+    editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
     assert_eq!(save_state(&rt.state), None);
+}
+
+/// An edit with "Discard and continue" answered for an update.
+fn discarded_for_an_update() -> (Runtime<State>, Calls) {
+    use super::unsaved_guard::{ask, Then};
+    let (mut rt, calls) = note(false, false);
+    edit_and_type(&mut rt);
+    assert!(ask(&mut rt.state, Then::Update));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "btn-2").label.as_deref(), Some("Discard and continue, destructive"));
+    // As the button does, without the poll after it: the fixture's Settings have no press to keep the answer for.
+    let ui = rt.state.viewer.ui.as_mut().expect("the note is open");
+    ui.consent = super::unsaved_guard::Consent::of(ui);
+    rt.state.viewer.leave = None;
+    (rt, calls)
+}
+
+/// The answer drops nothing: the text is there, unsaved, until the app quits for the update, and a quit still asks.
+#[test]
+fn discard_for_an_update_keeps_the_text_until_the_app_quits_for_it() {
+    use super::unsaved_guard::{ask, end_consent, holds, holds_restart, Then};
+    let (mut rt, _) = discarded_for_an_update();
+    assert!(viewer(&rt).dirty() && holds(&rt.state), "nothing went");
+    assert!(ask(&mut rt.state, Then::Quit), "a quit during the download asks");
+    assert!(holds_restart(&mut rt.state, None), "and that question is not answered by the update");
+    rt.state.viewer.leave = None;
+    assert!(!holds_restart(&mut rt.state, None), "what was agreed to go lets the app quit");
+    end_consent(&mut rt.state);
+    assert!(viewer(&rt).dirty(), "the update failed: the text is there");
+    assert!(holds_restart(&mut rt.state, None), "a new update asks again");
+}
+
+/// Mutant: the answer counts for whatever the document holds by then.
+#[test]
+fn what_was_typed_or_saved_after_the_answer_is_asked_about() {
+    use super::unsaved_guard::holds_restart;
+    let (mut rt, _) = discarded_for_an_update();
+    let editor = rt.state.viewer.ui.as_mut().and_then(|ui| ui.editor.as_mut()).expect("the editor");
+    editor.edit.text.push('!');
+    assert!(holds_restart(&mut rt.state, None), "typed after the answer");
+
+    let (mut rt, calls) = discarded_for_an_update();
+    calls.borrow_mut().push("saving".into());
+    let editor = rt.state.viewer.ui.as_mut().and_then(|ui| ui.editor.as_mut()).expect("the editor");
+    editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
+    assert!(holds_restart(&mut rt.state, None), "a save is on its way");
+
+    let (mut rt, _) = discarded_for_an_update();
+    let ui = rt.state.viewer.ui.as_mut().expect("the note is open");
+    ui.save();
+    assert!(ui.consent.is_none(), "a save asked after it ends the answer");
+}
+
+/// A Mac's update waits only so long: then the question goes by itself, and pressing it late does nothing.
+#[test]
+fn the_question_of_a_waiting_update_goes_by_itself_and_drops_nothing() {
+    use super::unsaved_guard::{ask, holds_restart, Then};
+    use std::time::{Duration, Instant};
+    let (mut rt, _) = note(false, false);
+    edit_and_type(&mut rt);
+    assert!(holds_restart(&mut rt.state, Some(Instant::now() + Duration::from_secs(60))));
+    let then = |rt: &Runtime<State>| rt.state.viewer.leave.as_ref().map(|leave| leave.then);
+    assert_eq!(then(&rt), Some(Then::FinishUpdate));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(then(&rt), Some(Then::FinishUpdate), "it waits");
+    // A quit the person asks for takes its place, with no end to it.
+    assert!(ask(&mut rt.state, Then::Quit));
+    assert!(rt.state.viewer.leave.as_ref().is_some_and(|leave| leave.then == Then::Quit && leave.until.is_none()));
+
+    rt.state.viewer.leave = None;
+    assert!(holds_restart(&mut rt.state, Some(Instant::now())));
+    let mut tx = rune::Tx::default();
+    assert!(super::unsaved_guard::poll(&mut rt.state, &mut tx), "its time is over");
+    assert!(rt.state.viewer.leave.is_none());
+    assert!(viewer(&rt).dirty(), "nothing was dropped");
+}
+
+/// An update goes on once the upload of the save it asked for has landed, or its limit is over.
+#[test]
+fn an_update_waits_for_the_upload_of_the_save_it_asked_for() {
+    use super::unsaved_guard::{poll, Leave, Then};
+    let (mut rt, _) = note(false, false);
+    rt.update(|s, tx| {
+        let leave = Leave {
+            then: Then::Update,
+            name: "Plan.docx".into(),
+            saving: true,
+            refused: false,
+            until: None,
+            stopped: None,
+            landing: None,
+        };
+        let kind = beebeeb_office_protocol::office::EditKind::Docx;
+        let mut edit = crate::frames::office::edit::EditUi::new(kind);
+        (edit.queued, edit.uploading) = (Some(4), true);
+        s.viewer.ui.as_mut().expect("a file is open").office.edit = Some(edit);
+        s.viewer.leave = Some(leave);
+        assert!(!poll(s, tx), "still uploading");
+        let until = s.viewer.leave.as_mut().and_then(|l| l.landing.as_mut()).expect("it waits, with a limit");
+        *until = std::time::Instant::now();
+        assert!(poll(s, tx));
+        assert!(s.viewer.leave.is_none(), "the update went on");
+    });
 }
 
 /// ux-53: with the editor focused behind it, Enter on the shown question presses Save.

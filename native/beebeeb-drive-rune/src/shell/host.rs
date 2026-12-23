@@ -632,6 +632,12 @@ pub fn request(s: &mut State, intent: Intent) -> Outcome {
     request_as(s, intent, false)
 }
 
+/// This start follows an update that was not installed (`--update-refused`): Settings, General says why. While the gate
+/// is closed it waits, as every ask from outside does.
+pub(crate) fn show_refused_update(s: &mut State) {
+    dispatch(s, Event::Request(Intent::Settings(SettingsPane::General)));
+}
+
 /// [`request`] for a `beebeeb://` link (`link`): held under the wake cover the same way, but kept across a lock of the
 /// same account (`intents::after_the_cover`: a link only opens a view).
 fn request_as(s: &mut State, intent: Intent, link: bool) -> Outcome {
@@ -1373,6 +1379,8 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if registry::dialog_group_for(&s.shell.app).is_none() && crate::ui::focus::cycle(ev, tx) {
         return true;
     }
+    let delete = trash_key(ev, cfg!(target_os = "macos")).filter(|_| list_in_front(s));
+    let ev = delete.as_ref().unwrap_or(ev);
     // A dialog in front takes the keys; the frame behind it gets none.
     let keys = match registry::dialog_group_for(&s.shell.app) {
         Some(dialog) => registry::dialog_frame(dialog).and_then(|frame| frame.on_key),
@@ -1382,6 +1390,29 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some(keys) => keys(s, ev, tx),
         None => false,
     }
+}
+
+/// ⌘⌫, the Mac's Move to Trash, as the plain Delete the lists know. `None`: another key, or not a Mac. A text field never
+/// gets here with it (Rune's editor takes it, also when the field is empty), and a list's own handler leaves it to the
+/// shell (`frames::files::keys::goes_back`).
+fn trash_key(ev: &KeyEvent, mac: bool) -> Option<KeyEvent> {
+    let m = ev.mods;
+    let cmd_alone = m.cmd && !m.ctrl && !m.alt && !m.shift;
+    (mac && cmd_alone && ev.key == Key::Backspace).then(|| KeyEvent {
+        key: Key::Delete,
+        mods: rune::Mods::default(),
+    })
+}
+
+/// A list that takes Delete is what the window shows, with no dialog, name being typed, or open menu in front of it.
+/// An open file, Settings and the dialogs keep ⌘⌫ as it was pressed.
+fn list_in_front(s: &State) -> bool {
+    use registry::FrameGroup;
+    let list = matches!(
+        registry::group_for(&s.shell.app),
+        FrameGroup::Section(Section::Files | Section::Shared | Section::Photos | Section::Backups | Section::Trash)
+    );
+    list && s.shell.app.dialog().is_none() && !files_modal(s) && !crate::frames::account::switcher::is_open()
 }
 
 /// Something modal of the Files window is in front: its dialog, a name typed in a row, an open menu, a message.
@@ -1430,7 +1461,13 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
             }
         }
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
-        TrayEvent::CloseRequested => quit_now(tx),
+        // It asks as every quit does; who asked may not wait for the answer, so what is unsaved is sealed first.
+        TrayEvent::CloseRequested => {
+            seal_drafts(s);
+            if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+                quit_now(tx);
+            }
+        }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             let shell = &mut s.shell;
@@ -1514,6 +1551,10 @@ const QUIT_HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// window leaves the b running"); with no b to come back through, closing quits.
 pub fn on_close(s: &mut State, tx: &mut Tx) {
     s.shell.save_window_place();
+    // A window that hides keeps its editor: the last letters are the draft's to keep too.
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
     // Closing the window over a Mac quit's question is its Cancel: else the quit waits with nothing on screen.
     if super::macos_quit::answer(false) {
         s.viewer.leave = None;
@@ -1563,9 +1604,9 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
         ui.end_print();
     }
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
-    // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
+    // mac-256: an edited document's draft (a text's, an office document's) is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
-    flush_office_drafts();
+    seal_drafts(s);
     // An edit the person just dropped is not offered again at the next start.
     crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
     s.shell.actions.stop_for_quit();
@@ -1592,11 +1633,15 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     }
 }
 
-/// The durable steps every quit finishes, in one place for the Windows path: an edited office document's draft.
-fn flush_office_drafts() {
+/// The durable steps every quit finishes, in one place for the Windows path: what is unsaved in an open editor is sealed
+/// as its draft, on the disk when this returns.
+fn seal_drafts(s: &State) {
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("flush"));
-    crate::engine_host::office_host::on_session_end(beebeeb_engine::app::office_session_end::SessionEnding::Lock);
+    crate::engine_host::viewer::viewer_office::text_draft::seal_for_quit();
 }
 
 /// mac-256: the quit's clock. `QUIT_EVENT` is the first moment this shell saw (the b's Quit, the installer's

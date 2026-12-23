@@ -252,6 +252,8 @@ fn mac_home(board: &str) -> Option<&'static str> {
         "Alt+\u{2190}" => "\u{2318}[",
         "Alt+\u{2192}" => "\u{2318}]",
         "Alt+\u{2191}" => "\u{2318}\u{2191}",
+        // Move to Trash.
+        "Delete" => crate::frames::files::key_label("Delete"),
         _ => return None,
     })
 }

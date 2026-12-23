@@ -352,6 +352,7 @@ impl SettingsUi {
                 self.source.restart_to_update();
                 self.ask(Intent::RestartToUpdate);
             }
+            source::Press::DownloadPage => self.ask(Intent::Web("download")),
             source::Press::Wait => {}
         }
     }
@@ -764,7 +765,14 @@ pub fn sync(s: &mut State) {
 /// The update's button: with something unsaved in the window it asks first (the one unsaved-changes question), and
 /// the answer presses on.
 pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
-    use crate::frames::viewers::unsaved_guard::{Then, ask, holds};
+    use crate::frames::viewers::unsaved_guard::{Then, ask, end_consent, holds};
+    // A page in the browser ends nothing here.
+    if press == source::Press::DownloadPage {
+        return s.settings.press_update(press);
+    }
+    if press != source::Press::Wait {
+        end_consent(s);
+    }
     // Nothing typed is offered for dropping for an update that would be refused anyway.
     if press != source::Press::Wait && holds(s) && s.settings.source.update_refused_before_asking() {
         return;
@@ -818,13 +826,18 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         s.shell.start_sync();
     }
     if pumped.restart {
+        // A Mac's install service may no longer wait: a quit now could end with no app at all.
+        let late = pumped.restart_by.is_some_and(|by| std::time::Instant::now() >= by);
         // Unsaved changes ask first. Sync starts again meanwhile: the installer may give up before the answer.
-        if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+        if late || crate::frames::viewers::unsaved_guard::holds_restart(s, pumped.restart_by) {
             s.shell.start_sync();
-            s.settings.source.update_held_back();
+            s.settings.source.update_held_back(!late);
         } else {
             tx.quit();
         }
+    }
+    if !s.settings.source.update_under_way() {
+        crate::frames::viewers::unsaved_guard::end_consent(s);
     }
     pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
 }

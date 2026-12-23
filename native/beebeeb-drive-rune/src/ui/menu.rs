@@ -94,6 +94,28 @@ impl Entry {
         }
     }
 
+    /// This entry with no shortcut beside it.
+    pub const fn unkeyed(self) -> Entry {
+        match self {
+            Entry::Item {
+                id,
+                label,
+                checked,
+                danger,
+                off,
+                ..
+            } => Entry::Item {
+                id,
+                label,
+                shortcut: None,
+                checked,
+                danger,
+                off,
+            },
+            other => other,
+        }
+    }
+
     /// This entry, dimmed when `off`: drawn, read as unavailable, skipped by the arrows, not picked.
     pub const fn dimmed(self, off: bool) -> Entry {
         match self {

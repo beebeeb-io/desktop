@@ -70,6 +70,20 @@ fn general_offers_the_one_press_and_a_click_asks_for_it() {
     assert_eq!(rt.state.settings.intents, vec![Intent::RestartToUpdate]);
 }
 
+/// Where another press cannot help: the button opens the download page and asks for nothing else, from General and from
+/// the notes.
+#[test]
+fn the_download_page_takes_the_place_of_try_again() {
+    let says = "The update did not pass Beebeeb’s check. Download it from beebeeb.io/download.";
+    for (frame, button) in [("DW-0781", "btn-0"), ("DW-0789b", "btn-2")] {
+        let source = BoardSettings::new().with_update_press(Press::DownloadPage, Some(says));
+        let mut rt = on(frame, source);
+        assert_eq!(text(&rt, &format!("{button}-label")), "Open download page");
+        click(&mut rt, button);
+        assert_eq!(rt.state.settings.intents, vec![Intent::Web("download")], "{frame}");
+    }
+}
+
 /// While a press is worked on the banner says what is happening in the caption's place, and the button takes no
 /// press.
 #[test]
@@ -164,6 +178,22 @@ fn general_draws_no_row_to_release_notes_that_do_not_open() {
     click(&mut rt, "row-general-older");
     assert_eq!(rt.state.settings.dialog, None);
     assert!(rt.state.settings.intents.is_empty(), "{:?}", rt.state.settings.intents);
+}
+
+/// A refused update while no newer version is known: the reason is said above the page, and the row does not say "up to
+/// date". With a newer version on offer its card says it, once.
+#[test]
+fn a_refused_update_is_said_also_without_a_version_on_offer() {
+    let words = "The update did not install and could not be put back.";
+    let rt = general_on(BoardSettings::new().with_update_refused(words));
+    assert_eq!(text(&rt, "general-update-refused-text"), words);
+    assert_eq!(text(&rt, "row-general-check-desc"), "Version 0.9.1");
+
+    let offered = BoardSettings::new().with_update_refused(words).with_update_press(Press::DownloadPage, Some(words));
+    let rt = general_on(offered);
+    assert!(element(&rt, "general-update-refused").is_none(), "the card says it");
+    assert_eq!(text(&rt, "summary-update-line"), words);
+    assert_eq!(text(&rt, "row-general-check-desc"), "Version 0.9.1 · update available");
 }
 
 /// A test or local build has no updater: General still draws the update rows, disabled, with the one plain line.

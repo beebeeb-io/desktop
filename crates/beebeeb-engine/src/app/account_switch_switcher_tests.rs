@@ -176,3 +176,70 @@ fn account_switch_a_restart_after_add_another_account_keeps_the_parked_key() {
     let gate = pc.engine.switch_account(A).unwrap();
     pc.is_current_without_the_twelve_words(A, &A_KEY, gate);
 }
+
+const FILE: &str = "11111111-1111-4111-8111-111111111111";
+
+impl Pc {
+    fn keep_a_draft(&self, words: &str) {
+        let text = super::super::office_recovery::mark_text(words);
+        self.engine.put_office_snapshot_for(self.engine.acct.session_generation(), FILE, 3, &text).unwrap();
+    }
+
+    fn draft(&self) -> Option<String> {
+        let session = self.engine.acct.session_generation();
+        self.engine.office_snapshots_for(session).unwrap().first()?;
+        let plain = self.engine.take_office_snapshot_for(session, FILE).unwrap();
+        super::super::office_recovery::text_of(&plain).map(String::from)
+    }
+}
+
+/// Unsaved work kept on this PC outlives a switch away and back, and the other account's sign-out; neither account
+/// sees the other's.
+#[test]
+fn account_switch_keeps_each_accounts_unsaved_work() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.keep_a_draft("typed by A");
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    assert_eq!(pc.draft(), None, "A's is not B's");
+    pc.keep_a_draft("typed by B");
+
+    pc.engine.switch_account(A).unwrap();
+    assert_eq!(pc.draft().as_deref(), Some("typed by A"));
+    pc.engine.switch_account(B).unwrap();
+    assert_eq!(pc.draft().as_deref(), Some("typed by B"));
+
+    pc.engine.sign_out_keeping_local_data().unwrap();
+    pc.engine.switch_account(A).unwrap();
+    assert_eq!(pc.draft().as_deref(), Some("typed by A"));
+}
+
+/// Signing out of an account that waits deletes the unsaved work that waits with it.
+#[test]
+fn account_switch_signing_out_of_a_parked_account_deletes_its_unsaved_work() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.keep_a_draft("typed by A");
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+
+    pc.engine.sign_out_parked_account(A).unwrap();
+
+    let folder = pc.engine.config.state_dir.join("office-recovery");
+    assert_eq!(std::fs::read_dir(folder).map_or(0, |entries| entries.count()), 0);
+}
+
+/// Something typed while the switch stops sync refuses it: asked again before the session is parked.
+#[test]
+fn account_switch_an_edit_made_while_it_runs_refuses_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    // Nothing at the first question, one editor at the second.
+    let asked = AtomicUsize::new(0);
+    pc.engine.set_office_unsaved_probe(Arc::new(move || asked.fetch_add(1, Ordering::SeqCst).min(1)));
+    assert_eq!(pc.engine.add_another_account(), Err(SwitchRefused::UnsavedEdits));
+    assert_eq!(pc.listed(), vec![(A.to_string(), true)]);
+    assert!(pc.engine.has_session(), "still signed in");
+}

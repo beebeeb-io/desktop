@@ -161,15 +161,16 @@ fn install(message: &Dictionary, gone: &AtomicBool) -> Result<Child, MacRefusal>
 }
 
 fn installed_version(app: &std::path::Path) -> Option<String> {
+    info(app, "CFBundleShortVersionString").filter(|version| is_version(version))
+}
+
+/// A text from the app's `Info.plist`.
+pub(super) fn info(app: &std::path::Path, key: &str) -> Option<String> {
     let plist = NSURL::fileURLWithPath(&NSString::from_str(app.join("Contents/Info.plist").to_str()?));
     // SAFETY: reads a property list; its values are looked at by class only.
     let plist = unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&plist) }.ok()?;
-    let version = plist.objectForKey(&NSString::from_str("CFBundleShortVersionString"))?;
-    version
-        .downcast::<NSString>()
-        .ok()
-        .map(|version| version.to_string())
-        .filter(|version| is_version(version))
+    let text = plist.objectForKey(&NSString::from_str(key))?;
+    text.downcast::<NSString>().ok().map(|text| text.to_string())
 }
 
 /// Starts this executable again in a session of its own, with the plan, and returns once it watches the app. `lock` is
@@ -231,10 +232,16 @@ fn finisher(app: &std::path::Path, check: &dyn Check) -> i32 {
 }
 
 fn started_by_this_executable() -> bool {
+    // SAFETY: takes nothing.
+    let parent = program(unsafe { libc::getppid() }).and_then(|parent| parent.canonicalize().ok());
+    let own = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    parent.is_some_and(|parent| own.is_ok_and(|own| parent == own))
+}
+
+/// The file a process runs, where that file is now: the system follows it when a folder above it is renamed.
+pub(super) fn program(pid: i32) -> Option<PathBuf> {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: a buffer writable for the size given.
-    let length = unsafe { libc::proc_pidpath(libc::getppid(), buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    let parent = PathBuf::from(OsStr::from_bytes(&buffer[..length.max(0) as usize]));
-    let own = std::env::current_exe().and_then(|exe| exe.canonicalize());
-    length > 0 && own.is_ok_and(|own| parent.canonicalize().is_ok_and(|parent| parent == own))
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    (length > 0).then(|| PathBuf::from(OsStr::from_bytes(&buffer[..length as usize])))
 }

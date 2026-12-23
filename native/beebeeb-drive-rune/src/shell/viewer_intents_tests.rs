@@ -150,6 +150,30 @@ fn viewers_failed_open_lands_on_the_unsupported_page_with_the_reason_not_a_toast
     rt.update(|s, _| assert!(!open_failed(s, &folder, ActionError::Failed)));
 }
 
+/// A start that worked is over: a failure that comes later is not its. And an editor with unsaved changes stays where
+/// it is, whatever fails or is opened.
+#[test]
+fn a_failed_open_never_takes_the_place_of_unsaved_changes() {
+    let mut rt = runtime();
+    let item = crate::frames::open_file::item_named("f-handed-over", "IMG_0075.MOV");
+    rt.update(|s, _| {
+        viewers::wire(s, Box::new(|| Box::new(FixtureViewerSource::new())));
+        handed_out(&item);
+        handed_over();
+        assert!(!open_failed_later(s, ActionError::Failed), "nothing is handed out any more");
+
+        let mut ui = viewers::Ui::open(Box::new(FixtureViewerSource::new()), board::NOTES).expect("the note opens");
+        ui.edit();
+        ui.editor.as_mut().expect("the editor").edit.text.push_str("more");
+        assert!(ui.dirty());
+        s.viewer.ui = Some(ui);
+        handed_out(&item);
+        assert!(!open_failed_later(s, ActionError::Failed), "the caller says it");
+        assert!(viewers::ui(s).expect("still open").dirty());
+        assert_ne!(viewers::ui(s).expect("still open").file.id, item.id);
+    });
+}
+
 /// Dm-73, from the list itself, on a Mac: a double-click on a file nothing here opens goes to its page, not to a toast.
 #[cfg(target_os = "macos")]
 #[test]

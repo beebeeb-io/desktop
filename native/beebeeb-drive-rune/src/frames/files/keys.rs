@@ -12,7 +12,7 @@
 //! | Enter | open: a folder in place, a file in its app |
 //! | Space | Preview (DW-0408) of a file; nothing on a folder |
 //! | Alt+Enter, F2 | Details (DW-0411); Rename in the row (DW-0410: Enter saves, Esc cancels) |
-//! | Delete | Move to Trash, with Undo |
+//! | Delete (⌘⌫ on a Mac: `shell::host::trash_key`) | Move to Trash, with Undo |
 //! | Ctrl+Z, Ctrl+D | Undo the move to Trash; Duplicate |
 //! | Menu, Shift+F10 | the file menu, at the selected row |
 //! | Ctrl+Shift+N, Ctrl+N, Ctrl+O | New folder, New file, Upload files (nothing in a folder that takes no additions) |
@@ -181,6 +181,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     list_key(s, ev, tx)
 }
 
+/// Whether Backspace with these modifiers is Back. On a Mac ⌘⌫ is Move to Trash, which the shell hands in as Delete.
+fn goes_back(m: rune::Mods, mac: bool) -> bool {
+    !(mac && m.cmd)
+}
+
 fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The list's keys are the list's: with focus on a row or nowhere.
     if tx
@@ -244,7 +249,7 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_file_menu(menu_point(s));
             true
         }
-        Key::Backspace => {
+        Key::Backspace if goes_back(m, cfg!(target_os = "macos")) => {
             let moved = s.back();
             if moved {
                 focus_list(s, tx);
@@ -264,6 +269,18 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn backspace_goes_back_but_never_with_cmd_on_a_mac() {
+        let cmd = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        assert!(goes_back(rune::Mods::default(), true) && goes_back(rune::Mods::default(), false));
+        assert!(!goes_back(cmd, true));
+        assert!(!goes_back(rune::Mods { shift: true, ..cmd }, true));
+        assert!(goes_back(cmd, false), "elsewhere Ctrl changes nothing");
+    }
 
     #[test]
     fn a_page_is_at_least_one_row() {

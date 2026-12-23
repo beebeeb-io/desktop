@@ -312,3 +312,20 @@ fn nothing_kept_says_nothing_and_the_notice_is_said_once() {
     }
     assert_eq!(rt.state.actions.toast, None, "once per opening of the gate, not every poll");
 }
+
+/// The sign-out confirm says that unsaved changes kept on this PC are deleted, only while some are.
+#[test]
+fn the_sign_out_confirm_says_kept_changes_are_deleted() {
+    for kept in [0, 1] {
+        let mut rt = runtime_keeping(kept);
+        rt.update(|s, _| {
+            s.account.source = Some(Box::new(crate::frames::account::source::BoardAccount::new()));
+            crate::frames::account::go(s, "DW-A57");
+        });
+        rt.frame(0.016);
+        let drawn = texts(&rt);
+        assert!(drawn.contains("This signs out"), "{drawn}");
+        let words = beebeeb_engine::os_words::for_this_os("Unsaved changes kept on this PC are deleted.");
+        assert_eq!(drawn.contains(words.as_str()), kept == 1, "{drawn}");
+    }
+}

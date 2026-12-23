@@ -1188,7 +1188,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// [`Self::sign_out_holding_step`]. An open editor with edits no save has landed refuses the sign-out (nothing
-    /// is stopped, wiped or sent) unless `discard_unsaved`: only the person's explicit Discard drops them.
+    /// is wiped or sent) unless `discard_unsaved`: only the person's explicit Discard drops them.
     async fn sign_out_holding_step_as(&self, discard_unsaved: bool) -> Result<(), String> {
         if !discard_unsaved && self.office_unsaved_count() > 0 {
             return Err(UNSAVED_EDITS.to_string());
@@ -1205,12 +1205,20 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 tracing::warn!("sign-out: the engine stop was not confirmed, and the session is already refused; going on");
             }
+            // The stop takes a while and the window works on: what was typed meanwhile refuses it too. Sync stopped;
+            // the host starts it again.
+            if !discard_unsaved && self.office_unsaved_count() > 0 {
+                return Err(UNSAVED_EDITS.to_string());
+            }
             // Past the gate (a refused sign-out deletes nothing), the session still in memory: its recent searches.
             let _ = self.delete_own_recent_searches_at_session_end(self.acct.session_generation());
             // Every Office recovery blob of this account goes with the session (not a waiting save).
             // The Office host ends its helpers first, so no snapshot lands after the wipe below.
             self.office_before_session_end(office_session_end::SessionEnding::SignOut);
             self.wipe_office_recovery_at_session_end();
+            if let Some(user_id) = self.own_account_id() {
+                self.wipe_office_recovery_aside(&user_id);
+            }
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();

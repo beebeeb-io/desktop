@@ -575,10 +575,17 @@ which has no content to modify, so a second server folder appears.
   nothing. The extension reports `cannotSynchronize`: the system shows an error,
   keeps the edit on disk and backs off. It is never `NoSuchItem`, which would
   make the system delete the item on disk.
-- A name Finder writes for itself (`.DS_Store`, `~$…`, `….tmp` and the like) is
-  answered `Ignored` before that check, whatever its id.
+- A create under a name that is never sent (`.DS_Store`, `~$…`, `….tmp` and the
+  like) is answered `Ignored`. The extension completes it with `excludedFromSync`:
+  the system keeps the file or folder on disk, sends one delete for it (an unknown
+  id: a success), and creates it again when its metadata changes, a rename included.
+- A modify is never `Ignored`, whatever the name: the item is in the account, so
+  the rename or the edit is queued. An app from another build may still answer
+  so; the extension then reports `cannotSynchronize`, which keeps the item and
+  its change on disk, and never `excludedFromSync`, whose delete would name the
+  account's item.
 - A delete of an unknown id stays an idempotent success (see "Trash semantics").
-- No create or modify reply carries `item: None` unless the write was ignored. A
+- No create or modify reply carries `item: None` unless it is an ignored create. A
   queued create or modify whose row cannot be read back answers `Error`
   (`row_unreadable`). The write stays queued and uploads; the message says the
   change will upload and that Finder shows an error on the item until the file
@@ -711,7 +718,8 @@ never knew).
 | Branch | Item returned | `shouldFetchContent` |
 | --- | --- | --- |
 | queued, with an item | the item as the daemon describes it: its content version is the write's token | false |
-| ignored (a temporary Finder item the daemon does not sync) | none | false |
+| an ignored create (a name the daemon never sends) | none, with the `excludedFromSync` error: the item stays on disk, not synced | false |
+| a modify an app from another build answers as ignored | none, with the `cannotSynchronize` error: the item and its change stay on disk | false |
 | queued, but the daemon sent no item | never a nil item: the transient `serverUnreachable` error, so the system retries and keeps the item on disk. The daemon itself answers `Error` (`row_unreadable`) instead of such a reply | n/a |
 
 ~~The item in a reply describes the bytes the system holds: its content version is

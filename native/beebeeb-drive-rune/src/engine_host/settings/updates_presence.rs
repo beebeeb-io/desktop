@@ -54,6 +54,8 @@ pub(crate) struct Presence {
     unsaved: OnceLock<fn() -> bool>,
     /// Why the last press, or the update before this start, did not install: the row says it, with "Try again".
     said: Mutex<Option<&'static str>>,
+    /// A Mac: when the install service took the last press's update. It waits for the quit from then.
+    accepted: Mutex<Option<Instant>>,
 }
 
 /// `Some`: why nothing may be installed now.
@@ -79,6 +81,7 @@ impl Presence {
             before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
+            accepted: Mutex::new(None),
         })
     }
 
@@ -93,6 +96,7 @@ impl Presence {
             before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
+            accepted: Mutex::new(None),
         })
     }
 
@@ -122,6 +126,7 @@ impl Presence {
             before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
+            accepted: Mutex::new(None),
         })
     }
 
@@ -160,6 +165,16 @@ impl Presence {
     /// The last press's hand-off was refused right before the installer, and no press was taken since.
     pub(crate) fn waited(&self) -> bool {
         self.refused_at_launch.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn note_accepted(&self) {
+        *self.accepted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+
+    /// When the install service took the update.
+    pub(crate) fn accepted_at(&self) -> Instant {
+        self.accepted.lock().unwrap_or_else(|p| p.into_inner()).unwrap_or_else(Instant::now)
     }
 
     /// Sets the question asked before anything is stopped (once, before the first press).

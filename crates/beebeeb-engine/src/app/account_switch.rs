@@ -1162,6 +1162,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(SwitchRefused::Store);
         }
         self.unlist_parked(user_id.trim());
+        self.wipe_office_recovery_aside(user_id);
         if let Some(token) = token {
             // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
             self.runtime.block_on(async {
@@ -1197,11 +1198,18 @@ impl<C: CredentialStores> Engine<C> {
         if super::unfinished_sign_out::a_task_may_hold_the_keys(&self.acct, self.stop_holding_step().await) {
             return Err(SwitchRefused::EngineStillRunning);
         }
+        // The stop takes a while and the window works on: what was typed meanwhile refuses it too. Sync stopped; the
+        // host starts it again.
+        if self.office_unsaved_count() > 0 {
+            return Err(SwitchRefused::UnsavedEdits);
+        }
         keep_key_in_its_slot(&vault, &user_id)?;
         park(&vault, &parked, &token, &user_id).inspect_err(|_| {
             let _ = clear_parked(&parked);
         })?;
         self.list_parked(&user_id).map_err(|_| SwitchRefused::Store)?;
+        // The unsaved work this account kept waits for it; the wipe below has only what an editor wrote since.
+        self.set_office_recovery_aside(&user_id).map_err(|_| SwitchRefused::Store)?;
         // What is the session's in memory and on disk goes as a sign-out's does; its key, slots and server session stay.
         self.office_before_session_end(super::office_session_end::SessionEnding::SignOut);
         self.wipe_office_recovery_at_session_end();

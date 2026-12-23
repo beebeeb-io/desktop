@@ -15,7 +15,7 @@ use crate::engine_host::files_launch::Starts;
 use crate::engine_host::launch;
 #[cfg(target_os = "linux")]
 use crate::engine_host::{open_path, reveal_in_file_explorer};
-use crate::frames::files::source::AppChoice;
+use crate::frames::files::source::{AppChoice, Change};
 
 /// The launch lock held on a thread of its own, as Windows' app chooser holds it while it is open.
 struct Chooser {
@@ -127,11 +127,12 @@ fn four_starts(tag: &str, between: impl FnOnce(&Set, tokio::runtime::Runtime)) -
         "each start asked for its session: {} of 4",
         MOVED_ASKED.load(SeqCst)
     );
-    assert!(
-        set.source.changes().is_empty(),
-        "no failure is said, also not for an ended session"
-    );
+    let said = set.source.changes();
     let mut started = MOVED_STARTED.lock().unwrap().clone();
+    assert!(
+        said.iter().all(|change| matches!(change, Change::Opened)) && said.len() <= started.len(),
+        "no failure is said, also not for an ended session, and \"opened\" only of what started: {said:?}"
+    );
     started.sort();
     started
 }

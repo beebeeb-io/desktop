@@ -209,6 +209,10 @@ impl<C: CredentialStores> Apply for EngineApply<C> {
         if !started {
             return false;
         }
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(self.start, Start::Service(_)) {
+            self.presence.note_accepted();
+        }
         self.stopped_running = false;
         let served = match offer.channel {
             beebeeb_updater::Channel::Stable => ReleaseChannel::Stable,

@@ -42,6 +42,20 @@ pub(super) const SIGN_OUT_THIS_APP_WORDS: &str = concat!(
     "; to open it again, sign in and enter your master key (12 words)."
 );
 
+/// What either confirm adds while this computer keeps unsaved changes of closed files: the sign-out deletes them.
+pub(crate) const KEPT_CHANGES_GO: &str = concat!(
+    " Unsaved changes kept on ",
+    beebeeb_engine::device_word!(),
+    " are deleted."
+);
+
+/// A sign-out confirm was asked for: read once whether this computer keeps unsaved changes ([`KEPT_CHANGES_GO`]).
+pub(super) fn read_kept(s: &mut State) {
+    if matches!(s.account.dialog, Some(Dialog::SignOutApp | Dialog::SignOutAllApps)) {
+        s.account.signing_out.kept = !crate::frames::viewers::office_over::recovery_pending(s).is_empty();
+    }
+}
+
 /// The same for "Sign out of all Beebeeb apps" (drawn only where a source can do it; the engine's cannot).
 pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
     "Drive and Pass on ",
@@ -140,6 +154,8 @@ pub struct SigningOut {
     pub saving: bool,
     /// The question is for "Sign out of all" (not this app only).
     pub all: bool,
+    /// This computer keeps unsaved changes, which the sign-out deletes: the confirm says so.
+    pub kept: bool,
 }
 
 /// What the confirm says when the save it waited for did not land.
@@ -183,6 +199,29 @@ pub(super) fn settle_sign_out(s: &mut State, all: bool, answer: SignOutAnswer) {
             };
         }
         SignOutAnswer::Pending => s.account.signing_out.waiting = Some(all),
+    }
+}
+
+/// [`settle_sign_out`] for an answer that came later. Unsaved edits were typed while it was out, and it had stopped
+/// sync: that starts again. The question is up over Settings; anywhere else the document says it, and what was typed
+/// stays there.
+pub(super) fn settle_late(s: &mut State, all: bool, answer: SignOutAnswer) {
+    let unsaved = matches!(answer, SignOutAnswer::Unsaved);
+    settle_sign_out(s, all, answer);
+    if !unsaved {
+        return;
+    }
+    s.shell.start_sync();
+    if matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_)) {
+        // The confirm may have been closed while it waited.
+        s.account.dialog = Some(if all { Dialog::SignOutAllApps } else { Dialog::SignOutApp });
+        return;
+    }
+    s.account.signing_out = SigningOut::default();
+    s.account.dialog = None;
+    let words = format!("Not signed out: {} has unsaved changes.", s.account.unsaved_name);
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        ui.toast = Some(words);
     }
 }
 
@@ -298,9 +337,11 @@ fn sign_out_confirm(
         "Signing out of Drive"
     };
     let title = if waiting { busy_title } else { title };
+    let with_kept = format!("{words}{KEPT_CHANGES_GO}");
     let words = match (waiting, signing.refused) {
         (true, _) => SIGNING_OUT,
         (false, Some(why)) => why,
+        (false, None) if signing.kept => &with_kept,
         (false, None) => words,
     };
     let action = if waiting { "Signing out\u{2026}" } else { action };
@@ -320,8 +361,7 @@ fn sign_out_confirm(
         cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
     } else {
         act = act.on_press(move |s: &mut State| {
-            // Either sign-out ends this app's editors, and the engine only counts the office ones: the window asks
-            // first, so a text editor's words are not dropped either.
+            // Either sign-out ends this app's editors: the window asks first, the engine again before it ends them.
             if crate::frames::viewers::unsaved_guard::holds(s) {
                 settle_sign_out(s, all, SignOutAnswer::Unsaved);
                 return;

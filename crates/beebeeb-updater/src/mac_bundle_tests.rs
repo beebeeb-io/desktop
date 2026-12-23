@@ -270,6 +270,8 @@ fn every_refusal_has_its_own_stable_code() {
         "translocated",
         "disk_image",
         "swap_failed",
+        "no_space",
+        "stuck",
         "service_unavailable",
     ];
     assert_eq!(MacRefusal::ALL.map(MacRefusal::code), codes);

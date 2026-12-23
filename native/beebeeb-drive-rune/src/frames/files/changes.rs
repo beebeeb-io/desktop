@@ -37,6 +37,7 @@ impl State {
                 // Dm-73: on a Mac an open another app did not take is said on the file's page.
                 Change::Failed(super::source::Action::Open, why)
                     if cfg!(target_os = "macos") && crate::shell::viewer_intents::open_failed_later(self, why) => {}
+                Change::Opened => crate::shell::viewer_intents::handed_over(),
                 Change::Failed(super::source::Action::Upload, why) => {
                     // An upload that stopped after it was accepted: Try again sends what was not copied in.
                     // Always replaced, never kept: an older list from an earlier failure is not resent (a source that

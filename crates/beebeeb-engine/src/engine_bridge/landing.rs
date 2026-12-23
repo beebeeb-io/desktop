@@ -89,10 +89,10 @@ pub(super) struct PreparedFinderModify {
     pub(super) payload: serde_json::Value,
 }
 
-/// The reply to a write of a name Finder writes for itself.
+/// The answer to a new item with a name that is never sent ([`is_ignored_finder_name`]). Nothing is queued.
 pub(super) fn ignored_finder_item(filename: &str) -> FinderWriteOutcome {
     FinderWriteOutcome::Ignored {
-        message: format!("ignored temporary Finder item {filename}"),
+        message: format!("{filename} is not synced"),
     }
 }
 

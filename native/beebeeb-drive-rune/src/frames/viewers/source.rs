@@ -368,6 +368,9 @@ pub struct Conflict {
     /// "09:14".
     pub at: String,
     pub version: u32,
+    /// The refused save, which this PC keeps until the person answers or settles it in Sync history. `None`: nothing
+    /// was stored.
+    pub refused: Option<String>,
 }
 
 /// What became of a save.
@@ -637,6 +640,15 @@ pub struct RecoveryOffer {
     pub at: String,
 }
 
+/// The text of an earlier, unsaved editing that this PC kept.
+pub struct KeptText {
+    pub text: zeroize::Zeroizing<String>,
+    /// The version it was typed on: a save goes on from there.
+    pub base: u32,
+    /// "09:41".
+    pub at: String,
+}
+
 /// The open document was read from a save that this PC keeps and Beebeeb has not got yet: the person saved it while
 /// Beebeeb could not be reached, left it and opened it again. The editor says so as the save said it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -846,9 +858,32 @@ pub trait ViewerSource {
     fn discard_unsaved(&mut self, file_id: &str, _how: &str) {
         self.discard_recovery(file_id);
     }
+    /// The person was asked about `save`, a refused save of this file (`Conflict::refused`): dropping the edit drops it.
+    /// It ends with a save of the opening that is stored.
+    fn note_refused(&mut self, _file_id: &str, _save: &str) {}
     /// The person saw that a save of this file was refused (someone else saved first) and chose to drop the edit: the
-    /// refused saves of this opening are not kept for another answer.
+    /// refused saves they were asked about ([`Self::note_refused`]) are not kept for another answer. Any other save
+    /// that waits stays.
     fn discard_refused(&mut self, _file_id: &str) {}
+    /// The text editor opened on `file_id` with `text` in it: `saved` is the text a save would not change, `base` the
+    /// version the edit goes on from, `restored` says that `text` is the draft this PC kept. From now on what is typed
+    /// is kept as an encrypted draft on this PC until [`ViewerSource::draft_end`]. Default: no draft is kept.
+    fn draft_begin(&mut self, _file_id: &str, _saved: &str, _text: &str, _base: u32, _restored: bool) {}
+    /// What the text editor holds now, and whether that is unsaved. Never waits for the disk.
+    fn draft_note(&self, _text: &str, _unsaved: bool) {}
+    /// A save of `sent` was stored while newer typing stayed in the editor: the edit goes on from `base`.
+    fn draft_saved(&mut self, _sent: &str, _base: u32) {}
+    /// The text editor closed with nothing left to keep (saved, or dropped by the person): the draft goes for good.
+    fn draft_end(&mut self) {}
+    /// What is unsaved in the open editor is sealed on this PC as it is now (asked while the app is locked).
+    fn draft_safe(&self, _file_id: &str) -> bool {
+        false
+    }
+    /// The draft this PC kept of a text that opened as `opened`, when it says something else. `Err`: not known now.
+    #[allow(clippy::result_unit_err)] // asked again at the next poll; the reason is nobody's
+    fn kept_text(&self, _file_id: &str, _opened: &str) -> Result<Option<KeptText>, ()> {
+        Ok(None)
+    }
     /// The account's files with a kept editing, newest first: the file's id and the editing's time ("14:32"). For the
     /// notice after unlock.
     fn recovery_pending(&self) -> Vec<(String, String)> {
@@ -1281,6 +1316,7 @@ impl ViewerSource for FixtureViewerSource {
                 from: other.from,
                 at: other.at,
                 version: base + 1,
+                refused: None,
             });
         }
         self.saved_revision = self.edit_revision;
@@ -1330,6 +1366,7 @@ impl ViewerSource for FixtureViewerSource {
                 from: other.from,
                 at: other.at,
                 version: base + 1,
+                refused: None,
             });
         }
         match Self::saved(file_id, text, base + 1) {

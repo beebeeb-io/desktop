@@ -214,9 +214,17 @@ fn remove_leftovers(beside: &Path) {
 }
 
 /// What a failed file operation beside the app means to the person.
-fn disk(error: &io::Error) -> MacRefusal {
+pub(crate) fn disk(error: &io::Error) -> MacRefusal {
     match error.kind() {
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => MacRefusal::NotWritable,
+        _ => swap_failed(error),
+    }
+}
+
+/// What a failed swap means to the person: a full disk is named, the rest is not.
+pub(crate) fn swap_failed(error: &io::Error) -> MacRefusal {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => MacRefusal::NoSpace,
         _ => MacRefusal::SwapFailed,
     }
 }

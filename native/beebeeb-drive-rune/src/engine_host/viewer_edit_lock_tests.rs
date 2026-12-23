@@ -3,6 +3,7 @@
 //! question; a sign-out takes the edit and its text. On the real engine, behind the window: the engine's own save,
 //! stored here (no sync runs in this harness). Every name and word is invented.
 
+use beebeeb_engine::app::account_actions_api::ActionError;
 use beebeeb_engine::app::lock_api::LockState;
 use beebeeb_engine::app::lock_password_api::Away;
 
@@ -149,7 +150,11 @@ fn a_file_changed_during_the_lock_is_the_two_versions_question_never_overwritten
 #[test]
 fn a_sign_out_takes_the_edit_and_its_text() {
     let mut w = signed_in_editing("edit-signout");
-    w.engine.sign_out_keeping_local_data().expect("the sign-out");
+    // Typed text no save has landed: the sign-out waits for the person's word. Here they chose Discard.
+    assert_eq!(w.engine.sign_out_for(w.engine.session_turn()), Err(ActionError::UnsavedEdits));
+    w.engine
+        .sign_out_discarding_unsaved_for(w.engine.session_turn())
+        .expect("the sign-out");
     w.settle();
     assert!(w.rt.state.viewer.ui.is_none(), "no editor after a sign-out");
     assert!(!w.drawn().contains(TYPED));

@@ -337,6 +337,18 @@ fn no_command_names_a_windows_key_or_place_on_a_mac() {
     assert!(bad.is_empty(), "Windows words on a Mac:\n{}", bad.join("\n"));
 }
 
+#[test]
+fn move_to_trash_names_this_systems_key() {
+    let (_, home) = APP
+        .iter()
+        .flat_map(|list| list.commands)
+        .find(|(name, _)| *name == "Move to Trash")
+        .expect("Move to Trash is in the File list");
+    let key = if cfg!(target_os = "macos") { "\u{2318}\u{232B}" } else { "Delete" };
+    assert_eq!(shortcuts::os_text(home), key);
+    assert_eq!(os(home), key);
+}
+
 /// Fix-all 2, item 10: the Go list names the keys the View menu has, not the Windows keys (Alt+Left is word-left on a Mac).
 #[cfg(target_os = "macos")]
 #[test]

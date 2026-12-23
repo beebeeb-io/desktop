@@ -4,7 +4,8 @@
 //!
 //! - **Asked before anything is stopped** ([`refusal_now`], on the updater's worker: before the download, and again
 //!   right before sync stops): where the app runs from, whether its folder can be changed, unsaved edits in an open
-//!   document, a save from Finder that has not uploaded, and uploads. Nothing is dropped: the queue stays as it is.
+//!   document, and a save from Finder or an upload that is on its way. One that is not ([`at_rest`]) is no reason to
+//!   wait. Nothing is dropped: the queue stays as it is.
 //! - **The service decides** whether the download may replace the app; its refusal comes back as a code
 //!   ([`refusal_words`]) while this app still runs, and sync starts again.
 //!
@@ -12,12 +13,13 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use beebeeb_engine::app::uploads_api::{UploadStands, UploadsRead};
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::finder_setup::launch_location::LaunchLocation;
-use beebeeb_engine::state_db::{OperationKind, WaitingRow};
+use beebeeb_engine::state_db::{OperationKind, UnsentChange, WaitingRow};
 
 use super::apply::HandOver;
 use super::{Presence, log};
@@ -28,12 +30,19 @@ pub const TRANSLOCATED: &str =
     "Beebeeb runs from a temporary copy. Move it to Applications, open it there, then update.";
 pub const DISK_IMAGE: &str = "Beebeeb runs from the disk image. Drag it to Applications, open it there, then update.";
 pub const UPLOADING: &str = "Files are still uploading. Press Try again when they are done.";
-pub const UPLOADS_PAUSED: &str = "Files wait to upload while sync is paused. Resume sync, then press Try again.";
 pub const FINDER_SAVE: &str = "A save from Finder has not uploaded yet. Press Try again once it has.";
 pub use super::UNSAVED;
 pub const UNCHECKED: &str = "Beebeeb could not check for unsent files, so it did not update. Press Try again.";
 pub const NOT_TRUSTED: &str = "The update did not pass Beebeeb’s check. Download it from beebeeb.io/download.";
 pub const NOT_NEWER: &str = "That version is not newer than this one. Nothing was installed.";
+pub const NO_SPACE: &str = concat!(
+    "There is not enough space on ",
+    beebeeb_engine::device_word!(),
+    " to install the update. Free up space, then press Try again."
+);
+/// The new version did not start and the old one could not be put back in its place. Quit comes first: a copy opened
+/// while this one runs only brings this one forward.
+pub const STUCK: &str = "The update did not install and could not be put back. Quit Beebeeb, download it from beebeeb.io/download, put it in Applications and open it there.";
 /// The board's own line for a failed update.
 pub const NOT_INSTALLED: &str = "The update didn't install. Beebeeb still works as before.";
 pub const NO_SERVICE: &str = "The update could not start. Press Try again, or download it from beebeeb.io/download.";
@@ -47,8 +56,27 @@ pub(crate) fn refusal_words(code: &str) -> &'static str {
         "translocated" => TRANSLOCATED,
         "disk_image" => DISK_IMAGE,
         "service_unavailable" => NO_SERVICE,
+        "no_space" => NO_SPACE,
+        "stuck" => STUCK,
         _ => NOT_INSTALLED,
     }
+}
+
+/// The refusals another press cannot cure: the card offers the download page instead of "Try again".
+pub(crate) fn only_the_page_helps(words: &str) -> bool {
+    [NOT_WRITABLE, NOT_TRUSTED, STUCK].contains(&words)
+}
+
+/// The app runs from the install service's own folder (`.beebeeb-update-<number>`): the old version, left there when it
+/// could not be put back.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn left_aside(bundle: &Path) -> bool {
+    bundle.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .and_then(|name| name.strip_prefix(".beebeeb-update-"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// An app that runs from a temporary copy or the disk image is not replaced.
@@ -76,26 +104,54 @@ pub(crate) fn folder_writable(mode: u32, owner: u32, group: u32, me: u32, groups
     mode & bit != 0
 }
 
-/// A save Finder handed over that is still on its way: an upload with a write id, not landed, and not stopped (held,
-/// given up or parked: those wait for the person, and stay in the queue across the update).
-pub(crate) fn finder_save_waits(rows: &[WaitingRow], parked: &HashSet<String>) -> bool {
+/// The queued changes that nothing sends now, by id: parked, held, waiting for their next try after one was refused (the
+/// storage is full, the plan has ended) or failed, or behind such an upload of the same file. The queue does not keep
+/// which of these a try met. Each stays in `state.db` with its own copy of the bytes, and the start after the update
+/// goes on with it.
+pub(crate) fn at_rest(changes: &[UnsentChange]) -> HashSet<String> {
+    let waits = |change: &UnsentChange| match change.group.as_str() {
+        _ if change.parked => false,
+        "waiting" => change.retry_at.is_some(),
+        "gave_up" | "folder_in_trash" | "not_marked_synced" => false,
+        _ => true,
+    };
+    // A later upload of a file is not sent before an earlier one that can still run.
+    let behind: HashSet<&str> = changes
+        .iter()
+        .filter(|change| matches!(change.kind, "new_file" | "edit") && waits(change))
+        .filter_map(|change| change.file_id.as_deref())
+        .collect();
+    changes
+        .iter()
+        .filter(|change| {
+            change.parked || waits(change) || change.file_id.as_deref().is_some_and(|file| behind.contains(file))
+        })
+        .map(|change| change.id.clone())
+        .collect()
+}
+
+/// A save Finder handed over that is on its way: an upload with a write id, not landed, not stopped (held or given up)
+/// and not `passed`: at rest ([`at_rest`]), or a save of the app's own editors.
+pub(crate) fn finder_save_waits(rows: &[WaitingRow], passed: &HashSet<String>) -> bool {
     rows.iter().any(|row| {
         row.origin.is_some()
             && matches!(row.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
             && !row.completed
             && !row.paused
             && row.attempts < row.max_attempts
-            && !parked.contains(&row.op_id)
+            && !passed.contains(&row.op_id)
     })
 }
 
-/// Files that are uploading or waiting to. A stopped upload is not: it stays in the queue for the person.
-pub(crate) fn uploads_refusal(read: &UploadsRead) -> Option<&'static str> {
-    let waits = read
-        .rows
-        .iter()
-        .any(|row| !matches!(row.stands, UploadStands::Stopped { .. }));
-    waits.then_some(if read.paused { UPLOADS_PAUSED } else { UPLOADING })
+/// Files that are uploading, or are about to while sync `sends`. A stopped upload and one at rest are not: they stay in
+/// the queue across the update.
+pub(crate) fn uploads_refusal(read: &UploadsRead, sends: bool, resting: &HashSet<String>) -> Option<&'static str> {
+    let on_its_way = read.rows.iter().any(|row| match row.stands {
+        UploadStands::Moving { .. } => true,
+        UploadStands::Waiting => sends && !resting.contains(&row.change_id),
+        UploadStands::Stopped { .. } => false,
+    });
+    on_its_way.then_some(UPLOADING)
 }
 
 /// What the engine's local state holds back an update for. A state that cannot be read refuses.
@@ -104,31 +160,29 @@ fn unsent_refusal<C: CredentialStores>(engine: &Engine<C>) -> Option<&'static st
         return None;
     }
     let session = engine.session_turn();
+    // Paused by the person or to save power, or not running: nothing new is sent, and what waits is there at the next
+    // start.
+    let sends = engine.is_syncing() && !engine.is_paused() && beebeeb_engine::power::current().is_none();
     let state = match engine.local_state() {
         Ok(state) => state,
         Err(refused) => return unread(refused),
     };
     let now = chrono::Utc::now().timestamp();
-    let saves = state.with(|db| {
+    let queue = state.with(|db| {
         let rows = db.waiting_rows().ok()?;
-        let parked: HashSet<String> = db
-            .unsent_changes(0, u32::MAX, now)
-            .ok()?
-            .items
-            .into_iter()
-            .filter(|change| change.parked)
-            .map(|change| change.id)
-            .collect();
-        Some(finder_save_waits(&rows, &parked))
+        let resting = at_rest(&db.unsent_changes(0, u32::MAX, now).ok()?.items);
+        // An own editor's save is queued as Finder's is: it is among the uploads below, not a save from Finder.
+        let passed: HashSet<String> = engine.viewer_own_saves().union(&resting).cloned().collect();
+        Some((finder_save_waits(&rows, &passed), resting))
     });
-    match saves {
-        Ok(Some(false)) => {}
-        Ok(Some(true)) => return Some(FINDER_SAVE),
+    let resting = match queue {
+        Ok(Some((true, _))) if sends => return Some(FINDER_SAVE),
+        Ok(Some((_, resting))) => resting,
         Ok(None) => return Some(UNCHECKED),
         Err(refused) => return unread(refused),
-    }
+    };
     match engine.uploads_for(session) {
-        Ok(read) => uploads_refusal(&read),
+        Ok(read) => uploads_refusal(&read, sends, &resting),
         Err(refused) => unread(refused),
     }
 }
@@ -168,10 +222,14 @@ pub(crate) fn place_refusal() -> Option<&'static str> {
 
     use beebeeb_engine::finder_setup::launch_location;
 
+    let bundle = launch_location::current_bundle_path();
+    if bundle.as_deref().is_some_and(left_aside) {
+        return Some(STUCK);
+    }
     if let Some(words) = location_refusal(launch_location::current()) {
         return Some(words);
     }
-    let bundle = launch_location::current_bundle_path()?;
+    let bundle = bundle?;
     let folder = std::fs::metadata(bundle.parent()?).ok()?;
     let mut groups = [0 as libc::gid_t; 64];
     // SAFETY: a buffer writable for the number of entries given.

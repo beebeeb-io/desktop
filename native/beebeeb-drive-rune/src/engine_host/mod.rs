@@ -763,18 +763,29 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     /// (the account's own app lock) starts nothing here: its unlock does.
     fn switch_to(&self, id: &str) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.switch_account(id).map_err(|why| why.words().to_string())?;
+        self.engine.switch_account(id).map_err(|why| self.refused_switch(why))?;
         let _ = self.start_sync();
         Ok(())
     }
 
     fn add_another(&self) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.add_another_account().map_err(|why| why.words().to_string())
+        self.engine.add_another_account().map_err(|why| self.refused_switch(why))
     }
 
     fn sign_out(&self, id: &str) -> Result<(), String> {
         self.engine.sign_out_parked_account(id).map_err(|why| why.words().to_string())
+    }
+}
+
+impl<C: CredentialStores + 'static> LiveEngine<C> {
+    /// The words of a refused switch. One refused for unsaved changes may have stopped sync already (they were typed
+    /// while it ran): that starts again; a sync that still runs stays as it is.
+    fn refused_switch(&self, why: beebeeb_engine::app::SwitchRefused) -> String {
+        if why == beebeeb_engine::app::SwitchRefused::UnsavedEdits {
+            let _ = self.start_sync();
+        }
+        why.words().to_string()
     }
 }
 
@@ -1620,13 +1631,13 @@ impl<C: CredentialStores> EngineFilesSource<C> {
                 };
                 start(&path, &still)
             });
-            if let Err(why) = started
-                && still()
-            {
-                failed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(Change::Failed(action, why));
+            let change = match started {
+                Err(why) => Change::Failed(action, why),
+                Ok(()) if action == files_source::Action::Open => Change::Opened,
+                Ok(()) => return,
+            };
+            if still() {
+                failed.lock().unwrap_or_else(PoisonError::into_inner).push(change);
                 engine.wake_host();
             }
         };
