@@ -292,6 +292,7 @@ daily
 damaged
 data
 database
+date
 dated
 dates
 db
@@ -984,6 +985,7 @@ question
 queue
 queued
 queued_after_ms
+quick
 quit
 quits
 quitting
@@ -1192,6 +1194,7 @@ signaled
 signaling
 signalled
 signed
+signed-out
 signed_out
 since
 size
@@ -1327,6 +1330,7 @@ toast
 toggle
 token
 tokio
+told
 toml
 too
 too_large
