@@ -772,7 +772,11 @@ fn create_goes_to_conn(
         "UPDATE operation_queue SET parent_id = ?2, target_path = COALESCE(?3, target_path) WHERE op_id = ?1",
         params![create, to, named],
     )?;
-    conn.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![create])?;
+    // The row stays: the next attempt ends that session at the server before it opens one for the new folder.
+    conn.execute(
+        "UPDATE upload_resume SET acked_chunks = 0 WHERE op_id = ?1 AND completed_version IS NULL",
+        params![create],
+    )?;
     renames_start_in_conn(conn, file_id, to, place)?;
     Ok(true)
 }
