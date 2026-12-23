@@ -67,7 +67,7 @@ pub use account_switch::SwitchRefused;
 mod found_files;
 // M11: the changes a lost sync folder's database still had to send.
 mod lost_folder_keep;
-pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord};
+pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord, UnreadableFiles};
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;

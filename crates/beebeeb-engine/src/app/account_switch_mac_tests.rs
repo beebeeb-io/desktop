@@ -242,16 +242,14 @@ fn a_damaged_copy_is_kept_as_it_is_and_counted_apart() {
     assert_eq!(pc.db().owner().unwrap(), Some(other()));
 }
 
-/// One that cannot even be read stays with its account, and the question that opens again says that it was not kept.
-/// The account's own start forgets that.
+/// One that cannot even be read stays with its account, and the question that opens again names it. The account's own
+/// start forgets that.
 #[test]
-fn a_copy_that_cannot_be_read_changes_nothing_and_is_said() {
+fn a_copy_that_cannot_be_read_changes_nothing_and_is_named() {
     let pc = Pc::new();
     a_signed_out(&pc);
     let staged = an_unsent_edit(&pc, b"typed by A");
-    // Something is there, and its bytes cannot be read: a folder at its place.
-    std::fs::remove_file(&staged).unwrap();
-    std::fs::create_dir(&staged).unwrap();
+    unreadable(&staged);
     let port = MacPort::new(false);
 
     assert_eq!(
@@ -259,7 +257,13 @@ fn a_copy_that_cannot_be_read_changes_nothing_and_is_said() {
         Err(DiscardRefused::KeepFailed)
     );
 
-    assert_eq!(pc.engine.lost_folder_word(), Some(LostFolderWord::NotKept));
+    let named = |pc: &Pc| match pc.engine.lost_folder_word() {
+        Some(LostFolderWord::Unreadable(files)) => files.names,
+        word => panic!("{word:?}"),
+    };
+    assert_eq!(named(&pc), ["Notes of A.txt"]);
+    let printed = format!("{:?}", pc.engine.lost_folder_word());
+    assert!(!printed.contains("Notes") && !printed.contains("switch-mac"), "no name or path in a log: {printed}");
     assert_eq!(pc.db().owner().unwrap(), Some(owner()));
     assert!(pc.contents().join("\n").contains("op-mac-edit"));
     assert!(staged.exists());
@@ -267,11 +271,84 @@ fn a_copy_that_cannot_be_read_changes_nothing_and_is_said() {
         pc.engine.start_sync_with(pc.root(), &port),
         Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
     );
-    assert_eq!(pc.engine.lost_folder_word(), Some(LostFolderWord::NotKept));
+    assert_eq!(named(&pc), ["Notes of A.txt"]);
     pc.sign_in(&owner());
     assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
     assert_eq!(pc.engine.lost_folder_word(), None);
     std::fs::remove_dir(&staged).unwrap();
+}
+
+/// "Go on anyway": what can be read is kept, the switch goes on, and the one that could not is counted. Without the
+/// question first, the same answer changes nothing.
+#[test]
+fn going_on_without_an_unreadable_copy_keeps_the_rest() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let staged = an_unsent_edit(&pc, b"typed by A");
+        let other_file = staged.with_extension("new");
+        std::fs::write(&other_file, b"a new file of A").unwrap();
+        row(&pc.db(), IDS[2], "New of A.txt", false, 0);
+        pc.db()
+            .enqueue_operation(&PendingOperation {
+                payload_path: Some(other_file.to_string_lossy().into_owned()),
+                ..queued("op-mac-new", OperationKind::UploadFile, IDS[2], None)
+            })
+            .unwrap();
+        unreadable(&staged);
+        let port = MacPort::new(false);
+
+        assert_eq!(
+            pc.engine.keep_the_rest_and_switch_with(pc.root(), &port),
+            Err(DiscardRefused::KeepFailed),
+            "nobody was told of it yet"
+        );
+        assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+
+        let done = pc.engine.keep_the_rest_and_switch_with(pc.root(), &port).unwrap();
+
+        assert_eq!(done.start, STARTED);
+        assert_eq!(std::fs::read(done.kept_in.join("New of A.txt")).unwrap(), b"a new file of A");
+        let Some(LostFolderWord::Kept(kept)) = pc.engine.lost_folder_word() else { panic!("it is told") };
+        // The disk gives a folder no second name, so here it is only counted.
+        assert_eq!((kept.files, kept.damaged, kept.others), (1, 0, 1));
+        assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        std::fs::remove_dir(&staged).unwrap();
+    });
+}
+
+/// A copy no program may read, but the disk can still name: it is in the kept folder with the same bytes.
+#[cfg(unix)]
+#[test]
+fn a_copy_without_permission_is_kept_under_a_second_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let staged = an_unsent_edit(&pc, b"typed by A");
+        let allow = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(&staged, 0o000);
+        if std::fs::read(&staged).is_ok() {
+            return; // Run as root: everything can be read.
+        }
+        let port = MacPort::new(false);
+        assert!(pc.engine.keep_aside_and_switch_with(pc.root(), &port).is_err());
+
+        let done = pc.engine.keep_the_rest_and_switch_with(pc.root(), &port).unwrap();
+
+        let copy = done.kept_in.join("Notes of A (may be damaged).txt");
+        allow(&copy, 0o600);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"typed by A");
+        assert!(!staged.exists(), "only the second name is left");
+    });
+}
+
+/// Something is there, and its bytes cannot be read: a folder at its place.
+fn unreadable(staged: &Path) {
+    std::fs::remove_file(staged).unwrap();
+    std::fs::create_dir(staged).unwrap();
 }
 
 /// The staged copy's row, with a hash its bytes do not have.

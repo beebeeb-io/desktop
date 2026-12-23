@@ -311,6 +311,34 @@ mod tests {
         });
     }
 
+    /// A version before 0.9.4 fails on a word it does not know: the log holds none, and still says which changes are of
+    /// what is kept. Rows such a version wrote (no `kept`), and a word of a later one, are read too.
+    #[test]
+    fn the_log_holds_only_words_an_older_version_reads() {
+        let (_dir, db) = db();
+        put_in(&db, "one", "one.txt", None, false);
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| db.set_recursive_pin("one", true, 1).unwrap());
+        db.record_file_change("one", FpChangeKind::Deleted, None).unwrap();
+        for word in ["modified", "of_a_later_version"] {
+            db.test_execute(&format!(
+                "INSERT INTO fp_changes (seq, file_id, kind, recorded_at)
+                 SELECT MAX(seq) + 1, 'one', '{word}', 1 FROM fp_changes"
+            ))
+            .unwrap();
+        }
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT kind FROM fp_changes WHERE seq > ?1 ORDER BY seq").unwrap();
+        let words: Vec<String> = stmt.query_map([since], |row| row.get(0)).unwrap().collect::<Result<_>>().unwrap();
+        drop(stmt);
+        drop(conn);
+        assert_eq!(words, ["modified", "deleted", "modified", "of_a_later_version"]);
+        let page = db.list_file_changes_paged(Some(since.to_string().as_bytes()), 100).unwrap().unwrap().0;
+        let kinds: Vec<FpChangeKind> = page.into_iter().map(|change| change.kind).collect();
+        use FpChangeKind::{Deleted, Kept, Modified};
+        assert_eq!(kinds, [Kept, Deleted, Modified, Modified]);
+    }
+
     /// A folder of many files is logged once each.
     #[test]
     fn a_kept_folder_of_many_files_is_logged_in_one_change() {
