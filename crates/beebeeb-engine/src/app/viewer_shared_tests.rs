@@ -1,12 +1,14 @@
 //! A change this account makes to an item somebody else shared with it: the item stays readable for its owner. Two
 //! accounts with their own keys and real key wraps (`test_api::fake_shared`): a file in a shared folder and a file
 //! shared by itself, both with write permission, their current version uploaded with version metadata and without. The
-//! member changes them the ways the app has: in the sync folder (an edit, a rename, a move) and in the app's own
-//! editor. After each, the name and the content on the server are opened with the owner's key.
+//! member changes them the ways the app has: in the sync folder (an edit, a rename, a move, a delete) and in the app's own
+//! editor. After each, the name and the content on the server are opened with the owner's key. And what an older version
+//! left in the queue: its refused changes go out once, its refused deletes never.
 
 use super::*;
 use crate::api_client::ApiClient;
 use crate::engine_bridge::EngineBridge;
+use crate::state_db::{FileStatus, OperationKind, OperationPauseReason, RefusedShared, RetryOutcome};
 use crate::test_api::fake_shared::{CONTENT, Keys, MINE, NOTES, OLD, PLAN, SharedDrive, Uploaded};
 
 const EACH: [Uploaded; 2] = [Uploaded::WithoutMetadata, Uploaded::Protected];
@@ -85,6 +87,30 @@ impl Pc {
 
     fn rename(&self, id: &str, name: &str) {
         self.put(id, self.place(id).parent().unwrap(), name);
+    }
+
+    fn delete(&self, id: &str) {
+        let place = self.place(id);
+        std::fs::remove_file(&place).unwrap();
+        let handled = crate::watcher::handle_delete(&self.bridge, self.root.path(), &place);
+        self.runtime.block_on(handled);
+        let queued = self.db.list_operations_for_file(id).unwrap();
+        assert_eq!(queued.last().map(|op| &op.kind), Some(&OperationKind::TrashFile), "the delete is queued");
+    }
+
+    /// The change of `id` in the queue rests, as an older version left one the server refused. Its operation.
+    fn stopped(&self, id: &str) -> String {
+        let op = self.db.list_operations_for_file(id).unwrap().pop().expect("queued");
+        let error = Some("HTTP status client error (403 Forbidden)");
+        self.db
+            .record_operation_pause(&op.op_id, OperationPauseReason::Permission, error, self.now.get())
+            .unwrap();
+        op.op_id
+    }
+
+    /// What the engine does with those at its start.
+    fn start_again(&self) -> Option<RefusedShared> {
+        self.bridge.release_refused_shared_changes(self.root.path(), self.now.get()).unwrap()
     }
 
     /// A save in the app's editor of `text`, made from `version`.
@@ -193,6 +219,94 @@ fn a_save_in_the_editor_stays_readable_for_the_owner() {
         pc.send();
         pc.shared_differs(id, name, text.as_bytes())
     });
+}
+
+#[test]
+fn a_delete_in_the_shared_folder_goes_to_the_owners_trash() {
+    for uploaded in EACH {
+        let pc = Pc::new(uploaded);
+        pc.delete(PLAN);
+        pc.send();
+        assert_eq!(pc.drive.changes_sent(), [format!("DELETE /api/v1/files/{PLAN}")], "{uploaded:?}");
+        assert_eq!(pc.drive.owner.live_file_ids(), [NOTES], "{uploaded:?}");
+        assert!(pc.db.list_operations_for_file(PLAN).unwrap().is_empty(), "{uploaded:?}: it left the queue");
+    }
+}
+
+/// A delete needs no key, so it does not wait for a rename of the same item that does.
+#[test]
+fn a_delete_does_not_wait_for_a_rename_without_the_items_key() {
+    let pc = Pc::new(Uploaded::Protected);
+    pc.drive.tell_keys(Keys::NotYet);
+    pc.rename(PLAN, "renamed.txt");
+    pc.send();
+    pc.delete(PLAN);
+    // One step for the rename to leave the queue, one for the delete.
+    pc.send();
+    pc.send();
+    assert_eq!(pc.drive.changes_sent(), [format!("DELETE /api/v1/files/{PLAN}")]);
+    assert!(pc.db.list_operations_for_file(PLAN).unwrap().is_empty());
+}
+
+/// The changes an older version had refused go out at the first start, sealed for the owner, and only then.
+#[test]
+fn a_change_an_older_version_stopped_is_sent_once() {
+    for uploaded in EACH {
+        let pc = Pc::new(uploaded);
+        let edited = "written before the update\n";
+        pc.edit(NOTES, edited);
+        pc.rename(PLAN, "renamed.txt");
+        pc.stopped(NOTES);
+        pc.stopped(PLAN);
+        pc.send();
+        assert_eq!(pc.drive.changes_sent(), Vec::<String>::new(), "{uploaded:?}: they rest");
+
+        assert_eq!(pc.start_again(), Some(RefusedShared { released: 2, taken_back: 0 }), "{uploaded:?}");
+        pc.send();
+        assert_eq!(pc.shared_differs(NOTES, "notes.txt", edited.as_bytes()), None, "{uploaded:?}");
+        assert_eq!(pc.shared_differs(PLAN, "renamed.txt", CONTENT), None, "{uploaded:?}");
+
+        // One that is refused after that rests as any other, also after the next start.
+        let sent = pc.drive.changes_sent().len();
+        pc.rename(PLAN, "renamed again.txt");
+        pc.stopped(PLAN);
+        assert_eq!(pc.start_again(), None, "{uploaded:?}");
+        pc.send();
+        assert_eq!(pc.drive.changes_sent().len(), sent, "{uploaded:?}: nothing more is sent");
+    }
+}
+
+/// An edit that rested while the owner saved a newer version does not go over that version, and stays on this PC.
+#[test]
+fn a_stopped_edit_never_goes_over_a_newer_version() {
+    let pc = Pc::new(Uploaded::Protected);
+    let (mine, theirs) = ("written before the update\n", "written by the owner since\n");
+    pc.edit(PLAN, mine);
+    pc.stopped(PLAN);
+    pc.drive.owner.push_newer_version(PLAN, theirs.as_bytes()).unwrap();
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 1, taken_back: 0 }));
+    pc.send();
+    let opened = pc.drive.opened_by(&pc.drive.owner, PLAN);
+    assert_eq!(opened, Ok(("plan.txt".into(), theirs.as_bytes().to_vec())));
+    assert_eq!(std::fs::read(pc.place(PLAN)).unwrap(), mine.as_bytes());
+    let op = pc.db.list_operations_for_file(PLAN).unwrap().pop().expect("the edit is kept in the queue");
+    let staged = std::fs::read(op.payload_path.expect("its staged copy")).unwrap();
+    assert_eq!(staged, mine.as_bytes());
+}
+
+/// A delete an older version had refused is never sent: not by Try again, and at the first start it is taken back.
+#[test]
+fn a_delete_an_older_version_stopped_is_taken_back() {
+    let pc = Pc::new(Uploaded::Protected);
+    pc.delete(PLAN);
+    let op = pc.stopped(PLAN);
+    assert_eq!(pc.db.retry_unsent_change(&op, pc.now.get()).unwrap(), RetryOutcome::Held);
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 0, taken_back: 1 }));
+    pc.send();
+    assert_eq!(pc.drive.changes_sent(), Vec::<String>::new());
+    assert!(pc.db.list_operations_for_file(PLAN).unwrap().is_empty());
+    assert_eq!(pc.db.get_file(PLAN).unwrap().map(|row| row.status), Some(FileStatus::CloudOnly));
+    assert_eq!(pc.start_again(), None);
 }
 
 /// Without the item's key nothing is sent. The change stays queued with its bytes, is listed, and goes out once the

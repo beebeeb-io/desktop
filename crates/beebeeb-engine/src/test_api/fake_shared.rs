@@ -3,7 +3,8 @@
 //!
 //! The items stay the owner's ([`FakeAccount`], its key and its rows). The member's session gets them as the server
 //! gives them to somebody else: the invites and the folder's key list with the real key wraps, rows and lists without
-//! a top-level version number, and the owner's upload and update routes behind the server's own checks ([`refused`]):
+//! a top-level version number, and the owner's upload, update and trash routes behind the server's own checks
+//! ([`refused`]): every write into somebody else's item says that it is sealed for its owner ([`refused_undeclared`]),
 //! a protected version is replaced only with its version metadata, `complete` publishes a name only while the file has
 //! the name it had at `init`, a protected file is renamed only by a client that keeps its metadata, and a member moves
 //! an item only inside the share. The member's own files pass the same checks.
@@ -145,9 +146,38 @@ fn named(req: &Request) -> (Option<String>, Option<String>) {
     }
 }
 
+/// The server's rule for a write into somebody else's item: only from a call that declares it, asked before anything
+/// else. An undeclared delete by this app has its own answer, and what was shared itself is its owner's to delete. The
+/// server does not look at the declaration on an item of the caller's own; here it is a fault, because it is not true.
+fn refused_undeclared(req: &Request, member: bool) -> Option<Reply> {
+    let (id, session) = named(req);
+    let writes = match req.method.as_str() {
+        "PATCH" | "DELETE" => true,
+        "GET" => false,
+        _ => session.is_some() || req.route() == "POST /api/v1/uploads/init",
+    };
+    if !writes {
+        return None;
+    }
+    let declared = req.header("x-beebeeb-capabilities").is_some_and(|all| all.contains("shared-write-v1"));
+    let trash = req.method == "DELETE";
+    match (member, declared) {
+        (false, true) => Some(Reply::error(400, "not_somebody_elses_item")),
+        (true, false) if trash => Some(Reply::error(409, "protected_folder")),
+        (true, false) => Some(Reply::error(403, "shared_write_unsupported")),
+        (true, true) if trash && id.is_some_and(|id| id == TEAM || id == NOTES) => {
+            Some(Reply::error(403, "share_root"))
+        }
+        _ => None,
+    }
+}
+
 /// The server's refusal of `req` on an item of `account`, before the account's own route answers it. `member`: the
 /// caller is not the owner.
 fn refused(account: &FakeAccount, kept: &Kept, req: &Request, member: bool) -> Option<Reply> {
+    if let Some(refusal) = refused_undeclared(req, member) {
+        return Some(refusal);
+    }
     let body = req.json();
     let (id, session) = named(req);
     let protected = id.as_ref().is_some_and(|id| kept.protected.contains(id));
@@ -181,6 +211,12 @@ fn refused(account: &FakeAccount, kept: &Kept, req: &Request, member: bool) -> O
 fn answer(account: &FakeAccount, routes: &Handler, kept: &Mutex<Kept>, req: &Request, member: bool) -> Reply {
     let mut kept = kept.lock().unwrap();
     if let Some(refusal) = refused(account, &kept, req, member) {
+        // A session that is refused for what its call declares is ended.
+        if refusal.status == 403
+            && let (_, Some(session)) = named(req)
+        {
+            kept.sessions.remove(&session);
+        }
         return refusal;
     }
     let mut own = req.clone();
