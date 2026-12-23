@@ -6,14 +6,9 @@ use crate::app::{KeptFromLostFolder, LostFolderWord};
 use crate::config::{CONFIG_DIR_OVERRIDE, DesktopConfig};
 use crate::local_state::RebuiltCheck;
 
-/// Where the app stages: a file name of this test's own.
+/// A file where the app stages.
 fn staged(pc: &Pc, name: &str, bytes: &[u8]) -> PathBuf {
-    let folder = crate::local_state::disposable_cache_roots(&TEST)
-        .into_iter()
-        .next()
-        .unwrap()
-        .join(format!("moved-aside-{}", std::process::id()))
-        .join(pc.temp.path().file_name().unwrap());
+    let folder = pc.engine.staging_folders().remove(0);
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join(name);
     std::fs::write(&path, bytes).unwrap();
@@ -163,5 +158,59 @@ fn a_start_that_can_keep_the_copies_later_says_try_again() {
         assert_ne!(pc.start(), Err(SyncStartRefused::Other));
         assert_eq!(kept(&pc).files, 1);
         assert!(!copy.exists());
+    });
+}
+
+/// A corrupt database names nothing: the staged copies nothing else names are kept and told, and then it goes. One
+/// the database in use names stays, and one a lost folder's database names is that one's.
+#[test]
+fn what_a_corrupt_database_had_to_send_is_kept_and_told_before_it_goes() {
+    with_settings(|| {
+        let pc = Pc::new();
+        pc.sign_in(&owner());
+        let aside = pc.engine.config.state_dir.join("state.db.corrupt");
+        std::fs::write(&aside, b"not a database, for longer than the header of one is".repeat(20)).unwrap();
+        let plain = staged(&pc, "55555555-plain", b"typed, never sent");
+        let sealed = staged(&pc, "66666666-sealed", b"BBSN\x01\x01 and more");
+        let live = staged(&pc, "77777777-live", b"still to be sent");
+        let db = pc.db();
+        db.set_owner(&owner()).unwrap();
+        db.track_staged_payload(&live.to_string_lossy(), None, false).unwrap();
+        drop(db);
+        let lost = staged(&pc, "88888888-lost", b"of a lost folder");
+        let lost_aside = a_database_moved_aside(&pc, &lost);
+
+        let _ = pc.start();
+        let told = kept(&pc);
+        assert_eq!((told.files, told.sealed, told.of_another_account), (1, 1, false));
+        let folder = told.folder.unwrap();
+        assert_eq!(listing(&folder), ["Unnamed 55555555"]);
+        assert_eq!(std::fs::read(folder.join("Unnamed 55555555")).unwrap(), b"typed, never sent");
+        let note = DesktopConfig::load_for(&TEST).unwrap().kept_unsent_untold;
+        assert_eq!(note.map(|note| (note.files, note.sealed)), Some((1, 1)), "told also after a restart");
+        assert!(!plain.exists() && !sealed.exists() && !aside.exists());
+        assert!(live.exists() && lost.exists() && lost_aside.exists());
+    });
+}
+
+#[test]
+fn a_corrupt_database_stays_while_its_copies_cannot_be_kept() {
+    with_settings(|| {
+        let pc = Pc::new();
+        pc.sign_in(&owner());
+        let aside = pc.engine.config.state_dir.join("state.db.corrupt");
+        std::fs::write(&aside, b"not a database, for longer than the header of one is".repeat(20)).unwrap();
+        let copy = staged(&pc, "99999999-plain", b"typed, never sent");
+        // A file where the folder for the kept copies goes.
+        let kept_root = pc.engine.kept_root().unwrap();
+        std::fs::write(&kept_root, b"in the way").unwrap();
+        let _ = pc.start();
+        assert_eq!(pc.engine.lost_folder_word(), None);
+        assert!(copy.exists() && aside.exists());
+
+        std::fs::remove_file(&kept_root).unwrap();
+        let _ = pc.start();
+        assert_eq!(kept(&pc).files, 1);
+        assert!(!copy.exists() && !aside.exists());
     });
 }

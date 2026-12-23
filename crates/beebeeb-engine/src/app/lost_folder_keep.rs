@@ -558,7 +558,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder
     /// (always that one without a `root`).
-    fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
+    pub(super) fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
         let there = root.and_then(|root| root.ancestors().skip(1).find(|folder| folder.is_dir()));
         if let Some(folder) = there.and_then(|folder| new_kept_folder(folder).ok()) {
             return Some(folder);
