@@ -8,9 +8,8 @@
 - **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
 - **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
-- **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` stays on your Mac and is not sent until it gets another name.
+- **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
 - **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
-- **Dragging between Beebeeb folders in Finder (Mac):** this makes a copy instead of moving the item. Move it in the app for now.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
@@ -30,6 +29,8 @@
 - **Shared with me (Windows):** this folder only shows what others share with you. A folder of your own with that name gets its own place beside it on your PC, and keeps its name in Beebeeb.
 - **A new file in a folder that goes to the Trash:** when it was never sent, a copy stays on your computer, also after the Trash is emptied.
 - **Waiting without a connection or space:** changes keep waiting and are sent when it is possible again.
+- **Dragging between Beebeeb folders in Finder (Mac):** this moves the item now, instead of making a copy.
+- **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` is sent like any other file, once it has not changed for a minute.
 - **Search:** it uses much less of your computer's memory, on Windows and on a Mac, also with very many files.
 - **Changing accounts:** changes that were never sent are kept, and Beebeeb asks what to do with them.
 - **Deleting your account:** the app says that a plan bought through Apple goes on until you cancel it with Apple.
