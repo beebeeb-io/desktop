@@ -31,7 +31,10 @@ use digest::BucketDigests;
 #[cfg(test)]
 pub(crate) use in_memory::{LocalSearchIndex, LocalSearchRecord, build_local_index, query_local_index};
 pub(crate) use names::refresh_search_index_unless_busy;
-pub use names::{Searched, is_database_busy, refresh_search_index, search_built, search_index_built, search_local};
+pub use names::{
+    SearchIndexRefresh, Searched, is_database_busy, refresh_search_index, search_built, search_index_built,
+    search_local,
+};
 use push::sync_local_index_to_store;
 pub use push::{
     CapReached, MAX_REQUESTS_PER_WINDOW, REQUEST_WINDOW, RequestBudget, SearchClock, SearchSyncState, SystemClock,
@@ -159,7 +162,8 @@ impl IncrementalLocalIndex {
     }
 
     /// Bring the index up to date with `state.db`; returns how many names changed since anyone last did (0 = nothing
-    /// to sync).
+    /// to sync). Also 0 while the index has to wait (too little room on the disk, or the last read of every file just
+    /// failed): what is held here then stays as it was, and the log said why.
     pub fn refresh(&mut self, db: &StateDb) -> anyhow::Result<usize> {
         self.refresh_unless(db, &|| false)
     }
@@ -167,8 +171,11 @@ impl IncrementalLocalIndex {
     /// [`Self::refresh`] that ends in an error once `stop` says so, asked while it waits for its turn and between pages.
     /// Nothing held here changes then.
     pub(crate) fn refresh_unless(&mut self, db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
-        let changed = names::refresh(db, stop)?;
-        let digests = names::digests(db)?;
+        let changed = match names::refresh(db, stop) {
+            Err(error) if error.is::<names::PutOff>() => return Ok(0),
+            refreshed => refreshed?,
+        };
+        let digests = names::known_digests(db)?;
         // A quick search may have read the changes first: the numbers then say it.
         if self.files.is_none() || changed > 0 || digests != self.digests {
             self.files = Some(db.search_name_count()?);

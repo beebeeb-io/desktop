@@ -13,6 +13,9 @@ failing in both) or `not built`. State on 2026-11-12: 4 of 4 built (#332), and l
 | DW-0802b | Results during a first sign-in: the "Still getting your files ready" note with the live count | built (light and dark: geometry 122, pixels 122, text 48, icons 30, fills 21, frame tiles 63481 checked, 0 failing) |
 | DW-0803 | No results for "harbr" | built (light and dark: geometry 96, pixels 96, text 33, icons 25, fills 18, frame tiles 63481 checked, 0 failing) |
 
+Beside the board's frames `--scene` knows `search-no-room` (`RENDER_SCENES`): "Search isn't available yet" while the
+disk is too full for the index, with what helps (`NEEDS_ROOM`) and Try again. The board draws no such state.
+
 ## How it works
 
 Search is a state of the Files window. The registry's Files line (`shell/files_frame.rs`) asks
@@ -27,7 +30,8 @@ flowchart LR
     open -- "true, words" --> answer{"search(query, narrow)"}
     answer -- "matches" --> results["DW-0802 results (DW-0802b while the list loads)"]
     answer -- "none" --> none["DW-0803 No results"]
-    honest & recent & results & none -- "Esc or the field's x" --> files
+    answer -- "NoRoom" --> room["Search needs more room (search-no-room)"]
+    honest & recent & results & none & room -- "Esc or the field's x" --> files
     results -- "Enter, a double-click" --> item["the open item (DW-0408)"]
     item -- "Back" --> results
 ```

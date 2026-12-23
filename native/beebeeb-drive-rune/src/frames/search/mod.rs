@@ -30,7 +30,7 @@ use crate::frames::{self, Intent};
 use crate::shell::app::Section;
 use crate::ui::gate::Scene;
 use crate::ui::keys::SEARCH_KEY;
-use source::{Answer, BoardSearch, Hit, Loading, Narrow, SearchSource, Unwired};
+use source::{Answer, BoardSearch, Hit, Loading, Narrow, NoRoom, SearchSource, Unwired};
 
 /// What the Search group keeps on `State` (`frames::Ui::find`).
 pub struct SearchUi {
@@ -185,6 +185,13 @@ pub const NOT_THIS_ACCOUNTS: (&str, &str) = (
     concat!("Search shows your files once ", beebeeb_engine::device_word!(), " has synced with your account."),
 );
 
+/// The line under "not available" while the disk is too full for the index (`Answer::NoRoom`).
+pub const NEEDS_ROOM: &str = concat!(
+    "Search needs more room. Free up some space on ",
+    beebeeb_engine::device_word!(),
+    ", then try again."
+);
+
 /// What the content area shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shows {
@@ -226,8 +233,8 @@ impl SearchUi {
             return Shows::Recent(self.source.recent());
         }
         match self.source.search(query, self.narrow) {
-            // The same body; the reason line is `unavailable_reason`'s.
-            Answer::Unavailable | Answer::NotThisAccounts => Shows::Unavailable,
+            // The same body; its line is `needs_room`'s and the reason line `unavailable_reason`'s.
+            Answer::Unavailable | Answer::NotThisAccounts | Answer::NoRoom => Shows::Unavailable,
             Answer::Searching => Shows::Searching,
             Answer::Found { hits, loading } if hits.is_empty() => Shows::Nothing { loading },
             Answer::Found { hits, loading } => Shows::Results { hits, loading },
@@ -246,8 +253,15 @@ impl SearchUi {
         }
         match self.source.search(typed.trim(), self.narrow) {
             Answer::NotThisAccounts => Some(NOT_THIS_ACCOUNTS),
-            Answer::Unavailable | Answer::Searching | Answer::Found { .. } => None,
+            Answer::Unavailable | Answer::NoRoom | Answer::Searching | Answer::Found { .. } => None,
         }
+    }
+
+    /// Search is not available because the disk is too full for the index: the body then says [`NEEDS_ROOM`]. Asked as
+    /// [`unavailable_reason`](Self::unavailable_reason) is.
+    pub fn needs_room(&self, typed: &str) -> bool {
+        matches!(self.shows(typed), Shows::Unavailable)
+            && self.source.search(typed.trim(), self.narrow) == Answer::NoRoom
     }
 
     /// The selected result's place among `hits`: the one chosen, else the first.
@@ -627,7 +641,7 @@ fn results_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// A board frame: the Files window searching, the field focused (as the board draws it).
-fn scene(s: &mut State, typed: &str, source: BoardSearch) {
+fn scene(s: &mut State, typed: &str, source: impl SearchSource + 'static) {
     crate::frames::go(s, Section::Files);
     s.search = TextEdit::new(typed);
     s.frames.find = SearchUi {
@@ -662,6 +676,14 @@ pub fn dw_0802b(s: &mut State) {
 pub fn dw_0803(s: &mut State) {
     scene(s, "harbr", BoardSearch::new());
 }
+
+/// The disk is too full for the index: what Search says of it, with Try again.
+fn no_room(s: &mut State) {
+    scene(s, "Contr", NoRoom);
+}
+
+/// The names `--scene` knows beside the board's (`frames::scenes`).
+pub const RENDER_SCENES: &[Scene<State>] = &[("search-no-room", no_room)];
 
 /// The board frames of Search (`--scene DW-0801`, the frame gate).
 pub const FRAMES: &[Scene<State>] = &[

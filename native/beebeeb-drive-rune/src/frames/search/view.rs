@@ -71,7 +71,7 @@ pub fn window(s: &State, cx: &mut Cx<State>) -> El {
     let ui = &s.frames.find;
     let shows = actions::shows(s);
     let content = match &shows {
-        Shows::Unavailable => unavailable(ui.unavailable_reason(&s.search.text), &t),
+        Shows::Unavailable => unavailable(ui.unavailable_reason(&s.search.text), ui.needs_room(&s.search.text), &t),
         Shows::Searching => searching(&t),
         Shows::Recent(recent) => recent_searches(recent, &t),
         Shows::Results { hits, loading } => results(s, hits, *loading, &t),
@@ -243,8 +243,9 @@ fn search_field(s: &State, t: &Theme) -> El {
 
 /// A window whose search is not wired, or whose index could not be built: it says so and offers Try again, which
 /// builds the index again (`SearchSource::rebuild`). With a reason (`SearchUi::unavailable_reason`: this PC's local
-/// state is another account's) it says why, in Photos' words; never an account's name, email or count.
-fn unavailable(reason: Option<(&'static str, &'static str)>, t: &Theme) -> El {
+/// state is another account's) it says why, in Photos' words; never an account's name, email or count. `needs_room`
+/// (`SearchUi::needs_room`): the disk is too full for the index, and the line under the title says what helps.
+fn unavailable(reason: Option<(&'static str, &'static str)>, needs_room: bool, t: &Theme) -> El {
     let retry = try_again("search-unavailable", t).on_press(|s: &mut State| s.frames.find.source.rebuild());
     let why = reason.map(|(title, line)| {
         col()
@@ -274,7 +275,7 @@ fn unavailable(reason: Option<(&'static str, &'static str)>, t: &Theme) -> El {
                 ViewState::Failed {
                     key: "search-unavailable",
                     title: UNAVAILABLE_TITLE,
-                    why: UNAVAILABLE_TEXT,
+                    why: if needs_room { super::NEEDS_ROOM } else { UNAVAILABLE_TEXT },
                     retry: Some(retry),
                 },
                 t,
