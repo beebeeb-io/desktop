@@ -718,6 +718,8 @@ pub use superseded::Superseded;
 // New files and folders in a folder somebody else shared: where they are, and their move.
 mod new_in_share;
 pub use new_in_share::PlaceOfNew;
+// Which keys open the content of a shared file's version.
+mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
 pub use release_refused::RefusedShared;

@@ -348,7 +348,7 @@ pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
 }
 
-/// `file_key`: the key that opens the served name (`shared_roots::key_of_served_shared_name`). `None`: none does, and
+/// `file_key`: the key that opens the served name (`EngineBridge::key_of_shared_version`). `None`: none does, and
 /// a file this PC knows keeps its name, version, size and times, so the copy here is not replaced by one that cannot be
 /// opened. It is marked until a name opens.
 pub(super) fn apply_shared_metadata_file_row(
@@ -832,7 +832,8 @@ pub(super) fn record_name_readability(
             }
         }
     } else if !path.is_empty() && db.set_name_unreadable(file_id, false)? {
-        tracing::info!(file_id = %file_id, "the name of this item can be read again");
+        // A line per file, and a shared folder whose keys are back can have many.
+        tracing::debug!(file_id = %file_id, "the name of this item can be read again");
     }
     Ok(())
 }
