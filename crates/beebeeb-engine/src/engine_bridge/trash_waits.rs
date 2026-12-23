@@ -69,7 +69,7 @@ impl EngineBridge {
 }
 
 /// Undo of a delete [`EngineBridge::queue_trash_that_waits`] queued: it leaves the queue unsent, and the item is live
-/// again, a folder with what went with it. The placeholder pass makes their entries. `false`: it was sent, or tried.
+/// again, a folder with what went with it. The placeholder pass makes their entries. `false`: it may have been sent.
 pub(crate) fn take_back_waiting_trash(db: &StateDb, file_id: &str) -> Result<bool, rusqlite::Error> {
     let _landing = trash_landing();
     let undone = db.take_back_app_trash(file_id, &HashSet::new(), &HashSet::new())?;
