@@ -10,6 +10,8 @@
 - **Dragging between Beebeeb folders in Finder (Mac):** this makes a copy instead of moving the item. Move it in the app for now. The next version fixes this.
 - **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` stays on your Mac and is not sent until it gets another name.
 - **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
+- **Folders shared with you:** they don't open in the app's own window yet. Open them on the web, or on Windows in File Explorer.
+- **Changing something another person shared with you:** don't do that in the app or in the Beebeeb folder yet. Send your version to the owner. The next version handles these changes.
 - **A second account on the same Mac:** once an account has synced on a Mac, another account can sign in there but does not sync. The first account keeps working as before.
 - **Going back:** if you go back to 0.9.2, turn the backup of your folders on again in Backups, and once more after you update.
 - **Linux:** the Linux app cannot sign in yet.
