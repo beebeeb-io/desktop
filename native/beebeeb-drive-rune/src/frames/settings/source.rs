@@ -562,6 +562,13 @@ impl BoardSettings {
         }
     }
 
+    /// DW-0789b with these lines as the newer version's notes.
+    #[cfg(test)]
+    pub fn with_note_lines(mut self, lines: Vec<String>) -> Self {
+        self.about.notes.lines = lines;
+        self
+    }
+
     /// DW-0751, Rules: the last check for a newer version failed.
     #[cfg(test)]
     pub fn with_check_failed(mut self) -> Self {
