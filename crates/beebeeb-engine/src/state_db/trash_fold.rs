@@ -141,7 +141,7 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
                  SELECT ?1, 0
                  UNION
                  SELECT f.file_id, inside.depth + 1 FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
-                  WHERE inside.depth < 512 AND +f.status = 'trashing' AND +f.namespace = 'my_files'
+                  WHERE inside.depth < 512 AND +f.status = 'trashing'
                     AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                      WHERE o.file_id = f.file_id AND o.kind = 'trash_file')
                     AND f.file_id NOT IN (SELECT value FROM json_each(?2))
@@ -155,14 +155,18 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
 }
 
 /// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that waits (it is being sent, or was
-/// refused), or the folder it was in is not live.
+/// refused), or the folder it was in is not live. Nor for an item someone shared with this person once its trash was
+/// tried: the account may have it, and only the owner can restore it.
 fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
     let before: Option<String> = conn
         .prepare_cached(
             "SELECT COALESCE(CASE WHEN json_valid(o.metadata_json)
                                   THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
                FROM operation_queue o JOIN files f ON f.file_id = o.file_id
-              WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing' AND f.namespace = 'my_files'
+              WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing'
+                AND (f.namespace = 'my_files'
+                     OR NOT EXISTS (SELECT 1 FROM operation_queue t
+                                     WHERE t.file_id = ?1 AND t.kind = 'trash_file' AND t.attempts != 0))
                 AND (COALESCE(f.parent_id, '') = ''
                      OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND p.status != 'trashing'))
                 AND NOT EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = ?1 AND t.kind = 'trash_file'
