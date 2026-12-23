@@ -12,8 +12,9 @@ use crate::state_db::{OperationKind, PendingOperation};
 const QUIET: Duration = Duration::from_secs(25);
 /// The longest wait after the first delete.
 const LONGEST: Duration = Duration::from_secs(10 * 60);
-/// The retry time a waiting trash gets: past [`LONGEST`], for when nothing releases it.
-const HELD_SECS: i64 = 11 * 60;
+/// The retry time a waiting trash gets, for when nothing releases it. Far past [`LONGEST`]: the deletes of a large folder
+/// can take longer than that to handle, and none of them may be sent before the folder's own is.
+const HELD_SECS: i64 = 60 * 60;
 
 #[derive(Debug)]
 struct Burst {
@@ -81,8 +82,10 @@ impl TrashHold {
     }
 }
 
-/// The trashes that waited are due now. A failure leaves them to their own time.
-pub(super) fn release(bridge: &EngineBridge) {
+/// The trashes that waited are due now, but for those in a shared folder that was deleted as a whole. A failure leaves
+/// them to their own time.
+pub(super) fn release(bridge: &EngineBridge, sync_root: &Path) {
+    keep_shares_that_are_gone(bridge, sync_root);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
