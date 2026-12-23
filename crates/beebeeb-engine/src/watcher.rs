@@ -801,7 +801,7 @@ pub(crate) async fn handle_delete_with(
         crate::engine_bridge::tell_refused(true);
         return;
     }
-    if entry.is_dir() && keep_for_what_is_outside(bridge, path, &entry) {
+    if entry.is_dir() && keep_for_what_is_outside(bridge, sync_root, path, &entry) {
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
@@ -828,9 +828,14 @@ pub(crate) async fn handle_delete_with(
 
 /// The folder `entry` was deleted at `path` while something the account has in it is at another place here, and goes back
 /// into it (`send_rename` writes such a line). In the Trash with the folder it would be gone for no reason, so nothing is
-/// sent: the folder is only online, the placeholder pass makes it, and the mover brings back what belongs in it. What
-/// was deleted in it has its own delete. `true` also when it is not known.
-fn keep_for_what_is_outside(bridge: &EngineBridge, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+/// sent: the folder is only online, with what went with it, the placeholder pass makes them, and the mover brings back what
+/// belongs in it. A delete that Windows reported of something in it is one of its own. `true` also when it is not known.
+fn keep_for_what_is_outside(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    path: &std::path::Path,
+    entry: &crate::state_db::FileEntry,
+) -> bool {
     use crate::state_db::FileStatus;
     let db = bridge.db();
     match db.has_an_entry_outside(&entry.file_id) {
@@ -838,7 +843,10 @@ fn keep_for_what_is_outside(bridge: &EngineBridge, path: &std::path::Path, entry
         Ok(true) => {}
         Err(e) => tracing::warn!(error = %e, "upload driver: what is in a deleted folder could not be read"),
     }
-    if let Err(e) = db.set_status_if(&entry.file_id, FileStatus::Local, FileStatus::CloudOnly) {
+    // None: its create still waits, say. Then only the folder itself.
+    if missing_files::folder_comes_back(bridge, sync_root, &entry.file_id) == 0
+        && let Err(e) = db.set_status_if(&entry.file_id, FileStatus::Local, FileStatus::CloudOnly)
+    {
         tracing::warn!(error = %e, "upload driver: a folder that stays could not be made online only");
     }
     // The change journal tells of the same delete later.
