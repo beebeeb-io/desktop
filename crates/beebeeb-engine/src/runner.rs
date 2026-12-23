@@ -166,12 +166,13 @@ async fn retry_due(at: Option<tokio::time::Instant>) {
 /// [`TICK_INTERVAL`] running [`sync_tick`], exits when the cancel
 /// channel fires.
 /// One INFO line for a finished phase of engine start or the first tick: its name, the milliseconds it took and a row
-/// count. No name or path (spec §11).
-fn phase_timing(phase: &'static str, started: std::time::Instant, rows: usize) {
+/// count. No name or path (spec §11). `phase` is spelled in words the log file's word list has, with spaces: any other
+/// word is written there as `<…>`. The count is `row_count`: a bare number of six digits is not written.
+fn phase_timing(phase: &'static str, started: std::time::Instant, row_count: usize) {
     tracing::info!(
         phase,
         ms = started.elapsed().as_millis() as u64,
-        rows,
+        row_count,
         "engine phase timing"
     );
 }
@@ -289,7 +290,7 @@ async fn run(
             return;
         }
     };
-    phase_timing("state-open", open_started, 0);
+    phase_timing("state open", open_started, 0);
     // LD-0113 §6.3: what this device backs up now (the device folder from the state DB's resolved layout), before
     // the engine bridge is registered for the delete and rename callbacks to ask.
     crate::backup_protect::refresh_own_backups(identity, &db);
@@ -486,7 +487,7 @@ async fn run(
     // teardown below (after the loop breaks) fires the cancel so the producer
     // stops — and drops its session token — on logout/lock/shutdown alongside
     // the rest of the engine.
-    phase_timing("account-binding", binding_started, 0);
+    phase_timing("account binding", binding_started, 0);
     let plan_started = std::time::Instant::now();
     let telemetry = Arc::new(Mutex::new(TelemetryState {
         engine_state: "running".to_string(),
@@ -514,7 +515,7 @@ async fn run(
             None => None,
         };
 
-    phase_timing("plan-ask", plan_started, usize::from(heartbeat.is_some()));
+    phase_timing("plan ask", plan_started, usize::from(heartbeat.is_some()));
     // Windows forced runner abort must also abort the separately spawned
     // heartbeat future; dropping a JoinHandle alone would detach its API owner.
     #[cfg(target_os = "windows")]
@@ -620,7 +621,7 @@ async fn run(
     #[cfg(target_os = "windows")]
     let _upload_watcher = crate::watcher::spawn(bridge.clone(), sync_root.clone());
 
-    phase_timing("driver-scaffold", scaffold_started, 0);
+    phase_timing("driver scaffold", scaffold_started, 0);
     emit_payload(&app, tracker.running());
 
     let mut tick = tokio::time::interval(TICK_INTERVAL);
@@ -874,7 +875,7 @@ async fn run(
                                 .await;
                         }
                         if !first_tick_logged {
-                            phase_timing("backup-scheduler", scheduler_started, source_count);
+                            phase_timing("backup start", scheduler_started, source_count);
                         }
                     }
                     Err(error) => tracing::debug!(%error, "backup: config unreadable; no pass this tick"),
@@ -919,7 +920,7 @@ async fn run(
                 }
                 if !first_tick_logged {
                     phase_timing(
-                        "first-pull",
+                        "first pull",
                         pull_started,
                         pulled.as_ref().map_or(0, |tick| tick.applied_item_ids.len()),
                     );
@@ -1024,6 +1025,15 @@ async fn run(
                         if !first_tick_logged {
                             phase_timing("reconcile", reconcile_started, tick.applied_item_ids.len());
                         }
+                        // The first tick names each step from here to the placeholder passes, with the time since the one
+                        // before it.
+                        let mut step_started = std::time::Instant::now();
+                        let mut step_ended = |phase: &'static str, row_count: usize| {
+                            if !first_tick_logged {
+                                phase_timing(phase, step_started, row_count);
+                            }
+                            step_started = std::time::Instant::now();
+                        };
                         // Task 2523 (F1): another device's version reaches the copy on this PC. Only at a tick whose
                         // pull came back (the rows the pass reads are fresh), before the queue step (on Linux that
                         // step sends the re-downloads it queues). Off the async workers: it may hash files. Windows:
@@ -1044,6 +1054,7 @@ async fn run(
                         };
                         #[cfg(target_os = "macos")]
                         let kept_both = 0;
+                        step_ended("kept edits", kept_both as usize);
                         if tick.reached_server && stale_copies_allowed {
                             let (pass_bridge, pass_root) = (bridge.clone(), sync_root.clone());
                             match tokio::task::spawn_blocking(move || pass_bridge.refresh_stale_copies(&pass_root))
@@ -1062,6 +1073,7 @@ async fn run(
                                 }
                             }
                         }
+                        step_ended("stale copies", 0);
                         // Drive-complete win-04: the place of a save made in the app that left the queue without
                         // landing (refused as stale and settled) goes back to its row's version. Every tick; a kept
                         // file among them joins the kept files' step below.
@@ -1081,6 +1093,7 @@ async fn run(
                                     tracing::warn!(%error, "own save: the sweep panicked; next tick retries")
                                 }
                             }
+                            step_ended("own save", 0);
                         }
                         // S6: a kept file this PC does not hold is fetched again, at the speed limit; none is started
                         // while a sign-out's send phase is armed (a paused tick returned above). Windows: off the tick.
@@ -1103,6 +1116,7 @@ async fn run(
                             );
                         }
                         drop(pull_and_passes);
+                        step_ended("kept files", 0);
                         if tick.reached_server
                             && last_refused_look
                                 .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600))
@@ -1110,6 +1124,7 @@ async fn run(
                             last_refused_look = Some(std::time::Instant::now());
                             bridge.learn_refusing_versions().await;
                         }
+                        step_ended("refused files", 0);
                         let completed_sync_work = queue_step(
                             &bridge,
                             &sync_root,
@@ -1120,6 +1135,7 @@ async fn run(
                         )
                         .await
                             + kept_both;
+                        step_ended("queue", tick.applied_item_ids.len());
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
@@ -1134,6 +1150,7 @@ async fn run(
                             tick_changed |= followed > 0;
                         }
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
+                        step_ended("cache limit", 0);
 
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted
                         // (`refresh_placeholders`), and a native Explorer pin / "Free up space" (which never touches

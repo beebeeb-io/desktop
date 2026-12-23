@@ -331,6 +331,11 @@ pub struct ScanMemo {
     pub skipped: usize,
     /// dc-166: folders and files the last pass looked at (0: it opened nothing).
     pub visited: usize,
+    /// The folders among `visited`, and those asked which folder they are: for the line at the end of a full walk.
+    pub(super) folders_seen: usize,
+    pub(super) folders_opened: usize,
+    /// What set `owe_full` between two ticks, for the same line.
+    pub(super) owed_why: Option<&'static str>,
     /// dc-166: files the last pass queued nothing for and must ask again (a change feed would not name them).
     pub(super) retry: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
@@ -431,7 +436,10 @@ pub(super) async fn scan_loop(
             {
                 Ok(mut gathered) => {
                     set_changes_pending(gathered.named());
-                    memo.owe_full |= memo.folders.note(&bridge, gathered.take_folders());
+                    if memo.folders.note(&bridge, gathered.take_folders()) {
+                        memo.owe_full = true;
+                        memo.owed_why = Some("folders changed");
+                    }
                     // What went while the scan ran is known now.
                     local_folders::set_scan_runs(false);
                     feed = Some(gathered);
@@ -449,6 +457,7 @@ pub(super) async fn scan_loop(
         let now = std::time::SystemTime::now();
         if now.duration_since(last_tick).is_ok_and(|gap| gap >= SCAN_INTERVAL * 4) {
             memo.owe_full = true;
+            memo.owed_why = Some("sleep");
         }
         last_tick = now;
 
@@ -496,10 +505,18 @@ pub fn scan_tick(
 ) {
     use super::change_feed::Changes;
     memo.missing.look(bridge, sync_root);
-    memo.owe_full |= memo.missing.walk_is_due();
+    // Why a full walk runs, for the line at its end only: the first reason that holds. What decides is `full` below.
+    let mut why = memo.owed_why.take().or(memo.owe_full.then_some("left work"));
+    if memo.missing.walk_is_due() {
+        memo.owe_full = true;
+        why = why.or(Some("files missing"));
+    }
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
-    memo.owe_full |= memo.folders.note(bridge, feed.take_folders());
+    if memo.folders.note(bridge, feed.take_folders()) {
+        memo.owe_full = true;
+        why = why.or(Some("folders changed"));
+    }
     let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
     // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.
@@ -509,9 +526,29 @@ pub fn scan_tick(
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);
     if full {
+        let why = match why {
+            _ if memo.since.is_none() => "start",
+            Some(why) => why,
+            None if changes == Changes::Unknown => "changes unknown",
+            None if backstop => "due by time",
+            None if memo.owe_listed => "list in",
+            None if bridge.wants_a_walk_for_an_entry() => "entry missing",
+            None => "backup folders changed",
+        };
+        let started = Instant::now();
         memo.folders.begin_full_walk();
         run_scan(bridge, sync_root, memo, None);
-        return memo.folders.settle(bridge, sync_root, true);
+        memo.folders.settle(bridge, sync_root, true);
+        // `opened_count`: the files looked at past their listing, and the folders asked which folder they are.
+        tracing::info!(
+            why,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            folder_count = memo.folders_seen,
+            item_count = memo.visited,
+            opened_count = memo.classified + memo.folders_opened,
+            "enumeration scan: full walk ended"
+        );
+        return;
     }
     let mut paths = match changes {
         Changes::Paths(paths) => paths,

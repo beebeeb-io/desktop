@@ -202,6 +202,8 @@ pub(crate) fn run_scan(
     memo.classified = 0;
     memo.skipped = 0;
     let visited = std::cell::Cell::new(0usize);
+    let folders_seen = std::cell::Cell::new(0usize);
+    let folders_opened = std::cell::Cell::new(0usize);
     // 0.9.4: which folder each placeholder folder is, asked once; renames sent and folders that could not be read.
     let folders = std::cell::RefCell::new(std::mem::take(&mut memo.asked_folders));
     let renames_sent = std::cell::Cell::new(0usize);
@@ -253,6 +255,7 @@ pub(crate) fn run_scan(
         // Idempotent: `ensure_local_folder` returns the existing id on later scans.
         |dir_path: &std::path::Path, stamp: &DiskStamp| {
             visited.set(visited.get() + 1);
+            folders_seen.set(folders_seen.get() + 1);
             memo.folders.saw(dir_path, stamp);
             if let Some(walk) = &seen_now {
                 walk.saw_folder(sync_root, dir_path);
@@ -274,6 +277,7 @@ pub(crate) fn run_scan(
                 row
             } else {
                 let placeholder = is_placeholder_dir(dir_path, stamp);
+                folders_opened.set(folders_opened.get() + usize::from(placeholder));
                 let settled = !placeholder || folder_found(bridge, sync_root, dir_path, &renames_sent, &unread, &ask_again);
                 let row = if placeholder {
                     rel.as_deref().and_then(|rel| bridge.db().get_file_by_disk_path(rel).ok().flatten())
@@ -434,6 +438,8 @@ pub(crate) fn run_scan(
         }
     };
     memo.visited = visited.get();
+    memo.folders_seen = folders_seen.get();
+    memo.folders_opened = folders_opened.get();
     memo.asked_folders = folders.into_inner();
     memo.renames_left = send_found_renames(bridge, sync_root, renames_sent.get(), &ask_again);
     memo.retry.extend(ask_again.into_inner());
