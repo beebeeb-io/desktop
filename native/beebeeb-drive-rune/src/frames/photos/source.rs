@@ -199,6 +199,8 @@ pub enum Left {
     InFlight,
     /// It was not done, and asking again changes nothing.
     ForGood,
+    /// Somebody else shared it: only they can move or delete it.
+    SomebodyElses,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was

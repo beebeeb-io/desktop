@@ -20,6 +20,9 @@ use crate::ui::{banner, button, dialog, kit};
 pub const REMOVE_TITLE: &str = "Remove this change?";
 pub const REMOVE_WORDS: &str = concat!(beebeeb_engine::device_word_cap!(), " no longer has its bytes. The file on Beebeeb stays as it is.");
 
+/// 0.9.4: the same of a delete that was not done: its item is here and in Beebeeb.
+pub const REMOVE_DELETE_WORDS: &str = "It stays in Beebeeb as it is.";
+
 /// The two-versions question's title.
 pub const KEEP_TITLE: &str = "Two versions";
 
@@ -113,7 +116,10 @@ pub fn ask(asking: &Asking, t: &Theme) -> El {
             s.this_pc.ask_cancelled();
         },
     ));
-    let sub = if remove {
+    let undone = asking.problem.starts_with(beebeeb_engine::drive_v2::status::REFUSED_DELETE);
+    let sub = if remove && undone {
+        REMOVE_DELETE_WORDS.to_string()
+    } else if remove {
         REMOVE_WORDS.to_string()
     } else {
         asking.name.clone()

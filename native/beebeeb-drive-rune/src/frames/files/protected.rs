@@ -265,7 +265,11 @@ impl State {
             }
             // A folder shared to be looked at only: that it did not happen is said.
             None if self.keeps_unchanged(items) && !self.protects(items) => {
-                Some(self.set_toast(Toast::Failed(action, ActionError::Protected)))
+                let why = match action {
+                    Action::Trash | Action::Move => ActionError::SomebodyElses,
+                    _ => ActionError::Protected,
+                };
+                Some(self.set_toast(Toast::Failed(action, why)))
             }
             // The source has no words for it: nothing is shown here (the frame asked for is DW-1110's).
             None => None,

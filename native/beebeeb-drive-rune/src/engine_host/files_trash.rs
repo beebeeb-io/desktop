@@ -293,6 +293,7 @@ fn run<C: CredentialStores>(
             let left = result.err().map(|refused| {
                 let (why, stops) = match refused {
                     NotTrashed::Protected => (ActionError::Protected, false),
+                    NotTrashed::SomebodyElses => (ActionError::SomebodyElses, false),
                     NotTrashed::Call(AccountCallError::NotSignedIn) => (ActionError::Unavailable, true),
                     NotTrashed::Call(AccountCallError::Offline) => (ActionError::Offline, true),
                     NotTrashed::Call(AccountCallError::SessionEnded) => (ActionError::Failed, true),

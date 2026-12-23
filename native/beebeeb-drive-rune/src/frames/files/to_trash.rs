@@ -302,7 +302,12 @@ impl State {
                 .filter(|outcome| {
                     !matches!(
                         outcome.left,
-                        Some(ActionError::Protected | ActionError::NotSent | ActionError::OutOfReach)
+                        Some(
+                            ActionError::Protected
+                                | ActionError::SomebodyElses
+                                | ActionError::NotSent
+                                | ActionError::OutOfReach
+                        )
                     )
                 })
                 .map(|outcome| outcome.id.clone())

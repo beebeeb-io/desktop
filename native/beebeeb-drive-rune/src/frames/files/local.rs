@@ -57,7 +57,8 @@ pub(super) fn says_most(reasons: impl Iterator<Item = ActionError>) -> Option<Ac
     // what the person can fix, then a plain failure. A reason not named here says least.
     fn rank(why: ActionError) -> u8 {
         match why {
-            ActionError::Protected => 13,
+            ActionError::Protected => 14,
+            ActionError::SomebodyElses => 13,
             ActionError::NotSent => 12,
             ActionError::HoldsKept => 11,
             ActionError::NameShared | ActionError::NameSharedButCase | ActionError::NameNotAllowed => 10,

@@ -210,6 +210,9 @@ impl Toast {
     /// The sentence of a failure: what did not happen and, where there is one, the way to fix it.
     /// Never a code (DW-0109).
     pub fn failure(action: Action, why: ActionError) -> String {
+        if why == ActionError::SomebodyElses {
+            return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
+        }
         let fix = match why {
             ActionError::Offline => " Check your connection.",
             ActionError::InFlight => " The last change is still on its way.",

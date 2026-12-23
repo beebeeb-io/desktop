@@ -9,6 +9,7 @@ use crate::frames::files::source::ActionError;
 pub(super) fn map_drive_err(e: DriveError) -> ActionError {
     match e {
         DriveError::ReadOnly => ActionError::Protected,
+        DriveError::SomebodyElses => ActionError::SomebodyElses,
         DriveError::NameTaken | DriveError::InvalidName => ActionError::NameTaken,
         DriveError::NotFound => ActionError::Failed,
         DriveError::Conflict => ActionError::Failed,
