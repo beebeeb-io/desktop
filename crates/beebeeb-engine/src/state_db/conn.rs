@@ -818,7 +818,7 @@ pub(super) fn hand_over_conn(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .is_some_and(|m| m["operation"].as_str() == Some("create_file"));
     // A Finder create is `upload_version` with `"operation": "create_file"`.
-    // N takes W's create: W's kind, parent and path, and N's metadata as a create.
+    // N takes W's create: W's kind, parent (unless N moved the file) and path, and N's metadata as a create.
     let (kind, parent_id, target_path, metadata_json) = if w_is_create {
         let mut metadata: serde_json::Value = n
             .metadata_json
@@ -826,12 +826,19 @@ pub(super) fn hand_over_conn(
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         metadata["operation"] = serde_json::json!("create_file");
+        // N moved the file too: it is made in the folder N put it in, and there is no move left to send.
+        let moved = metadata["parent_changed"] == true;
         if let Some(map) = metadata.as_object_mut() {
             map.remove("base_version_identifier");
+            if moved {
+                map.insert("parent_changed".into(), serde_json::json!(false));
+                map.remove("vacated_parent_id");
+                map.remove("owner_only");
+            }
         }
         (
             w.kind.clone(),
-            w.parent_id.clone(),
+            if moved { n.parent_id.clone() } else { w.parent_id.clone() },
             w.target_path.clone(),
             Some(metadata.to_string()),
         )

@@ -733,3 +733,24 @@ fn a_half_written_file_keeps_its_name_until_its_bytes_are_sent() {
     assert_eq!(place(&bridge, FILE), at("Other/last.txt", Some(OTHER)));
     drop(server.finish());
 }
+
+/// The first upload of a new file stopped, and the file was changed and moved in one go: the save that takes its place
+/// makes the file in the folder it is in now.
+#[cfg(unix)]
+#[test]
+fn a_save_that_takes_over_a_stopped_first_upload_keeps_its_own_folder() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([171u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let created = fp_create_in(&bridge, dir.path(), DOCS, "new.txt", b"new");
+    let id = created.outcome_file_id();
+    let first = ops(&bridge, &id).remove(0);
+    bridge.db.record_operation_attempt(&first.op_id, first.max_attempts, 0, Some("stopped")).unwrap();
+    fp_save_moved(&bridge, dir.path(), &id, "new.txt", OTHER, b"newer", &created.token.unwrap());
+    being_sent(&bridge, &ops(&bridge, &id)[1].op_id);
+    let left = ops(&bridge, &id);
+    assert_eq!(left.len(), 1, "the save took the first upload's place");
+    assert_eq!(metadata(&left[0])["operation"], "create_file");
+    assert_eq!(left[0].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(metadata(&left[0])["parent_changed"], false);
+    drop(server.finish());
+}
