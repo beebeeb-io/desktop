@@ -104,12 +104,14 @@ impl ChangeCheck {
         if running || !due {
             return found;
         }
-        let (Some(exclude), Ok(Some(owner))) = (
+        let (Some(mut exclude), Ok(Some(owner))) = (
             super::sources::pass_excludes(sync_root),
             bridge.db().backup_owner_key(),
         ) else {
             return found;
         };
+        let paths: Vec<&Path> = sources.iter().map(|source| source.path.as_path()).collect();
+        exclude.extend(super::sources::kept_aside_folders(sync_root, &paths));
         self.last = Some(now);
         // Its own flag: a run that was told to stop is never told to go on by the next one.
         self.stop = Arc::default();

@@ -2,7 +2,9 @@
 //!
 //! - a source that is the sync root or lies inside it is refused (`check_source`): those files are in the drive
 //!   already, and the drive's own `Backups` would back itself up;
-//! - a sync root inside a source is left out of the walk (`pass_excludes`, core's `walk_source` `exclude`).
+//! - a sync root inside a source is left out of the walk (`pass_excludes`, core's `walk_source` `exclude`);
+//! - so are the folders beside it that hold what another account had not sent (`kept_aside_folders`): they are not this
+//!   account's to upload.
 //!
 //! Paths are compared component by component, without case on Windows and macOS, each as given and as resolved
 //! (links followed), the rule core's walk applies to its excludes.
@@ -114,6 +116,22 @@ pub fn pass_excludes(sync_root: &Path) -> Option<Vec<PathBuf>> {
         excludes.push(containers);
     }
     Some(excludes)
+}
+
+/// The folders beside the sync root that an account switch made for the previous account's files, for the `exclude` of a
+/// pass over `sources`. One that the person chose to back up itself, or a folder in it, is not left out.
+pub fn kept_aside_folders(sync_root: &Path, sources: &[&Path]) -> Vec<PathBuf> {
+    let Some(beside) = std::path::absolute(sync_root).ok().and_then(|root| root.parent().map(Path::to_path_buf)) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&beside) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(crate::sign_out::kept_names::is_aside_folder_name))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|folder| !sources.iter().any(|source| check_source(source, folder).is_err()))
+        .collect()
 }
 
 /// `%ProgramData%\Microsoft\Windows\Containers` (`C:\ProgramData` when the variable is unset). Not absolute off

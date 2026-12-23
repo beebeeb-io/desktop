@@ -512,6 +512,7 @@ pub async fn run_passes_with_digests(
         // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
         let exclude = {
             let (root, mut all) = (source.path.clone(), exclude.clone());
+            all.extend(super::sources::kept_aside_folders(sync_root, &[&source.path]));
             let left_out = all.clone();
             let key = category.key();
             // One walk per pass: a scan made in the last minutes is reused; core's walk is the pass's own.
