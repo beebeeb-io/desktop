@@ -1031,7 +1031,7 @@ fn a_fresh_install_starts_on_the_channel_its_build_was_cut_on() {
 }
 
 /// A build published to alpha starts new installs on stable, and never moves a tester of 0.8.x off alpha or beta.
-/// Mutant: `config.release_channel = built` in `seed_first_run`.
+/// Mutant: `config.release_channel = built` in `follow_build`.
 #[test]
 fn a_stable_starting_build_keeps_the_channel_a_person_chose_before() {
     let stable = Some(ReleaseChannel::Stable);
