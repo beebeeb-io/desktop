@@ -328,7 +328,6 @@ impl StateDb {
     }
     /// Every queued operation for `file_id`, in queue order, whatever its
     /// retry state. The landing reads a file's later ops inside its transaction.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn list_operations_for_file(&self, file_id: &str) -> Result<Vec<PendingOperation>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
