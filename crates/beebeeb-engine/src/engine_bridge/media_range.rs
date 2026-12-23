@@ -149,7 +149,7 @@ impl EngineBridge {
         if !geometry_holds(plaintext_size, chunk_size, chunk_count) {
             return Err(anyhow::Error::new(MediaPlanRefused::NoGeometry).into());
         }
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, &meta).await?;
         let record = recorded_content_format(&name_key, &meta)?;
         if record.format == ExpectedChunkFormat::V2 && record.version.is_none() {
             return Err(anyhow::Error::new(MediaPlanRefused::UncommittedV2).into());
