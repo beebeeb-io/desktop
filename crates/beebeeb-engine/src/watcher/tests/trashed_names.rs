@@ -494,6 +494,27 @@ async fn a_folder_deleted_in_explorer_takes_everything_in_it_to_the_trash_view()
     assert_eq!(f.ops().len(), 1, "one trash, the folder's");
 }
 
+/// What the person moved into the app's own folder for shared items goes back, so the folder it came from is not trashed
+/// with it when that is removed right after.
+#[tokio::test]
+async fn a_folder_whose_item_is_to_be_put_back_is_not_trashed_with_it() {
+    let f = Fixture::new();
+    let folder = crate::shared_container::beside("Shared with me", NEW);
+    let child = format!("{folder}/a.txt");
+    f.folder(NEW, &folder, None, FileStatus::Local);
+    f.file(NEW_CHILD, &child, Some(NEW), FileStatus::Local, 6);
+    let from = f.root.join(&child);
+    let to = f.write("Shared with me/a.txt", b"synced");
+    names(&to, NEW_CHILD);
+    f.renamed(&from, &to, Some(NEW_CHILD)).await;
+    f.deleted(&f.root.join(&folder), Some(NEW)).await;
+    assert!(f.ops().is_empty(), "nothing is sent");
+    assert_eq!(f.status(NEW), FileStatus::CloudOnly, "it is made again");
+    assert_eq!(f.status(NEW_CHILD), FileStatus::Local);
+    assert_eq!(f.path_of(NEW_CHILD), child);
+    assert_eq!(f.db.disk_path_of(NEW_CHILD, &child).unwrap(), "Shared with me/a.txt");
+}
+
 /// 7. Hundreds of rows of trashed items: one pass right after the update makes the new folder and sends every file.
 #[test]
 fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {

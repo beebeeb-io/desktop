@@ -801,6 +801,9 @@ pub(crate) async fn handle_delete_with(
         crate::engine_bridge::tell_refused(true);
         return;
     }
+    if entry.is_dir() && keep_for_what_is_outside(bridge, path, &entry) {
+        return;
+    }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
     match bridge.queue_finder_delete_decided(&entry.file_id) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
@@ -821,6 +824,29 @@ pub(crate) async fn handle_delete_with(
             tracing::warn!(error = %e, "upload driver: failed to queue server delete");
         }
     }
+}
+
+/// The folder `entry` was deleted at `path` while something the account has in it is at another place here, and goes back
+/// into it (`send_rename` writes such a line). In the Trash with the folder it would be gone for no reason, so nothing is
+/// sent: the folder is only online, the placeholder pass makes it, and the mover brings back what belongs in it. What
+/// was deleted in it has its own delete. `true` also when it is not known.
+fn keep_for_what_is_outside(bridge: &EngineBridge, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+    use crate::state_db::FileStatus;
+    let db = bridge.db();
+    match db.has_an_entry_outside(&entry.file_id) {
+        Ok(false) => return false,
+        Ok(true) => {}
+        Err(e) => tracing::warn!(error = %e, "upload driver: what is in a deleted folder could not be read"),
+    }
+    if let Err(e) = db.set_status_if(&entry.file_id, FileStatus::Local, FileStatus::CloudOnly) {
+        tracing::warn!(error = %e, "upload driver: a folder that stays could not be made online only");
+    }
+    // The change journal tells of the same delete later.
+    note_engine_removed_folder(path);
+    crate::state_db::note_places_freed();
+    crate::engine_bridge::tell_refused(false);
+    tracing::info!("upload driver: a deleted folder is not in the Trash; something in it is at another place here");
+    true
 }
 
 /// Task 2204 S0.4: a safe save renamed the original away, put the new bytes at its name and
