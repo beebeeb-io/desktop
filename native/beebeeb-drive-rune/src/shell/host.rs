@@ -1470,6 +1470,10 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
+            // The lock seals what is typed: the last letters too.
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away
@@ -1478,6 +1482,9 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
         TrayEvent::Resumed { away } => {
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away

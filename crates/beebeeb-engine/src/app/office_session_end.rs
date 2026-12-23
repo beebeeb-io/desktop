@@ -4,9 +4,9 @@
 //!
 //! - [`SessionEnding::Lock`]: the host seals a recovery snapshot of every open edited document (it puts them through
 //!   [`Engine::put_office_snapshot_for`], which needs the session still in memory), within a hard bound it owns.
-//! - [`SessionEnding::ScreenLock`]: the screen is locked and the key stays. The lock is already published (nothing is
-//!   on screen) when the hook is called, and it returns at once: the host begins the seal of every open edited
-//!   document and finishes it in the background within its bound. The put needs the session, which a locked screen
+//! - [`SessionEnding::ScreenLock`]: the screen is locked and the key stays. The lock is in place when the hook is
+//!   called, and the window is told right after it. The hook returns at once: the host begins the seal of every open
+//!   edited document and finishes it in the background within its bound. The put needs the session, which a locked screen
 //!   refuses to every other call, so the lock records a short-lived [`ScreenFlushGrant`] for the one session that was
 //!   open: [`Engine::put_office_snapshot_for`] of that session works until the grant ends (an unlock, a lock, a
 //!   sign-out or the bound), and nothing else does.
@@ -168,8 +168,9 @@ impl<C: CredentialStores> Engine<C> {
         .ok()
     }
 
-    /// Called by `lock_screen` once the lock is published. Records the short grant ([`ScreenFlushGrant`]) for the
-    /// session read before the lock, and calls the hook with [`SessionEnding::ScreenLock`]; never waits.
+    /// Called by every lock of the screen, by hand or automatic, once the lock is in place and before the window is
+    /// told. Records the short grant ([`ScreenFlushGrant`]) for the session read before the lock, and calls the hook
+    /// with [`SessionEnding::ScreenLock`]; never waits.
     pub(super) fn office_after_screen_lock(&self, open: Option<OpenBeforeLock>) {
         if let Some(open) = open {
             let to = self.acct.session_generation();
@@ -208,12 +209,16 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Called by the lock and sign-out paths before anything of the session ends. Blocks as long as the hook does.
     pub(super) fn office_before_session_end(&self, ending: SessionEnding) {
-        // A lock or a sign-out ends the screen lock's grant (and zeroizes its key copy) before anything else.
+        // A sign-out ends the screen lock's grant (and zeroizes its key copy) before anything else. A vault that closes
+        // right after a lock of the screen ends it once the hook is done: until then the seals of that lock may land.
         let slot = self.office_slot();
-        set_grant(&slot, None);
+        if ending == SessionEnding::SignOut {
+            set_grant(&slot, None);
+        }
         // mac-252: the bytes kept from earlier opens go with the session.
         super::viewer_api::wipe_opened_copies();
         run_in(&slot, ending);
+        set_grant(&slot, None);
     }
 }
 
