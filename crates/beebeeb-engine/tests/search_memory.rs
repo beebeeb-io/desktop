@@ -1,4 +1,4 @@
-//! drive-mac-093-10: what the search index costs in memory on a library of 341,000 files (Guus's Mac, 12-22: 5.57 million
+//! drive-mac-093-10: what the search index costs in memory on a library of 341,000 files (measured on a Mac: 5.57 million
 //! small allocations that stayed when the app was idle).
 //!
 //! A counting allocator (this test binary only) says how many allocations and bytes are live after a refresh, how high
