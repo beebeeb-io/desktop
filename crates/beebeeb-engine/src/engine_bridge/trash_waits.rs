@@ -85,23 +85,43 @@ impl EngineBridge {
     }
 
     /// Whether an ordinary file in the folder `file_id` on disk, at any depth, has no row at its place: one the sync folder
-    /// ignores, or that no scan has seen yet. It would keep the folder there once all else in it is gone.
+    /// ignores, or that no scan has seen yet. It would keep the folder there once all else in it is gone. Not the owner
+    /// file Office left beside a document that goes: it goes with that one (`remove_office_owner_files`). One a program
+    /// has open counts: so is its document.
     fn holds_a_file_without_a_row(&self, sync_root: &Path, file_id: &str) -> Result<bool, EngineError> {
         let Some(folder) = self.db.get_file(file_id)?.filter(FileEntry::is_dir) else {
             return Ok(false);
         };
         let mut to_read: Vec<PathBuf> = entry_place(&self.db, sync_root, file_id, &folder.path).into_iter().collect();
         while let Some(dir) = to_read.pop() {
+            let (mut owner_names, mut owner_files) = (HashSet::new(), Vec::new());
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     to_read.push(path);
-                } else if let Some(rel) = relative_db_path(sync_root, &path)
-                    && self.db.file_rows_at_disk(&rel)?.is_empty()
+                    continue;
+                }
+                let Some(rel) = relative_db_path(sync_root, &path) else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rows = self.db.file_rows_at_disk(&rel)?;
+                if rows.iter().any(|row| row.status != FileStatus::Trashing) {
+                    owner_names.extend(super::landing::office_owner_names(&name));
+                } else if rows.is_empty()
                     && crate::unknown_check::entry_identity_at(&path) == EntryIdentity::NotPlaceholder
                 {
-                    return Ok(true);
+                    if !name.starts_with("~$") {
+                        return Ok(true);
+                    }
+                    owner_files.push((name, path));
                 }
+            }
+            let is_left = |(name, path): &(String, PathBuf)| {
+                owner_names.contains(name) && std::fs::OpenOptions::new().write(true).open(path).is_ok()
+            };
+            if !owner_files.iter().all(is_left) {
+                return Ok(true);
             }
         }
         Ok(false)

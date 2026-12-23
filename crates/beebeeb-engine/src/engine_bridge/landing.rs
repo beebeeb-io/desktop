@@ -735,11 +735,7 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
     let (Some(dir), Some(name)) = (original.parent(), original.file_name().and_then(|n| n.to_str())) else {
         return;
     };
-    let mut owners = vec![format!("~${name}")];
-    if let Some((cut, _)) = name.char_indices().nth(2) {
-        owners.push(format!("~${}", &name[cut..]));
-    }
-    for owner in owners {
+    for owner in office_owner_names(name) {
         let path = dir.join(owner);
         if !matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None)) {
             continue;
@@ -748,6 +744,16 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// The names the Office owner file of the document `name` can have.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+pub(super) fn office_owner_names(name: &str) -> Vec<String> {
+    let mut owners = vec![format!("~${name}")];
+    if let Some((cut, _)) = name.char_indices().nth(2) {
+        owners.push(format!("~${}", &name[cut..]));
+    }
+    owners
 }
 
 /// Task 1640 (review P1-1, N5): copy `path` into `dir` as `<stem> (this PC)<ext>`, then

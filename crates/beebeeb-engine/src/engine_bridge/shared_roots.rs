@@ -17,6 +17,9 @@ const LEFT_OUT_FOR: Duration = Duration::from_secs(60);
 /// Per shared folder, since when its list leaves out each item that has a row here. In memory only.
 static LEFT_OUT_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Instant>>>> =
     std::sync::LazyLock::new(Default::default);
+/// How many of those items go at once: their rows, then their entries, then the next. After a stop in between no more
+/// entries than these are left without a row.
+const LEFT_OUT_AT_ONCE: usize = 200;
 /// How often Beebeeb is asked whether a share that was deleted here is out of the Trash again.
 const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// At most this many shares are asked about in one refresh, the longest ago first.
@@ -411,27 +414,50 @@ impl EngineBridge {
             return Ok(());
         }
         let first_seen = |row: &FileEntry| before.get(&row.file_id).copied().unwrap_or_else(Instant::now);
+        // Until the first walk ended, and while a rename made here waits, an entry may be at another place than its row says.
+        let not_walked = crate::state_db::first_walk_owed();
+        let renamed = self.renames_waiting();
+        let can_go = |row: &FileEntry| {
+            !not_walked && !renamed.takes_along(&row.file_id) && holds_nothing_here(&self.db, row)
+        };
         let (mut waits, mut due) = (HashMap::new(), Vec::new());
         for row in left_out {
             let at = first_seen(&row);
-            if at.elapsed() >= LEFT_OUT_FOR && holds_nothing_here(&self.db, &row) {
-                due.push(row.file_id.clone());
+            waits.insert(row.file_id.clone(), at);
+            if at.elapsed() >= LEFT_OUT_FOR && can_go(&row) {
+                due.push(row);
             }
-            waits.insert(row.file_id, at);
         }
         since.insert(root.to_string(), waits);
         drop(since);
         if due.is_empty() {
             return Ok(());
         }
-        let gone = self.db.forget_left_out_shared_items(root, &due)?;
-        if gone.is_empty() {
-            return Ok(());
+        // What was deleted here keeps its row, which would keep the folder it was in: it goes with that folder.
+        let folders: HashSet<&str> = due.iter().filter(|row| row.is_dir()).map(|row| row.file_id.as_str()).collect();
+        let mut deleted = HashSet::new();
+        if !folders.is_empty() {
+            let rows = self.db.shared_items_deleted_in(root)?;
+            let ids: HashSet<&str> = rows.iter().map(|row| row.file_id.as_str()).collect();
+            let in_one = |row: &FileEntry| {
+                row.parent_id.as_deref().is_some_and(|folder| folders.contains(folder) || ids.contains(folder))
+            };
+            let go = rows.iter().filter(|row| in_one(row) && !named.contains(&row.file_id) && can_go(row));
+            deleted.extend(go.map(|row| row.file_id.clone()));
         }
-        tracing::info!(items = gone.len(), "shared items their owner deleted or moved out are gone here, online only");
-        #[cfg(target_os = "windows")]
-        if let Some(sync_root) = crate::windows_cf::sync_root() {
-            remove_pruned_placeholders(&self.db, &sync_root, &gone);
+        // What is in a folder goes before the folder.
+        due.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
+        let mut items = 0;
+        for some in due.chunks(LEFT_OUT_AT_ONCE) {
+            let gone = self.db.forget_left_out_shared_items(root, some, &deleted)?;
+            items += gone.len();
+            #[cfg(target_os = "windows")]
+            if let Some(sync_root) = crate::windows_cf::sync_root().filter(|_| !gone.is_empty()) {
+                remove_pruned_placeholders(&self.db, &sync_root, &gone);
+            }
+        }
+        if items > 0 {
+            tracing::info!(items, "shared items their owner deleted or moved out are gone here, online only");
         }
         Ok(())
     }
@@ -825,20 +851,24 @@ fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
     false
 }
 
-/// Whether `row`, online only, has no bytes at its place in the sync folder: nothing is there, or an entry that holds
-/// none. A folder holds none itself.
+/// Whether `row`, online only or deleted here, has no bytes at its place in the sync folder: nothing is there, or an
+/// entry that holds none. A folder holds none itself, and a name Windows does not take has no entry.
 #[cfg(target_os = "windows")]
 fn holds_nothing_here(db: &StateDb, row: &FileEntry) -> bool {
     use crate::windows_cf::placeholders::placeholder_local_entry_trusting;
-    crate::windows_cf::sync_root().is_some_and(|sync_root| {
-        sync_root.is_dir()
-            && entry_place(db, &sync_root, &row.file_id, &row.path).is_some_and(|place| {
-                match std::fs::symlink_metadata(&place) {
-                    Ok(_) => row.is_dir() || placeholder_local_entry_trusting(&place, false) == LocalEntry::NothingLocal,
-                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-                }
-            })
-    })
+    let Some(sync_root) = crate::windows_cf::sync_root().filter(|sync_root| sync_root.is_dir()) else {
+        return false;
+    };
+    let Ok(on_disk) = db.disk_path_of(&row.file_id, &row.path) else {
+        return false;
+    };
+    let Some(place) = EngineBridge::placeholder_path_under(&sync_root, &on_disk) else {
+        return !crate::stored_path::has_place_on_windows(&on_disk);
+    };
+    match std::fs::symlink_metadata(&place) {
+        Ok(_) => row.is_dir() || placeholder_local_entry_trusting(&place, false) == LocalEntry::NothingLocal,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The other systems keep no entries of this app's making.
