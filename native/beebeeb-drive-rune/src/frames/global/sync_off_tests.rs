@@ -23,6 +23,7 @@ fn off(attempt: u64, kind: Refused) -> SyncOff {
         attempt,
         kind,
         folder: Some(FOLDER.into()),
+        in_place: None,
         unreadable: UnreadableFiles::default(),
     }
 }
@@ -31,21 +32,41 @@ fn off(attempt: u64, kind: Refused) -> SyncOff {
 fn unreadable(attempt: u64, n: usize) -> SyncOff {
     let mut off = off(attempt, Refused::OtherAccountsFilesUnreadable);
     off.unreadable.names = (1..=n).map(|n| format!("Invented {n}.txt")).collect();
+    off.unreadable.other_files = true;
     off
 }
 
-/// The files that can't be read are named, five at most; going on is a press of its own, and says what it costs. No name
+/// The files that can't be read are named, three at most; going on is a press of its own, and says what it costs. No name
 /// is in what a log could print.
 #[test]
 fn files_that_cannot_be_read_are_named_and_going_on_is_asked() {
+    let here = beebeeb_engine::device_word!();
     let one = words(&unreadable(1, 1), PRODUCT);
     assert_eq!(one.title, "1 file can\u{2019}t be read");
-    assert!(one.happened.contains("\u{201c}Invented 1.txt\u{201d}. Nothing was copied"), "{}", one.happened);
-    assert!(one.fix.contains("in that file may be lost"), "{}", one.fix);
-    let many = words(&unreadable(1, 7), PRODUCT);
-    assert_eq!(many.title, "7 files can\u{2019}t be read");
-    assert!(many.happened.contains("\u{201c}Invented 5.txt\u{201d} and 2 more."), "{}", many.happened);
-    assert!(!many.happened.contains("Invented 6"), "{}", many.happened);
+    assert_eq!(
+        one.happened,
+        format!(
+            "The account that was signed in before on {here} has changes that were never sent. Beebeeb Test can\u{2019}t \
+             read \u{201c}Invented 1.txt\u{201d}. Nothing was copied, uploaded or deleted."
+        )
+    );
+    assert_eq!(
+        one.fix,
+        format!(
+            "If you go on, the other files are copied to a new folder in \u{201c}Changes not sent\u{201d} on {here}, and \
+             sync starts. The changes in \u{201c}Invented 1.txt\u{201d} may be lost. You can also close this and sign in \
+             to that account again first."
+        )
+    );
+    let mut alone = unreadable(1, 1);
+    alone.unreadable.other_files = false;
+    let alone = words(&alone, PRODUCT).fix;
+    assert!(alone.starts_with("If you go on, sync starts. The changes in"), "{alone}");
+    let many = words(&unreadable(1, 5), PRODUCT);
+    assert_eq!(many.title, "5 files can\u{2019}t be read");
+    let listed = "\u{201c}Invented 1.txt\u{201d}, \u{201c}Invented 2.txt\u{201d}, \u{201c}Invented 3.txt\u{201d} and 2 more";
+    assert!(many.happened.contains(listed) && many.fix.contains(listed), "{} {}", many.happened, many.fix);
+    assert!(words(&unreadable(1, 2), PRODUCT).fix.contains("1.txt\u{201d} and \u{201c}Invented 2"));
     assert!(!format!("{:?}", unreadable(1, 2)).contains("Invented"));
 
     let engine = Arc::new(FixtureEngine::ready());
@@ -61,6 +82,15 @@ fn files_that_cannot_be_read_are_named_and_going_on_is_asked() {
     press(&mut rt, "Go on anyway");
     assert!(!open(&rt), "the modal closed");
     assert_eq!(asked(&engine), 1, "the engine was asked once");
+    for (attempt, key) in [(3, rune::Key::Enter), (4, rune::Key::Escape)] {
+        engine.set_sync_refusal(Some(unreadable(attempt, 1)));
+        frames(&mut rt, 2);
+        assert!(open(&rt));
+        rt.key(rune::KeyEvent { key, mods: Default::default() });
+        frames(&mut rt, 2);
+        assert!(!open(&rt), "{attempt}: it closed");
+        assert_eq!(asked(&engine), 1, "{attempt}: nothing went on");
+    }
 }
 
 /// Every kind has its own title and its own sentence, names the folder by its name and never a path, and offers the
@@ -306,6 +336,7 @@ fn files_that_may_be_damaged_are_named_apart() {
             others: 0,
             sealed: 0,
             damaged,
+            in_place: 0,
             of_another_account: true,
         };
         words(&off(1, kind), PRODUCT)
@@ -316,6 +347,16 @@ fn files_that_may_be_damaged_are_named_apart() {
     let more = kept(2, 3);
     assert!(more.happened.contains("3 files may be damaged. They are in the same folder"), "{}", more.happened);
     assert!(!kept(1, 0).happened.contains("damaged"));
+}
+
+/// The card says in which folder a file stays that could be neither read nor moved, also when nothing else was kept.
+#[test]
+fn a_file_that_stays_where_it_is_is_told_with_its_folder() {
+    let w = words(&kept_scene(0, 0, 1), PRODUCT);
+    assert!(w.happened.contains("1 file can\u{2019}t be read. It stays on"), "{}", w.happened);
+    assert!(w.happened.contains("in the folder \u{201c}finder-writes\u{201d}."), "{}", w.happened);
+    assert_eq!(w.actions, [Action::ShowKept, Action::Close]);
+    assert!(!words(&kept_scene(2, 1, 0), PRODUCT).happened.contains("stay"));
 }
 
 /// dc-RC-b, the red test (the Windows test machine, RC1: "no fix in this version", Close only): files the previous account left offer

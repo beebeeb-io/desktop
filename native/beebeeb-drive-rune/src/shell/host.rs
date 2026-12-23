@@ -1218,6 +1218,12 @@ fn open_sync_refusal(s: &mut State) -> bool {
     dispatch(s, Event::OpenDialog(Dialog::SyncOff)) == Outcome::Changed
 }
 
+/// A scene's refusal modal: `off` over the window, as [`open_sync_refusal`] puts it there.
+pub fn show_refusal_for_scene(s: &mut State, off: SyncOff) {
+    s.shell.sync_off = Some(off);
+    dispatch(s, Event::OpenDialog(Dialog::SyncOff));
+}
+
 /// win-35: Settings' "Sync is off" asks for the refusal modal again (the way out of a lost sync folder: make a new
 /// folder, choose another). Only while a start's refusal stands and no other dialog is open.
 pub fn reopen_sync_refusal(s: &mut State) {

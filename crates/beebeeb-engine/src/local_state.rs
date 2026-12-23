@@ -270,7 +270,7 @@ pub fn is_lifecycle_log_path(identity: &crate::identity::EngineIdentity, path: &
 }
 
 pub fn is_disposable_cache_path(identity: &crate::identity::EngineIdentity, path: &std::path::Path) -> bool {
-    if is_lifecycle_log_path(identity, path) {
+    if is_lifecycle_log_path(identity, path) || crate::left_in_place::is_left(path) {
         return false;
     }
     let canonical_path = match path.canonicalize() {

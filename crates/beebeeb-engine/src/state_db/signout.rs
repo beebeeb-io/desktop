@@ -173,7 +173,6 @@ impl StateDb {
     }
     /// Engine start (spec §8.7 S6): every path a row of `staged_payloads`, `operation_queue`,
     /// `upload_resume` or `upload_finalizations` names, in one read.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn staged_copy_names(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(

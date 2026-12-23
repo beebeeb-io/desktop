@@ -594,8 +594,9 @@ pub struct LiveEngine<C: CredentialStores> {
     status: Mutex<EngineStatusView>,
     /// One start at a time, and the name of the folder it asked for ([`sync::StartWorker`]).
     starts: sync::StartWorker,
-    /// M11: the folder a lost sync folder's unsent files are in, once the card about it opened.
-    kept_folder: Mutex<Option<std::path::PathBuf>>,
+    /// M11: the folder a lost sync folder's unsent files are in, and the one where files that can't be read stayed, once the
+    /// card about them opened.
+    kept_folders: Mutex<Vec<std::path::PathBuf>>,
     /// Whether this PC still has its first run to do. Not due until the app's start reads it
     /// ([`LiveEngine::wire_first_run`]): a handle nobody wired never shows one.
     first_run: Arc<setup::FirstRun>,
@@ -623,7 +624,7 @@ impl<C: CredentialStores> LiveEngine<C> {
                 let engine = opened.engine.clone();
                 sync::StartWorker::telling(move || engine.wake_host())
             },
-            kept_folder: Mutex::default(),
+            kept_folders: Mutex::default(),
             first_run: Arc::default(),
             launcher: launcher::Launcher::default(),
             sign_in_watch: Mutex::default(),
@@ -1013,27 +1014,32 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         self.keep_aside(Engine::keep_the_rest_and_switch)
     }
 
-    /// M11: the card about a lost folder's changes, or about files macOS kept, opened: it is told, its folder kept for the
+    /// M11: the card about a lost folder's changes, or about files macOS kept, opened: it is told, its folders kept for the
     /// button.
     fn lost_folder_told(&self) {
         if let Some(beebeeb_engine::app::LostFolderWord::Kept(kept)) = self.engine.lost_folder_word() {
-            *self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner) = kept.folder;
+            *self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner) =
+                kept.folder.into_iter().chain(kept.in_place_folder).collect();
             self.engine.forget_lost_folder_word();
         } else if let Some(folder) = finder_setup::untold_folder() {
-            *self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.into());
+            *self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner) = vec![folder.into()];
             finder_setup::folder_told();
         }
     }
 
     /// M11: on a thread of its own (Explorer's start can wait).
     fn show_kept_folder(&self) -> Result<(), actions::ActionError> {
-        let folder = self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let folder = folder.ok_or(actions::ActionError::NotAvailable("no kept folder"))?;
+        let folders = self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if folders.is_empty() {
+            return Err(actions::ActionError::NotAvailable("no kept folder"));
+        }
         std::thread::Builder::new()
             .name("kept-folder".into())
             .spawn(move || {
-                if open_path(&folder, &|| true).is_err() {
-                    tracing::warn!("the folder of the kept files was not opened");
+                for folder in &folders {
+                    if open_path(folder, &|| true).is_err() {
+                        tracing::warn!("the folder of the kept files was not opened");
+                    }
                 }
             })
             .map(|_| ())

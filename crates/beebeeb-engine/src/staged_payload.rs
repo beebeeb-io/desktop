@@ -346,10 +346,19 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
     }
     #[cfg(any(test, feature = "test-support"))]
     run_between_listing_and_names();
+    // A copy the person's answer left where it is has no row either; without the list of those nothing goes.
+    let left = match crate::left_in_place::names_in(roots.iter().map(PathBuf::as_path)) {
+        Ok(left) => left,
+        Err(e) => {
+            sweep.failed(&e);
+            return Ok(sweep);
+        }
+    };
     let named: std::collections::HashSet<std::ffi::OsString> = db
         .staged_copy_names()?
         .iter()
         .filter_map(|path| Path::new(path).file_name().map(std::ffi::OsStr::to_os_string))
+        .chain(left)
         .collect();
     for (dir, names) in listings {
         for name in names.iter().filter(|name| !named.contains(*name)) {
