@@ -187,6 +187,28 @@ fn a_source_without_sign_up_keeps_the_first_screen_and_makes_no_call() {
     assert!(!ui(&mut rt).start_create());
 }
 
+/// The account made here is signed out again in the same run: the form, not the last page of the sign-up, whose
+/// Continue leads nowhere without a session.
+#[test]
+fn signing_out_after_a_sign_up_shows_the_form_again() {
+    use crate::shell::app::GateState;
+    let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
+    press(&mut rt, Key::Enter);
+    assert_eq!(at(&mut rt), Step::Ready);
+    assert!(!ui(&mut rt).follow_gate(GateState::NoPlan));
+    assert_eq!(at(&mut rt), Step::Ready);
+    assert!(ui(&mut rt).follow_gate(GateState::SignedOut));
+    assert_eq!(ui(&mut rt).screen, Screen::SignIn);
+    assert_eq!(ui(&mut rt).email.text, board::EMAIL, "the address stays");
+    assert!(ui(&mut rt).password.text.is_empty());
+
+    // An earlier step keeps its place whatever the gate says.
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    ui(&mut rt).follow_gate(GateState::Ready);
+    assert!(!ui(&mut rt).follow_gate(GateState::SignedOut));
+    assert_eq!(at(&mut rt), Step::Phrase);
+}
+
 #[test]
 fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
     let (mut rt, calls) = walked_to(Step::Device, SignUpScript::default());

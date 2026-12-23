@@ -246,7 +246,7 @@ impl Ui {
     }
 
     /// Sign-up is left: the engine forgets what it held for it, and so does the window.
-    fn leave_create(&mut self) {
+    pub(super) fn leave_create(&mut self) {
         self.source.cancel_sign_up();
         self.password.clear();
         self.password.set_revealed(false);

@@ -505,11 +505,23 @@ impl Ui {
     /// - It leaves for any other state (open, locked, no plan): the steps are over; the window starts from the
     ///   form the next time it shows.
     ///
+    /// Sign-up's screens keep their place, but for the last one ("Your account is ready"): once the account made here
+    /// is signed out it leads nowhere, so the form comes back.
+    ///
     /// The first gate seen moves nothing but the words (a window that opens signed out is already on its form).
     pub fn follow_gate(&mut self, gate: GateState) -> bool {
         let before = self.gate_seen.replace(gate);
-        if before == Some(gate) || matches!(self.screen, Screen::Create(_)) {
+        if before == Some(gate) {
             return false;
+        }
+        if matches!(self.screen, Screen::Create(_)) {
+            let over = gate == GateState::SignedOut && self.screen == Screen::Create(create::Step::Ready);
+            if over {
+                self.leave_create();
+                self.screen = Screen::SignIn;
+                self.focus = Some(PASSWORD_KEY);
+            }
+            return over;
         }
         match gate {
             GateState::NeedsRecoveryPhrase => {
