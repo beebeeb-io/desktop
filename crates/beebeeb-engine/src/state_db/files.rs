@@ -27,6 +27,16 @@ fn rename_holds_folder_conn(conn: &Connection, file_id: &str, server_parent: Opt
     })
 }
 
+/// [`StateDb::shared_item_waits`] of the item `?1`.
+const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
+    OR EXISTS (
+        WITH RECURSIVE above(id) AS (
+            SELECT parent_id FROM files WHERE file_id = ?1
+            UNION
+            SELECT folder.parent_id FROM above CROSS JOIN files AS folder ON folder.file_id = above.id)
+        SELECT 1 FROM above CROSS JOIN operation_queue AS trash ON trash.file_id = above.id
+         WHERE trash.kind = 'trash_file'))";
+
 /// The held name of `held` (a row's path) in `folder`; `held` as it is stored while that is its folder already.
 pub(crate) fn held_name_in(held: &str, folder: &str) -> String {
     let own = held.trim_matches('/');
@@ -723,10 +733,35 @@ impl StateDb {
         }
         Ok(changed)
     }
-    /// A share whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder pass
-    /// makes the entry. Only while the row still says the same and nothing of the item is open: no operation, held
-    /// edit, unsettled landing or save, no placeholder set aside. Returns whether the row changed.
-    pub(crate) fn shared_root_back_online(&self, row: &FileEntry) -> Result<bool> {
+    /// Whether a change of the shared item `file_id` waits here, or a trash of a folder it is in: what is in a folder that
+    /// goes to the Trash can be marked as deleted without an operation of its own.
+    pub(crate) fn shared_item_waits(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!("SELECT {SHARED_ITEM_WAITS_SQL}"))?
+            .query_row(params![file_id], |row| row.get(0))
+    }
+    /// The items at any depth in the shared folder `folder` that are on this PC by their rows.
+    pub(crate) fn shared_items_here_in(&self, folder: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(file_id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+             )
+             SELECT f.file_id, f.path, f.status, f.size_bytes, f.modified_at, f.content_hash, f.remote_updated_at,
+                    f.parent_id, f.item_kind
+             FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+             WHERE f.file_id != ?1 AND f.namespace = 'shared_with_me' AND f.status = 'local'",
+        )?
+        .query_map(params![folder], file_entry_from_path_row)?
+        .collect()
+    }
+    /// A shared item whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder
+    /// pass makes the entry. Only while the row still says the same and nothing of the item is open: nothing that
+    /// [`Self::shared_item_waits`] names, no held edit, unsettled landing or save, no placeholder set aside. Returns
+    /// whether the row changed.
+    pub(crate) fn shared_item_back_online(&self, row: &FileEntry) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Its entry is at another place than its row says: not gone.
@@ -735,19 +770,46 @@ impl StateDb {
         }
         // As `set_status`: a row made online only has no bytes here.
         let changed = tx.execute(
-            "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
-             WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND shared_root_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)",
+            &format!(
+                "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
+                 WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND namespace = 'shared_with_me'
+                   AND NOT {SHARED_ITEM_WAITS_SQL}
+                   AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)"
+            ),
             params![row.file_id, row.path, row.status.as_str()],
         )? == 1;
         if changed {
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
         }
         tx.commit()?;
+        Ok(changed)
+    }
+    /// The version the service names for a file shared on its own: the list of shares names none. Only a newer version
+    /// (or the missing id of the same one) is written, and only on a row with nothing on its way: a change that is
+    /// still to be sent, or a delete, has its own way to the version it needs. Returns whether the row changed.
+    pub(crate) fn shared_version_told(
+        &self,
+        file_id: &str,
+        version: i64,
+        object_version_id: Option<&str>,
+        size: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE files SET current_version = ?2, current_object_version_id = ?3,
+                              size_bytes = COALESCE(?4, size_bytes)
+             WHERE file_id = ?1 AND namespace = 'shared_with_me' AND item_kind = 'file'
+               AND status IN ('local', 'cloud_only', 'downloading')
+               AND (current_version < ?2
+                    OR (current_version = ?2 AND current_object_version_id IS NULL AND ?3 IS NOT NULL))",
+            params![file_id, version, object_version_id, size],
+        )? == 1;
+        if changed {
+            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+        }
         Ok(changed)
     }
     /// §9.1 (m-8): a Finder write's attempt marks its row `Uploading`, except a `Trashing` row,
@@ -1245,47 +1307,13 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Remove everything that is here of the shares that are not in `active_shared_root_ids`, the changes that were not
+    /// sent too: on a Mac the system has its own copy of those. Elsewhere the refresh calls `purge_ended_shares`.
     pub fn purge_revoked_shared_content(&self, active_shared_root_ids: &[String]) -> Result<Vec<RevokedSharedCache>> {
-        let active: HashSet<&str> = active_shared_root_ids.iter().map(String::as_str).collect();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
-        let candidates = {
-            let mut stmt = tx.prepare(
-                "SELECT file_id, shared_root_id, cache_path
-                 FROM files
-                 WHERE namespace = 'shared_with_me'",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>>>()?
-        };
-
-        let mut revoked = Vec::new();
-        for (file_id, shared_root_id, cache_path) in candidates {
-            let root_id = shared_root_id.as_deref().unwrap_or(file_id.as_str());
-            if active.contains(root_id) {
-                continue;
-            }
-            // The ops' staged copies are released in this transaction, so the next start's
-            // release path unlinks them (spec §8.7 S6). Before, the op went and its plaintext
-            // copy stayed until a sign-out. macOS only: elsewhere the copy can be all that is left of an edit.
-            #[cfg(target_os = "macos")]
-            tx.execute(
-                "INSERT INTO staged_payloads(path, completed)
-                 SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
-                 ON CONFLICT(path) DO UPDATE SET completed = 1",
-                params![file_id],
-            )?;
-            tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
-            revoked.push(RevokedSharedCache { file_id, cache_path });
-        }
-        drop_orphaned_upload_resumes(&tx)?;
+        let revoked = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
+        purge_shared_rows_conn(&tx, &revoked)?;
         tx.commit()?;
         Ok(revoked)
     }
@@ -1310,6 +1338,54 @@ impl StateDb {
         })?;
         rows.collect()
     }
+}
+
+/// The rows of the shares that are not in `active_shared_root_ids`.
+pub(super) fn ended_shared_rows_conn(
+    conn: &Connection,
+    active_shared_root_ids: &[String],
+) -> Result<Vec<RevokedSharedCache>> {
+    let active: HashSet<&str> = active_shared_root_ids.iter().map(String::as_str).collect();
+    let mut stmt = conn.prepare(
+        "SELECT file_id, shared_root_id, cache_path
+         FROM files
+         WHERE namespace = 'shared_with_me'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut ended = Vec::new();
+    for row in rows {
+        let (file_id, shared_root_id, cache_path) = row?;
+        if !active.contains(shared_root_id.as_deref().unwrap_or(file_id.as_str())) {
+            ended.push(RevokedSharedCache { file_id, cache_path });
+        }
+    }
+    Ok(ended)
+}
+
+/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction.
+pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCache]) -> Result<()> {
+    for RevokedSharedCache { file_id, .. } in rows {
+        // The ops' staged copies are released in this transaction, so the next start's
+        // release path unlinks them (spec §8.7 S6). Before, the op went and its plaintext
+        // copy stayed until a sign-out. macOS only: elsewhere the copy can be all that is left of an edit.
+        #[cfg(target_os = "macos")]
+        conn.execute(
+            "INSERT INTO staged_payloads(path, completed)
+             SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
+             ON CONFLICT(path) DO UPDATE SET completed = 1",
+            params![file_id],
+        )?;
+        conn.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
+        conn.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
+    }
+    drop_orphaned_upload_resumes(conn)?;
+    Ok(())
 }
 
 /// This connection's note of its own changes to the columns the heartbeat's numbers come from: a TEMP counter and TEMP

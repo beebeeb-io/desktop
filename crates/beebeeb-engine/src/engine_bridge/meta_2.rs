@@ -355,11 +355,33 @@ pub(super) fn apply_shared_metadata_file_row(
         return Ok(None);
     }
 
-    // In one transaction: a folder's row and the new items in it change their place together.
-    let row_and_new_items = db.write_batch(usize::MAX)?;
+    // The version the list names: a file of a shared folder has it in `download_version` alone.
+    let served = &f["download_version"];
+    let version = f["current_version"]
+        .as_i64()
+        .or_else(|| f["version"].as_i64())
+        .or_else(|| f["version_number"].as_i64())
+        .or_else(|| served["version_number"].as_i64());
+    let object_version_id = f["current_object_version_id"]
+        .as_str()
+        .or_else(|| f["object_version_id"].as_str())
+        .or_else(|| served["object_version_id"].as_str())
+        .map(str::to_string);
+    // Read and written in one transaction: a landing or a delete in between is never written over, and a
+    // folder's row and the new items in it change their place together.
+    let row_and_contract = db.write_batch(usize::MAX)?;
     let existing = db.get_file(file_id)?;
-    let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
-    let remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
+    let held_version = match &existing {
+        Some(_) => db.get_file_contract_state(file_id)?.map_or(0, |contract| contract.current_version),
+        None => 0,
+    };
+    let mut size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
+    let mut remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
+    let mut modified_at = remote_updated;
+    // A list from before a save of this device landed: the version, the size and the times stay the landed ones.
+    if let Some(row) = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version)) {
+        (size, modified_at, remote_updated) = (row.size_bytes, row.modified_at, row.remote_updated_at);
+    }
     let item_kind = item_kind_from_metadata(f);
     let leaf = shared_name_from_metadata(f, &item_kind, file_key);
     let path = if parent_rel_path.is_empty() {
@@ -378,12 +400,17 @@ pub(super) fn apply_shared_metadata_file_row(
         path,
         status,
         size_bytes: size,
-        modified_at: remote_updated,
+        modified_at,
         content_hash: existing.as_ref().and_then(|entry| entry.content_hash.clone()),
         remote_updated_at: remote_updated,
         parent_id: parent_id.clone(),
         item_kind: item_kind.clone(),
     };
+    // As for an own row: a change that is still to be sent, or a delete, has its own way to the version it needs.
+    let takes_version = matches!(
+        entry.status,
+        FileStatus::Local | FileStatus::CloudOnly | FileStatus::Downloading
+    );
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
     // The path written: what is in a folder renamed or moved here is listed under it.
@@ -399,20 +426,17 @@ pub(super) fn apply_shared_metadata_file_row(
             .as_str()
             .or_else(|| f["mime_type"].as_str())
             .map(str::to_string);
-        contract.current_version = f["current_version"]
-            .as_i64()
-            .or_else(|| f["version"].as_i64())
-            .or_else(|| f["version_number"].as_i64())
-            .unwrap_or(contract.current_version);
-        contract.current_object_version_id = f["current_object_version_id"]
-            .as_str()
-            .or_else(|| f["object_version_id"].as_str())
-            .map(str::to_string)
-            .or(contract.current_object_version_id.take());
+        if let Some(version) = version.filter(|version| takes_version && *version >= contract.current_version) {
+            // The id of an older version never stands beside a newer number.
+            let same = version == contract.current_version;
+            contract.current_object_version_id =
+                object_version_id.or_else(|| contract.current_object_version_id.take().filter(|_| same));
+            contract.current_version = version;
+        }
         contract.last_sync_at = now;
     })?;
     new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
-    row_and_new_items.finish()?;
+    row_and_contract.finish()?;
     Ok(Some(entry))
 }
 

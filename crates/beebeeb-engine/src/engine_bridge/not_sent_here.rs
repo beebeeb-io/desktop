@@ -13,7 +13,7 @@ pub enum NotSentHere {
     NoFolder,
     /// A changed copy of an item whose own entry is at its own place.
     LeftBehind,
-    /// Its placeholder names an item that is not in the account any more.
+    /// Its placeholder names an item that is not in the account any more, or is in the Trash.
     NoItem,
 }
 

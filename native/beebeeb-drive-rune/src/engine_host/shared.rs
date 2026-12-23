@@ -1,7 +1,7 @@
 //! Shared on the real engine: [`EngineSharedSource`], the `SharedSource` of the running app.
 //!
-//! Where each list comes from: the SERVER only, for the session in memory ([`Engine::shares_overview`], one call for
-//! all of them); nothing is read from this computer's local state. Names are decrypted in the engine.
+//! Where each list comes from: the SERVER, for the session in memory ([`Engine::shares_overview`], one call for all of
+//! them). Names are decrypted in the engine; that of a folder shared with the account is the one its sync side read.
 //! - `invitations`: incoming invites waiting for an answer. `with_me`: incoming invites the owner approved.
 //! - `people_shares` / `members`: the invites the account sent, by item; a person's id is the invite's id, the
 //!   owner's row is the session's own email. A person is named by their email address (Beebeeb has no other name).

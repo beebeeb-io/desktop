@@ -1998,9 +1998,10 @@ pub(super) fn apply_sync_op(
                 // (unchanged 0806 behavior for a live row).
                 let _landing = trash_landing();
                 let removed = bridge.db().delete_file_subtree(id)?;
-                remove_pruned_placeholders(bridge.db(), sync_root, &removed);
                 applied.push(id.to_string());
                 applied.extend(removed.iter().map(|row| row.file_id.clone()));
+                let removed = leave_what_was_put_back(bridge.db(), sync_root, removed);
+                remove_pruned_placeholders(bridge.db(), sync_root, &removed);
             }
             None => {
                 let orphans = bridge.db().delete_orphaned_children_of_absent_folder(id)?;

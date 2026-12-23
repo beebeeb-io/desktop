@@ -115,8 +115,8 @@ impl Pc {
 
     /// A save in the app's editor of `text`, made from `version`.
     fn save_in_the_editor(&self, id: &str, text: &str, version: i64) {
-        // The editor needs the version the local state has. The list of a shared folder does not say it, so it is set
-        // here as an earlier landing on this PC leaves it.
+        // The editor needs the version the local state has. That of a file shared on its own is asked for once in ten
+        // minutes, over every test here, so it is set as an earlier answer leaves it.
         set_current_version(&self.db, id, version);
         let session = self.engine.acct.session_generation();
         let opening = self.engine.viewer_opening(session, id);
