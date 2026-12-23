@@ -853,7 +853,7 @@ impl EngineBridge {
         let acked = session.acked_chunks.max(0) as u64;
         let completion_name = if acked == chunk_count {
             progress.update(payload_total);
-            self.db.upload_completion_name(&op.op_id)?
+            self.stored_completion_name(op, metadata, session, &name_key, shared).await?
         } else {
             // A v2 writer never continues a stream it did not start: this session is a fresh one.
             if acked != 0 {

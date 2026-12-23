@@ -446,6 +446,54 @@ async fn a_complete_refused_for_a_rename_starts_the_upload_again() {
     assert_eq!(state.latest_plaintext(&id, master_key), second);
 }
 
+/// An edit an older version queued (it does not say whether it renamed its file), whose upload was cut at `complete`
+/// with the name of queue time stored. The file was renamed elsewhere meanwhile: the edit is completed under the new
+/// name, and nothing is uploaded again.
+/// Mutants: the stored name sent as it is; an edit without the mark read as a rename.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_edit_is_published_under_the_name_the_server_has() {
+    let master_key = [187u8; 32];
+    let (dir, sync_root, server, bridge) = rule3_setup(master_key);
+    server.state.lock().unwrap().serve_downloads = true;
+    let id = created(&bridge, &server, dir.path(), &sync_root, b"version one").await;
+
+    server.state.lock().unwrap().fail_complete_once.insert("session-2".into());
+    let second = b"version two, made before the rename was known here";
+    fp_save(
+        &bridge,
+        dir.path(),
+        &id,
+        "notes.txt",
+        second,
+        &held_content_version(&bridge, &id),
+    );
+    bridge
+        .db
+        .test_execute("UPDATE operation_queue SET metadata_json = json_remove(metadata_json, '$.name_changed')")
+        .unwrap();
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    assert_eq!(bridge.db.list_due_operations(i64::MAX).unwrap().len(), 1, "precondition: cut at complete");
+
+    let renamed = record_on_server(&server, master_key, &id)
+        .seal_name(&key_of(master_key, &id), "final.txt", Some("text/plain"))
+        .unwrap();
+    server.state.lock().unwrap().authenticated_names.insert(id.clone(), renamed);
+    bridge.release_what_an_older_version_stopped(now_secs()).unwrap();
+    // The start asked for a pass over the queue, which this test does not run.
+    drop(bridge);
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), master_key);
+    drain_upload_queue(&bridge, &sync_root).await;
+
+    let state = server.finish();
+    let name = &state.authenticated_names[&id];
+    let opened = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key_of(master_key, &id), name).unwrap();
+    assert_eq!(opened.name, "final.txt");
+    assert_eq!(ContentRecord::of(&opened).version.map(|version| version.counter), Some(2));
+    assert_eq!(state.inits.len(), 2, "completed, not uploaded again");
+    assert_eq!(state.latest_plaintext(&id, master_key), second);
+}
+
 /// A replacement and a rename are built on the record the SERVER holds, as in core's client: another
 /// device may have published a newer version than this one has seen. Here the row's name carries
 /// counter 5 while this device last published counter 1. The new version's init names the served

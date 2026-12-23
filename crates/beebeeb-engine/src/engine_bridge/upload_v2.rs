@@ -141,6 +141,15 @@ fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String
         .unwrap_or_else(|_| sent.to_string())
 }
 
+/// The stored completion name `sent` of an edit that did not rename its file, on the name `served` the server has for the
+/// file now. `None`: that is the same name, or it does not open under the key, and `sent` goes as it is stored.
+fn stored_name_onto_served(name_key: &FileKey, sent: &str, served: &str) -> Option<String> {
+    use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
+    let ours = decrypt_file_metadata_with_key(name_key, sent).ok()?;
+    let theirs = decrypt_file_metadata_with_key(name_key, served).ok()?;
+    (ours.name != theirs.name).then(|| commitment_carried_onto(name_key, sent, served))
+}
+
 /// A FRESH `complete` answer names the row as that transaction left it. The name this upload sent:
 /// the server published it. Any other: the server ignored the completion name, and the row's
 /// content is this upload's as of that answer, so its commitment is written onto the name the
@@ -460,6 +469,35 @@ impl EngineBridge {
             }
         }
         Ok(response)
+    }
+
+    /// The name a session whose every chunk the server holds is completed with: the one stored before its first chunk. An
+    /// edit that did not rename its file takes the name the server has now: a session of an older version stored the
+    /// name of queue time, which may be from before a rename made elsewhere.
+    pub(super) async fn stored_completion_name(
+        &self,
+        op: &PendingOperation,
+        metadata: &serde_json::Value,
+        session: &UploadResume,
+        name_key: &FileKey,
+        shared: Option<&SharedMaterial>,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(sent) = self.db.upload_completion_name(&op.op_id)? else {
+            return Ok(None);
+        };
+        if session.is_create || metadata["name_changed"].as_bool() != Some(false) {
+            return Ok(Some(sent));
+        }
+        let served = match shared {
+            Some(item) => Some(item.name.clone()),
+            None => self.row_material(&self.api, &session.server_file_id, true).await?.2,
+        };
+        let Some(name) = served.and_then(|served| stored_name_onto_served(name_key, &sent, &served)) else {
+            return Ok(Some(sent));
+        };
+        // Stored before it is sent, as the first one was: what follows `complete` compares with it.
+        self.db.set_upload_completion_name(&op.op_id, &name)?;
+        Ok(Some(name))
     }
 
     /// After `complete` answered: make sure the server holds this upload's commitment in the file's

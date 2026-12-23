@@ -57,6 +57,8 @@ impl EngineBridge {
             self.resume.pass_wanted.fetch_add(1, Ordering::SeqCst);
         }
         done?;
+        // Before anything is sent and before the first pull.
+        self.db.mark_old_saves_as_edits()?;
         let mut released = 0;
         let mut after = i64::MIN;
         loop {

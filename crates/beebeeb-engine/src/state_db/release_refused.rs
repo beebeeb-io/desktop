@@ -38,6 +38,27 @@ impl StateDb {
         Ok(())
     }
 
+    /// The saves an older version accepted do not say whether they renamed or moved their file. Not on macOS a save is
+    /// always the app's own, which does neither: they say so from now on, so they go up under the name the server has and
+    /// the pull may give their file a new name or folder. On macOS one can come from Finder with a new name, and stays as
+    /// it is.
+    pub fn mark_old_saves_as_edits(&self) -> Result<usize> {
+        if cfg!(target_os = "macos") {
+            return Ok(0);
+        }
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE operation_queue
+                SET metadata_json = json_insert(metadata_json, '$.name_changed', json('false'),
+                                                               '$.parent_changed', json('false'))
+              WHERE write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+                AND CASE WHEN json_valid(metadata_json)
+                         THEN json_extract(metadata_json, '$.operation') IS NOT 'create_file'
+                              AND json_type(metadata_json, '$.name_changed') IS NULL END",
+            [],
+        )
+    }
+
     /// The next `limit` stopped changes behind the row `after`, each with its row number.
     pub fn old_stopped_uploads(&self, after: i64, limit: usize) -> Result<Vec<(i64, PendingOperation)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
