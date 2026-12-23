@@ -358,6 +358,7 @@ pub(super) fn send_rename(
         .into_iter()
         .filter(|other| other.file_id != file_id && other.status != FileStatus::Trashing)
         .collect();
+    let refused_as_shared = refused.is_none();
     if refused.is_some() || read_only || leaves_its_share {
         if let Err(e) = entry_is_at(db, sync_root, target, &target_rel, file_id) {
             tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
@@ -366,6 +367,9 @@ pub(super) fn send_rename(
         #[cfg(target_os = "windows")]
         if let Some(words) = refused {
             crate::backup_protect::note_refusal(&words);
+        }
+        if refused_as_shared && !same_folder {
+            crate::engine_bridge::tell_refused(true);
         }
         tracing::info!(read_only, leaves_its_share, "upload driver: a rename or move that is not allowed is not sent; it is put back");
         for other in replaced {

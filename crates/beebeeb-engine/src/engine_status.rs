@@ -474,6 +474,14 @@ impl StatusTracker {
         inner.changes = inner.changes.wrapping_add(1);
     }
 
+    /// [`Self::note_change`] outside a tick, with the report to send now: what it says is what it said last. `None`:
+    /// files move, or sync is paused or stopped, and a later report carries it.
+    pub fn note_change_now(&self) -> Option<StatusPayload> {
+        self.note_change();
+        let inner = self.inner.lock().expect("status tracker poisoned");
+        (!matches!(inner.state, State::Syncing | State::Stopped | State::Paused)).then(|| Self::payload(&inner, inner.legacy_state, None))
+    }
+
     /// The engine has started (`running`): nothing is known yet.
     pub fn running(&self) -> StatusPayload {
         let mut inner = self.inner.lock().expect("status tracker poisoned");
