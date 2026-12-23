@@ -464,6 +464,7 @@ flushing
 flyout
 folded
 folder
+folder_count
 folder_id
 folders
 folders_changed
@@ -593,6 +594,7 @@ is_dir
 is_symlink
 it
 item
+item_count
 item_id
 items
 its
@@ -815,6 +817,7 @@ open_conflict_window
 open_elsewhere
 open_ms
 opened
+opened_count
 opened_ms
 opener
 openinfiles
@@ -1114,6 +1117,7 @@ root_id
 roots
 route
 row
+row_count
 rows
 run
 runner

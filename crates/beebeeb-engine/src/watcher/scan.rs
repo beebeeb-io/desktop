@@ -331,6 +331,13 @@ pub struct ScanMemo {
     pub skipped: usize,
     /// dc-166: folders and files the last pass looked at (0: it opened nothing).
     pub visited: usize,
+    /// The folders among `visited`, and those asked which folder they are: for the line at the end of a full walk.
+    pub(super) folders_seen: usize,
+    pub(super) folders_opened: usize,
+    /// What set `owe_full` between two ticks, for the same line.
+    pub(super) owed_why: Option<&'static str>,
+    /// The reason in the last such line, and when it was written.
+    pub(super) walk_told: Option<(&'static str, Instant)>,
     /// dc-166: files the last pass queued nothing for and must ask again (a change feed would not name them).
     pub(super) retry: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
@@ -431,7 +438,10 @@ pub(super) async fn scan_loop(
             {
                 Ok(mut gathered) => {
                     set_changes_pending(gathered.named());
-                    memo.owe_full |= memo.folders.note(&bridge, gathered.take_folders());
+                    if memo.folders.note(&bridge, gathered.take_folders()) {
+                        memo.owe_full = true;
+                        memo.owed_why.get_or_insert("folders changed");
+                    }
                     // What went while the scan ran is known now.
                     local_folders::set_scan_runs(false);
                     feed = Some(gathered);
@@ -449,8 +459,8 @@ pub(super) async fn scan_loop(
         let now = std::time::SystemTime::now();
         if now.duration_since(last_tick).is_ok_and(|gap| gap >= SCAN_INTERVAL * 4) {
             memo.owe_full = true;
+            memo.owed_why.get_or_insert("sleep");
         }
-        last_tick = now;
 
         // Run the blocking walk + classify + queue off the async runtime.
         // `bridge`/`sync_root` are cheap to clone (Arc + PathBuf).
@@ -481,6 +491,10 @@ pub(super) async fn scan_loop(
                 tracing::warn!(error = %e, "enumeration scan task panicked; continuing");
             }
         }
+        // Counted from the scan's end: a walk longer than the gap above was taken for sleep, and each long walk of a
+        // large library was followed at once by another. A machine that slept during the scan loses nothing: a journal
+        // that wrapped meanwhile answers `Unknown` at the next take, and that walks everything.
+        last_tick = std::time::SystemTime::now();
     }
 }
 
@@ -496,10 +510,18 @@ pub fn scan_tick(
 ) {
     use super::change_feed::Changes;
     memo.missing.look(bridge, sync_root);
-    memo.owe_full |= memo.missing.walk_is_due();
+    // Why a full walk runs, for the line at its end only: the first reason that holds. What decides is `full` below.
+    let mut why = memo.owed_why.take().or(memo.owe_full.then_some("left work"));
+    if memo.missing.walk_is_due() {
+        memo.owe_full = true;
+        why = why.or(Some("files missing"));
+    }
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
-    memo.owe_full |= memo.folders.note(bridge, feed.take_folders());
+    if memo.folders.note(bridge, feed.take_folders()) {
+        memo.owe_full = true;
+        why = why.or(Some("folders changed"));
+    }
     let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
     // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.
@@ -509,9 +531,38 @@ pub fn scan_tick(
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);
     if full {
+        let why = match why {
+            _ if memo.since.is_none() => "start",
+            Some(why) => why,
+            None if changes == Changes::Unknown => "changes unknown",
+            None if backstop => "due by time",
+            None if memo.owe_listed && list_is_in() => "list in",
+            None if bridge.wants_a_walk_for_an_entry() && list_is_in() => "entry missing",
+            None => "backup folders changed",
+        };
+        let started = Instant::now();
         memo.folders.begin_full_walk();
         run_scan(bridge, sync_root, memo, None);
-        return memo.folders.settle(bridge, sync_root, true);
+        let took = started.elapsed();
+        memo.folders.settle(bridge, sync_root, true);
+        // Short walks for one reason in a row (no change journal, a large first upload: one every pass) are told once an
+        // hour, or they would push every other line out of the log.
+        let told = took < SCAN_INTERVAL
+            && memo.walk_told.is_some_and(|(last, at)| last == why && at.elapsed() < FULL_RECHECK_INTERVAL);
+        if !told {
+            memo.walk_told = Some((why, Instant::now()));
+            // `opened_count`: the files looked at past their listing, and the placeholder folders asked which folder they
+            // are. The settling of the folders after the walk is in neither number.
+            tracing::info!(
+                why,
+                elapsed_ms = took.as_millis() as u64,
+                folder_count = memo.folders_seen,
+                item_count = memo.visited,
+                opened_count = memo.classified + memo.folders_opened,
+                "enumeration scan: full walk ended"
+            );
+        }
+        return;
     }
     let mut paths = match changes {
         Changes::Paths(paths) => paths,

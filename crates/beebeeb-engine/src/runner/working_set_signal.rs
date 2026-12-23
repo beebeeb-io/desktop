@@ -64,7 +64,13 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
     // Fix-all 2, item 12: BOTH ends of a move. Only the parent the row has NOW was read here, so a move into a folder
     // Finder never listed was skipped, and the folder it left kept showing the item until that other folder was
     // opened (an in-app Move reached Finder 29 minutes later). The folders the log says a move left are read too.
-    let parents: Vec<Option<String>> = db.fp_signal_parents(item_ids, 0).unwrap_or_else(|_| vec![None]);
+    // A full listing's worth of ids is not looked up one by one (each reads the change log from its start): it signals,
+    // as an unknown parent does.
+    let parents: Vec<Option<String>> = if item_ids.len() > OWED_SIGNAL_MAX_IDS {
+        vec![None]
+    } else {
+        db.fp_signal_parents(item_ids, 0).unwrap_or_else(|_| vec![None])
+    };
     let materialized = db.materialized_containers().unwrap_or_default();
     if !working_set_signal_needed(&parents, &materialized) {
         tracing::debug!(
@@ -181,11 +187,21 @@ pub fn owe_working_set_signal(ids: &[String]) {
     let mut owed = COMMAND_OWED_SIGNAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for id in ids {
-        if !owed.contains(id) {
-            owed.push(id.clone());
-        }
-    }
+    let merged = first_seen(&owed, ids);
+    *owed = merged;
+}
+
+/// The ids of `first`, then those of `then`, each once, in the order they were first seen. A full listing puts every
+/// id of the library through here, so it looks an id up in a set: comparing each with all before it held the tick at
+/// a full core for more than ten minutes on 340,000 items.
+fn first_seen(first: &[String], then: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(first.len() + then.len());
+    first
+        .iter()
+        .chain(then)
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect()
 }
 
 impl OwedWorkingSetSignal {
@@ -213,13 +229,7 @@ impl OwedWorkingSetSignal {
     /// What this tick should signal: the debt, then this tick's ids, first-seen order, no duplicates. Not
     /// empty whenever something is owed, which keeps `should_signal_working_set` from skipping a quiet tick.
     pub(super) fn merged_with(&self, ids: &[String]) -> Vec<String> {
-        let mut merged: Vec<String> = Vec::with_capacity(self.ids.len() + ids.len());
-        for id in self.ids.iter().chain(ids) {
-            if !merged.contains(id) {
-                merged.push(id.clone());
-            }
-        }
-        merged
+        first_seen(&self.ids, ids)
     }
 
     /// Something is owed to the next signal.
@@ -254,12 +264,7 @@ pub(super) fn tick_working_set_signal(
     if local_invalidated.is_empty() && remote_applied.is_empty() {
         return ("operations_applied", Vec::new());
     }
-    let mut ids: Vec<String> = Vec::with_capacity(local_invalidated.len() + remote_applied.len());
-    for id in local_invalidated.iter().chain(remote_applied.iter()) {
-        if !ids.contains(id) {
-            ids.push(id.clone());
-        }
-    }
+    let ids = first_seen(local_invalidated, remote_applied);
     let reason = match (local_invalidated.is_empty(), remote_applied.is_empty()) {
         (false, false) => "operations_applied+remote_changes_applied",
         (false, true) => "operations_applied",
