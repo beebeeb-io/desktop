@@ -71,6 +71,11 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
     )
 }
 
+/// The create `c` of a file, in the queue, that no attempt has sent: its folder is not made yet, or it is in a folder
+/// somebody else shared. Then it is all the same whether the app made the file (a write id) or the sync folder.
+const UNSENT_CREATE_SQL: &str = "(c.last_error IS 'item_key_not_here'
+      OR EXISTS (SELECT 1 FROM operation_queue above WHERE above.kind = 'create_folder' AND above.file_id = c.parent_id))";
+
 /// Whether the item of the trash `op` was made here and its create is still in the queue, in any state: sent now, the
 /// trash names an item the server does not know, and the create that lands later makes it live again there. The Mac's
 /// queue keeps its own order.
@@ -79,12 +84,14 @@ pub(super) fn trash_waits_for_its_create_conn(tx: &Connection, op: &PendingOpera
         return Ok(false);
     }
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operation_queue
-          WHERE file_id = ?1 AND op_id != ?2 AND write_id IS NULL
-            AND (kind = 'create_folder'
-                 OR (kind IN ('upload_version', 'upload_file')
-                     AND CASE WHEN json_valid(metadata_json)
-                         THEN json_extract(metadata_json, '$.operation') END = 'create_file')))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue c
+              WHERE c.file_id = ?1 AND c.op_id != ?2 AND (c.write_id IS NULL OR {UNSENT_CREATE_SQL})
+                AND (c.kind = 'create_folder'
+                     OR (c.kind IN ('upload_version', 'upload_file')
+                         AND CASE WHEN json_valid(c.metadata_json)
+                             THEN json_extract(c.metadata_json, '$.operation') END = 'create_file')))"
+        ),
         params![op.file_id, op.op_id],
         |row| row.get(0),
     )
@@ -262,7 +269,13 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
                             WHERE NOT (f.status = 'trashing' AND f.namespace = 'my_files'
                                        AND f.current_version <= 0 AND f.remote_updated_at <= 0))
                  OR EXISTS(SELECT 1 FROM inside CROSS JOIN operation_queue q ON q.file_id = inside.file_id
-                            WHERE q.claim_id IS NOT NULL OR q.write_id IS NOT NULL OR q.origin = 'backup'
+                            WHERE q.claim_id IS NOT NULL OR q.origin = 'backup'
+                               OR (q.write_id IS NOT NULL
+                                   AND NOT EXISTS (SELECT 1 FROM operation_queue c
+                                                    WHERE c.file_id = q.file_id
+                                                      AND CASE WHEN json_valid(c.metadata_json)
+                                                          THEN json_extract(c.metadata_json, '$.operation') END = 'create_file'
+                                                      AND {UNSENT_CREATE_SQL}))
                                OR q.kind NOT IN ('create_folder', 'upload_version', 'upload_file', 'rename_file',
                                                  'move_file', 'trash_file')
                                OR EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = q.op_id

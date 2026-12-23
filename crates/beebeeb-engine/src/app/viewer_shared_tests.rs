@@ -243,3 +243,77 @@ fn an_own_file_is_sent_as_always() {
         assert_eq!(asked(), before, "{uploaded:?}: nothing about shares was asked");
     }
 }
+
+/// A new file and a new folder in a folder somebody else shared are not sent: they wait, listed, with their bytes, and hold
+/// nothing else back. Moved to an own folder the file goes up there as an own one, with the id it has; deleted, the folder
+/// leaves the queue and nothing is sent.
+#[test]
+fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
+    for uploaded in EACH {
+        let pc = Pc::new(uploaded);
+        let team = pc.place(PLAN).parent().unwrap().to_path_buf();
+        let add = |place: &std::path::Path, text: &str| {
+            std::fs::write(place, text).unwrap();
+            assert!(crate::watcher::dispatch_local_create(&pc.bridge, pc.root.path(), place, "scan"), "it is queued");
+        };
+        let id_at = |place: &std::path::Path| {
+            let rel = place.strip_prefix(pc.root.path()).unwrap().to_str().unwrap();
+            pc.db.get_file_by_path(rel).unwrap().expect("it has a row").file_id
+        };
+        let folder = team.join("New");
+        std::fs::create_dir(&folder).unwrap();
+        let folder_id = pc.bridge.ensure_local_folder(pc.root.path(), &folder).expect("it is queued");
+        let (inside, new, own) = (folder.join("inside.txt"), team.join("new.txt"), pc.root.path().join("own.txt"));
+        add(&inside, "in the new folder\n");
+        add(&new, "a new file\n");
+        add(&own, "my own new file\n");
+        let (inside_id, new_id, own_id) = (id_at(&inside), id_at(&new), id_at(&own));
+
+        for _ in 0..3 {
+            pc.send();
+            pc.runtime.block_on(pc.bridge.refresh_shared_roots()).unwrap();
+        }
+        assert_eq!(pc.drive.member.find_by_path("own.txt"), Some(own_id), "{uploaded:?}: the own file is sent");
+        let inits = || pc.drive.changes_sent().iter().filter(|route| route.ends_with("/uploads/init")).count();
+        assert_eq!(inits(), 1, "{uploaded:?}: and nothing else is");
+        let sent = pc.drive.changes_sent();
+        assert!(!sent.iter().any(|route| route.contains("/files/folder")), "{uploaded:?}: no folder is made: {sent:?}");
+        let listed = pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().items;
+        let mut listed: Vec<_> = listed.into_iter().map(|change| (change.file_id.unwrap(), change.group)).collect();
+        listed.sort();
+        let mut waiting = vec![
+            (folder_id.clone(), "waiting_for_key".to_string()),
+            (inside_id, "waiting_for_folder".to_string()),
+            (new_id.clone(), "waiting_for_key".to_string()),
+        ];
+        waiting.sort();
+        assert_eq!(listed, waiting, "{uploaded:?}: all three are listed");
+        assert_eq!(pc.db.transfer_backlog(pc.now.get()).unwrap().upload_files, 0, "{uploaded:?}: none is on its way");
+        let op = pc.db.list_operations_for_file(&new_id).unwrap().pop().expect("still queued");
+        assert_eq!(op.attempts, 0, "{uploaded:?}: no try is used up");
+        assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"a new file\n", "{uploaded:?}: its bytes are kept");
+        assert!(new.is_file() && inside.is_file(), "{uploaded:?}: both files stay where they are");
+
+        std::fs::rename(&new, pc.root.path().join("new.txt")).unwrap();
+        let to_the_top = crate::engine_bridge::FinderWriteTarget {
+            file_id: Some(new_id.clone()),
+            parent_id: None,
+            filename: "new.txt".into(),
+            rel_path: None,
+            kind: crate::engine_bridge::FinderWriteItemKind::File,
+            contents_path: None,
+            content_type: None,
+            base_version_identifier: None,
+        };
+        pc.bridge.queue_local_rename(to_the_top, "new.txt").unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        pc.bridge.queue_finder_delete_decided(&folder_id).unwrap();
+        pc.send();
+        pc.send();
+        assert_eq!(pc.drive.member.find_by_path("new.txt"), Some(new_id), "{uploaded:?}: moved out, it is sent");
+        assert_eq!(inits(), 2, "{uploaded:?}");
+        assert_eq!(pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().total, 0, "{uploaded:?}: nothing waits");
+        let sent = pc.drive.changes_sent();
+        assert!(!sent.iter().any(|route| route.starts_with("DELETE")), "{uploaded:?}: no delete is sent: {sent:?}");
+    }
+}
