@@ -267,8 +267,11 @@ pub(super) fn file_status_count(db: &StateDb, status: FileStatus) -> u32 {
     db.count_by_status(status).unwrap_or(0)
 }
 
+/// Without the uploads that rest: nothing of them is on its way.
 pub(super) fn sync_in_flight_count(db: &StateDb) -> u32 {
-    file_status_count(db, FileStatus::Downloading).saturating_add(file_status_count(db, FileStatus::Uploading))
+    let resting = db.resting_uploads().map_or(0, |resting| resting.len() as u32);
+    file_status_count(db, FileStatus::Downloading)
+        .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
 }
 
 pub(super) fn unresolved_sync_issue_count(db: &StateDb) -> u32 {
