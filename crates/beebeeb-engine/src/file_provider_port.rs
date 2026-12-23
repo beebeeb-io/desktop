@@ -67,6 +67,16 @@ pub trait FileProviderPort: Send + Sync + 'static {
         false
     }
 
+    /// Takes the app's location out of Finder, for another account's start over this data. The system keeps every file in
+    /// it that was never handed to the app, and the shell tells the person where. `Ok` only when no location is registered
+    /// now (also when there was none). May wait for the system some seconds: call it from a worker.
+    fn remove_location(&self) -> Result<(), FpError> {
+        Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            "this port cannot remove the location",
+        ))
+    }
+
     /// Mac-269: asks the system to download the whole item into Finder (materialise it), so it stays there as a normal
     /// downloaded file after an open. May wait for the system: call it from a worker. `false`: not asked.
     fn request_download(&self, item_id: &str) -> bool {
@@ -117,7 +127,7 @@ pub fn is_gate_busy(error: &FpError) -> bool {
 /// The bridge is one per process (like its gate), so the port is too. The last runner start wins.
 static PORT: Mutex<Option<Arc<dyn FileProviderPort>>> = Mutex::new(None);
 
-/// The runner starts: take the host's port. A host without one (a platform with no File Provider) leaves the
+/// The runner starts, or an account switch does before it: take the host's port. A host without one (a platform with no File Provider) leaves the
 /// slot as it was.
 pub(crate) fn install_from(host: &dyn EngineHost) {
     if let Some(port) = host.file_provider() {
@@ -159,6 +169,24 @@ pub(crate) fn signal_container(container: &Container) -> Result<(), FpError> {
     let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     match port {
         Some(port) => port.signal_container(container),
+        None => Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            "no File Provider port is installed",
+        )),
+    }
+}
+
+/// The app's Finder location removed through the installed port ([`FileProviderPort::remove_location`]). No port
+/// installed fails, as for the signals.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac has a location (and the tests)
+pub(crate) fn remove_location() -> Result<(), FpError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.remove_location();
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    match port {
+        Some(port) => port.remove_location(),
         None => Err(FpError::app(
             app_code::UNEXPECTED_BRIDGE_RETURN,
             "no File Provider port is installed",

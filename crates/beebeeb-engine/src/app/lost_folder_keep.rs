@@ -15,6 +15,10 @@
 //!
 //! Another account can be the one that signed in since: what is told then says that the changes are not its own.
 //!
+//! A Mac's account switch keeps the previous account's changes the same way ([`Engine::keep_what_waits`]). There, and
+//! for a lost folder on a Mac, the copies always go in the app's own kept folder: the folder the engine is given is
+//! private to the app, so nobody would find a folder beside it.
+//!
 //! Must not: log a name or a path, remove a staged copy before the database is set aside.
 
 use std::path::{Path, PathBuf};
@@ -54,6 +58,8 @@ pub struct KeptFromLostFolder {
 #[derive(Default)]
 pub(super) struct Keeping {
     pub(super) kept: KeptFromLostFolder,
+    /// The copies go in the app's own kept folder, never beside the sync folder.
+    in_kept_root: bool,
     /// The staged copies that now have a copy.
     staged: Vec<PathBuf>,
     /// The sealed copies this call made, and the folder they are in when this call made it.
@@ -113,9 +119,24 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => return Ok(Keeping::default()),
             Err(_) => return Err("the local list could not be read"),
         };
-        let mut keeping = Keeping::default();
-        keeping.kept.of_another_account = !self.is_the_sessions_own(&db);
-        match self.keep_all(&db, root, sealed_to, &mut keeping) {
+        self.keep_what_waits(&db, root, sealed_to, cfg!(target_os = "macos"), !self.is_the_sessions_own(&db))
+    }
+
+    /// Copies what `db` still has to send, or leaves nothing behind (`Err`, a fixed word). Changes nothing in `db`.
+    pub(super) fn keep_what_waits(
+        &self,
+        db: &StateDb,
+        root: &Path,
+        sealed_to: &Path,
+        in_kept_root: bool,
+        of_another_account: bool,
+    ) -> Result<Keeping, &'static str> {
+        let mut keeping = Keeping {
+            in_kept_root,
+            ..Keeping::default()
+        };
+        keeping.kept.of_another_account = of_another_account;
+        match self.keep_all(db, root, sealed_to, &mut keeping) {
             Ok(()) => Ok(keeping),
             Err(why) => {
                 keeping.undo();
@@ -142,10 +163,7 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<(), &'static str> {
         const UNREADABLE: &str = "the local list could not be read";
         let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
-        let held = db.list_held_edits().map_err(|_| UNREADABLE)?;
-        // Every reason but this one is a change the person made.
-        let held = held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count();
-        keeping.kept.others = waiting.others.len() + held;
+        keeping.kept.others = waiting.others.len() + held_changes(db).map_err(|_| UNREADABLE)?;
         for file in &waiting.files {
             let mut earlier = 0;
             // The newest copy could not be handed over: the save before it is then the best there is.
@@ -230,7 +248,7 @@ impl<C: CredentialStores> Engine<C> {
             Some(folder) => folder.clone(),
             None => {
                 let folder = self
-                    .new_folder_for_a_lost_one(root)
+                    .new_folder_for_a_lost_one((!keeping.in_kept_root).then_some(root))
                     .ok_or("the folder for the copies could not be made")?;
                 keeping.kept.folder = Some(folder.clone());
                 folder
@@ -247,9 +265,10 @@ impl<C: CredentialStores> Engine<C> {
         Ok((folder, name))
     }
 
-    /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder.
-    fn new_folder_for_a_lost_one(&self, root: &Path) -> Option<PathBuf> {
-        let there = root.ancestors().skip(1).find(|folder| folder.is_dir());
+    /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder
+    /// (always that one without a `root`).
+    fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
+        let there = root.and_then(|root| root.ancestors().skip(1).find(|folder| folder.is_dir()));
         if let Some(folder) = there.and_then(|folder| new_kept_folder(folder).ok()) {
             return Some(folder);
         }
@@ -282,6 +301,19 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
     }
+}
+
+/// Whether `db` holds a change of a person's that was not sent: what [`Engine::keep_what_waits`] keeps or counts.
+pub(super) fn has_unsent_changes(db: &StateDb) -> Result<bool, &'static str> {
+    const UNREADABLE: &str = "the local list could not be read";
+    let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
+    Ok(!waiting.is_empty() || held_changes(db).map_err(|_| UNREADABLE)? > 0)
+}
+
+/// The edits held for the person: every reason but "content_unknown" is a change they made.
+fn held_changes(db: &StateDb) -> rusqlite::Result<usize> {
+    let held = db.list_held_edits()?;
+    Ok(held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count())
 }
 
 /// The hash of a staged copy; `None` when it cannot be read. Tried a few times: a virus scanner can hold it a moment.
