@@ -7,7 +7,11 @@
 //! that file is in keep their rows until then, so that it keeps its place and is never taken for an item of the account's
 //! own top level (`rehome_orphaned_writes_conn`). The refresh after that takes them too.
 //!
-//! A change made in the sync folder needs none of this: the file with its bytes stays there, and the scan lists it.
+//! A new file or folder made here in the share stays too, with the folders it is in: the owner's list does not name it, so
+//! its row and its change are all that is known of it. Its change waits as it did.
+//!
+//! A change of a file of the share made in the sync folder needs none of this: the file with its bytes stays there, and the
+//! scan lists it.
 
 use super::files::{ended_shared_rows_conn, purge_shared_rows_conn};
 use super::parked_exit::staged_copy_here;
@@ -31,10 +35,16 @@ impl StateDb {
         let mut ended = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
         let ids: HashSet<String> = ended.iter().map(|row| row.file_id.clone()).collect();
         // Nearly always no share ended.
-        let waiting = if ids.is_empty() { Vec::new() } else { files_with_saves_conn(&tx)? };
         let mut kept: HashSet<String> = HashSet::new();
+        let mut waiting = Vec::new();
+        if !ids.is_empty() {
+            kept = with_new_items_conn(&tx, &ids)?;
+            waiting = files_with_saves_conn(&tx)?;
+        }
+        // A row that stays for its own create keeps every change it has.
+        waiting.retain(|file_id| ids.contains(file_id) && !kept.contains(file_id));
         let mut kept_changes = 0;
-        for file_id in waiting.into_iter().filter(|file_id| ids.contains(file_id)) {
+        for file_id in waiting {
             let above = folders_above_conn(&tx, &file_id)?;
             if let Some(rest) = keep_its_saves_conn(&tx, &file_id, &above, &ids, now)? {
                 kept_changes += rest;
@@ -60,6 +70,41 @@ fn files_with_saves_conn(conn: &Connection) -> Result<Vec<String>> {
     )?
     .query_map([], |row| row.get(0))?
     .collect()
+}
+
+/// The items made here in a share that ended (`ended`: the rows of those shares) whose create or change is in the queue,
+/// with the folders they are in. Such an item reads as this account's own until the owner's list names it, so it is found
+/// by the folders above it. Each folder is walked once, however many items are in it.
+fn with_new_items_conn(conn: &Connection, ended: &HashSet<String>) -> Result<HashSet<String>> {
+    let items: Vec<(String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT item.file_id, item.parent_id FROM operation_queue AS q CROSS JOIN files AS item ON item.file_id = q.file_id
+             WHERE q.origin != 'backup'
+               AND (q.kind = 'create_folder'
+                    OR (q.kind IN ('upload_version', 'upload_file')
+                        AND (item.namespace = 'my_files'
+                             OR CASE WHEN json_valid(q.metadata_json)
+                                     THEN json_extract(q.metadata_json, '$.operation') END = 'create_file')))",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    let mut kept = HashSet::new();
+    let mut seen = HashSet::new();
+    for (file_id, folder) in items {
+        if ended.contains(&file_id) {
+            kept.insert(file_id);
+        }
+        let Some(folder) = folder.filter(|folder| !folder.is_empty() && !seen.contains(folder)) else {
+            continue;
+        };
+        let above = folders_above_conn(conn, &folder)?;
+        seen.insert(folder.clone());
+        if ended.contains(&folder) || above.iter().any(|id| ended.contains(id)) {
+            kept.insert(folder);
+            kept.extend(above);
+        }
+    }
+    Ok(kept)
 }
 
 /// The folders the row `file_id` is in, up to the top.
@@ -99,10 +144,20 @@ fn keep_its_saves_conn(
             return Ok(Some(0));
         }
     }
-    // A rename, move or delete of an item that is not shared any more is never sent, and would hold the way out.
+    for id in &of_the_share {
+        let deleted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND status = 'trashing')",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if deleted {
+            return Ok(None);
+        }
+    }
+    // A rename or move of an item that is not shared any more is never sent, and would hold the way out.
     for id in &of_the_share {
         tx.execute(
-            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind NOT IN ('upload_version', 'upload_file')",
+            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file', 'trash_file')",
             params![id],
         )?;
     }

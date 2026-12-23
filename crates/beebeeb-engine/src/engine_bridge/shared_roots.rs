@@ -236,10 +236,12 @@ impl EngineBridge {
         back: &mut usize,
     ) -> Result<(), EngineError> {
         let key_map = folder_keys_map(folder_keys_response);
-        let mut queue: VecDeque<(Option<String>, String, String)> =
-            VecDeque::from([(None, root.file_id.clone(), root_path)]);
+        // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
+        let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
+        let mut queue: VecDeque<(Option<String>, String, String, bool)> =
+            VecDeque::from([(None, root.file_id.clone(), root_path, root_is_live)]);
 
-        while let Some((api_parent_id, db_parent_id, parent_path)) = queue.pop_front() {
+        while let Some((api_parent_id, db_parent_id, parent_path, folder_is_live)) = queue.pop_front() {
             let children = self
                 .api
                 .list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
@@ -277,12 +279,15 @@ impl EngineBridge {
                     continue;
                 };
 
-                if self.is_out_of_the_trash(&entry) {
-                    *back += self.comes_back(&entry);
+                let mut is_live = folder_is_live && entry.status != FileStatus::Trashing;
+                if self.is_out_of_the_trash(&entry) && folder_is_live {
+                    let came = self.comes_back(&entry);
+                    *back += came;
+                    is_live = came > 0;
                 }
 
                 if entry.item_kind == ItemKind::Folder {
-                    queue.push_back((Some(child_id.clone()), child_id, entry.path));
+                    queue.push_back((Some(child_id.clone()), child_id, entry.path, is_live));
                 }
             }
         }
@@ -293,7 +298,7 @@ impl EngineBridge {
     /// Whether `row`, an item its owner's list of a shared folder just named, was deleted here and is not in the Trash
     /// (any more). The list leaves out what is there. It named the item [`LISTED_FOR`] ago as well, both times after the
     /// delete had ended: one look alone can be at a list from before the delete. Nothing more is asked of Beebeeb,
-    /// however many items there are.
+    /// however many items there are. What is in a folder in the Trash is in the Trash for the list as well.
     fn is_out_of_the_trash(&self, row: &FileEntry) -> bool {
         // A change still to be sent, or refused, waits for its own end.
         let deleted = row.status == FileStatus::Trashing && !self.db.shared_item_waits(&row.file_id).unwrap_or(true);
@@ -309,7 +314,10 @@ impl EngineBridge {
     /// Returns how many items came back.
     fn comes_back(&self, row: &FileEntry) -> usize {
         match self.db.shared_item_back_online(row) {
-            Ok(true) => forget_look(&row.file_id),
+            Ok(true) => {
+                forget_look(&row.file_id);
+                LISTED_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&row.file_id);
+            }
             Ok(false) => return 0,
             Err(error) => {
                 tracing::warn!(%error, "shared item could not be made online only");
