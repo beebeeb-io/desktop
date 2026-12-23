@@ -6,6 +6,7 @@
 - **New files in a folder somebody else shared (Windows):** new files and folders you add there stay on your PC for now. Beebeeb lists them as not sent. A change to a file that is already there can also stay on your PC, listed the same way, when Beebeeb cannot send it yet.
 - **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now.
 - **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
+- **Undo of a deleted folder (Windows):** Windows keeps only downloaded files in its Recycle Bin. Files that were online only do not come back with Undo there; they are in the Trash in Beebeeb, and you can restore them in the app or on the web.
 - **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
 - **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
 - **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
@@ -24,6 +25,7 @@
 
 - **Renamed or moved on another device (Windows):** a file or folder on this PC now follows, and changes you make to it arrive.
 - **Renamed on another device while your edit was waiting:** the new name stays.
+- **Renamed or moved here (Windows):** a file no longer keeps the mark of a file that waits to be sent until the app starts again.
 - **Deleting a folder in File Explorer (Windows):** the folder goes to the Trash as one item and does not come back empty. Undo in File Explorer takes the delete back while it has not been sent.
 - **A delete that is refused:** the item comes back on this computer, and the app says why.
 - **Shared with me (Windows):** this folder only shows what others share with you. A folder of your own with that name gets its own place beside it on your PC, and keeps its name in Beebeeb.
