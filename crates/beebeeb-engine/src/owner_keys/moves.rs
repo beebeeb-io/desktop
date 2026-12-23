@@ -4,9 +4,8 @@
 use super::*;
 
 impl crate::engine_bridge::EngineBridge {
-    /// What somebody else added, of `id` and everything in it, in the local mirror. Items of the person's own are walked
-    /// and not counted: they need nothing, however many there are.
-    fn foreign_ids_in(&self, id: &str) -> anyhow::Result<Vec<String>> {
+    /// `id` and everything in it, in the local mirror: what somebody else added, and the person's own items.
+    fn foreign_and_own_ids_in(&self, id: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let entries = self.db().list_files()?;
         let mut by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
         for entry in &entries {
@@ -25,9 +24,8 @@ impl crate::engine_bridge::EngineBridge {
         }
         Ok(seen
             .into_iter()
-            .filter(|id| beebeeb_core::item_id::is_foreign_item_id(id).unwrap_or(false))
             .map(str::to_string)
-            .collect())
+            .partition(|id| beebeeb_core::item_id::is_foreign_item_id(id).unwrap_or(false)))
     }
 
     /// A19: an owner move that takes an item (or a subtree) out of the shared
@@ -52,10 +50,10 @@ impl crate::engine_bridge::EngineBridge {
         if from_root.is_some() && self.shared_folder_root_of(new_parent) == from_root {
             return Ok(());
         }
-        self.ask_whether_shared_now(item_id, new_parent).await?;
-        let foreign = self.foreign_ids_in(item_id)?;
+        let (foreign, own) = self.foreign_and_own_ids_in(item_id)?;
+        self.ask_whether_shared_now(item_id, &own, new_parent).await?;
         // §5: above ten thousand foreign items the move is refused, not judged
-        // from a truncated list.
+        // from a truncated list; own items need nothing and are not counted.
         ensure_adoption_bound(foreign.len())?;
         // A shared folder that moves along keeps the custody of its own items. Out of a shared folder nothing in it is
         // shared by itself (the server allows no share in a share): a folder that says so was shared once, and the key
@@ -94,52 +92,79 @@ impl crate::engine_bridge::EngineBridge {
     }
 
     /// Before a move the person is told of ([`OWNER_ONLY_NOTICE`]): whether the folder it goes into is shared at this
-    /// moment. This device keeps a folder's custody after the sharing ended, and then nobody else is in there to tell of.
+    /// moment, and whether the others there can open `own` (the item and what is in it) already. This device keeps a
+    /// folder's custody after the sharing ended, and then nobody else is in there to tell of; and the server keeps an
+    /// item's key for a folder it left, so one that comes back is open to the others again.
     /// The answer is kept a minute; without one (no connection, another server) the person is told, as before.
-    async fn ask_whether_shared_now(&self, item_id: &str, new_parent: Option<&str>) -> anyhow::Result<()> {
+    async fn ask_whether_shared_now(
+        &self,
+        item_id: &str,
+        own: &[String],
+        new_parent: Option<&str>,
+    ) -> anyhow::Result<()> {
         let Some(folder) = new_parent.filter(|_| cfg!(any(target_os = "macos", test))) else {
             return Ok(());
         };
-        if self.owner_only_notice(Some(item_id), new_parent).is_none() || shared_now::known(folder) {
+        if self.owner_only_notice(Some(item_id), new_parent).is_none() {
             return Ok(());
         }
-        let scope = self.owner_key_scope();
-        let asked = tokio::join!(self.api().sent_folder_invites(), self.api().own_share_links());
-        scope.check()?;
-        let (Ok(invites), Ok(links)) = asked else {
-            return Ok(());
-        };
-        shared_now::set(folder, self.is_shared_by(folder, &invites, &links)?);
+        if !shared_now::known(folder) {
+            let scope = self.owner_key_scope();
+            let asked = tokio::join!(
+                self.api().sent_folder_invites(),
+                self.api().own_share_links(),
+                self.api().own_folder_links()
+            );
+            scope.check()?;
+            let (Ok(invites), Ok(links), Ok(folder_links)) = asked else {
+                return Ok(());
+            };
+            let shared = self.shared_folder_above(folder, &invites, &links, &folder_links)?;
+            // Without the list of keys nothing is known to be open: the person is told.
+            let open = match shared.as_deref() {
+                Some(root) => self.shared_root_child_wraps(root).await.unwrap_or_default(),
+                None => HashMap::new(),
+            };
+            scope.check()?;
+            shared_now::set(folder, shared.is_some(), open.into_keys().collect());
+        }
+        shared_now::note_open(folder, item_id, own);
         Ok(())
     }
 
-    /// Whether `folder`, or one above it, is in the server's lists of the invites and the links that still stand.
-    pub(super) fn is_shared_by(
+    /// `folder`, or the nearest one above it, that is in the server's lists of the invites and the links that still
+    /// stand. `None`: nobody else has it.
+    pub(super) fn shared_folder_above(
         &self,
         folder: &str,
         invites: &serde_json::Value,
         links: &serde_json::Value,
-    ) -> anyhow::Result<bool> {
+        folder_links: &serde_json::Value,
+    ) -> anyhow::Result<Option<String>> {
         let mut shared: HashSet<&str> = HashSet::new();
         for invite in invites["invites"].as_array().into_iter().flatten() {
             if matches!(invite["status"].as_str(), Some("invited" | "claimed" | "approved")) {
                 shared.extend(invite["file_id"].as_str());
             }
         }
+        // A folder's link always reads as revoked in this list; those that stand are in the one of their own.
         for link in links["shares"].as_array().into_iter().flatten() {
             if link["revoked"] != true {
                 shared.extend(link["file_id"].as_str());
             }
         }
+        for link in folder_links["links"].as_array().into_iter().flatten() {
+            shared.extend(link["folder_id"].as_str());
+        }
         let mut current = Some(folder.to_string());
         for _ in 0..512 {
             let Some(id) = current else { break };
             if shared.contains(id.as_str()) {
-                return Ok(true);
+                return Ok(Some(id));
             }
             current = self.db().get_file(&id)?.and_then(|row| row.parent_id);
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Whether `id` is in a shared folder that is `top` or inside it: a walk of the rows, ending at `top`.
@@ -179,17 +204,26 @@ impl crate::engine_bridge::EngineBridge {
 
 /// What the server said a moment ago of the folders own items were moved into (`ask_whether_shared_now`).
 pub(super) mod shared_now {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const KEPT: Duration = Duration::from_secs(60);
-    static ANSWERS: Mutex<Option<HashMap<String, (bool, Instant)>>> = Mutex::new(None);
+    static ANSWERS: Mutex<Option<HashMap<String, Answer>>> = Mutex::new(None);
 
-    fn with<T>(act: impl FnOnce(&mut HashMap<String, (bool, Instant)>) -> T) -> T {
+    struct Answer {
+        shared: bool,
+        /// The items the shared folder's list has a key of: whoever is in the folder can open them.
+        keys: HashSet<String>,
+        /// The moved items that are in that list with everything of the person's own in them.
+        open: HashSet<String>,
+        at: Instant,
+    }
+
+    fn with<T>(act: impl FnOnce(&mut HashMap<String, Answer>) -> T) -> T {
         let mut answers = ANSWERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let answers = answers.get_or_insert_with(HashMap::new);
-        answers.retain(|_, (_, at)| at.elapsed() < KEPT);
+        answers.retain(|_, answer| answer.at.elapsed() < KEPT);
         act(answers)
     }
 
@@ -197,13 +231,34 @@ pub(super) mod shared_now {
         with(|answers| answers.contains_key(folder))
     }
 
-    pub(super) fn set(folder: &str, shared: bool) {
-        with(|answers| answers.insert(folder.to_string(), (shared, Instant::now())));
+    pub(super) fn set(folder: &str, shared: bool, keys: HashSet<String>) {
+        let answer = Answer {
+            shared,
+            keys,
+            open: HashSet::new(),
+            at: Instant::now(),
+        };
+        with(|answers| answers.insert(folder.to_string(), answer));
     }
 
-    /// The server said nobody has `folder` now, nor a folder above it.
-    pub(in crate::owner_keys) fn ended(folder: &str) -> bool {
-        with(|answers| answers.get(folder).is_some_and(|(shared, _)| !shared))
+    /// `item` goes into `folder`; `own` is the item and what is in it.
+    pub(super) fn note_open(folder: &str, item: &str, own: &[String]) {
+        with(|answers| {
+            if let Some(answer) = answers.get_mut(folder)
+                && own.iter().all(|id| answer.keys.contains(id))
+            {
+                answer.open.insert(item.to_string());
+            }
+        });
+    }
+
+    /// The server said nobody has `folder` now, nor a folder above it, or that they can open `item` already.
+    pub(in crate::owner_keys) fn nobody_to_tell_of(folder: &str, item: Option<&str>) -> bool {
+        with(|answers| {
+            answers
+                .get(folder)
+                .is_some_and(|answer| !answer.shared || item.is_some_and(|item| answer.open.contains(item)))
+        })
     }
 
     pub(in crate::owner_keys) fn forget() {

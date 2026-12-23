@@ -1248,12 +1248,20 @@ fn owner_only_moves() -> std::sync::MutexGuard<'static, OwnerOnlyMoves> {
     OWNER_ONLY_MOVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// `metadata["owner_only_in"]`: the folder `item` goes into and the item, for [`note_owner_only_move`].
+pub(crate) fn owner_only_in(folder: Option<&str>, item: &str) -> serde_json::Value {
+    serde_json::json!({ "folder": folder, "item": item })
+}
+
 /// The item of `metadata` (an op's) moved into a shared folder and only the person can open it. Nothing when the server
-/// said that nobody else has the folder any more.
+/// said that nobody else has the folder any more, or that the others there can open the item.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
+    let into = &metadata["owner_only_in"];
     if metadata["owner_only"] != serde_json::Value::Bool(true)
-        || metadata["owner_only_in"].as_str().is_some_and(moves::shared_now::ended)
+        || into["folder"]
+            .as_str()
+            .is_some_and(|folder| moves::shared_now::nobody_to_tell_of(folder, into["item"].as_str()))
     {
         return;
     }

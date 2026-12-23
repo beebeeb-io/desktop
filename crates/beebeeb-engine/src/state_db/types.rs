@@ -936,9 +936,7 @@ pub enum QueuedRow<'a> {
         size_bytes: i64,
         modified_at: i64,
     },
-    /// A delete in Finder: the item's own row; what is in a folder follows with the server's word of the trash.
-    Trashed { file_id: &'a str },
-    /// A delete in the sync folder: the row and everything in it.
+    /// A delete in Finder or the sync folder: the row and everything in it.
     TrashedWithContents { file_id: &'a str },
 }
 

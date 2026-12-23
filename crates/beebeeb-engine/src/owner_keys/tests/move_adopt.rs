@@ -620,8 +620,11 @@ fn a_folder_is_shared_while_an_invite_or_a_link_stands() {
     let bridge = bare_bridge(temp.path(), &fixture);
     let invited = |status: &str| json!({"invites": [{"file_id": ROOT, "status": status}]});
     let linked = |revoked: bool| json!({"shares": [{"file_id": ROOT, "revoked": revoked}]});
-    let shared = |folder: &str, invites: &Value, links: &Value| bridge.is_shared_by(folder, invites, links).unwrap();
     let none = json!({});
+    let above = |folder: &str, invites: &Value, links: &Value, folder_links: &Value| {
+        bridge.shared_folder_above(folder, invites, links, folder_links).unwrap()
+    };
+    let shared = |folder: &str, invites: &Value, links: &Value| above(folder, invites, links, &none).is_some();
     for standing in ["invited", "claimed", "approved"] {
         assert!(shared(OWNER_FOLDER, &invited(standing), &none), "{standing}");
     }
@@ -629,6 +632,57 @@ fn a_folder_is_shared_while_an_invite_or_a_link_stands() {
     assert!(shared(ROOT, &none, &linked(false)));
     assert!(!shared(ROOT, &none, &linked(true)));
     assert!(!shared(PRIVATE, &invited("approved"), &linked(false)));
+    // A folder's own link: revoked in the list of all links, and standing in its own.
+    let folder_link = json!({"links": [{"folder_id": ROOT}]});
+    assert_eq!(above(OWNER_FOLDER, &none, &linked(true), &folder_link).as_deref(), Some(ROOT));
+    assert_eq!(above(PRIVATE, &none, &linked(true), &folder_link), None);
+}
+
+/// An own item whose key the shared folder's list has already is open to the others there: nothing is told of it. A
+/// folder only when that is so of every own item in it. Without that list the person is told.
+#[test]
+fn an_item_the_others_can_open_is_not_told_of() {
+    use crate::owner_keys::moves::shared_now::nobody_to_tell_of;
+    const HELD: &str = "40000000-0000-4000-8000-0000000000d1";
+    const NEW: &str = "40000000-0000-4000-8000-0000000000d2";
+    const FOLDER: &str = "40000000-0000-4000-8000-0000000000d3";
+    // Two shared folders of this test alone: the answers are kept for the whole app.
+    const LISTED: &str = "10000000-0000-4000-8000-0000000000d4";
+    const UNLISTED: &str = "10000000-0000-4000-8000-0000000000d5";
+    let fixture = Fixture::wire(move |req| {
+        let wrap = STANDARD.encode([1u8; 60]);
+        let body = if req.path == "/api/v1/shares/invites/sent" {
+            json!({"invites": [{"file_id": LISTED, "status": "approved"}, {"file_id": UNLISTED, "status": "approved"}]})
+        } else if req.path == "/api/v1/shares/mine" {
+            json!({"shares": []})
+        } else if req.path == "/api/v1/shares/folder-links" {
+            json!({"links": []})
+        } else if req.path.starts_with(&format!("/api/v1/shared-folders/{LISTED}/keys")) {
+            json!({"keys": [{"file_id": HELD, "encrypted_file_key": wrap}, {"file_id": FOLDER, "encrypted_file_key": wrap}],
+                   "next_cursor": null})
+        } else {
+            return Some((404, b"{}".to_vec()));
+        };
+        Some((200, serde_json::to_vec(&body).unwrap()))
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = bare_bridge(temp.path(), &fixture);
+    for root in [LISTED, UNLISTED] {
+        bridge.db().remember_folder_custody_at_revision(root, 0).unwrap();
+        seed(&bridge, root, ItemKind::Folder, None);
+    }
+    seed(&bridge, HELD, ItemKind::File, Some(PRIVATE));
+    seed(&bridge, FOLDER, ItemKind::Folder, Some(PRIVATE));
+    seed(&bridge, NEW, ItemKind::File, Some(FOLDER));
+    for (item, root, quiet) in [
+        (HELD, LISTED, true),
+        (NEW, LISTED, false),
+        (FOLDER, LISTED, false),
+        (HELD, UNLISTED, false),
+    ] {
+        run(bridge.adopt_foreign_subtree(item, Some(PRIVATE), Some(root))).unwrap();
+        assert_eq!(nobody_to_tell_of(root, Some(item)), quiet, "{item} into {root}");
+    }
 }
 
 /// One drag is told once, however many rounds it lands over; a move long after it is told again.

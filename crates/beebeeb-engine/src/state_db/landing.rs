@@ -1248,9 +1248,6 @@ impl StateDb {
                 size_bytes,
                 modified_at,
             } => record_local_write_conn(&tx, file_id, size_bytes, modified_at)?,
-            QueuedRow::Trashed { file_id } => {
-                super::removals::mark_trashing_conn(&tx, file_id)?;
-            }
             QueuedRow::TrashedWithContents { file_id } => {
                 trashed_before = super::trash_fold::trashed_inside_conn(&tx, file_id)?;
                 super::removals::mark_subtree_trashing_conn(&tx, file_id)?;

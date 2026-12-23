@@ -1068,7 +1068,7 @@ fn process_metadata_row_decided(
             // folder: the server did not trash it. A list that lags is put right by the later `file_trash`. (An op's row
             // names no parent for the top level.)
             let parent = f["parent_id"].as_str().filter(|parent| !parent.is_empty());
-            if cfg!(any(target_os = "windows", test))
+            if cfg!(any(target_os = "windows", target_os = "macos", test))
                 && (source == RowSource::Op || f.get("parent_id").is_some())
                 && parent != entry.parent_id.as_deref().filter(|parent| !parent.is_empty())
                 && bridge.db().moved_out_of_the_trash(file_id, parent)?
