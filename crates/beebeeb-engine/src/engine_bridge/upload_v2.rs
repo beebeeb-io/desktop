@@ -313,6 +313,11 @@ impl SharedMaterial {
         Ok(self.record.seal_name(&self.key, name, mime.as_deref())?)
     }
 
+    /// Whether the item is called `name` now.
+    pub(super) fn is_called(&self, name: &str) -> bool {
+        decrypt_shared_name_with_key(&self.key, &self.name).is_some_and(|current| current == name)
+    }
+
     /// Whether `sealed` opens under the item's key.
     pub(super) fn opens(&self, sealed: &str) -> bool {
         beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, sealed).is_ok()

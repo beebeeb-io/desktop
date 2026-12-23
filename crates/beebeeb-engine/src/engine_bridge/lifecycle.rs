@@ -595,6 +595,28 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // New bytes are where this rename took a shared file from. No try is used up: the delete that ends a save
+                // takes back only a rename that was not tried. It is asked again after as long as it waits.
+                Err(error) if engine_cause::<super::shared_create::StepOfASave>(&error).is_some() => {
+                    let wait = now
+                        .saturating_sub(op.created_at)
+                        .clamp(retry_delay_seconds(1), retry_delay_seconds(i64::MAX));
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.attempts,
+                        now.saturating_add(wait),
+                        Some(crate::state_db::WAITS_FOR_ITEM_KEY),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
+                        tracing::info!(op_id = %op.op_id, "a rename of a shared item waits: a new file is at its old place");
+                    }
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 // The delete of a shared item was refused for good: it is dropped, and the item is here again.
                 Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
                     if !self.db.drop_refused_trash(&op, &claimed.claim_id)? {
@@ -1087,6 +1109,7 @@ impl EngineBridge {
                     .file_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("metadata operation missing file_id"))?;
+                self.a_save_is_no_rename(op, sync_root)?;
                 // A19: a move out of a shared folder adopts every foreign item
                 // it takes with it (folders included) before the server hears
                 // of the move; otherwise the move is refused with the reason.
@@ -1095,6 +1118,15 @@ impl EngineBridge {
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
                 let shared = self.shared_material_of(op, file_id).await?;
+                // A rename that is taken back in case it had reached the server (`take_back_a_save_rename`): it did not,
+                // or somebody renamed the item since, and that name stands.
+                let name_stands = shared.as_ref().is_some_and(|item| {
+                    metadata["takes_back"].as_str().is_some_and(|taken_back| !item.is_called(taken_back))
+                });
+                if name_stands && op.kind == OperationKind::RenameFile {
+                    tracing::info!(op_id = %op.op_id, "a rename that was taken back is not at the server; nothing is sent");
+                    return Ok(OpDone::Remove { release: None });
+                }
                 // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
                 if op.kind == OperationKind::MoveFile && shared.is_none() {
                     self.adopt_foreign_subtree(
@@ -1108,7 +1140,7 @@ impl EngineBridge {
                 // on the record the server holds now, which another device may have moved.
                 let name = match (&shared, metadata["name_encrypted"].as_str()) {
                     // A move that keeps the name sends none: the item may have a newer one by now.
-                    (Some(_), _) if metadata["name_changed"].as_bool() == Some(false) => None,
+                    (Some(_), _) if name_stands || metadata["name_changed"].as_bool() == Some(false) => None,
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;
@@ -1171,6 +1203,7 @@ impl EngineBridge {
                     return Err(upload_v2::item_key_not_here());
                 }
                 self.api.trash_file(file_id, whose).await?;
+                self.db.forget_ended_moves(file_id)?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
                 }

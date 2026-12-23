@@ -272,8 +272,8 @@ impl EngineBridge {
 
     /// 0.9.4: the item whose delete the plain file at `path` takes back: a program that saves by delete and write, or the
     /// file put back. Its bytes are the item's next version then, or the same ones. Only the one file of `rows` whose own
-    /// trash nobody sent yet, in the same live folder, and only when what is there can be sent as an edit of it: in every
-    /// other case the file is a new item.
+    /// trash nobody sent yet, in the same live folder, and only when what is there can be sent as an edit of it (or the item
+    /// is one somebody else shared): in every other case the file is a new item.
     fn saved_over_a_delete(
         &self,
         path: &Path,
@@ -304,7 +304,9 @@ impl EngineBridge {
         {
             return Ok(None);
         }
-        if !self.can_be_its_edit(file_id, path)? || !self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))? {
+        // For an item somebody else shared, what cannot be sent is held and listed as its edit.
+        if !(is_shared_item(&self.db, file_id)? || self.can_be_its_edit(file_id, path)?)
+            || !self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))? {
             return Ok(None);
         }
         tracing::info!("upload driver: a deleted file has bytes at its place again; its delete is not sent");
