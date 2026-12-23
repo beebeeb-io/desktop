@@ -991,7 +991,8 @@ impl EngineBridge {
     }
 
     /// The key of the share when that, and not `own`, opens the content `meta` names: the name alone is this account's
-    /// own. `None`: `own` is for the content as well, as far as can be told. A request that failed is an error.
+    /// own. `None`: `own` is for the content as well, as far as can be told. An error is a request for the share that
+    /// failed, never the question itself.
     async fn share_key_of_content(
         &self,
         file_id: &str,
@@ -1003,7 +1004,7 @@ impl EngineBridge {
         let Some(pin) = crate::download_pin::PinnedVersion::from_metadata(meta)? else {
             return Ok(None);
         };
-        if super::shared_roots::content_known_to_open(&pin.object_version_id, &[own]) == Some(Some(0)) {
+        if self.content_known_to_open(file_id, &pin.object_version_id, &[own]) == Some(Some(0)) {
             return Ok(None);
         }
         let from_share = match self.shared_item_key(file_id, contract).await {
@@ -1018,8 +1019,9 @@ impl EngineBridge {
             }
         };
         let record = crate::content_record::ContentRecord::of(opened);
-        let opens = self.content_opens_with(file_id, &pin, record, &[&from_share, own]).await?;
-        Ok((opens == Some(0)).then_some(from_share))
+        // Without an answer in time the file is opened with the own key, as one this account saved here needs it.
+        let opens = self.content_opens_with(file_id, &pin, record, &[&from_share, own]).await;
+        Ok((opens == Some(Some(0))).then_some(from_share))
     }
 
     pub(super) async fn file_key_for_download(&self, file_id: &str) -> Result<beebeeb_core::kdf::FileKey, EngineError> {

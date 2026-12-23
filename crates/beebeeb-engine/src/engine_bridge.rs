@@ -71,6 +71,9 @@ pub struct EngineBridge {
     /// entire in-progress due-operations batch, or a fresh watcher/File-
     /// Provider write landing mid-teardown, through unchecked.
     stopping: Arc<AtomicBool>,
+    /// `stopping` is the engine's: what this bridge starts beside a call may outlive the call, and ends with the engine.
+    /// A bridge made for one call holds copies of the token and the key that go when the call ends.
+    is_the_engines: bool,
     /// Files whose landed Finder write still waits for its new thumbnails (spec §5.6). The
     /// landing takes the op off the queue before they are uploaded, and until they are, the
     /// server holds the previous version's (one per file): [`Self::finder_thumbnail`] refuses.
