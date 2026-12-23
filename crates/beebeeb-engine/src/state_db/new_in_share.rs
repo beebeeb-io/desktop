@@ -3,6 +3,9 @@
 //!
 //! Such an item is not sent (`engine_bridge/shared_create.rs`); its create waits with [`WAITS_FOR_ITEM_KEY`]. Moved into a
 //! folder of the account's own it is a new own item: its create goes there, under the id it has.
+//!
+//! Also here: the moves of any item into a new folder that is not made yet, once the item left it again; and the places a
+//! file of the share was renamed away from, which its delete asks about.
 
 use super::*;
 
@@ -154,6 +157,82 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
         }
     }
     tracing::info!(op_id = %op_id, "a new item that was not sent was moved; it is sent to the folder it is in now");
+    Ok(true)
+}
+
+/// `op`, a move or the trash of an item, is about to be claimed. The earlier moves of the item into other folders whose
+/// own create is still in the queue were never sent (`DUE_PARENT_GATE_SQL`): the server has the item where the first of
+/// them took it from. They leave the queue. A move of `op` starts from that place then, and a name only they gave stays,
+/// as a rename. The edits made before `op` go to where the item is: `op`'s folder, or for a trash the one the server has it
+/// in. `false`: there are none, nothing is written.
+pub(super) fn moves_into_a_new_folder_end_conn(conn: &Connection, op: &PendingOperation) -> Result<bool> {
+    let is_move = op.kind == OperationKind::MoveFile;
+    let into_a_new_folder = format!(
+        "FROM operation_queue AS this CROSS JOIN operation_queue AS earlier ON earlier.file_id = this.file_id
+         WHERE this.op_id = ?1 AND ({EARLIER_IN_QUEUE_SQL}) AND earlier.claim_id IS NULL AND earlier.origin != 'backup'
+           AND (this.kind = 'trash_file' OR earlier.parent_id IS NOT this.parent_id)
+           AND EXISTS (SELECT 1 FROM operation_queue AS made
+                        WHERE made.kind = 'create_folder' AND made.file_id = earlier.parent_id)"
+    );
+    let moves: Vec<(String, Option<String>, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT earlier.op_id, earlier.metadata_json, earlier.kind = 'move_file' {into_a_new_folder}
+               AND (earlier.kind = 'move_file' OR (earlier.kind = 'rename_file' AND this.kind = 'trash_file'))
+               AND earlier.attempts = 0 AND earlier.claimed_at IS NULL AND earlier.paused_reason IS NULL
+               AND earlier.write_id IS NULL
+             ORDER BY earlier.created_at, earlier.rowid"
+        ))?
+        .query_map(params![op.op_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_>>()?;
+    let read = |raw: Option<&str>| -> serde_json::Value {
+        raw.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| serde_json::json!({}))
+    };
+    let Some(first) = moves.iter().find(|(.., is_move)| *is_move).map(|(_, metadata, _)| read(metadata.as_deref())) else {
+        return Ok(false);
+    };
+    let mut metadata = read(op.metadata_json.as_deref());
+    let keeps_the_name = |metadata: &serde_json::Value| metadata["name_changed"].as_bool() == Some(false);
+    let folder = if is_move { op.parent_id.clone() } else { first["vacated_parent_id"].as_str().map(str::to_string) };
+    // The other changes made in that folder: only their folder is another one.
+    if is_move || first.get("vacated_parent_id").is_some() {
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue SET parent_id = ?2 WHERE op_id IN (
+                     SELECT earlier.op_id {into_a_new_folder}
+                        AND earlier.kind IN ('upload_version', 'upload_file', 'rename_file')
+                        AND COALESCE(CASE WHEN json_valid(earlier.metadata_json)
+                                          THEN json_extract(earlier.metadata_json, '$.operation') END, '') != 'create_file')"
+            ),
+            params![op.op_id, folder],
+        )?;
+    }
+    for (move_id, its, _) in &moves {
+        if is_move && keeps_the_name(&metadata) && !keeps_the_name(&read(its.as_deref())) {
+            conn.execute(
+                "UPDATE operation_queue SET kind = 'rename_file', parent_id = ?2 WHERE op_id = ?1",
+                params![move_id, folder],
+            )?;
+        } else {
+            conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![move_id])?;
+        }
+    }
+    if is_move && first.get("vacated_path").is_some() {
+        for field in ["vacated_path", "vacated_parent_id", "vacated_line"] {
+            match first.get(field) {
+                Some(value) => metadata[field] = value.clone(),
+                None => {
+                    if let Some(metadata) = metadata.as_object_mut() {
+                        metadata.remove(field);
+                    }
+                }
+            }
+        }
+        conn.execute(
+            "UPDATE operation_queue SET metadata_json = ?2 WHERE op_id = ?1",
+            params![op.op_id, metadata.to_string()],
+        )?;
+    }
+    tracing::info!(op_id = %op.op_id, items = moves.len(), "a move into a new folder that is not made yet is not sent; the item left it again");
     Ok(true)
 }
 
