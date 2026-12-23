@@ -333,7 +333,8 @@ impl<C: CredentialStores> Engine<C> {
                     continue;
                 }
                 // A sealed one is not copied as a file: only its account opens it.
-                unreadable.other_files |= !is_sealed(op.metadata_json.as_deref());
+                // An earlier save of a file that is named is no other file.
+                unreadable.other_files |= !named && !is_sealed(op.metadata_json.as_deref());
                 if !newer_given_up {
                     earlier += 1;
                 }
@@ -409,7 +410,7 @@ impl<C: CredentialStores> Engine<C> {
                     if self.give_a_second_name(keeping, root, staged, name.clone()) {
                         keeping.kept.damaged += 1;
                         keeping.staged.push(staged.clone());
-                    } else {
+                    } else if !to_move.iter().any(|(copy, _)| copy == staged) {
                         to_move.push((staged.clone(), name));
                     }
                     continue;
@@ -466,8 +467,11 @@ impl<C: CredentialStores> Engine<C> {
             self.move_or_leave(keeping, root, staged, name)?;
         }
         // A folder that was made for a file that then stayed where it was.
-        if keeping.kept.files + keeping.kept.damaged == 0 {
-            keeping.drop_folder();
+        if keeping.kept.files + keeping.kept.damaged == 0
+            && let Some(folder) = keeping.kept.folder.take_if(|folder| remove_empty_folders(folder))
+            && let Some(all) = folder.parent()
+        {
+            let _ = std::fs::remove_dir(all);
         }
         Ok(())
     }
@@ -634,6 +638,16 @@ fn is_damaged(db: &StateDb, staged: &Path, hash: Option<&str>) -> Result<bool, &
 
 fn role(earlier: u32) -> KeptRole {
     if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) }
+}
+
+/// Removes `folder` and the folders in it, never a file. Whether it is gone.
+fn remove_empty_folders(folder: &Path) -> bool {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_folders(&entry.path());
+        }
+    }
+    std::fs::remove_dir(folder).is_ok()
 }
 
 /// `name` in `folder`, then `name (2)` and on.

@@ -5,8 +5,9 @@
 //!
 //! The note is a small file with the copy's own name in [`NOTES`], a folder beside the copies: no clean-up looks in a
 //! folder there, and whoever holds a copy's path finds its note without a database. An empty note: the file stays here,
-//! and [`is_left`] keeps it out of every clean-up. A note with a path: the file was on its way to that place, so a stop
-//! halfway can be put right ([`settle`]).
+//! and [`is_left`] keeps it out of every clean-up. On a Mac the file is locked as well (Finder's "Locked"), so that an
+//! older version, which knows no notes, leaves it too. A note with a path: the file was on its way to that place, so a
+//! stop halfway can be put right ([`settle`]).
 //!
 //! Must not: read a copy's content, move over an existing file, or copy and delete instead of a move.
 
@@ -49,14 +50,20 @@ pub fn names_in<'a>(folders: impl IntoIterator<Item = &'a Path>) -> Result<Vec<O
 
 /// From here on `copy` stays where it is.
 pub fn leave(copy: &Path) -> Result<()> {
-    write_note(copy, None)
+    write_note(copy, None)?;
+    set_locked(copy, true);
+    Ok(())
 }
 
 /// Moves `copy` to `to` without reading it. The way back is noted first; a move that fails leaves the note, for
 /// [`leave`] or [`forget`].
 pub fn carry(copy: &Path, to: &Path) -> Result<()> {
     write_note(copy, Some(to))?;
-    rename_untouched(copy, to)?;
+    let moved = rename_untouched(copy, to);
+    // A disk can report a fault after the move was made.
+    if moved.is_err() && !(is_gone(copy) && is_there(to)) {
+        return moved;
+    }
     flush_folder(to);
     flush_folder(copy);
     Ok(())
@@ -74,6 +81,7 @@ pub fn carry_back(copy: &Path, to: &Path) -> bool {
 
 /// The note goes: `copy` is an ordinary staged copy again, or is gone.
 pub fn forget(copy: &Path) {
+    set_locked(copy, false);
     let Some(note) = note_of(copy) else { return };
     let _ = std::fs::remove_file(&note);
     // Only an empty folder goes.
@@ -87,7 +95,7 @@ pub fn forget(copy: &Path) {
 /// once it is sent. For every other copy the switch was finished, and only the notes of files that are still here stay.
 pub fn settle(db: &StateDb, folders: Vec<PathBuf>) {
     let Ok(named) = db.staged_copy_names() else {
-        tracing::warn!("account switch: the notes of files left in place could not be settled");
+        tracing::warn!("account switch: the files left in place could not be settled");
         return;
     };
     let named: Vec<PathBuf> = named.into_iter().map(PathBuf::from).collect();
@@ -119,6 +127,30 @@ pub fn settle(db: &StateDb, folders: Vec<PathBuf>) {
 fn is_gone(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
 }
+
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// macOS: the owner's lock on a file, under which nobody can delete, move or change it. Best effort: the note is what this
+/// version goes by.
+#[cfg(target_os = "macos")]
+fn set_locked(copy: &Path, locked: bool) {
+    use std::os::macos::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(metadata) = copy.symlink_metadata() else { return };
+    let (was, lock) = (metadata.st_flags(), libc::UF_IMMUTABLE);
+    let flags = if locked { was | lock } else { was & !lock };
+    if flags == was || metadata.is_symlink() {
+        return;
+    }
+    let Ok(path) = std::ffi::CString::new(copy.as_os_str().as_bytes()) else { return };
+    // SAFETY: the path is NUL-terminated and lives for the call.
+    let _ = unsafe { libc::chflags(path.as_ptr(), flags) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_locked(_copy: &Path, _locked: bool) {}
 
 fn on_its_way_to(copy: &Path) -> Option<PathBuf> {
     let to = std::fs::read(note_of(copy)?).ok()?;

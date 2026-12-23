@@ -69,6 +69,18 @@ fn a_switch_that_finished_keeps_what_it_moved_and_what_it_left() {
     leave(&copy).unwrap();
     settle(&db, folder_of(&copy));
     assert!(copy.exists() && is_left(&copy));
+    forget(&copy);
+}
+
+/// An older version knows no notes: on a Mac its clean-up cannot delete the file. The note's end is the lock's too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_that_is_left_is_locked_until_its_note_goes() {
+    let (_dir, copy, _db) = staged(false);
+    leave(&copy).unwrap();
+    assert!(std::fs::remove_file(&copy).is_err());
+    forget(&copy);
+    std::fs::remove_file(&copy).unwrap();
 }
 
 /// The app stopped between the note and the clear: a copy a row names is cleaned up as any other once it is sent.
@@ -93,4 +105,5 @@ fn the_clean_up_at_a_start_leaves_the_file() {
     leave(&copy).unwrap();
     crate::staged_payload::sweep_unreferenced(&db, &[staging.to_path_buf()]).unwrap();
     assert!(copy.exists() && !orphan.exists());
+    forget(&copy);
 }
