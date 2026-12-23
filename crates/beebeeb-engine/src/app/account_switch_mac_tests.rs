@@ -194,6 +194,76 @@ fn kept_told_and_started() {
     assert!(!pc.contents().join("\n").contains("op-mac"), "nothing of A's is sent for B");
 }
 
+/// The app stopped before an edit it had copied became a queued change. While its source holds the same bytes there is
+/// nothing to ask; once it does not, the copy is asked about and kept like any other unsent edit.
+#[test]
+fn an_edit_that_never_reached_the_queue_is_kept_like_one_that_did() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        for source_changed in [false, true] {
+            let pc = Pc::new();
+            a_signed_out(&pc);
+            let staged = an_unsent_edit(&pc, b"typed by A");
+            let source = pc.temp.path().join("Letter of A.txt");
+            std::fs::write(&source, b"typed by A").unwrap();
+            pc.db()
+                .track_staged_payload(&staged.to_string_lossy(), source.to_str(), false)
+                .unwrap();
+            execute(&pc, "DELETE FROM operation_queue");
+            let port = MacPort::new(false);
+            if !source_changed {
+                assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+                assert!(!staged.exists());
+                continue;
+            }
+            std::fs::write(&source, b"typed by B").unwrap();
+
+            assert_eq!(
+                pc.engine.start_sync_with(pc.root(), &port),
+                Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+            );
+            assert_eq!(std::fs::read(&staged).unwrap(), b"typed by A");
+
+            let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+            assert_eq!((done.kept, done.start), (1, STARTED));
+            assert_eq!(std::fs::read(done.kept_in.join("Letter of A.txt")).unwrap(), b"typed by A");
+            assert!(!staged.exists());
+            assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        }
+    });
+}
+
+/// The start that throws the first account's data away also removes its database that was moved aside, whatever check of
+/// the files on disk is still owed. One that is there while the first account's data stays is not looked at.
+#[test]
+fn the_first_accounts_database_moved_aside_goes_with_its_data() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let state_dir = pc.engine.config.state_dir.clone();
+        let aside = state_dir.join("state.db.lost-folder");
+        let db = StateDb::open(&aside).unwrap();
+        row(&db, IDS[0], "Notes of A.txt", false, 3);
+        db.set_owner(&owner()).unwrap();
+        drop(db);
+        crate::local_state::RebuiltCheck::owe(&state_dir).unwrap();
+        let staged = an_unsent_edit(&pc, b"typed by A");
+
+        let port = MacPort::new(false);
+        assert_eq!(
+            pc.engine.start_sync_with(pc.root(), &port),
+            Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+        );
+        assert!(aside.exists());
+
+        let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+        assert_eq!((done.kept, done.start), (1, STARTED));
+        assert!(!staged.exists());
+        assert!(!aside.exists());
+    });
+}
+
 /// The app ends, or the disk refuses, at the last step: the first account still owns its data, the copy that was made
 /// stays, and the same answer finishes it later.
 #[test]

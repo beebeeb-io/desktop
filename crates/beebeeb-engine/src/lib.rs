@@ -78,6 +78,7 @@ pub mod linux_fuse;
 pub mod linux_thumbnail;
 pub mod local_state;
 pub mod lockfile;
+pub mod moved_aside;
 pub mod name_alias;
 pub mod no_fetch_scope;
 pub mod operation_failure;

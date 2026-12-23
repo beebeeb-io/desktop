@@ -655,6 +655,9 @@ pub use stale_copies::StaleCopy;
 mod place_writes;
 // M13: a staged copy's hash. W4: the version a plain file over an online-only one is based on.
 mod staged_hash;
+// The staged copies nothing names, and what they are while they stay.
+mod unfinished_copies;
+pub use unfinished_copies::UnfinishedCopy;
 mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // 0.9.4: items whose entry in the sync folder is not where their row says.

@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::state_db::{OperationKind, StateDb, WaitingRow, WriteOrigin};
+use crate::staged_payload::unfinished::is_being_made;
+use crate::state_db::{OperationKind, StateDb, UnfinishedCopy, WaitingRow, WriteOrigin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteState {
@@ -104,10 +105,19 @@ pub fn staged_copy_exists(path: &Path) -> bool {
 }
 
 impl WaitingChanges {
-    /// W2: one `StateDb` call, then the file system is asked which staged copies exist.
+    /// W2: one `StateDb` call, then the file system is asked which staged copies exist. A copy nothing names
+    /// ([`UnfinishedCopy`]) is a change that was never sent, a file of its own here. While one is still being made there
+    /// is no whole answer yet.
     pub fn read(db: &StateDb) -> Result<Self, String> {
-        let rows = db.waiting_rows().map_err(|error| format!("read the queue: {error}"))?;
-        Ok(Self::classify(rows, staged_copy_exists))
+        let (rows, copies) = db
+            .waiting_rows_and_copies()
+            .map_err(|error| format!("read the queue: {error}"))?;
+        if copies.iter().any(|copy| is_being_made(&copy.path)) {
+            return Err("a change is still being taken in".into());
+        }
+        let mut waiting = Self::classify(rows, staged_copy_exists);
+        waiting.files.extend(copies.iter().filter_map(unfinished_file));
+        Ok(waiting)
     }
 
     pub fn classify(rows: Vec<WaitingRow>, exists: impl Fn(&Path) -> bool) -> Self {
@@ -196,6 +206,23 @@ impl WaitingChanges {
             .map(|write| write.op_id.clone())
             .collect()
     }
+}
+
+/// `None` when the copy is gone: nothing is left of it to keep, and the next start forgets its row.
+fn unfinished_file(copy: &UnfinishedCopy) -> Option<WaitingFile> {
+    let id = copy.id().filter(|_| staged_copy_exists(Path::new(&copy.path)))?;
+    Some(WaitingFile {
+        file_id: id.clone(),
+        path: Some(copy.person_name()),
+        writes: vec![WaitingWrite {
+            op_id: id,
+            payload_path: Some(PathBuf::from(&copy.path)),
+            origin: WriteOrigin::EarlierBuild,
+            queue_order: 0,
+            live: false,
+            state: WriteState::Copied,
+        }],
+    })
 }
 
 /// §2 and §7.2. On entry `state` says only whether the staged copy exists (`Copied`) or not (`Missing`). The newest
@@ -363,16 +390,17 @@ mod tests {
     #[test]
     fn waiting_changes_is_one_read() {
         // A Windows checkout may carry CRLF; the body search below is on `\n`.
-        let state_db = include_str!("../state_db/signout.rs").replace("\r\n", "\n");
-        let from = state_db.find("pub fn waiting_rows(").expect("waiting_rows");
+        let state_db = include_str!("../state_db/unfinished_copies.rs").replace("\r\n", "\n");
+        let from = state_db.find("pub fn waiting_rows_and_copies(").expect("the read");
         let body = &state_db[from..from + state_db[from..].find("\n    }\n").unwrap()];
         assert_eq!(body.matches(".lock()").count(), 1, "{body}");
         assert_eq!(body.matches("transaction(").count(), 1, "{body}");
         let this = include_str!("waiting.rs").replace("\r\n", "\n");
         let from = this.find("pub fn read(db: &StateDb)").expect("read");
         let read = &this[from..from + this[from..].find("\n    }\n").unwrap()];
-        assert_eq!(read.matches("db.").count(), 1, "one StateDb call: {read}");
-        assert!(read.contains("db.waiting_rows()"), "{read}");
+        assert_eq!(read.matches(" db\n").count(), 1, "one StateDb call: {read}");
+        assert!(!read.contains("db."), "{read}");
+        assert!(read.contains(".waiting_rows_and_copies()"), "{read}");
     }
 
     /// U5: one row per condition, and rows where two fail, in the spec's order (§6.1).
@@ -490,11 +518,27 @@ mod tests {
             "INSERT INTO operation_queue (op_id, kind, file_id, payload_path, write_id, write_origin)
              VALUES ('d1', 'upload_version', 'f3', '<dir>/d1', 'w4', 'minted');
              {COMPLETED}
-             INSERT INTO staged_payloads (path, completed) VALUES ('<dir>/released', 1), ('<dir>/orphan', 0);"
+             INSERT INTO staged_payloads (path, completed) VALUES ('<dir>/released', 1), ('<dir>/d1', 0);"
         ));
-        stage(dir.path(), &["d1", "released", "orphan"]);
+        stage(dir.path(), &["d1", "released"]);
         let waiting = WaitingChanges::read(&db).unwrap();
         assert!(waiting.is_empty(), "{waiting:?}");
+    }
+
+    /// A copy nothing names is one waiting file with a copy, and nothing once the copy is gone.
+    #[test]
+    fn a_copy_nothing_names_waits_as_a_file_of_its_own() {
+        let (dir, db) = db_with(
+            "INSERT INTO staged_payloads (path, completed) VALUES ('<dir>/orphan', 0), ('<dir>/gone', 0);",
+        );
+        stage(dir.path(), &["orphan"]);
+        let waiting = WaitingChanges::read(&db).unwrap();
+        let counts = waiting.counts();
+        assert_eq!((counts.files, counts.copied_files, counts.missing_files, counts.live), (1, 1, 0, 0));
+        let write = &waiting.files[0].writes[0];
+        assert_eq!(write.op_id, "staged-copy-orphan");
+        assert_eq!(write.payload_path.as_deref(), Some(dir.path().join("orphan").as_path()));
+        assert!(db.get_operation(&write.op_id).unwrap().is_some(), "the keep step reads it as a change");
     }
 
     /// U38, the count half (the keep step's tests hold the keep half).

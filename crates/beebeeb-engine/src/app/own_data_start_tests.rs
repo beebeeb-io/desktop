@@ -48,6 +48,10 @@ mod account_switch_keep_aside;
 #[path = "account_switch_mac_tests.rs"]
 mod account_switch_mac;
 
+/// Databases moved aside, and staged copies no question can name.
+#[path = "moved_aside_settle_tests.rs"]
+mod moved_aside_settle;
+
 type TestEngine = Engine<MemoryCredentials>;
 type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = Listing> + Send>>;
 
