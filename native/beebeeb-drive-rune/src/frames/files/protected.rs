@@ -263,10 +263,9 @@ impl State {
             Some(Protection::DeviceBackup(_) | Protection::BackupsRoot) => {
                 Some(self.set_toast(Toast::Failed(action, ActionError::Protected)))
             }
-            // A folder shared to be looked at only: that it did not happen is said.
-            None if self.keeps_unchanged(items) && !self.protects(items) => {
-                Some(self.set_toast(Toast::Failed(action, ActionError::Protected)))
-            }
+            // In a folder shared to be looked at only, also from a list that is not that folder's: that it did not
+            // happen is said.
+            None if !self.protects(items) => Some(self.set_toast(Toast::Failed(action, ActionError::Protected))),
             // The source has no words for it: nothing is shown here (the frame asked for is DW-1110's).
             None => None,
         }

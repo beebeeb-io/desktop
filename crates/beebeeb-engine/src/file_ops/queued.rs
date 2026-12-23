@@ -20,8 +20,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use super::{
-    backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only, validate_name,
-    vault_tree, Mutation,
+    backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only,
+    refuse_somebody_elses, validate_name, vault_tree, Mutation,
 };
 use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::{
@@ -92,9 +92,11 @@ fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
 }
 
 fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
-    db.child_names_lowercase(parent_id)
-        .map(|names| names.contains(&name.to_lowercase()))
-        .unwrap_or(true)
+    crate::shared_container::has_the_name(parent_id, name)
+        || db
+            .child_names_lowercase(parent_id)
+            .map(|names| names.contains(&name.to_lowercase()))
+            .unwrap_or(true)
 }
 
 fn create_target(parent: Option<&FileEntry>, name: &str, rel: String, kind: FinderWriteItemKind) -> FinderWriteTarget {
@@ -347,7 +349,7 @@ pub fn move_items(
         if entry.is_dir() && (lower_target == lower_old || lower_target.starts_with(&format!("{lower_old}/"))) {
             return Err(DriveError::Conflict);
         }
-        refuse_if_shared_read_only(db, Some(entry))?;
+        refuse_somebody_elses(db, entry)?;
         let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
         let new_rel = join_rel(&target_rel, &name);
         let own = backup_protect::own_backups();

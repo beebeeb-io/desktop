@@ -225,7 +225,7 @@ impl<C: CredentialStores> TrashCalls<C> {
                     let left: HashSet<String> = answer
                         .items
                         .iter()
-                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach)))
+                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
                         .map(|item| item.id.clone())
                         .collect();
                     match &mut self.moved {
@@ -286,6 +286,7 @@ fn run<C: CredentialStores>(
                 _ => match engine.undo_trash_for(session, id) {
                     Ok(()) => Ok(()),
                     // Of this item alone: the ones after it are asked for.
+                    Err(NotPutBack::OwnersTrash) => return outcome(id, Some(ActionError::OwnersTrash)),
                     Err(NotPutBack::ForGood) => return outcome(id, Some(ActionError::OutOfReach)),
                     Err(NotPutBack::Call(kind)) => Err(NotTrashed::Call(kind)),
                 },
@@ -293,6 +294,8 @@ fn run<C: CredentialStores>(
             let left = result.err().map(|refused| {
                 let (why, stops) = match refused {
                     NotTrashed::Protected => (ActionError::Protected, false),
+                    NotTrashed::SomebodyElses => (ActionError::SomebodyElses, false),
+                    NotTrashed::Refused => (ActionError::OutOfReach, false),
                     NotTrashed::Call(AccountCallError::NotSignedIn) => (ActionError::Unavailable, true),
                     NotTrashed::Call(AccountCallError::Offline) => (ActionError::Offline, true),
                     NotTrashed::Call(AccountCallError::SessionEnded) => (ActionError::Failed, true),

@@ -99,6 +99,7 @@ pub mod session;
 pub mod session_commands;
 pub mod shared_folder_index;
 pub mod sign_out;
+pub(crate) mod shared_container;
 pub mod signin;
 #[cfg(any(test, feature = "test-support"))]
 pub mod source_pin;

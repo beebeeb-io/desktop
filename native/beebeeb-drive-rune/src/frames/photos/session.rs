@@ -16,6 +16,7 @@ use super::source::{Answered, Kind, Left, Loaded, OriginalAnswer, PhotoId, Shape
 use super::{Intent, Original, Toast, Ui, Viewer, icons};
 use crate::State;
 use crate::frames::files::dialogs::Purpose;
+use crate::frames::files::source::ActionError;
 use crate::shell::app::GateState;
 use crate::source::DriveItem;
 use crate::theme::tokens::Theme;
@@ -105,11 +106,12 @@ impl Ui {
     }
 
     /// These photos are not the account's to delete: said, with nothing asked and nothing to try again.
-    fn not_ours_to_trash(&mut self, count: usize) {
+    fn not_ours_to_trash(&mut self, ids: &[PhotoId]) {
+        let shared_itself = ids.iter().all(|id| self.source.shared_itself(*id));
         self.toast = Some(Toast::Left {
             what: What::Trash,
-            why: Left::Failed,
-            count,
+            why: if shared_itself { Left::SomebodyElses } else { Left::Failed },
+            count: ids.len(),
             again: Vec::new(),
         });
     }
@@ -134,7 +136,7 @@ impl Ui {
         };
         self.menu = None;
         if !self.source.can_trash(was.id) {
-            return self.not_ours_to_trash(1);
+            return self.not_ours_to_trash(&[was.id]);
         }
         if !self.ask_trash(&[was.id]) {
             return;
@@ -182,7 +184,7 @@ impl Ui {
     pub fn trash_selected(&mut self) {
         let (ids, left): (Vec<_>, Vec<_>) = self.selected_ids().into_iter().partition(|id| self.source.can_trash(*id));
         if !left.is_empty() {
-            self.not_ours_to_trash(left.len());
+            self.not_ours_to_trash(&left);
         }
         if ids.is_empty() || !self.ask_trash(&ids) {
             return;
@@ -427,7 +429,7 @@ impl Ui {
                 // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
                 self.later
                     .undo
-                    .extend(left.iter().filter(|item| item.1 != Left::ForGood).map(|item| item.0));
+                    .extend(left.iter().filter(|item| !matches!(item.1, Left::ForGood | Left::OwnersTrash)).map(|item| item.0));
                 self.say_left(What::Restore, &left);
             }
             Answered::Kept { id, keep, left } => match left {
@@ -476,7 +478,7 @@ impl Ui {
         let again: Vec<(PhotoId, Left)> = left
             .iter()
             .copied()
-            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood))
+            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses))
             .collect();
         let Some(first) = again.first().or(left.first()) else {
             return;
@@ -564,8 +566,11 @@ impl Ui {
     }
 
     /// The move was refused (not the name-taken case, which the dialog says itself).
-    pub fn move_left(&mut self) {
-        self.toast = Some(Toast::Words(WORDS_MOVE));
+    pub fn move_left(&mut self, why: ActionError) {
+        self.toast = Some(Toast::Words(match why {
+            ActionError::SomebodyElses => beebeeb_engine::drive_v2::status::SOMEBODY_ELSES,
+            _ => WORDS_MOVE,
+        }));
     }
 
     /// Done on the Sources dialog, without leaving it to the caller: only when that dialog is the open one.
@@ -611,6 +616,13 @@ impl Toast {
         if why == Left::InFlight {
             return "Still on its way \u{00B7} nothing was sent twice".into();
         }
+        if why == Left::SomebodyElses {
+            return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
+        }
+        if why == Left::OwnersTrash {
+            return "Couldn\u{2019}t put it back. It\u{2019}s in the owner\u{2019}s Trash, and only the owner can restore it."
+                .into();
+        }
         let several = count > 1;
         let base = match what {
             What::Trash if several => format!("Couldn\u{2019}t move {count} to Trash"),
@@ -626,7 +638,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::Failed | Left::InFlight | Left::ForGood => "",
+            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses => "",
         };
         base + reason
     }

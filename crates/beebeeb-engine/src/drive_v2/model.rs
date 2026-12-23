@@ -441,6 +441,16 @@ pub fn drop_absent_rows(
     seen: &HashSet<String>,
     snapshot_fetched_at: i64,
 ) -> rusqlite::Result<Vec<state_db::PrunedRow>> {
+    drop_absent_rows_with(db, seen, snapshot_fetched_at, &mut |file_id| db.delete_file_subtree(file_id).map(Some))
+}
+
+/// [`drop_absent_rows`] with the delete of a row whose changes all failed: `None` leaves it for the next list.
+pub fn drop_absent_rows_with(
+    db: &StateDb,
+    seen: &HashSet<String>,
+    snapshot_fetched_at: i64,
+    delete: &mut dyn FnMut(&str) -> rusqlite::Result<Option<Vec<state_db::PrunedRow>>>,
+) -> rusqlite::Result<Vec<state_db::PrunedRow>> {
     let mut pruned = db.prune_absent(seen, snapshot_fetched_at)?;
     // `prune_absent` refuses an empty snapshot; never drop on one here either.
     if seen.is_empty() {
@@ -479,7 +489,7 @@ pub fn drop_absent_rows(
         {
             continue; // the trash view's content, not a dead row
         }
-        pruned.extend(db.delete_file_subtree(&file_id)?);
+        pruned.extend(delete(&file_id)?.unwrap_or_default());
     }
     Ok(pruned)
 }

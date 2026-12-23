@@ -80,6 +80,14 @@ impl IpcError {
                 message: refused.message.clone(),
             };
         }
+        if let Some(words) = crate::engine_bridge::engine_cause::<crate::engine_bridge::SharedReadOnly>(&error)
+            .and_then(crate::engine_bridge::SharedReadOnly::words)
+        {
+            return Self::Failed {
+                category: write_refusal_category(&error),
+                message: words.into(),
+            };
+        }
         match crate::engine_bridge::engine_cause::<crate::engine_bridge::UnknownItem>(&error) {
             Some(unknown) => Self::UnknownItem {
                 requested_id: unknown.requested_id.clone(),

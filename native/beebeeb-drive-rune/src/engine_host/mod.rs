@@ -960,6 +960,13 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         if self.starts.busy() {
             return None;
         }
+        // What the engine kept while it ran is told on the same card.
+        use beebeeb_engine::app::LostFolderWord::{NotKept, Unreadable};
+        if !matches!(self.engine.lost_folder_word(), Some(NotKept | Unreadable(_)))
+            && beebeeb_engine::engine_bridge::take_unsent_was_kept()
+        {
+            self.engine.recall_lost_folder_word();
+        }
         let refusal = sync::sync_refusal(&self.engine.view(), self.starts.folder_name());
         let off = sync::with_lost_folder_word(refusal, self.engine.lost_folder_word());
         sync::with_finders_folder(off, finder_setup::untold_folder())

@@ -709,6 +709,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // Sign-up's print panel: a lock of the app ends it; one that could not open is said on the screen.
     let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
     changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
+    let can_print = s.shell.platform().can_print_key_sheet();
+    if let Some(ui) = s.signin.as_mut().filter(|ui| ui.can_print() != can_print) {
+        ui.offer_print(can_print);
+        changed = true;
+    }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).

@@ -749,7 +749,8 @@ async fn compare_folder(bridge: &EngineBridge, folder_id: &str, count: &RequestC
         }
         if !child.path.is_empty()
             && !child.name_unreadable
-            && server_name(bridge, id, row).is_some_and(|name| !path_ends_in(&child.path, &name))
+            && server_name(bridge, id, row)
+                .is_some_and(|name| !path_ends_in(&child.path, &crate::shared_container::own_leaf(folder_id, name, id)))
         {
             return Ok(disagrees);
         }

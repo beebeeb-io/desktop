@@ -315,15 +315,42 @@ impl StateDb {
         let rows = stmt.query_map([], pruned_row)?.collect::<Result<Vec<_>>>()?;
         with_places_conn(&conn, rows)
     }
+    /// [`Self::delete_file_subtree_once_kept`] without that look: the queued changes go with the rows.
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        match self.delete_subtree(file_id, None)? {
+            SubtreeDelete::Done(rows) => Ok(rows),
+            SubtreeDelete::Unsent(_) => Ok(Vec::new()),
+        }
+    }
+    /// 0.9.4: the item `file_id` was deleted for good: its row, everything in it and their queued changes go, but only
+    /// when no file among them has an upload that was not sent and whose staged copy is not in `kept`. Both in one transaction,
+    /// so a save that comes in between is seen.
+    pub fn delete_file_subtree_once_kept(&self, file_id: &str, kept: &HashSet<String>) -> Result<SubtreeDelete> {
+        self.delete_subtree(file_id, Some(kept))
+    }
+    fn delete_subtree(&self, file_id: &str, kept: Option<&HashSet<String>>) -> Result<SubtreeDelete> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Look up the row to delete (its path + kind drives the subtree prune).
         let Some(root) = pruned_row_conn(&tx, file_id)? else {
             tx.rollback()?;
-            return Ok(Vec::new());
+            return Ok(SubtreeDelete::Done(Vec::new()));
         };
+        let inside = if root.is_dir {
+            moves_into_deleted_go_back_conn(&tx, &root.file_id)?;
+            subtree_conn(&tx, &root, Inside::All)?
+        } else {
+            Vec::new()
+        };
+        if let Some(kept) = kept {
+            let rows: Vec<&PrunedRow> = inside.iter().chain(std::iter::once(&root)).collect();
+            let unsent = super::unsent_before_delete::unsent_files_conn(&tx, &rows, kept)?;
+            if !unsent.is_empty() {
+                tx.rollback()?;
+                return Ok(SubtreeDelete::Unsent(unsent));
+            }
+        }
 
         let mut removed: Vec<PrunedRow> = Vec::new();
         // Task 1697: capture each removed row's parent BEFORE its delete —
@@ -351,20 +378,17 @@ impl StateDb {
             tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
             Ok(())
         };
-        if root.is_dir {
-            moves_into_deleted_go_back_conn(&tx, &root.file_id)?;
-            for d in subtree_conn(&tx, &root, Inside::All)? {
-                // Spec §7.2 (final review): a row with a queued or parked Finder write is
-                // kept; it is re-homed below only if its own folder is gone.
-                if has_finder_write_conn(&tx, &d.file_id)? {
-                    continue;
-                }
-                let old_parent = old_parent_of(&tx, &d.file_id);
-                tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
-                drop_ops(&tx, &d.file_id)?;
-                record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
-                removed.push(d);
+        for d in inside {
+            // Spec §7.2 (final review): a row with a queued or parked Finder write is
+            // kept; it is re-homed below only if its own folder is gone.
+            if has_finder_write_conn(&tx, &d.file_id)? {
+                continue;
             }
+            let old_parent = old_parent_of(&tx, &d.file_id);
+            tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+            drop_ops(&tx, &d.file_id)?;
+            record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
+            removed.push(d);
         }
 
         // Spec §7.2 (final review): the deleted item itself, with a queued or parked Finder write,
@@ -378,7 +402,7 @@ impl StateDb {
         }
         rehome_orphaned_writes_conn(&tx)?;
         tx.commit()?;
-        Ok(removed)
+        Ok(SubtreeDelete::Done(removed))
     }
     /// Append a local-only activity event and prune old rows. This table is the
     /// durable recent-activity surface for events whose canonical file row may

@@ -140,6 +140,9 @@ fn folder_on_disk(db: &StateDb, parent_id: Option<&str>, parent_rel: &str) -> Re
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
 /// (case-insensitively): on disk, or in the mirror (a cloud-only item has no bytes but has a name).
 pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, parent_rel: &str, name: &str) -> bool {
+    if crate::shared_container::has_the_name(parent_id, name) {
+        return true;
+    }
     let lower = name.to_lowercase();
     if db
         .child_names_lowercase(parent_id)
@@ -175,6 +178,16 @@ fn refuse_if_protected(db: &StateDb, rel: &str, mutation: Mutation) -> Result<()
 fn refuse_if_shared_read_only(db: &StateDb, entry: Option<&FileEntry>) -> Result<(), DriveError> {
     let Some(entry) = entry else { return Ok(()) };
     if is_shared_read_only(db, &entry.file_id)? { Err(DriveError::ReadOnly) } else { Ok(()) }
+}
+
+/// Whether `entry` may be moved or deleted. What was shared itself is its owner's, whatever this account may change in it;
+/// something in it is not to be changed when it is to be looked at only.
+fn refuse_somebody_elses(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError> {
+    match db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)? {
+        Some(item) if item.is_share_root() => Err(DriveError::SomebodyElses),
+        Some(item) if item.is_shared() && !item.can_write() => Err(DriveError::ReadOnly),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the item is someone else's, shared to be looked at only.
@@ -312,7 +325,7 @@ pub fn move_items(
         if entry.is_dir() && (lower_target == lower_old || lower_target.starts_with(&format!("{lower_old}/"))) {
             return Err(DriveError::Conflict);
         }
-        refuse_if_shared_read_only(db, Some(entry))?;
+        refuse_somebody_elses(db, entry)?;
         let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
         let new_rel = join_rel(&target_rel, &name);
         let own = backup_protect::own_backups();
@@ -487,11 +500,7 @@ pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError
     if backup_protect::protected_reason(db, &own, entry.path.trim_matches('/'), Mutation::Trash).is_some() {
         return Err(DriveError::ReadOnly);
     }
-    // What was shared itself is its owner's to delete, whatever this account may change in it.
-    let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
-    if contract.is_some_and(|c| c.is_share_root() || c.is_shared() && !c.can_write()) {
-        return Err(DriveError::ReadOnly);
-    }
+    refuse_somebody_elses(db, entry)?;
     if entry.is_dir() && db.has_unsent_move_out_of(&entry.file_id).map_err(DriveError::db)? {
         return Err(DriveError::Conflict);
     }

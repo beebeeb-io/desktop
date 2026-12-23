@@ -131,6 +131,10 @@ impl EngineBridge {
             return None;
         }
         let rel = relative_db_path(sync_root, path)?;
+        // The app's own folder for what others shared: no item of the account, also while no share is known yet.
+        if crate::shared_container::is_container(&rel) {
+            return None;
+        }
 
         // An entry the mover put here a moment ago: its line is ended before this looks.
         drop(trash_landing());

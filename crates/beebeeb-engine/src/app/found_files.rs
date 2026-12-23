@@ -220,7 +220,7 @@ fn holds_a_known_folder(sync_root: &Path) -> bool {
 
 /// A new folder for today in `Beebeeb - not uploaded` in `beside` (`2026-12-22 (2)` when taken: never into a folder
 /// that is there).
-pub(super) fn new_kept_folder(beside: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn new_kept_folder(beside: &Path) -> std::io::Result<PathBuf> {
     let all = beside.join(BESIDE_FOLDER_NAME);
     std::fs::create_dir_all(&all)?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();

@@ -28,15 +28,13 @@ impl EngineBridge {
     pub(super) fn ensure_item_allows_shared_write(
         &self,
         file_id: &str,
-        operation: &str,
+        operation: &'static str,
     ) -> Result<Option<FileContractState>, EngineError> {
         let Some(contract) = self.db.get_file_contract_state(file_id)? else {
             return Ok(None);
         };
         if contract.is_shared() && !contract.can_write() {
-            return Err(
-                anyhow::anyhow!("read-only shared item cannot be changed from Finder during {operation}").into(),
-            );
+            return Err(anyhow::Error::new(SharedReadOnly { operation, share_root: contract.is_share_root() }).into());
         }
         Ok(Some(contract).filter(|contract| contract.is_shared()))
     }

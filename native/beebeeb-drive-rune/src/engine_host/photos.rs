@@ -1521,9 +1521,11 @@ fn row_of(id: String) -> DriveItem {
 fn left_of(why: ActionError) -> Left {
     match why {
         ActionError::Protected => Left::Protected,
+        ActionError::SomebodyElses => Left::SomebodyElses,
         ActionError::Offline => Left::Offline,
         ActionError::Unavailable => Left::Unavailable,
         ActionError::InFlight => Left::InFlight,
+        ActionError::OwnersTrash => Left::OwnersTrash,
         ActionError::NotSent | ActionError::OutOfReach => Left::ForGood,
         _ => Left::Failed,
     }
@@ -2347,6 +2349,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
 
     fn can_trash(&self, id: PhotoId) -> bool {
         self.file_of(id).is_none_or(|photo| photo.can_trash)
+    }
+
+    fn shared_itself(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_some_and(|photo| photo.shared_itself)
     }
 
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left> {

@@ -301,6 +301,16 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(SettleRefused::NotSignedIn);
         }
+        if let Some(file_id) = op_id.strip_prefix(crate::drive_v2::status::REFUSED_DELETE) {
+            if pick != ParkedPick::RemoveFromList {
+                return Ok(Settled::Moved);
+            }
+            return match state.with(|db| db.forget_refused_delete(file_id)).map_err(local)? {
+                Ok(true) => Ok(Settled::Removed),
+                Ok(false) => Ok(Settled::Moved),
+                Err(_) => Err(SettleRefused::Failed),
+            };
+        }
         if op_id.starts_with("held:") {
             let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
             return state

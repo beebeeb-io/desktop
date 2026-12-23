@@ -262,7 +262,7 @@ impl State {
             // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
             let out_of_reach = |id: &str| {
                 left.iter()
-                    .any(|item| item.id == id && item.left == Some(ActionError::OutOfReach))
+                    .any(|item| item.id == id && matches!(item.left, Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
             };
             kept.retain(|(_, item)| !out_of_reach(&item.id));
             self.actions.undo.extend(kept);
@@ -302,7 +302,13 @@ impl State {
                 .filter(|outcome| {
                     !matches!(
                         outcome.left,
-                        Some(ActionError::Protected | ActionError::NotSent | ActionError::OutOfReach)
+                        Some(
+                            ActionError::Protected
+                                | ActionError::SomebodyElses
+                                | ActionError::NotSent
+                                | ActionError::OutOfReach
+                                | ActionError::OwnersTrash
+                        )
                     )
                 })
                 .map(|outcome| outcome.id.clone())

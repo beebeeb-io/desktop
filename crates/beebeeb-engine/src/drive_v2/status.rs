@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::dto::DriveItem;
 use crate::engine_bridge::{FileNotSent, NotSentHere};
+use crate::state_db::RefusedDelete;
 use crate::state_db::{FileEntry, HeldEdits, PlaceWait, UnsentChange, WAITING_PLACES_REST, WaitingPlace};
 use crate::transfer_progress::{ActiveTransferDto, Direction};
 
@@ -195,6 +196,23 @@ fn leaf(path: &str) -> (String, String) {
 
 const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
 
+/// A new item in a folder somebody else shared ([`UnsentChange::new_in_share`]): nothing sends it, so nothing says so.
+const NEW_IN_SHARE: &str = concat!(
+    "This version can’t add files to a folder somebody else shared. The file is only on ",
+    device_word!(),
+    "."
+);
+
+/// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
+pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
+
+/// A change this account may not make, refused by the server or here: its bytes stay.
+const NO_PERMISSION: &str = concat!(
+    "Not sent: this account can no longer change this item in Beebeeb. Your change stays on ",
+    device_word!(),
+    ". Nothing was lost."
+);
+
 /// Why a change did not sync, in plain words (DW-0428: "never a raw error code"). `None` when it has not stopped.
 pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if let Some(block) = change.blocked {
@@ -214,12 +232,12 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "account_refused" => {
             "Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost."
         }
+        "permission" if change.shared && matches!(change.kind, "delete" | "move") => SOMEBODY_ELSES,
         // Also a new folder, a rename, a move or a delete: never "this file".
-        "permission" => {
-            concat!("Not sent: this account can no longer change this item in Beebeeb. Your change stays on ", device_word!(), ". Nothing was lost.")
-        }
+        "permission" => NO_PERMISSION,
         "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
@@ -280,10 +298,12 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 }
 
 /// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
-/// move was listed nowhere), or was uploaded but not marked as synced.
+/// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
+/// shared, also one that waits for its folder: nothing sends that folder.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
+        || change.new_in_share
         || matches!(
             change.group.as_str(),
             "gave_up"
@@ -450,6 +470,7 @@ fn held_reason(reason: &str, keep_both: bool) -> &'static str {
                 ". Nothing was lost."
             )
         }
+        "read_only_share" => NO_PERMISSION,
         _ => concat!("Not sent: ", device_word!(), " is holding this change back."),
     }
 }
@@ -533,6 +554,7 @@ fn not_sent_here_words(why: NotSentHere) -> &'static str {
             device_word!(),
             ". Nothing was lost."
         ),
+        NotSentHere::ReadOnlyShare => NO_PERMISSION,
     }
 }
 
@@ -554,7 +576,7 @@ pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
                 at: (file.since > 0).then(|| super::model::iso(file.since)),
                 // A new file in a folder that cannot be synced would not be sent either: the person moves it.
                 exits: match file.why {
-                    NotSentHere::NoFolder => Vec::new(),
+                    NotSentHere::NoFolder | NotSentHere::ReadOnlyShare => Vec::new(),
                     NotSentHere::LeftBehind | NotSentHere::NoItem => vec![Exit::UploadAsNew],
                 },
                 version: None,
@@ -564,6 +586,41 @@ pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
         })
         .collect()
 }
+
+/// 0.9.4: the deletes that were not done (`StateDb::refused_deletes`), as problems (id `undeleted:<file id>`). The item
+/// is here again, so nothing is left to send; the person takes the line off the list.
+pub fn refused_delete_problems(deletes: &[RefusedDelete]) -> Vec<SyncProblem> {
+    deletes
+        .iter()
+        .map(|delete| {
+            let (name, folder) = leaf(&delete.path);
+            SyncProblem {
+                id: format!("{REFUSED_DELETE}{}", delete.file_id),
+                file_id: Some(delete.file_id.clone()),
+                name,
+                folder,
+                reason: match (delete.end.share_root, delete.end.refused) {
+                    (true, true) => SOMEBODY_ELSES,
+                    // As `reason_for` has it, but for the change that stays: this one does not.
+                    (false, true) => {
+                        "Not sent: this account can no longer change this item in Beebeeb. Nothing was lost."
+                    }
+                    (_, false) => "Stopped after 5 tries.",
+                },
+                retryable: false,
+                backup: false,
+                at: (delete.end.at > 0).then(|| super::model::iso(delete.end.at)),
+                exits: vec![Exit::RemoveFromList],
+                version: None,
+                still_called: None,
+                is_folder: delete.is_dir,
+            }
+        })
+        .collect()
+}
+
+/// What the id of a [`refused_delete_problems`] row starts with.
+pub const REFUSED_DELETE: &str = "undeleted:";
 
 /// How many waiting entries get a row of their own; the others share one.
 const WAITING_ROWS: usize = 5;

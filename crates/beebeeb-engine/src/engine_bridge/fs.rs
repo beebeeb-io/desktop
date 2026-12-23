@@ -282,7 +282,21 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let wide = |path: &Path| {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            // A long path needs the verbatim form, as the standard library gives it to an open, with `\` as its only
+            // separator (`windows_cf::follow_places`).
+            if wide.get(1) == Some(&u16::from(b':')) && wide.len() >= 240 {
+                for unit in &mut wide {
+                    if *unit == u16::from(b'/') {
+                        *unit = u16::from(b'\\');
+                    }
+                }
+                wide.splice(0..0, r"\\?\".encode_utf16());
+            }
+            wide.push(0);
+            wide
+        };
         let (from_wide, to_wide) = (wide(from), wide(to));
         // SAFETY: both wide strings are NUL-terminated and alive for the call.
         unsafe {

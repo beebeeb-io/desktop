@@ -157,8 +157,8 @@ mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
 mod entry_found;
 pub(crate) use entry_found::{
-    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, item_by_place, item_id_of, moved_here_to, names_another,
-    place_as_line, rows_where_they_are, same_place,
+    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, is_left_on_the_container, item_by_place, item_id_of,
+    moved_here_to, names_another, place_as_line, rows_where_they_are, same_place,
 };
 pub use entry_found::{entry_place, is_items_own, try_entry_place};
 mod not_sent_here;
@@ -180,12 +180,17 @@ pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 pub(crate) use trashed_place::restore_in_place;
 #[cfg(target_os = "windows")]
 use trashed_place::{put_back_unsent, remove_older_leftovers};
+// 0.9.4: files that were never sent, before a delete for good takes them.
+mod unsent_before_delete;
+pub use unsent_before_delete::take_unsent_was_kept;
 mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
 // 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
 mod release_refused;
+mod refused_deletes;
+pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
@@ -393,6 +398,7 @@ mod tests {
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
     mod trashed_entries;
+    mod unsent_before_delete;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.

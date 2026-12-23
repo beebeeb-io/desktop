@@ -227,6 +227,8 @@ pub struct Ui {
     /// The device request was asked from the twelve words (a session without a key is waiting behind it): leaving
     /// the request, or its refusal, goes back to the words, and the session is not discarded.
     words_behind: bool,
+    /// The platform has a print path for sign-up's key sheet (`Platform::can_print_key_sheet`), as the shell said.
+    can_print: bool,
 }
 
 impl Ui {
@@ -279,7 +281,17 @@ impl Ui {
             focus_before_first_poll: false,
             lock: lock::Lock::default(),
             words_behind: false,
+            can_print: false,
         }
+    }
+
+    /// Whether Print is offered on the master key screen. The shell says so at its poll.
+    pub fn offer_print(&mut self, can: bool) {
+        self.can_print = can;
+    }
+
+    pub fn can_print(&self) -> bool {
+        self.can_print
     }
 
     /// The account of the password just proven is deleted (DW-A63).

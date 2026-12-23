@@ -199,6 +199,10 @@ pub enum Left {
     InFlight,
     /// It was not done, and asking again changes nothing.
     ForGood,
+    /// Undo came too late: it is in the Trash of who shared it.
+    OwnersTrash,
+    /// Somebody else shared it: only they can move or delete it.
+    SomebodyElses,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was
@@ -334,6 +338,10 @@ pub trait PhotosSource {
     /// Whether the account may delete the photo: not one somebody shared itself, nor one shared to be looked at only.
     fn can_trash(&self, _id: PhotoId) -> bool {
         true
+    }
+    /// Whether somebody shared the photo itself: only they can move or delete it.
+    fn shared_itself(&self, _id: PhotoId) -> bool {
+        false
     }
     /// Moves items to Beebeeb's Trash; `restore` brings them back (Undo). `Ok` and `Err` as [`Self::keep_offline`].
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left>;

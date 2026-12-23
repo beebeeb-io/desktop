@@ -305,12 +305,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             OfficeKind::Doc | OfficeKind::Xls | OfficeKind::Ppt => None,
         }
         .filter(|edit| self.office.edit_on && self.office.edits.allows(*edit))
-        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too.
+        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too. One
+        // that this version does not send has none either.
         .filter(|_| {
             let made_here = self.office_made_here(&opening.file_id, opening.session);
             opening
                 .edit
-                .is_some_and(|facts| facts.can_write && (facts.version > 0 || made_here))
+                .is_some_and(|facts| facts.can_write && (facts.version > 0 || made_here || facts.only_here))
         });
         // The file a New document just made opens on the bytes it was made from, never on its copy on this PC.
         let made = self

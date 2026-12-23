@@ -261,7 +261,7 @@ fn a_change_an_older_version_stopped_is_sent_once() {
         pc.send();
         assert_eq!(pc.drive.changes_sent(), Vec::<String>::new(), "{uploaded:?}: they rest");
 
-        assert_eq!(pc.start_again(), Some(RefusedShared { released: 2, taken_back: 0 }), "{uploaded:?}");
+        assert_eq!(pc.start_again(), Some(RefusedShared { released: 2, taken_back: 0, listed: 0 }), "{uploaded:?}");
         pc.send();
         assert_eq!(pc.shared_differs(NOTES, "notes.txt", edited.as_bytes()), None, "{uploaded:?}");
         assert_eq!(pc.shared_differs(PLAN, "renamed.txt", CONTENT), None, "{uploaded:?}");
@@ -284,7 +284,7 @@ fn a_stopped_edit_never_goes_over_a_newer_version() {
     pc.edit(PLAN, mine);
     pc.stopped(PLAN);
     pc.drive.owner.push_newer_version(PLAN, theirs.as_bytes()).unwrap();
-    assert_eq!(pc.start_again(), Some(RefusedShared { released: 1, taken_back: 0 }));
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 1, taken_back: 0, listed: 0 }));
     pc.send();
     let opened = pc.drive.opened_by(&pc.drive.owner, PLAN);
     assert_eq!(opened, Ok(("plan.txt".into(), theirs.as_bytes().to_vec())));
@@ -301,7 +301,7 @@ fn a_delete_an_older_version_stopped_is_taken_back() {
     pc.delete(PLAN);
     let op = pc.stopped(PLAN);
     assert_eq!(pc.db.retry_unsent_change(&op, pc.now.get()).unwrap(), RetryOutcome::Held);
-    assert_eq!(pc.start_again(), Some(RefusedShared { released: 0, taken_back: 1 }));
+    assert_eq!(pc.start_again(), Some(RefusedShared { released: 0, taken_back: 1, listed: 1 }));
     pc.send();
     assert_eq!(pc.drive.changes_sent(), Vec::<String>::new());
     assert!(pc.db.list_operations_for_file(PLAN).unwrap().is_empty());
@@ -430,4 +430,55 @@ fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
         let sent = pc.drive.changes_sent();
         assert!(!sent.iter().any(|route| route.starts_with("DELETE")), "{uploaded:?}: no delete is sent: {sent:?}");
     }
+}
+
+/// Two saves in the app's editor of a new file in a folder somebody else shared: both stay on this PC, the second after the
+/// first, and the file is read with the second. Moved to an own folder it goes up with that content.
+#[test]
+fn saves_of_a_new_file_in_a_shared_folder_stay_here_until_it_is_moved_out() {
+    let pc = Pc::new(Uploaded::Protected);
+    let target = |parent_id: Option<String>, path: &str| crate::engine_bridge::FinderWriteTarget {
+        file_id: None,
+        parent_id,
+        filename: "new.txt".into(),
+        rel_path: Some(path.into()),
+        kind: crate::engine_bridge::FinderWriteItemKind::File,
+        contents_path: Some("viewer-edit".into()),
+        content_type: None,
+        base_version_identifier: None,
+    };
+    let team = pc.db.get_file_contract_state(PLAN).unwrap().and_then(|plan| plan.parent_id).expect("in the shared folder");
+    let path = format!("{}/new.txt", pc.db.get_file(&team).unwrap().unwrap().path.trim_matches('/'));
+    let made = crate::app::viewer_edit_api::anonymous_file(b"as made\n").unwrap();
+    let queued = pc.bridge.queue_file_provider_create_from(target(Some(team), &path), Some(&made)).unwrap();
+    let crate::engine_bridge::FinderWriteOutcome::Queued { file_id: Some(id), .. } = queued.outcome else {
+        panic!("the create is queued")
+    };
+    pc.send();
+
+    let session = pc.engine.acct.session_generation();
+    let opening = pc.engine.viewer_opening(session, &id);
+    let facts = pc.engine.edit_facts_for(session, &id, opening).unwrap();
+    assert!(facts.only_here && facts.version == 0);
+    for text in ["first\n", "second\n"] {
+        let saved = pc.engine.save_text_for(session, &id, text, 0, opening);
+        assert_eq!(saved, Ok(SaveEnd::OnlyHere { base: 0 }), "{text}");
+    }
+    pc.send();
+    assert!(pc.drive.changes_sent().is_empty(), "nothing is sent");
+    let newest = pc.db.staged_save_source(&id).unwrap().expect("staged");
+    assert_eq!(std::fs::read(newest.payload_path).unwrap(), b"second\n");
+
+    let to_the_top = crate::engine_bridge::FinderWriteTarget {
+        file_id: Some(id.clone()),
+        contents_path: None,
+        ..target(None, "new.txt")
+    };
+    pc.bridge.queue_local_rename(to_the_top, "new.txt").unwrap();
+    for _ in 0..4 {
+        pc.send();
+    }
+    assert_eq!(pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().total, 0, "nothing waits");
+    let version = pc.db.get_file_contract_state(&id).unwrap().unwrap().current_version;
+    assert_eq!(version, 3, "the file as made, and both saves");
 }

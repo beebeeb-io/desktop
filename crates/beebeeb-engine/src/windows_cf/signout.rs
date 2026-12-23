@@ -322,6 +322,21 @@ fn prepare(
         {
             continue;
         }
+        // The app's own folder for what others shared has no row. It goes like any folder; what is in it is asked one by one.
+        if crate::shared_container::is_container(&relative)
+            && !known.contains_key(&relative)
+            && std::fs::symlink_metadata(&path)?.is_dir()
+        {
+            directories.push(
+                std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
+                    .share_mode(FILE_SHARE_READ.0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(&path)?,
+            );
+            prepare(db, root, &path, known, unknown_set, unknown, keep_dir, kept, handles, directories)?;
+            continue;
+        }
         let Some(row) = known.get(&relative) else {
             // With a keep folder, a file or folder the account has no row for is kept
             // and removed; without one, the person is told one plain way forward.

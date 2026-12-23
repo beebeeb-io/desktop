@@ -646,7 +646,13 @@ mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+// 0.9.4: what a delete for good would take of files that were never sent.
+mod unsent_before_delete;
+pub use unsent_before_delete::{SubtreeDelete, UnsentCopy, UnsentFile, UnsentKeeping};
 mod trash_fold;
+// 0.9.4: the deletes that were not done, listed for the person.
+mod refused_deletes;
+pub use refused_deletes::{DeleteEnd, RefusedDelete};
 mod trash_settle;
 mod schema;
 // drive-mac-093-10: the names the search index matches, read by query.
@@ -669,6 +675,7 @@ mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // 0.9.4: items whose entry in the sync folder is not where their row says.
 mod moved_places;
+mod shared_container;
 pub use moved_places::{
     FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_places_freed,
     take_places_freed,

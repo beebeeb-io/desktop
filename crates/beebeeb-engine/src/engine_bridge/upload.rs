@@ -860,7 +860,7 @@ impl EngineBridge {
         let acked = session.acked_chunks.max(0) as u64;
         let completion_name = if acked == chunk_count {
             progress.update(payload_total);
-            self.db.upload_completion_name(&op.op_id)?
+            self.stored_completion_name(op, metadata, session, &name_key, shared).await?
         } else {
             // A v2 writer never continues a stream it did not start: this session is a fresh one.
             if acked != 0 {
@@ -1285,7 +1285,7 @@ impl EngineBridge {
 
     /// A sealed Office save's staged blob, opened under the account key and bound to the op's file id. A blob that
     /// does not open (damaged, another account's) is a retry with a fixed text: nothing is dropped from the queue.
-    fn open_sealed_office(
+    pub(super) fn open_sealed_office(
         &self,
         op: &PendingOperation,
         payload_path: &Path,

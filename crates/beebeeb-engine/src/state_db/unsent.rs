@@ -73,6 +73,13 @@ pub struct UnsentChange {
     /// choice checks again (`state_db::parked_exit`). Empty when not parked, or when nothing in this build settles it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<super::ParkExit>,
+    /// The item is what somebody else shared itself, not something in a shared folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// A new item in a folder somebody else shared, or in a new folder there: it is only on this PC and this version does
+    /// not send it (`state_db/new_in_share.rs`). Never [`Self::retryable`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_in_share: bool,
     /// Task 2530: for a parked change with a way out, the file's version when the list was read: the version a choice
     /// is made against (a file past it answers `Moved`, nothing changed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,7 +171,7 @@ fn unsent_sql(tail: &str) -> String {
 fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
     format!(
         "{with} unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
-                      error_class, claimed) AS (
+                      error_class, claimed, shared) AS (
              SELECT q.op_id, q.file_id, q.kind, q.metadata_json, q.origin,
                     COALESCE(q.source_path, f.path, q.target_path, ''),
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
@@ -176,14 +183,15 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
                          ELSE 'waiting' END,
-                    q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL
+                    q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
+                    COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
              FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
              WHERE {UNSENT_KINDS_SQL}
              UNION ALL
              -- Always a new file: the landing journals a finalization for a `create_file` upload only
              -- (`defer_local_upload_finalization` in `engine_bridge/upload.rs` returns none for an edit).
              SELECT 'finalization:' || u.op_id, u.local_file_id, 'upload_file', NULL, 'sync', u.target_path,
-                    'not_marked_synced', COALESCE(u.review_at, 0), 0, 0, NULL, 0
+                    'not_marked_synced', COALESCE(u.review_at, 0), 0, 0, NULL, 0, 0
              FROM upload_finalizations u WHERE u.review IS NOT NULL
          ) {tail}"
     )
@@ -243,7 +251,7 @@ impl StateDb {
         let mut items = {
             let mut stmt = tx.prepare(&unsent_sql(
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
-                        error_class, claimed
+                        error_class, claimed, shared
                  FROM unsent
                  ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
                                    WHEN 'paused:waiting_for_folder' THEN 2
@@ -287,11 +295,22 @@ impl StateDb {
                         blocked: None,
                         park: parked.then(|| park_word(error_class.as_deref().unwrap_or_default())),
                         exits: Vec::new(),
+                        shared: row.get(12)?,
+                        new_in_share: false,
                         version: None,
                     })
                 })?
                 .collect::<Result<Vec<_>>>()?
         };
+        // The create of an item waits for a key in a shared folder alone; one that waits for its folder can be anywhere.
+        for item in items.iter_mut().filter(|item| matches!(item.kind, "new_file" | "folder") && !item.parked) {
+            item.new_in_share = match (item.group.as_str(), item.file_id.as_deref()) {
+                ("waiting_for_key", _) => true,
+                ("waiting_for_folder", Some(file_id)) => super::new_in_share::is_new_in_share_conn(&tx, file_id)?,
+                _ => false,
+            };
+            item.retryable &= !item.new_in_share;
+        }
         // Task 2414: Try again's own checks (spec D8, the reconcile pass's), so the list never offers it for a change
         // the command would refuse, and says why instead. Only the failed rows on this page, by primary key.
         for item in items.iter_mut().filter(|item| item.retryable) {
@@ -359,6 +378,8 @@ impl StateDb {
                     blocked: None,
                     park: None,
                     exits: Vec::new(),
+                    shared: false,
+                    new_in_share: false,
                     version: None,
                 })
             })?

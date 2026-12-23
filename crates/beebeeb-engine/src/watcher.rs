@@ -148,6 +148,7 @@ mod tuning;
 use tuning::*;
 
 mod missing_files;
+mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
 #[cfg(target_os = "windows")]
@@ -256,10 +257,15 @@ pub(crate) fn run_scan(
         |dir_path: &std::path::Path, stamp: &DiskStamp| {
             visited.set(visited.get() + 1);
             folders_seen.set(folders_seen.get() + 1);
-            memo.folders.saw(dir_path, stamp);
             if let Some(walk) = &seen_now {
                 walk.saw_folder(sync_root, dir_path);
             }
+            // The app's own folder for what others shared: never made in the account.
+            if shared_folder::is_the_container(sync_root, dir_path) {
+                shared_folder::found(bridge, sync_root, dir_path, stamp.entry_id(), &renames_sent, &unread, &ask_again);
+                return;
+            }
+            memo.folders.saw(dir_path, stamp);
             // RE-e (11-24: 12 POST /files/folder on prod right after the first load): a Cloud Files placeholder
             // folder was minted by the engine from a server row, so it is never a new local folder, even while no
             // row is found at its path (the first pull still writing, a remote rename or a prune not reconciled
@@ -792,6 +798,16 @@ pub(crate) async fn handle_delete_with(
             keep_a_share(bridge, sync_root, &entry.file_id);
         }
         left_the_folder(bridge, sync_root, &entry);
+        crate::engine_bridge::tell_refused(true);
+        return;
+    }
+    // Somebody else's, to be looked at only: nothing is queued, and it comes back at its place.
+    if matches!(crate::file_ops::is_shared_read_only(bridge.db(), &entry.file_id), Ok(true)) {
+        left_the_folder(bridge, sync_root, &entry);
+        crate::engine_bridge::tell_refused(false);
+        return;
+    }
+    if entry.is_dir() && keep_for_what_is_outside(bridge, sync_root, path, &entry) {
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
@@ -803,8 +819,7 @@ pub(crate) async fn handle_delete_with(
             // for `CloudOnly`) does NOT re-create the on-disk placeholder
             // the user just deleted before the queued TrashFile op
             // round-trips. The row stays `Trashing` while the item is in the
-            // Trash; a permanent trash failure leaves it so too (recoverable —
-            // the file still exists on the server) rather than reappearing.
+            // Trash; a delete that ends unsent brings it back.
             // 0.9.3: with everything in it, as the server's trash takes it: a
             // child left live here would answer for a file of a new folder of
             // this name.
@@ -815,6 +830,37 @@ pub(crate) async fn handle_delete_with(
             tracing::warn!(error = %e, "upload driver: failed to queue server delete");
         }
     }
+}
+
+/// The folder `entry` was deleted at `path` while something the account has in it is at another place here, and goes back
+/// into it (`send_rename` writes such a line). In the Trash with the folder it would be gone for no reason, so nothing is
+/// sent: the folder is only online, with what went with it, the placeholder pass makes them, and the mover brings back what
+/// belongs in it. A delete that Windows reported of something in it is one of its own. `true` also when it is not known.
+fn keep_for_what_is_outside(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    path: &std::path::Path,
+    entry: &crate::state_db::FileEntry,
+) -> bool {
+    use crate::state_db::FileStatus;
+    let db = bridge.db();
+    match db.has_an_entry_outside(&entry.file_id) {
+        Ok(false) => return false,
+        Ok(true) => {}
+        Err(e) => tracing::warn!(error = %e, "upload driver: what is in a deleted folder could not be read"),
+    }
+    // None: its create still waits, say. Then only the folder itself.
+    if missing_files::folder_comes_back(bridge, sync_root, &entry.file_id) == 0
+        && let Err(e) = db.set_status_if(&entry.file_id, FileStatus::Local, FileStatus::CloudOnly)
+    {
+        tracing::warn!(error = %e, "upload driver: a folder that stays could not be made online only");
+    }
+    // The change journal tells of the same delete later.
+    note_engine_removed_folder(path);
+    crate::state_db::note_places_freed();
+    crate::engine_bridge::tell_refused(false);
+    tracing::info!("upload driver: a deleted folder is not in the Trash; something in it is at another place here");
+    true
 }
 
 /// Task 2204 S0.4: a safe save renamed the original away, put the new bytes at its name and
@@ -1314,6 +1360,9 @@ pub async fn handle_rename_with(
         }
     };
     let Some(target_rel) = target_rel else {
+        if check == ProtectionCheck::Check && is_a_share(bridge.db(), &existing.file_id) {
+            crate::engine_bridge::tell_refused(true);
+        }
         left_the_folder(bridge, sync_root, &existing);
         return;
     };

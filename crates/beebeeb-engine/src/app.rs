@@ -69,6 +69,7 @@ mod moved_aside_settle;
 pub use account_switch::SwitchRefused;
 // S14: files found in the sync folder of an install that never had an account's list.
 mod found_files;
+pub(crate) use found_files::new_kept_folder;
 // M11: the changes a lost sync folder's database still had to send.
 mod lost_folder_keep;
 pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord, UnreadableFiles};
@@ -318,6 +319,8 @@ pub struct Engine<C: CredentialStores> {
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
     trash_moves: AtomicU64,
+    /// The deletes of somebody else's items made through `trash_api`, for their Undo.
+    shared_trashes: trash_api::SharedTrashes,
     /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
     no_thumbnail: photos_api::NoThumbnailSeen,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
@@ -440,6 +443,7 @@ impl<C: CredentialStores> Engine<C> {
             session_watch_started: AtomicBool::new(false),
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
+            shared_trashes: trash_api::SharedTrashes::default(),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
             mac_touch: std::sync::RwLock::new(None),

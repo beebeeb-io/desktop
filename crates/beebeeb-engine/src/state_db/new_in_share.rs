@@ -43,6 +43,19 @@ pub(super) fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> R
     Ok(PlaceOfNew::Unknown)
 }
 
+/// Whether `file_id` is an item the server never had, in a folder somebody else shared: it is only on this PC, and this
+/// version does not send it. By the key of its row and of the folders above it.
+pub(super) fn is_new_in_share_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    let parent: Option<Option<String>> = conn
+        .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1 AND current_version <= 0 AND remote_updated_at <= 0")?
+        .query_row(params![file_id], |row| row.get(0))
+        .optional()?;
+    Ok(match parent {
+        Some(parent) => matches!(place_of_new_conn(conn, parent.as_deref())?, PlaceOfNew::Share(_)),
+        None => false,
+    })
+}
+
 /// The queued create of a new item, as [`new_item_follows_its_row_conn`] reads it.
 struct QueuedCreate {
     op_id: String,
@@ -54,7 +67,7 @@ struct QueuedCreate {
 /// The row of `file_id` was moved. When it is a new item whose create waits because of a shared folder, the create goes to
 /// the folder the row is in now and is due at once; an upload session opened for the old folder is not continued. The
 /// moves of it into a shared folder that wait too would be refused: what they say of the name stays, as a rename.
-/// `false`: it is no such item, or it is where its create says; nothing is written.
+/// `false`: it is no such item, or it is where its create says and does not wait there; nothing is written.
 pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
     let create = conn
         .prepare_cached(&format!(
@@ -91,7 +104,9 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
     }) else {
         return Ok(false);
     };
-    if parent_id == queued_for {
+    // Held while it was in a shared folder, and back in the own folder its create still names: due again as after any move.
+    let back_again = waits && matches!(place_of_new_conn(conn, parent_id.as_deref())?, PlaceOfNew::OwnDrive);
+    if parent_id == queued_for && !back_again {
         return Ok(false);
     }
     let from_a_share = match place_of_new_conn(conn, queued_for.as_deref())? {
@@ -360,6 +375,20 @@ impl StateDb {
 
     pub fn place_of_new(&self, parent_id: Option<&str>) -> Result<PlaceOfNew> {
         place_of_new_conn(&self.0.lock().expect("state_db mutex poisoned"), parent_id)
+    }
+
+    /// [`is_new_in_share_conn`].
+    pub fn is_new_in_share(&self, file_id: &str) -> Result<bool> {
+        is_new_in_share_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
+    /// Whether `file_id` is a new item whose create is still in the queue, in any state. A waiting edit is none.
+    pub(crate) fn create_is_queued(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue o WHERE o.file_id = ?1 AND {CREATE_OP_SQL})"
+        ))?
+        .query_row(params![file_id], |row| row.get(0))
     }
 
     /// [`new_item_follows_its_row_conn`] for an item whose move was queued by an older version.

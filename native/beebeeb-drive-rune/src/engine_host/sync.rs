@@ -122,6 +122,8 @@ pub fn sync_word(view: &SyncView) -> Option<&'static str> {
         Start::Running => match view.reported {
             Some(Reported::Offline) => OFFLINE,
             Some(Reported::Syncing) => words::SYNCING,
+            // As This PC's line says it while its list of what did not sync has one.
+            Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SYNC_STOPPED,
             Some(Reported::Idle) if view.last_check_at.is_some() => words::UP_TO_DATE,
             Some(Reported::Error) => words::SYNC_STOPPED,
             _ => words::CHECKING,
@@ -150,17 +152,19 @@ pub fn tray_inputs_of(sync: &SyncView, status: &EngineStatusView) -> TrayInputs 
     let gate = sync.gate;
     let session_expired = gate != EngineGate::SignedOut && sync.session_ended;
     let running = sync.start == Start::Running;
+    let engine = match super::tray::engine_state(status) {
+        _ if !running => EngineState::NotRunning,
+        // The flyout's "Sync stopped": something of this PC is not in the account and not on its way.
+        EngineState::Idle if sync.not_synced > 0 => EngineState::Error,
+        engine => engine,
+    };
     TrayInputs {
         signed_in: gate != EngineGate::SignedOut && !session_expired,
         session_expired,
         locked: matches!(gate, EngineGate::Locked | EngineGate::ScreenLocked),
         paused: sync.paused,
         explorer_ready: running && sync.explorer == Explorer::Added,
-        engine: if running {
-            super::tray::engine_state(status)
-        } else {
-            EngineState::NotRunning
-        },
+        engine,
         files_remaining: status
             .files_remaining
             .filter(|_| running && !sync.paused && status.is_syncing()),

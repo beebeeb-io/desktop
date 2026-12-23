@@ -1295,7 +1295,10 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(crate::theme::dark(cx));
     if let Some(editor) = &ui.editor {
         let dirty = editor.dirty();
-        let unsaved = format!("Changes not saved yet \u{00B7} version {}", ui.file.version);
+        let unsaved = match ui.file.version {
+            0 => "Changes not saved yet".to_string(),
+            version => format!("Changes not saved yet \u{00B7} version {version}"),
+        };
         let status = chrome::Status {
             dot: if dirty { chrome::Dot::Warn } else { chrome::Dot::Green },
             text: if dirty {

@@ -617,6 +617,8 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
     found.extend(status::held_edit_problems(&held));
     let here = beebeeb_engine::engine_bridge::files_not_sent(QUEUE_LIMIT as usize);
     found.extend(status::not_sent_here_problems(&here));
+    let undone = db.refused_deletes(QUEUE_LIMIT as usize).map_err(|_| "deletes")?;
+    found.extend(status::refused_delete_problems(&undone));
     // 0.9.4: an item renamed or moved elsewhere that is not renamed or moved here yet.
     let waiting = db.waiting_places(status::WAITING_READ).map_err(|_| "places")?;
     let counts = db.waiting_place_counts().map_err(|_| "places")?;
