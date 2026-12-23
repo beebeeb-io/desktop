@@ -421,9 +421,8 @@ impl EngineBridge {
         }
     }
 
-    /// 0.9.4: whether `error` is the account's last word on the trash `op` of an item somebody else shared with this person
-    /// (or that this person put in their folder): only its owner may delete it. Not a refusal that ends by itself or by
-    /// what the person does about the account.
+    /// 0.9.4: whether `error` refuses the trash `op` for good, of an item somebody else shared with this person or that
+    /// this person put in their folder. Not a refusal that ends by itself or by what the person does about the account.
     pub(super) fn is_refused_shared_trash(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
         let refused = error_http_status(error) == Some(403)
             || engine_cause::<crate::api_client::ProtectedFolderRefused>(error).is_some();

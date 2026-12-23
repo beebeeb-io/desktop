@@ -353,6 +353,8 @@ impl EngineBridge {
                 (FileStatus::Local, FileStatus::CloudOnly)
             };
             self.db.set_status_if(&row.file_id, was, is)?;
+            // Not at once: it can be one of many, with the folder it is in, and that one's other entry takes it along.
+            self.db.moved_place_waits(&row.file_id, None, now_secs().saturating_add(60))?;
         }
         // Which version the placeholder there shows is not known.
         self.db.placeholder_is_gone(&row.file_id)?;

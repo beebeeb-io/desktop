@@ -160,7 +160,7 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
 
 /// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that waits (it is being sent, or was
 /// refused), or the folder it was in is not live. Nor for an item someone shared with this person once its trash was
-/// tried: the account may have it, and only the owner can restore it.
+/// tried: it may be in its owner's Trash by then.
 fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
     let before: Option<String> = conn
         .prepare_cached(
@@ -392,8 +392,8 @@ impl StateDb {
 
     /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
     /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
-    /// only online. So does one of `share` itself, which an older version queued. Found by `parent_id`, so with the new
-    /// files made here that the account does not list yet. Returns how many trashes there were.
+    /// only online. So does one of `share` itself. Found by `parent_id`, so with the new files made here that the account
+    /// does not list yet. Returns how many trashes there were.
     pub fn keep_what_a_share_holds(&self, share: &str) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

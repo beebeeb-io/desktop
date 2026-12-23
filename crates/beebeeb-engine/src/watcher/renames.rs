@@ -585,9 +585,9 @@ pub(super) fn is_a_share(db: &StateDb, file_id: &str) -> bool {
 }
 
 /// The entry of `share` ([`is_a_share`]) was deleted here. Nothing of it goes to its owner's Trash: a person who wants the
-/// folder off this PC deletes it as any other, and only its owner could restore it. Windows reports what was in it
-/// first, so those trashes wait still (`trash_hold`) and are taken back. The folders in it went by the same delete, so
-/// what the change journal says of them is no delete of their own.
+/// folder off this PC deletes it as any other. Windows reports what was in it first, so those trashes wait still
+/// (`trash_hold`) and are taken back. The folders in it went by the same delete, so what the change journal says of them
+/// is no delete of their own.
 pub(super) fn keep_a_share(bridge: &EngineBridge, sync_root: &Path, share: &str) {
     let db = bridge.db();
     match db.keep_what_a_share_holds(share) {
@@ -605,8 +605,8 @@ pub(super) fn keep_a_share(bridge: &EngineBridge, sync_root: &Path, share: &str)
 }
 
 /// The waiting trashes are about to be sent. A share whose own entry is not here was deleted as a whole, and its own
-/// delete did not arrive, or the app ended before it did ([`keep_a_share`]). A trash of the share itself is an older
-/// version's.
+/// delete did not arrive, or the app ended before it did ([`keep_a_share`]). A trash of the share itself is taken back
+/// as well.
 pub(super) fn keep_shares_that_are_gone(bridge: &EngineBridge, sync_root: &Path) {
     let db = bridge.db();
     let shares = db.shares_with_waiting_trashes().unwrap_or_else(|e| {
