@@ -27,6 +27,16 @@ fn rename_holds_folder_conn(conn: &Connection, file_id: &str, server_parent: Opt
     })
 }
 
+/// [`StateDb::shared_item_waits`] of the item `?1`.
+const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
+    OR EXISTS (
+        WITH RECURSIVE above(id) AS (
+            SELECT parent_id FROM files WHERE file_id = ?1
+            UNION
+            SELECT folder.parent_id FROM above CROSS JOIN files AS folder ON folder.file_id = above.id)
+        SELECT 1 FROM above CROSS JOIN operation_queue AS trash ON trash.file_id = above.id
+         WHERE trash.kind = 'trash_file'))";
+
 /// The held name of `held` (a row's path) in `folder`; `held` as it is stored while that is its folder already.
 pub(crate) fn held_name_in(held: &str, folder: &str) -> String {
     let own = held.trim_matches('/');
@@ -723,9 +733,34 @@ impl StateDb {
         }
         Ok(changed)
     }
+    /// Whether a change of the shared item `file_id` waits here, or a trash of a folder it is in: what is in a folder that
+    /// goes to the Trash can be marked as deleted without an operation of its own.
+    pub(crate) fn shared_item_waits(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!("SELECT {SHARED_ITEM_WAITS_SQL}"))?
+            .query_row(params![file_id], |row| row.get(0))
+    }
+    /// The items at any depth in the shared folder `folder` that are on this PC by their rows.
+    pub(crate) fn shared_items_here_in(&self, folder: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(file_id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+             )
+             SELECT f.file_id, f.path, f.status, f.size_bytes, f.modified_at, f.content_hash, f.remote_updated_at,
+                    f.parent_id, f.item_kind
+             FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+             WHERE f.file_id != ?1 AND f.namespace = 'shared_with_me' AND f.status = 'local'",
+        )?
+        .query_map(params![folder], file_entry_from_path_row)?
+        .collect()
+    }
     /// A shared item whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder
-    /// pass makes the entry. Only while the row still says the same and nothing of the item is open: no operation, held
-    /// edit, unsettled landing or save, no placeholder set aside. Returns whether the row changed.
+    /// pass makes the entry. Only while the row still says the same and nothing of the item is open: nothing that
+    /// [`Self::shared_item_waits`] names, no held edit, unsettled landing or save, no placeholder set aside. Returns
+    /// whether the row changed.
     pub(crate) fn shared_item_back_online(&self, row: &FileEntry) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -735,13 +770,15 @@ impl StateDb {
         }
         // As `set_status`: a row made online only has no bytes here.
         let changed = tx.execute(
-            "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
-             WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND namespace = 'shared_with_me'
-               AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)",
+            &format!(
+                "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
+                 WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND namespace = 'shared_with_me'
+                   AND NOT {SHARED_ITEM_WAITS_SQL}
+                   AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)"
+            ),
             params![row.file_id, row.path, row.status.as_str()],
         )? == 1;
         if changed {
