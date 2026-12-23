@@ -342,7 +342,8 @@ impl StateDb {
     /// The item of the waiting trash `op_id` goes to the Trash, so its renames and moves that wait for the item's key, which
     /// a trash does not need, have nothing left to do: they leave the queue, and the trash goes at the next step. Not
     /// while a new file is, or is to come, at a place they took the item from (`free`: nothing is there): that is a save
-    /// whose steps go together. Nor while the item's own create waits. Returns how many.
+    /// whose steps go together. Nor while that place is not known by its path alone, or the item's own create waits.
+    /// Returns how many.
     pub fn drop_renames_without_key(&self, op_id: &str, free: &dyn Fn(&str) -> bool) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -360,7 +361,9 @@ impl StateDb {
         };
         let waiting: Vec<(String, Option<String>)> = tx
             .prepare(&format!(
-                "SELECT op_id, TRIM(json_extract(metadata_json, '$.vacated_path'), '/') FROM operation_queue
+                "SELECT op_id, CASE WHEN json_type(metadata_json, '$.vacated_line') IS NULL
+                                    THEN TRIM(json_extract(metadata_json, '$.vacated_path'), '/') END
+                 FROM operation_queue
                  WHERE file_id = ?1 AND last_error = '{WAITS_FOR_ITEM_KEY}' AND {PENDING_LOCAL_RENAME_SQL}"
             ))?
             .query_map(params![item], |row| Ok((row.get(0)?, row.get(1)?)))?
