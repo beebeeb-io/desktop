@@ -725,6 +725,7 @@ moved_files
 moved_items
 moved_legacy_device_identity
 moved_legacy_lock
+moves
 moving
 mp2
 mp3
