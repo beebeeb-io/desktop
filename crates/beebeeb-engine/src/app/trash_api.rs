@@ -269,7 +269,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The delete of `id`, somebody else's item, waits in the queue now, under the session of the press. `false`: it does
-    /// not (sync is off, or its entry has to stay), nothing is changed, and it is sent at once as an own item's is.
+    /// not (sync is off, or its entry has to stay), the item is live, and it is sent at once as an own item's is.
     #[cfg(target_os = "windows")]
     fn queue_shared_trash(&self, session: SessionGeneration, id: &str) -> bool {
         if !self.is_syncing() {
