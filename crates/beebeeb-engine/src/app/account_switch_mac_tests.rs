@@ -61,7 +61,8 @@ fn an_unsent_edit(pc: &Pc, bytes: &[u8]) -> PathBuf {
         .into_iter()
         .next()
         .unwrap()
-        .join(format!("switch-mac-{}-{}", std::process::id(), IDS[0]))
+        // A folder of its own: a start in another test settles the notes in the folders its rows name.
+        .join(format!("switch-mac-{}-{}", std::process::id(), pc.temp.path().file_name().unwrap().to_string_lossy()))
         .join(pc.temp.path().file_name().unwrap());
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, bytes).unwrap();

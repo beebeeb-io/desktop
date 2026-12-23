@@ -517,7 +517,9 @@ async fn a_new_file_there_is_no_room_for_is_made_in_the_folder_it_was_moved_to()
     drain_upload_queue(&bridge, &sync_root).await;
     assert!(ops(&bridge, &id).is_empty(), "both were sent");
     assert_eq!(place(&bridge, &id), at("Other/other.txt", Some(OTHER)));
-    assert!(patched_parents(&server.finish(), &id).iter().all(Option::is_none), "it was never anywhere else");
+    // The first upload names its folder once more after its bytes.
+    let named = patched_parents(&server.finish(), &id);
+    assert!(named.iter().flatten().all(|parent| parent == OTHER), "it was never anywhere else: {named:?}");
 }
 
 /// An edit found in the sync folder (no write id): the move goes ahead of it too, and it follows its file.

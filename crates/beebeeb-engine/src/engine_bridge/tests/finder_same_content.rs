@@ -146,6 +146,7 @@ async fn same_bytes_with_a_new_parent_is_not_skipped() {
     let server = VersionedServerMock::start();
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [36u8; 32]);
     seed_uploaded_row(&bridge, &server, ID);
+    seed_folder_row(&bridge, "9b2f6a1e-0000-4000-8000-000000000001", "Other");
     agreed(&bridge, b"kept bytes");
     let contents = dir.path().join("save-move.txt");
     std::fs::write(&contents, b"kept bytes").unwrap();
