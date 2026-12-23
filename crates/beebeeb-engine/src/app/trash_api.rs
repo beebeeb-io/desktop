@@ -159,6 +159,20 @@ impl<C: CredentialStores> Engine<C> {
         Err(NotPutBack::ForGood)
     }
 
+    /// Whether [`Engine::undo_trash_for`] can still bring `file_id` back, which was moved to Trash in the app: an own item,
+    /// or on Windows one somebody else shared whose delete waits in the queue. This PC's local state alone, sends nothing.
+    pub fn undo_reaches(&self, file_id: &str) -> bool {
+        if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        return self.local_state().is_ok_and(|state| {
+            state.with(|db| matches!(db.rows_of_unsent_trash(file_id), Ok(Some(_)))).unwrap_or(false)
+        });
+        #[cfg(not(target_os = "windows"))]
+        false
+    }
+
     fn put_back(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotPutBack> {
         let mut restored = false;
         let mut outcome = Ok(());
@@ -269,7 +283,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The delete of `id`, somebody else's item, waits in the queue now, under the session of the press. `false`: it does
-    /// not (sync is off, or its entry has to stay), nothing is changed, and it is sent at once as an own item's is.
+    /// not (sync is off, or its entry has to stay), the item is live, and it is sent at once as an own item's is.
     #[cfg(target_os = "windows")]
     fn queue_shared_trash(&self, session: SessionGeneration, id: &str) -> bool {
         if !self.is_syncing() {

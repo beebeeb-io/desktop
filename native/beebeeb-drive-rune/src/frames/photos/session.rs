@@ -58,7 +58,7 @@ pub struct Later {
     closed: bool,
     /// The photo whose original was opened by itself because it has no picture to show (once per photo).
     auto_original: Option<PhotoId>,
-    /// What Undo (Ctrl+Z) puts back: the photos the source said Beebeeb moved to Trash.
+    /// What Undo (Ctrl+Z) puts back: the photos the source said Beebeeb moved to Trash and that it can bring back.
     pub(super) undo: Vec<PhotoId>,
     /// The photos whose move to Trash was accepted and is not answered yet: Move… on one of them is refused, as in
     /// Files (the file is renamed on this PC while the request runs).
@@ -147,16 +147,28 @@ impl Ui {
         self.left_the_stage(was, next);
     }
 
-    /// The open photo was moved to Trash: the next one comes in, and Undo is offered.
+    /// "Moved to Trash", with Undo for those of `done` it can bring back; without it when it can bring back none. Returns
+    /// what Undo is for.
+    fn say_trashed(&mut self, done: &[PhotoId]) -> Vec<PhotoId> {
+        let back: Vec<PhotoId> = done.iter().copied().filter(|id| self.source.can_restore(*id)).collect();
+        self.toast = Some(if back.is_empty() {
+            Toast::Words("Moved to Trash")
+        } else {
+            Toast::Trashed(back.clone())
+        });
+        back
+    }
+
+    /// The open photo was moved to Trash: the next one comes in, and Undo is offered where it can bring the photo back.
     fn left_the_stage(&mut self, was: Viewing, next: Option<PhotoId>) {
         self.selected.remove(&was.id);
-        self.toast = Some(Toast::Trashed(vec![was.id]));
+        let undo_offered = !self.say_trashed(&[was.id]).is_empty();
         let next = next.filter(|next| self.source.viewing(*next).is_some());
         match (next, &mut self.viewer) {
             (Some(next), Some(viewer)) => {
                 viewer.id = next;
                 viewer.original = Original::Preview;
-                viewer.gone = Some(was);
+                viewer.gone = undo_offered.then_some(was);
             }
             // The last one: back to the grid, where Undo is still offered.
             _ => {
@@ -379,8 +391,7 @@ impl Ui {
                     self.end_selecting();
                 }
                 if !done.is_empty() {
-                    self.later.undo = done.clone();
-                    self.toast = Some(Toast::Trashed(done.clone()));
+                    self.later.undo = self.say_trashed(&done);
                 }
                 match open {
                     // Still on the stage: it leaves now, as the board draws it.

@@ -45,6 +45,8 @@ struct Answer {
     action: Action,
     pressed: Stamp,
     items: Vec<TrashOutcome>,
+    /// Of a move to Trash: the items Undo can bring back (`Engine::undo_reaches`).
+    can_return: HashSet<String>,
 }
 
 /// See the module's doc.
@@ -56,8 +58,8 @@ pub struct TrashCalls<C: CredentialStores> {
     seen: Option<Stamp>,
     /// The items a change is on its way for, each with the session of its press.
     in_flight: HashMap<String, SessionGeneration>,
-    /// What an Undo may ask for: the items this source moved to Trash in the session that is here and that the
-    /// window may still hold for Undo, and the stamp of those presses (one stamp: everything goes when it moves).
+    /// What an Undo may ask for: the items this source moved to Trash in the session that is here, that can be brought
+    /// back, and that the window may still hold for Undo, and the stamp of those presses (one stamp: everything goes when it moves).
     moved: Option<(Stamp, HashSet<String>)>,
     /// What Beebeeb answered and the window has not taken yet.
     changes: Vec<Change>,
@@ -127,6 +129,11 @@ impl<C: CredentialStores> TrashCalls<C> {
         Ok(())
     }
 
+    /// Whether Undo can bring this item back, which a change taken from here ([`Self::take`]) said is in Trash.
+    pub fn can_restore(&self, id: &str) -> bool {
+        self.moved.as_ref().is_some_and(|(_, held)| held.contains(id))
+    }
+
     fn start(&mut self, action: Action, pressed: Stamp, ids: Vec<String>) -> Result<(), ActionError> {
         if !self.engine.has_session() {
             return Err(ActionError::Unavailable);
@@ -155,10 +162,19 @@ impl<C: CredentialStores> TrashCalls<C> {
                         log("files: a move to or from Trash ended early");
                         asked.iter().map(|id| outcome(id, Some(ActionError::Failed))).collect()
                     });
+            let can_return = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                items
+                    .iter()
+                    .filter(|item| action == Action::Trash && item.left.is_none() && engine.undo_reaches(&item.id))
+                    .map(|item| item.id.clone())
+                    .collect()
+            }))
+            .unwrap_or_default();
             let _ = answers.send(Answer {
                 action,
                 pressed: stamped,
                 items,
+                can_return,
             });
             #[cfg(test)]
             if let Some((_, ended)) = &hooks {
@@ -194,7 +210,7 @@ impl<C: CredentialStores> TrashCalls<C> {
             let done = answer.items.iter().filter(|item| item.left.is_none());
             match answer.action {
                 Action::Trash => {
-                    let done: HashSet<String> = done.map(|item| item.id.clone()).collect();
+                    let done = answer.can_return;
                     // Added to what is held (the window adds them to its Undo too, beside rows of an earlier move);
                     // all of it is this session's, or `look` would have dropped it.
                     match &mut self.moved {

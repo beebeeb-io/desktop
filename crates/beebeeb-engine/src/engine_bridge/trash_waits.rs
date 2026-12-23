@@ -8,10 +8,14 @@ use std::collections::HashSet;
 
 impl EngineBridge {
     /// Queue the trash of `file_id`, due after the wait, and take its entry out of the sync folder. `false`: nothing is
-    /// queued and the item is as it was; the caller sends the delete itself. So for an item whose entry cannot go (a file
-    /// is in use, a folder holds something that is not sent): an entry that stays would take the waiting delete back.
+    /// queued and the item is live; the caller sends the delete itself. So for an item whose entry cannot go: an entry
+    /// that stays would take the waiting delete back. A folder that holds something that is not sent is left as it was.
+    /// That a file is in use is only known once the others in its folder are gone: those are online only then.
     pub(crate) fn queue_trash_that_waits(&self, sync_root: &Path, file_id: &str) -> Result<bool, EngineError> {
         let contract = self.ensure_item_allows_shared_write(file_id, "delete")?;
+        if self.db.folder_holds_a_new_item(file_id)? {
+            return Ok(false);
+        }
         let mut payload = serde_json::json!({ "operation": Op::Trash.as_str(), "base_version_identifier": null });
         apply_shared_context(&mut payload, contract.as_ref());
         let mut op = self.finder_operation(

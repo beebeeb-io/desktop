@@ -155,6 +155,45 @@ impl StateDb {
             |row| row.get(0),
         )
     }
+    /// The files with status `uploading` of which nothing is on its way: their upload waits for the item's key, or in a
+    /// folder that is not made ([`Self::transfer_backlog`] leaves them out as well). From the changes that rest, never
+    /// from the uploading files, which can be the whole account.
+    pub fn resting_uploads(&self) -> Result<HashSet<String>> {
+        #[cfg(target_os = "macos")]
+        let (with, in_a_held_folder) = ("", "");
+        #[cfg(not(target_os = "macos"))]
+        let (with, in_a_held_folder) = (
+            format!("WITH RECURSIVE {HELD_FOLDER_CTE}"),
+            "UNION SELECT q.file_id FROM held_folder CROSS JOIN operation_queue q ON q.parent_id = held_folder.file_id
+              WHERE q.kind IN ('upload_file', 'upload_version')",
+        );
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "{with} SELECT f.file_id FROM (
+                 SELECT q.file_id FROM operation_queue q
+                  WHERE q.last_error = '{WAITS_FOR_ITEM_KEY}' AND q.claim_id IS NULL
+                    AND q.kind IN ('upload_file', 'upload_version')
+                 {in_a_held_folder}
+             ) AS resting CROSS JOIN files f ON f.file_id = resting.file_id
+             WHERE +f.status = 'uploading'"
+        ))?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    /// How many changes wait for the key of their item: the group `waiting_for_key` of [`Self::unsent_changes`], which
+    /// [`Self::queue_hold_summary`] counts as waiting.
+    pub fn count_waiting_for_key(&self) -> Result<u32> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let count: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM operation_queue
+                  WHERE last_error = '{WAITS_FOR_ITEM_KEY}' AND claim_id IS NULL AND paused_reason IS NULL
+                    AND attempts < max_attempts AND {UNSENT_KINDS_SQL}"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
     /// What is waiting to transfer (see [`TransferBacklog`]). `now` is unix seconds: an upload whose
     /// retry time is still ahead of it is waiting out a backoff and does not count.
     pub fn transfer_backlog(&self, now: i64) -> Result<TransferBacklog> {

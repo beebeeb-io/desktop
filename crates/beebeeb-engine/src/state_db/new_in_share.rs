@@ -268,6 +268,25 @@ impl StateDb {
         )
     }
 
+    /// Whether something in the folder `folder_id`, at any depth, is a new item of this account that is not in the Trash.
+    /// By the folder, never by the namespace, as above.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn folder_holds_a_new_item(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.id
+                  WHERE +f.status != 'trashing'
+             )
+             SELECT EXISTS(SELECT 1 FROM inside CROSS JOIN files f ON f.file_id = inside.id
+                            WHERE inside.id != ?1 AND +f.namespace = 'my_files')",
+            params![folder_id],
+            |row| row.get(0),
+        )
+    }
+
     /// Whether another item at `path`, a place of `file_id`, is a new one whose create is in the queue. On a Mac: one that
     /// waits because of a shared folder.
     pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
