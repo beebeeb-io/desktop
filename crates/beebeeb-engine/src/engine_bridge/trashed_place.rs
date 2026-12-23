@@ -325,8 +325,9 @@ impl EngineBridge {
     /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a
     /// folder's with what went with it. `true`: it is.
     pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
-        let (named, plain) = match entry_identity_at(path) {
-            EntryIdentity::Names(named) => (named, None),
+        let seen = entry_identity_at(path);
+        let (named, plain) = match &seen {
+            EntryIdentity::Names(named) => (named.clone(), None),
             EntryIdentity::NotPlaceholder if path.is_dir() => match crate::watcher::deleted_plain_folder(self, path) {
                 Some((folder, item)) => (item, Some(folder)),
                 None => return false,
@@ -334,6 +335,10 @@ impl EngineBridge {
             _ => return false,
         };
         let _landing = trash_landing();
+        // A delete in the app took the entry away while this waited for it.
+        if entry_identity_at(path) != seen {
+            return false;
+        }
         let undone = (|| -> Result<bool, rusqlite::Error> {
             let id = item_id_of(&self.db, &named)?;
             let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
