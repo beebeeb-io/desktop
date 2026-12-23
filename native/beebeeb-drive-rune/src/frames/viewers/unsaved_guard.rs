@@ -272,6 +272,18 @@ fn stopped(s: &State) -> bool {
     edit.is_some_and(|edit| edit.stopped && edit.unsaved())
 }
 
+/// The engine would refuse the no-plan screen's sign-out for the open Office document, though [`holds`] says nothing: an
+/// edit is not answered yet, or the editor stopped. A document that is the saved one again counts no more after this.
+fn refused_for_the_editor(s: &mut State) -> bool {
+    s.viewer.ui.as_mut().is_some_and(|ui| {
+        let Some(edit) = ui.office.edit.as_ref() else {
+            return false;
+        };
+        let as_saved = !edit.stopped && !edit.saving && !edit.restore_asked && !edit.unsaved();
+        ui.source.counts_unsaved(&ui.file.id, as_saved)
+    })
+}
+
 /// What a question that has nothing to save says, and whether the ending may go on from it.
 fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
     let device = beebeeb_engine::device_word!();
@@ -367,7 +379,7 @@ pub(crate) fn words(name: &str, saving: bool) -> String {
 /// An end of the editor was asked for. `true`: there are unsaved changes, so the question is up over the window and
 /// the caller stops; `false`: nothing is unsaved, the caller goes on.
 pub(crate) fn ask(s: &mut State, then: Then) -> bool {
-    if !holds(s) {
+    if !holds(s) && !(then == Then::GateSignOut && refused_for_the_editor(s)) {
         return false;
     }
     if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
@@ -605,6 +617,14 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         if stopped(s) {
             return say_stopped(s);
         }
+        // An edit still on its way: its answer says whether anything is unsaved.
+        if leave.then == Then::GateSignOut && refused_for_the_editor(s) {
+            if s.viewer.ui.as_ref().is_some_and(|ui| ui.office.edit.as_ref().is_some_and(|edit| edit.stopped)) {
+                return say_stopped(s);
+            }
+            tx.wake_after(Duration::from_millis(100));
+            return false;
+        }
         proceed(s, tx, leave.then, false);
         return true;
     }
@@ -615,6 +635,13 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
         // Nothing landed: the editor that was to save it stopped.
         Some(true) if stopped(s) => say_stopped(s),
+        // Saved, and an edit after it is not answered yet: the question is back until it is.
+        Some(true) if leave.then == Then::GateSignOut && refused_for_the_editor(s) => {
+            if let Some(l) = s.viewer.leave.as_mut() {
+                l.saving = false;
+            }
+            true
+        }
         // An update is refused while a file uploads: the save it asked for lands first.
         Some(true)
             if leave.then == Then::Update

@@ -633,6 +633,33 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
 }
 
+/// An edit that left the content as it was (a click in a cell, an Undo) counts until its answer is in and the window says
+/// the content is the saved one; never while an edit is on its way, and again from the next edit on.
+#[test]
+fn an_answered_edit_that_changed_nothing_no_longer_counts_at_a_sign_out() {
+    let registry = Registry::new();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), &registry);
+    for (round, op) in [EditOp::SelectAll, EditOp::Undo].into_iter().enumerate() {
+        let id = host.edit(op).expect("sent");
+        let until = std::time::Instant::now() + WITHIN;
+        while unsaved_count_in(&registry) != 1 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.counts_unsaved(true), "round {round}: its answer is not taken yet");
+        let mut got = Vec::new();
+        assert!(
+            wait_events(&mut host, &mut got, |got| got
+                .iter()
+                .any(|e| matches!(e, EditEvent::Edited { id: got_id, .. } if *got_id == id))),
+            "{got:?}"
+        );
+        assert!(host.counts_unsaved(false), "round {round}: the content is not the saved one");
+        assert_eq!(unsaved_count_in(&registry), 1);
+        assert!(!host.counts_unsaved(true), "round {round}: answered, and the content is the saved one");
+        assert_eq!(unsaved_count_in(&registry), 0);
+    }
+}
+
 /// dm-239: a save whose bytes were handed over and that did not land (Conflict, no network) is unsaved again: a
 /// sign-out counts it and a lock seals it.
 #[test]

@@ -589,7 +589,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// As [`Self::office_view`], to change it.
-    pub(super) fn office_view_mut(&mut self, file_id: &str) -> Option<&mut OfficeView> {
+    pub(in crate::engine_host::viewer) fn office_view_mut(&mut self, file_id: &str) -> Option<&mut OfficeView> {
         let current = self.engine.has_session()
             && self.office.shown.as_ref().is_some_and(|shown| {
                 self.engine.session_turn() == shown.session && self.engine.account() == shown.account
