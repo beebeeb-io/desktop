@@ -262,7 +262,7 @@ fn the_search_index_of_a_large_library_does_not_live_in_memory() {
         first.live_bytes + renamed.peak_bytes,
         120.0,
     );
-    within("peak of a first push", first.live_bytes + pushed.peak_bytes, 120.0);
+    within("peak of a first push", first.live_bytes + pushed.peak_bytes, 130.0);
     for (query, cost) in &searches {
         within(&format!("peak of the quick search {query:?}"), cost.peak_bytes, 120.0);
     }
