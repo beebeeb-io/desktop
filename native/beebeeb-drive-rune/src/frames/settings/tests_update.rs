@@ -131,6 +131,18 @@ fn the_notes_button_follows_the_step_and_closes_the_dialog() {
     assert!(rt.state.settings.intents.is_empty());
 }
 
+/// Notes longer than the window: the body scrolls, and the title and both buttons stay inside the window.
+#[test]
+fn long_notes_keep_the_title_and_the_buttons_in_the_window() {
+    let lines = vec!["- **Fixed:** a line long enough to wrap over two lines of the dialog, many times over.".to_string(); 40];
+    let rt = on("DW-0789b", BoardSettings::new().with_note_lines(lines));
+    for key in ["dlg-title", "btn-2", "btn-3"] {
+        let [_, y, _, h] = element(&rt, key).unwrap_or_else(|| panic!("{key} is drawn")).rect;
+        assert!(y >= 0.0 && y + h <= 638.0, "{key} at {y} + {h}");
+    }
+    assert!(text(&rt, "dlg-li-0").starts_with("Fixed: a line"));
+}
+
 /// General drawn on `source` (A-general), tall enough for the update rows.
 fn general_on(source: BoardSettings) -> Runtime<State> {
     let mut state = init();
