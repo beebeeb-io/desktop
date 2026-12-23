@@ -1,6 +1,7 @@
 //! 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped, and
 //! their release, once per database.
 
+use super::files::held_name_in;
 use super::*;
 
 const KEY: &str = "old_stops_released";
@@ -247,6 +248,10 @@ impl StateDb {
         for (_, op_id, kind) in &batch {
             let goes = match OperationKind::from_str(kind) {
                 OperationKind::RenameFile | OperationKind::MoveFile => {
+                    // Its item's delete is taken back below, and it with it.
+                    if has_resting_trash_conn(&tx, op_id)? {
+                        continue;
+                    }
                     if take_back_a_save_rename_conn(&tx, op_id, gone, ordinary)? {
                         put_back = true;
                         continue;
@@ -288,15 +293,28 @@ impl StateDb {
     }
 }
 
+/// Whether the item of `op_id` has a delete that rests ([`resting_shared_trash_sql`]): its row can be a live one again.
+fn has_resting_trash_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue
+                        WHERE file_id = (SELECT file_id FROM operation_queue WHERE op_id = ?1) AND {})",
+        resting_shared_trash_sql()
+    ))?
+    .query_row(params![op_id], |row| row.get(0))
+}
+
 /// A rename or move made in the sync folder that waits in the queue, with where its item is by its row.
 struct WaitingRename {
     file_id: String,
+    is_dir: bool,
     name_only: bool,
     /// The name it gives, and the folder a move takes the item to.
     name: String,
     into: Option<String>,
     vacated_path: String,
     vacated_parent_id: Option<String>,
+    /// The item was moved elsewhere since, and its entry was not: what is on disk at `vacated_path` says nothing.
+    has_line: bool,
     path: String,
     parent_id: Option<String>,
 }
@@ -305,35 +323,32 @@ fn folder_of(path: &str) -> &str {
     path.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-fn in_folder(folder: &str, name: &str) -> String {
-    let folder = folder.trim_matches('/');
-    if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
-}
-
 impl WaitingRename {
-    /// `None`: it does not say where the item was, or not by the row's path alone.
+    /// `None`: it does not say where the item was.
     fn read_conn(conn: &Connection, op_id: &str) -> Result<Option<Self>> {
         conn.prepare_cached(
-            "SELECT f.file_id, o.kind = 'rename_file', o.target_path, NULLIF(o.parent_id, ''),
+            "SELECT f.file_id, f.item_kind = 'folder', o.kind = 'rename_file', o.target_path, NULLIF(o.parent_id, ''),
                     json_extract(o.metadata_json, '$.vacated_path'),
-                    NULLIF(json_extract(o.metadata_json, '$.vacated_parent_id'), ''), f.path, NULLIF(f.parent_id, '')
+                    NULLIF(json_extract(o.metadata_json, '$.vacated_parent_id'), ''),
+                    json_type(o.metadata_json, '$.vacated_line') IS 'object', f.path, NULLIF(f.parent_id, '')
                FROM operation_queue o JOIN files f ON f.file_id = o.file_id
               WHERE o.op_id = ?1 AND o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL
                 AND CASE WHEN json_valid(o.metadata_json)
                          THEN json_extract(o.metadata_json, '$.local_rename') = 1
-                              AND json_type(o.metadata_json, '$.vacated_path') = 'text'
-                              AND json_type(o.metadata_json, '$.vacated_line') IS NOT 'object' END",
+                              AND json_type(o.metadata_json, '$.vacated_path') = 'text' END",
         )?
         .query_row(params![op_id], |row| {
             Ok(Self {
                 file_id: row.get(0)?,
-                name_only: row.get(1)?,
-                name: path_leaf(&row.get::<_, String>(2)?).to_string(),
-                into: row.get(3)?,
-                vacated_path: row.get(4)?,
-                vacated_parent_id: row.get(5)?,
-                path: row.get(6)?,
-                parent_id: row.get(7)?,
+                is_dir: row.get(1)?,
+                name_only: row.get(2)?,
+                name: path_leaf(&row.get::<_, String>(3)?).to_string(),
+                into: row.get(4)?,
+                vacated_path: row.get(5)?,
+                vacated_parent_id: row.get(6)?,
+                has_line: row.get(7)?,
+                path: row.get(8)?,
+                parent_id: row.get(9)?,
             })
         })
         .optional()
@@ -344,21 +359,78 @@ impl WaitingRename {
         path_leaf(&self.path) == self.name && (self.name_only || self.parent_id == self.into)
     }
 
-    /// The row goes back to where this change took it from: a rename's only to the name it had, in the folder it is in now.
-    fn put_back_conn(&self, conn: &Connection) -> Result<()> {
-        let (path, parent_id) = if self.name_only && self.parent_id != self.vacated_parent_id {
-            (in_folder(folder_of(&self.path), path_leaf(&self.vacated_path)), self.parent_id.as_deref())
-        } else {
-            (self.vacated_path.clone(), self.vacated_parent_id.as_deref())
+    /// Where the item was before this change, as that folder is called now. A rename says nothing of the folder: it is the
+    /// one the item is in. `None`: the folder a move took it from has no row any more.
+    fn old_path_conn(&self, conn: &Connection) -> Result<Option<String>> {
+        if self.name_only {
+            return Ok(Some(held_name_in(&self.vacated_path, folder_of(&self.path))));
+        }
+        let Some(folder) = &self.vacated_parent_id else {
+            return Ok(Some(self.vacated_path.clone()));
         };
-        move_row_with_entry_conn(conn, &self.file_id, &self.path, &path, parent_id)?;
-        super::moved_places::forget_place_conn(conn, &self.file_id)
+        Ok(get_file_conn(&conn, folder)?.map(|folder| held_name_in(&self.vacated_path, &folder.path)))
+    }
+
+    /// The places its entry can be at after this change. None when the folder of a move has no row any more.
+    fn new_paths_conn(&self, conn: &Connection) -> Result<Vec<String>> {
+        if self.name_only {
+            // The folder can have another name, or the item another folder, since.
+            return Ok([&self.vacated_path, &self.path].map(|path| held_name_in(&self.name, folder_of(path))).into());
+        }
+        let folder = match &self.into {
+            Some(into) => get_file_conn(&conn, into)?.map(|folder| folder.path),
+            None => Some(String::new()),
+        };
+        Ok(folder.map(|folder| held_name_in(&self.name, &folder)).into_iter().collect())
+    }
+
+    /// This change is not in the queue any more: the row, when it is where the change put it, goes back to where it was.
+    /// So do edits made in the folder a move took it to. An entry that is still at the new place gets a line, and is
+    /// moved back. A row whose old folder is gone stays: nothing holds it, so the owner's list says where it is.
+    fn put_back_conn(&self, conn: &Connection, gone: &dyn Fn(&str) -> bool) -> Result<()> {
+        use super::moved_places::{FOLLOWS_PLACES, disk_path_conn, forget_place_conn, place_conn};
+        if !self.is_at_target() {
+            return Ok(());
+        }
+        let Some(path) = self.old_path_conn(conn)? else {
+            return Ok(());
+        };
+        let parent_id = if self.name_only { &self.parent_id } else { &self.vacated_parent_id };
+        let entry_stays = FOLLOWS_PLACES && !gone(&disk_path_conn(conn, &self.file_id, &self.path)?);
+        let has_line = place_conn(conn, &self.file_id)?.is_some();
+        move_row_with_entry_conn(conn, &self.file_id, &self.path, &path, parent_id.as_deref())?;
+        if !entry_stays {
+            forget_place_conn(conn, &self.file_id)?;
+        } else if !has_line {
+            let name = if self.parent_id.is_some() { path_leaf(&self.path) } else { self.path.trim_matches('/') };
+            entry_is_at_conn(conn, &self.file_id, self.parent_id.as_deref(), name, 0)?;
+        }
+        if self.is_dir {
+            vacated_paths_follow_conn(conn, &self.path, &path, "")?;
+        }
+        if !self.name_only {
+            conn.execute(
+                "UPDATE operation_queue SET parent_id = ?3
+                  WHERE file_id = ?1 AND parent_id IS ?2 AND kind IN ('upload_version', 'upload_file')
+                    AND COALESCE(CASE WHEN json_valid(metadata_json)
+                                      THEN json_extract(metadata_json, '$.operation') END, '') != 'create_file'",
+                params![self.file_id, self.into, parent_id],
+            )?;
+        }
+        let (kind, left) = if self.parent_id == *parent_id {
+            (FpChangeKind::Modified, None)
+        } else {
+            (FpChangeKind::Reparented, self.parent_id.clone().or_else(|| Some(FP_LOG_TOP.to_string())))
+        };
+        record_file_change_conn(&conn, &self.file_id, kind, left)
     }
 }
 
 /// The rename or move `op_id` of a file was a step of a save when the place it left has a file again, an ordinary one or a
 /// new item whose create is in the queue, and nothing is where it took the item: the program deleted that. It is not sent
 /// and leaves the queue, and the item is at its old place again, where the new bytes are. `false`: it was none.
+///
+/// A later rename that went on from there starts at the old place then, and is looked at in its turn.
 fn take_back_a_save_rename_conn(
     tx: &Connection,
     op_id: &str,
@@ -368,62 +440,75 @@ fn take_back_a_save_rename_conn(
     if !cfg!(any(target_os = "windows", test)) {
         return Ok(false);
     }
-    let Some(rename) = WaitingRename::read_conn(tx, op_id)? else {
+    let Some(rename) = WaitingRename::read_conn(tx, op_id)?.filter(|rename| !rename.is_dir && !rename.has_line) else {
         return Ok(false);
     };
-    let Some(row) = get_file_conn(tx, &rename.file_id)?.filter(|row| !row.is_dir()) else {
-        return Ok(false);
-    };
-    let on_disk = |path: &str| super::moved_places::disk_path_conn(tx, &row.file_id, path);
-    let old_place_taken = ordinary(&on_disk(&rename.vacated_path)?)
-        || super::new_in_share::new_item_is_at_conn(tx, &rename.vacated_path, &row.file_id)?;
-    if !old_place_taken {
+    let on_disk = |path: &str| super::moved_places::disk_path_conn(tx, &rename.file_id, path);
+    let mut old_place_taken = false;
+    for place in rename.old_path_conn(tx)?.iter().chain([&rename.vacated_path]) {
+        old_place_taken = old_place_taken
+            || ordinary(&on_disk(place)?)
+            || super::new_in_share::new_item_is_at_conn(tx, place, &rename.file_id)?;
+    }
+    let new_places = rename.new_paths_conn(tx)?;
+    if !old_place_taken || new_places.is_empty() {
         return Ok(false);
     }
-    let target = if rename.is_at_target() {
-        row.path.clone()
-    } else if rename.name_only {
-        in_folder(folder_of(&rename.vacated_path), &rename.name)
-    } else {
-        let folder = match &rename.into {
-            Some(into) => match get_file_conn(tx, into)? {
-                Some(folder) => folder.path,
-                None => return Ok(false),
-            },
-            None => String::new(),
-        };
-        in_folder(&folder, &rename.name)
-    };
-    if !gone(&on_disk(&target)?) {
-        return Ok(false);
+    for place in &new_places {
+        if !gone(&on_disk(place)?) {
+            return Ok(false);
+        }
+    }
+    let goes_on: Option<String> = tx
+        .prepare_cached(
+            "SELECT later.op_id FROM operation_queue AS this JOIN operation_queue AS later ON later.file_id = this.file_id
+              WHERE this.op_id = ?1 AND later.rowid > this.rowid AND later.kind IN ('rename_file', 'move_file')
+                AND later.claim_id IS NULL
+                AND CASE WHEN json_valid(later.metadata_json)
+                         THEN json_extract(later.metadata_json, '$.local_rename') = 1
+                              AND TRIM(json_extract(later.metadata_json, '$.vacated_path'), '/') IN (?2, ?3) END
+              ORDER BY later.rowid LIMIT 1",
+        )?
+        .query_row(
+            params![op_id, new_places[0].trim_matches('/'), new_places[new_places.len() - 1].trim_matches('/')],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(later) = goes_on {
+        // The later one does not say that the item is in another folder than before.
+        if !rename.name_only {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE operation_queue
+                SET metadata_json = json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3)
+              WHERE op_id = ?1",
+            params![later, rename.vacated_path, rename.vacated_parent_id],
+        )?;
     }
     tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
-    if rename.is_at_target() {
-        rename.put_back_conn(tx)?;
-        record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
-    }
+    rename.put_back_conn(tx, gone)?;
     tracing::info!(op_id = %op_id, "engine start: a refused rename of a shared item was a step of a save; it is not sent");
     Ok(true)
 }
 
-/// The delete of `file_id` is not sent, so its renames and moves that rest are not either: they leave the queue, and the
-/// item is where the first of them took it from.
-fn take_back_resting_renames_conn(tx: &Connection, file_id: &str) -> Result<()> {
+/// The delete of `file_id` is not sent, so its renames and moves that rest, whatever for, are not either: they leave the
+/// queue, and the item is where the first of them took it from.
+fn take_back_resting_renames_conn(tx: &Connection, file_id: &str, gone: &dyn Fn(&str) -> bool) -> Result<()> {
     let resting: Vec<String> = tx
-        .prepare_cached(&format!(
+        .prepare_cached(
             "SELECT op_id FROM operation_queue
               WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file') AND claim_id IS NULL
-                AND (paused_reason IN {REFUSAL_PAUSES_SQL} OR (paused_reason IS NULL AND attempts >= max_attempts))
-              ORDER BY created_at DESC, rowid DESC"
-        ))?
+                AND (paused_reason IS NOT NULL OR attempts >= max_attempts)
+              ORDER BY created_at DESC, rowid DESC",
+        )?
         .query_map(params![file_id], |row| row.get(0))?
         .collect::<Result<_>>()?;
     for op_id in resting {
+        // Read one by one: the row went back a step each time.
         if let Some(rename) = WaitingRename::read_conn(tx, &op_id)? {
             tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
-            if rename.is_at_target() {
-                rename.put_back_conn(tx)?;
-            }
+            rename.put_back_conn(tx, gone)?;
         }
     }
     Ok(())
@@ -446,7 +531,7 @@ fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&
     for (op_id, file_id, before) in &resting {
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         if let Some(file_id) = file_id {
-            take_back_resting_renames_conn(tx, file_id)?;
+            take_back_resting_renames_conn(tx, file_id, gone)?;
             shared_item_is_back_conn(tx, file_id, before, gone)?;
         }
     }
@@ -500,6 +585,10 @@ fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: 
              WHERE file_id = ?1",
             params![id],
         )?;
+        // What was in a folder has its own: they rested in the Trash with it.
+        if id != file_id {
+            take_back_resting_renames_conn(tx, id, gone)?;
+        }
         // Moved to the Trash again it is a new trash.
         tx.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![id])?;
         record_file_change_conn(&tx, id, FpChangeKind::Modified, None)?;
@@ -509,7 +598,8 @@ fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: 
 
 /// Whether the rename or move `op_id` is still what the item needs. A name has no version to compare, so its place is
 /// asked: the item is where this change put it, where it was before (an older version put it back, or never moved it), or
-/// where a later change in the queue put it. Anywhere else it was renamed or moved by somebody since: that stands.
+/// where a later change in the queue put it. Anywhere else it was renamed or moved by somebody since: that stands. So it
+/// does when only its entry stayed where it was (`vacated_line`).
 fn new_place_still_stands_conn(conn: &Connection, op_id: &str) -> Result<bool> {
     // A rename says nothing of the folder: the item may have been moved since.
     let at_target = |op: &str| {
@@ -523,6 +613,8 @@ fn new_place_still_stands_conn(conn: &Connection, op_id: &str) -> Result<bool> {
             "SELECT EXISTS(
                  SELECT 1 FROM operation_queue AS op JOIN files AS f ON f.file_id = op.file_id
                   WHERE op.op_id = ?1
+                    AND CASE WHEN json_valid(op.metadata_json)
+                             THEN json_type(op.metadata_json, '$.vacated_line') IS 'object' ELSE 0 END = 0
                     AND ({here}
                          OR COALESCE(TRIM(CASE WHEN json_valid(op.metadata_json)
                                                THEN json_extract(op.metadata_json, '$.vacated_path') END, '/'),

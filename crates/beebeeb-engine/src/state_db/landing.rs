@@ -896,16 +896,7 @@ impl StateDb {
             }
             super::new_in_share::new_item_follows_its_row_conn(&tx, file_id, op.created_at)?;
             if row.is_dir() {
-                tx.execute(
-                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
-                         ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
-                     WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
-                       AND CASE WHEN json_valid(metadata_json)
-                                THEN json_extract(metadata_json, '$.local_rename') = 1
-                                     AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
-                                         = ?1 || '/' END",
-                    params![row.path.trim_matches('/'), new_path.trim_matches('/'), op.op_id],
-                )?;
+                vacated_paths_follow_conn(&tx, &row.path, new_path, &op.op_id)?;
                 let is_at = super::moved_places::disk_path_conn(&tx, file_id, new_path)?;
                 super::moved_places::move_whole_paths_conn(&tx, &was_at, &is_at)?;
                 // The lines waiting renames would write again, when they hold a whole path.

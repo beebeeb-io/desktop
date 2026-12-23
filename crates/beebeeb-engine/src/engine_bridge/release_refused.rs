@@ -1,8 +1,8 @@
 //! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
 //! what the person wanted then may not be what they want now, so those stay listed under "Not sent". A refused rename or
-//! move of an item somebody else shared is, and a delete of one is taken back
-//! ([`EngineBridge::release_refused_shared_changes`]).
+//! move of an item somebody else shared is, unless it was a step of a save, and a delete of one is taken back, with
+//! the renames that rest with it ([`EngineBridge::release_refused_shared_changes`]).
 //!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
@@ -87,11 +87,12 @@ impl EngineBridge {
     pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
         let gone = |rel: &str| cfg!(any(target_os = "windows", test)) && nothing_is_at(sync_root, rel);
+        // One that cannot be read now (a program has it open) counts as one too: a rename is sent only when it is sure.
         let ordinary = |rel: &str| {
             cfg!(any(target_os = "windows", test))
                 && crate::stored_path::path_under(sync_root, rel).is_some_and(|place| {
                     std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_file())
-                        && entry_identity_at(&place) == EntryIdentity::NotPlaceholder
+                        && matches!(entry_identity_at(&place), EntryIdentity::NotPlaceholder | EntryIdentity::Unreadable)
                 })
         };
         let mut done: Option<RefusedShared> = None;
