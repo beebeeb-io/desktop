@@ -132,6 +132,8 @@ mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
 use upload_v2::SharedMaterial;
+// A new file or folder in a folder somebody else shared with this account.
+mod shared_create;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
 pub(crate) mod backup_upload;

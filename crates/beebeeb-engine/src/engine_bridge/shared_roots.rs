@@ -322,10 +322,10 @@ impl EngineBridge {
             // online only. A row put back to that on every refresh hid a file that is on this PC from the scan.
             // Read and written in one transaction: a landing or a delete in between is never written over.
             let row_and_contract = self.db.write_batch(usize::MAX)?;
-            let (status, content_hash) = self
-                .db
-                .get_file(&root.file_id)?
-                .map_or((FileStatus::CloudOnly, None), |row| (row.status, row.content_hash));
+            let before = self.db.get_file(&root.file_id)?;
+            let (status, content_hash) = before
+                .as_ref()
+                .map_or((FileStatus::CloudOnly, None), |row| (row.status.clone(), row.content_hash.clone()));
             // Spec §7.2 (final review): the row and its contract in one transaction, so no
             // listing sees a new shared root in the person's own namespace.
             let root_path = self.db.upsert_shared_file_row(
@@ -354,6 +354,7 @@ impl EngineBridge {
                     contract.last_sync_at = now;
                 },
             )?;
+            new_items_follow_a_shared_folder(&self.db, before.as_ref(), &root_path)?;
             row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material

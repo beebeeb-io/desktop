@@ -625,20 +625,27 @@ impl EngineBridge {
                     outcome.retried_op_ids.push(op.op_id);
                 }
                 // The item's key is not here yet: nothing was changed, and the change is asked again without using up its
-                // attempts.
+                // attempts. For a new item in somebody else's folder a try is none: it rests, however many there are.
                 Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
-                    let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
+                    let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
+                        (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
+                    } else {
+                        let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
+                        (attempts, retry_delay_seconds(attempts))
+                    };
                     if !self.db.record_attempt_claimed(
                         &op.op_id,
                         &claimed.claim_id,
                         attempts,
-                        now.saturating_add(retry_delay_seconds(attempts)),
+                        now.saturating_add(wait),
                         Some(crate::state_db::WAITS_FOR_ITEM_KEY),
                     )? {
                         log_queue_state_moved(&op.op_id, "attempt");
                         continue;
                     }
-                    tracing::info!(op_id = %op.op_id, "a queued change waits for the key of its item");
+                    if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
+                        tracing::info!(op_id = %op.op_id, "a queued change waits for the key of its item");
+                    }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
@@ -979,6 +986,8 @@ impl EngineBridge {
         if self.db.get_file(file_id)?.is_some_and(|row| row.remote_updated_at > 0) {
             return Ok(true);
         }
+        // Nothing of a new item in somebody else's folder is sent, nor asked.
+        self.wait_for_new_in_share(op)?;
         if op.attempts == 0 {
             return Ok(false);
         }
@@ -1135,6 +1144,13 @@ impl EngineBridge {
                 } else {
                     crate::api_client::SealedFor::ThisAccount
                 };
+                // A new item that is not sent has its place: its owner would be left with neither of the two.
+                if whose == crate::api_client::SealedFor::ItsOwner
+                    && let Some(entry) = &activity_entry
+                    && self.db.new_item_waits_at(&entry.path, file_id)?
+                {
+                    return Err(upload_v2::item_key_not_here());
+                }
                 self.api.trash_file(file_id, whose).await?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;

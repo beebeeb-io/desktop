@@ -33,6 +33,11 @@ impl EngineBridge {
         // An item from a share: its key first, so a change that cannot be sealed yet leaves its row as it is.
         let is_create = operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata));
         let shared = if is_create {
+            // Nothing of a new item in somebody else's folder is sent: it waits with its bytes, listed as not sent. One
+            // the server has completely is only written down here.
+            if self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none()) {
+                self.wait_for_new_in_share(op)?;
+            }
             None
         } else {
             self.shared_material_of(op, local_file_id).await?

@@ -1,0 +1,205 @@
+//! New files and folders in a folder somebody else shared with this account: where one is, by the rows of the folders above
+//! it, and the change of its queued create when the person moves it.
+//!
+//! Such an item is not sent (`engine_bridge/shared_create.rs`); its create waits with [`WAITS_FOR_ITEM_KEY`]. Moved into a
+//! folder of the account's own it is a new own item: its create goes there, under the id it has.
+
+use super::*;
+
+/// More folders above one another than an account can have: a walk up the rows always ends.
+const MOST_FOLDERS_UP: usize = 256;
+
+/// Where a new item is, by the folders above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceOfNew {
+    OwnDrive,
+    /// A folder somebody else shared, or one in it: the nearest folder whose row says so.
+    Share(String),
+    /// One of the folders above it has no row here.
+    Unknown,
+}
+
+/// A folder made here reads as an own one until the share's list names it, so the folders above it are asked too. By the
+/// key of each row: as many reads as there are folders above it.
+fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> Result<PlaceOfNew> {
+    let mut stmt = conn.prepare_cached("SELECT namespace = 'shared_with_me', parent_id FROM files WHERE file_id = ?1")?;
+    let mut above = parent_id.map(str::to_string);
+    for _ in 0..MOST_FOLDERS_UP {
+        let Some(id) = above.filter(|id| !id.is_empty()) else {
+            return Ok(PlaceOfNew::OwnDrive);
+        };
+        let row: Option<(bool, Option<String>)> =
+            stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        match row {
+            Some((true, _)) => return Ok(PlaceOfNew::Share(id)),
+            Some((false, parent_id)) => above = parent_id,
+            None => return Ok(PlaceOfNew::Unknown),
+        }
+    }
+    Ok(PlaceOfNew::Unknown)
+}
+
+/// The queued create of a new item, as [`new_item_follows_its_row_conn`] reads it.
+struct QueuedCreate {
+    op_id: String,
+    parent_id: Option<String>,
+    metadata: serde_json::Value,
+    waits: bool,
+}
+
+/// The row of `file_id` was moved. When it is a new item whose create waits because of a shared folder, the create goes to
+/// the folder the row is in now and is due at once; an upload session opened for the old folder is not continued. The
+/// moves of it into a shared folder that wait too would be refused: what they say of the name stays, as a rename.
+/// `false`: it is no such item, or it is where its create says; nothing is written.
+pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
+    let create = conn
+        .prepare_cached(&format!(
+            "SELECT o.op_id, NULLIF(o.parent_id, ''), o.metadata_json, o.last_error IS '{WAITS_FOR_ITEM_KEY}'
+             FROM operation_queue o
+             WHERE o.file_id = ?1 AND {CREATE_OP_SQL} AND o.origin != 'backup'
+               AND NOT EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = o.op_id AND r.completed_version IS NOT NULL)
+             LIMIT 1"
+        ))?
+        .query_row(params![file_id], |row| {
+            Ok(QueuedCreate {
+                op_id: row.get(0)?,
+                parent_id: row.get(1)?,
+                metadata: row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_else(|| serde_json::json!({})),
+                waits: row.get(3)?,
+            })
+        })
+        .optional()?;
+    let Some(QueuedCreate { op_id, parent_id: queued_for, mut metadata, waits }) = create else {
+        return Ok(false);
+    };
+    let row: Option<(Option<String>, String, bool)> = conn
+        .prepare_cached(
+            "SELECT NULLIF(parent_id, ''), path, current_version > 0 OR remote_updated_at > 0 FROM files WHERE file_id = ?1",
+        )?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    // A row without a folder is at the top level only when its path says so too.
+    let Some((parent_id, _, false)) = row.filter(|(parent_id, path, _)| {
+        parent_id.is_some() || !path.trim_matches('/').contains('/')
+    }) else {
+        return Ok(false);
+    };
+    if parent_id == queued_for {
+        return Ok(false);
+    }
+    let from_a_share = match place_of_new_conn(conn, queued_for.as_deref())? {
+        PlaceOfNew::Share(_) => true,
+        PlaceOfNew::Unknown => ["shared_root_id", "share_id"].iter().any(|field| metadata[*field].is_string()),
+        PlaceOfNew::OwnDrive => false,
+    };
+    if !waits && !from_a_share {
+        return Ok(false);
+    }
+    const OF_THE_SHARE: [&str; 3] = ["shared_root_id", "share_id", "permission_bits"];
+    match place_of_new_conn(conn, parent_id.as_deref())? {
+        PlaceOfNew::OwnDrive => {
+            if let Some(metadata) = metadata.as_object_mut() {
+                OF_THE_SHARE.iter().for_each(|field| drop(metadata.remove(*field)));
+            }
+        }
+        PlaceOfNew::Share(folder) => {
+            if let Some(share) = get_file_contract_state_conn(conn, &folder)? {
+                metadata["shared_root_id"] = serde_json::json!(share.shared_root_id);
+                metadata["share_id"] = serde_json::json!(share.share_id);
+                metadata["permission_bits"] = serde_json::json!(share.permission_bits);
+            }
+        }
+        PlaceOfNew::Unknown => return Ok(false),
+    }
+    // Without its claim: an attempt that found it waiting a moment ago writes nothing over this.
+    conn.execute(
+        "UPDATE operation_queue
+            SET parent_id = ?2, metadata_json = ?3, attempts = 0, next_retry_at = ?4, last_error = NULL,
+                last_error_class = NULL, claim_id = NULL, claimed_at = NULL, updated_at = ?4,
+                paused_reason = NULLIF(paused_reason, 'permission')
+          WHERE op_id = ?1",
+        params![op_id, parent_id, metadata.to_string(), now],
+    )?;
+    conn.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;
+    conn.execute(
+        "UPDATE operation_queue SET parent_id = ?3
+          WHERE file_id = ?1 AND op_id != ?2 AND kind IN ('upload_version', 'upload_file')",
+        params![file_id, op_id, parent_id],
+    )?;
+    let moves: Vec<(String, Option<String>, bool)> = conn
+        .prepare_cached(
+            "SELECT op_id, parent_id, COALESCE(CASE WHEN json_valid(metadata_json)
+                                                    THEN json_extract(metadata_json, '$.name_encrypted') END, '') != ''
+               FROM operation_queue
+              WHERE file_id = ?1 AND kind = 'move_file' AND claim_id IS NULL
+              ORDER BY created_at, rowid",
+        )?
+        .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_>>()?;
+    // The last one says where the item is.
+    for (move_id, into, has_name) in moves.iter().take(moves.len().saturating_sub(1)) {
+        if !matches!(place_of_new_conn(conn, into.as_deref())?, PlaceOfNew::Share(_)) {
+            continue;
+        }
+        if *has_name {
+            conn.execute(
+                "UPDATE operation_queue SET kind = 'rename_file', parent_id = ?2 WHERE op_id = ?1",
+                params![move_id, parent_id],
+            )?;
+        } else {
+            conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![move_id])?;
+        }
+    }
+    tracing::info!(op_id = %op_id, "a new item that was not sent was moved; it is sent to the folder it is in now");
+    Ok(true)
+}
+
+impl StateDb {
+    pub fn place_of_new(&self, parent_id: Option<&str>) -> Result<PlaceOfNew> {
+        place_of_new_conn(&self.0.lock().expect("state_db mutex poisoned"), parent_id)
+    }
+
+    /// [`new_item_follows_its_row_conn`] for an item whose move was queued by an older version.
+    pub fn new_item_follows_its_row(&self, file_id: &str, now: i64) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let follows = new_item_follows_its_row_conn(&tx, file_id, now)?;
+        tx.commit()?;
+        Ok(follows)
+    }
+
+    /// The owner renamed or moved the shared folder `folder_id`, from the path `was` to `now_at`. What the share's list names
+    /// in it gets its path from that list; the new items in it that are not sent, and what is in those, get theirs here.
+    /// By the folder, never by the namespace (`+`): that would read the whole account.
+    pub fn new_items_follow_their_folder(&self, folder_id: &str, was: &str, now_at: &str) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE file_id IN (WITH RECURSIVE new_in(id) AS (
+                       SELECT file_id FROM files
+                        WHERE parent_id = ?1 AND +namespace = 'my_files' AND current_version <= 0 AND remote_updated_at <= 0
+                       UNION SELECT f.file_id FROM new_in CROSS JOIN files f ON f.parent_id = new_in.id)
+                   SELECT id FROM new_in)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![folder_id, was.trim_matches('/'), now_at.trim_matches('/')],
+        )
+    }
+
+    /// Whether another item at `path`, the place of `file_id`, is a new one that waits because of a shared folder.
+    pub fn new_item_waits_at(&self, path: &str, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM files f JOIN operation_queue o ON o.file_id = f.file_id
+                                WHERE f.path IN (?1, ?2) AND f.file_id != ?3 AND f.status != 'trashing'
+                                  AND {CREATE_OP_SQL} AND o.last_error = '{WAITS_FOR_ITEM_KEY}')"
+            ),
+            params![path, toggled_slash(path), file_id],
+            |row| row.get(0),
+        )
+    }
+}
