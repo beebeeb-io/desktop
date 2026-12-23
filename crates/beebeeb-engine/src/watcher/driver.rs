@@ -90,6 +90,41 @@ pub fn spawn(bridge: Arc<EngineBridge>, sync_root: PathBuf) -> Option<WatcherHan
     })
 }
 
+/// How long a deleted entry may still be seen at its place.
+#[cfg(target_os = "windows")]
+const LEAVES_WITHIN: Duration = Duration::from_millis(500);
+
+/// Windows tells of a downloaded file's move into the Recycle Bin a few milliseconds before the file has left its place.
+/// Looked at then, the item still has its entry, and its delete would count as none. So this waits until the entry is
+/// gone, or something else is there; no longer than [`LEAVES_WITHIN`], for an item that did get its entry back. Later
+/// events wait too: they keep their order.
+#[cfg(target_os = "windows")]
+pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
+    use crate::unknown_check::{EntryIdentity, entry_identity_at};
+    let (path, id) = match event {
+        NotifyEvent::Delete { path, file_id: Some(id), by_this_process: false } => (path, id),
+        NotifyEvent::Rename { source, target, file_id: Some(id), by_this_process: false }
+            if super::change_feed::in_recycle_bin(target) =>
+        {
+            (source, id)
+        }
+        _ => return,
+    };
+    let item = item_id_of(bridge.db(), id).ok();
+    let since = Instant::now();
+    while since.elapsed() < LEAVES_WITHIN {
+        let still_there = match entry_identity_at(path) {
+            EntryIdentity::Names(there) => item.is_some() && item_id_of(bridge.db(), &there).ok() == item,
+            EntryIdentity::Unreadable => true,
+            EntryIdentity::NotPlaceholder | EntryIdentity::Nameless => false,
+        };
+        if !still_there {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Drain NOTIFY events: debounce close-completions per path and dispatch
 /// deletes/renames immediately. Once a close-completion path has settled, run
 /// the shared classifier and (if it survives) enqueue an encrypted upload.
@@ -117,6 +152,10 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                #[cfg(target_os = "windows")]
+                if let Some(event) = &maybe_event {
+                    until_it_left(&bridge, event).await;
+                }
                 let maybe_event = match maybe_event {
                     Some(event) => match local_folders::as_delete(&bridge, &sync_root, event) {
                         Some(event) => Some(event),

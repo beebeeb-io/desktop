@@ -136,6 +136,14 @@ mod local_folders;
 pub(crate) use local_folders::{folder_gone_here, scan_runs};
 pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, in_a_folder_in_doubt, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
+/// What the driver does with a delete or a move into the Recycle Bin that Windows tells of.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) async fn take_delete_for_tests(bridge: &EngineBridge, sync_root: &std::path::Path, event: NotifyEvent) {
+    driver::until_it_left(bridge, &event).await;
+    if let Some(NotifyEvent::Delete { path, file_id, .. }) = local_folders::as_delete(bridge, sync_root, event) {
+        handle_delete_with(bridge, sync_root, &path, file_id.as_deref(), ProtectionCheck::Check).await;
+    }
+}
 
 mod renames;
 use renames::*;
