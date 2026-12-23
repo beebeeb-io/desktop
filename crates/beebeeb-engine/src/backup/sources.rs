@@ -3,8 +3,8 @@
 //! - a source that is the sync root or lies inside it is refused (`check_source`): those files are in the drive
 //!   already, and the drive's own `Backups` would back itself up;
 //! - a sync root inside a source is left out of the walk (`pass_excludes`, core's `walk_source` `exclude`);
-//! - so are the folders beside it that hold what another account had not sent (`kept_aside_folders`): they are not this
-//!   account's to upload.
+//! - so are the folders that hold what another account had not sent (`kept_aside_folders`): they are not this account's
+//!   to upload.
 //!
 //! Paths are compared component by component, without case on Windows and macOS, each as given and as resolved
 //! (links followed), the rule core's walk applies to its excludes.
@@ -118,16 +118,25 @@ pub fn pass_excludes(sync_root: &Path) -> Option<Vec<PathBuf>> {
     Some(excludes)
 }
 
-/// The folders beside the sync root that an account switch made for the previous account's files, for the `exclude` of a
-/// pass over `sources`. One that the person chose to back up itself, or a folder in it, is not left out.
-pub fn kept_aside_folders(sync_root: &Path, sources: &[&Path]) -> Vec<PathBuf> {
-    let Some(beside) = std::path::absolute(sync_root).ok().and_then(|root| root.parent().map(Path::to_path_buf)) else {
-        return Vec::new();
+/// The folders that an account switch made for the previous account's files, for the `exclude` of a pass over `sources`:
+/// beside the sync root, and directly in a source (the sync root may have been there before). One that the person chose to
+/// back up itself, or a folder in it, is not left out, nor is one of the account that `db` belongs to: those are its own
+/// files.
+pub fn kept_aside_folders(db: &crate::state_db::StateDb, sync_root: &Path, sources: &[&Path]) -> Vec<PathBuf> {
+    let own = db.owner().ok().flatten().and_then(|owner| owner.email);
+    let of_another = |name: &str| {
+        crate::sign_out::kept_names::whose_aside_folder(name)
+            .is_some_and(|whose| !own.as_deref().is_some_and(|own| crate::account_binding::same_email(own, whose)))
     };
-    let Ok(entries) = std::fs::read_dir(&beside) else { return Vec::new() };
-    entries
+    let beside = std::path::absolute(sync_root).ok().and_then(|root| root.parent().map(Path::to_path_buf));
+    let mut places: Vec<PathBuf> = sources.iter().filter_map(|source| std::path::absolute(source).ok()).collect();
+    places.extend(beside.filter(|beside| !places.contains(beside)));
+    places
+        .iter()
+        .filter_map(|place| std::fs::read_dir(place).ok())
         .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(crate::sign_out::kept_names::is_aside_folder_name))
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(of_another))
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|folder| !sources.iter().any(|source| check_source(source, folder).is_err()))

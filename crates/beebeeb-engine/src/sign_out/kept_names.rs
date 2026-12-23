@@ -55,16 +55,17 @@ pub fn event_folder_name(at: chrono::DateTime<chrono::Local>) -> String {
     at.format("%Y-%m-%d at %H.%M.%S").to_string()
 }
 
-/// Whether `name` is one an account switch gives the folder of [`ASIDE_FOLDER_START`], with ` (2)` after it when the
-/// name was taken.
-pub fn is_aside_folder_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(ASIDE_FOLDER_START).and_then(|rest| rest.strip_suffix(')')) else {
-        return false;
-    };
+/// Whose files the folder `name` holds, as its name says it, when an account switch made it ([`ASIDE_FOLDER_START`]), with
+/// ` (2)` after it when the name was taken. `None`: it is no such folder.
+pub fn whose_aside_folder(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(ASIDE_FOLDER_START)?.strip_suffix(')')?;
     let is_day = |text: &str| text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok();
-    let Some((before, last)) = rest.rsplit_once(" (") else { return false };
-    let first = before.strip_suffix(')').and_then(|first| first.rsplit_once(" ("));
-    is_day(last) || (last.parse::<u32>().is_ok() && first.is_some_and(|(_, day)| is_day(day)))
+    let (before, last) = rest.rsplit_once(" (")?;
+    if is_day(last) {
+        return Some(before);
+    }
+    let (whose, day) = before.strip_suffix(')')?.rsplit_once(" (")?;
+    (last.parse::<u32>().is_ok() && is_day(day)).then_some(whose)
 }
 
 /// `name` split before its extension. A name that starts with a dot and has no other dot has none.
