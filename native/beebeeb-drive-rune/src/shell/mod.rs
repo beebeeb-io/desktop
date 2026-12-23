@@ -315,6 +315,10 @@ pub fn run() {
     } else {
         None
     };
+    // Every system: what a run before this one kept of unsent changes, and nobody was told of, is told in this one.
+    if let Some((opened, _)) = &real_engine {
+        opened.engine.recall_lost_folder_word();
+    }
     // The first run (DW-0201 to DW-0208 are Windows' frames): whether this PC still has it to do is read here,
     // once, before the first window is chosen, so a start with a stored session opens on the right one.
     if cfg!(target_os = "windows")

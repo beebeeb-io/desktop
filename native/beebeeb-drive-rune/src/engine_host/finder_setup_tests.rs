@@ -104,6 +104,12 @@ fn every_trigger_call_is_wired_at_its_site() {
         shell.contains("cfg!(target_os = \"macos\")\n        && let Some((_, live)) = &real_engine"),
         "the call is for macOS and for the real engine only"
     );
+    assert!(
+        shell.contains(
+            "    if let Some((opened, _)) = &real_engine {\n        opened.engine.recall_lost_folder_word();\n    }\n"
+        ),
+        "what a run before this one kept is told at the start on every system, not on one of them"
+    );
     let own = include_str!("finder_setup.rs");
     for pin in [
         "Some(Edge::KeysArrived) => trigger(Trigger::KeysArrived)",
