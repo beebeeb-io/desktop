@@ -813,6 +813,8 @@ impl EngineBridge {
                                 now.saturating_add(super::retry_rule::wait_seconds(count, op.attempts, attempts));
                             let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
                                 "the server refused it (409): the folder is in the Trash".to_string()
+                            } else if self.trash_never_left(&op, &error) {
+                                crate::state_db::NO_CONNECTION.to_string()
                             } else {
                                 super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                             };
