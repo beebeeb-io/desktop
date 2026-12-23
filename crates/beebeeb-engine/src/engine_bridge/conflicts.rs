@@ -33,8 +33,23 @@ impl EngineBridge {
     pub async fn fetch_thumbnail_to_memory(&self, file_id: &str, variant: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         let _: uuid::Uuid = file_id.parse()?;
         let blob = self.api.download_thumbnail(file_id, variant).await?;
-        let key = self.file_key_for_download(file_id).await?;
-        Ok(Zeroizing::new(beebeeb_core::encrypt::decrypt_thumbnail(&key, &blob)?))
+        let error = match self.file_key_for_download(file_id).await {
+            Ok(key) => match beebeeb_core::encrypt::decrypt_thumbnail(&key, &blob) {
+                Ok(image) => return Ok(Zeroizing::new(image)),
+                Err(error) => error.into(),
+            },
+            Err(error) => land_error_to_anyhow(error),
+        };
+        // A shared item this account sealed with its own key: as its content is read (`file_keys_for_download`).
+        let readable = |contract: FileContractState| contract.is_shared() && contract.can_read();
+        if self.db.get_file_contract_state(file_id)?.is_some_and(readable)
+            && let Ok(meta) = self.api.get_file(file_id).await
+            && let Some(served) = meta["name_encrypted"].as_str()
+            && let Some((key, _)) = own_key_of_shared_name(self.api.master_key(), file_id, served)
+        {
+            return Ok(Zeroizing::new(beebeeb_core::encrypt::decrypt_thumbnail(&key, &blob)?));
+        }
+        Err(error)
     }
 
     /// Apply a "Keep Mine" resolution: stage the current local bytes and upload

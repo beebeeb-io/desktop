@@ -86,7 +86,7 @@ impl EngineBridge {
         let recorded =
             crate::cf_range::recorded_identity(self.db.range_identity(file_id).map_err(|e| failed(e.into()))?.as_ref());
         let (file_key, name_key) = self
-            .file_keys_for_download(file_id)
+            .file_keys_for_download(file_id, &meta)
             .await
             .map_err(|e| failed(e.into()))?;
         let record = recorded_content_format(&name_key, &meta).map_err(|e| failed(e.into()))?;

@@ -66,19 +66,56 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
     }
 }
 
+/// This account's own key for the shared item `id` with what `served`, its name, says, when that opens under it: an
+/// older version sealed what this account put or saved in a share so. For reading only: a change is sealed with the
+/// share's key.
+pub(super) fn own_key_of_shared_name(
+    master: &[u8; 32],
+    id: &str,
+    served: &str,
+) -> Option<(beebeeb_core::kdf::FileKey, beebeeb_core::encrypt::NameMetadata)> {
+    let (key, ..) = own_derived_material(master, id).ok()?;
+    let opened = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).ok()?;
+    Some((key, opened))
+}
+
+/// The key that opens `served`, the name Beebeeb gives the shared item `id`, and so its content: the one of the share,
+/// or this account's own ([`own_key_of_shared_name`]). `None`: neither does.
+/// `listed`: the share has a key for this file. An own name that names no version is then not taken: the file may only
+/// have been renamed here, and its content is under the share's key.
+pub(super) fn key_of_served_shared_name(
+    master: &[u8; 32],
+    id: &str,
+    from_share: Option<beebeeb_core::kdf::FileKey>,
+    listed: bool,
+    served: Option<&str>,
+) -> Option<beebeeb_core::kdf::FileKey> {
+    let served = served?;
+    if let Some(key) = from_share
+        && beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_ok()
+    {
+        return Some(key);
+    }
+    let (key, opened) = own_key_of_shared_name(master, id, served)?;
+    (opened.version.is_some() || !listed).then_some(key)
+}
+
 impl EngineBridge {
+    /// The key that opens `served`, the name of the file `root`, shared on its own.
+    fn key_of_shared_file(&self, root: &SharedRootMapping, served: Option<&str>) -> Option<beebeeb_core::kdf::FileKey> {
+        let from_share = root
+            .sender_public_key
+            .as_deref()
+            .zip(root.encrypted_file_key.as_deref())
+            .and_then(|(sender, wrapped)| {
+                unwrap_direct_shared_file_key(self.api.master_key(), sender, &root.file_id, wrapped).ok()
+            });
+        key_of_served_shared_name(self.api.master_key(), &root.file_id, from_share, true, served)
+    }
+
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
-        let sender_public_key = root.sender_public_key.as_deref()?;
-        let encrypted_file_key = root.encrypted_file_key.as_deref()?;
-        let name_encrypted = root.file_name_encrypted.as_deref()?;
-        let file_key = unwrap_direct_shared_file_key(
-            self.api.master_key(),
-            sender_public_key,
-            &root.file_id,
-            encrypted_file_key,
-        )
-        .ok()?;
-        decrypt_shared_name_with_key(&file_key, name_encrypted)
+        let served = root.file_name_encrypted.as_deref();
+        decrypt_shared_name_with_key(&self.key_of_shared_file(root, served)?, served?)
     }
 
     /// For the tests of another crate: whether [`Self::shared_folder_material`] opens the folder. That function stays
@@ -251,21 +288,26 @@ impl EngineBridge {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
                     continue;
                 };
-                let child_file_key = key_map.get(&child_id).and_then(|encrypted| {
+                let is_folder = item_kind_from_metadata(&child) == ItemKind::Folder;
+                let encrypted = key_map.get(&child_id);
+                let from_share = encrypted.and_then(|encrypted| {
                     self.shared_folder_child_key(
                         folder_key,
                         &root.file_id,
                         &child_id,
-                        if item_kind_from_metadata(&child) == ItemKind::Folder {
-                            2
-                        } else {
-                            1
-                        },
+                        if is_folder { 2 } else { 1 },
                         encrypted,
                         KeyCustody::from_folder_keys(folder_keys_response),
                     )
                     .ok()
                 });
+                let child_file_key = key_of_served_shared_name(
+                    self.api.master_key(),
+                    &child_id,
+                    from_share,
+                    encrypted.is_some() && !is_folder,
+                    child["name_encrypted"].as_str(),
+                );
                 let Some(entry) = apply_shared_metadata_file_row(
                     &self.db,
                     &child,
@@ -405,9 +447,13 @@ impl EngineBridge {
 
     /// A file shared on its own is brought to the version Beebeeb names, so an older copy on this PC is fetched again
     /// and the app's editor knows what a save is based on. Best effort: after a request that failed the others wait for
-    /// the next refresh, and that one for [`VERSION_ASKED_EVERY`].
+    /// the next refresh, and that one for [`VERSION_ASKED_EVERY`]. A version whose name does not open is not taken, as
+    /// for a file inside a shared folder: the copy here stays.
     async fn ask_shared_file_versions(&self, roots: &[SharedRootMapping]) {
         for file_id in versions_to_ask(roots) {
+            let Some(root) = roots.iter().find(|root| root.file_id == file_id) else {
+                continue;
+            };
             VERSION_ASKED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -415,6 +461,14 @@ impl EngineBridge {
             let Ok(file) = self.api.get_file(&file_id).await else {
                 return;
             };
+            let opens = self.key_of_shared_file(root, file["name_encrypted"].as_str()).is_some();
+            if let Err(error) = self.db.set_name_unreadable(&file_id, !opens) {
+                tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
+                continue;
+            }
+            if !opens {
+                continue;
+            }
             let served = &file["download_version"];
             let Some(version) = served["version_number"].as_i64().filter(|version| *version > 0) else {
                 continue;
@@ -466,6 +520,13 @@ impl EngineBridge {
             {
                 display_name = name;
             }
+            // The same for a file whose name does not open: it is marked, and keeps its name, size and times below.
+            let unreadable = !root.is_folder
+                && !root.claimed
+                && self.key_of_shared_file(root, root.file_name_encrypted.as_deref()).is_none();
+            if unreadable && let Some(name) = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf) {
+                display_name = name;
+            }
             let root_path = format!("Shared with me/{display_name}");
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
@@ -483,6 +544,10 @@ impl EngineBridge {
             let (status, content_hash) = before
                 .as_ref()
                 .map_or((FileStatus::CloudOnly, None), |row| (row.status.clone(), row.content_hash.clone()));
+            let (size_bytes, modified_at, remote_updated_at) = before.as_ref().filter(|_| unreadable).map_or(
+                (root.size_bytes, root.approved_at.unwrap_or(now), root.approved_at.unwrap_or(0)),
+                |row| (row.size_bytes, row.modified_at, row.remote_updated_at),
+            );
             // Spec §7.2 (final review): the row and its contract in one transaction, so no
             // listing sees a new shared root in the person's own namespace.
             let root_path = self.db.upsert_shared_file_row(
@@ -490,10 +555,10 @@ impl EngineBridge {
                     file_id: root.file_id.clone(),
                     path: root_path,
                     status,
-                    size_bytes: root.size_bytes,
-                    modified_at: root.approved_at.unwrap_or(now),
+                    size_bytes,
+                    modified_at,
                     content_hash,
-                    remote_updated_at: root.approved_at.unwrap_or(0),
+                    remote_updated_at,
                     // upsert_file does not persist these; the contract update sets the
                     // authoritative parent_id/item_kind.
                     parent_id: None,
@@ -511,6 +576,9 @@ impl EngineBridge {
                     contract.last_sync_at = now;
                 },
             )?;
+            if !root.is_folder && !root.claimed {
+                record_name_readability(&self.db, &root.file_id, unreadable, false, &root_path)?;
+            }
             new_items_follow_a_shared_folder(&self.db, before.as_ref(), &root_path)?;
             row_and_contract.finish()?;
 

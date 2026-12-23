@@ -32,6 +32,19 @@ impl StateDb {
         Ok(flag.flatten().is_some_and(|flag| flag != 0))
     }
 
+    /// Whether the version Beebeeb holds of `file_id` cannot be opened with the keys here: its name could not be read,
+    /// or its key record is blocked. The bytes on this PC then stay.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn served_version_unreadable(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND COALESCE(name_unreadable, 0) <> 0)
+                 OR EXISTS(SELECT 1 FROM owned_key_records WHERE file_id = ?1
+                    AND CASE WHEN json_valid(record) THEN json_extract(record, '$.blocked_fingerprint') END IS NOT NULL)",
+        )?
+        .query_row(params![file_id], |r| r.get(0))
+    }
+
     /// The ids of the rows with the mark, in one read (a folder's listing asks once, not once per row).
     pub fn unreadable_name_ids(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -39,7 +52,8 @@ impl StateDb {
         stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
     }
 
-    /// How many rows carry the mark.
+    /// How many rows carry the mark, without the ones shared with this account: the server's list, which is asked for
+    /// again because of them, does not name those. Each refresh of the shares reads them again.
     pub fn unreadable_name_count(&self) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Self::unreadable_name_count_conn(&conn)
@@ -47,7 +61,7 @@ impl StateDb {
 
     fn unreadable_name_count_conn(conn: &Connection) -> Result<usize> {
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE COALESCE(name_unreadable, 0) <> 0",
+            "SELECT COUNT(*) FROM files WHERE COALESCE(name_unreadable, 0) <> 0 AND namespace <> 'shared_with_me'",
             [],
             |r| r.get(0),
         )?;
