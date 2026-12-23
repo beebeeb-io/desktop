@@ -1079,7 +1079,8 @@ impl EngineBridge {
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
                 let shared = self.shared_material_of(op, file_id).await?;
-                if op.kind == OperationKind::MoveFile {
+                // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
+                if op.kind == OperationKind::MoveFile && shared.is_none() {
                     self.adopt_foreign_subtree(
                         file_id,
                         metadata["vacated_parent_id"].as_str(),

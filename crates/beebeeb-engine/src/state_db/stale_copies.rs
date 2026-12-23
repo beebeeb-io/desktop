@@ -10,7 +10,8 @@ use super::*;
 
 /// The rule, on a `files` row: wholly ours to refresh. `local`, a file, agreed content recorded at a known version that
 /// is behind the current one, nothing queued for the file (an upload, a hydrate this pass queued earlier, a rename), no
-/// held edit, a name that opens with the keys here (the content of one that does not cannot be fetched), and no save of
+/// held edit, a name that opens with the keys here (the content of one that does not cannot be fetched; an
+/// item of a share is read with the share's key, so a key record says nothing of it), and no save of
 /// this PC's own in its place (drive-complete win-04: those bytes are not the agreed content; their own pass puts the
 /// place back, `place_writes`).
 const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
@@ -19,8 +20,8 @@ const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
      AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
      AND NOT EXISTS (SELECT 1 FROM place_writes p WHERE p.file_id = files.file_id)
      AND COALESCE(name_unreadable, 0) = 0
-     AND NOT EXISTS (SELECT 1 FROM owned_key_records k WHERE k.file_id = files.file_id
-         AND CASE WHEN json_valid(k.record) THEN json_extract(k.record, '$.blocked_fingerprint') END IS NOT NULL)";
+     AND (namespace = 'shared_with_me' OR NOT EXISTS (SELECT 1 FROM owned_key_records k WHERE k.file_id = files.file_id
+         AND CASE WHEN json_valid(k.record) THEN json_extract(k.record, '$.blocked_fingerprint') END IS NOT NULL))";
 
 /// One copy behind its current version, as the rule read it: the caller re-checks the bytes against `local_hash`
 /// and acts only while the row still reads the same (`base`, `local_hash`).

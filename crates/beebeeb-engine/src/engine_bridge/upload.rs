@@ -796,7 +796,9 @@ impl EngineBridge {
             // a follow-on save or a rehome carries the source it copied
             // (state_db::landing, state_db::conn).
             let parent_change = upload_parent_change(op, metadata);
-            if metadata["parent_changed"].as_bool() == Some(true)
+            // An item of somebody else's share is never adopted.
+            if shared.is_none()
+                && metadata["parent_changed"].as_bool() == Some(true)
                 && let Some(from_parent) = metadata["vacated_parent_id"].as_str()
             {
                 // P1-2: the row is already at the destination here, so the DB

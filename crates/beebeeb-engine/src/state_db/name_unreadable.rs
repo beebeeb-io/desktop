@@ -33,13 +33,15 @@ impl StateDb {
     }
 
     /// Whether the version Beebeeb holds of `file_id` cannot be opened with the keys here: its name could not be read,
-    /// or its key record is blocked. The bytes on this PC then stay.
+    /// or its key record is blocked (an item of a share is read with the share's key, never with a record). The bytes
+    /// on this PC then stay.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn served_version_unreadable(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND COALESCE(name_unreadable, 0) <> 0)
                  OR EXISTS(SELECT 1 FROM owned_key_records WHERE file_id = ?1
+                    AND NOT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND namespace = 'shared_with_me')
                     AND CASE WHEN json_valid(record) THEN json_extract(record, '$.blocked_fingerprint') END IS NOT NULL)",
         )?
         .query_row(params![file_id], |r| r.get(0))
