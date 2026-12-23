@@ -68,13 +68,12 @@ impl EngineBridge {
         let Some(file_id) = op.file_id.as_deref().filter(|id| is_shared_item(&self.db, id).unwrap_or(false)) else {
             return Ok(());
         };
-        let mut new_bytes = false;
+        let (mut new_item, mut new_bytes) = (false, false);
         for place in self.db.places_a_rename_left(&op.op_id)? {
-            new_bytes = new_bytes
-                || self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, file_id)?
-                || self.new_bytes_are_at(sync_root, &place, file_id)?;
+            new_item = new_item || self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, file_id)?;
+            new_bytes = new_bytes || self.new_bytes_are_at(sync_root, &place, file_id)?;
         }
-        if !new_bytes {
+        if !new_item && !new_bytes {
             return Ok(());
         }
         let gone = |rel: &str| super::release_refused::nothing_is_at(sync_root, rel);
@@ -82,14 +81,23 @@ impl EngineBridge {
             return Err(anyhow::Error::new(StepOfASave).into());
         }
         // A delete that waited behind it was the end of the save.
-        self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))?;
-        self.db.placeholder_came_along(file_id)?;
+        if new_item {
+            // The bytes at the old place are that item's, and this one has no entry: it is online only, and gets one once
+            // the place is free.
+            self.db.undo_unsent_trash(file_id, &HashSet::new())?;
+            self.db.set_status_if(file_id, FileStatus::Local, FileStatus::CloudOnly)?;
+            self.db.placeholder_is_gone(file_id)?;
+            self.db.forget_moved_place(file_id)?;
+        } else {
+            self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))?;
+            self.db.placeholder_came_along(file_id)?;
+        }
         crate::state_db::note_places_freed();
         Err(anyhow::Error::new(QueueStateMoved).into())
     }
 
     /// Whether an ordinary file is at `place` in the sync folder, and no item the server has, other than `file_id`, is
-    /// there. One that cannot be read now may be that.
+    /// there. One that cannot be read now may be that, also when the whole sync folder is not there.
     fn new_bytes_are_at(&self, sync_root: &Path, place: &str, file_id: &str) -> Result<bool, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder.
         if !cfg!(any(target_os = "windows", test)) {
@@ -104,7 +112,7 @@ impl EngineBridge {
                 EntryIdentity::Unreadable => true,
                 EntryIdentity::Names(_) | EntryIdentity::Nameless => false,
             },
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound || !sync_root.is_dir(),
         };
         if !new_bytes {
             return Ok(false);

@@ -1114,6 +1114,15 @@ impl EngineBridge {
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
                 let shared = self.shared_material_of(op, file_id).await?;
+                // A rename that is taken back in case it had reached the server (`take_back_a_save_rename`): it did not,
+                // or somebody renamed the item since, and that name stands.
+                let name_stands = shared.as_ref().is_some_and(|item| {
+                    metadata["takes_back"].as_str().is_some_and(|taken_back| !item.is_called(taken_back))
+                });
+                if name_stands && op.kind == OperationKind::RenameFile {
+                    tracing::info!(op_id = %op.op_id, "a rename that was taken back is not at the server; nothing is sent");
+                    return Ok(OpDone::Remove { release: None });
+                }
                 if op.kind == OperationKind::MoveFile {
                     self.adopt_foreign_subtree(
                         file_id,
@@ -1126,7 +1135,7 @@ impl EngineBridge {
                 // on the record the server holds now, which another device may have moved.
                 let name = match (&shared, metadata["name_encrypted"].as_str()) {
                     // A move that keeps the name sends none: the item may have a newer one by now.
-                    (Some(_), _) if metadata["name_changed"].as_bool() == Some(false) => None,
+                    (Some(_), _) if name_stands || metadata["name_changed"].as_bool() == Some(false) => None,
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;

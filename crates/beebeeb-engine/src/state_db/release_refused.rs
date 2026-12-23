@@ -252,7 +252,7 @@ impl StateDb {
                     if has_resting_trash_conn(&tx, op_id)? {
                         continue;
                     }
-                    if take_back_a_save_rename_conn(&tx, op_id, gone, ordinary, None)? {
+                    if take_back_a_save_rename_conn(&tx, op_id, gone, Some(ordinary), None)? {
                         put_back = true;
                         continue;
                     }
@@ -302,17 +302,7 @@ impl StateDb {
             let Some(rename) = WaitingRename::read_conn(&conn, op_id)?.filter(|rename| !rename.is_dir) else {
                 return Ok(Vec::new());
             };
-            let line: Option<(Option<String>, String)> = if rename.has_line {
-                conn.query_row(
-                    "SELECT json_extract(metadata_json, '$.vacated_line.parent_id'),
-                            json_extract(metadata_json, '$.vacated_line.name') FROM operation_queue WHERE op_id = ?1",
-                    params![op_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-            } else {
-                None
-            };
+            let line = rename.line_conn(&conn, op_id)?;
             let mut places = vec![rename.vacated_path.clone()];
             places.extend(rename.old_path_conn(&conn)?.filter(|old| *old != rename.vacated_path));
             let own = super::moved_places::disk_path_conn(&conn, &rename.file_id, &rename.path)?;
@@ -332,7 +322,8 @@ impl StateDb {
 
     /// The rename or move `op_id` of a shared file, about to be sent, was a step of a save when nothing is where it took
     /// the file: the caller saw new bytes at a place of [`Self::places_a_rename_left`]. The item is at its old place again
-    /// ([`take_back_a_save_rename_conn`]). `tried`: an earlier try may have reached the server. `false`: nothing is written.
+    /// ([`take_back_a_save_rename_conn`]), with the line its entry had. `tried`: an earlier try may have reached the server.
+    /// `false`: nothing is written.
     pub fn take_back_a_save_rename(
         &self,
         op_id: &str,
@@ -342,7 +333,7 @@ impl StateDb {
     ) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let taken_back = take_back_a_save_rename_conn(&tx, op_id, gone, &|_| true, tried.then_some(now))?;
+        let taken_back = take_back_a_save_rename_conn(&tx, op_id, gone, None, tried.then_some(now))?;
         tx.commit()?;
         Ok(taken_back)
     }
@@ -406,6 +397,20 @@ impl WaitingRename {
                 parent_id: row.get(9)?,
             })
         })
+        .optional()
+    }
+
+    /// Where its entry was before this change, as a line of `moved_places` has it, when that was not the row's place.
+    fn line_conn(&self, conn: &Connection, op_id: &str) -> Result<Option<(Option<String>, String)>> {
+        if !self.has_line {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT json_extract(metadata_json, '$.vacated_line.parent_id'),
+                    json_extract(metadata_json, '$.vacated_line.name') FROM operation_queue WHERE op_id = ?1",
+            params![op_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
     }
 
@@ -487,27 +492,37 @@ impl WaitingRename {
 ///
 /// A later rename that went on from there starts at the old place then, and is looked at in its turn.
 ///
+/// `ordinary`: a file that is no placeholder is at this path. `None`: the caller saw the new bytes where the entry was; a
+/// change that says where that was in place of the row (`vacated_line`) is taken back then as well, and the line is written
+/// again.
+///
 /// `sent_before`: the time now, when the server may have the new name already, the answer lost. The change stays in the
-/// queue then, due at once, as the one that gives the item its old name and folder again.
+/// queue then, due at once, as the one that gives the item its old name and folder again. It says which name it takes back
+/// (`takes_back`): one somebody gave the item since stands.
 fn take_back_a_save_rename_conn(
     tx: &Connection,
     op_id: &str,
     gone: &dyn Fn(&str) -> bool,
-    ordinary: &dyn Fn(&str) -> bool,
+    ordinary: Option<&dyn Fn(&str) -> bool>,
     sent_before: Option<i64>,
 ) -> Result<bool> {
     if !cfg!(any(target_os = "windows", test)) {
         return Ok(false);
     }
-    let Some(rename) = WaitingRename::read_conn(tx, op_id)?.filter(|rename| !rename.is_dir && !rename.has_line) else {
+    let Some(rename) = WaitingRename::read_conn(tx, op_id)?
+        .filter(|rename| !rename.is_dir && (ordinary.is_none() || !rename.has_line))
+    else {
         return Ok(false);
     };
+    let line = rename.line_conn(tx, op_id)?;
     let on_disk = |path: &str| super::moved_places::disk_path_conn(tx, &rename.file_id, path);
-    let mut old_place_taken = false;
-    for place in rename.old_path_conn(tx)?.iter().chain([&rename.vacated_path]) {
-        old_place_taken = old_place_taken
-            || ordinary(&on_disk(place)?)
-            || super::new_in_share::new_item_is_at_conn(tx, place, &rename.file_id)?;
+    let mut old_place_taken = ordinary.is_none();
+    if let Some(ordinary) = ordinary {
+        for place in rename.old_path_conn(tx)?.iter().chain([&rename.vacated_path]) {
+            old_place_taken = old_place_taken
+                || ordinary(&on_disk(place)?)
+                || super::new_in_share::new_item_is_at_conn(tx, place, &rename.file_id)?;
+        }
     }
     let new_places = rename.new_paths_conn(tx)?;
     if !old_place_taken || new_places.is_empty() {
@@ -544,6 +559,12 @@ fn take_back_a_save_rename_conn(
               WHERE op_id = ?1",
             params![later, rename.vacated_path, rename.vacated_parent_id],
         )?;
+        if let Some((folder, name)) = &line {
+            tx.execute(
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_line', json(?2)) WHERE op_id = ?1",
+                params![later, serde_json::json!({ "parent_id": folder, "name": name }).to_string()],
+            )?;
+        }
     }
     match (sent_before, rename.old_path_conn(tx)?) {
         // The name is sealed as it is sent.
@@ -551,12 +572,14 @@ fn take_back_a_save_rename_conn(
             tx.execute(
                 "UPDATE operation_queue
                     SET target_path = ?2, parent_id = CASE WHEN kind = 'move_file' THEN ?3 ELSE parent_id END,
-                        metadata_json = json_remove(json_set(metadata_json, '$.display_name', ?2, '$.vacated_path', ?4,
-                            '$.vacated_parent_id', ?5, '$.name_encrypted', NULL), '$.name_changed'),
+                        metadata_json = json_remove(json_set(metadata_json,
+                            '$.takes_back', COALESCE(json_extract(metadata_json, '$.display_name'), ?7),
+                            '$.display_name', ?2, '$.vacated_path', ?4, '$.vacated_parent_id', ?5,
+                            '$.name_encrypted', NULL), '$.name_changed', '$.vacated_line'),
                         attempts = 0, next_retry_at = ?6, last_error = NULL, last_error_class = NULL, claim_id = NULL,
                         claimed_at = NULL, updated_at = ?6
                   WHERE op_id = ?1",
-                params![op_id, path_leaf(&old), rename.vacated_parent_id, new_places[0], rename.into, now],
+                params![op_id, path_leaf(&old), rename.vacated_parent_id, new_places[0], rename.into, now, rename.name],
             )?;
         }
         _ => {
@@ -564,6 +587,9 @@ fn take_back_a_save_rename_conn(
         }
     }
     rename.put_back_conn(tx, gone)?;
+    if let Some((folder, name)) = line.filter(|_| rename.is_at_target()) {
+        entry_is_at_conn(tx, &rename.file_id, folder.as_deref(), &name, 0)?;
+    }
     tracing::info!(op_id = %op_id, "a rename of a shared item was a step of a save; it is not sent");
     Ok(true)
 }

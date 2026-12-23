@@ -1150,14 +1150,15 @@ impl StateDb {
     }
     /// Task 2204 S0.4: `path` was vacated by a Windows rename that is still waiting to be sent
     /// (unclaimed, not parked or paused). A file there waits too: a safe save may still fold
-    /// back onto the original ([`Self::fold_local_rename`]).
-    pub fn is_vacated_by_pending_rename(&self, path: &str) -> Result<bool> {
+    /// back onto the original ([`Self::fold_local_rename`]). `None`: it was not. `Some(true)`: that rename is not sent as
+    /// long as things stay as they are ([`WAITS_FOR_ITEM_KEY`]).
+    pub fn is_vacated_by_pending_rename(&self, path: &str) -> Result<Option<bool>> {
         let alt = toggled_slash(path);
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
-                   AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2))"
+                "SELECT MAX(last_error IS '{WAITS_FOR_ITEM_KEY}') FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
+                   AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2)"
             ),
             params![path, alt],
             |r| r.get(0),
@@ -1165,29 +1166,29 @@ impl StateDb {
     }
     /// [`Self::is_vacated_by_pending_rename`] for a rename of an item whose entry was not at its row's place: whether its
     /// entry was at `disk` in the sync folder (`vacated_line` in the op).
-    pub fn is_old_place_vacated_by_pending_rename(&self, disk: &str) -> Result<bool> {
+    pub fn is_old_place_vacated_by_pending_rename(&self, disk: &str) -> Result<Option<bool>> {
         let disk = disk.trim_matches('/');
         // The name can have more than one part (the folder it was in is purged): the end of `disk`, compared whole below.
-        let places: Vec<(Option<String>, String)> = {
+        let places: Vec<(Option<String>, String, bool)> = {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             conn.prepare_cached(&format!(
                 "SELECT json_extract(metadata_json, '$.vacated_line.parent_id'),
-                        json_extract(metadata_json, '$.vacated_line.name')
+                        json_extract(metadata_json, '$.vacated_line.name'), last_error IS '{WAITS_FOR_ITEM_KEY}'
                  FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
                    AND CASE WHEN json_valid(metadata_json)
                             THEN json_extract(metadata_json, '$.vacated_line.name') = ?1
                               OR substr(?1, -(length(json_extract(metadata_json, '$.vacated_line.name')) + 1))
                                  = '/' || json_extract(metadata_json, '$.vacated_line.name') END"
             ))?
-            .query_map(params![disk], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![disk], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_>>()?
         };
-        for (folder, name) in places {
+        for (folder, name, waits) in places {
             if self.line_on_disk(folder.as_deref(), &name)?.as_deref() == Some(disk) {
-                return Ok(true);
+                return Ok(Some(waits));
             }
         }
-        Ok(false)
+        Ok(None)
     }
     /// Where a line of `name` in `folder` (`None`: `name` is the whole path) points now. `None`: that folder is gone.
     pub(super) fn line_on_disk(&self, folder: Option<&str>, name: &str) -> Result<Option<String>> {

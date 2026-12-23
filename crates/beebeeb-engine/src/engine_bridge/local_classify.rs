@@ -173,14 +173,23 @@ impl EngineBridge {
         // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path,
         // and where the entry was when that was another place.
         let vacated = self.db.is_vacated_by_pending_rename(&rel).and_then(|vacated| {
-            if vacated {
-                return Ok(true);
+            if vacated.is_some() {
+                return Ok(vacated);
             }
             let row_side = self.db.row_path_at_disk(&rel)?;
-            Ok((row_side != rel && self.db.is_vacated_by_pending_rename(&row_side)?)
-                || self.db.is_old_place_vacated_by_pending_rename(&rel)?)
+            if row_side != rel
+                && let Some(waits) = self.db.is_vacated_by_pending_rename(&row_side)?
+            {
+                return Ok(Some(waits));
+            }
+            self.db.is_old_place_vacated_by_pending_rename(&rel)
         });
-        if vacated.unwrap_or(true) {
+        if let Some(waits) = vacated.unwrap_or(Some(false)) {
+            // The rename of somebody else's file is not sent while a new file is here (`a_save_is_no_rename`), which can be
+            // for good: the person sees the file.
+            if waits {
+                *not_sent = Some(NotSentHere::NoFolder);
+            }
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");
             return LocalPathVerdict::Skip;
         }

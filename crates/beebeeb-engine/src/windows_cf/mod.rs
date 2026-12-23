@@ -1519,7 +1519,7 @@ pub fn reconcile_placeholder_state_with(
             crate::stored_path::path_under(sync_root, rel)
         }
     };
-    let plan = crate::os_state_reconcile::plan_reconcile(
+    let mut plan = crate::os_state_reconcile::plan_reconcile(
         rows,
         cursor.load(Ordering::Relaxed),
         // A folder whose name Windows refuses is never on disk: nothing to list, not a folder that failed to list
@@ -1530,6 +1530,18 @@ pub fn reconcile_placeholder_state_with(
         |rel| native(rel).and_then(|path| placeholders::read_os_placeholder_state(&path)),
     );
     cursor.store(plan.next_cursor, Ordering::Relaxed);
+    // What was read at the place of a shared item can be the entry of a new one made there: the shared item stays online
+    // only until the place is free (`engine_bridge/shared_create.rs`).
+    plan.deltas.retain(|(file_id, status, _)| {
+        *status != Some(crate::state_db::FileStatus::Local)
+            || !matches!(db.get_file_contract_state(file_id), Ok(Some(item)) if item.is_shared())
+            || !db
+                .get_file(file_id)
+                .ok()
+                .flatten()
+                .and_then(|row| crate::engine_bridge::entry_place(db, sync_root, file_id, &row.path))
+                .is_some_and(|place| matches!(crate::engine_bridge::names_another(db, &place, file_id), Ok(true)))
+    });
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
