@@ -219,16 +219,7 @@ async fn the_runners_copy_never_resurrects_or_drops_a_save() {
         .list_operations_for_file("43c0df67-e887-5a79-9f9a-772247f56239")
         .unwrap()
         .remove(0);
-    // The first file is content of a share; the share is revoked while W's init is in flight.
-    let mut contract = bridge
-        .db
-        .get_file_contract_state("43c0df67-e887-5a79-9f9a-772247f56239")
-        .unwrap()
-        .unwrap();
-    contract.namespace = Namespace::SharedWithMe;
-    contract.shared_root_id = Some("revoked-root".into());
-    bridge.db.set_file_contract_state(&contract).unwrap();
-
+    // The first file goes as content of a revoked share while W's init is in flight.
     let logs = capture_logs_async(async {
         let ((), ()) = tokio::join!(
             async {
@@ -243,7 +234,7 @@ async fn the_runners_copy_never_resurrects_or_drops_a_save() {
                 .await
                 .expect("init never reached the mock");
                 // The revoked-share purge path (SD:2587-2620): a bulk delete by file id.
-                bridge.db.purge_revoked_shared_content(&[]).unwrap();
+                purge_as_revoked(&bridge.db, "43c0df67-e887-5a79-9f9a-772247f56239", "revoked-root");
             }
         );
     })
@@ -316,18 +307,10 @@ async fn refused_attempt_purged_before_its_outcome(refusal: &'static str) -> Pur
         .unwrap()
         .remove(0)
         .op_id;
-    let mut contract = bridge
-        .db
-        .get_file_contract_state("f0b40592-4cab-5cd2-96b3-661bf4c703c2")
-        .unwrap()
-        .unwrap();
-    contract.namespace = Namespace::SharedWithMe;
-    contract.shared_root_id = Some("purged-root".into());
-    bridge.db.set_file_contract_state(&contract).unwrap();
     let db = bridge.db.clone();
     bridge.seams.arm("outcome:before_tx", move || {
         run_competing(move || {
-            db.purge_revoked_shared_content(&[]).unwrap();
+            purge_as_revoked(&db, "f0b40592-4cab-5cd2-96b3-661bf4c703c2", "purged-root");
         })
     });
 

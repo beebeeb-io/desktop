@@ -704,7 +704,7 @@ pub use types::{
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
-    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
+    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ITEM_KEY, WaitingRow, WriteOrigin,
 };
 
 mod types_surface;

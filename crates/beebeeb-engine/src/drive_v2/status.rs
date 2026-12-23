@@ -192,6 +192,8 @@ fn leaf(path: &str) -> (String, String) {
     }
 }
 
+const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
+
 /// Why a change did not sync, in plain words (DW-0428: "never a raw error code"). `None` when it has not stopped.
 pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if let Some(block) = change.blocked {
@@ -209,6 +211,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
         _ => return None,
@@ -270,7 +273,7 @@ pub fn is_problem(change: &UnsentChange) -> bool {
         || change.parked
         || matches!(
             change.group.as_str(),
-            "gave_up" | "folder_in_trash" | "not_marked_synced"
+            "gave_up" | "folder_in_trash" | "waiting_for_key" | "not_marked_synced"
         )
 }
 
@@ -299,7 +302,7 @@ pub fn transfer_rows(board: &[ActiveTransferDto], queue: &[UnsentChange]) -> Vec
             total: (t.total > 0).then_some(t.total),
             reason: t
                 .failed
-                .then_some("It didn’t finish. Nothing was lost; Beebeeb will try again."),
+                .then_some(WILL_TRY_AGAIN),
             retryable: false,
         })
         .collect();

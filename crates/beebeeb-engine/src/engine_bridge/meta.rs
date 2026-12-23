@@ -127,8 +127,45 @@ pub(super) fn owned_material(
     ),
     EngineError,
 > {
-    use crate::content_record::ContentRecord;
     let (key, stored, stored_name) = stored_material(db, master, id)?;
+    newest_material(db, id, key, stored, stored_name)
+}
+
+/// The material of an item this upload makes: its id was chosen here, so its key is this account's own, also when the
+/// row already reads as part of a folder shared with this account.
+pub(super) fn new_item_material(
+    db: &StateDb,
+    master: &[u8; 32],
+    id: &str,
+) -> Result<(beebeeb_core::kdf::FileKey, crate::content_record::ContentRecord), EngineError> {
+    let (key, stored, stored_name) = match db.get_owned_key_record(id)? {
+        Some(_) => stored_material(db, master, id)?,
+        None => own_derived_material(master, id)?,
+    };
+    newest_material(db, id, key, stored, stored_name).map(|(key, record, _)| (key, record))
+}
+
+/// Whether `id` is an item somebody else shared with this account: its key comes from the share.
+pub(super) fn is_shared_item(db: &StateDb, id: &str) -> Result<bool, EngineError> {
+    Ok(db.get_file_contract_state(id)?.is_some_and(|contract| contract.is_shared()))
+}
+
+/// Of `stored` and the name this device last published for `id`, the record with the higher version counter.
+pub(super) fn newest_material(
+    db: &StateDb,
+    id: &str,
+    key: beebeeb_core::kdf::FileKey,
+    stored: crate::content_record::ContentRecord,
+    stored_name: Option<String>,
+) -> Result<
+    (
+        beebeeb_core::kdf::FileKey,
+        crate::content_record::ContentRecord,
+        Option<String>,
+    ),
+    EngineError,
+> {
+    use crate::content_record::ContentRecord;
     if let Some(published) = db.published_name(id)?
         && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, &published)
         && let Some(version) = opened.version
@@ -174,6 +211,25 @@ fn stored_material(
             Some(record.name_encrypted),
         ));
     }
+    // An item from a share has its key from the share (`EngineBridge::shared_row_material`), never one of this account.
+    if is_shared_item(db, id)? {
+        return Err(EngineError::from(anyhow::anyhow!("item key is unavailable")));
+    }
+    own_derived_material(master, id)
+}
+
+/// The key of an own item without a key record: derived from its id.
+fn own_derived_material(
+    master: &[u8; 32],
+    id: &str,
+) -> Result<
+    (
+        beebeeb_core::kdf::FileKey,
+        crate::content_record::ContentRecord,
+        Option<String>,
+    ),
+    EngineError,
+> {
     // P2-8/P2-1: a foreign id has no derived key, and neither has text that is
     // not a canonical id at all — whatever row the server planted under it.
     // Attacker-chosen text from an op or an IPC argument names no row, and a

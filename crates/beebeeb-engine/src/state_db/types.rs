@@ -257,6 +257,10 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// The `last_error` of a change that was not sent because the key of its item is not on this device yet. It is asked
+/// again on the queue's backoff.
+pub const WAITS_FOR_ITEM_KEY: &str = "item_key_not_here";
+
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
 /// Windows: the `file_id` (for logging / dedupe), the server-relative `path`

@@ -673,6 +673,8 @@ pub struct LandRequest<'a> {
     pub mime_type: Option<String>,
     pub post_complete_errors: &'a mut Vec<String>,
     pub sync_root: &'a Path,
+    /// What the upload sealed with when the item is from a share.
+    pub(super) shared: Option<&'a SharedMaterial>,
 }
 
 /// One line per retried landing of an upload the server completed (spec §8.6 rule 6):

@@ -607,6 +607,24 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // The item's key is not here yet: nothing was sent, and the change is asked again without using up its
+                // attempts.
+                Err(error) if !completed && engine_cause::<ItemKeyNotHere>(&error).is_some() => {
+                    let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        attempts,
+                        now.saturating_add(retry_delay_seconds(attempts)),
+                        Some(crate::state_db::WAITS_FOR_ITEM_KEY),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    tracing::info!(op_id = %op.op_id, "a queued change waits for the key of its item");
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 // LD-0113 §6.3: the server refused a change of a protected folder (the Backups root).
                 // It never becomes allowed, so the op is dropped, never retried or held, and the local
                 // state is put back.
@@ -944,6 +962,7 @@ impl EngineBridge {
                 // rename already moved the row, so reading it would see the
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
+                let shared = self.shared_material_of(op, file_id).await?;
                 if op.kind == OperationKind::MoveFile {
                     self.adopt_foreign_subtree(
                         file_id,
@@ -954,9 +973,14 @@ impl EngineBridge {
                 }
                 // The queued name, sealed again when the item's record moved on since it was queued:
                 // on the record the server holds now, which another device may have moved.
-                let name = match metadata["name_encrypted"].as_str() {
-                    Some(queued) => Some(self.queued_name_on_the_served_record(file_id, queued).await?),
-                    None => None,
+                let name = match (&shared, metadata["name_encrypted"].as_str()) {
+                    (Some(item), _) => {
+                        let name = metadata_display_name(&metadata, op)
+                            .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;
+                        Some(item.seal_new_name(&name)?)
+                    }
+                    (None, Some(queued)) => Some(self.queued_name_on_the_served_record(file_id, queued).await?),
+                    (None, None) => None,
                 };
                 let name = name.as_deref();
                 // Spec §7.2 (final review): a rename leaves the parent alone; a move names its

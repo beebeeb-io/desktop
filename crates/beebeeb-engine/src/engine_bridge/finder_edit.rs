@@ -221,13 +221,17 @@ impl EngineBridge {
         target: &FinderWriteTarget,
         item_contract: Option<&crate::state_db::FileContractState>,
     ) -> Result<(OperationKind, serde_json::Value), EngineError> {
-        let name_encrypted = owned_metadata_for_rename(
-            &self.db,
-            self.api.master_key(),
-            file_id,
-            &target.filename,
-            target.content_type.as_deref(),
-        )?;
+        // An item from a share: the name is sealed when it is sent, with the item's key from the share.
+        let name_encrypted = match item_contract {
+            Some(_) => None,
+            None => Some(owned_metadata_for_rename(
+                &self.db,
+                self.api.master_key(),
+                file_id,
+                &target.filename,
+                target.content_type.as_deref(),
+            )?),
+        };
         // Spec §7.2 (final review): a move is a change of parent, read against the row, so a
         // move to the top level (no parent) is a move too, and a rename in a folder is a
         // rename. With no row, a parent means a move, as before.
@@ -507,7 +511,11 @@ impl EngineBridge {
             .content_type
             .as_deref()
             .or_else(|| beebeeb_core::media::guess_mime_type(&target.filename));
-        let name_encrypted = owned_metadata_for_name(&self.db, self.api.master_key(), file_id, &target.filename, mime)?;
+        // An item from a share: sealed when it is sent, with the item's key from the share.
+        let name_encrypted = match item_contract {
+            Some(_) => None,
+            None => Some(owned_metadata_for_name(&self.db, self.api.master_key(), file_id, &target.filename, mime)?),
+        };
         let mut payload = serde_json::json!({
             "operation": Op::UploadVersion.as_str(),
             "name_encrypted": name_encrypted,

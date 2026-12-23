@@ -196,18 +196,10 @@ async fn a_park_whose_op_moved_under_its_claim_puts_no_item_in_the_signal() {
         .unwrap()
         .remove(0)
         .op_id;
-    let mut contract = bridge
-        .db
-        .get_file_contract_state("eef0840b-33a7-55ce-a234-5e789411720d")
-        .unwrap()
-        .unwrap();
-    contract.namespace = Namespace::SharedWithMe;
-    contract.shared_root_id = Some("moved-root".into());
-    bridge.db.set_file_contract_state(&contract).unwrap();
     let db = bridge.db.clone();
     bridge.seams.arm("outcome:before_tx", move || {
         run_competing(move || {
-            db.purge_revoked_shared_content(&[]).unwrap();
+            purge_as_revoked(&db, "eef0840b-33a7-55ce-a234-5e789411720d", "moved-root");
         })
     });
 
