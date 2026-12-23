@@ -82,7 +82,10 @@ impl EngineBridge {
             base_version,
             base_object_version_id,
         )?;
-        self.trash_hold.hold(&mut op);
+        // One that cannot be read waits as a shared one: the longer of the two.
+        let shared = op.kind == OperationKind::TrashFile
+            && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(true));
+        self.trash_hold.hold(&mut op, shared);
         let op_id = op.op_id.clone();
         // Spec 2026-10-10 §5.2 step 6: the sign-out's fence is read in the transaction that queues the op, and a
         // what the change does to its row is written in it too.

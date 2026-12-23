@@ -483,12 +483,18 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]). Returns how many.
-    pub fn release_held_trashes(&self, now: i64) -> Result<usize> {
+    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
+    /// only when `in_shares`. Returns how many.
+    pub fn release_held_trashes(&self, now: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
-            &format!("UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1 WHERE {HELD_TRASH_SQL}"),
-            params![now],
+            &format!(
+                "UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1
+                  WHERE {HELD_TRASH_SQL}
+                    AND (?2 OR NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
+                                              AND f.namespace = 'shared_with_me'))"
+            ),
+            params![now, in_shares],
         )
     }
 }
