@@ -58,7 +58,11 @@ impl EngineBridge {
         }
         done?;
         // Before anything is sent and before the first pull.
-        self.db.mark_old_saves_as_edits()?;
+        if cfg!(target_os = "macos") {
+            self.mark_old_saves_that_kept_the_name()?;
+        } else {
+            self.db.mark_old_saves_as_edits()?;
+        }
         let mut released = 0;
         let mut after = i64::MIN;
         loop {
@@ -81,6 +85,40 @@ impl EngineBridge {
         }
         self.db.set_old_stops_released()?;
         Ok(Some(released))
+    }
+
+    /// macOS, where a save an older version accepted can carry a new name and does not say so: the saves of a file are
+    /// marked as edits when every change waiting for it has the name the server was last seen with. A name that differs
+    /// or cannot be read says nothing, and the saves of that file stay as they are.
+    fn mark_old_saves_that_kept_the_name(&self) -> Result<(), EngineError> {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key());
+        let mut after = String::new();
+        while !self.is_stopping() {
+            let files = self.db.files_with_old_saves(&after, BATCH)?;
+            let Some(last) = files.last() else {
+                break;
+            };
+            after.clone_from(last);
+            for file_id in &files {
+                let Some(record) = self.db.get_owned_key_record(file_id)? else {
+                    continue;
+                };
+                let kind = crate::owner_keys::kind_in_db(&self.db, file_id);
+                let Ok((key, served)) = crate::owner_keys::record_key(&master, &record, kind) else {
+                    continue;
+                };
+                let kept = self.db.waiting_sealed_names(file_id)?.iter().all(|sealed| {
+                    sealed.as_deref().is_some_and(|sealed| {
+                        beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed)
+                            .is_ok_and(|queued| queued.name == served.name)
+                    })
+                });
+                if kept {
+                    self.db.mark_old_saves_of_as_edits(file_id)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Make the changes of items somebody else shared that the server refused due again, and take back their deletes that
