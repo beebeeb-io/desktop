@@ -947,7 +947,13 @@ fn the_delete_row_opens_the_page_for_where_the_deletion_stands() {
     for (deletion, pane) in [
         (Deletion::None, Pane::Delete),
         (Deletion::LinkSent, Pane::DeleteLink),
-        (Deletion::Scheduled { on: "5 December at 18:42".into() }, Pane::DeleteScheduled),
+        (
+            Deletion::Scheduled {
+                on: "5 December at 18:42".into(),
+                store_renews: false,
+            },
+            Pane::DeleteScheduled,
+        ),
     ] {
         let mut state = init();
         assert!(super::scene("DW-A51", &mut state));

@@ -15,6 +15,8 @@
 //!   ([`Zeroizing`]; the token by core).
 //! - A wrong code keeps it (the same handle, the same four minutes) and hands the confirmation back: the person
 //!   retypes the code, not the password.
+//! - A plan a store renews is told first ([`CodeRefused::StoreRenews`]): what is kept stays as after a wrong code, so
+//!   the person who goes on types nothing again. Whether they go on is the page's to say, with each request.
 //! - The state is Beebeeb's (`GET …/deletion`), read when the person says the link was used, after a request Beebeeb
 //!   refused as already scheduled, and after a cancel it did not take. What was read is kept for the session and
 //!   account it was read under and is never shown under another. A scheduled deletion is named by the last moment it
@@ -137,11 +139,13 @@ fn shown(state: &DeletionState) -> Deletion {
         DeletionState::Scheduled {
             shred_after,
             cancel_until,
+            store_renews,
         } => Deletion::Scheduled {
             // The last moment it can be undone; the account is deleted right after it.
             on: (*cancel_until)
                 .or(*shred_after)
                 .map_or_else(|| NO_DATE.to_string(), on_words),
+            store_renews: *store_renews,
         },
     }
 }
@@ -281,14 +285,18 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         &mut self,
         confirmation: StepUp,
         code: &str,
+        store_renewal_known: bool,
     ) -> Result<(), DeletionRefused> {
         let Some(kept) = self.account_deletion_take(&confirmation) else {
             return Err(refused(CodeRefused::NotConfirmed, None));
         };
         let pressed = kept.pressed.clone();
-        let answer =
-            self.engine
-                .request_account_deletion_for(pressed.0, Zeroizing::new(kept.password.to_string()), code);
+        let answer = self.engine.request_account_deletion_for(
+            pressed.0,
+            Zeroizing::new(kept.password.to_string()),
+            code,
+            store_renewal_known,
+        );
         // A late answer: the session or the account moved on while it was out. Nothing is kept; if the link went out
         // under a turn of this same account that stays open (a lock), it is told after the unlock.
         let now = stamp(&self.engine);
@@ -323,6 +331,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                 self.say(Said::failed(EMAIL_NOT_SENT, None, false));
                 self.account_deletion_back(kept, confirmation, CodeRefused::NotConfirmed)
             }
+            // The page tells it, and the person may go on with what is kept.
+            DeletionError::StoreRenews => self.account_deletion_back(kept, confirmation, CodeRefused::StoreRenews),
             // Nothing the code can change: what was kept is dropped, and the page says why.
             DeletionError::SubscriptionActive => {
                 self.say(Said::failed(PLAN_FIRST, None, false));
