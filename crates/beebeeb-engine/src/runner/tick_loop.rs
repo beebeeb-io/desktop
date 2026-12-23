@@ -257,13 +257,14 @@ impl NotSynced {
         db: &StateDb,
     ) -> Option<crate::engine_status::StatusPayload> {
         let (own, shared) = crate::engine_bridge::take_untold();
-        let refused = [(own, false), (shared, true)];
-        for (at, _) in refused.iter().enumerate().filter(|(_, (untold, _))| *untold) {
-            if self.told[at].is_some_and(|told| told.elapsed() < TOLD_AGAIN) {
+        let lately = |told: &Option<std::time::Instant>| told.is_some_and(|told| told.elapsed() < TOLD_AGAIN);
+        // What was shared itself first: when it is deleted, what is in it is refused too, and one notice says it.
+        for (at, untold) in [(1, shared), (0, own)] {
+            if !untold || self.told[at..].iter().any(lately) {
                 continue;
             }
             self.told[at] = Some(std::time::Instant::now());
-            if let Err(error) = app.notify(crate::host::Notice::DeleteRefused { shared: refused[at].1 }) {
+            if let Err(error) = app.notify(crate::host::Notice::DeleteRefused { shared: at == 1 }) {
                 tracing::debug!(%error, "the notice of a refused delete could not be shown");
             }
         }

@@ -337,6 +337,10 @@ pub trait PhotosSource {
     fn can_trash(&self, _id: PhotoId) -> bool {
         true
     }
+    /// Whether somebody shared the photo itself: only they can move or delete it.
+    fn shared_itself(&self, _id: PhotoId) -> bool {
+        false
+    }
     /// Moves items to Beebeeb's Trash; `restore` brings them back (Undo). `Ok` and `Err` as [`Self::keep_offline`].
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
     fn restore(&mut self, ids: &[PhotoId]) -> Result<(), Left>;

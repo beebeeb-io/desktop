@@ -16,6 +16,8 @@ pub enum NotSentHere {
     LeftBehind,
     /// Its placeholder names an item that is not in the account any more, or is in the Trash.
     NoItem,
+    /// A new file in a folder somebody else shared to be looked at only.
+    ReadOnlyShare,
 }
 
 /// One such file: `seq` is its stable id in this run, `rel` its place in the sync folder, `since` Unix seconds.

@@ -309,6 +309,13 @@ impl EngineBridge {
                 return LocalPathVerdict::Skip;
             }
         };
+        // Somebody else's folder, to be looked at only: it takes no new file. Asked again at every pass.
+        if parent_id.is_some()
+            && self.share_around(parent_id.as_deref()).is_ok_and(|share| share.is_some_and(|share| !share.can_write()))
+        {
+            *not_sent = Some(NotSentHere::ReadOnlyShare);
+            return LocalPathVerdict::Skip;
+        }
         // The path the new row gets is the account's: its folder's row, then the name. An item whose own entry is
         // somewhere else may have that very path already (renamed to it on another device): both items stay, that one's
         // entry waits because its name is taken here, and the person sees it (`PlaceWait::NameTaken`).
@@ -535,7 +542,9 @@ impl EngineBridge {
         match self.db.hold_unsent_edit(file_id, reason, &fingerprint, now_secs()) {
             Ok(true) => {
                 tracing::debug!(file_id = %file_id, reason, "sync folder: an edit of a synced file is kept on this PC, not sent");
-                self.newly_held[usize::from(reason == HELD_BASE_UNKNOWN)].fetch_add(1, Ordering::Relaxed);
+                if reason != HELD_READ_ONLY_SHARE {
+                    self.newly_held[usize::from(reason == HELD_BASE_UNKNOWN)].fetch_add(1, Ordering::Relaxed);
+                }
             }
             Ok(false) => {}
             Err(e) => tracing::warn!(file_id = %file_id, error = %e, "sync folder: could not record a held edit"),
@@ -941,10 +950,7 @@ impl EngineBridge {
             return LocalPathVerdict::Skip;
         }
         let base = match sync_folder_content(&self.db, &existing.file_id, path, os_in_sync) {
-            Ok(SyncFolderContent::Changed { base: Some(base) }) => {
-                self.release_unsent_edit(&existing.file_id);
-                base
-            }
+            Ok(SyncFolderContent::Changed { base: Some(base) }) => base,
             Ok(SyncFolderContent::Changed { base: None }) => {
                 self.hold_unsent_edit(&existing.file_id, path, HELD_BASE_UNKNOWN);
                 // Task 2229: held until its row records a base; no change of its bytes sends it.
@@ -956,10 +962,7 @@ impl EngineBridge {
             // plain file; and every build without Cloud Files) may hold an edit.
             // W4: unless no byte of the server's was ever here: then it is a change on the version shown here.
             Ok(SyncFolderContent::Unknown) if os_in_sync != Some(true) => match self.base_of_plain_file(path, &existing) {
-                Some(base) => {
-                    self.release_unsent_edit(&existing.file_id);
-                    base
-                }
+                Some(base) => base,
                 None => {
                     self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
                     if self.waits_for_the_rebuilt_check(path, &existing) {
@@ -987,6 +990,12 @@ impl EngineBridge {
             }
         };
         let contract = self.db.get_file_contract_state(&existing.file_id).ok().flatten();
+        // Somebody else's, to be looked at only: held and listed. Its row changes when the account may write to it.
+        if contract.as_ref().is_some_and(|contract| contract.is_shared() && !contract.can_write()) {
+            self.hold_unsent_edit(&existing.file_id, path, HELD_READ_ONLY_SHARE);
+            return LocalPathVerdict::Settled;
+        }
+        self.release_unsent_edit(&existing.file_id);
         tracing::debug!(
             file_id = %existing.file_id,
             base_version = base,

@@ -263,6 +263,8 @@ pub struct RefusedShared {
     pub released: usize,
     /// Deletes that were taken back.
     pub taken_back: usize,
+    /// Those of them the person made, so they are listed ([`StateDb::refused_deletes`]).
+    pub listed: usize,
 }
 
 impl StateDb {
@@ -330,12 +332,12 @@ impl StateDb {
                 released += usize::from(send_again_conn(&tx, op_id, now)?);
             }
         }
-        let mut taken_back = 0;
+        let (mut taken_back, mut listed) = (0, 0);
         let reached = match batch.last() {
             Some((last, ..)) if batch.len() == limit => last.to_string(),
             // The deletes last: a change of an item that is in the Trash here is not sent, also not when it comes back.
             _ => {
-                taken_back = take_back_resting_trashes_conn(&tx, limit, gone)?;
+                (taken_back, listed) = take_back_resting_trashes_conn(&tx, limit, now, gone)?;
                 if taken_back == limit { i64::MAX.to_string() } else { SHARED_DONE.to_string() }
             }
         };
@@ -347,7 +349,7 @@ impl StateDb {
         if put_back {
             note_places_freed();
         }
-        Ok(Some(RefusedShared { released, taken_back }))
+        Ok(Some(RefusedShared { released, taken_back, listed }))
     }
 }
 
@@ -653,8 +655,8 @@ fn take_back_a_save_rename_conn(
 }
 
 /// The delete of `file_id` is not sent, so its renames and moves that rest, whatever for, are not either: they leave the
-/// queue, and the item is where the first of them took it from.
-fn take_back_resting_renames_conn(tx: &Connection, file_id: &str, gone: &dyn Fn(&str) -> bool) -> Result<()> {
+/// queue, and the item is where the first of them took it from. `true`: there was one.
+fn take_back_resting_renames_conn(tx: &Connection, file_id: &str, gone: &dyn Fn(&str) -> bool) -> Result<bool> {
     let resting: Vec<String> = tx
         .prepare_cached(
             "SELECT op_id FROM operation_queue
@@ -664,38 +666,60 @@ fn take_back_resting_renames_conn(tx: &Connection, file_id: &str, gone: &dyn Fn(
         )?
         .query_map(params![file_id], |row| row.get(0))?
         .collect::<Result<_>>()?;
+    let mut taken_back = false;
     for op_id in resting {
         // Read one by one: the row went back a step each time.
         if let Some(rename) = WaitingRename::read_conn(tx, &op_id)? {
             tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
             rename.put_back_conn(tx, gone)?;
+            taken_back = true;
         }
     }
-    Ok(())
+    Ok(taken_back)
 }
 
 /// Take the next `limit` deletes of [`resting_shared_trash_sql`] out of the queue, with the renames of the item that rest
-/// too. Any other change of the item keeps its place there. Returns how many.
-fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&str) -> bool) -> Result<usize> {
-    let resting: Vec<(String, Option<String>, String)> = tx
+/// too. Any other change of the item keeps its place there. A delete with such a rename was a step of a save; any other is
+/// listed for the person. Returns how many, and how many of them are listed.
+fn take_back_resting_trashes_conn(
+    tx: &Connection,
+    limit: usize,
+    now: i64,
+    gone: &dyn Fn(&str) -> bool,
+) -> Result<(usize, usize)> {
+    let resting: Vec<(String, Option<String>, String, bool)> = tx
         .prepare(&format!(
             "SELECT op_id, file_id, COALESCE(CASE WHEN json_valid(metadata_json)
-                                                  THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
+                                                  THEN json_extract(metadata_json, '$.trashed_before') END, '[]'),
+                    paused_reason IS NOT NULL
              FROM operation_queue WHERE {} ORDER BY rowid LIMIT ?1",
             resting_shared_trash_sql()
         ))?
         .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<_>>()?;
-    for (op_id, file_id, before) in &resting {
+    let mut listed = 0;
+    for (op_id, file_id, before, refused) in &resting {
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         if let Some(file_id) = file_id {
-            take_back_resting_renames_conn(tx, file_id, gone)?;
+            let of_a_save = take_back_resting_renames_conn(tx, file_id, gone)?;
             shared_item_is_back_conn(tx, file_id, before, gone)?;
+            let share_root: Option<bool> = tx
+                .prepare_cached(
+                    "SELECT shared_root_id IS file_id FROM files
+                      WHERE file_id = ?1 AND namespace = 'shared_with_me' AND status != 'trashing'",
+                )?
+                .query_row(params![file_id], |row| row.get(0))
+                .optional()?;
+            if let Some(share_root) = share_root.filter(|_| !of_a_save) {
+                let end = super::DeleteEnd { refused: *refused, share_root, at: now };
+                super::refused_deletes::note_refused_delete_conn(tx, file_id, end)?;
+                listed += 1;
+            }
         }
     }
-    Ok(resting.len())
+    Ok((resting.len(), listed))
 }
 
 /// The shared item `file_id`, whose delete is not sent (and that has no other one in the queue), is only online again,

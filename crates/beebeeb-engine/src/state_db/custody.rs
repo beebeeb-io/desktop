@@ -121,15 +121,16 @@ impl StateDb {
         Ok(self.get_file_contract_state(file_id)?.and_then(|c| c.shared_root_id).into_iter().collect())
     }
     /// The items of somebody else that this account may not delete: what was shared itself (a folder, or a single file),
-    /// and all that is shared to be looked at only. Reads the shared rows alone (`idx_files_shared_root`).
-    pub fn not_ours_to_trash(&self) -> Result<HashSet<String>> {
+    /// and all that is shared to be looked at only. `true`: shared itself. Reads the shared rows alone
+    /// (`idx_files_shared_root`).
+    pub fn not_ours_to_trash(&self) -> Result<std::collections::HashMap<String, bool>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
-            "SELECT file_id FROM files
+            "SELECT file_id, shared_root_id = file_id FROM files
               WHERE shared_root_id >= '' AND namespace = 'shared_with_me'
                 AND (shared_root_id = file_id OR permission_bits & ?1 = 0)",
         )?
-        .query_map([PERMISSION_WRITE], |row| row.get(0))?
+        .query_map([PERMISSION_WRITE], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
     }
     pub fn dirty_shared_index_roots(&self) -> Result<Vec<String>> {

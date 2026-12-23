@@ -2350,6 +2350,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.file_of(id).is_none_or(|photo| photo.can_trash)
     }
 
+    fn shared_itself(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_some_and(|photo| photo.shared_itself)
+    }
+
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left> {
         let now = stamp(&self.engine);
         self.look(&now);

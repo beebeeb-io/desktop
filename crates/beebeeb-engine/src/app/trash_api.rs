@@ -36,9 +36,10 @@ pub struct TrashListing {
 pub enum NotTrashed {
     /// It is refused for what the item is (the Backups folder): asking again changes nothing.
     Protected,
-    /// Somebody else shared it, and only they can delete it: what was shared itself, or an item the server refused it
-    /// for. Asking again changes nothing.
+    /// Somebody else shared this item itself, and only they can delete it. Asking again changes nothing.
     SomebodyElses,
+    /// An item in a folder somebody else shared, and the server refused it. Asking again changes nothing.
+    Refused,
     /// The call failed, by its kind. `NotSignedIn`: the session of the press is gone, and nothing was sent.
     Call(AccountCallError),
 }
@@ -263,7 +264,7 @@ impl<C: CredentialStores> Engine<C> {
                             && crate::engine_bridge::error_http_status(&error) == Some(403)
                             && !error.chain().any(|cause| cause.is::<AccountRefused>()) =>
                     {
-                        Ok(Some(NotTrashed::SomebodyElses))
+                        Ok(Some(NotTrashed::Refused))
                     }
                     Err(error) => Err(error),
                 }

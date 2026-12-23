@@ -144,10 +144,14 @@ impl EngineBridge {
             done = Some(RefusedShared {
                 released: so_far.released + more.released,
                 taken_back: so_far.taken_back + more.taken_back,
+                listed: so_far.listed + more.listed,
             });
         }
         if done.is_some_and(|done| done.taken_back > 0) {
             crate::state_db::note_places_freed();
+        }
+        if done.is_some_and(|done| done.listed > 0) {
+            super::refused_deletes::tell_refused(false);
         }
         // Every start: what an older version leaves behind can come later too, and there is nothing to read otherwise.
         self.take_back_stopped_deletes(now)?;
