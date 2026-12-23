@@ -105,3 +105,30 @@ fn a_quit_while_locked_goes_on_only_when_the_text_is_kept() {
     assert!(state.viewer.leave.is_none());
     assert!(!seen.calls.borrow().iter().any(|call| call.starts_with("discard") || call == "end"));
 }
+
+/// No plan any more, the same account: the text stays in its editor with no question, a quit goes on once it is sealed,
+/// and with a plan again the person is where they were.
+#[test]
+fn a_text_stays_in_its_editor_behind_the_no_plan_screen() {
+    let mut state = crate::init();
+    let (source, seen) = source(None);
+    assert!(super::super::open_from(&mut state, source, board::NOTES));
+    let ui = state.viewer.ui.as_mut().expect("the note is open");
+    ui.edit();
+    ui.editor.as_mut().expect("the editor").edit.text.push_str("typed");
+    crate::shell::host::dispatch(&mut state, Event::Gate(GateState::NoPlan));
+    super::super::sync(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the editor stays");
+    assert!(ui.dirty() && ui.dialog.is_none(), "nothing is asked behind that screen");
+    assert!(ask(&mut state, Then::Quit), "not sealed: the question is up");
+    state.viewer.leave = None;
+    seen.safe.set(true);
+    assert!(!ask(&mut state, Then::Quit), "sealed: nothing is asked");
+    assert!(ask(&mut state, Then::GateSignOut), "a sign-out drops the draft: it asks");
+    state.viewer.leave = None;
+    crate::shell::host::dispatch(&mut state, Event::Gate(GateState::Ready));
+    super::super::sync(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the editor is back");
+    assert!(ui.dirty() && ui.dialog.is_none());
+    assert!(!seen.calls.borrow().iter().any(|call| call.starts_with("discard") || call == "end"));
+}

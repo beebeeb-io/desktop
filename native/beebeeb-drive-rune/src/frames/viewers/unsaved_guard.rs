@@ -6,7 +6,8 @@
 //! when the app quits for the update ([`holds_restart`]).
 //!
 //! Locked, nothing can be saved and nobody may drop the edits: a quit goes on when the lock sealed them as a draft
-//! (offered when the file opens again), and else says to unlock first. An editor that stopped under the question is
+//! (offered when the file opens again), and else says to unlock first. Behind the no-plan screen a quit goes on the same
+//! way, and else asks. An editor that stopped under the question is
 //! said, and the person still chooses.
 //!
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
@@ -369,8 +370,8 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
-    if then == Then::Quit && locked(s) {
-        // The lock seals in the background: a quit right after it waits for that, for a moment.
+    if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
+        // The lock (and the no-plan screen) seals in the background: a quit right after it waits for that, for a moment.
         use crate::engine_host::viewer::viewer_office::text_draft;
         text_draft::wait_for_lock_seals();
         if !kept_as_draft(s) {
