@@ -71,6 +71,8 @@ async fn an_edit_of_an_item_with_an_unfinished_name_is_sent_and_a_new_file_is_no
         let mut row = bridge.db.get_file(&file).unwrap().unwrap();
         row.path = name.into();
         bridge.db.upsert_file(&row).unwrap();
+        // It was made there: only this seed wrote it as "notes.txt" first.
+        bridge.db.forget_moved_place(&file).unwrap();
         let local = sync_root.join(name);
         bridge.hydrate_file(&file, &local, &[sync_root.as_path()]).await.unwrap();
         assert!(!crate::watcher::dispatch_local_create(&bridge, &sync_root, &local, "scan"), "no edit yet");

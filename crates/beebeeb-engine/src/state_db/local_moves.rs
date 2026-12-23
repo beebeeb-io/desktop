@@ -1351,7 +1351,22 @@ pub(super) fn moves_into_deleted_go_back_conn(conn: &Connection, folder_id: &str
         ),
         params![folder_id],
     )?;
+    // The outermost first: a folder that goes back takes what was moved into it along.
+    let mut from_the_outside: Vec<(i64, PendingOperation)> = Vec::with_capacity(moved.len());
     for op in moved {
+        let above: i64 = conn.query_row(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.parent_id FROM up JOIN files f ON f.file_id = up.id WHERE f.parent_id IS NOT NULL)
+             SELECT COUNT(*) FROM up",
+            params![op.parent_id],
+            |row| row.get(0),
+        )?;
+        from_the_outside.push((above, op));
+    }
+    from_the_outside.sort_by_key(|(above, _)| *above);
+    for (_, op) in from_the_outside {
         // Read again: the one before it may have changed where this one starts, or taken its folder along.
         let op = queued_conn(conn, &op.op_id)?;
         let goes_back: bool = conn.query_row(

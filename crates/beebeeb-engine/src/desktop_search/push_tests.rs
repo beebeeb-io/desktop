@@ -1039,7 +1039,7 @@ fn the_pages_are_the_ones_of_an_index_in_memory_byte_for_byte() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let mut names = reference_names(4_000);
-    names.extend(wide_names(60));
+    names.extend(wide_names(400));
     names.extend(odd_names());
     let mut index = index_of(&db, &names);
     let mut device = Device::new(&clock, 100_000);
