@@ -1183,8 +1183,8 @@ fn open_sync_refusal(s: &mut State) -> bool {
         return false;
     }
     let gate = s.shell.app.gate();
-    // M11: what was kept from a lost folder is no refusal of a start: it waits for the window.
-    let kept = matches!(refusal.kind, crate::frames::global::sync_off::Refused::LostFolderKept { .. });
+    // M11: what was kept (from a lost folder, another account or by macOS) is no refusal of a start: it waits for the window.
+    let kept = refusal.kind.is_a_word();
     if gate != super::app::GateState::Ready && gate != super::app::GateState::FirstRun {
         if !kept {
             s.shell.refusal_seen = Some(refusal.attempt);
@@ -1216,7 +1216,7 @@ pub fn reopen_sync_refusal(s: &mut State) {
     if s.shell.app.dialog().is_some() {
         return;
     }
-    if matches!(refusal.kind, crate::frames::global::sync_off::Refused::LostFolderKept { .. }) {
+    if refusal.kind.is_a_word() {
         s.shell.actions.lost_folder_told();
     }
     s.shell.sync_off = Some(refusal);

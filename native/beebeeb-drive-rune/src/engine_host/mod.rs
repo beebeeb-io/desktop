@@ -763,14 +763,15 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     /// (the account's own app lock) starts nothing here: its unlock does.
     fn switch_to(&self, id: &str) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.switch_account(id).map_err(|why| self.refused_switch(why))?;
+        let switched = leaving_finder(|| self.engine.switch_account(id));
+        switched.map_err(|why| self.refused_switch(why))?;
         let _ = self.start_sync();
         Ok(())
     }
 
     fn add_another(&self) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.add_another_account().map_err(|why| self.refused_switch(why))
+        leaving_finder(|| self.engine.add_another_account()).map_err(|why| self.refused_switch(why))
     }
 
     fn sign_out(&self, id: &str) -> Result<(), String> {
@@ -787,6 +788,19 @@ impl<C: CredentialStores + 'static> LiveEngine<C> {
         }
         why.words().to_string()
     }
+}
+
+/// macOS: a switch and an add leave this account, so its Finder location goes first, as at a sign-out (macOS keeps what
+/// it never handed over). `leave` then moves the session, and the session as it is after it says what follows: the
+/// location comes back for the account that is signed in now, also when nothing was moved. Elsewhere only `leave` runs.
+fn leaving_finder<T>(leave: impl FnOnce() -> T) -> T {
+    if cfg!(target_os = "macos") && finder_setup::sign_out().is_err() {
+        // Never the reason: it can name a place. The next account's start asks for the removal again.
+        tracing::warn!("account switch: the Finder removal was not confirmed");
+    }
+    let left = leave();
+    finder_setup::session_changed();
+    left
 }
 
 /// A switch and an add leave this session, and the engine only counts the office editors: the window's own answer
@@ -898,7 +912,12 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         }
         let (engine, folder, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
         self.starts
-            .ask(move || sync::start_sync_now(&engine, &folder, &first_run))
+            .ask(move || {
+                sync::start_sync_now(&engine, &folder, &first_run);
+                if engine.view().start == beebeeb_engine::sync_view::Start::Running {
+                    finder_setup::after_a_start();
+                }
+            })
             .map(|_| ())
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
@@ -909,7 +928,8 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         if self.starts.busy() {
             return refusal;
         }
-        sync::with_lost_folder_word(refusal, self.engine.lost_folder_word())
+        let off = sync::with_lost_folder_word(refusal, self.engine.lost_folder_word());
+        sync::with_finders_folder(off, finder_setup::untold_folder())
     }
 
     /// dc-111: what "Discard and switch" would lose, in the folder the refused start asked for (the settings' folder,
@@ -961,6 +981,7 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
                     tracing::info!(kept = done.kept, "keep aside: done");
                     // S14: in a first run this was the start that worked.
                     if done.start == Ok(beebeeb_engine::app::SyncStart::Started) {
+                        finder_setup::after_a_start();
                         setup::note_started_in(&*engine, &first_run, folder);
                     }
                 }
@@ -973,11 +994,15 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
-    /// M11: the card about a lost folder's changes opened: the engine's word is told, its folder kept for the button.
+    /// M11: the card about a lost folder's changes, or about files macOS kept, opened: it is told, its folder kept for the
+    /// button.
     fn lost_folder_told(&self) {
         if let Some(beebeeb_engine::app::LostFolderWord::Kept(kept)) = self.engine.lost_folder_word() {
             *self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner) = kept.folder;
             self.engine.forget_lost_folder_word();
+        } else if let Some(folder) = finder_setup::untold_folder() {
+            *self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.into());
+            finder_setup::folder_told();
         }
     }
 
