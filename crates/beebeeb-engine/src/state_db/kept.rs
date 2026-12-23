@@ -400,6 +400,26 @@ mod tests {
         assert!(db.settle_inherited_pins().unwrap().is_empty());
     }
 
+    /// A keep reads the folder before it writes: while another connection writes, it waits for that one, and it is not
+    /// refused because of what that one changed.
+    #[test]
+    fn a_keep_waits_for_another_writer() {
+        let (dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "in", "D/in.txt", Some("d"), false);
+        let other = Connection::open(dir.path().join("state.db")).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; UPDATE files SET modified_at = 2 WHERE file_id = 'in';")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(db.set_recursive_pin("d", true, 1).unwrap(), ["d", "in"]);
+        release.join().unwrap();
+        assert_eq!(db.kept_rows().unwrap().len(), 2);
+    }
+
     /// Nothing kept: no rows, zero and zero.
     #[test]
     fn nothing_kept_reads_as_zero() {

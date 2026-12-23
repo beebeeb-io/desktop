@@ -156,12 +156,17 @@ impl StateDb {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         kept_marks::put_back_conn(&tx)?;
-        let any_kept: bool = tx
-            .prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM files WHERE {PINNED_SQL})"))?
+        // Nothing is kept and nothing was said to be: one read, and no more.
+        let work: bool = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE {PINNED_SQL} OR kept_told = 1)"
+            ))?
             .query_row([], |row| row.get(0))?;
-        if any_kept {
-            settle_inherited_conn(&tx)?;
+        if !work {
+            tx.commit()?;
+            return Ok(Vec::new());
         }
+        settle_inherited_conn(&tx)?;
         let changed = log_kept_changes_conn(&tx)?;
         tx.commit()?;
         Ok(changed)

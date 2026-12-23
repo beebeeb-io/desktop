@@ -5,8 +5,8 @@ use super::*;
 
 const KEY: &str = "old_stops_released";
 
-/// An index every version before 0.9.4 makes when it opens the database, on every system. This one never does (its own has
-/// another name), so the index is there only when an older version ran since.
+/// An index the versions 0.9.1 to 0.9.3 make each time they open the database, on every system. This one never does (its own
+/// has another name), so the index is there only when one of them ran since.
 const OLDER_VERSION_RAN: &str = "idx_unknown_checks_mark_pending";
 
 /// Whether an older version ran since the last open, asked at every open, in its transaction: the releases of this file
