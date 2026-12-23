@@ -1008,7 +1008,6 @@ read
 read-only
 read_ms
 read_only
-read_only_share
 readable
 reader
 reading
