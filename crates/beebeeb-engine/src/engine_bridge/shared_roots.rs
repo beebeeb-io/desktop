@@ -200,8 +200,8 @@ impl EngineBridge {
     }
 
     /// The key that opens the name `meta` gives the shared item `id`. `None`: no key here opens the name, or none opens
-    /// the content while a copy on this PC depends on it: one an older version would be replaced in, or one whose name is
-    /// under this account's own key while its content may not be. The copy is then to stay. Without such a copy the name
+    /// the content while a copy on this PC depends on it: a copy of an older version, which this one would replace, or any
+    /// copy while the name is under this account's own key and the content may not be. The copy is then to stay. Without such a copy the name
     /// decides alone.
     /// `asks`: how many chunks may still be asked for in this refresh.
     async fn key_of_shared_version(
