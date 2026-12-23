@@ -348,6 +348,12 @@ pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
 }
 
+/// The path the row of the folder `folder_id` has now. A refresh wrote the path down before it listed the folder, and the
+/// folder can be renamed or moved here in between. `None`: it has no row.
+fn folder_place_now(db: &StateDb, folder_id: &str) -> Result<Option<String>, EngineError> {
+    Ok(db.get_file(folder_id)?.map(|folder| folder.path).filter(|path| !path.trim_matches('/').is_empty()))
+}
+
 /// `file_key`: the key that opens the served name (`EngineBridge::key_of_shared_version`). `None`: none does, and
 /// a file this PC knows keeps its name, version, size and times, so the copy here is not replaced by one that cannot be
 /// opened. It is marked until a name opens.
@@ -380,6 +386,8 @@ pub(super) fn apply_shared_metadata_file_row(
     // Read and written in one transaction: a landing or a delete in between is never written over, and a
     // folder's row and the new items in it change their place together.
     let row_and_contract = db.write_batch(usize::MAX)?;
+    let folder = parent_id.as_deref().map(|id| folder_place_now(db, id)).transpose()?.flatten();
+    let parent_rel_path = folder.as_deref().unwrap_or(parent_rel_path);
     let existing = db.get_file(file_id)?;
     let held_version = match &existing {
         Some(_) => db.get_file_contract_state(file_id)?.map_or(0, |contract| contract.current_version),
@@ -469,6 +477,8 @@ pub(super) fn shared_file_follows_its_folder(
 ) -> Result<(), EngineError> {
     // Read and written in one transaction, as above.
     let row_and_contract = db.write_batch(usize::MAX)?;
+    let folder = folder_place_now(db, parent_id)?;
+    let parent_rel_path = folder.as_deref().unwrap_or(parent_rel_path);
     let Some(row) = db.get_file(file_id)? else {
         return Ok(());
     };
