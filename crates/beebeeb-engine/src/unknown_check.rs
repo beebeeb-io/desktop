@@ -477,7 +477,8 @@ fn guard_row(
     );
     if decision.mark_not_in_sync && partly {
         // A version id is recorded only for a placeholder that was empty then: a fetch of this app put the bytes there,
-        // and the next open goes on with them or has them emptied. Marked, the file would never open again.
+        // and the next open goes on with them or has them emptied. Marked, it would open only once the mark is found to be
+        // the engine's own (`fill_guard::marked_by_the_engine`).
         if db.minted_version(&row.file_id)?.is_some() {
             return clear(&row.file_id);
         }
