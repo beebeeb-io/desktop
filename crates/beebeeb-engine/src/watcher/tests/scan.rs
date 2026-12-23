@@ -94,6 +94,32 @@ fn scan_queues_atomic_temp_rename_explorer_drop_as_uploading_row() {
     assert_uploading_row(&db, "renamed-write.txt", 30);
 }
 
+/// The app's own folder for what others shared is never made in the account, also under other capitals and while no
+/// share is known; a file put directly in it is not queued.
+#[test]
+fn the_container_of_shared_items_is_never_queued() {
+    for name in ["Shared with me", "shared With Me"] {
+        let temp = tempfile::tempdir().unwrap();
+        let sync_root = temp.path().join("sync-root");
+        let state_dir = temp.path().join("state");
+        let container = sync_root.join(name);
+        fs::create_dir_all(&container).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let (db, bridge) = test_bridge(&state_dir.join("state.db"));
+        let dropped = container.join("dropped.txt");
+        fs::write(&dropped, b"kept here").unwrap();
+
+        run_one_scan(&bridge, &sync_root);
+        dispatch_local_create(&bridge, &sync_root, &dropped, "notify");
+        run_one_scan(&bridge, &sync_root);
+
+        assert!(bridge.ensure_local_folder(&sync_root, &container).is_none(), "{name}");
+        assert_eq!(db.list_due_operations(i64::MAX).unwrap().len(), 0, "{name}");
+        assert!(db.list_files().unwrap().is_empty(), "{name}");
+        assert_eq!(fs::read(&dropped).unwrap(), b"kept here", "{name}");
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn round6_real_watcher_uses_queued_file_identity() {

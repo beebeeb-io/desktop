@@ -153,6 +153,17 @@ pub(crate) fn rows_where_they_are(
     Ok(rows)
 }
 
+/// Whether the container on disk may still have the identity of the own folder `file_id`, which an earlier version took it
+/// for: that folder has a place of its own now, and this entry is not it.
+pub(crate) fn is_left_on_the_container(db: &StateDb, file_id: &str) -> Result<bool, rusqlite::Error> {
+    for left in db.left_on_the_container()? {
+        if left == file_id || item_id_of(db, &left)? == file_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn names_item(db: &StateDb, identity: &EntryIdentity, file_id: &str) -> Result<bool, rusqlite::Error> {
     Ok(match identity {
         EntryIdentity::Names(id) => id == file_id || item_id_of(db, id)? == file_id,
@@ -169,6 +180,10 @@ pub(crate) fn folder_at(db: &StateDb, sync_root: &Path, dir: &Path) -> ParentFol
     let Some(rel) = relative_db_path(sync_root, dir) else {
         return ParentFolder::Unknown;
     };
+    // No item, whatever identity an earlier version left on it: nothing directly in it is sent.
+    if crate::shared_container::is_container(&rel) {
+        return ParentFolder::Unknown;
+    }
     match entry_identity_at(dir) {
         EntryIdentity::Names(id) => match item_id_of(db, &id).and_then(|id| db.get_file(&id)) {
             Ok(Some(row)) if row.status != FileStatus::Trashing => {
@@ -233,6 +248,9 @@ pub(crate) fn entry_found(
     let Some(row) = db.get_file(&id)?.filter(|row| row.status != FileStatus::Trashing) else {
         return Ok(EntryFound::NotAnItem);
     };
+    if crate::shared_container::is_container(&rel) && is_left_on_the_container(db, &id)? {
+        return Ok(EntryFound::NotAnItem);
+    }
     // The row's own path in the folder as it is on disk, without the item's own line.
     let row_path = row.path.trim_matches('/');
     // A name that could not be read is no place: nothing is concluded, and never sent over it.
