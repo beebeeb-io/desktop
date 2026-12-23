@@ -1278,7 +1278,7 @@ impl EngineBridge {
 
     /// A sealed Office save's staged blob, opened under the account key and bound to the op's file id. A blob that
     /// does not open (damaged, another account's) is a retry with a fixed text: nothing is dropped from the queue.
-    fn open_sealed_office(
+    pub(super) fn open_sealed_office(
         &self,
         op: &PendingOperation,
         payload_path: &Path,

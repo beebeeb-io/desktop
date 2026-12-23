@@ -835,6 +835,8 @@ async fn sync_tick_pull(
 
     // 0.9.3: the list that settles trashed rows, asked for again when its wait is over (`state_db/trash_settle.rs`).
     bridge.db().ask_owed_trash_list(now_secs)?;
+    // 0.9.4: the deletes for good that wait for a file that could not be kept.
+    applied_item_ids.extend(bridge.retry_deletes_for_good(sync_root, now_secs)?);
 
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
@@ -1653,7 +1655,9 @@ fn apply_snapshot_rows(
     // fetch (a just-completed upload the snapshot predates), and refuses to prune
     // the whole tree on a suspicious EMPTY snapshot (see its doc) — so neither an
     // in-flight local create nor a just-uploaded file is ever collateral.
-    let pruned = crate::drive_v2::model::drop_absent_rows(bridge.db(), &seen, snapshot_fetched_at)?;
+    let pruned = crate::drive_v2::model::drop_absent_rows_with(bridge.db(), &seen, snapshot_fetched_at, &mut |file_id| {
+        bridge.delete_once_kept(sync_root, file_id, |rows| rows)
+    })?;
     if !pruned.is_empty() {
         tracing::info!(count = pruned.len(), "sync_tick: pruned rows absent from snapshot");
         // task 0806: removing only the DB row left the on-disk Cloud Files
@@ -1996,12 +2000,9 @@ pub(super) fn apply_sync_op(
                 // The item is GONE server-side (irreversible): drop the row —
                 // Trashing rows leave the trash view, live rows leave the tree
                 // (unchanged 0806 behavior for a live row).
-                let _landing = trash_landing();
-                let removed = bridge.db().delete_file_subtree(id)?;
+                // 0.9.4: a file in it that was never sent is kept first; while that fails the rows stay in the Trash.
                 applied.push(id.to_string());
-                applied.extend(removed.iter().map(|row| row.file_id.clone()));
-                let removed = leave_what_was_put_back(bridge.db(), sync_root, removed);
-                remove_pruned_placeholders(bridge.db(), sync_root, &removed);
+                applied.extend(bridge.delete_for_good(sync_root, id, now_secs)?);
             }
             None => {
                 let orphans = bridge.db().delete_orphaned_children_of_absent_folder(id)?;

@@ -639,6 +639,9 @@ mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+// 0.9.4: what a delete for good would take of files that were never sent.
+mod unsent_before_delete;
+pub use unsent_before_delete::{SubtreeDelete, UnsentCopy, UnsentFile, UnsentKeeping};
 mod trash_fold;
 mod trash_settle;
 mod schema;
