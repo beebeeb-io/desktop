@@ -369,6 +369,43 @@ fn subscription_refusal_is_honest() {
     assert!(!kept(&source));
 }
 
+/// The code page goes back to the password page after that refusal: the reason still shows there, and goes with the
+/// next page.
+#[test]
+fn a_plan_in_the_way_is_still_said_on_the_password_page() {
+    use crate::frames::account::{go, poll};
+
+    let fake = fake();
+    let mut source = Source::new(signed_in(&fake));
+    fake.mode.store(PLAN_STILL_CHARGED, Ordering::SeqCst);
+    let confirmation = proven(&mut source);
+    let mut state = crate::init();
+    state.account.source = Some(Box::new(source));
+    go(&mut state, "DW-A80");
+    let env = rune::Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+    let mut rt = rune::Runtime::new(state, crate::view, (958.0, 638.0), env);
+    rt.poll = Some(|s: &mut crate::State, _: f64, tx: &mut rune::Tx| poll(s, tx));
+    rt.frame(0.0);
+    rt.frame(0.016);
+    rt.update(move |s, _| {
+        let source = s.account.source.as_deref_mut().expect("a source");
+        let refused = source.request_deletion(confirmation, CODE, false);
+        assert!(refused.expect_err("refused").confirmation.is_none());
+        go(s, "DW-A58");
+    });
+    let said = |rt: &rune::Runtime<crate::State>| rt.state.account.source.as_ref().and_then(|s| s.notice());
+    rt.frame(0.032);
+    rt.frame(0.048);
+    assert_eq!(said(&rt), Some(PLAN_FIRST));
+    rt.update(|s, _| go(s, "DW-A51"));
+    rt.frame(0.064);
+    rt.frame(0.08);
+    assert_eq!(said(&rt), None, "it belongs to these two pages");
+}
+
 /// A plan a store renews: told first, with everything typed still kept, and the word goes along with every request
 /// of the same confirmation, a wrong code in between or not.
 #[test]

@@ -486,9 +486,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     };
     if ui.told_open != now {
+        // The code page went back to the password page: the toast says why, and goes by its own time.
+        let step_back = ui.told_open == Some(Pane::DeleteFactor) && now == Some(Pane::Delete);
         ui.told_open = now;
-        // A toast belongs to the pane it was said over.
-        source.clear_notice();
+        // Any other toast belongs to the pane it was said over.
+        if !step_back {
+            source.clear_notice();
+        }
         match now {
             Some(pane) => source.opened(pane),
             // No account pane shows: the source reads nothing more until one opens.
