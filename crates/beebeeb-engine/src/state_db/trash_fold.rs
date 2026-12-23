@@ -325,12 +325,14 @@ impl StateDb {
         rows_to_take_back_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
     }
 
-    /// Whether the trash of `file_id` in the queue was tried before.
+    /// Whether the trash of `file_id` in the queue was tried before, or was not sent because what replaces the item waits
+    /// itself ([`WAITS_FOR_ITEM_KEY`], no attempt): it can be hours old then.
     pub fn trash_was_tried(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0)",
-            params![file_id],
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'
+                              AND (attempts != 0 OR last_error = ?2))",
+            params![file_id, WAITS_FOR_ITEM_KEY],
             |row| row.get(0),
         )
     }
@@ -407,9 +409,10 @@ impl StateDb {
     }
 
     /// The person took back a delete made in the app of `file_id`, whose trash waits in the queue and of which no try
-    /// reached the server ([`NO_CONNECTION`]): it leaves the queue, and the item is live again, a folder with what went with it. The app took their entries out of
-    /// the sync folder itself, but for those of `stays`; `here` are the files whose bytes are wholly on this PC. `false`:
-    /// nothing is written; the trash may have reached the server, was folded into a folder's, or its folder is not live.
+    /// reached the server ([`NO_CONNECTION`]): it leaves the queue, and the item is live again, a folder with what
+    /// went with it. The app took their entries out of the sync folder itself, but for those of `stays`; `here` are
+    /// the files whose bytes are wholly on this PC. `false`: nothing is written; the trash may have reached the
+    /// server, was folded into a folder's, or its folder is not live.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn take_back_app_trash(
         &self,

@@ -440,11 +440,16 @@ impl EngineBridge {
                 || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
     }
 
+    /// 0.9.4: whether no earlier try of the trash `op` reached the server.
+    pub(super) fn trash_was_never_sent(op: &PendingOperation) -> bool {
+        op.kind == OperationKind::TrashFile
+            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+    }
+
     /// 0.9.4: whether no try of the trash `op` of a shared item has reached the server, this one, which failed with `error`,
     /// included: only a request that got no connection is known not to have.
     pub(super) fn trash_never_left(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
-        op.kind == OperationKind::TrashFile
-            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+        Self::trash_was_never_sent(op)
             && error
                 .chain()
                 .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))
