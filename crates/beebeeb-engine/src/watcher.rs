@@ -841,13 +841,13 @@ fn fold_a_safe_save(
     if !new_bytes.is_file() {
         return false;
     }
-    // The file there is a new item of this PC (under other capitals): its bytes are not this item's. The delete is queued
-    // and waits, and the rename is taken back when it is looked at (`a_save_is_no_rename`).
-    if is_somebody_elses(db, &entry.file_id)
-        && crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &vacated.on_disk, &entry.file_id)
-            .unwrap_or(true)
-    {
-        return false;
+    // The file there is a new item of this PC (under other capitals): its bytes are not this item's.
+    if is_somebody_elses(db, &entry.file_id) {
+        match crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &vacated.on_disk, &entry.file_id) {
+            Ok(false) => {}
+            Ok(true) => return fold_beside_a_new_item(db, &entry.file_id, &vacated.path),
+            Err(_) => return false,
+        }
     }
     // Another row may have the item's path in the account, but not its entry's place here. One that is only online and
     // has no line has nothing on this PC (a new file made elsewhere under the old name): these bytes are not its.
@@ -899,6 +899,26 @@ fn fold_a_safe_save(
     }
     tracing::info!("upload driver: a safe save kept the file (rename folded back)");
     handle_settled_path(bridge, sync_root, &new_bytes);
+    true
+}
+
+/// The rename of `file_id`, a file somebody else shared, is not sent and its delete is none: the new file at `vacated` is an
+/// item of its own. This one has no entry then: it is online only, and gets one once the place is free. `false`: the rename
+/// was not taken back, and the delete is one as before.
+fn fold_beside_a_new_item(db: &crate::state_db::StateDb, file_id: &str, vacated: &str) -> bool {
+    use crate::state_db::FileStatus;
+    if !db.fold_local_rename(file_id, vacated).unwrap_or(false) {
+        return false;
+    }
+    let online_only = db
+        .set_status_if(file_id, FileStatus::Local, FileStatus::CloudOnly)
+        .and_then(|_| db.placeholder_is_gone(file_id))
+        .and_then(|()| db.forget_moved_place(file_id));
+    if let Err(e) = online_only {
+        tracing::warn!(error = %e, "upload driver: a row beside a new file could not be made online only");
+    }
+    crate::state_db::note_places_freed();
+    tracing::info!("upload driver: a safe save kept the file (its rename is not sent)");
     true
 }
 
