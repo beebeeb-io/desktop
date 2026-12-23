@@ -6,8 +6,10 @@
 //! 1. A change on disk (modified data, or not in sync) and no download of the file running here: the fetch fails, the
 //!    bytes stay, and the change is held (`engine_bridge::partly_edited::hold`). A change made WHILE a download runs
 //!    (its bytes are of the version being served) does not stop it: only what is missing is still sent.
+//!    Not in sync is no change when only the engine marked the file so and nobody wrote into it
+//!    ([`marked_by_the_engine`]): its bytes are part of a version nobody can name, so 2 applies.
 //! 2. Bytes of another version than the one served, or of one nobody can name: the fetch fails and the row is marked
-//!    for the stale-ranges pass, which empties the placeholder (it refuses one that is not in sync). The next open
+//!    for the stale-ranges pass, which empties the placeholder (it refuses one that holds a change). The next open
 //!    fetches the version the server has.
 //! 3. A placeholder that holds nothing takes the served version as its identity before its first byte.
 //! 4. Before each transfer: still the same size and the same version, and ranges that are on disk are left alone.
@@ -39,8 +41,9 @@ struct Holds {
     modified: i64,
     in_sync: bool,
     size: i64,
-    /// The file's last write, for the held edit's fingerprint.
+    /// The file's last write, for the held edit's fingerprint and [`Holds::unwritten`].
     written: u64,
+    created: u64,
     /// The file's id on its volume, as the callback names it.
     file_index: i64,
 }
@@ -57,6 +60,53 @@ impl Holds {
     /// Bytes no fetch put there, or bytes marked as not the server's.
     fn edited(&self) -> bool {
         !self.nothing() && (self.modified > 0 || !self.in_sync)
+    }
+
+    /// Whether the time of the last write says that nobody wrote into this partly downloaded file. One of these is enough:
+    /// - It is a whole second. The engine makes and empties every placeholder with one, no fetch, mark or pin moves it,
+    ///   and a program's write leaves the time of that moment, which has a fraction.
+    /// - The file was made on this PC (so its creation has a fraction) and was last written before the account had it.
+    ///   Only part of it is here, so it was emptied since, which came after the account had it.
+    fn unwritten(&self, db: &StateDb, file_id: &str) -> bool {
+        const SECOND: u64 = 10_000_000;
+        if self.written == 0 {
+            return false;
+        }
+        self.written.is_multiple_of(SECOND)
+            || (!self.created.is_multiple_of(SECOND)
+                && matches!(db.server_created_at(file_id), Ok(Some(at))
+                    if super::placeholders::unix_to_filetime(at) as u64 > self.written))
+    }
+
+    /// See [`marked_by_the_engine`].
+    fn marked_by_the_engine(&self, db: &StateDb, file_id: &str) -> bool {
+        !self.nothing()
+            && !self.whole()
+            && !self.in_sync
+            && self.modified == 0
+            && self.unwritten(db, file_id)
+            && matches!(db.place_write(file_id), Ok(None))
+    }
+
+    /// The bytes are only marked by the engine, and are now to be emptied: the row says so and no change is held for
+    /// them. `false`: they are, or may be, a change.
+    fn given_up(&self, db: &StateDb, file_id: &str) -> bool {
+        if !self.marked_by_the_engine(db, file_id) {
+            return false;
+        }
+        match db.mark_unwritten_ranges_stale(file_id) {
+            Ok(Some(new)) => {
+                if new {
+                    tracing::info!(file_id = %file_id, "only the engine marked the bytes on disk as changed; they are emptied before the next fetch");
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(file_id = %file_id, error = %e, "the bytes on disk could not be marked as another version's");
+                false
+            }
+        }
     }
 
     /// The change is held. Not one in a file that is whole by now: that one is compared and sent as any other.
@@ -94,18 +144,28 @@ fn read(file: &std::fs::File) -> Option<(Holds, Vec<u8>)> {
         in_sync: info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC,
         size: i64::try_from(metadata.len()).ok()?,
         written: metadata.last_write_time(),
+        created: metadata.creation_time(),
         file_index: info.FileId,
     };
     Some((holds, identity.to_vec()))
 }
 
-/// The scan's look (`engine_bridge::partly_edited`): a change in the partly downloaded file at `path` is held.
-/// Nothing is fetched and nothing on disk is changed.
+/// Whether `file`, only partly on disk and not in sync, was marked so by the engine and by nobody's change. The
+/// start-up guard marks every file whose content it does not know, so that nothing frees it; a file that an older version
+/// downloaded in part, or gave up on, got that mark too, and would never open again if it counted as a change.
+/// All of it has to hold: no modified data, a last write that is not a person's ([`Holds::unwritten`]), and no save of
+/// this PC's own placed there. In doubt it is a change.
+pub(super) fn marked_by_the_engine(db: &StateDb, file: &std::fs::File, file_id: &str) -> bool {
+    read(file).is_some_and(|(holds, _)| holds.marked_by_the_engine(db, file_id))
+}
+
+/// The scan's look (`engine_bridge::partly_edited`): a change in the partly downloaded file at `path` is held, and one
+/// that only the engine marked is given to the stale-ranges pass. Nothing is fetched and nothing on disk is changed.
 pub fn hold_if_edited(db: &StateDb, path: &Path, file_id: &str) {
     let Some((holds, identity)) = super::placeholders::open_for_state(path).ok().and_then(|file| read(&file)) else {
         return;
     };
-    if identity == file_id.as_bytes() && holds.edited() {
+    if identity == file_id.as_bytes() && holds.edited() && !holds.given_up(db, file_id) {
         holds.hold(db, file_id);
     }
 }
@@ -189,8 +249,7 @@ impl<'a> Guard<'a> {
             if running {
                 return Ok(());
             }
-            holds.hold(self.db, self.file_id);
-            return Err(FillRefused("changed"));
+            return Err(self.refuse_edited(&holds));
         }
         // Marked by an earlier fetch and not emptied yet: no download, whose bytes could not be used.
         match self.db.minted_version(self.file_id) {
@@ -212,15 +271,19 @@ impl<'a> Guard<'a> {
             let _ = self.db.release_unsent_edit(self.file_id);
         } else {
             if holds.edited() && !joined {
-                holds.hold(self.db, self.file_id);
-                return Err(FillRefused("changed"));
+                return Err(self.refuse_edited(&holds));
             }
             let filled = self.db.filled_version(self.file_id).map_err(|_| FillRefused("row"))?;
             match bytes_on_disk(&filled, served) {
                 BytesOnDisk::Same => {}
                 BytesOnDisk::Unknown if joined => {}
                 _ => {
-                    if !holds.edited() && !holds.whole() && !joined {
+                    // A file of unknown content the start-up guard has not marked yet, with a write in it that is not
+                    // the engine's: left as it is until the guard has looked at it.
+                    let unsure = filled.minted_object_version_id.is_none()
+                        && !holds.unwritten(self.db, self.file_id)
+                        && self.db.is_unknown_content(self.file_id).unwrap_or(true);
+                    if !holds.edited() && !holds.whole() && !joined && !unsure {
                         self.mark_stale();
                     }
                     return Err(FillRefused("version"));
@@ -229,6 +292,16 @@ impl<'a> Guard<'a> {
         }
         *self.served.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(served.clone());
         Ok(())
+    }
+
+    /// Nothing may be fetched into a file that reads as changed: the change is held, or, when only the engine marked it,
+    /// the file is emptied first.
+    fn refuse_edited(&self, holds: &Holds) -> FillRefused {
+        if holds.given_up(self.db, self.file_id) {
+            return FillRefused("version");
+        }
+        holds.hold(self.db, self.file_id);
+        FillRefused("changed")
     }
 
     fn mark_stale(&self) {
