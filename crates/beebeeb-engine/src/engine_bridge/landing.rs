@@ -1288,6 +1288,64 @@ pub(super) fn remove_empty_kept_folders(db: &StateDb, sync_root: &Path) {
     }
 }
 
+/// `rows` were deleted for good. One that was in the Trash left nothing in the sync folder, or a record of what could
+/// not be removed: a file of it that is whole at its place was put back there, and may be the last copy. It becomes an
+/// ordinary file, which the scan sends as a new one. Returned: the rows whose entries are to be removed. One that
+/// cannot be made ordinary now (it is open) stays as it is.
+#[cfg(target_os = "windows")]
+pub(super) fn leave_what_was_put_back(
+    db: &StateDb,
+    sync_root: &Path,
+    mut rows: Vec<crate::state_db::PrunedRow>,
+) -> Vec<crate::state_db::PrunedRow> {
+    let (mut kept, mut failed) = (0_usize, 0_usize);
+    rows.retain(|row| {
+        let Some(path) = put_back_at(db, sync_root, row) else {
+            return true;
+        };
+        match crate::windows_cf::registration_teardown::revert(&path) {
+            Ok(_) => kept += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(file_id = %row.file_id, kind = ?error.kind(), "a file put back from the Trash could not be made a new one; it stays");
+            }
+        }
+        false
+    });
+    if kept + failed > 0 {
+        tracing::info!(kept, failed, "files put back from the Trash stay on this PC as new files");
+    }
+    rows
+}
+
+/// Nothing is removed from the folder on the other systems.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn leave_what_was_put_back(
+    _db: &StateDb,
+    _sync_root: &Path,
+    rows: Vec<crate::state_db::PrunedRow>,
+) -> Vec<crate::state_db::PrunedRow> {
+    rows
+}
+
+/// Where the file of `row`, which was in the Trash, is whole in the sync folder again. Not one this PC could not remove
+/// then, and none in the Backups tree.
+#[cfg(target_os = "windows")]
+fn put_back_at(db: &StateDb, sync_root: &Path, row: &crate::state_db::PrunedRow) -> Option<PathBuf> {
+    if row.is_dir || !row.was_trashing {
+        return None;
+    }
+    let path = EngineBridge::placeholder_path_under(sync_root, row.entry_path())?;
+    let identity = crate::unknown_check::entry_identity_at(&path);
+    let put_back = matches!(identity, EntryIdentity::Names(_))
+        && crate::unknown_check::ownership(db, &identity, &row.file_id, row.entry_path()) == Ownership::Own
+        && crate::windows_cf::placeholders::fully_on_disk(&path)
+        && matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None))
+        && matches!(db.is_kept_original(&rel_under(sync_root, &path)), Ok(false))
+        && crate::backup_protect::protected_destination(db, row.entry_path()).is_none();
+    put_back.then_some(path)
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn remove_pruned_placeholders(db: &StateDb, sync_root: &Path, rows: &[crate::state_db::PrunedRow]) {
     remove_pruned_entries(
