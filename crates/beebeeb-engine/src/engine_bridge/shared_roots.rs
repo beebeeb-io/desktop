@@ -13,6 +13,13 @@ const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Beebeeb was asked). In memory only.
 static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
     std::sync::LazyLock::new(Default::default);
+/// How often Beebeeb is asked which version a file shared on its own is at: the list of shares does not name it.
+const VERSION_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
+/// At most this many files are asked about in one refresh, the longest ago first.
+const VERSIONS_ASKED_AT_ONCE: usize = 20;
+/// When the version of each of those files was asked for. In memory only.
+static VERSION_ASKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl EngineBridge {
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
@@ -279,6 +286,30 @@ impl EngineBridge {
         }
     }
 
+    /// A file shared on its own is brought to the version Beebeeb names, so an older copy on this PC is fetched again
+    /// and the app's editor knows what a save is based on. Best effort: after a request that failed the others wait for
+    /// the next refresh, and that one for [`VERSION_ASKED_EVERY`].
+    async fn ask_shared_file_versions(&self, roots: &[SharedRootMapping]) {
+        for file_id in versions_to_ask(roots) {
+            VERSION_ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(file_id.clone(), Instant::now());
+            let Ok(file) = self.api.get_file(&file_id).await else {
+                return;
+            };
+            let served = &file["download_version"];
+            let Some(version) = served["version_number"].as_i64().filter(|version| *version > 0) else {
+                continue;
+            };
+            let object_version_id = served["object_version_id"].as_str();
+            let size = file["size_bytes"].as_i64();
+            if let Err(error) = self.db.shared_version_told(&file_id, version, object_version_id, size) {
+                tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
+            }
+        }
+    }
+
     pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
         let body = self.api.list_shared_roots().await?;
         let roots = shared_roots_from_invite_response(&body);
@@ -370,6 +401,7 @@ impl EngineBridge {
         }
 
         self.settle_shared_roots(&roots).await;
+        self.ask_shared_file_versions(&roots).await;
 
         // dc-136d: the names no key opened are tried again once the accepted share's key is here. Best effort.
         if accepted && let Err(error) = self.db.retry_unreadable_names() {
@@ -396,6 +428,26 @@ impl EngineBridge {
             removed_cache_paths,
         })
     }
+}
+
+/// The files shared on their own whose version is to be asked for now, at most [`VERSIONS_ASKED_AT_ONCE`]: never asked,
+/// then the longest ago. A share that is gone is forgotten.
+fn versions_to_ask(roots: &[SharedRootMapping]) -> Vec<String> {
+    let files: HashSet<&str> = roots
+        .iter()
+        .filter(|root| !root.is_folder && !root.claimed)
+        .map(|root| root.file_id.as_str())
+        .collect();
+    let mut asked = VERSION_ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    asked.retain(|file_id, _| files.contains(file_id.as_str()));
+    let mut due: Vec<(Option<Instant>, &str)> = files
+        .into_iter()
+        .map(|file_id| (asked.get(file_id).copied(), file_id))
+        .filter(|(at, _)| at.is_none_or(|at| at.elapsed() >= VERSION_ASKED_EVERY))
+        .collect();
+    due.sort_unstable();
+    due.truncate(VERSIONS_ASKED_AT_ONCE);
+    due.into_iter().map(|(_, file_id)| file_id.to_string()).collect()
 }
 
 /// Whether `due` says so of when `row` was looked at last at this path (`None`: never); then it is looked at now.

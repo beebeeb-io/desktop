@@ -750,6 +750,31 @@ impl StateDb {
         tx.commit()?;
         Ok(changed)
     }
+    /// The version the service names for a file shared on its own: the list of shares names none. Only a newer version
+    /// (or the missing id of the same one) is written, and only on a row with nothing on its way: a change that is
+    /// still to be sent, or a delete, has its own way to the version it needs. Returns whether the row changed.
+    pub(crate) fn shared_version_told(
+        &self,
+        file_id: &str,
+        version: i64,
+        object_version_id: Option<&str>,
+        size: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE files SET current_version = ?2, current_object_version_id = ?3,
+                              size_bytes = COALESCE(?4, size_bytes)
+             WHERE file_id = ?1 AND namespace = 'shared_with_me' AND item_kind = 'file'
+               AND status IN ('local', 'cloud_only', 'downloading')
+               AND (current_version < ?2
+                    OR (current_version = ?2 AND current_object_version_id IS NULL AND ?3 IS NOT NULL))",
+            params![file_id, version, object_version_id, size],
+        )? == 1;
+        if changed {
+            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+        }
+        Ok(changed)
+    }
     /// §9.1 (m-8): a Finder write's attempt marks its row `Uploading`, except a `Trashing` row,
     /// which keeps its trash presentation. One statement, so a trash applied meanwhile is never
     /// overwritten. A flip is recorded for the system, as [`Self::set_status`] does.
