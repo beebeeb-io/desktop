@@ -278,12 +278,26 @@ pub(super) fn send_rename(
         Ok(None) => {}
         Err(_) => return Rename::Later,
     }
+    // The app's own folder for what others shared has no place for it: it goes back, and nothing is sent.
+    if crate::shared_container::is_container(&target_rel)
+        || (!folder_stays(&was) && shared_folder::has_no_place_for(db, sync_root, &row, &target_rel))
+    {
+        if matches!(was, Was::There) {
+            return Rename::Known;
+        }
+        if let Err(e) = entry_is_at(db, sync_root, target, &target_rel, file_id) {
+            tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
+            return Rename::Later;
+        }
+        tracing::info!("upload driver: a rename or move that is not allowed is not sent; it is put back");
+        return Rename::Known;
+    }
     let name = match &was {
         Was::At(from, _) if name_of(from) == name => name_of(old_path),
         _ => name,
     };
     let frees_its_place = matches!(was, Was::AtItsRow) && below_its_old_place(db, sync_root, &row, &target_rel, name);
-    let folder_stays = frees_its_place || folder_stays(&was);
+    let folder_stays = frees_its_place || folder_stays(&was) || shared_folder::stays_in_it(old_path, &target_rel);
     let parent_id = if folder_stays {
         row.parent_id.clone()
     } else {

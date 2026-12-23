@@ -92,9 +92,11 @@ fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
 }
 
 fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
-    db.child_names_lowercase(parent_id)
-        .map(|names| names.contains(&name.to_lowercase()))
-        .unwrap_or(true)
+    crate::shared_container::has_the_name(parent_id, name)
+        || db
+            .child_names_lowercase(parent_id)
+            .map(|names| names.contains(&name.to_lowercase()))
+            .unwrap_or(true)
 }
 
 fn create_target(parent: Option<&FileEntry>, name: &str, rel: String, kind: FinderWriteItemKind) -> FinderWriteTarget {

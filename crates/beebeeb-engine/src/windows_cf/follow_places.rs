@@ -157,8 +157,12 @@ impl Disk for SyncFolder<'_> {
             Ok(Some(_)) => return Renamed::Taken,
             Err(_) => return Renamed::InUse,
         }
-        if target.parent().is_none_or(|folder| !folder.is_dir()) {
-            return Renamed::NoFolder;
+        if let Some(folder) = target.parent().filter(|folder| !folder.is_dir()) {
+            // No row stands for the app's own folder for what others shared, so nothing else makes it for an entry that
+            // goes back into it.
+            if !crate::shared_container::is_directly_in(to) || crate::config::ensure_directory(folder).is_err() {
+                return Renamed::NoFolder;
+            }
         }
         let file = match Self::open(&source, DELETE.0 | FILE_READ_ATTRIBUTES.0) {
             Ok(file) => file,

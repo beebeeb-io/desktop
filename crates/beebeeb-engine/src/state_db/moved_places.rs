@@ -193,7 +193,8 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
              WHERE parent_id = OLD.file_id AND ({old} != '' OR {own});
              DELETE FROM moved_places WHERE file_id = OLD.file_id;
          END;"
-    ))
+    ))?;
+    super::shared_container::place_own_folders_beside(conn)
 }
 
 /// The row of `file_id` is where its entry is, or its entry is gone: no line.

@@ -148,6 +148,7 @@ mod tuning;
 use tuning::*;
 
 mod missing_files;
+mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
 #[cfg(target_os = "windows")]
@@ -253,10 +254,15 @@ pub(crate) fn run_scan(
         // Idempotent: `ensure_local_folder` returns the existing id on later scans.
         |dir_path: &std::path::Path, stamp: &DiskStamp| {
             visited.set(visited.get() + 1);
-            memo.folders.saw(dir_path, stamp);
             if let Some(walk) = &seen_now {
                 walk.saw_folder(sync_root, dir_path);
             }
+            // The app's own folder for what others shared: never made in the account.
+            if shared_folder::is_the_container(sync_root, dir_path) {
+                shared_folder::found(bridge, sync_root, dir_path, stamp.entry_id(), &renames_sent, &unread, &ask_again);
+                return;
+            }
+            memo.folders.saw(dir_path, stamp);
             // RE-e (11-24: 12 POST /files/folder on prod right after the first load): a Cloud Files placeholder
             // folder was minted by the engine from a server row, so it is never a new local folder, even while no
             // row is found at its path (the first pull still writing, a remote rename or a prune not reconciled

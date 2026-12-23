@@ -155,8 +155,8 @@ mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
 mod entry_found;
 pub(crate) use entry_found::{
-    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, item_by_place, item_id_of, moved_here_to, names_another,
-    place_as_line, rows_where_they_are, same_place,
+    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, is_left_on_the_container, item_by_place, item_id_of,
+    moved_here_to, names_another, place_as_line, rows_where_they_are, same_place,
 };
 pub use entry_found::{entry_place, is_items_own, try_entry_place};
 mod not_sent_here;
