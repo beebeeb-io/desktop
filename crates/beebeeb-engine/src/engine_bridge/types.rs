@@ -322,7 +322,7 @@ impl DueOperations {
     /// second after the one before it landed 33 s late). So: `now`, moved on by what the pass took, and one second
     /// more for the part of its second that `now` left out (never behind the present; a retry time may be met up to
     /// a second early).
-    fn present(&self, now: i64) -> i64 {
+    pub(super) fn present(&self, now: i64) -> i64 {
         let took = i64::try_from(self.began.elapsed().as_secs()).unwrap_or(i64::MAX);
         now.saturating_add(took).saturating_add(1)
     }

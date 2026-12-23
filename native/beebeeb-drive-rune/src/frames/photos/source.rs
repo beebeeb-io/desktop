@@ -338,6 +338,11 @@ pub trait PhotosSource {
     /// Moves items to Beebeeb's Trash; `restore` brings them back (Undo). `Ok` and `Err` as [`Self::keep_offline`].
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
     fn restore(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
+    /// Can Undo bring back this photo, which was moved to Trash? `false`: it is somebody else's and already in its
+    /// owner's Trash.
+    fn can_restore(&self, _id: PhotoId) -> bool {
+        true
+    }
     /// Starts downloading the original of `id` into memory (one at a time; the earlier one stops). Progress and the
     /// end arrive through [`Self::pump`]. `false`: nothing is started (a fixture, a video, too large, locked).
     fn download_original(&mut self, _id: PhotoId) -> bool {

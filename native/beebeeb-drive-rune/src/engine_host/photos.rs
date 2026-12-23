@@ -2376,4 +2376,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let rows = self.rows(ids).ok_or(Left::Unavailable)?;
         self.trash.restore(&rows).map_err(left_of)
     }
+
+    fn can_restore(&self, id: PhotoId) -> bool {
+        self.rows(&[id]).is_some_and(|rows| rows.iter().all(|row| self.trash.can_restore(&row.id)))
+    }
 }

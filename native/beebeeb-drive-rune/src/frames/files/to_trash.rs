@@ -38,6 +38,9 @@ pub struct Ui {
     /// The folder each row Undo holds was moved from (by id): an Undo answered while another folder is shown puts
     /// nothing in that one. A row with no entry is the folder shown's.
     pub from: HashMap<String, Option<String>>,
+    /// The last answer moved items, and Undo brings none of them back (`FilesSource::can_restore`): its message has no
+    /// Undo button.
+    pub for_good: bool,
 }
 
 /// A row whose move to Trash is on its way: the row, the place it had at the press and the folder it was shown in.
@@ -108,6 +111,7 @@ impl State {
             return;
         }
         self.actions.undo = self.take_out(&ids);
+        self.actions.trash.for_good = false;
         self.clear_selection();
         self.show_toast(Toast::Trashed, tx);
     }
@@ -237,6 +241,10 @@ impl State {
             self.actions
                 .undo
                 .retain(|(_, held)| !moved.iter().any(|(_, item)| item.id == held.id));
+            moved.retain(|(_, item)| self.actions.source.can_restore(&item.id));
+            if any {
+                self.actions.trash.for_good = moved.is_empty();
+            }
             self.actions.undo.extend(moved);
             (shown, any)
         } else {
