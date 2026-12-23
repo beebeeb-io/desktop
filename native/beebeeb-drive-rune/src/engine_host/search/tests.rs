@@ -1013,9 +1013,9 @@ fn the_window_tells_the_source_to_forget_when_its_account_changes() {
     frames(&mut rt);
 }
 
-/// A `{:?}` of a result, of the index or of one of its records prints no name, no place and no id.
+/// A `{:?}` of a result, of its record or of the answer prints no name, no place and no id.
 #[test]
-fn a_result_and_the_index_print_no_name() {
+fn a_result_and_its_record_print_no_name() {
     let host = host(Some(ME));
     let mut source = opened(&host);
     let hits = found(&mut source, "contract", Narrow::All);
@@ -1033,7 +1033,9 @@ fn a_result_and_the_index_print_no_name() {
     ] {
         assert!(!printed.contains(secret), "{secret} is printed: {printed}");
     }
-    assert!(printed.contains("Hit") && printed.contains("records: 5"), "{printed}");
+    for printed_type in ["Hit", "DesktopSearchResult", "Found"] {
+        assert!(printed.contains(printed_type), "{printed}");
+    }
 }
 
 /// The ways the turn moves on after A searched: a lock; a lock and an unlock (the same account in another turn, with
@@ -1342,7 +1344,8 @@ fn a_results_shared_line_says_how_it_is_shared_once_the_shares_are_read() {
         .lock()
         .unwrap()
         .insert("f-signed".into(), "Anyone with the link".into());
-    let source = opened(&host);
+    let mut source = opened(&host);
+    found(&mut source, "contract", Narrow::All);
     assert_eq!(source.details("f-signed").unwrap().shared, "Anyone with the link");
     assert_eq!(
         source.details("f-draft").unwrap().shared,

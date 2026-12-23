@@ -1226,6 +1226,7 @@ fn figures_that_got_no_answer_are_asked_again_once() {
     *fake.usage.lock().unwrap() = Err(away(AccountCallError::Unavailable));
     *fake.trash.lock().unwrap() = Err(away(AccountCallError::Offline));
     let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    source.opened(Pane::Storage);
     settle(&mut source);
     assert!(source.usage_unreached && source.trash_unreached);
 

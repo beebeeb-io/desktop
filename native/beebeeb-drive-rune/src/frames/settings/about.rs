@@ -169,7 +169,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 fn note_line(line: &str, t: &Theme) -> Option<(String, Vec<Span>)> {
     let mut rest = line.trim();
     let after_hashes = rest.trim_start_matches('#');
-    let heading = after_hashes.len() < rest.len() && after_hashes.starts_with(' ');
+    // A heading without words is only its marks.
+    let heading = after_hashes.len() < rest.len() && (after_hashes.is_empty() || after_hashes.starts_with(' '));
     if heading {
         rest = after_hashes.trim_start();
     } else if matches!(rest, "---" | "***" | "___") {
