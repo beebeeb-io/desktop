@@ -32,6 +32,7 @@ impl Pc {
         let engine = engine_at(&drive.api.base);
         signed_in(&engine, &drive.member);
         let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        crate::unknown_check::identity_for_tests::ordinary_in(root.path());
         let path = state.path().join("state.db");
         let db = Arc::new(StateDb::open(&path).unwrap());
         db.set_owner(&Identity::new(Some(&drive.member.user_id), Some(&drive.member.email)))

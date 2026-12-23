@@ -1,6 +1,8 @@
 //! A drag in Finder from one folder into another, as the extension hands it over: the item has its new place at once, the
 //! server gets it once, and no order of changes leaves a file behind, in two places or in the Trash.
 
+// The tests that say `not(windows)` are of what a refused move does where the entries are the system's own (a Mac): on
+// Windows the entry is moved back instead, by `windows_cf/follow_places.rs`.
 use super::*;
 use crate::state_db::ClaimOutcome;
 
@@ -168,6 +170,7 @@ fn the_trash_of_a_folder_waits_for_what_was_moved_out_of_it() {
 
 /// The first of two changes is refused for good: only what it changed goes back, and the refusal of the second goes back
 /// to where the server has the file.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_refused_move_goes_back_to_the_servers_place_through_a_later_rename() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([147u8; 32]);
@@ -198,6 +201,7 @@ fn status(bridge: &EngineBridge, id: &str) -> FileStatus {
 
 /// The folder a file was moved into went to the Trash on another device before the server heard of the move, and the
 /// server refuses it: the file is live again in its old folder, not in this device's Trash.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_move_refused_because_its_folder_went_to_the_trash_brings_the_file_back_live() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([148u8; 32]);
@@ -219,6 +223,7 @@ fn a_move_refused_because_its_folder_went_to_the_trash_brings_the_file_back_live
 }
 
 /// The same for a folder and what is in it; what the person deleted themselves stays in the Trash.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_folder_that_comes_back_live_leaves_what_was_deleted_in_the_trash() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([149u8; 32]);
@@ -252,6 +257,7 @@ fn a_file_the_server_has_in_its_trash_is_not_made_live() {
 
 /// A refused move ends where it is put back, and the next move of the file takes its place: the old one can not be sent
 /// after it.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_refused_move_ends_and_a_later_one_replaces_it() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([151u8; 32]);
@@ -330,6 +336,7 @@ fn a_delete_does_not_wait_for_a_move_behind_a_save_the_account_refused() {
 
 /// Taken out of a folder that was then deleted, and the new folder refuses it: the file goes to the top level, not into
 /// the Trash, and the deleted folder waits until the server has it there. Refused there too: back in its old folder.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_refused_move_out_of_a_deleted_folder_goes_to_the_top_level() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([153u8; 32]);
@@ -557,6 +564,7 @@ fn a_move_goes_ahead_of_a_sync_folder_edit_there_is_no_room_for() {
 
 /// A file moved into a new folder the server never gets, and the old folder deleted: the file goes to the top level, and
 /// the delete waits for that only.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_move_into_a_folder_that_is_never_made_does_not_hold_the_trash() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([163u8; 32]);
@@ -594,6 +602,7 @@ fn a_move_into_a_folder_that_is_never_made_does_not_hold_the_trash() {
 
 /// The new folder was deleted for good on another device before the server heard of the move: the file is back in its old
 /// folder, live, and nothing is left to send. What was moved into a folder that goes back stays in there.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn an_item_whose_new_folder_is_gone_for_good_goes_back() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([164u8; 32]);
@@ -614,6 +623,7 @@ fn an_item_whose_new_folder_is_gone_for_good_goes_back() {
 }
 
 /// The same when the server's list no longer has the new folder.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn an_item_whose_new_folder_is_not_in_the_list_goes_back() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([165u8; 32]);
@@ -628,6 +638,7 @@ fn an_item_whose_new_folder_is_not_in_the_list_goes_back() {
 }
 
 /// A folder comes back from the Trash because its move was refused: what was in the Trash in it before stays there.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn what_was_in_the_trash_on_its_own_stays_there() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([166u8; 32]);
@@ -646,6 +657,7 @@ fn what_was_in_the_trash_on_its_own_stays_there() {
 
 /// Two moves given up, and the engine stopped before either was put back: at the start the file goes to where the server
 /// has it, not to where the second one began.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn moves_that_were_given_up_are_put_back_at_the_start() {
     let (_dir, _sync_root, server, bridge) = rule3_setup([167u8; 32]);

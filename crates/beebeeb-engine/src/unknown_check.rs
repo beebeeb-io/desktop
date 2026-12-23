@@ -236,6 +236,13 @@ pub(crate) mod identity_for_tests {
 
     thread_local! {
         static GIVEN: RefCell<HashMap<PathBuf, EntryIdentity>> = RefCell::new(HashMap::new());
+        static ORDINARY: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// What is in `folder` is ordinary files and folders, as elsewhere. Windows does not say so of a folder that is no sync
+    /// folder: there the identity of an entry reads as unreadable, and the app leaves the entry alone.
+    pub(crate) fn ordinary_in(folder: &Path) {
+        ORDINARY.with(|folders| folders.borrow_mut().push(folder.to_path_buf()));
     }
 
     pub(crate) fn names(path: &Path, file_id: &str) {
@@ -244,7 +251,10 @@ pub(crate) mod identity_for_tests {
 
     /// Only while something is there: a removed entry has no identity.
     pub(super) fn of(path: &Path) -> Option<EntryIdentity> {
-        let given = GIVEN.with(|g| g.borrow().get(path).cloned())?;
+        let ordinary = || ORDINARY.with(|folders| folders.borrow().iter().any(|folder| path.starts_with(folder)));
+        let given = GIVEN
+            .with(|g| g.borrow().get(path).cloned())
+            .or_else(|| ordinary().then_some(EntryIdentity::NotPlaceholder))?;
         std::fs::symlink_metadata(path).is_ok().then_some(given)
     }
 }
