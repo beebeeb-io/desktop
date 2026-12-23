@@ -1307,47 +1307,13 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Remove everything that is here of the shares that are not in `active_shared_root_ids`, the changes that were not
+    /// sent too: on a Mac the system has its own copy of those. Elsewhere the refresh calls `purge_ended_shares`.
     pub fn purge_revoked_shared_content(&self, active_shared_root_ids: &[String]) -> Result<Vec<RevokedSharedCache>> {
-        let active: HashSet<&str> = active_shared_root_ids.iter().map(String::as_str).collect();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
-        let candidates = {
-            let mut stmt = tx.prepare(
-                "SELECT file_id, shared_root_id, cache_path
-                 FROM files
-                 WHERE namespace = 'shared_with_me'",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>>>()?
-        };
-
-        let mut revoked = Vec::new();
-        for (file_id, shared_root_id, cache_path) in candidates {
-            let root_id = shared_root_id.as_deref().unwrap_or(file_id.as_str());
-            if active.contains(root_id) {
-                continue;
-            }
-            // The ops' staged copies are released in this transaction, so the next start's
-            // release path unlinks them (spec §8.7 S6). Before, the op went and its plaintext
-            // copy stayed until a sign-out. macOS only: elsewhere the copy can be all that is left of an edit.
-            #[cfg(target_os = "macos")]
-            tx.execute(
-                "INSERT INTO staged_payloads(path, completed)
-                 SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
-                 ON CONFLICT(path) DO UPDATE SET completed = 1",
-                params![file_id],
-            )?;
-            tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
-            revoked.push(RevokedSharedCache { file_id, cache_path });
-        }
-        drop_orphaned_upload_resumes(&tx)?;
+        let revoked = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
+        purge_shared_rows_conn(&tx, &revoked)?;
         tx.commit()?;
         Ok(revoked)
     }
@@ -1372,6 +1338,54 @@ impl StateDb {
         })?;
         rows.collect()
     }
+}
+
+/// The rows of the shares that are not in `active_shared_root_ids`.
+pub(super) fn ended_shared_rows_conn(
+    conn: &Connection,
+    active_shared_root_ids: &[String],
+) -> Result<Vec<RevokedSharedCache>> {
+    let active: HashSet<&str> = active_shared_root_ids.iter().map(String::as_str).collect();
+    let mut stmt = conn.prepare(
+        "SELECT file_id, shared_root_id, cache_path
+         FROM files
+         WHERE namespace = 'shared_with_me'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut ended = Vec::new();
+    for row in rows {
+        let (file_id, shared_root_id, cache_path) = row?;
+        if !active.contains(shared_root_id.as_deref().unwrap_or(file_id.as_str())) {
+            ended.push(RevokedSharedCache { file_id, cache_path });
+        }
+    }
+    Ok(ended)
+}
+
+/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction.
+pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCache]) -> Result<()> {
+    for RevokedSharedCache { file_id, .. } in rows {
+        // The ops' staged copies are released in this transaction, so the next start's
+        // release path unlinks them (spec §8.7 S6). Before, the op went and its plaintext
+        // copy stayed until a sign-out. macOS only: elsewhere the copy can be all that is left of an edit.
+        #[cfg(target_os = "macos")]
+        conn.execute(
+            "INSERT INTO staged_payloads(path, completed)
+             SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
+             ON CONFLICT(path) DO UPDATE SET completed = 1",
+            params![file_id],
+        )?;
+        conn.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
+        conn.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
+    }
+    drop_orphaned_upload_resumes(conn)?;
+    Ok(())
 }
 
 /// This connection's note of its own changes to the columns the heartbeat's numbers come from: a TEMP counter and TEMP

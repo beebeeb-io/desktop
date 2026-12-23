@@ -700,6 +700,11 @@ mod unsent;
 mod parked_exit;
 pub use parked_exit::{ParkExit, ParkedSettle, RemoveParked};
 use parked_exit::{park_exits_conn, settleable_at_conn};
+// 0.9.4: a share that ended, and a change of it that was not sent.
+#[cfg(not(target_os = "macos"))]
+mod ended_shares;
+#[cfg(not(target_os = "macos"))]
+pub use ended_shares::EndedShares;
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;
 pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};

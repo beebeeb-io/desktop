@@ -526,7 +526,19 @@ impl EngineBridge {
             tracing::warn!(%error, "could not ask to read the unreadable names again after a share was accepted");
         }
 
+        #[cfg(target_os = "macos")]
         let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
+        #[cfg(not(target_os = "macos"))]
+        let removed = {
+            let ended = self.db.purge_ended_shares(&active_shared_root_ids, now)?;
+            if ended.kept_changes > 0 {
+                tracing::info!(
+                    changes = ended.kept_changes,
+                    "changes of items that are no longer shared with this account are kept here"
+                );
+            }
+            ended.removed
+        };
         let mut removed_shared_file_ids = Vec::new();
         let mut removed_cache_paths = Vec::new();
         for cache in removed {

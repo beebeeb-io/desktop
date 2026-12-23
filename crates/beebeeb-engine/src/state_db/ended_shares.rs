@@ -1,0 +1,159 @@
+//! 0.9.4: what stays of a share that ended (its owner took the access away, it ran out, it is not in the list of shares
+//! any more). Not on a Mac: there the system keeps its own copy of a change (`StateDb::purge_revoked_shared_content`).
+//!
+//! Everything of the share goes, but for a change made in the app that was not sent yet: its only bytes are in its staged
+//! copy, which nobody finds without it. It rests as a change this account may not make (`permission_denied`), so it is
+//! listed under "Not sent" with a way out that keeps the bytes (Keep the other, `parked_exit`). Its file and the folders
+//! that file is in keep their rows until then, so that it keeps its place and is never taken for an item of the account's
+//! own top level (`rehome_orphaned_writes_conn`). The refresh after that takes them too.
+//!
+//! A change made in the sync folder needs none of this: the file with its bytes stays there, and the scan lists it.
+
+use super::files::{ended_shared_rows_conn, purge_shared_rows_conn};
+use super::parked_exit::staged_copy_here;
+use super::*;
+
+/// What [`StateDb::purge_ended_shares`] did.
+#[derive(Debug, Default)]
+pub struct EndedShares {
+    /// The rows that went.
+    pub removed: Vec<RevokedSharedCache>,
+    /// The changes that rest from now on.
+    pub kept_changes: usize,
+}
+
+impl StateDb {
+    /// Remove what is here of the shares that are not in `active_shared_root_ids`, but for the changes that were not sent
+    /// (the module's doc).
+    pub fn purge_ended_shares(&self, active_shared_root_ids: &[String], now: i64) -> Result<EndedShares> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ended = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
+        let ids: HashSet<String> = ended.iter().map(|row| row.file_id.clone()).collect();
+        // Nearly always no share ended.
+        let waiting = if ids.is_empty() { Vec::new() } else { files_with_saves_conn(&tx)? };
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut kept_changes = 0;
+        for file_id in waiting.into_iter().filter(|file_id| ids.contains(file_id)) {
+            let above = folders_above_conn(&tx, &file_id)?;
+            if let Some(rest) = keep_its_saves_conn(&tx, &file_id, &above, &ids, now)? {
+                kept_changes += rest;
+                kept.extend(above);
+                kept.insert(file_id);
+            }
+        }
+        ended.retain(|row| !kept.contains(&row.file_id));
+        purge_shared_rows_conn(&tx, &ended)?;
+        tx.commit()?;
+        Ok(EndedShares {
+            removed: ended,
+            kept_changes,
+        })
+    }
+}
+
+/// The files with an upload whose bytes may be nowhere else on this PC: a save made in the app.
+fn files_with_saves_conn(conn: &Connection) -> Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT DISTINCT file_id FROM operation_queue
+         WHERE write_id IS NOT NULL AND file_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')",
+    )?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
+/// The folders the row `file_id` is in, up to the top.
+fn folders_above_conn(conn: &Connection, file_id: &str) -> Result<Vec<String>> {
+    conn.prepare_cached(
+        "WITH RECURSIVE above(id) AS (
+             SELECT parent_id FROM files WHERE file_id = ?1
+             UNION
+             SELECT folder.parent_id FROM above CROSS JOIN files AS folder ON folder.file_id = above.id)
+         SELECT id FROM above WHERE id IS NOT NULL AND id != ''",
+    )?
+    .query_map(params![file_id], |row| row.get(0))?
+    .collect()
+}
+
+/// The saves of `file_id`, a file of a share that ended (`ended`: all its rows), rest with a way out: how many of them do
+/// from now on. `None`: there is none that the person could still settle (its staged copy is gone or damaged, the file or a
+/// folder `above` it was deleted here, or a later change is in the sync folder), so nothing of the file is kept.
+fn keep_its_saves_conn(
+    tx: &super::conn_lock::WriteTx<'_>,
+    file_id: &str,
+    above: &[String],
+    ended: &HashSet<String>,
+    now: i64,
+) -> Result<Option<usize>> {
+    let of_the_share: Vec<&str> = std::iter::once(file_id)
+        .chain(above.iter().map(String::as_str).filter(|id| ended.contains(*id)))
+        .collect();
+    // One that is being sent ends by itself first: the next refresh sees how.
+    for id in &of_the_share {
+        let sent_now: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND claim_id IS NOT NULL)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if sent_now {
+            return Ok(Some(0));
+        }
+    }
+    // A rename, move or delete of an item that is not shared any more is never sent, and would hold the way out.
+    for id in &of_the_share {
+        tx.execute(
+            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind NOT IN ('upload_version', 'upload_file')",
+            params![id],
+        )?;
+    }
+    // One whose bytes the server took already is no change that waits, and a damaged copy is not the person's change.
+    let saves: Vec<(String, Option<String>)> = tx
+        .prepare_cached(
+            "SELECT op_id, payload_path FROM operation_queue
+             WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+               AND last_error_class IS NOT 'payload_damaged'
+               AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
+                               WHERE resume.op_id = operation_queue.op_id AND resume.completed_version IS NOT NULL)
+             ORDER BY rowid",
+        )?
+        .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    // The last one holds the bytes of those before it.
+    let Some((last, Some(copy))) = saves.last() else {
+        return Ok(None);
+    };
+    if !staged_copy_here(copy) {
+        return Ok(None);
+    }
+    let mut rest = 0;
+    for (op_id, _) in &saves {
+        if !keeps_its_bytes_conn(tx, op_id)? {
+            rest += rest_unsendable_conn(tx, op_id, now)?;
+        }
+    }
+    if !keeps_its_bytes_conn(tx, last)? {
+        return Ok(None);
+    }
+    settle_status_after_park_conn(tx, file_id)?;
+    Ok(Some(rest))
+}
+
+/// `op_id` offers a way out that keeps its bytes.
+fn keeps_its_bytes_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    Ok(park_exits_conn(conn, op_id)?.contains(&ParkExit::KeepOther))
+}
+
+/// The save `op_id` rests as one this account may not make, whatever held it before. One without a version it was made on
+/// gets none that exists, so that it never goes over a version of the file. Returns how many changed: 0 when it rests so
+/// already.
+fn rest_unsendable_conn(conn: &Connection, op_id: &str, now: i64) -> Result<usize> {
+    conn.execute(
+        "UPDATE operation_queue
+         SET attempts = max_attempts, last_error = ?2, last_error_class = ?2, paused_reason = NULL,
+             base_version = COALESCE(base_version, 0), updated_at = ?3
+         WHERE op_id = ?1
+           AND NOT (attempts >= max_attempts AND last_error_class IS ?2 AND paused_reason IS NULL
+                    AND base_version IS NOT NULL)",
+        params![op_id, ParkReason::PermissionDenied.as_str(), now],
+    )
+}

@@ -140,7 +140,7 @@ pub(super) fn settleable_at_conn(conn: &Connection, op_id: &str, shown: i64, set
 }
 
 /// The staged copy of the change is on this PC (unreadable counts as there: never discard on a doubt).
-fn staged_copy_here(path: &str) -> bool {
+pub(super) fn staged_copy_here(path: &str) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
