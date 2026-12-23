@@ -515,6 +515,28 @@ async fn a_folder_whose_item_is_to_be_put_back_is_not_trashed_with_it() {
     assert_eq!(f.db.disk_path_of(NEW_CHILD, &child).unwrap(), "Shared with me/a.txt");
 }
 
+/// An own item moved into a folder somebody else shared goes back, so the folder it came from is not trashed with it.
+#[tokio::test]
+async fn a_folder_whose_item_was_moved_into_a_shared_folder_is_not_trashed_with_it() {
+    let f = Fixture::new();
+    f.folder(NEW, "Docs", None, FileStatus::Local);
+    f.file(NEW_CHILD, "Docs/a.txt", Some(NEW), FileStatus::Local, 6);
+    f.folder(OLD, "Shared with me/Team", None, FileStatus::Local);
+    let mut share = f.db.get_file_contract_state(OLD).unwrap().unwrap();
+    share.namespace = Namespace::SharedWithMe;
+    share.shared_root_id = Some(OLD.into());
+    share.permission_bits = i64::MAX;
+    f.db.set_file_contract_state(&share).unwrap();
+    let to = f.write("Shared with me/Team/a.txt", b"synced");
+    names(&to, NEW_CHILD);
+    f.renamed(&f.root.join("Docs/a.txt"), &to, Some(NEW_CHILD)).await;
+    f.deleted(&f.root.join("Docs"), Some(NEW)).await;
+    assert!(f.ops().is_empty(), "nothing is sent");
+    assert_eq!(f.status(NEW), FileStatus::CloudOnly, "it is made again");
+    assert_eq!(f.path_of(NEW_CHILD), "Docs/a.txt");
+    assert_eq!(f.db.disk_path_of(NEW_CHILD, "Docs/a.txt").unwrap(), "Shared with me/Team/a.txt");
+}
+
 /// 7. Hundreds of rows of trashed items: one pass right after the update makes the new folder and sends every file.
 #[test]
 fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {

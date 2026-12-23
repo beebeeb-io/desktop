@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, ParentFolder, entry_found, entry_is_at, place_as_line};
-use crate::state_db::{FileEntry, FileStatus, StateDb};
+use crate::state_db::{FileEntry, FileStatus, PlaceOfNew, StateDb};
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
 /// How many renames one pass sends; a whole tree moved item by item takes more passes. A moved folder is one. High
@@ -191,6 +191,16 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
     false
 }
 
+/// Whether a move into `folder` takes an own item the account has into a folder somebody else shared. The server always
+/// refuses that too. Not an item that is not sent yet (its create follows the row), nor one that is in a share already.
+fn goes_into_a_share(db: &StateDb, row: &FileEntry, folder: Option<&str>) -> Result<bool, rusqlite::Error> {
+    let in_a_share = |folder: Option<&str>| Ok::<_, rusqlite::Error>(matches!(db.place_of_new(folder)?, PlaceOfNew::Share(_)));
+    Ok(in_a_share(folder)?
+        && !db.get_file_contract_state(&row.file_id)?.is_some_and(|item| item.is_shared())
+        && !in_a_share(row.parent_id.as_deref())?
+        && !db.create_is_queued(&row.file_id)?)
+}
+
 /// Whether the entry of `row`, at `target_rel` under the other name `name`, is in a new folder at its own old place.
 fn below_its_old_place(db: &StateDb, sync_root: &Path, row: &FileEntry, target_rel: &str, name: &str) -> bool {
     let (old_path, target) = (row.path.trim_matches('/').to_lowercase(), target_rel.to_lowercase());
@@ -365,6 +375,11 @@ pub(super) fn send_rename(
     let read_only = matches!(db.get_file_contract_state(file_id),
         Ok(Some(contract)) if contract.is_shared() && !contract.can_write());
     let leaves_its_share = !same_folder && leaves_its_share(db, file_id, parent_id.as_deref());
+    let into_a_share = !same_folder
+        && match goes_into_a_share(db, &row, parent_id.as_deref()) {
+            Ok(into) => into,
+            Err(_) => return Rename::Later,
+        };
     // Another item whose entry this one was dropped on: it comes back at its place, also when the move is not sent.
     let replaced: Vec<FileEntry> = db
         .file_rows_at_path(&new_path)
@@ -373,7 +388,7 @@ pub(super) fn send_rename(
         .filter(|other| other.file_id != file_id && other.status != FileStatus::Trashing)
         .collect();
     let refused_as_shared = refused.is_none();
-    if refused.is_some() || read_only || leaves_its_share {
+    if refused.is_some() || read_only || leaves_its_share || into_a_share {
         if let Err(e) = entry_is_at(db, sync_root, target, &target_rel, file_id) {
             tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
             return Rename::Later;
