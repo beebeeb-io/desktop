@@ -11,7 +11,8 @@
 //! its row and its change are all that is known of it. Its change waits as it did.
 //!
 //! A change of a file of the share made in the sync folder needs none of this: the file with its bytes stays there, and the
-//! scan lists it.
+//! scan lists it. But when the file is only online again (its folder was deleted here and came back), the staged copy is
+//! the only one that has the change: it is kept as a save made in the app is.
 
 use super::files::{ended_shared_rows_conn, purge_shared_rows_conn};
 use super::parked_exit::staged_copy_here;
@@ -62,12 +63,19 @@ impl StateDb {
     }
 }
 
-/// The files with an upload whose bytes may be nowhere else on this PC: a save made in the app.
+/// An edit from the sync folder, on an `operation_queue` row, whose file is only online: its bytes are in its staged copy.
+const EDIT_ONLY_STAGED_SQL: &str = "write_id IS NULL AND kind = 'upload_version' AND origin IS NOT 'backup'
+    AND backup_source_key IS NULL AND payload_path IS NOT NULL
+    AND EXISTS (SELECT 1 FROM files WHERE files.file_id = operation_queue.file_id AND files.status = 'cloud_only')";
+
+/// The files with an upload whose bytes may be nowhere else on this PC: a save made in the app, or an edit
+/// ([`EDIT_ONLY_STAGED_SQL`]).
 fn files_with_saves_conn(conn: &Connection) -> Result<Vec<String>> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "SELECT DISTINCT file_id FROM operation_queue
-         WHERE write_id IS NOT NULL AND file_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')",
-    )?
+         WHERE file_id IS NOT NULL
+           AND ((write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')) OR ({EDIT_ONLY_STAGED_SQL}))"
+    ))?
     .query_map([], |row| row.get(0))?
     .collect()
 }
@@ -159,6 +167,19 @@ fn keep_its_saves_conn(
         tx.execute(
             "DELETE FROM operation_queue WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file', 'trash_file')",
             params![id],
+        )?;
+    }
+    // An edit whose bytes are only in its staged copy is from here on what a save made in the app is, with its ways out.
+    let edits: Vec<String> = tx
+        .prepare_cached(&format!(
+            "SELECT op_id FROM operation_queue WHERE file_id = ?1 AND {EDIT_ONLY_STAGED_SQL}"
+        ))?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    for op_id in &edits {
+        tx.execute(
+            "UPDATE operation_queue SET write_id = ?2, write_origin = ?3 WHERE op_id = ?1",
+            params![op_id, crate::write_token::mint_write_id(), WriteOrigin::EarlierBuild.as_str()],
         )?;
     }
     // One whose bytes the server took already is no change that waits, and a damaged copy is not the person's change.

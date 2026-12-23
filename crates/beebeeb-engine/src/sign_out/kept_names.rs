@@ -8,6 +8,9 @@ pub const KEPT_FOLDER_NAME: &str = "Changes not sent";
 /// The folder beside the sync folder that takes what is not uploaded (`found_while_paused`, `app::found_files`,
 /// `app::lost_folder_keep`), in a dated folder each time.
 pub const BESIDE_FOLDER_NAME: &str = "Beebeeb - not uploaded";
+/// How the folder starts that an account switch makes beside the sync folder for the previous account's files
+/// (`app::account_switch`, "Keep them aside"); whose they are and the day, `(2026-12-23)`, come after it.
+pub const ASIDE_FOLDER_START: &str = "Beebeeb files from ";
 /// The longest file name APFS takes, in UTF-8 bytes.
 pub const MAX_NAME_BYTES: usize = 255;
 
@@ -50,6 +53,18 @@ pub fn kept_root_for_this_app(identity: &crate::identity::EngineIdentity) -> Opt
 /// §7.1: local time at the start of the keep step, as macOS names screenshots (dots, never colons).
 pub fn event_folder_name(at: chrono::DateTime<chrono::Local>) -> String {
     at.format("%Y-%m-%d at %H.%M.%S").to_string()
+}
+
+/// Whether `name` is one an account switch gives the folder of [`ASIDE_FOLDER_START`], with ` (2)` after it when the
+/// name was taken.
+pub fn is_aside_folder_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(ASIDE_FOLDER_START).and_then(|rest| rest.strip_suffix(')')) else {
+        return false;
+    };
+    let is_day = |text: &str| text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok();
+    let Some((before, last)) = rest.rsplit_once(" (") else { return false };
+    let first = before.strip_suffix(')').and_then(|first| first.rsplit_once(" ("));
+    is_day(last) || (last.parse::<u32>().is_ok() && first.is_some_and(|(_, day)| is_day(day)))
 }
 
 /// `name` split before its extension. A name that starts with a dot and has no other dot has none.

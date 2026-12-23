@@ -99,8 +99,25 @@ impl StateDb {
         .collect()
     }
 
+    /// The staged copies whose bytes may be unsent and that no queued change names any more (the share its file was in
+    /// ended), the newest first, each with the file it was copied from. Nothing here says whether a person can open one:
+    /// the caller looks at it, and leaves everything as it is when one of them is not theirs to answer for.
+    pub fn staged_without_a_change(&self) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut rows = conn.prepare(
+            "SELECT path, source_path FROM staged_payloads
+              WHERE completed = 0
+                AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
+                AND path NOT IN (SELECT r.payload_path FROM upload_resume r JOIN operation_queue o ON o.op_id = r.op_id
+                                  WHERE r.completed_version IS NULL)
+              ORDER BY rowid DESC",
+        )?;
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
     /// RC3-1: forgets the waiting work of [`Self::work_in_the_folder`], in one transaction, once a person's answer
-    /// took its items out of the folder (or they hold nothing): the queued changes, their staged copies' rows and
+    /// took its items out of the folder (or they hold nothing) and every copy of [`Self::staged_without_a_change`] was
+    /// kept: the queued changes, their staged copies' rows and
     /// upload sessions, and the edits held for review. A row this PC made and never sent goes with its queued
     /// create (its item is no longer the account's to send); a row the server knows stays, back at rest as an item
     /// with no bytes on this PC. The caller's removal of the synced items refuses while any of this is left (the
@@ -165,15 +182,14 @@ fn places_on_disk_conn(conn: &rusqlite::Connection, rows: Vec<(String, String)>)
 }
 
 /// Whether any waiting work is more than items in the sync folder (see [`StateDb::work_in_the_folder`]): another
-/// kind of change, a change with no row, a staged copy (not released) no queued change names, an upload to finish, a file of unknown
+/// kind of change, a change with no row, an upload to finish, a file of unknown
 /// content at another path, a conflict, an error, a file sending with nothing queued or held for it, or a change of an
-/// item in the Trash.
+/// item in the Trash. A staged copy no queued change names is the caller's to look at
+/// ([`StateDb::staged_without_a_change`]).
 fn other_work_waits(conn: &rusqlite::Connection) -> Result<bool> {
     let other_work = [
         "SELECT COUNT(*) FROM operation_queue WHERE kind NOT IN ('upload_file', 'upload_version', 'create_folder')",
         "SELECT COUNT(*) FROM operation_queue o WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = o.file_id)",
-        "SELECT COUNT(*) FROM staged_payloads s
-           WHERE s.completed = 0 AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.payload_path = s.path)",
         // A save made in the app: its bytes are only the staged copy outside the folder, so it is no item there.
         "SELECT COUNT(*) FROM operation_queue WHERE write_id IS NOT NULL",
         "SELECT COUNT(*) FROM upload_finalizations",

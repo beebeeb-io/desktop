@@ -48,6 +48,8 @@
 //! start nobody answered for never forgets it. Both answers also copy every staged copy that differs from what was in the
 //! folder ([`keep_staged_too`]); one that cannot be read refuses the answer and stays. Then the answer itself forgets the
 //! work ([`Engine::forget_the_answered_work`]): the start after it would take the staged copies for new questions.
+//! A staged copy no queued change names any more is asked about the same way, by the name of the file it was copied from.
+//! One without such a name, sealed, or that cannot be read keeps the other account out: it stays where it is.
 //!
 //! dc-167, the account switcher (the owner 2026-11-21: a switch keeps the key, a sign-out forgets): every account signed
 //! in on this PC keeps its session (token, owner, email, lock entries) in a parked slot of its own
@@ -79,7 +81,7 @@ use crate::account_binding::{DiscardAsk, DiscardDone, DiscardRefused, Identity, 
 use crate::config::DesktopConfig;
 use crate::identity::EngineIdentity;
 use crate::keychain::{AuthSecretStore, AuthVault, LockFlag};
-use crate::sign_out::kept_names::{KeptRole, kept_relative_path};
+use crate::sign_out::kept_names::{ASIDE_FOLDER_START, KeptRole, kept_relative_path};
 use crate::signin::gate::GateState;
 use crate::state_db::StateDb;
 use crate::sync_root_port::{OsSyncRoots, SyncRootPort};
@@ -1022,8 +1024,9 @@ struct Changes {
 }
 
 /// The staged copies of the previous account's waiting work that are on this PC, outside the sync folder. One that cannot
-/// be looked at counts as there: the copy of it then fails, and with it the answer. `None`: one is sealed with that
-/// account's key, so a copy of it would be nothing a person can open.
+/// be looked at counts as there: the copy of it then fails, and with it the answer. Last the ones no queued change names
+/// (an older change than any that waits). `None`: one is sealed with that account's key, so a copy of it would be nothing a
+/// person can open, or no queued change names it and it has no name to ask by or cannot be read.
 fn its_staged_copies(
     identity: &'static EngineIdentity,
     db: &StateDb,
@@ -1049,7 +1052,41 @@ fn its_staged_copies(
         }
         copies.push(StagedCopy { place, staged });
     }
+    for (staged, source) in db.staged_without_a_change().map_err(|_| DiscardRefused::Unreadable)? {
+        let staged = PathBuf::from(staged);
+        if !crate::sign_out::waiting::staged_copy_exists(&staged) {
+            continue;
+        }
+        let place = source.and_then(|source| place_of_source(Path::new(&source), &staged, sync_root));
+        let Some(place) = place.filter(|_| !staged.starts_with(sync_root) && !may_be_sealed(&staged)) else {
+            return Ok(None);
+        };
+        copies.push(StagedCopy { place, staged });
+    }
     Ok(Some(copies))
+}
+
+/// The place in the folder of the file `source` that `staged` was copied from, its name alone when it was somewhere else.
+/// `None`: it was no file with a name of its own (a save made in the app, another staged copy).
+fn place_of_source(source: &Path, staged: &Path, sync_root: &Path) -> Option<String> {
+    if !source.is_absolute() || source.parent() == staged.parent() {
+        return None;
+    }
+    let place = source.strip_prefix(sync_root).ok().or_else(|| source.file_name().map(Path::new))?;
+    let parts = place.components().map(|part| match part {
+        std::path::Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    Some(parts.collect::<Option<Vec<_>>>()?.join("/")).filter(|place| !place.is_empty())
+}
+
+/// Whether a staged copy no change describes may be sealed with its account's key (core's recovery snapshot starts with
+/// these bytes). One that cannot be read may be.
+fn may_be_sealed(staged: &Path) -> bool {
+    use std::io::Read;
+    let mut start = Vec::new();
+    let read = std::fs::File::open(staged).and_then(|file| file.take(4).read_to_end(&mut start));
+    read.is_err() || start == b"BBSN"
 }
 
 /// The places of `staged` where no file of `files` (those that hold bytes) is, each once.
@@ -1165,7 +1202,7 @@ fn aside_folder_name(previous: &Identity, on: chrono::NaiveDate) -> String {
         .collect();
     let address = address.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let whose = if address.is_empty() { "the previous account" } else { address };
-    format!("Beebeeb files from {whose} ({})", on.format("%Y-%m-%d"))
+    format!("{ASIDE_FOLDER_START}{whose} ({})", on.format("%Y-%m-%d"))
 }
 
 /// dc-RC-b: a new folder `name` beside the sync folder (`name (2)` when taken: never into a folder that is there),
@@ -1216,7 +1253,7 @@ fn copy_aside(sync_root: &Path, name: &str, left: &Left) -> Result<(PathBuf, Vec
 
 /// Every staged copy of `left` whose bytes are in none of the `copies` just made (of `left.files`, in their order) goes
 /// into the new folder `into` as well, at its item's own path: `name (2)` beside a copy of what was in the folder, and an
-/// older save with "earlier save" in its name. How many were made. `Err`: one could not be read or copied; the caller
+/// older save (than another staged copy, or than what was in the folder) with "earlier save" in its name. How many were made. `Err`: one could not be read or copied; the caller
 /// removes the folder, and every staged copy is where it was.
 fn keep_staged_too(into: &Path, left: &Left, copies: &[PathBuf]) -> Result<usize, &'static str> {
     const NOT_KEPT: &str = "a staged copy could not be kept";
@@ -1227,10 +1264,16 @@ fn keep_staged_too(into: &Path, left: &Left, copies: &[PathBuf]) -> Result<usize
     let mut saves: HashMap<&str, u32> = HashMap::new();
     let mut kept = 0;
     for copy in &left.staged {
-        let save = saves.entry(&copy.place).or_default();
+        let there = made.entry(&copy.place).or_default();
+        // The first one: saved before what was in the folder (a copy has the time of its file), it is an earlier save.
+        let save = saves.entry(&copy.place).or_insert_with(|| {
+            let saved = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+            u32::from(there.first().is_some_and(|newer| {
+                matches!((saved(&copy.staged), saved(newer)), (Some(this), Some(newer)) if this < newer)
+            }))
+        });
         let role = if *save == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(*save) };
         *save += 1;
-        let there = made.entry(&copy.place).or_default();
         let mut has_it = false;
         for one in there.iter() {
             has_it = has_it || same_bytes(&copy.staged, one).map_err(|_| NOT_KEPT)?;
