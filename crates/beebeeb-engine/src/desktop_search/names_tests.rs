@@ -9,7 +9,7 @@ use super::names;
 use super::push_tests::{apply, open_db, records, reference_names};
 use super::*;
 use crate::owner_keys::OwnedKeyRecord;
-use crate::state_db::{ItemKind, Namespace, StateDb};
+use crate::state_db::{FileStatus, ItemKind, Namespace, OperationKind, PendingOperation, StateDb};
 
 fn library() -> Vec<(String, String)> {
     let mut names = reference_names(600);
@@ -217,6 +217,92 @@ fn quick_search_answers_what_the_index_in_memory_answers_after_every_change() {
     let before = index.generation();
     index.refresh(&db).unwrap();
     assert_eq!(index.generation(), before, "nothing changed since");
+}
+
+/// A folder that is renamed, renamed back, trashed, restored and deleted, and a row the server moved: the writers that
+/// touch many rows in one statement are seen as the others are.
+#[test]
+fn the_index_follows_moves_trash_and_deletes_of_a_folder() {
+    let (_dir, db) = open_db();
+    let mut index = IncrementalLocalIndex::new();
+    let names: Vec<_> = (0..20)
+        .map(|i| (format!("in-{i:02}"), format!("report {i}.pdf")))
+        .chain([
+            ("folder".to_string(), "Work".to_string()),
+            ("moved".to_string(), "scan.pdf".to_string()),
+        ])
+        .collect();
+    let mut rows = records(&names);
+    for (id, row) in rows.iter_mut() {
+        row.rel_path = if id.starts_with("in-") {
+            format!("Work/{}", row.name)
+        } else {
+            row.name.clone()
+        };
+    }
+    apply(&mut index, &db, rows);
+    change_contract(&db, "folder", |contract| contract.item_kind = ItemKind::Folder);
+    for i in 0..20 {
+        change_contract(&db, &format!("in-{i:02}"), |contract| {
+            contract.parent_id = Some("folder".into())
+        });
+    }
+    assert_as_in_memory(&db, "a folder with files");
+
+    let op = PendingOperation {
+        op_id: "rename".into(),
+        kind: OperationKind::RenameFile,
+        file_id: Some("folder".into()),
+        parent_id: None,
+        target_path: Some("Projects".into()),
+        metadata_json: Some(r#"{"local_rename":true,"vacated_path":"Work"}"#.into()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let place = |db: &StateDb| {
+        search_local(db, "report 7", 1, false).unwrap().results[0]
+            .rel_path
+            .clone()
+    };
+    db.enqueue_app_rename(&op, "folder", "Work", "Projects", None).unwrap();
+    assert_eq!(place(&db), "Projects/report 7.pdf");
+    assert_as_in_memory(&db, "the folder was renamed");
+    assert!(db.revert_app_rename(&op).unwrap());
+    assert_eq!(place(&db), "Work/report 7.pdf");
+    assert_as_in_memory(&db, "the rename was taken back");
+
+    db.set_status("moved", FileStatus::Uploading).unwrap();
+    db.follow_server_place("moved", Some("letter.pdf"), Some("folder"), "Work")
+        .unwrap();
+    let found = search_local(&db, "letter", 5, false).unwrap().results;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rel_path, "Work/letter.pdf");
+    assert!(
+        search_local(&db, "scan", 5, false).unwrap().results.is_empty(),
+        "not by its old name"
+    );
+    assert_as_in_memory(&db, "the server moved a file");
+
+    db.mark_subtree_trashing("folder").unwrap();
+    assert_as_in_memory(&db, "in the Trash");
+    db.untrash_restored("folder").unwrap();
+    assert_as_in_memory(&db, "out of the Trash");
+
+    assert!(!db.delete_file_subtree("folder").unwrap().is_empty());
+    assert_eq!(
+        db.search_name_count().unwrap(),
+        0,
+        "the names went with the rows, before any refresh"
+    );
+    assert_as_in_memory(&db, "deleted");
 }
 
 /// How many rows each of the index's tables has.
