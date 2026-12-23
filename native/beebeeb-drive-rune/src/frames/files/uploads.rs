@@ -429,7 +429,8 @@ fn close_upload_menu(s: &mut State, _: &mut Tx) {
     s.actions.upload_menu = None;
 }
 
-fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, t: &Theme) -> El {
+/// `can_retry`: it stopped, and Try again is offered (`FilesSource::retries_upload`).
+fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, can_retry: bool, t: &Theme) -> El {
     let key = format!("upload-{i}");
     let (sub, ink, done) = match &upload.state {
         UploadState::Failed(why) => (why.clone(), crate::theme::tokens::red_text(t.dark), None),
@@ -440,7 +441,7 @@ fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, t: &Theme) 
     if let Some(done) = done {
         cells.push(bar(&format!("{key}-bar"), done, &format!("{}, {sub}", upload.name), t).w(80.0));
     }
-    if matches!(upload.state, UploadState::Failed(_)) {
+    if can_retry {
         let id = upload.id.clone();
         cells.push(banner::pressable(
             controls::button(i, "Try again", None, Emphasis::Plain, t).key(format!("{key}-retry")),
@@ -528,6 +529,7 @@ pub fn layer(s: &State, t: &Theme) -> Option<El> {
                 uploads.items.len(),
                 upload,
                 menu == Some(upload.id.as_str()) && s.actions.source.cancels_upload(&upload.id),
+                matches!(upload.state, UploadState::Failed(_)) && s.actions.source.retries_upload(&upload.id),
                 t,
             ));
         }

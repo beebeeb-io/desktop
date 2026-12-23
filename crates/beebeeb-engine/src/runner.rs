@@ -880,7 +880,7 @@ async fn run(
                     Err(error) => tracing::debug!(%error, "backup: config unreadable; no pass this tick"),
                 }
 
-                let syncing_before_tick = sync_in_flight_count(&db);
+                let syncing_before_tick = sync_in_flight_count(&db, resting_upload_count(&db));
                 let tick_started_at = now_secs();
 
                 // w36: from the pull to the end of the passes no mid-tick step sends (they read the rows a landing
@@ -1219,8 +1219,9 @@ async fn run(
                             }
                         }
 
-                        let syncing_after_tick = sync_in_flight_count(&db);
-                        let unresolved_after_tick = unresolved_sync_issue_count(&db);
+                        let resting_after_tick = resting_upload_count(&db);
+                        let syncing_after_tick = sync_in_flight_count(&db, resting_after_tick);
+                        let unresolved_after_tick = unresolved_sync_issue_count(&db, resting_after_tick);
                         let should_notify_sync_complete = sync_complete_notifications.observe(
                             syncing_before_tick > 0 || completed_sync_work > 0,
                             syncing_after_tick,
@@ -1249,7 +1250,7 @@ async fn run(
                             set_telemetry_state(&telemetry, "idle");
                         }
                         // Windows breadcrumb flyout: in-flight counts ⇒ Syncing,
-                        // conflicts ⇒ Error, else In-Sync. Not paused, no engine
+                        // conflicts and changes at rest ⇒ Error, else In-Sync. Not paused, no engine
                         // error on a successful tick.
                         #[cfg(target_os = "windows")]
                         refresh_status_ui_snapshot(&db, RunMode::Running, false);

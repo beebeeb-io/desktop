@@ -326,20 +326,24 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     let listed = |path: &str| !backups.is_hidden(path);
     let read = MAX_ROWS + HIDDEN_SLACK;
     // 0.9.4: what Sync history lists as not synced beside the queue's own (`this_pc::read`): held edits, files that are
-    // not sent, items not renamed or moved here yet. The files not checked yet are left out: they say "Nothing to do".
+    // not sent, changes that wait for the key of their item, items not renamed or moved here yet. The files not checked
+    // yet are left out: they say "Nothing to do".
     let places = db.waiting_place_counts().unwrap_or_default().iter().map(|(_, n)| *n).sum::<u64>();
     let not_synced = count(db.held_edit_count().unwrap_or(0))
         .saturating_add(u32::try_from(places).unwrap_or(u32::MAX))
+        .saturating_add(db.count_waiting_for_key().unwrap_or(0))
         .saturating_add(beebeeb_engine::engine_bridge::files_not_sent(500).len() as u32);
 
     // On its way now: the newest files the database has as moving.
     let mut rows: Vec<Row> = Vec::new();
     if moving {
         let newest = db.newest_file_rows(read).unwrap_or_default();
+        // Nothing of these is on its way, whatever their row says.
+        let resting = db.resting_uploads().unwrap_or_default();
         rows.extend(newest.into_iter().filter_map(|(entry, _)| {
             let bytes = u64::try_from(entry.size_bytes).unwrap_or(0);
             let kind = match entry.status {
-                FileStatus::Uploading => RowKind::Uploading { bytes },
+                FileStatus::Uploading if !resting.contains(&entry.file_id) => RowKind::Uploading { bytes },
                 FileStatus::Downloading => RowKind::Downloading { bytes },
                 _ => return None,
             };

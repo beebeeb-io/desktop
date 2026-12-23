@@ -324,6 +324,11 @@ pub trait FilesSource: Send + 'static {
     fn set_sort(&mut self, folder: Option<&str>, sort: super::Sort);
     fn trash(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
     fn restore(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
+    /// Can Undo bring back this item, which was moved to Trash? `false`: it is somebody else's and already in its
+    /// owner's Trash.
+    fn can_restore(&self, _id: &str) -> bool {
+        true
+    }
     /// Copies of these, each next to its original; they arrive through [`FilesSource::changes`].
     /// `taken`: the folder's names as the window shows them.
     fn duplicate(&mut self, items: &[DriveItem], taken: &[&str]) -> Result<(), ActionError>;
@@ -502,6 +507,10 @@ pub trait FilesSource: Send + 'static {
     /// Try the upload with this id again now.
     fn retry_upload(&mut self, _id: &str) -> Result<(), ActionError> {
         Err(ActionError::Unavailable)
+    }
+    /// Can Try again do anything for THIS upload, which stopped? `false`: its row does not offer it.
+    fn retries_upload(&self, _id: &str) -> bool {
+        true
     }
     /// Cancel the upload with this id (a NEW file only): the copy goes to the Recycle Bin, the change is dropped.
     /// A source that answers later says what it did as [`Change::Cancelled`].

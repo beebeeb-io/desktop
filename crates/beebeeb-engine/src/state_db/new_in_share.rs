@@ -24,7 +24,7 @@ pub enum PlaceOfNew {
 
 /// A folder made here reads as an own one until the share's list names it, so the folders above it are asked too. By the
 /// key of each row: as many reads as there are folders above it.
-fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> Result<PlaceOfNew> {
+pub(super) fn place_of_new_conn(conn: &Connection, parent_id: Option<&str>) -> Result<PlaceOfNew> {
     let mut stmt = conn.prepare_cached("SELECT namespace = 'shared_with_me', parent_id FROM files WHERE file_id = ?1")?;
     let mut above = parent_id.map(str::to_string);
     for _ in 0..MOST_FOLDERS_UP {
@@ -265,6 +265,25 @@ impl StateDb {
                    SELECT id FROM new_in)
                AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
             params![folder_id, was.trim_matches('/'), now_at.trim_matches('/')],
+        )
+    }
+
+    /// Whether something in the folder `folder_id`, at any depth, is a new item of this account that is not in the Trash.
+    /// By the folder, never by the namespace, as above.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn folder_holds_a_new_item(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.id
+                  WHERE +f.status != 'trashing'
+             )
+             SELECT EXISTS(SELECT 1 FROM inside CROSS JOIN files f ON f.file_id = inside.id
+                            WHERE inside.id != ?1 AND +f.namespace = 'my_files')",
+            params![folder_id],
+            |row| row.get(0),
         )
     }
 
