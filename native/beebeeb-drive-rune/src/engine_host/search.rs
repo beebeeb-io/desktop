@@ -32,9 +32,9 @@
 //!
 //! When it works (never from a draw): when Search opens (`opened`) the engine's index is brought up to date, behind the
 //! index that is already there (a build that was refused for now is asked again every few seconds while Search is open;
-//! only Try again is a person's press, and does not wait for the engine's pause after a build that failed); a query runs when the window says the words or the pill changed (`ask`), when the index
-//! it waited for is ready, and again when the refresh lands (`pump`). `wired`, `search` and `details` only read what is
-//! held.
+//! only Try again is a person's press, and does not wait for the engine's pause after a build that failed); a query runs
+//! when the window says the words or the pill changed (`ask`), when the index it waited for is ready, and again when the
+//! refresh lands (`pump`). `wired`, `search` and `details` only read what is held.
 //!
 //! Thread rule: the index is brought up to date on a worker, and a query runs on a worker too, with a limit; the next
 //! query cancels the one on its way. Its result answers only the query that asked (the words, the pill and the

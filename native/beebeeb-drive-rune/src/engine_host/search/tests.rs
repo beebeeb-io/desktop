@@ -157,7 +157,7 @@ impl SearchHost for Host {
             return Err(LocalStateRefused::OtherAccount.into());
         }
         let db = StateDb::open(&self.db).map_err(|_| LocalStateRefused::Unreadable)?;
-        let ready = refresh_search_index(&db).map_err(|_| LocalStateRefused::Unreadable);
+        let ready = refresh_search_index(&db).map_err(|_| LocalStateRefused::Unreadable.into());
         let mut hold = self.hold.lock().unwrap();
         if hold.0 {
             hold.0 = false;

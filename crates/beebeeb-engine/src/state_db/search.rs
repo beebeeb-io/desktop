@@ -376,11 +376,9 @@ impl StateDb {
     pub(crate) fn ask_for_every_search_row(&self) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let waiting: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM search_dirty LIMIT 2)",
-            [],
-            |row| row.get(0),
-        )?;
+        let waiting: i64 = tx.query_row("SELECT COUNT(*) FROM (SELECT 1 FROM search_dirty LIMIT 2)", [], |row| {
+            row.get(0)
+        })?;
         if waiting < 2 {
             return Ok(());
         }
@@ -403,7 +401,10 @@ impl StateDb {
             .prepare_cached(&format!("SELECT EXISTS(SELECT 1 {shown})"))?
             .query_row([], |row| row.get(0))?;
         if any {
-            conn.execute(&format!("INSERT INTO search_dirty (file_id) SELECT h.file_id {shown}"), [])?;
+            conn.execute(
+                &format!("INSERT INTO search_dirty (file_id) SELECT h.file_id {shown}"),
+                [],
+            )?;
         }
         Ok(())
     }
@@ -681,8 +682,7 @@ fn bits(mask: u64) -> impl Iterator<Item = i64> {
 /// What `search_buckets` holds for each of `buckets`, by bucket.
 fn held_buckets(conn: &Connection, buckets: u64) -> Result<Vec<Option<Vec<u8>>>> {
     let mut held = vec![None; MOST_BUCKETS];
-    let mut stmt =
-        conn.prepare_cached("SELECT bucket, digest FROM search_buckets WHERE bucket BETWEEN 0 AND ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT bucket, digest FROM search_buckets WHERE bucket BETWEEN 0 AND ?1")?;
     let mut rows = stmt.query(params![MOST_BUCKETS as i64 - 1])?;
     while let Some(row) = rows.next()? {
         let bucket: i64 = row.get(0)?;

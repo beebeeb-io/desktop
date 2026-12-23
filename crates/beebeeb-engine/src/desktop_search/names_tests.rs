@@ -587,7 +587,11 @@ fn a_refresh_keeps_the_numbers_and_a_delete_takes_only_its_buckets() {
         .chain([buckets.shard_for_file("added")])
         .collect();
     for bucket in 0..buckets.num_shards() {
-        let expected = if gone.contains(&bucket) { None } else { before.get(bucket) };
+        let expected = if gone.contains(&bucket) {
+            None
+        } else {
+            before.get(bucket)
+        };
         assert_eq!(left.get(bucket), expected, "bucket {bucket}");
     }
     assert_eq!(db.search_name_count().unwrap(), names.len() - 1);
@@ -631,7 +635,8 @@ fn a_bucket_that_changed_has_no_number() {
     assert!(other[1].number.is_some());
 
     let conn = Connection::open(dir.path().join("state.db")).unwrap();
-    conn.execute("DELETE FROM search_buckets WHERE bucket IN (5, 6)", []).unwrap();
+    conn.execute("DELETE FROM search_buckets WHERE bucket IN (5, 6)", [])
+        .unwrap();
     let both = (1 << 5) | (1 << 6);
     let mark = db.mark_search_buckets(both).unwrap();
     conn.execute("DELETE FROM search_buckets WHERE bucket = 5", []).unwrap();

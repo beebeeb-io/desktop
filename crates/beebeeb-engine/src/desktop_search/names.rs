@@ -24,9 +24,7 @@ use crate::account_binding::Identity;
 use crate::backup_protect::BackupsTree;
 use crate::preview_store::disk_space;
 use crate::state_db::StateDb;
-use crate::state_db::search::{
-    SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted, number_of,
-};
+use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted, number_of};
 
 /// Rows read and written in one transaction.
 const PAGE: usize = 1_000;
@@ -231,10 +229,7 @@ fn go_on(stop: &dyn Fn() -> bool) -> Result<(), Stopped> {
 }
 
 /// The turn, waited for without blocking in the lock, so that a waiting refresh can be stopped too.
-fn wait_for_turn<'a>(
-    turn: &'a Mutex<Turn>,
-    stop: &dyn Fn() -> bool,
-) -> Result<MutexGuard<'a, Turn>, Stopped> {
+fn wait_for_turn<'a>(turn: &'a Mutex<Turn>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, Turn>, Stopped> {
     loop {
         go_on(stop)?;
         match turn.try_lock() {
@@ -464,13 +459,21 @@ impl BucketNames {
 /// its number (or the mark that stands for it) is read too, and is the same each time, or the answer's number is `None`.
 pub(super) fn read_buckets(db: &StateDb, asked: &[(u32, Option<u128>)]) -> anyhow::Result<Vec<BucketNames>> {
     let buckets = bucketing();
-    let mut read: Vec<BucketNames> = asked.iter().map(|&(bucket, number)| BucketNames::new(bucket, number)).collect();
+    let mut read: Vec<BucketNames> = asked
+        .iter()
+        .map(|&(bucket, number)| BucketNames::new(bucket, number))
+        .collect();
     if read.is_empty() {
         return Ok(read);
     }
     let bits = |some: &mut dyn Iterator<Item = u32>| some.fold(0u64, |mask, bucket| mask | 1 << bucket);
     let mask = bits(&mut asked.iter().map(|(bucket, _)| *bucket));
-    let unknown = bits(&mut asked.iter().filter(|(_, number)| number.is_none()).map(|(bucket, _)| *bucket));
+    let unknown = bits(
+        &mut asked
+            .iter()
+            .filter(|(_, number)| number.is_none())
+            .map(|(bucket, _)| *bucket),
+    );
     let mark = if unknown == 0 {
         Vec::new()
     } else {
