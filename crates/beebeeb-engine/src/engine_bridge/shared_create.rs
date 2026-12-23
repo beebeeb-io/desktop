@@ -1,7 +1,7 @@
 //! A new file or folder in a folder somebody else shared with this account: nothing of it is sent. Its create waits, listed
 //! as not sent, with its bytes; what is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item waits, and whether what replaces a deleted item does. Must not: send anything or decide to retry (the queue does). Where an item
+//! Owns: whether the create of a new item waits, and whether what replaces a deleted or renamed item does. Must not: send anything or decide to retry (the queue does). Where an item
 //! is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests: `app/viewer_shared_tests.rs`.
 
 use super::*;
@@ -11,6 +11,18 @@ use upload_v2::item_key_not_here;
 
 /// How long such a create waits until it is looked at again: a move of the item makes it due, waiting alone does not.
 pub(super) const NEW_IN_SHARE_WAIT_SECS: i64 = 24 * 60 * 60;
+
+/// A rename that is not sent now: new bytes are where it took the file from ([`EngineBridge::a_save_is_no_rename`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StepOfASave;
+
+impl std::fmt::Display for StepOfASave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::state_db::WAITS_FOR_ITEM_KEY)
+    }
+}
+
+impl std::error::Error for StepOfASave {}
 
 impl EngineBridge {
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
@@ -42,6 +54,38 @@ impl EngineBridge {
             }
         }
         Ok(false)
+    }
+
+    /// Ends the attempt of `op`, a rename or move of a file somebody else shared, when new bytes are where it took the file
+    /// from: a program that saves renames the file away, writes the new one and deletes the old one, and its owner would be
+    /// left with the name in between. The file gone from its new place: the rename is not sent, and the new bytes are the
+    /// item's edit. Still there (its delete is to come, or the program keeps it as a copy): the rename waits.
+    pub(super) fn a_save_is_no_rename(&self, op: &PendingOperation, sync_root: &Path) -> Result<(), EngineError> {
+        // Elsewhere the bytes of a file are not in the sync folder.
+        if !cfg!(any(target_os = "windows", test)) {
+            return Ok(());
+        }
+        let Some(file_id) = op.file_id.as_deref().filter(|id| is_shared_item(&self.db, id).unwrap_or(false)) else {
+            return Ok(());
+        };
+        let mut new_bytes = false;
+        for place in self.db.places_a_rename_left(&op.op_id)? {
+            new_bytes = new_bytes
+                || self.db.new_item_waits_at(&self.db.row_path_at_disk(&place)?, file_id)?
+                || self.new_bytes_are_at(sync_root, &place, file_id)?;
+        }
+        if !new_bytes {
+            return Ok(());
+        }
+        let gone = |rel: &str| super::release_refused::nothing_is_at(sync_root, rel);
+        if !self.db.take_back_a_save_rename(&op.op_id, op.attempts != 0, now_secs(), &gone)? {
+            return Err(anyhow::Error::new(StepOfASave).into());
+        }
+        // A delete that waited behind it was the end of the save.
+        self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))?;
+        self.db.placeholder_came_along(file_id)?;
+        crate::state_db::note_places_freed();
+        Err(anyhow::Error::new(QueueStateMoved).into())
     }
 
     /// Whether an ordinary file is at `place` in the sync folder, and no item the server has, other than `file_id`, is
