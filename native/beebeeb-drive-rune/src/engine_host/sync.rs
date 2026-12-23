@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused};
+use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused, UnreadableFiles};
 use beebeeb_engine::engine_status::{EngineStatusView, State as Reported};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::sync_view::{Explorer, Start, SyncView};
@@ -30,25 +30,38 @@ pub struct StartWorker {
     busy: Arc<AtomicBool>,
     /// The name of the folder the last start asked for, never its path.
     folder: Arc<Mutex<Option<String>>>,
+    /// Run when a worker is done, after its flag is clear: the window looks again.
+    ended: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Clears the worker's flag however the worker ends (a panic included).
-struct Done(Arc<AtomicBool>);
+/// Clears the worker's flag however the worker ends (a panic included), then says that it is done.
+struct Done {
+    busy: Arc<AtomicBool>,
+    ended: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Drop for Done {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.busy.store(false, Ordering::SeqCst);
+        if let Some(ended) = &self.ended {
+            ended();
+        }
     }
 }
 
 impl StartWorker {
+    /// A worker that runs `ended` each time it is done.
+    pub fn telling(ended: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { ended: Some(Arc::new(ended)), ..Self::default() }
+    }
+
     /// Runs `start` on a `start-sync` thread, unless a start runs: `Ok(true)` when this call started one,
     /// `Ok(false)` when the running one answers it.
     pub fn ask(&self, start: impl FnOnce() + Send + 'static) -> Result<bool, std::io::Error> {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Ok(false);
         }
-        let done = Done(self.busy.clone());
+        let done = Done { busy: self.busy.clone(), ended: self.ended.clone() };
         std::thread::Builder::new()
             .name("start-sync".into())
             .spawn(move || {
@@ -153,6 +166,7 @@ pub fn tray_inputs_of(sync: &SyncView, status: &EngineStatusView) -> TrayInputs 
             .filter(|_| running && !sync.paused && status.is_syncing()),
         last_check: status.last_tick_ok_at.filter(|_| running),
         changes: status.changes.filter(|_| running),
+        server_answers: sync.server_answers,
         ..TrayInputs::default()
     }
 }
@@ -166,6 +180,7 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
         attempt: view.attempt,
         kind: refused_of(kind),
         folder,
+        unreadable: UnreadableFiles::default(),
     })
 }
 
@@ -174,7 +189,7 @@ const KEPT_NOTICE: u64 = u64::MAX;
 
 /// M11: what `word` adds to the modal: the card that says what was kept (whatever the view says: the start that
 /// follows has its own turn), or, while the folder is still gone, that its changes could not be kept. On a Mac also, when
-/// the question about another account's changes opens again, that they could not be kept.
+/// the question about another account's changes opens again, that they could not be kept, or which files can't be read.
 pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWord>) -> Option<SyncOff> {
     match word {
         Some(LostFolderWord::Kept(kept)) => Some(SyncOff {
@@ -193,6 +208,7 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 .and_then(std::path::Path::parent)
                 .and_then(std::path::Path::file_name)
                 .map(|name| name.to_string_lossy().into_owned()),
+            unreadable: UnreadableFiles::default(),
         }),
         Some(LostFolderWord::NotKept) => refusal.map(|off| match off.kind {
             Refused::FolderMissing => SyncOff {
@@ -201,6 +217,14 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
             },
             Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
                 kind: Refused::OtherAccountsChangesNotKept,
+                ..off
+            },
+            _ => off,
+        }),
+        Some(LostFolderWord::Unreadable(files)) => refusal.map(|off| match off.kind {
+            Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
+                kind: Refused::OtherAccountsFilesUnreadable,
+                unreadable: files,
                 ..off
             },
             _ => off,
@@ -224,6 +248,7 @@ pub fn with_finders_folder(off: Option<SyncOff>, folder: Option<String>) -> Opti
         folder: std::path::Path::new(&folder)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
+        unreadable: UnreadableFiles::default(),
     })
 }
 
@@ -290,6 +315,20 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     /// Beebeeb (the Files window's banner, the Files list's error and Photos' empty state all come here).
     fn retry_list(&mut self) {
         self.engine.retry_first_list();
+    }
+
+    /// The plan question of this session (the No plan gate), on a worker.
+    fn ask_again(&mut self) -> bool {
+        if !self.engine.plan_unreached() {
+            return false;
+        }
+        let engine = self.engine.clone();
+        std::thread::Builder::new()
+            .name("plan-again".into())
+            .spawn(move || {
+                engine.ask_plan_again();
+            })
+            .is_ok()
     }
 }
 

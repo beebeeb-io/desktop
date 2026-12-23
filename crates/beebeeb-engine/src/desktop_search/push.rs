@@ -22,6 +22,10 @@
 //! kept, and what cannot be read is replaced. While some owned items are blocked (the listing is partial) every page of
 //! a bucket is read and nothing is removed, as before.
 //!
+//! The names of one bucket at a time are read from `state.db` (`names::add_bucket`), made into pages and dropped. A
+//! bucket whose names changed since the pass began is left for the next pass: its pages would not be what the kept
+//! number says, and a sign-out that empties the index meanwhile must not empty the server's.
+//!
 //! Every request counts against a [`RequestBudget`]; when it is spent the pass stops, says so once per window, and
 //! the next pass waits until the window has slid. A failed request does not undo the buckets already done: the bucket
 //! it hit stays for the next pass, the others go on.
@@ -33,11 +37,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use beebeeb_core::kdf::MasterKey;
-use beebeeb_core::search_index::{EncryptedShard, SearchIndex};
+use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::digest::BucketDigests;
-use super::{IncrementalLocalIndex, LocalSearchIndex, SearchIndexSyncSummary, SearchShardStore, StoreFuture};
+use super::{IncrementalLocalIndex, SearchIndexSyncSummary, SearchShardStore, StoreFuture, names};
 use crate::api_client::{DesktopApiError, SearchShardRef};
 use crate::state_db::StateDb;
 
@@ -60,8 +64,6 @@ const BULK_DIRTY_BUCKETS: usize = 16;
 const QUIET_BEFORE_A_BULK_PUSH: Duration = Duration::from_secs(20);
 /// A change that never stops does not hold the push back longer than this.
 const LONGEST_HOLD: Duration = Duration::from_secs(10 * 60);
-/// Core clones the whole index for every encryption it is asked for, so the buckets are encrypted in groups.
-const BUCKETS_PER_ENCRYPTION: usize = 16;
 /// A pass whose buckets fail this many times in a row stops: the server is not answering this device.
 const FAILED_BUCKETS_IN_A_ROW: usize = 3;
 const PROGRESS_FORMAT: u32 = 1;
@@ -449,9 +451,19 @@ fn is_a_conflict(error: &anyhow::Error) -> bool {
     )
 }
 
+/// What the pages of a group say of files that the names of one bucket must know to be merged as if the whole group was
+/// in memory: a name this device replaced or knows to be gone, whose record is in another bucket than its words.
+#[derive(Default)]
+struct Elsewhere {
+    /// The pages (bucket, place in what was read of it) with those records.
+    pages: BTreeSet<(u32, usize)>,
+    /// The files among them this device has under another name.
+    renamed: BTreeSet<String>,
+}
+
 struct Pass<'a, T: SearchShardStore> {
     db: &'a StateDb,
-    local: &'a LocalSearchIndex,
+    files: usize,
     digests: &'a BucketDigests,
     store: &'a T,
     budget: &'a RequestBudget,
@@ -475,7 +487,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
 
         // What the server holds in a bucket this device has nothing for is looked at once (it may hold what no key opens),
         // but not before this device has any name: a computer that has not synced yet has nothing to merge with.
-        let looks_at_the_server = self.local.index.file_count() > 0;
+        let looks_at_the_server = self.files > 0;
         let mut visits = Vec::new();
         for bucket in 0..self.shards {
             let current = self.digests.get(bucket);
@@ -591,34 +603,27 @@ impl<T: SearchShardStore> Pass<'_, T> {
             .filter(|v| v.current != 0 && !failed.contains(&v.bucket))
             .map(|v| v.bucket)
             .collect();
-        let pages = if with_content.is_empty() {
+        // The names known to be gone: they go out of what other devices indexed.
+        let gone = if self.partial || with_content.is_empty() {
             Vec::new()
         } else {
-            // What other devices indexed, with every local name on top (a name this device renamed replaces the
-            // other device's entry for it), and the names known to be gone out.
-            let foreign: Vec<EncryptedShard> = group
-                .iter()
-                .flat_map(|v| readable.remove(&v.bucket).unwrap_or_default())
-                .collect();
-            let mut merged = SearchIndex::from_encrypted_shards(&self.master, &foreign, self.shards)?;
-            for (id, record) in &self.local.records {
-                merged.upsert(id, &record.name);
-            }
-            if !self.partial {
-                for entry in self.db.list_owned_key_records()? {
-                    if self.db.get_file(&entry.file_id)?.is_none() {
-                        merged.remove(&entry.file_id);
-                    }
-                }
-            }
-            merged.encrypt_buckets(&self.master, &with_content)?
+            self.db.key_records_without_a_file()?
         };
+        let mut elsewhere = self.elsewhere(&readable, &with_content, &gone)?;
 
         for visit in &group {
             if failed.contains(&visit.bucket) {
                 continue;
             }
-            let ours: Vec<&EncryptedShard> = pages.iter().filter(|s| s.bucket == visit.bucket).collect();
+            let ours = if visit.current == 0 {
+                Vec::new()
+            } else {
+                let elsewhere = elsewhere.remove(&visit.bucket).unwrap_or_default();
+                match self.merged_pages(visit, &readable, &elsewhere, &gone)? {
+                    Some(pages) => pages,
+                    None => continue,
+                }
+            };
             let bad = unreadable.remove(&visit.bucket).unwrap_or_default();
             match self.write_merged(visit, &ours, &bad).await {
                 Ok(()) => self.bucket_done(),
@@ -626,6 +631,104 @@ impl<T: SearchShardStore> Pass<'_, T> {
             }
         }
         Ok(())
+    }
+
+    /// For each bucket of `wanted`, the pages of the group's other buckets it is merged with ([`Elsewhere`]). Core drops
+    /// a word a file no longer has only from an index that holds the file's old record, and that record is in the
+    /// bucket of the file's id, not of the word.
+    fn elsewhere(
+        &self,
+        readable: &BTreeMap<u32, Vec<EncryptedShard>>,
+        wanted: &BTreeSet<u32>,
+        gone: &[String],
+    ) -> anyhow::Result<BTreeMap<u32, Elsewhere>> {
+        let mut out: BTreeMap<u32, Elsewhere> = BTreeMap::new();
+        if wanted.is_empty() {
+            return Ok(out);
+        }
+        for (&home, shards) in readable {
+            // Each page twice: `remove` says whether it holds a file's record, `upsert` which buckets a new name changes.
+            let mut pages = Vec::new();
+            for (place, shard) in shards.iter().enumerate() {
+                let page = SearchIndex::from_encrypted_shards(&self.master, std::slice::from_ref(shard), self.shards)?;
+                if !page.is_empty() {
+                    pages.push(((home, place), page.clone(), page));
+                }
+            }
+            if pages.is_empty() {
+                continue;
+            }
+            for id in gone {
+                for (at, _, page) in &mut pages {
+                    for bucket in page.remove(id).into_iter().filter(|b| *b != home && wanted.contains(b)) {
+                        out.entry(bucket).or_default().pages.insert(*at);
+                    }
+                }
+            }
+            names::each_file_of(self.db, home, |id, name| {
+                for (at, holds, page) in &mut pages {
+                    if holds.remove(id).is_empty() {
+                        continue;
+                    }
+                    for bucket in page
+                        .upsert(id, name)
+                        .into_iter()
+                        .filter(|b| *b != home && wanted.contains(b))
+                    {
+                        let bucket = out.entry(bucket).or_default();
+                        bucket.pages.insert(*at);
+                        bucket.renamed.insert(id.to_string());
+                    }
+                }
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// The pages of a bucket: what other devices indexed in it, with every local name on top (a name this device renamed
+    /// replaces the other device's entry for it), and the names known to be gone out. `None`: its names changed since
+    /// the pass began.
+    fn merged_pages(
+        &self,
+        visit: &Visit,
+        readable: &BTreeMap<u32, Vec<EncryptedShard>>,
+        elsewhere: &Elsewhere,
+        gone: &[String],
+    ) -> anyhow::Result<Option<Vec<EncryptedShard>>> {
+        let foreign: Vec<EncryptedShard> = readable
+            .get(&visit.bucket)
+            .into_iter()
+            .flatten()
+            .chain(
+                elsewhere
+                    .pages
+                    .iter()
+                    .filter_map(|(bucket, place)| readable.get(bucket)?.get(*place)),
+            )
+            .cloned()
+            .collect();
+        let mut merged = SearchIndex::from_encrypted_shards(&self.master, &foreign, self.shards)?;
+        drop(foreign);
+        for id in &elsewhere.renamed {
+            if let Some(name) = names::name_of(self.db, id)? {
+                merged.upsert(id, &name);
+            }
+        }
+        names::add_bucket(self.db, visit.bucket, &mut merged)?;
+        for id in gone {
+            merged.remove(id);
+        }
+        self.pages_of(visit, &merged)
+    }
+
+    /// Core's pages of the bucket `index` was filled for; `None` when its names changed since the pass began.
+    fn pages_of(&self, visit: &Visit, index: &SearchIndex) -> anyhow::Result<Option<Vec<EncryptedShard>>> {
+        if self.db.search_bucket(visit.bucket)? != Some(visit.current) {
+            return Ok(None);
+        }
+        Ok(Some(
+            index.encrypt_buckets(&self.master, &BTreeSet::from([visit.bucket]))?,
+        ))
     }
 
     /// Reads the pages of `visit` this device cannot vouch for. A page that does not read is returned apart; while the
@@ -663,7 +766,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
     async fn write_merged(
         &mut self,
         visit: &Visit,
-        pages: &[&EncryptedShard],
+        pages: &[EncryptedShard],
         bad: &BTreeSet<u32>,
     ) -> anyhow::Result<()> {
         let bucket = visit.bucket;
@@ -673,7 +776,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
         self.report.pages.insert(bucket, (pages.len(), 0));
         let mut ours = BTreeMap::new();
         for shard in pages {
-            let put = self.store.put_shard((*shard).clone()).await?;
+            let put = self.store.put_shard(shard.clone()).await?;
             self.report.put += 1;
             self.report.pages.entry(bucket).and_modify(|p| p.1 += 1);
             ours.insert(shard.page, put.version);
@@ -704,21 +807,22 @@ impl<T: SearchShardStore> Pass<'_, T> {
         Ok(())
     }
 
-    /// The buckets every page of which on the server is this device's: made from the local index alone, in groups.
+    /// The buckets every page of which on the server is this device's: made from the local index alone.
     async fn plain_phase(&mut self, visits: Vec<Visit>) -> anyhow::Result<()> {
-        for group in visits.chunks(BUCKETS_PER_ENCRYPTION) {
-            let with_content: BTreeSet<u32> = group.iter().filter(|v| v.current != 0).map(|v| v.bucket).collect();
-            let pages = if with_content.is_empty() {
+        for visit in &visits {
+            let ours = if visit.current == 0 {
                 Vec::new()
             } else {
-                self.local.index.encrypt_buckets(&self.master, &with_content)?
-            };
-            for visit in group {
-                let ours: Vec<&EncryptedShard> = pages.iter().filter(|s| s.bucket == visit.bucket).collect();
-                match self.write_plain(visit, &ours).await {
-                    Ok(()) => self.bucket_done(),
-                    Err(error) => self.bucket_failed(visit.bucket, error)?,
+                let mut index = SearchIndex::new(self.shards);
+                names::add_bucket(self.db, visit.bucket, &mut index)?;
+                match self.pages_of(visit, &index)? {
+                    Some(pages) => pages,
+                    None => continue,
                 }
+            };
+            match self.write_plain(visit, &ours).await {
+                Ok(()) => self.bucket_done(),
+                Err(error) => self.bucket_failed(visit.bucket, error)?,
             }
         }
         Ok(())
@@ -726,7 +830,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
 
     /// Puts the pages of a bucket that were not put for this very content, removes the ones beyond them, and keeps the
     /// place after every page: a push cut at any request goes on from the next page.
-    async fn write_plain(&mut self, visit: &Visit, pages: &[&EncryptedShard]) -> anyhow::Result<()> {
+    async fn write_plain(&mut self, visit: &Visit, pages: &[EncryptedShard]) -> anyhow::Result<()> {
         let bucket = visit.bucket;
         let wanted = pages.len() as u32;
         self.report.pages.insert(bucket, (pages.len(), 0));
@@ -753,7 +857,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
             if in_place {
                 self.report.skipped += 1;
             } else {
-                let put = self.store.put_shard((*shard).clone()).await?;
+                let put = self.store.put_shard(shard.clone()).await?;
                 self.report.put += 1;
                 let record = self.progress.record(bucket);
                 record.ours.insert(page, put.version);
@@ -866,7 +970,7 @@ impl SearchSyncState {
         index: &IncrementalLocalIndex,
         store: &impl SearchShardStore,
     ) -> Option<anyhow::Result<SearchIndexSyncSummary>> {
-        let local = index.local()?;
+        let files = index.file_count()?;
         let now = self.clock.now();
         self.notice_changes(index, now);
         if self.retry_after.is_some_and(|at| now < at) {
@@ -874,7 +978,7 @@ impl SearchSyncState {
         }
         self.progress.load_once(db);
         let digests = index.digests();
-        let to_write = (0..local.index.num_shards())
+        let to_write = (0..DEFAULT_NUM_SHARDS)
             .filter(|bucket| self.progress.needs_a_visit(*bucket, digests.get(*bucket), false))
             .count();
         let fresh_due = self
@@ -888,14 +992,14 @@ impl SearchSyncState {
         }
         self.last_change_at = None;
         self.first_change_at = None;
-        Some(self.run_pass(db, local, digests, store).await)
+        Some(self.run_pass(db, files, digests, store).await)
     }
 
     /// One pass over what changed. Whatever it did stays done, whatever it ends with.
     async fn run_pass(
         &mut self,
         db: &StateDb,
-        local: &LocalSearchIndex,
+        files: usize,
         digests: &BucketDigests,
         store: &impl SearchShardStore,
     ) -> anyhow::Result<SearchIndexSyncSummary> {
@@ -906,29 +1010,27 @@ impl SearchSyncState {
         };
         let taken_before = budget.taken();
         let mut report = PassReport::default();
-        let outcome = match db.list_owned_key_records() {
-            Ok(records) => {
-                let partial = records.iter().any(|r| r.blocked_fingerprint.is_some());
-                Pass {
+        let outcome = match db.has_blocked_key_record() {
+            Ok(partial) => {
+                let mut pass = Pass {
                     db,
-                    local,
+                    files,
                     digests,
                     store: &budgeted,
                     budget: &budget,
                     master: MasterKey::from_bytes(store.master_key_bytes()),
                     partial,
-                    shards: local.index.num_shards(),
+                    shards: DEFAULT_NUM_SHARDS,
                     progress: &mut self.progress,
                     report: &mut report,
-                }
-                .run()
-                .await
+                };
+                pass.run().await
             }
             Err(error) => Err(error.into()),
         };
         self.progress.save(db);
         report.requests = usize::try_from(budget.taken() - taken_before).unwrap_or(usize::MAX);
-        let left = self.pages_left(local, digests, &report);
+        let left = self.pages_left(digests, &report);
         if report.requests > 0 {
             tracing::info!(
                 pages_pushed = report.put,
@@ -946,12 +1048,12 @@ impl SearchSyncState {
                 self.failures = 0;
                 self.retry_after = None;
                 Ok(SearchIndexSyncSummary {
-                    indexed_file_count: local.index.file_count(),
+                    indexed_file_count: files,
                     remote_manifest_count: report.manifest,
                     put_count: report.put,
                     get_count: report.get,
                     delete_count: report.delete,
-                    num_shards: local.index.num_shards(),
+                    num_shards: DEFAULT_NUM_SHARDS,
                     pages_left: left,
                     requests: report.requests,
                 })
@@ -982,14 +1084,14 @@ impl SearchSyncState {
 
     /// The pages still to put: exact for the buckets this pass made pages for, an estimate (the pages a bucket has
     /// had, else the average of this pass's) for the buckets it did not get to.
-    fn pages_left(&self, local: &LocalSearchIndex, digests: &BucketDigests, report: &PassReport) -> usize {
+    fn pages_left(&self, digests: &BucketDigests, report: &PassReport) -> usize {
         let made: usize = report.pages.values().map(|(pages, _)| pages).sum();
         let average = if report.pages.is_empty() {
             1
         } else {
             made.div_ceil(report.pages.len()).max(1)
         };
-        (0..local.index.num_shards())
+        (0..DEFAULT_NUM_SHARDS)
             .filter(|bucket| self.progress.pushed(*bucket) != Some(digests.get(*bucket)))
             .map(|bucket| match report.pages.get(&bucket) {
                 Some((pages, in_place)) => pages.saturating_sub(*in_place),
@@ -1008,10 +1110,10 @@ impl SearchSyncState {
 /// Push the local names once, now, whatever the cap (a caller that asks for a push gets it).
 pub(super) async fn sync_local_index_to_store(
     db: &StateDb,
-    local: &LocalSearchIndex,
     store: &impl SearchShardStore,
 ) -> anyhow::Result<SearchIndexSyncSummary> {
     let mut state = SearchSyncState::with_budget(RequestBudget::new(usize::MAX, REQUEST_WINDOW));
-    let digests = BucketDigests::scan(local);
-    state.run_pass(db, local, &digests, store).await
+    names::refresh(db, &|| false)?;
+    let digests = names::digests(db)?;
+    state.run_pass(db, db.search_name_count()?, &digests, store).await
 }

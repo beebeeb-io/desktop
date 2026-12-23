@@ -66,6 +66,9 @@ pub struct SyncView {
     pub offline: bool,
     /// The server refused this session's token again and again (`AuthHealth`).
     pub session_ended: bool,
+    /// How often the server answered the running engine's own calls (`AuthHealth::answers`): a new one is the moment
+    /// it was reached, also while sync is paused and before a long queue is sent.
+    pub server_answers: u64,
     /// What the running engine last reported of itself (`engine-status`); `None` before its first report.
     pub reported: Option<State>,
     /// When the running engine's last finished check reached the server (Unix seconds), as its last report said;
@@ -86,6 +89,7 @@ impl Default for SyncView {
             paused: false,
             offline: false,
             session_ended: false,
+            server_answers: 0,
             reported: None,
             last_check_at: None,
             left: None,

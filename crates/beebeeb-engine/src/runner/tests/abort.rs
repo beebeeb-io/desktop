@@ -197,6 +197,21 @@ fn a_tick_whose_pull_came_back_clears_it() {
     assert!(health.suspect().is_none(), "an answer that came back clears it");
 }
 
+/// What a window reads as "the server was reached" (`SyncView::server_answers`): only an answer that worked counts.
+#[test]
+fn only_an_answer_of_the_server_counts_as_reached() {
+    let health = AuthHealth::new();
+    health.note_tick(&failed_tick(answered(503, "unavailable")));
+    health.note_tick(&failed_tick(anyhow::anyhow!("error sending request: connection refused")));
+    health.note_tick(&crate::engine_bridge::SyncTickOutcome::default());
+    health.note_api_answer(Some(&refused()));
+    assert_eq!(health.answers(), 0);
+    health.note_tick(&reached_tick());
+    assert_eq!(health.answers(), 1, "a pull that came back");
+    health.note_api_answer(None);
+    assert_eq!(health.answers(), 2, "a beat, or the paused tick's check");
+}
+
 #[test]
 fn an_offline_or_5xx_tick_decides_nothing() {
     let health = AuthHealth::new();

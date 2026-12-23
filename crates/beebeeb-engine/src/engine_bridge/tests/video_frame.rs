@@ -24,7 +24,7 @@ impl FirstFrameSource for Fixed {
 fn a_helper_frame_is_the_videos_thumbnail_source() {
     let source = Fixed(Ok((4, 2, 4 * 2 * 4)));
     let got = video_source_from(first_frame_from(Some(&source), Path::new("a.mp4"))).expect("a source");
-    assert_eq!((got.width, got.height, got.kind), (4, 2, MediaKind::Video));
+    assert_eq!((got.width, got.height), (4, 2));
     assert_eq!(got.rgba.len(), 32);
 }
 

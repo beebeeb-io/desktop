@@ -837,6 +837,9 @@ async fn run(
                         && let Ok(check) = tokio::time::timeout(PAUSED_SESSION_CHECK_TIMEOUT, api.session_check()).await
                     {
                         auth_health.note_api_answer(check.as_ref().err());
+                        if check.is_ok() {
+                            app.wake();
+                        }
                     }
                     continue;
                 }
@@ -951,6 +954,11 @@ async fn run(
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
                         auth_health.note_tick(&tick);
+                        // The windows hear now that the server was reached (`SyncView::server_answers`), not after the
+                        // queue below, which can take hours.
+                        if tick.reached_server {
+                            app.wake();
+                        }
                         // 0.9.4: entries of items renamed or moved elsewhere go to their rows' places, before anything
                         // below looks for them there and before the placeholder pass makes entries. Every tick while
                         // a line waits (the pass gate does not know about time); the table is empty nearly always.
@@ -1235,7 +1243,8 @@ async fn run(
                         #[cfg(target_os = "windows")]
                         refresh_status_ui_snapshot(&db, RunMode::Running, false);
 
-                        match search_index.refresh(&db) {
+                        // A stop of the engine ends the walk between two pages: it runs on this task, with no await.
+                        match search_index.refresh_unless(&db, &|| bridge.is_stopping()) {
                             // RS-g: sync_if_due makes no request unless a bucket changed since it was pushed (or the
                             // server was not asked for hours), pauses after a failure and caps the requests per window.
                             // A pass that met the cap is not a failure: the budget said so once for the window, and the

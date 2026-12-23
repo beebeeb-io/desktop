@@ -66,6 +66,7 @@ impl StateDb {
     /// On a Mac: the kept files the engine holds no copy of (oldest row first, at most `limit`), for Finder to download:
     /// also an empty file (Finder shows it as online only too) and one whose last download failed. Not one with
     /// something queued or an edit held, and not one another person shares: Finder does not hold those.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
         self.kept_finder_rows("status IN ('cloud_only', 'error')", 0, limit)
             .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
@@ -73,6 +74,7 @@ impl StateDb {
 
     /// On a Mac: the kept files the engine records a copy of, after the row `after`, at most `limit`, each with its row
     /// number. Finder may have let such a copy go.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_held_after(&self, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
         self.kept_finder_rows("status = 'local'", after, limit)
     }
@@ -307,6 +309,34 @@ mod tests {
             db.set_recursive_pin("d", false, 5).unwrap();
             assert_eq!(logged(&db, since), ["d", "two"], "the file with a keep of its own stays kept");
         });
+    }
+
+    /// A version before 0.9.4 fails on a word it does not know: the log holds none, and still says which changes are of
+    /// what is kept. Rows such a version wrote (no `kept`), and a word of a later one, are read too.
+    #[test]
+    fn the_log_holds_only_words_an_older_version_reads() {
+        let (_dir, db) = db();
+        put_in(&db, "one", "one.txt", None, false);
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| db.set_recursive_pin("one", true, 1).unwrap());
+        db.record_file_change("one", FpChangeKind::Deleted, None).unwrap();
+        for word in ["modified", "of_a_later_version"] {
+            db.test_execute(&format!(
+                "INSERT INTO fp_changes (seq, file_id, kind, recorded_at)
+                 SELECT MAX(seq) + 1, 'one', '{word}', 1 FROM fp_changes"
+            ))
+            .unwrap();
+        }
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT kind FROM fp_changes WHERE seq > ?1 ORDER BY seq").unwrap();
+        let words: Vec<String> = stmt.query_map([since], |row| row.get(0)).unwrap().collect::<Result<_>>().unwrap();
+        drop(stmt);
+        drop(conn);
+        assert_eq!(words, ["modified", "deleted", "modified", "of_a_later_version"]);
+        let page = db.list_file_changes_paged(Some(since.to_string().as_bytes()), 100).unwrap().unwrap().0;
+        let kinds: Vec<FpChangeKind> = page.into_iter().map(|change| change.kind).collect();
+        use FpChangeKind::{Deleted, Kept, Modified};
+        assert_eq!(kinds, [Kept, Deleted, Modified, Modified]);
     }
 
     /// A folder of many files is logged once each.

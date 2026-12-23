@@ -1216,3 +1216,27 @@ fn a_macs_downloaded_size_is_the_materialised_copies_and_clear_evicts_each() {
     assert_eq!(*system.evicted.lock().unwrap(), ["mov", "doc"]);
     assert_eq!(*fake.freed.lock().unwrap(), 0, "the engine's own free up is not used on a Mac");
 }
+
+/// The use and the Trash that got no answer are asked again once Beebeeb was reached, and not a second time when the
+/// end of a sync asked for them in the same poll.
+#[test]
+fn figures_that_got_no_answer_are_asked_again_once() {
+    let fake = Fake::new();
+    let away = |kind: AccountCallError| kind.words().to_string();
+    *fake.usage.lock().unwrap() = Err(away(AccountCallError::Unavailable));
+    *fake.trash.lock().unwrap() = Err(away(AccountCallError::Offline));
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    settle(&mut source);
+    assert!(source.usage_unreached && source.trash_unreached);
+
+    source.warm();
+    assert!(!source.usage_unreached && !source.trash_unreached, "asked already");
+    settle(&mut source);
+
+    *fake.usage.lock().unwrap() = Ok((1, 2));
+    *fake.trash.lock().unwrap() = Err(away(AccountCallError::ServerError));
+    assert!(source.ask_again());
+    settle(&mut source);
+    assert_eq!(source.usage, Some((1, 2)));
+    assert!(!source.usage_unreached && !source.trash_unreached, "a refusal is an answer");
+}

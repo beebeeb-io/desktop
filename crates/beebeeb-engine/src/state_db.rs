@@ -642,6 +642,8 @@ mod removals;
 mod trash_fold;
 mod trash_settle;
 mod schema;
+// drive-mac-093-10: the names the search index matches, read by query.
+pub(crate) mod search;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
 mod search_push;
 mod search_recent;

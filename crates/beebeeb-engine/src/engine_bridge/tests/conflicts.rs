@@ -387,11 +387,10 @@ async fn test_process_due_operations_uploads_encrypted_image_thumbnails_after_co
     let medium = requests
         .iter()
         .find(|r| {
-            r.method == "PUT"
-                && r.path
-                    .starts_with(&format!("/api/v1/files/{item_id}/thumbnail?blurhash="))
+            // The whole path: nothing readable about the picture goes with it.
+            r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail")
         })
-        .unwrap_or_else(|| panic!("medium thumbnail upload with blurhash query — recorded requests: {recorded:?}"));
+        .unwrap_or_else(|| panic!("medium thumbnail upload — recorded requests: {recorded:?}"));
     let large = requests
         .iter()
         .find(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail/large"))
@@ -499,9 +498,9 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
     let requests = server.finish();
     let item_id = init_item_id(&requests);
     assert!(
-        requests.iter().any(|r| r.method == "PUT"
-            && r.path
-                .starts_with(&format!("/api/v1/files/{item_id}/thumbnail?blurhash="))),
+        requests
+            .iter()
+            .any(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail")),
         "the medium thumbnail PUT must reach the server: {:?}",
         requests
             .iter()

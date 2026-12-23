@@ -5,6 +5,7 @@
 //! known the gate never blocks. In memory only, and tied to the session generation, so a sign-out or another
 //! account never inherits it.
 
+use super::settings_api::{kind_of, AccountCallError};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
@@ -12,8 +13,11 @@ use crate::signin::gate::{has_no_plan, GateState};
 
 #[derive(Default)]
 pub(super) struct PlanKnown {
-    /// The session whose plan was asked once at its start, answered or not (offline asks again on Check again).
+    /// The session whose plan was asked once at its start, answered or not (offline asks again on Check again). Not
+    /// one whose question could not be sent (a locked screen).
     asked: Option<SessionGeneration>,
+    /// The session whose background question found no way to the server ([`Engine::ask_plan_again`]).
+    unreached: Option<SessionGeneration>,
     /// The last answer the server gave for a session: whether it has no active plan.
     answer: Option<(SessionGeneration, bool)>,
 }
@@ -41,24 +45,53 @@ impl<C: CredentialStores> Engine<C> {
                 return;
             }
             known.asked = Some(generation);
+            if !again {
+                // Asked now: the round of `ask_plan_again` does not ask it a second time beside this one.
+                known.unreached = None;
+            }
         }
         if again {
             let Ok(stamped) = self.account_subscription() else {
                 return;
             };
-            self.plan.lock().unwrap_or_else(|p| p.into_inner()).answer =
-                Some((stamped.session, none_of(&stamped.value)));
+            let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+            known.answer = Some((stamped.session, none_of(&stamped.value)));
+            known.unreached = None;
             return;
         }
-        let Ok((mut token, session)) = self.token_of_this_session() else {
-            return;
+        let (mut token, session) = match self.token_of_this_session() {
+            Ok(held) => held,
+            Err(why) => {
+                // Nothing was asked (a locked screen keeps the session and refuses the call): the publish of the
+                // unlock, which is the same session, asks.
+                let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+                if known.asked == Some(generation) {
+                    known.asked = None;
+                }
+                if why.asks_again() && self.acct.session_generation() == generation {
+                    known.unreached = Some(generation);
+                }
+                return;
+            }
         };
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
         let (plan, acct, view, host) = (self.plan.clone(), self.acct.clone(), self.view.clone(), self.host.clone());
         self.runtime.spawn(async move {
             // No answer in time changes nothing: the gate never blocks without one.
-            let Ok(Ok(subscription)) = tokio::time::timeout(PLAN_TIMEOUT, api.subscription()).await else {
-                return;
+            let answered = match tokio::time::timeout(PLAN_TIMEOUT, api.subscription()).await {
+                Ok(answered) => answered.map_err(|error| kind_of(&error)),
+                Err(_) => Err(AccountCallError::Offline),
+            };
+            let subscription = match answered {
+                Ok(subscription) => subscription,
+                Err(kind) => {
+                    let mut known = plan.lock().unwrap_or_else(|p| p.into_inner());
+                    // A late failure of an earlier session says nothing about this one's question.
+                    if kind.asks_again() && acct.session_generation() == session {
+                        known.unreached = Some(session);
+                    }
+                    return;
+                }
             };
             let none = none_of(&subscription);
             let mut known = plan.lock().unwrap_or_else(|p| p.into_inner());
@@ -67,6 +100,7 @@ impl<C: CredentialStores> Engine<C> {
                 return;
             }
             known.answer = Some((session, none));
+            known.unreached = None;
             drop(known);
             // The gate was Ready when the transition published; a no-plan answer blocks Files now.
             let mut changed = false;
@@ -80,6 +114,28 @@ impl<C: CredentialStores> Engine<C> {
                 host.wake();
             }
         });
+    }
+
+    /// Whether the plan of the session in memory is still to be asked: its question found no way to the server.
+    /// Never waits.
+    pub fn plan_unreached(&self) -> bool {
+        self.plan.lock().unwrap_or_else(|p| p.into_inner()).unreached == Some(self.acct.session_generation())
+    }
+
+    /// The server was reached again: the plan question that found no way to it ([`Engine::plan_unreached`]) is asked
+    /// once more, in the background as at the start. Nothing is asked when it was answered. `true`: it was asked.
+    pub fn ask_plan_again(&self) -> bool {
+        let now = self.acct.session_generation();
+        {
+            let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+            if known.unreached != Some(now) {
+                return false;
+            }
+            known.unreached = None;
+            known.asked = None;
+        }
+        self.ask_plan(false);
+        true
     }
 }
 

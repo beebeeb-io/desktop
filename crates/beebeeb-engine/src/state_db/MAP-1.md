@@ -30,6 +30,7 @@ Modules 1–42, sorted by path.
 | `ids.rs` | The four values the state database identifies a row, a version and a claim by. | — |
 | `keep_both_edit.rs` | An edit in the sync folder that the server refused because the file moved on: which parked operations may be ended by keeping both, and the | — |
 | `kept.rs` | What this PC keeps (Available offline), read in one query each: the kept rows for This PC's list, and the count and size for a line that onl | — |
+| `kept_marks.rs` | The "Available offline" marks of an account whose local data a Mac's account switch cleared: a table of its own, one row per account. | — |
 | `landing.rs` | Finder writes, accept, the landing transaction and held edits (split out of `state_db.rs`). | — |
 | `missing_files.rs` | 0.9.4: the synced files whose entry in the sync folder is gone without a delete this app saw (`watcher/missing_files.rs`): the rows to compa | — |
 | `moved_places.rs` | 0.9.4: the items whose entry in the sync folder is not where their row says. | — |
