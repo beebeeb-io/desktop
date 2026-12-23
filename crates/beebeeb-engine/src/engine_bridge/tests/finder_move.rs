@@ -857,6 +857,27 @@ fn an_edit_whose_new_folder_is_gone_still_leaves_from_the_first_one() {
     drop(server.finish());
 }
 
+/// The same folder deleted in the Files window, which does not go through the queue: refused until the move was sent.
+#[cfg(unix)]
+#[test]
+fn a_delete_outside_the_queue_waits_for_the_move_of_a_stopped_edit() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([177u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    assert!(!bridge.db.has_stopped_move_out_of(DOCS).unwrap(), "it is still to be sent");
+    stops(&bridge, &ops(&bridge, FILE)[0].op_id);
+    assert!(!bridge.db.has_stopped_move_out_of(OTHER).unwrap());
+    assert!(bridge.db.has_stopped_move_out_of(DOCS).unwrap());
+    assert!(bridge.db.send_stopped_moves_out_of(DOCS).unwrap());
+    let queued = ops(&bridge, FILE);
+    assert_eq!((&queued[0].kind, queued[0].parent_id.as_deref()), (&OperationKind::MoveFile, Some(OTHER)));
+    assert!(bridge.db.has_unsent_move_out_of(DOCS).unwrap(), "refused while the move is on its way");
+    lands(&bridge, &queued[0].op_id);
+    assert!(!bridge.db.has_unsent_move_out_of(DOCS).unwrap());
+    assert!(!bridge.db.has_stopped_move_out_of(DOCS).unwrap());
+    drop(server.finish());
+}
+
 /// The file was moved on after the edit that stopped: the delete waits for that move, which says where the file goes.
 #[cfg(unix)]
 #[test]

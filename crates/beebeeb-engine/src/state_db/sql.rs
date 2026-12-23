@@ -451,19 +451,33 @@ pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = concat!(
     moved_out_of_this!()
 );
 
+/// Nothing sends `earlier` any more: it is out of attempts, was refused for good, or its key was replaced.
+const EARLIER_STOPPED_SQL: &str = "(earlier.attempts >= earlier.max_attempts
+        OR COALESCE(earlier.paused_reason, '') IN ('permission', 'key_replaced'))";
+
 /// The moves the trash `?1` of a folder waits for, as its claim reads them; kept in one place for its query-plan test. And
 /// the saves that moved their file out of the folder and stopped (second column): the server has the file in there, and
 /// nothing sends their move any more.
 pub(super) fn moves_before_trash_sql() -> String {
-    const STOPPED: &str = "(earlier.attempts >= earlier.max_attempts
-        OR COALESCE(earlier.paused_reason, '') IN ('permission', 'key_replaced'))";
     format!(
-        "SELECT earlier.op_id, {STOPPED}
+        "SELECT earlier.op_id, {EARLIER_STOPPED_SQL}
            FROM operation_queue AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
           WHERE this.op_id = ?1 AND earlier.op_id != this.op_id
             AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
             AND ({EARLIER_IN_QUEUE_SQL})
-            AND (NOT {STOPPED} OR earlier.write_id IS NOT NULL)
+            AND (NOT {EARLIER_STOPPED_SQL} OR earlier.write_id IS NOT NULL)
+            AND {}",
+        moved_out_of_this!()
+    )
+}
+
+/// The stopped saves of [`moves_before_trash_sql`] for the folder `?1` itself, when its trash does not go through the queue.
+pub(super) fn stopped_moves_out_sql() -> String {
+    format!(
+        "SELECT earlier.op_id
+           FROM (SELECT ?1 AS file_id) AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND {EARLIER_STOPPED_SQL} AND earlier.write_id IS NOT NULL
             AND {}",
         moved_out_of_this!()
     )

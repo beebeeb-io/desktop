@@ -296,6 +296,35 @@ impl StateDb {
     }
 }
 
+impl StateDb {
+    /// Whether a save that moved its file out of the folder `folder_id`, or out of one below it, has stopped.
+    pub(crate) fn has_stopped_move_out_of(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!("SELECT EXISTS({})", stopped_moves_out_sql()),
+            params![folder_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// The folder `folder_id` is about to go to the Trash outside the queue: the moves of [`Self::has_stopped_move_out_of`]
+    /// are sent by themselves, as for a trash in the queue (`claim_operation`). `true`: the folder has to wait for one.
+    pub(crate) fn send_stopped_moves_out_of(&self, folder_id: &str) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stopped: Vec<String> = tx
+            .prepare_cached(&stopped_moves_out_sql())?
+            .query_map(params![folder_id], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let mut waits = false;
+        for op_id in &stopped {
+            waits |= unblock_move_out_conn(&tx, op_id, true, now_secs())? != MoveOut::Nothing;
+        }
+        tx.commit()?;
+        Ok(waits)
+    }
+}
+
 /// [`StateDb::put_back_refused_rename`] in the caller's transaction.
 fn put_back_refused_rename_conn(tx: &Connection, op: &PendingOperation, item_in_trash: bool) -> Result<bool> {
     let Some(file_id) = op.file_id.as_deref() else {
@@ -1387,14 +1416,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(dir.path().join("state.db")).unwrap();
         let conn = db.0.lock().unwrap();
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", moves_before_trash_sql()))
-            .unwrap();
-        let steps = stmt.query_map(params!["trash"], |row| row.get::<_, String>(3)).unwrap();
-        let plan = steps.map(Result::unwrap).collect::<Vec<_>>().join("\n");
-        assert!(plan.contains("idx_operation_queue_moves_out"), "{plan}");
-        assert!(!plan.contains("SCAN this"), "{plan}");
-        assert!(!plan.contains("SCAN files") && !plan.contains("SCAN folder"), "{plan}");
+        for (sql, id) in [(moves_before_trash_sql(), "trash"), (stopped_moves_out_sql(), "folder")] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps = stmt.query_map(params![id], |row| row.get::<_, String>(3)).unwrap();
+            let plan = steps.map(Result::unwrap).collect::<Vec<_>>().join("\n");
+            assert!(plan.contains("idx_operation_queue_moves_out"), "{plan}");
+            assert!(id == "folder" || !plan.contains("SCAN this"), "{plan}");
+            assert!(!plan.contains("SCAN files") && !plan.contains("SCAN folder"), "{plan}");
+        }
     }
 
     /// What an older version paused for a busy database or a full account is due again at the start; a sign-in that is
