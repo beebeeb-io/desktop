@@ -75,14 +75,15 @@ impl Drop for Asking {
 /// What a refresh of a share may still ask of the content of its files.
 struct ContentAsks {
     left: usize,
-    until: Instant,
+    /// How long it may still wait for answers. What else the refresh does, as listing the folders, does not count.
+    waits: Duration,
 }
 
 impl ContentAsks {
     fn new() -> Self {
         Self {
             left: CONTENTS_ASKED_AT_ONCE,
-            until: Instant::now() + CONTENT_WAITED_FOR,
+            waits: CONTENT_WAITED_FOR,
         }
     }
 }
@@ -221,8 +222,25 @@ impl EngineBridge {
             }
         }
         match known.iter().position(|opens| *opens == Some(true)) {
-            Some(index) => Some(Some(index)),
+            Some(index) => {
+                self.keep_what_opens(file_id, version, &tags, &known);
+                Some(Some(index))
+            }
             None => known.iter().all(Option::is_some).then_some(None),
+        }
+    }
+
+    /// The line of what opens the content goes with the row of the file, the answer of this run does not: a row that came
+    /// back (signed in again, shared again) gets its line again, as nothing asks for that version any more.
+    fn keep_what_opens(&self, file_id: &str, version: &str, tags: &[String], known: &[Option<bool>]) {
+        let revision = self.db.account_revision();
+        if self.stopping.load(Ordering::SeqCst) || self.db.content_was_asked(file_id).unwrap_or(true) {
+            return;
+        }
+        let answers: Vec<(String, bool)> =
+            tags.iter().zip(known).filter_map(|(tag, opens)| Some((tag.clone(), (*opens)?))).collect();
+        if let Err(error) = self.db.remember_content_opens(file_id, version, &answers, revision) {
+            tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
         }
     }
 
@@ -442,9 +460,10 @@ impl EngineBridge {
         }
         asks.left -= 1;
         let (mut answered, _) = self.ask_which_opens(id, pin, record, keys);
-        let left = asks.until.saturating_duration_since(Instant::now());
-        let _ = tokio::time::timeout(left, async { while answered.changed().await.is_ok() {} }).await;
-        if asks.until <= Instant::now() {
+        let since = Instant::now();
+        let _ = tokio::time::timeout(asks.waits, async { while answered.changed().await.is_ok() {} }).await;
+        asks.waits = asks.waits.saturating_sub(since.elapsed());
+        if asks.waits.is_zero() {
             asks.left = 0;
         }
         if let Some(known) = self.content_known_to_open(id, version, keys) {
@@ -1046,8 +1065,8 @@ fn not_answered(version: &str, others_can: bool) {
 /// Whether the chunk of `version` did not come a short while ago.
 fn is_left_alone(version: &str) -> bool {
     let mut all = NOT_ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // How long it waited last is remembered for as long again.
-    all.retain(|_, unanswered| unanswered.at.elapsed() < unanswered.wait * 2);
+    // How long it waited last is remembered for longer than the next question about it can run.
+    all.retain(|_, unanswered| unanswered.at.elapsed() < unanswered.wait + NOT_ANSWERED_AT_MOST);
     all.get(version).is_some_and(|unanswered| unanswered.at.elapsed() < unanswered.wait)
 }
 
