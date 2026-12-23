@@ -401,13 +401,15 @@ pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
     Offline { on: bool, done: bool },
     /// The edit is stored as the file's next version `version` (the file `id` under `name`: a Keep both is a new
-    /// file next to the first), when `at`.
+    /// file next to the first), when `at`. `only_here`: that new file is in a folder somebody else shared, so this version
+    /// does not send it, and it has no version.
     Saved {
         id: String,
         name: String,
         body: Body,
         version: u32,
         at: String,
+        only_here: bool,
     },
     /// The edit is stored on this PC and sent as soon as Beebeeb can be reached; the version it becomes is not known
     /// yet. `version`: the one it was saved from, which the text on screen is based on (its label).

@@ -127,6 +127,7 @@ pub fn seen(sent: &Sent, file_id: &str, version: u32) -> Seen {
 pub fn keeping(ui: &Ui) -> Keeping {
     use crate::frames::viewers::office_over::Over;
     match (&ui.office.edit, &ui.office.over) {
+        (None, _) if ui.office.copy_only_here => Keeping::OnlyHere,
         (None, _) => Keeping::Saved,
         (Some(_), Some(Over::Conflict(_))) => Keeping::Conflict,
         (Some(edit), _) if edit.saving => Keeping::Saving,

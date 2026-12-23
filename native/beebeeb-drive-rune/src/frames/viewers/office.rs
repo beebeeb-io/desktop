@@ -206,6 +206,8 @@ pub struct OfficeUi {
     pub grid: crate::frames::office::edit::sheet::SheetGrid,
     /// How many saves were begun on this opening of the document: the "save N" of the log's "save N landed as version V".
     pub saves: u32,
+    /// The file on screen is the copy a Keep both made in a folder somebody else shared: nothing sends it.
+    pub copy_only_here: bool,
 }
 
 impl Default for OfficeUi {
@@ -221,6 +223,7 @@ impl Default for OfficeUi {
             recovery: None,
             grid: Default::default(),
             saves: 0,
+            copy_only_here: false,
         }
     }
 }

@@ -127,6 +127,7 @@ impl Ui {
                 body,
                 version,
                 at,
+                only_here,
             } => {
                 if self.stays_after_a_copy(&id) {
                     let mut body = body;
@@ -142,7 +143,15 @@ impl Ui {
                     ..self.file.clone()
                 };
                 self.office_answer(Seen::Landed);
-                self.outcome(SaveOutcome::Saved { file, at });
+                if only_here {
+                    // A Keep both copy that is not sent: another file, with no version to name.
+                    self.saved_at = None;
+                    self.office.copy_only_here = true;
+                    self.toast = Some(crate::frames::office::edit::save::ONLY_HERE_TOAST.to_string());
+                    self.show_saved(file, false);
+                } else {
+                    self.outcome(SaveOutcome::Saved { file, at });
+                }
             }
             // Stored here, not sent yet: a newer version noticed while the save waited stays offered (its banner is
             // drawn once the editor closes, below).
@@ -384,6 +393,7 @@ mod tests {
             body: ui.file.body.clone(),
             version: 1,
             at: "09:41".into(),
+            only_here: false,
         });
         assert!(ui.pump() && ui.pump());
         assert!(!ui.office_settle_save(), "that save is over");
@@ -425,6 +435,7 @@ mod tests {
             body: ui.file.body.clone(),
             version: 8,
             at: "09:41".into(),
+            only_here: false,
         });
         assert!(ui.pump());
         assert!(ui.pump());
