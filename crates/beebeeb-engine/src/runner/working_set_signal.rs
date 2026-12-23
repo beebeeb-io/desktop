@@ -64,7 +64,13 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
     // Fix-all 2, item 12: BOTH ends of a move. Only the parent the row has NOW was read here, so a move into a folder
     // Finder never listed was skipped, and the folder it left kept showing the item until that other folder was
     // opened (an in-app Move reached Finder 29 minutes later). The folders the log says a move left are read too.
-    let parents: Vec<Option<String>> = db.fp_signal_parents(item_ids, 0).unwrap_or_else(|_| vec![None]);
+    // A full listing's worth of ids is not looked up one by one (each reads the change log from its start): it signals,
+    // as an unknown parent does.
+    let parents: Vec<Option<String>> = if item_ids.len() > OWED_SIGNAL_MAX_IDS {
+        vec![None]
+    } else {
+        db.fp_signal_parents(item_ids, 0).unwrap_or_else(|_| vec![None])
+    };
     let materialized = db.materialized_containers().unwrap_or_default();
     if !working_set_signal_needed(&parents, &materialized) {
         tracing::debug!(

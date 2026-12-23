@@ -1135,7 +1135,7 @@ async fn run(
                         )
                         .await
                             + kept_both;
-                        step_ended("queue", tick.applied_item_ids.len());
+                        step_ended("queue", completed_sync_work as usize);
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
