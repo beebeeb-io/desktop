@@ -341,6 +341,7 @@ impl EngineBridge {
     /// name must open under that key. An item the share has no key for waits, also this account's own upload into the
     /// shared folder: for the server it is the folder owner's, who cannot open it as long as its key is not in the share.
     /// An item with a key record is this account's own, whatever its row says now: it takes no other key than its own.
+    /// A blocked record that holds no key is only the trace of a move that was refused, and decides nothing.
     async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
         let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
         let key = match self.shared_item_key(id, &contract).await {
@@ -359,7 +360,10 @@ impl EngineBridge {
         // Read last: what is sent is sealed on the record the server holds just before it.
         let row = api.get_file(id).await?;
         let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
-        if self.db.get_owned_key_record(id)?.is_some()
+        let holds_a_key = |record: crate::owner_keys::OwnedKeyRecord| {
+            record.blocked_fingerprint.is_none() || record.owner_wrap.is_some() || record.pending_owner_wrap.is_some()
+        };
+        if self.db.get_owned_key_record(id)?.is_some_and(holds_a_key)
             && !owned_key_and_record(&self.db, self.api.master_key(), id)
                 .is_ok_and(|(own, _)| own.as_bytes() == key.as_bytes())
         {

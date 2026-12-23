@@ -352,12 +352,17 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
     Ok(())
 }
 
-/// The places a file left go with its row.
+/// The places a file left go with its row, and so does what is known of its content.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
          BEGIN
              DELETE FROM sync_state WHERE key = '{PLACES_LEFT_KEY}' || OLD.file_id;
-         END;"
+         END;
+         CREATE TRIGGER IF NOT EXISTS content_opens_follow_delete AFTER DELETE ON files
+         BEGIN
+             DELETE FROM sync_state WHERE key = '{content}' || OLD.file_id;
+         END;",
+        content = super::content_opens::CONTENT_OPENS_KEY
     ))
 }

@@ -27,6 +27,69 @@ const VERSIONS_ASKED_AT_ONCE: usize = 20;
 /// When the version of each of those files was asked for. In memory only.
 static VERSION_ASKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
+/// At most this many versions are asked for a chunk of their content in one refresh of a share.
+const CONTENTS_ASKED_AT_ONCE: usize = 20;
+/// How long a refresh of a share waits for those answers in all, and how long a file the engine opens waits for its own:
+/// Windows gives up on a file for which nothing arrives for a minute. A question that takes longer goes on by itself
+/// ([`EngineBridge::ask_which_opens`]), and its answer is there the next time.
+const CONTENT_WAITED_FOR: Duration = Duration::from_secs(20);
+/// A version whose chunk did not come is not asked for again in a refresh for this long, so the others get their turn;
+/// each time it does not come again twice as long, up to [`NOT_ANSWERED_AT_MOST`].
+const NOT_ANSWERED_FOR: Duration = Duration::from_secs(5 * 60);
+const NOT_ANSWERED_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
+/// The versions (their ids) whose chunk did not come. In memory only.
+static NOT_ANSWERED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Unanswered>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Whether a key ([`key_tag`]) opens the content of a version (its id): what this run was told. The database keeps it
+/// ([`StateDb::content_opens`]).
+type ContentAnswers = HashMap<(String, String), bool>;
+static CONTENT_OPENS: std::sync::LazyLock<std::sync::Mutex<ContentAnswers>> =
+    std::sync::LazyLock::new(Default::default);
+/// The questions that wait for their chunk now: of which database, and about which version.
+type About = (usize, String);
+type Running = (tokio::sync::watch::Receiver<()>, Instant);
+static ASKING: std::sync::LazyLock<std::sync::Mutex<HashMap<About, Running>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A version whose chunk did not come.
+struct Unanswered {
+    at: Instant,
+    /// How long it is left alone after that.
+    wait: Duration,
+    /// The answer was about this version alone, so the others can be asked for.
+    others_can: bool,
+}
+
+/// A question that runs: whoever waits for it is woken when this goes, also when it is dropped halfway.
+struct Asking {
+    about: About,
+    answered: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.about);
+    }
+}
+
+/// What a refresh of a share may still ask of the content of its files.
+struct ContentAsks {
+    left: usize,
+    /// How long it may still wait for answers. What else the refresh does, as listing the folders, does not count.
+    waits: Duration,
+}
+
+impl ContentAsks {
+    fn new() -> Self {
+        Self {
+            left: CONTENTS_ASKED_AT_ONCE,
+            waits: CONTENT_WAITED_FOR,
+        }
+    }
+}
+
+/// Beebeeb did not answer whether the content of a version opens.
+struct NotAnswered;
 
 /// The name of an approved incoming folder, as far as this computer's own state holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,43 +142,370 @@ pub(super) fn own_key_of_shared_name(
     Some((key, opened))
 }
 
-/// The key that opens `served`, the name Beebeeb gives the shared item `id`, and so its content: the one of the share,
-/// or this account's own ([`own_key_of_shared_name`]). `None`: neither does.
-/// `listed`: the share has a key for this file. An own name that names no version is then not taken: the file may only
-/// have been renamed here, and its content is under the share's key.
-pub(super) fn key_of_served_shared_name(
+/// The name Beebeeb gives a shared item, opened.
+struct SharedName {
+    /// What opens it: the key of the share, or this account's own ([`own_key_of_shared_name`]).
+    key: beebeeb_core::kdf::FileKey,
+    own: bool,
+    record: crate::content_record::ContentRecord,
+}
+
+impl SharedName {
+    /// Whether the content is under the name's key for sure. A name that names no version can be newer than the content:
+    /// an older version sealed a rename with another key than the content has. `listed`: the share has a key for this
+    /// file; without one the item is this account's own upload, and all of it is under the own key.
+    fn speaks_for_the_content(&self, listed: bool) -> bool {
+        self.record.version.is_some() || (self.own && !listed)
+    }
+}
+
+/// `served`, the name of the shared item `id`, opened with the key of the share or this account's own. `None`: neither
+/// opens it.
+fn open_shared_name(
     master: &[u8; 32],
     id: &str,
-    from_share: Option<beebeeb_core::kdf::FileKey>,
-    listed: bool,
+    from_share: Option<&beebeeb_core::kdf::FileKey>,
     served: Option<&str>,
-) -> Option<beebeeb_core::kdf::FileKey> {
+) -> Option<SharedName> {
     let served = served?;
     if let Some(key) = from_share
-        && beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_ok()
+        && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(key, served)
     {
-        return Some(key);
+        return Some(SharedName {
+            key: beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes()),
+            own: false,
+            record: crate::content_record::ContentRecord::of(&opened),
+        });
     }
     let (key, opened) = own_key_of_shared_name(master, id, served)?;
-    (opened.version.is_some() || !listed).then_some(key)
+    Some(SharedName {
+        key,
+        own: true,
+        record: crate::content_record::ContentRecord::of(&opened),
+    })
+}
+
+/// A short tag of `key` (a domain-separated SHA-256, 8 bytes in hex), so an answer about a key can be kept without it.
+fn key_tag(key: &beebeeb_core::kdf::FileKey) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"beebeeb/content-opens/v1");
+    h.update(key.as_bytes());
+    h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `error` is a request that failed, or this PC's own database, and so says nothing of a key.
+pub(super) fn is_no_answer_about_keys(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<reqwest::Error>() || cause.is::<crate::api_client::DesktopApiError>() || cause.is::<rusqlite::Error>()
+    })
 }
 
 impl EngineBridge {
-    /// The key that opens `served`, the name of the file `root`, shared on its own.
-    fn key_of_shared_file(&self, root: &SharedRootMapping, served: Option<&str>) -> Option<beebeeb_core::kdf::FileKey> {
-        let from_share = root
-            .sender_public_key
-            .as_deref()
-            .zip(root.encrypted_file_key.as_deref())
-            .and_then(|(sender, wrapped)| {
-                unwrap_direct_shared_file_key(self.api.master_key(), sender, &root.file_id, wrapped).ok()
-            });
-        key_of_served_shared_name(self.api.master_key(), &root.file_id, from_share, true, served)
+    /// Which of `keys` opens the content of `version` of the file `file_id`, as far as this was asked before: `Some(None)`
+    /// is none of them, `None` is not known.
+    pub(super) fn content_known_to_open(
+        &self,
+        file_id: &str,
+        version: &str,
+        keys: &[&beebeeb_core::kdf::FileKey],
+    ) -> Option<Option<usize>> {
+        let tags: Vec<String> = keys.iter().map(|key| key_tag(key)).collect();
+        let mut known: Vec<Option<bool>> = {
+            let answers = CONTENT_OPENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            tags.iter().map(|tag| answers.get(&(version.to_string(), tag.clone())).copied()).collect()
+        };
+        if known.contains(&None) {
+            let kept = self.db.content_opens(file_id, version).unwrap_or_default();
+            for (tag, known) in tags.iter().zip(&mut known) {
+                *known = known.or_else(|| kept.iter().find(|(of, _)| of == tag).map(|(_, opens)| *opens));
+            }
+        }
+        match known.iter().position(|opens| *opens == Some(true)) {
+            Some(index) => {
+                self.keep_what_opens(file_id, version, &tags, &known);
+                Some(Some(index))
+            }
+            None => known.iter().all(Option::is_some).then_some(None),
+        }
+    }
+
+    /// The line of what opens the content goes with the row of the file, the answer of this run does not: a row that came
+    /// back (signed in again, shared again) gets its line again, as nothing asks for that version any more.
+    fn keep_what_opens(&self, file_id: &str, version: &str, tags: &[String], known: &[Option<bool>]) {
+        let revision = self.db.account_revision();
+        if self.stopping.load(Ordering::SeqCst) || self.db.content_was_asked(file_id).unwrap_or(true) {
+            return;
+        }
+        let answers: Vec<(String, bool)> =
+            tags.iter().zip(known).filter_map(|(tag, opens)| Some((tag.clone(), (*opens)?))).collect();
+        if let Err(error) = self.db.remember_content_opens(file_id, version, &answers, revision) {
+            tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
+        }
+    }
+
+    /// Which of `keys` opens the content of the version `pin` under `record`, what a name that names no version says of
+    /// it, for a file that is opened: `Some(None)` is none of them. `None`: there is no answer now, which must not keep
+    /// the file from being opened.
+    pub(super) async fn content_opens_with(
+        &self,
+        file_id: &str,
+        pin: &crate::download_pin::PinnedVersion,
+        record: crate::content_record::ContentRecord,
+        keys: &[&beebeeb_core::kdf::FileKey],
+    ) -> Option<Option<usize>> {
+        // Such a record without its version opens nothing, whatever the key.
+        if record.format == beebeeb_core::chunk_stream::ExpectedChunkFormat::V2 && record.version.is_none() {
+            return Some(None);
+        }
+        if let Some(known) = self.content_known_to_open(file_id, &pin.object_version_id, keys) {
+            return Some(known);
+        }
+        let (mut answered, since) = self.ask_which_opens(file_id, pin, record, keys);
+        if self.is_the_engines {
+            // Counted from its start: a file read in many pieces waits once, not for each of them.
+            let left = CONTENT_WAITED_FOR.saturating_sub(since.elapsed());
+            let _ = tokio::time::timeout(left, answered.changed()).await;
+        } else {
+            // Opened in the app, which nothing hurries: the question ends by itself.
+            let _ = answered.changed().await;
+        }
+        self.content_known_to_open(file_id, &pin.object_version_id, keys)
+    }
+
+    /// Fetch one chunk of the version `pin` and keep which of `keys` opens it. This runs by itself, for as long as a slow
+    /// line needs for the chunk, and ends with the engine or the account; that of a bridge made for one call also when
+    /// nobody waits for it any more ([`Self::is_the_engines`]). One question at a time per version. Returns
+    /// what tells that the answer is there (it changes) and that the question is over (it closes), and when it started.
+    fn ask_which_opens(
+        &self,
+        file_id: &str,
+        pin: &crate::download_pin::PinnedVersion,
+        record: crate::content_record::ContentRecord,
+        keys: &[&beebeeb_core::kdf::FileKey],
+    ) -> Running {
+        let version = pin.object_version_id.clone();
+        let about = (self.asks_of(), version.clone());
+        let mut asking = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(running) = asking.get(&about) {
+            return running.clone();
+        }
+        let (answered, waits) = tokio::sync::watch::channel(());
+        let running = (waits, Instant::now());
+        asking.insert(about.clone(), running.clone());
+        drop(asking);
+        let question = Asking { about, answered };
+
+        // The last chunk: never larger than the others, and in this format each chunk opens by itself.
+        let index = pin.chunk_count.saturating_sub(1);
+        let length = pin.wire_size(index).unwrap_or(0);
+        let keys: Vec<beebeeb_core::kdf::FileKey> =
+            keys.iter().map(|key| beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes())).collect();
+        let kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
+            .map(|c| c.download_kbps_limit)
+            .unwrap_or(0);
+        let (db, api, wire) = (self.db.clone(), self.api.clone(), self.wire.clone());
+        let (stopping, revision, file_id) = (self.stopping.clone(), self.db.account_revision(), file_id.to_string());
+        let is_the_engines = self.is_the_engines;
+        tokio::spawn(async move {
+            // One of those who wait is the entry in the list itself.
+            let is_waited_for = || is_the_engines || question.answered.receiver_count() > 1;
+            let goes_on =
+                || !stopping.load(Ordering::SeqCst) && is_waited_for() && db.account_revision() == revision;
+            let look_every = Duration::from_millis(if is_the_engines { 1000 } else { 100 });
+            let stopped = async {
+                while goes_on() {
+                    tokio::time::sleep(look_every).await;
+                }
+            };
+            let asked = async {
+                let started = Instant::now();
+                let frame = match api.download_chunk_pinned_by_length(&file_id, index, &version, length).await {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        use crate::api_client::ChunkApiError;
+                        let others_can = matches!(error, ChunkApiError::Restart | ChunkApiError::Terminal(_));
+                        return not_answered(&version, others_can);
+                    }
+                };
+                wire.download_bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                let content = content_frame(&frame).ok();
+                let answers: Vec<(String, bool)> = keys
+                    .iter()
+                    .map(|key| {
+                        let opened = content
+                            .as_deref()
+                            .and_then(|content| record.open_chunk(key, &file_id, index, true, content).ok())
+                            .map(Zeroizing::new);
+                        (key_tag(key), opened.is_some())
+                    })
+                    .collect();
+                if !goes_on() {
+                    return;
+                }
+                if let Err(error) = db.remember_content_opens(&file_id, &version, &answers, revision) {
+                    tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
+                }
+                NOT_ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&version);
+                CONTENT_OPENS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(answers.into_iter().map(|(tag, opens)| ((version.clone(), tag), opens)));
+                question.answered.send_replace(());
+                // The person's own limit: the next question waits for this one's time.
+                if kbps_limit > 0 {
+                    let budget = Duration::from_secs_f64(length as f64 / (kbps_limit as f64 * 1024.0));
+                    tokio::time::sleep(budget.saturating_sub(started.elapsed())).await;
+                }
+            };
+            tokio::select! {
+                () = asked => {}
+                () = stopped => {}
+            }
+        });
+        running
+    }
+
+    /// Which questions are this engine's: those of its database.
+    fn asks_of(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.db) as usize
+    }
+
+    /// The key that opens the name `meta` gives the shared item `id`. `None`: no key here opens the name, or none opens
+    /// the content while a copy on this PC depends on it: a copy of an older version, which this one would replace, or any
+    /// copy while the name is under this account's own key and the content may not be. The copy is then to stay. Without such a copy the name
+    /// decides alone.
+    /// Without an answer a file whose name is under the own key is marked, so its copy is not emptied meanwhile: nothing
+    /// says that its content could be fetched again. The answer that opens it takes the mark away.
+    async fn key_of_shared_version(
+        &self,
+        id: &str,
+        meta: &serde_json::Value,
+        from_share: Option<beebeeb_core::kdf::FileKey>,
+        listed: bool,
+        asks: &mut ContentAsks,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, NotAnswered> {
+        let Some(name) =
+            open_shared_name(self.api.master_key(), id, from_share.as_ref(), meta["name_encrypted"].as_str())
+        else {
+            return Ok(None);
+        };
+        if name.speaks_for_the_content(listed) {
+            return Ok(Some(name.key));
+        }
+        let version = meta["download_version"]["version_number"].as_i64().unwrap_or(0);
+        let row = self.db.get_file_contract_state(id).map_err(|_| NotAnswered)?;
+        let copy_depends_on_it = if name.own {
+            self.may_have_a_copy(row.as_ref()).map_err(|_| NotAnswered)?
+        } else {
+            row.is_some_and(|row| {
+                row.local_hash.is_some() && row.local_base_version > 0 && version > row.local_base_version
+            })
+        };
+        if !copy_depends_on_it {
+            return Ok(Some(name.key));
+        }
+        let pin = match crate::download_pin::PinnedVersion::from_metadata(meta) {
+            Ok(Some(pin)) => pin,
+            // No version that can be asked for: no newer one replaces the copy, and an own name stays in doubt.
+            Ok(None) => return Ok((!name.own).then_some(name.key)),
+            Err(_) => return Err(self.stays_in_doubt(id, &name)),
+        };
+        let keys: Vec<&beebeeb_core::kdf::FileKey> =
+            from_share.iter().filter(|_| name.own).chain([&name.key]).collect();
+        let opens = match self.content_known_to_open(id, &pin.object_version_id, &keys) {
+            Some(known) => known.is_some(),
+            None => match self.ask_content(id, &pin, name.record, &keys, asks).await {
+                Ok(opens) => opens,
+                Err(NotAnswered) => return Err(self.stays_in_doubt(id, &name)),
+            },
+        };
+        Ok(opens.then_some(name.key))
+    }
+
+    /// Mark the shared file `id`, whose content was not asked for yet, when `name` is under this account's own key.
+    fn stays_in_doubt(&self, id: &str, name: &SharedName) -> NotAnswered {
+        if name.own
+            && let Err(error) = self.db.set_name_unreadable(id, true)
+        {
+            tracing::warn!(file_id = %id, %error, "the version of a shared file could not be written");
+        }
+        NotAnswered
+    }
+
+    /// Whether the shared file `row` has a copy on this PC, also one whose content is not known here.
+    fn may_have_a_copy(&self, row: Option<&FileContractState>) -> rusqlite::Result<bool> {
+        let Some(row) = row else { return Ok(false) };
+        Ok(row.local_hash.is_some()
+            || self.db.get_file(&row.file_id)?.is_some_and(|file| file.status == FileStatus::Local))
+    }
+
+    /// [`Self::content_opens_with`] for a refresh, which waits for no more than it has to: one question at a time, and
+    /// none while one still runs.
+    async fn ask_content(
+        &self,
+        id: &str,
+        pin: &crate::download_pin::PinnedVersion,
+        record: crate::content_record::ContentRecord,
+        keys: &[&beebeeb_core::kdf::FileKey],
+        asks: &mut ContentAsks,
+    ) -> Result<bool, NotAnswered> {
+        // Such a record without its version opens nothing, whatever the key.
+        if record.format == beebeeb_core::chunk_stream::ExpectedChunkFormat::V2 && record.version.is_none() {
+            return Ok(false);
+        }
+        let version = &pin.object_version_id;
+        if asks.left == 0 || is_left_alone(version) || self.asks_already() {
+            return Err(NotAnswered);
+        }
+        asks.left -= 1;
+        let (mut answered, _) = self.ask_which_opens(id, pin, record, keys);
+        let since = Instant::now();
+        let _ = tokio::time::timeout(asks.waits, async { while answered.changed().await.is_ok() {} }).await;
+        asks.waits = asks.waits.saturating_sub(since.elapsed());
+        if asks.waits.is_zero() {
+            asks.left = 0;
+        }
+        if let Some(known) = self.content_known_to_open(id, version, keys) {
+            return Ok(known.is_some());
+        }
+        // An answer about this one version leaves the others their turn; without a line they wait for the next refresh.
+        let others_can = NOT_ANSWERED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(version)
+            .is_some_and(|unanswered| unanswered.others_can);
+        if !others_can {
+            asks.left = 0;
+        }
+        Err(NotAnswered)
+    }
+
+    /// Whether a question of this engine still runs.
+    fn asks_already(&self) -> bool {
+        let of = self.asks_of();
+        ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().any(|(asks, _)| *asks == of)
+    }
+
+    /// The key the share gives for the file `root`, shared on its own.
+    fn share_key_of_file(&self, root: &SharedRootMapping) -> Option<beebeeb_core::kdf::FileKey> {
+        let (sender, wrapped) = root.sender_public_key.as_deref().zip(root.encrypted_file_key.as_deref())?;
+        unwrap_direct_shared_file_key(self.api.master_key(), sender, &root.file_id, wrapped).ok()
+    }
+
+    /// The name the list of shares gives the file `root`, shared on its own.
+    fn name_of_shared_file(&self, root: &SharedRootMapping) -> Option<SharedName> {
+        let from_share = self.share_key_of_file(root);
+        open_shared_name(
+            self.api.master_key(),
+            &root.file_id,
+            from_share.as_ref(),
+            root.file_name_encrypted.as_deref(),
+        )
     }
 
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
-        let served = root.file_name_encrypted.as_deref();
-        decrypt_shared_name_with_key(&self.key_of_shared_file(root, served)?, served?)
+        decrypt_shared_name_with_key(&self.name_of_shared_file(root)?.key, root.file_name_encrypted.as_deref()?)
     }
 
     /// For the tests of another crate: whether [`Self::shared_folder_material`] opens the folder. That function stays
@@ -275,6 +665,7 @@ impl EngineBridge {
         let key_map = folder_keys_map(folder_keys_response);
         // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
         let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
+        let mut asks = ContentAsks::new();
         let mut queue: VecDeque<(Option<String>, String, String, bool)> =
             VecDeque::from([(None, root.file_id.clone(), root_path, root_is_live)]);
 
@@ -301,13 +692,13 @@ impl EngineBridge {
                     )
                     .ok()
                 });
-                let child_file_key = key_of_served_shared_name(
-                    self.api.master_key(),
-                    &child_id,
-                    from_share,
-                    encrypted.is_some() && !is_folder,
-                    child["name_encrypted"].as_str(),
-                );
+                let listed = encrypted.is_some() && !is_folder;
+                // Without an answer the row stays as it is, with the copy it has here: the next refresh asks again.
+                let Ok(child_file_key) =
+                    self.key_of_shared_version(&child_id, &child, from_share, listed, &mut asks).await
+                else {
+                    continue;
+                };
                 let Some(entry) = apply_shared_metadata_file_row(
                     &self.db,
                     &child,
@@ -447,9 +838,10 @@ impl EngineBridge {
 
     /// A file shared on its own is brought to the version Beebeeb names, so an older copy on this PC is fetched again
     /// and the app's editor knows what a save is based on. Best effort: after a request that failed the others wait for
-    /// the next refresh, and that one for [`VERSION_ASKED_EVERY`]. A version whose name does not open is not taken, as
-    /// for a file inside a shared folder: the copy here stays.
+    /// the next refresh, and that one for [`VERSION_ASKED_EVERY`]. A version whose name does not open, or its content, is
+    /// not taken, as for a file inside a shared folder: the copy here stays.
     async fn ask_shared_file_versions(&self, roots: &[SharedRootMapping]) {
+        let mut asks = ContentAsks::new();
         for file_id in versions_to_ask(roots) {
             let Some(root) = roots.iter().find(|root| root.file_id == file_id) else {
                 continue;
@@ -461,7 +853,11 @@ impl EngineBridge {
             let Ok(file) = self.api.get_file(&file_id).await else {
                 return;
             };
-            let opens = self.key_of_shared_file(root, file["name_encrypted"].as_str()).is_some();
+            let from_share = self.share_key_of_file(root);
+            let Ok(key) = self.key_of_shared_version(&file_id, &file, from_share, true, &mut asks).await else {
+                continue;
+            };
+            let opens = key.is_some();
             if let Err(error) = self.db.set_name_unreadable(&file_id, !opens) {
                 tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
                 continue;
@@ -494,6 +890,7 @@ impl EngineBridge {
             accepted |= self.db.get_file(&root.file_id)?.is_none();
             let mut folder_material = None;
             if root.is_folder && !root.claimed {
+                let scope = self.owner_key_scope();
                 match self.shared_folder_material(root).await {
                     Ok((folder_key, folder_keys_response)) => {
                         folder_material = Some((folder_key, folder_keys_response));
@@ -504,6 +901,12 @@ impl EngineBridge {
                             error = %e,
                             "shared folder key unwrap failed during refresh"
                         );
+                        // Nothing in it can be fetched as long as its keys do not open: the copies here stay. A request
+                        // that failed, a stop or an account change says nothing of the keys.
+                        let error = land_error_to_anyhow(e);
+                        if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
+                            self.db.mark_share_unreadable(&root.file_id)?;
+                        }
                     }
                 }
             }
@@ -521,9 +924,19 @@ impl EngineBridge {
                 display_name = name;
             }
             // The same for a file whose name does not open: it is marked, and keeps its name, size and times below.
-            let unreadable = !root.is_folder
-                && !root.claimed
-                && self.key_of_shared_file(root, root.file_name_encrypted.as_deref()).is_none();
+            // A name that does not speak for the content leaves the mark to the version ([`Self::ask_shared_file_versions`]).
+            let is_file = !root.is_folder && !root.claimed;
+            let name = is_file.then(|| self.name_of_shared_file(root)).flatten();
+            let in_doubt = name.as_ref().is_some_and(|name| !name.speaks_for_the_content(true));
+            let contract = if in_doubt { self.db.get_file_contract_state(&root.file_id)? } else { None };
+            // Until the version was asked for once, a copy under this account's own key is not to be emptied.
+            let not_asked = name.as_ref().is_some_and(|name| name.own)
+                && self.may_have_a_copy(contract.as_ref())?
+                && !self.db.content_was_asked(&root.file_id)?;
+            let unreadable = is_file
+                && (name.is_none() || (in_doubt && (not_asked || self.db.name_unreadable(&root.file_id)?)));
+            // So does the size of a copy here: it goes with the version.
+            let keeps_size = contract.is_some_and(|contract| contract.local_hash.is_some());
             if unreadable && let Some(name) = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf) {
                 display_name = name;
             }
@@ -544,10 +957,13 @@ impl EngineBridge {
             let (status, content_hash) = before
                 .as_ref()
                 .map_or((FileStatus::CloudOnly, None), |row| (row.status.clone(), row.content_hash.clone()));
-            let (size_bytes, modified_at, remote_updated_at) = before.as_ref().filter(|_| unreadable).map_or(
+            let (mut size_bytes, modified_at, remote_updated_at) = before.as_ref().filter(|_| unreadable).map_or(
                 (root.size_bytes, root.approved_at.unwrap_or(now), root.approved_at.unwrap_or(0)),
                 |row| (row.size_bytes, row.modified_at, row.remote_updated_at),
             );
+            if let Some(row) = before.as_ref().filter(|_| keeps_size) {
+                size_bytes = row.size_bytes;
+            }
             // Spec §7.2 (final review): the row and its contract in one transaction, so no
             // listing sees a new shared root in the person's own namespace.
             let root_path = self.db.upsert_shared_file_row(
@@ -607,7 +1023,10 @@ impl EngineBridge {
         let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
         #[cfg(not(target_os = "macos"))]
         let removed = {
-            let ended = self.db.purge_ended_shares(&active_shared_root_ids, now)?;
+            let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
+            only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
+            let only_staged: Vec<String> = only_staged.into_iter().map(|(file_id, _)| file_id).collect();
+            let ended = self.db.purge_ended_shares(&active_shared_root_ids, &only_staged, now)?;
             if ended.kept_changes > 0 {
                 tracing::info!(
                     changes = ended.kept_changes,
@@ -635,6 +1054,23 @@ impl EngineBridge {
             removed_cache_paths,
         })
     }
+}
+
+/// The chunk of `version` did not come. `others_can`: that says nothing of the others.
+fn not_answered(version: &str, others_can: bool) {
+    let mut all = NOT_ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = all.get(version).map(|unanswered| unanswered.wait);
+    let wait = before.map_or(NOT_ANSWERED_FOR, |wait| (wait * 2).min(NOT_ANSWERED_AT_MOST));
+    let at = Instant::now();
+    all.insert(version.to_string(), Unanswered { at, wait, others_can });
+}
+
+/// Whether the chunk of `version` did not come a short while ago.
+fn is_left_alone(version: &str) -> bool {
+    let mut all = NOT_ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // How long it waited last is remembered for longer than the next question about it can run.
+    all.retain(|_, unanswered| unanswered.at.elapsed() < unanswered.wait + NOT_ANSWERED_AT_MOST);
+    all.get(version).is_some_and(|unanswered| unanswered.at.elapsed() < unanswered.wait)
 }
 
 /// The files shared on their own whose version is to be asked for now, at most [`VERSIONS_ASKED_AT_ONCE`]: never asked,
@@ -701,6 +1137,26 @@ fn nothing_at_its_place(db: &StateDb, row: &FileEntry) -> bool {
         at.is_none_or(|at| at.elapsed() >= GONE_FOR)
     });
     gone && !first
+}
+
+/// Whether the queued edit of the file `file_id` at `path` is not in the sync folder: nothing is there, or a placeholder
+/// that holds no bytes or no change. Asked of the system without fetching anything; one that cannot be read may hold it.
+#[cfg(target_os = "windows")]
+fn change_is_not_in_the_folder(db: &StateDb, file_id: &str, path: &str) -> bool {
+    use crate::windows_cf::placeholders::placeholder_local_entry;
+    crate::windows_cf::sync_root().is_some_and(|sync_root| {
+        sync_root.is_dir()
+            && entry_place(db, &sync_root, file_id, path).is_some_and(|place| match std::fs::symlink_metadata(&place) {
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => matches!(placeholder_local_entry(&place), LocalEntry::NothingLocal | LocalEntry::InSync),
+            })
+    })
+}
+
+/// The other systems have no placeholders: the row says it.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn change_is_not_in_the_folder(_db: &StateDb, _file_id: &str, _path: &str) -> bool {
+    false
 }
 
 /// Whether nothing is at `row`'s place in the sync folder now.

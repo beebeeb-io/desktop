@@ -10,7 +10,10 @@ impl EngineBridge {
     /// loop `EngineRunner` owns, so there is nothing external that should
     /// ever ask THIS instance to stop mid-call.
     pub fn new(identity: &'static crate::identity::EngineIdentity, db: Arc<StateDb>, api: Arc<ApiClient>) -> Self {
-        Self::new_with_stop_flag(identity, db, api, Arc::new(AtomicBool::new(false)))
+        Self {
+            is_the_engines: false,
+            ..Self::new_with_stop_flag(identity, db, api, Arc::new(AtomicBool::new(false)))
+        }
     }
 
     /// Like [`Self::new`], but shares an externally-owned stop flag —
@@ -32,6 +35,7 @@ impl EngineBridge {
             wire: WireCounters::new(),
             transfers: crate::transfer_progress::TransferBoard::new(),
             stopping,
+            is_the_engines: true,
             thumbnails_pending: std::sync::Mutex::new(HashSet::new()),
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
@@ -1125,7 +1129,8 @@ impl EngineBridge {
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
                 let shared = self.shared_material_of(op, file_id).await?;
-                if op.kind == OperationKind::MoveFile {
+                // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
+                if op.kind == OperationKind::MoveFile && shared.is_none() {
                     self.adopt_foreign_subtree(
                         file_id,
                         metadata["vacated_parent_id"].as_str(),

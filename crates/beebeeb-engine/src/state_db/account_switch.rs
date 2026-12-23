@@ -2,11 +2,23 @@
 
 use super::*;
 
+/// One queued upload's staged copy ([`StateDb::staged_work_in_the_folder`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedWork {
+    /// Where the item's entry in the sync folder is, as the database writes paths.
+    pub place: String,
+    pub op_id: String,
+    pub staged: String,
+    /// An older version's folder backup: the copy can be the person's own file, which nothing here deletes.
+    pub of_a_backup: bool,
+    pub metadata: Option<String>,
+}
+
 impl StateDb {
     /// The first kind of the previous account's work a person has not answered for, as a fixed word (never a name):
     /// a queued change, a staged copy, an upload to finish (held for review or not), a held edit, a placeholder left
     /// at another path with unknown bytes (sign-out's D11 rule: never deleted unasked), or a file in a state that is
-    /// not at rest. Any of it keeps another account out of this data with nothing deleted; the account that owns it
+    /// not at rest. A released staged copy (`completed = 1`: its upload is done, only its removal is left) is no work. Any of it keeps another account out of this data with nothing deleted; the account that owns it
     /// signs in and settles it. A file row of unknown content is not decided here: see [`Self::guarded_paths`].
     /// An item in the account's Trash is no work by itself. A move to the Trash that was not sent yet is a queued change,
     /// and so is a new file that went to the Trash with its folder before it was sent.
@@ -14,7 +26,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let kinds: [(&str, String); 6] = [
             ("queued change", "SELECT COUNT(*) FROM operation_queue".into()),
-            ("staged copy", "SELECT COUNT(*) FROM staged_payloads".into()),
+            ("staged copy", "SELECT COUNT(*) FROM staged_payloads WHERE completed = 0".into()),
             ("upload to finish", "SELECT COUNT(*) FROM upload_finalizations".into()),
             ("held edit", "SELECT COUNT(*) FROM held_edits".into()),
             ("file of unknown content", "SELECT COUNT(*) FROM unknown_orphans".into()),
@@ -52,8 +64,60 @@ impl StateDb {
         places_on_disk_conn(&conn, items).map(Some)
     }
 
+    /// The staged copies of the uploads of [`Self::work_in_the_folder`], the newest of a file first. An upload the
+    /// server has confirmed is left out. The folder is not looked at: the caller compares.
+    pub fn staged_work_in_the_folder(&self) -> Result<Vec<StagedWork>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut rows = conn.prepare(
+            "SELECT f.path, f.file_id, o.op_id, o.payload_path, o.backup_source_key IS NOT NULL, o.metadata_json,
+                    o.rowid AS queued
+               FROM operation_queue o JOIN files f ON f.file_id = o.file_id
+              WHERE o.payload_path IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = o.op_id AND r.completed_version IS NOT NULL)
+             UNION ALL
+             SELECT f.path, f.file_id, o.op_id, r.payload_path, o.backup_source_key IS NOT NULL, o.metadata_json,
+                    o.rowid AS queued
+               FROM upload_resume r JOIN operation_queue o ON o.op_id = r.op_id JOIN files f ON f.file_id = o.file_id
+              WHERE r.completed_version IS NULL AND r.payload_path IS NOT o.payload_path
+             ORDER BY queued DESC",
+        )?;
+        let rows = rows.query_map([], |row| {
+            let work = StagedWork {
+                place: row.get(0)?,
+                op_id: row.get(2)?,
+                staged: row.get(3)?,
+                of_a_backup: row.get(4)?,
+                metadata: row.get(5)?,
+            };
+            Ok((row.get::<_, String>(1)?, work))
+        })?;
+        rows.map(|row| {
+            let (file_id, mut work) = row?;
+            work.place = super::moved_places::disk_path_conn(&conn, &file_id, &work.place)?;
+            Ok(work)
+        })
+        .collect()
+    }
+
+    /// The staged copies whose bytes may be unsent and that no queued change names any more (the share its file was in
+    /// ended), the newest first, each with the file it was copied from. Nothing here says whether a person can open one:
+    /// the caller looks at it, and leaves everything as it is when one of them is not theirs to answer for.
+    pub fn staged_without_a_change(&self) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut rows = conn.prepare(
+            "SELECT path, source_path FROM staged_payloads
+              WHERE completed = 0
+                AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
+                AND path NOT IN (SELECT r.payload_path FROM upload_resume r JOIN operation_queue o ON o.op_id = r.op_id
+                                  WHERE r.completed_version IS NULL)
+              ORDER BY rowid DESC",
+        )?;
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
     /// RC3-1: forgets the waiting work of [`Self::work_in_the_folder`], in one transaction, once a person's answer
-    /// took its items out of the folder (or they hold nothing): the queued changes, their staged copies' rows and
+    /// took its items out of the folder (or they hold nothing) and every copy of [`Self::staged_without_a_change`] was
+    /// kept: the queued changes, their staged copies' rows and
     /// upload sessions, and the edits held for review. A row this PC made and never sent goes with its queued
     /// create (its item is no longer the account's to send); a row the server knows stays, back at rest as an item
     /// with no bytes on this PC. The caller's removal of the synced items refuses while any of this is left (the
@@ -118,15 +182,14 @@ fn places_on_disk_conn(conn: &rusqlite::Connection, rows: Vec<(String, String)>)
 }
 
 /// Whether any waiting work is more than items in the sync folder (see [`StateDb::work_in_the_folder`]): another
-/// kind of change, a change with no row, a staged copy no queued change names, an upload to finish, a file of unknown
+/// kind of change, a change with no row, an upload to finish, a file of unknown
 /// content at another path, a conflict, an error, a file sending with nothing queued or held for it, or a change of an
-/// item in the Trash.
+/// item in the Trash. A staged copy no queued change names is the caller's to look at
+/// ([`StateDb::staged_without_a_change`]).
 fn other_work_waits(conn: &rusqlite::Connection) -> Result<bool> {
     let other_work = [
         "SELECT COUNT(*) FROM operation_queue WHERE kind NOT IN ('upload_file', 'upload_version', 'create_folder')",
         "SELECT COUNT(*) FROM operation_queue o WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = o.file_id)",
-        "SELECT COUNT(*) FROM staged_payloads s
-           WHERE NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.payload_path = s.path)",
         // A save made in the app: its bytes are only the staged copy outside the folder, so it is no item there.
         "SELECT COUNT(*) FROM operation_queue WHERE write_id IS NOT NULL",
         "SELECT COUNT(*) FROM upload_finalizations",
