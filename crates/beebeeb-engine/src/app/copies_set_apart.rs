@@ -11,7 +11,7 @@
 
 use super::account_switch::{copy_new, same_bytes};
 use super::found_files::new_kept_folder;
-use super::lost_folder_keep::KeptFromLostFolder;
+use super::lost_folder_keep::{KeptFromLostFolder, hash_of_staged};
 use super::{CredentialStores, Engine};
 use crate::account_binding::Identity;
 use crate::staged_payload::unfinished::is_being_made;
@@ -41,13 +41,14 @@ impl Made {
 
 impl<C: CredentialStores> Engine<C> {
     /// See the module. A no-op when the data in `db` is not proven to be another account's than `session`'s. A failure
-    /// changes nothing: the switch then refuses as before.
-    pub(super) fn set_copies_apart(&self, db: &StateDb, session: &Identity, sync_root: &Path) {
+    /// changes nothing. `true`: copies are left that a next try can keep, once what was kept earlier is shown or there is
+    /// room on the disk. One that cannot be read is no such copy.
+    pub(super) fn set_copies_apart(&self, db: &StateDb, session: &Identity, sync_root: &Path) -> bool {
         let owner = db.owner().ok().flatten().and_then(|owner| owner.user_id);
         if !matches!((&owner, &session.user_id), (Some(owner), Some(session)) if owner != session) {
-            return;
+            return false;
         }
-        let Ok(copies) = db.unfinished_copies() else { return };
+        let Ok(copies) = db.unfinished_copies() else { return false };
         let copies: Vec<(UnfinishedCopy, bool)> = copies
             .into_iter()
             .filter(|copy| self.is_a_staged_copy(Path::new(&copy.path), sync_root))
@@ -58,11 +59,11 @@ impl<C: CredentialStores> Engine<C> {
             })
             .collect();
         if copies.is_empty() {
-            return;
+            return false;
         }
         if self.a_word_waits() {
             tracing::info!("account switch: staged copies wait until what was kept earlier is shown");
-            return;
+            return true;
         }
         let mut made = Made::default();
         made.kept.of_another_account = true;
@@ -72,7 +73,7 @@ impl<C: CredentialStores> Engine<C> {
         if let Err(why) = kept {
             tracing::warn!(why, "account switch: staged copies could not be kept");
             made.undo();
-            return;
+            return copies.iter().all(|(copy, _)| hash_of_staged(Path::new(&copy.path)).is_some());
         }
         for (copy, _) in &copies {
             let gone = match std::fs::remove_file(&copy.path) {
@@ -90,6 +91,7 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
         self.tell_kept(made.kept);
+        false
     }
 
     fn copy_each(

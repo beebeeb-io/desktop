@@ -610,7 +610,7 @@ fn held_changes(db: &StateDb) -> rusqlite::Result<usize> {
 /// The hashes of staged copies, by path; `None` for one that cannot be read.
 type Hashes = HashMap<PathBuf, Option<String>>;
 
-fn hash_of_staged(staged: &Path) -> Option<String> {
+pub(super) fn hash_of_staged(staged: &Path) -> Option<String> {
     crate::engine_bridge::sha256_file_hex(staged).ok()
 }
 

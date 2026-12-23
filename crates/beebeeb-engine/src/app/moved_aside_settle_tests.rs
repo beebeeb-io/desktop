@@ -122,10 +122,10 @@ fn copies_without_a_name_or_sealed_are_set_apart() {
         let named = staged(&pc, "33333333-named", b"typed in another app");
         track(&named, &pc.root().join("Letter.txt").to_string_lossy());
 
-        pc.engine.set_copies_apart(&db, &owner(), &pc.root());
+        assert!(!pc.engine.set_copies_apart(&db, &owner(), &pc.root()));
         assert!(plain.exists() && sealed.exists(), "its own account's copies stay");
 
-        pc.engine.set_copies_apart(&db, &other(), &pc.root());
+        assert!(!pc.engine.set_copies_apart(&db, &other(), &pc.root()));
         let told = kept(&pc);
         assert_eq!((told.files, told.sealed, told.of_another_account), (1, 1, true));
         let folder = told.folder.unwrap();
@@ -137,5 +137,31 @@ fn copies_without_a_name_or_sealed_are_set_apart() {
         assert_eq!(left, [named.to_string_lossy().into_owned()]);
         let apart = listing(&pc.engine.config.state_dir);
         assert!(apart.iter().any(|name| name.ends_with("staged-copy-22222222-sealed.sealed")), "{apart:?}");
+    });
+}
+
+/// Another account is asked to try again while the copies wait for an earlier word to be shown, and no more once they are kept.
+#[test]
+fn a_start_that_can_keep_the_copies_later_says_try_again() {
+    with_settings(|| {
+        let pc = Pc::new();
+        let db = pc.db();
+        db.set_owner(&owner()).unwrap();
+        let copy = staged(&pc, "44444444-plain", b"typed in the app");
+        db.track_staged_payload(&copy.to_string_lossy(), Some("viewer-edit"), false).unwrap();
+        drop(db);
+        pc.sign_in(&other());
+        pc.engine.set_lost_folder_word(Some(LostFolderWord::Kept(KeptFromLostFolder {
+            files: 2,
+            ..Default::default()
+        })));
+        assert_eq!(pc.start(), Err(SyncStartRefused::Other));
+        assert!(copy.exists());
+        assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+
+        pc.engine.forget_lost_folder_word();
+        assert_ne!(pc.start(), Err(SyncStartRefused::Other));
+        assert_eq!(kept(&pc).files, 1);
+        assert!(!copy.exists());
     });
 }
