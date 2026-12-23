@@ -536,17 +536,26 @@ impl StateDb {
         tx.commit()
     }
 
-    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
-    /// only when `in_shares`. One that is due within `wait` seconds goes by its own time: a delete in the app, which Undo
-    /// can take back until then. Returns how many.
+    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared,
+    /// and of new items made here in a shared folder, only when `in_shares`. One that is due within
+    /// `wait` seconds goes by its own time: a delete in the app, which Undo can take back until then. Returns how many.
     pub fn release_held_trashes(&self, now: i64, wait: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             &format!(
                 "UPDATE operation_queue SET next_retry_at = ?3, updated_at = ?3
                   WHERE {HELD_TRASH_SQL}
-                    AND (?2 OR NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
-                                              AND f.namespace = 'shared_with_me'))"
+                    AND (?2 OR NOT EXISTS (
+                        SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
+                           AND (f.namespace = 'shared_with_me'
+                                OR (f.current_version <= 0 AND f.remote_updated_at <= 0 AND EXISTS (
+                                    WITH RECURSIVE above(id) AS (
+                                        SELECT f.parent_id
+                                        UNION
+                                        SELECT p.parent_id FROM above CROSS JOIN files p ON p.file_id = above.id
+                                    )
+                                    SELECT 1 FROM above CROSS JOIN files p ON p.file_id = above.id
+                                     WHERE p.namespace = 'shared_with_me')))))"
             ),
             params![now + wait, in_shares, now],
         )

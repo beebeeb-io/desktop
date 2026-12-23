@@ -445,6 +445,15 @@ impl EngineBridge {
                 || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
     }
 
+    /// Whether the folder the item `file_id` is in is one somebody else shared, or in one.
+    pub(super) fn is_in_a_share(&self, file_id: &str) -> Result<bool, rusqlite::Error> {
+        let Some(row) = self.db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let place = self.db.place_of_new(row.parent_id.as_deref())?;
+        Ok(matches!(place, crate::state_db::PlaceOfNew::Share(_)))
+    }
+
     /// 0.9.4: whether no earlier try of the trash `op` reached the server.
     pub(super) fn trash_was_never_sent(op: &PendingOperation) -> bool {
         op.kind == OperationKind::TrashFile
