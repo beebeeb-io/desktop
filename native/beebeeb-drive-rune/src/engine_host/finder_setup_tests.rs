@@ -210,9 +210,40 @@ fn a_failed_removal_survives_a_restart_and_a_sign_in() {
     assert!(!removal_owed_now(), "released for good once confirmed");
 }
 
+/// The folder macOS kept is saved the moment the removal says so and told once, also when the app was closed before the
+/// window could: the settings file says that nobody was told yet.
+#[test]
+fn a_kept_folder_is_saved_at_once_and_told_after_a_restart() {
+    let _turn = debt_turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.toml");
+    let on_disk = || beebeeb_engine::config::DesktopConfig::load_from(&path).unwrap();
+
+    note_kept(Some(&path), Some("/Users/x/Kept".into()));
+    assert_eq!(on_disk().kept_unsynced_folder.as_deref(), Some("/Users/x/Kept"));
+    assert_eq!(untold_folder().as_deref(), Some("/Users/x/Kept"));
+
+    // A quit before anybody was told.
+    *KEPT_UNTOLD.lock().unwrap() = None;
+    *KEPT_FOLDER.lock().unwrap() = None;
+    restore_untold(Some(&on_disk()));
+    assert_eq!(untold_folder().as_deref(), Some("/Users/x/Kept"));
+
+    folder_told();
+    told_in(Some(&path));
+    assert_eq!(untold_folder(), None);
+    restore_untold(Some(&on_disk()));
+    assert_eq!(untold_folder(), None, "once");
+    assert!(on_disk().kept_unsynced_folder.is_some(), "Settings still names it");
+
+    note_kept(Some(&path), None);
+    assert_eq!(untold_folder(), None, "nothing kept, nothing to tell");
+}
+
 #[cfg(target_os = "macos")]
 mod on_ports {
     use super::*;
+    use crate::shell::platform::macos::macos_fp::ports::remove_location;
     use crate::shell::platform::macos::macos_fp::ports::{FpBridge, FpHost};
     use crate::shell::platform::macos::macos_fp::removal::{DomainRemoval, RemovalFailure};
     use beebeeb_engine::finder_setup::core::DomainState;
@@ -452,6 +483,53 @@ mod on_ports {
             ready(&handle).await;
             assert!(!handle.is_held());
         });
+    }
+
+    /// Another account's start takes a registered location out, once; without one nothing is asked of the system, and one
+    /// that stays refuses.
+    #[test]
+    fn another_accounts_start_takes_the_location_out() {
+        let take_out = |w: &World| {
+            let gone = Arc::new(AtomicUsize::new(0));
+            let seen = gone.clone();
+            let limit = Duration::from_secs(5);
+            let answer = remove_location(w.bridge.clone(), limit, limit, move |_, went| {
+                seen.fetch_add(usize::from(went), Ordering::SeqCst);
+            });
+            (answer.is_ok(), gone.load(Ordering::SeqCst))
+        };
+        let w = world(SIGNED_IN, DomainState::Enabled, false);
+        assert_eq!(take_out(&w), (true, 1));
+        assert_eq!(take_out(&w), (true, 0), "it is gone");
+        assert_eq!(*w.log.lock().unwrap(), ["remove"]);
+
+        let w = world(SIGNED_IN, DomainState::Disabled, false);
+        w.bridge.fail_remove.store(true, Ordering::SeqCst);
+        assert_eq!(take_out(&w), (false, 0));
+    }
+
+    /// The location goes while the check's engine start runs (it was there when the check looked): the Repair that
+    /// follows a removal adds it again for the account that is signed in now.
+    #[test]
+    fn a_location_taken_out_during_the_engine_start_is_added_again() {
+        let w = world(SIGNED_IN, DomainState::Enabled, false);
+        let (release, held) = std::sync::mpsc::channel();
+        *w.session.hold_start.lock().unwrap() = Some(held);
+        run(async {
+            let handle = start(&w);
+            until("the engine start", || w.log.lock().unwrap().contains(&"start_engine")).await;
+            let limit = Duration::from_secs(5);
+            let again = handle.clone();
+            remove_location(w.bridge.clone(), limit, limit, move |_, gone| {
+                assert!(gone);
+                again.trigger(Trigger::Repair).unwrap();
+            })
+            .unwrap();
+            release.send(()).unwrap();
+            until("the location is added", || w.log.lock().unwrap().contains(&"add")).await;
+            ready(&handle).await;
+        });
+        assert_eq!(*w.bridge.state.lock().unwrap(), DomainState::Enabled);
     }
 
     #[test]

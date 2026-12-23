@@ -1,0 +1,206 @@
+//! The account switch where the synced files are in the system's own storage (a Mac's File Provider domain), at the
+//! engine: account A signed out and B starts. The port is a fake of that system, so this runs on every OS. Every name
+//! is invented.
+
+use super::*;
+use crate::account_binding::DiscardRefused;
+use crate::app::{KeptFromLostFolder, LostFolderWord};
+
+/// A Finder location that can be taken out, or cannot; nothing is ever in the sync folder.
+struct MacPort {
+    stays: bool,
+    asked: AtomicU32,
+}
+
+impl MacPort {
+    fn new(stays: bool) -> Self {
+        Self { stays, asked: AtomicU32::new(0) }
+    }
+}
+
+impl SyncRootPort for MacPort {
+    fn registration(&self, _folder: &Path) -> Registration {
+        Registration::Nobody
+    }
+    fn register(&self, _folder: &Path) -> Result<(), Option<i32>> {
+        Err(Some(CODE))
+    }
+    fn engine_lock_held(&self, _state_dir: &Path) -> bool {
+        false
+    }
+    fn items_are_in_system_storage(&self) -> bool {
+        true
+    }
+    fn remove_synced_items(&self, _db: &StateDb, _folder: &Path, _unasked: &[String]) -> Result<(), String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.stays { Err("it stays".into()) } else { Ok(()) }
+    }
+}
+
+const STARTED: Result<crate::app::SyncStart, SyncStartRefused> =
+    Err(SyncStartRefused::RegistrationFailed { code: Some(CODE) });
+
+/// A synced two files and signed out; one is in its Trash. B signs in.
+fn a_signed_out(pc: &Pc) {
+    let db = pc.db();
+    row(&db, IDS[0], "Notes of A.txt", false, 3);
+    row(&db, IDS[1], "Old of A.txt", false, 3);
+    db.set_owner(&owner()).unwrap();
+    drop(db);
+    execute(pc, &format!("UPDATE files SET status = 'trashing' WHERE file_id = '{}'", IDS[1]));
+    pc.sign_in(&other());
+}
+
+fn execute(pc: &Pc, sql: &str) {
+    rusqlite::Connection::open(pc.state_db()).unwrap().execute(sql, []).unwrap();
+}
+
+/// An edit Finder handed over that was never sent: its only bytes are the staged copy.
+fn an_unsent_edit(pc: &Pc, bytes: &[u8]) -> PathBuf {
+    let staged = crate::local_state::disposable_cache_roots(&TEST)
+        .into_iter()
+        .next()
+        .unwrap()
+        .join(format!("switch-mac-{}-{}", std::process::id(), IDS[0]))
+        .join(pc.temp.path().file_name().unwrap());
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, bytes).unwrap();
+    pc.db()
+        .enqueue_operation(&PendingOperation {
+            payload_path: Some(staged.to_string_lossy().into_owned()),
+            base_version: Some(3),
+            ..queued("op-mac-edit", OperationKind::UploadVersion, IDS[0], None)
+        })
+        .unwrap();
+    execute(pc, "UPDATE operation_queue SET write_id = 'w-mac', write_origin = 'minted'");
+    staged
+}
+
+fn a_rename(pc: &Pc) {
+    pc.db()
+        .enqueue_operation(&queued("op-mac-rename", OperationKind::RenameFile, IDS[0], None))
+        .unwrap();
+}
+
+#[test]
+fn with_nothing_unsent_the_second_account_starts_and_the_first_can_come_back() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let port = MacPort::new(false);
+
+    assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+
+    assert_eq!(port.asked.load(Ordering::SeqCst), 1, "the location went first");
+    assert_eq!(pc.db().owner().unwrap(), Some(other()));
+    assert!(!pc.contents().join("\n").contains("of A"), "no name of A's is left");
+    assert_eq!(pc.engine.lost_folder_word(), None, "nothing to tell");
+
+    // The first account again: over the second's data, the same way.
+    row(&pc.db(), IDS[2], "Notes of B.txt", false, 1);
+    pc.sign_in(&owner());
+    assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+    assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+    assert!(!pc.contents().join("\n").contains("of B"));
+}
+
+/// While the location is there, or the system does not say, nothing of the first account's is touched.
+#[test]
+fn a_location_that_stays_changes_nothing() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A");
+    let contents = pc.contents();
+    let port = MacPort::new(true);
+
+    assert_eq!(pc.engine.start_sync_with(pc.root(), &port), Err(SyncStartRefused::OtherAccountsData));
+    assert_eq!(
+        pc.engine.keep_aside_and_switch_with(pc.root(), &port),
+        Err(DiscardRefused::KeepFailed)
+    );
+
+    assert_eq!(pc.contents(), contents);
+    assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+    assert_eq!(std::fs::read(&staged).unwrap(), b"typed by A");
+}
+
+/// Unsent work is asked about, and nothing of it moves before the person answered. Its own account signs in to it as
+/// it was.
+#[test]
+fn unsent_changes_are_asked_about_and_stay_for_their_account() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A");
+    let contents = pc.contents();
+    let port = MacPort::new(false);
+
+    assert_eq!(
+        pc.engine.start_sync_with(pc.root(), &port),
+        Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+    );
+
+    assert_eq!(pc.contents(), contents);
+    assert_eq!(std::fs::read(&staged).unwrap(), b"typed by A");
+    pc.sign_in(&owner());
+    assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+    assert!(pc.contents().join("\n").contains("op-mac-edit"), "it still waits to be sent");
+}
+
+/// "Keep them aside": the edit is in a new folder of the app's kept folder with its bytes, the person is told what was
+/// kept and what could not be, and the second account's start goes on.
+#[test]
+fn keep_aside_copies_the_unsent_changes_tells_it_and_starts() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A, never sent");
+    a_rename(&pc);
+
+    let done = pc.engine.keep_aside_and_switch_with(pc.root(), &MacPort::new(false)).unwrap();
+
+    assert_eq!((done.kept, done.start), (1, STARTED));
+    let all = pc.engine.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME);
+    assert_eq!(done.kept_in.parent(), Some(&*all), "in the app's kept folder, never beside the private one");
+    assert_eq!(std::fs::read(done.kept_in.join("Notes of A.txt")).unwrap(), b"typed by A, never sent");
+    assert_eq!(
+        pc.engine.lost_folder_word(),
+        Some(LostFolderWord::Kept(KeptFromLostFolder {
+            files: 1,
+            others: 1,
+            sealed: 0,
+            folder: Some(done.kept_in.clone()),
+            of_another_account: true,
+        }))
+    );
+    assert!(!staged.exists(), "the staged copy went with the rows");
+    assert_eq!(pc.db().owner().unwrap(), Some(other()));
+    assert!(!pc.contents().join("\n").contains("op-mac"), "nothing of A's is sent for B");
+}
+
+/// The app ends, or the disk refuses, at the last step: the first account still owns its data, the copy that was made
+/// stays, and the same answer finishes it later.
+#[test]
+fn a_clear_that_fails_leaves_the_data_with_its_owner_and_can_be_asked_again() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A");
+    execute(
+        &pc,
+        "CREATE TRIGGER mac_locked BEFORE INSERT ON sync_state WHEN NEW.key = 'finder_domain_gone'
+         BEGIN SELECT RAISE(ABORT, 'locked'); END",
+    );
+    let port = MacPort::new(false);
+
+    assert_eq!(
+        pc.engine.keep_aside_and_switch_with(pc.root(), &port),
+        Err(DiscardRefused::KeepFailed)
+    );
+    assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+    let all = pc.engine.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME);
+    let first = std::fs::read_dir(&all).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(first.join("Notes of A.txt")).unwrap(), b"typed by A", "the copy stays");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"typed by A", "and its account can still send it");
+
+    execute(&pc, "DROP TRIGGER mac_locked");
+    let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
+    assert_eq!((done.kept, done.start), (1, STARTED));
+    assert_eq!(pc.db().owner().unwrap(), Some(other()));
+}

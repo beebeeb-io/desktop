@@ -868,6 +868,8 @@ impl<C: CredentialStores> Engine<C> {
     /// no request. `Ok(NoSession)`: nothing on disk was touched. The view says where the start is
     /// ([`Engine::view`]).
     pub fn start_sync(&self, sync_root: PathBuf) -> Result<SyncStart, SyncStartRefused> {
+        // Before the first runner: another account's start takes the previous one's Finder location out (macOS).
+        crate::file_provider_port::install_from(&*self.host);
         self.start_on(sync_root, &OsSyncRoots::new(self.identity))
     }
 

@@ -203,6 +203,24 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
     }
 }
 
+/// The attempt number of the card about files macOS kept: no start's.
+const FINDER_KEPT_NOTICE: u64 = u64::MAX - 1;
+
+/// What `folder`, where macOS kept files when the Finder location went, adds to the modal: its card, unless a lost
+/// folder's or another account's changes are told first.
+pub fn with_finders_folder(off: Option<SyncOff>, folder: Option<String>) -> Option<SyncOff> {
+    let Some(folder) = folder.filter(|_| !off.as_ref().is_some_and(|off| off.kind.is_a_word())) else {
+        return off;
+    };
+    Some(SyncOff {
+        attempt: FINDER_KEPT_NOTICE,
+        kind: Refused::KeptByFinder,
+        folder: std::path::Path::new(&folder)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    })
+}
+
 /// The engine's refusal in the modal's terms, one for one.
 pub fn refused_of(kind: SyncStartRefused) -> Refused {
     match kind {

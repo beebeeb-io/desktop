@@ -800,3 +800,22 @@ fn a_queued_save_from_the_app_is_not_work_in_the_folder() {
             .unwrap();
     assert_eq!(queued, 1, "the save is still queued");
 }
+
+/// An item in the account's Trash with nothing queued for it is at rest: it keeps no other account out, and a sign-out
+/// counts no work for it. A move to the Trash that was not sent is a queued change, and does.
+#[test]
+fn an_item_in_the_trash_is_no_work_and_a_trash_that_was_not_sent_is() {
+    let (_dir, db) = db();
+    queue(&db, "gone", ("trash_file", None), (None, 0, 0), None, 1);
+    sql(&db, "UPDATE files SET status = 'trashing'", []);
+    assert_eq!(db.work_waiting_for_a_person().unwrap(), Some("queued change"));
+    assert_eq!(db.work_in_the_folder().unwrap(), None, "a trash is no item in the folder");
+    assert!(db.windows_signout_preflight().is_err());
+
+    sql(&db, "DELETE FROM operation_queue", []);
+
+    assert_eq!(db.work_waiting_for_a_person().unwrap(), None);
+    assert_eq!(db.work_in_the_folder().unwrap(), Some(Vec::new()));
+    assert!(db.windows_signout_preflight().is_ok());
+    assert_eq!(db.windows_signout_counts().unwrap().waiting, 0);
+}

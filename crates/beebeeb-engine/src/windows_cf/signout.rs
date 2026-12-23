@@ -165,8 +165,13 @@ pub fn purge(
                 // By where each entry is on disk (`state_db::moved_places`); its identity is checked before it goes.
                 let placed =
                     crate::engine_bridge::rows_where_they_are(db, rows.iter().map(|r| (r.clone(), false)).collect())?;
-                let known: HashMap<_, _> = placed
+                // An item in the Trash keeps its old path, which a live item can have now: the live one is last and counts.
+                let (trashed, live): (Vec<_>, Vec<_>) = placed
                     .iter()
+                    .partition(|(r, _)| r.status == crate::state_db::FileStatus::Trashing);
+                let known: HashMap<_, _> = trashed
+                    .into_iter()
+                    .chain(live)
                     .map(|(r, _)| (r.path.trim_start_matches('/').replace('/', "\\"), r))
                     .collect();
                 anyhow::ensure!(

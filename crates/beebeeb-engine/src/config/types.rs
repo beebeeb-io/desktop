@@ -331,6 +331,11 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_unsynced_folder: Option<String>,
 
+    /// The person was not told yet of the folder in `kept_unsynced_folder`: the window says it once, also when the app
+    /// was closed in between.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_unsynced_untold: bool,
+
     /// Spec 2026-10-10 W9 (task 1887): the folder a sign-out last copied changes that had not reached the server into.
     /// Settings › Sync shows it until it is dismissed. Saved by the keep step before the purge; never in
     /// `DesktopSettings`, so a settings save cannot clear it; never logged.
@@ -498,6 +503,7 @@ impl Default for DesktopConfig {
             release_channel: ReleaseChannel::Stable,
             installed_release_channel: None,
             kept_unsynced_folder: None,
+            kept_unsynced_untold: false,
             kept_unsent_folder: None,
             kept_unsent_unfinished: Vec::new(),
             kept_conflict_copies: Vec::new(),
