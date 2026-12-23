@@ -314,6 +314,7 @@ fn parse(text: &str) -> Vec<Item> {
 ///   window's poll reads its lists again then, as after a finished check, and the marks and the counts are new.
 pub(crate) mod finder_state {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::ops::Bound;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -356,6 +357,8 @@ pub(crate) mod finder_state {
         looked: BTreeMap<String, bool>,
         /// Dm-83: the files rows asked about since the reader last looked.
         to_look: BTreeSet<String>,
+        /// The last file taken to look at: the next round goes on after it, also when the rows asked for all again.
+        looked_up_to: String,
         /// The count was logged since Finder setup turned ready.
         counted: bool,
     }
@@ -373,6 +376,7 @@ pub(crate) mod finder_state {
         failed: 0,
         looked: BTreeMap::new(),
         to_look: BTreeSet::new(),
+        looked_up_to: String::new(),
         counted: false,
     });
 
@@ -433,11 +437,18 @@ pub(crate) mod finder_state {
             }
         }
 
-        /// The files to look at in this read: at most [`LOOKS_PER_READ`]; the rest wait for the next.
+        /// The files to look at in this read: at most [`LOOKS_PER_READ`]; the rest wait for the next. Each read goes on
+        /// where the last one stopped and then starts over, so every file has its turn.
         pub(in crate::engine_host) fn take_looks(&mut self) -> Vec<String> {
-            let ids: Vec<String> = self.to_look.iter().take(LOOKS_PER_READ).cloned().collect();
+            let after = (Bound::Excluded(self.looked_up_to.as_str()), Bound::Unbounded);
+            let up_to = (Bound::Unbounded, Bound::Included(self.looked_up_to.as_str()));
+            let in_turn = self.to_look.range::<str, _>(after).chain(self.to_look.range::<str, _>(up_to));
+            let ids: Vec<String> = in_turn.take(LOOKS_PER_READ).cloned().collect();
             for id in &ids {
                 self.to_look.remove(id);
+            }
+            if let Some(last) = ids.last() {
+                self.looked_up_to.clone_from(last);
             }
             ids
         }
@@ -539,6 +550,10 @@ pub(crate) mod finder_state {
                     self.to_look.insert(id.clone());
                 }
             }
+            // The other way: a file the list names only now has arrived, so a look that saw it dataless is old.
+            let was = self.here.as_deref();
+            self.looked
+                .retain(|id, here| *here || !now.contains(id) || was.is_some_and(|was| was.contains(id)));
             self.here = Some(Arc::new(now));
             self.changed = true;
             true
@@ -1347,5 +1362,45 @@ mod tests {
         assert!(!held.all_here(&many));
         assert_eq!(held.take_looks().len(), LOOKS_PER_READ);
         assert!(held.take_looks().is_empty());
+    }
+
+    /// A big kept folder whose files were all looked at before they came is here with the read that lists them, while
+    /// the window asks for every file again at each round.
+    #[test]
+    fn a_folder_looked_at_before_it_came_is_here_with_the_read_that_lists_it() {
+        use super::finder_state::{Held, LOOKS_PER_READ};
+        let files: Vec<String> = (0..600).map(|n| format!("f-{n:03}")).collect();
+        let names: Vec<&str> = files.iter().map(String::as_str).collect();
+        let on_disk = |here: bool| files.iter().map(|id| (id.as_str(), here)).collect::<Vec<_>>();
+        let mac = Mac::setting_up();
+        mac.set_ready(true);
+        mac.on_disk(&on_disk(false));
+        let mut held = Held::default();
+        // Every row asks again before each round, and still every file has its turn.
+        for _ in 0..files.len().div_ceil(LOOKS_PER_READ) {
+            names.iter().for_each(|id| held.want(id));
+            held.take(&mac);
+        }
+        let looked: std::collections::HashSet<String> = mac.looked.lock().unwrap().iter().cloned().collect();
+        assert_eq!(looked.len(), files.len());
+        assert!(!held.all_here(&files));
+
+        // The system has them all, and its list names them.
+        mac.on_disk(&on_disk(true));
+        mac.holds(&names);
+        names.iter().for_each(|id| held.want(id));
+        assert!(held.take(&mac));
+        assert!(held.all_here(&files));
+
+        // A listed file Finder made dataless keeps the look that saw it, also when the list changes for another file.
+        mac.on_disk(&[("f-000", false)]);
+        while !held.take_looks().is_empty() {}
+        held.want("f-000");
+        held.take(&mac);
+        assert_eq!(held.answer("f-000"), Some(false));
+        mac.holds(&[&names[..], &["other"]].concat());
+        assert!(held.take(&mac));
+        assert_eq!(held.answer("f-000"), Some(false));
+        assert!(!held.all_here(&files));
     }
 }
