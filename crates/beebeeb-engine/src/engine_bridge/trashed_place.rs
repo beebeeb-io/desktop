@@ -395,6 +395,10 @@ impl EngineBridge {
             let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
                 return Ok(None);
             };
+            // Only its owner can restore a shared item, and a request that waits would keep it away when they do.
+            if self.db.get_file_contract_state(&id)?.is_some_and(|item| item.is_shared()) {
+                return Ok(None);
+            }
             Ok((row.status == FileStatus::Trashing
                 && same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
                 && (!self.db.has_pending_trash(&id)? || self.db.trash_is_being_sent(&id)?))
@@ -434,6 +438,17 @@ impl EngineBridge {
             && (super::parent_trashed::is_shared(op)
                 || shared(file_id)
                 || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
+    }
+
+    /// 0.9.4: whether no try of the trash `op` of a shared item has reached the server, this one, which failed with `error`,
+    /// included: only a request that got no connection is known not to have.
+    pub(super) fn trash_never_left(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
+        op.kind == OperationKind::TrashFile
+            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+            && error
+                .chain()
+                .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))
+            && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(false))
     }
 
     /// Whether a person put the entry at `path` there: no row of the account and no leftover of a trashed item. A
