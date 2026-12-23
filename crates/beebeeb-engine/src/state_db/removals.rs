@@ -27,7 +27,7 @@ pub(super) fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> r
     Ok(rows)
 }
 
-fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
+pub(super) fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
     let row = conn
         .query_row(
             &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
