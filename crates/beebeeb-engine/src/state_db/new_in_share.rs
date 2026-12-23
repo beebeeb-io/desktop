@@ -67,7 +67,7 @@ struct QueuedCreate {
 /// The row of `file_id` was moved. When it is a new item whose create waits because of a shared folder, the create goes to
 /// the folder the row is in now and is due at once; an upload session opened for the old folder is not continued. The
 /// moves of it into a shared folder that wait too would be refused: what they say of the name stays, as a rename.
-/// `false`: it is no such item, or it is where its create says; nothing is written.
+/// `false`: it is no such item, or it is where its create says and does not wait there; nothing is written.
 pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
     let create = conn
         .prepare_cached(&format!(
@@ -104,7 +104,9 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
     }) else {
         return Ok(false);
     };
-    if parent_id == queued_for {
+    // Held while it was in a shared folder, and back in the own folder its create still names: due again as after any move.
+    let back_again = waits && matches!(place_of_new_conn(conn, parent_id.as_deref())?, PlaceOfNew::OwnDrive);
+    if parent_id == queued_for && !back_again {
         return Ok(false);
     }
     let from_a_share = match place_of_new_conn(conn, queued_for.as_deref())? {
