@@ -787,6 +787,56 @@ impl StateDb {
         tx.commit()?;
         Ok(changed)
     }
+    /// The items in the shared folder `root` that are online only, and the folders in it that are not in the Trash.
+    pub(crate) fn shared_items_online_in(&self, root: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
+             FROM files
+             WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me'
+               AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
+        )?
+        .query_map(params![root], file_entry_from_path_row)?
+        .collect()
+    }
+    /// `items`, which the list of the shared folder `root` does not name any more, lose their rows. Each only while it is
+    /// still one of [`Self::shared_items_online_in`], nothing of it is open ([`Self::shared_item_back_online`]'s rule),
+    /// the person does not keep it on this PC, and nothing is in it or on its way into it. Returns the rows that went,
+    /// what is in a folder before the folder.
+    pub(crate) fn forget_left_out_shared_items(&self, root: &str, items: &[String]) -> Result<Vec<PrunedRow>> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut rows = Vec::new();
+        for file_id in items {
+            rows.extend(super::removals::pruned_row_conn(&tx, file_id)?);
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
+        let mut gone = Vec::new();
+        for row in rows {
+            let parent: Option<String> =
+                tx.query_row("SELECT parent_id FROM files WHERE file_id = ?1", params![row.file_id], |at| at.get(0))?;
+            let went = tx
+                .prepare_cached(&format!(
+                    "DELETE FROM files
+                     WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me' AND pin_state != 'pinned'
+                       AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
+                       AND NOT {SHARED_ITEM_WAITS_SQL}
+                       AND NOT EXISTS (SELECT 1 FROM files AS inside WHERE inside.parent_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE parent_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)"
+                ))?
+                .execute(params![row.file_id, root])?;
+            if went == 1 {
+                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, parent)?;
+                gone.push(row);
+            }
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
     /// The version the service names for a file shared on its own: the list of shares names none. Only a newer version
     /// (or the missing id of the same one) is written, and only on a row with nothing on its way: a change that is
     /// still to be sent, or a delete, has its own way to the version it needs. Returns whether the row changed.

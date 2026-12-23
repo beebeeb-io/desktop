@@ -12,6 +12,11 @@ const LISTED_FOR: Duration = Duration::from_secs(60);
 /// Since when it named each of those items. In memory only.
 static LISTED_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
+/// How long the owner's list of a shared folder leaves an item out before what is online only of it goes here too.
+const LEFT_OUT_FOR: Duration = Duration::from_secs(60);
+/// Per shared folder, since when its list leaves out each item that has a row here. In memory only.
+static LEFT_OUT_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Instant>>>> =
+    std::sync::LazyLock::new(Default::default);
 /// How often Beebeeb is asked whether a share that was deleted here is out of the Trash again.
 const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// At most this many shares are asked about in one refresh, the longest ago first.
@@ -263,6 +268,7 @@ impl EngineBridge {
     }
 
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
+    /// Returns the items the list names, when every folder of it was read to its end.
     async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
@@ -271,7 +277,8 @@ impl EngineBridge {
         folder_keys_response: &serde_json::Value,
         now: i64,
         back: &mut usize,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Option<HashSet<String>>, EngineError> {
+        let (mut named, mut whole) = (HashSet::new(), true);
         let key_map = folder_keys_map(folder_keys_response);
         // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
         let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
@@ -286,8 +293,10 @@ impl EngineBridge {
 
             for child in children {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
+                    whole = false;
                     continue;
                 };
+                named.insert(child_id.clone());
                 let is_folder = item_kind_from_metadata(&child) == ItemKind::Folder;
                 let encrypted = key_map.get(&child_id);
                 let from_share = encrypted.and_then(|encrypted| {
@@ -318,6 +327,7 @@ impl EngineBridge {
                     child_file_key.as_ref(),
                 )?
                 else {
+                    whole = false;
                     continue;
                 };
 
@@ -334,6 +344,44 @@ impl EngineBridge {
             }
         }
 
+        Ok(whole.then_some(named))
+    }
+
+    /// What the owner of the shared folder `root` deleted or moved out of it goes here too, as far as it is online only:
+    /// its entry opens nothing any more. A file that is on this PC stays, with the folders it is in, and so does
+    /// everything with a change that is not sent. `named`: the whole list. It left the item out [`LEFT_OUT_FOR`] ago as
+    /// well: one look alone can be at a list from before the item was made or moved.
+    fn drop_left_out(&self, root: &str, named: &HashSet<String>) -> Result<(), EngineError> {
+        let left_out: Vec<FileEntry> =
+            self.db.shared_items_online_in(root)?.into_iter().filter(|row| !named.contains(&row.file_id)).collect();
+        let mut since = LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = since.remove(root).unwrap_or_default();
+        if left_out.is_empty() {
+            return Ok(());
+        }
+        let first_seen = |row: &FileEntry| before.get(&row.file_id).copied().unwrap_or_else(Instant::now);
+        let (mut waits, mut due) = (HashMap::new(), Vec::new());
+        for row in left_out {
+            let at = first_seen(&row);
+            if at.elapsed() >= LEFT_OUT_FOR && holds_nothing_here(&self.db, &row) {
+                due.push(row.file_id.clone());
+            }
+            waits.insert(row.file_id, at);
+        }
+        since.insert(root.to_string(), waits);
+        drop(since);
+        if due.is_empty() {
+            return Ok(());
+        }
+        let gone = self.db.forget_left_out_shared_items(root, &due)?;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(items = gone.len(), "shared items their owner deleted or moved out are gone here, online only");
+        #[cfg(target_os = "windows")]
+        if let Some(sync_root) = crate::windows_cf::sync_root() {
+            remove_pruned_placeholders(&self.db, &sync_root, &gone);
+        }
         Ok(())
     }
 
@@ -582,16 +630,22 @@ impl EngineBridge {
             new_items_follow_a_shared_folder(&self.db, before.as_ref(), &root_path)?;
             row_and_contract.finish()?;
 
-            if let Some((folder_key, folder_keys_response)) = folder_material
-                && let Err(e) = self
+            if let Some((folder_key, folder_keys_response)) = folder_material {
+                let children = self
                     .refresh_shared_folder_children(root, root_path, &folder_key, &folder_keys_response, now, &mut back)
-                    .await
-            {
-                tracing::warn!(
-                    invite_id = %root.invite_id,
-                    error = %e,
-                    "shared folder child refresh failed"
-                );
+                    .await;
+                let settled = match children {
+                    Ok(Some(named)) => self.drop_left_out(&root.file_id, &named),
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(e) = settled {
+                    tracing::warn!(
+                        invite_id = %root.invite_id,
+                        error = %e,
+                        "shared folder child refresh failed"
+                    );
+                }
             }
         }
 
@@ -718,4 +772,26 @@ fn entry_is_gone(db: &StateDb, row: &FileEntry) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
     false
+}
+
+/// Whether `row`, online only, has no bytes at its place in the sync folder: nothing is there, or an entry that holds
+/// none. A folder holds none itself.
+#[cfg(target_os = "windows")]
+fn holds_nothing_here(db: &StateDb, row: &FileEntry) -> bool {
+    use crate::windows_cf::placeholders::placeholder_local_entry_trusting;
+    crate::windows_cf::sync_root().is_some_and(|sync_root| {
+        sync_root.is_dir()
+            && entry_place(db, &sync_root, &row.file_id, &row.path).is_some_and(|place| {
+                match std::fs::symlink_metadata(&place) {
+                    Ok(_) => row.is_dir() || placeholder_local_entry_trusting(&place, false) == LocalEntry::NothingLocal,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            })
+    })
+}
+
+/// The other systems keep no entries of this app's making.
+#[cfg(not(target_os = "windows"))]
+fn holds_nothing_here(_db: &StateDb, _row: &FileEntry) -> bool {
+    true
 }
