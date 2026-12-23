@@ -852,6 +852,15 @@ impl<C: CredentialStores> Engine<C> {
         }
         let queued_ms = began.elapsed().as_millis() as u64;
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
+        // A new item in a folder somebody else shared is not sent yet (`state_db/new_in_share.rs`): the save is stored
+        // here with it, and there is no upload to wait for or to speak of.
+        if contract.current_version <= 0 && row.remote_updated_at <= 0 {
+            let parent = contract.parent_id.as_deref();
+            let place = state.with(|db| db.place_of_new(parent)).map_err(|_| EditRefused::NotSignedIn)?;
+            if matches!(place, Ok(crate::state_db::PlaceOfNew::Share(_))) {
+                return Ok(SaveEnd::Queued { base });
+            }
+        }
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
         // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
