@@ -20,7 +20,7 @@ const LONGEST: Duration = Duration::from_secs(10 * 60);
 const QUIET_IN_A_SHARE: Duration = Duration::from_secs(3 * 60);
 /// The retry time a waiting trash gets, for when nothing releases it. Far past [`LONGEST`]: the deletes of a large folder
 /// can take longer than that to handle, and none of them may be sent before the folder's own is.
-const HELD_SECS: i64 = 60 * 60;
+pub(crate) const HELD_SECS: i64 = 60 * 60;
 
 #[derive(Debug)]
 struct Burst {

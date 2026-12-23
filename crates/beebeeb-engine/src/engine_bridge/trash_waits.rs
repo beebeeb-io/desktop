@@ -26,6 +26,8 @@ impl EngineBridge {
         )?;
         op.next_retry_at += crate::watcher::TRASH_WAITS.as_secs() as i64;
         let _landing = trash_landing();
+        // No queue step sends it while its entries go, which takes long for a large folder.
+        let _not_sent_yet = self.begin_op(&op.op_id);
         if self.db.has_pending_trash(file_id)? {
             return Ok(false);
         }
@@ -34,6 +36,12 @@ impl EngineBridge {
         if self.db.enqueue_finder_change(&op, row)? == crate::state_db::FinderEnqueue::AcceptsClosed {
             return Ok(false);
         }
+        // The person can undo it once this returns: the wait counts from there.
+        let waits_from_now = || {
+            if let Err(error) = trashes_wait(&self.db, &[file_id], false) {
+                tracing::warn!(%error, "the wait of a delete in the app could not be set again");
+            }
+        };
         let Some(mut rows) = self.db.rows_of_unsent_trash(file_id)? else {
             return Ok(true);
         };
@@ -48,6 +56,7 @@ impl EngineBridge {
         };
         if !rows.iter().any(|row| row.file_id == file_id && entry_of(row).is_some()) {
             tracing::info!(items = rows.len(), "a delete in the app of a shared item waits before it is sent");
+            waits_from_now();
             return Ok(true);
         }
         let (mut stays, mut here) = (HashSet::new(), HashSet::new());
@@ -63,9 +72,18 @@ impl EngineBridge {
         let undone = self.db.take_back_app_trash(file_id, &here, &stays)?;
         if undone {
             crate::state_db::note_places_freed();
+        } else {
+            waits_from_now();
         }
         Ok(!undone)
     }
+}
+
+/// The deletes [`EngineBridge::queue_trash_that_waits`] queued of `file_ids` wait their time from now. `more`: other items
+/// of the same press are still to go, so they wait far longer, until this is called again after the last.
+pub(crate) fn trashes_wait(db: &StateDb, file_ids: &[&str], more: bool) -> Result<(), rusqlite::Error> {
+    let wait = if more { crate::watcher::TRASH_HELD_SECS } else { crate::watcher::TRASH_WAITS.as_secs() as i64 };
+    db.set_trash_wait(file_ids, now_secs() + wait)
 }
 
 /// Undo of a delete [`EngineBridge::queue_trash_that_waits`] queued: it leaves the queue unsent, and the item is live

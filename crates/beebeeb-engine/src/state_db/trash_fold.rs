@@ -519,6 +519,23 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The trashes of `file_ids` that nobody tried yet are due at `due`: the wait of a delete in the app counts from the
+    /// moment its entries are gone, and in a press of many items from the last of them.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn set_trash_wait(&self, file_ids: &[&str], due: i64) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for file_id in file_ids {
+            tx.prepare_cached(
+                "UPDATE operation_queue SET next_retry_at = ?2, updated_at = ?3
+                  WHERE file_id = ?1 AND kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL
+                    AND paused_reason IS NULL",
+            )?
+            .execute(params![file_id, due, now_secs()])?;
+        }
+        tx.commit()
+    }
+
     /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
     /// only when `in_shares`. One that is due within `wait` seconds goes by its own time: a delete in the app, which Undo
     /// can take back until then. Returns how many.

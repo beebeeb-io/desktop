@@ -299,6 +299,20 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// One press moves many items to Trash, each with a call of its own ([`Engine::trash_items_for`]). The deletes of
+    /// `file_ids` that wait in the queue wait on while there are `more` items to go, and their usual time from now after
+    /// the last: the person can undo none of them before that. Sends nothing; not Windows: nothing waits.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub fn trashes_of_a_press_wait(&self, session: SessionGeneration, file_ids: &[&str], more: bool) {
+        #[cfg(target_os = "windows")]
+        if let Ok(state) = self.local_state_for_changes()
+            && state.session() == session
+            && let Ok(Err(error)) = state.with(|db| crate::engine_bridge::trashes_wait(db, file_ids, more))
+        {
+            tracing::warn!(%error, "the wait of the deletes of one press could not be set");
+        }
+    }
+
     /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it
     /// may have reached the server.
     #[cfg(target_os = "windows")]

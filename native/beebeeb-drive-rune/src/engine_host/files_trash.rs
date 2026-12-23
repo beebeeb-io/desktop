@@ -255,7 +255,9 @@ fn run<C: CredentialStores>(
     ids: &[String],
 ) -> Vec<TrashOutcome> {
     let mut stopped: Option<ActionError> = None;
-    ids.iter()
+    let press_of_many = matches!(action, Action::Trash) && ids.len() > 1;
+    let outcomes: Vec<TrashOutcome> = ids
+        .iter()
         .map(|id| {
             if let Some(why) = stopped {
                 return outcome(id, Some(why));
@@ -285,9 +287,22 @@ fn run<C: CredentialStores>(
                 }
                 why
             });
+            // Undo is offered after the last item, so a delete that waits to be sent waits for that.
+            if press_of_many && left.is_none() {
+                engine.trashes_of_a_press_wait(session, &[id.as_str()], true);
+            }
             outcome(id, left)
         })
-        .collect()
+        .collect();
+    if press_of_many {
+        let gone: Vec<&str> = outcomes
+            .iter()
+            .filter(|item| item.left.is_none())
+            .map(|item| item.id.as_str())
+            .collect();
+        engine.trashes_of_a_press_wait(session, &gone, false);
+    }
+    outcomes
 }
 
 /// Does this PC's local state refuse a move to Trash of this item (it is still uploading, or protected)? A best-
