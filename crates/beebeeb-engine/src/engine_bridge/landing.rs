@@ -122,6 +122,9 @@ pub struct VersionConflictEntry {
 /// ([`crate::sign_out::kept_names`]'s `with_suffix`, 255 bytes): the stem is cut at a character boundary,
 /// never the suffix, the counter or the extension. The device is cut first, to
 /// [`KEEP_BOTH_DEVICE_MAX_BYTES`], so the suffix always leaves the stem room.
+///
+/// The copy is a new file, and one with an unfinished ending (`gear.part`) is never sent: there the suffix comes after
+/// the whole name.
 pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::collections::HashSet<String>) -> String {
     let device = crate::sign_out::kept_names::prefix_within(device, KEEP_BOTH_DEVICE_MAX_BYTES);
     let mut counter = 1u32;
@@ -131,7 +134,11 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
         } else {
             format!(" ({device}, {hhmm}) {counter}")
         };
-        let candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        let mut candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        if is_left_out_only_when_new(&candidate) {
+            let room = crate::sign_out::kept_names::MAX_NAME_BYTES.saturating_sub(suffix.len());
+            candidate = format!("{}{suffix}", crate::sign_out::kept_names::prefix_within(original, room));
+        }
         if !taken.contains(&candidate.to_lowercase()) {
             return candidate;
         }

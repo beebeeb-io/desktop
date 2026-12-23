@@ -33,6 +33,23 @@ fn a_new_item_with_a_name_that_is_never_sent_queues_nothing() {
     drop(server.finish());
 }
 
+/// The copy the app keeps beside a file is a new file: its name is one that is sent, whatever the file is called.
+#[test]
+fn a_kept_copy_never_has_a_name_that_is_not_sent() {
+    let taken = std::collections::HashSet::new();
+    for name in ["gear.part", "budget.tmp", "letter.txt~", ".report.swp", "notes.txt"] {
+        let copy = keep_both_name(name, "PC", "12.34", &taken);
+        assert!(!is_ignored_finder_name(&copy), "{copy}");
+        let next = keep_both_name(name, "PC", "12.34", &[copy.to_lowercase()].into());
+        assert!(next != copy && !is_ignored_finder_name(&next), "{next}");
+        let long = keep_both_name(&format!("{}{name}", "a".repeat(250)), "PC", "12.34", &taken);
+        assert!(long.len() <= 255 && !is_ignored_finder_name(&long), "{long}");
+    }
+    assert_eq!(keep_both_name("notes.txt", "PC", "12.34", &taken), "notes (PC, 12.34).txt");
+    let part = if cfg!(target_os = "macos") { "gear (PC, 12.34).part" } else { "gear.part (PC, 12.34)" };
+    assert_eq!(keep_both_name("gear.part", "PC", "12.34", &taken), part);
+}
+
 /// A Mac: a download still being written is one waiting create, and the rename to its final name sends it.
 #[cfg(target_os = "macos")]
 #[test]
