@@ -1719,10 +1719,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         files_facts::changed_label(item, chrono::Utc::now())
     }
 
-    fn can_add(&self, _folder: Option<&str>) -> bool {
-        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits). The
-        // operation itself goes through `local()`, which asks the engine again.
-        self.engine.view().start == Start::Running
+    fn can_add(&self, folder: Option<&str>) -> bool {
+        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits) and it is
+        // not shared to be looked at only. The operation itself goes through `local()`, which asks the engine again.
+        self.engine.view().start == Start::Running && !self.places.read_only(folder)
+    }
+
+    fn read_only(&self, folder: Option<&str>) -> bool {
+        self.places.read_only(folder)
     }
 
     fn sort_of(&self, folder: Option<&str>) -> Option<crate::frames::files::Sort> {

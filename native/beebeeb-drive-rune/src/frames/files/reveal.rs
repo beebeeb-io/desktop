@@ -24,7 +24,7 @@ pub fn reveal(s: &mut State, tx: &mut Tx, id: &str) -> bool {
     if !files_shown {
         crate::shell::host::dispatch(s, Event::Navigate(Route::section(Section::Files)));
     }
-    if s.listing.folder.id != item.parent_id {
+    if s.listing.folder.id != item.parent_id || s.list_error.is_some() {
         if s.refused_without_session() {
             return false;
         }

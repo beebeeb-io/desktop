@@ -174,10 +174,13 @@ fn refuse_if_protected(db: &StateDb, rel: &str, mutation: Mutation) -> Result<()
 
 fn refuse_if_shared_read_only(db: &StateDb, entry: Option<&FileEntry>) -> Result<(), DriveError> {
     let Some(entry) = entry else { return Ok(()) };
-    let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
-    let read_only =
-        contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0);
-    if read_only { Err(DriveError::ReadOnly) } else { Ok(()) }
+    if is_shared_read_only(db, &entry.file_id)? { Err(DriveError::ReadOnly) } else { Ok(()) }
+}
+
+/// Whether the item is someone else's, shared to be looked at only.
+pub(crate) fn is_shared_read_only(db: &StateDb, id: &str) -> Result<bool, DriveError> {
+    let contract = db.get_file_contract_state(id).map_err(DriveError::db)?;
+    Ok(contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0))
 }
 
 // ---------------------------------------------------------------------------
