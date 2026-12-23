@@ -823,8 +823,8 @@ impl StateDb {
     /// after its anchor. Idempotent: rows already in the log are skipped. Returns how many rows it wrote.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn record_first_listing_changes(&self) -> Result<usize> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT file_id FROM files WHERE status = 'cloud_only'

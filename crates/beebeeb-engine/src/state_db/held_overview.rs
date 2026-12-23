@@ -116,7 +116,7 @@ impl StateDb {
     /// `shown`; nothing was written and the edit stays held.
     pub fn held_edit_kept_beside(&self, file_id: &str, shown: i64, hash: &str) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !kept_beside_conn(&tx, file_id, shown)? {
             return Ok(false);
         }

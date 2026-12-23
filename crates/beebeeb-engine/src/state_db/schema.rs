@@ -403,7 +403,8 @@ impl StateDb {
                 resume_digest TEXT,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_unknown_checks_mark_pending ON unknown_checks(mark_pending) WHERE mark_pending = 1;
+            -- Its older name is a sign (`release_refused::note_an_older_version_conn`): never made again.
+            CREATE INDEX IF NOT EXISTS idx_unknown_checks_marked ON unknown_checks(mark_pending) WHERE mark_pending = 1;
             -- Task 2191 (D12): a placeholder at `path` whose identity names `file_id`, a file of
             -- unknown content that lives at another path (a remote rename or move left it there).
             -- Task 2190 (the lead's condition on E3): a sync-folder edit the scan holds and does not
@@ -670,6 +671,7 @@ impl StateDb {
         super::place_writes::create_tables(conn)?;
         super::moved_places::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
+        super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;
         super::search::create_tables(conn)?;

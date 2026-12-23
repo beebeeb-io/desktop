@@ -593,7 +593,7 @@ impl StateDb {
     /// `RemovedElsewhere`. A record a finishing upload rewrote meanwhile is left alone.
     pub fn mark_backup_records_removed_elsewhere(&self, category: &str, records: &[RecordRef]) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(owner) = owner_key_conn(&tx)? else {
             return Ok(0);
         };

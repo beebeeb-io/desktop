@@ -10,12 +10,6 @@ const DOWNLOADED_FILE: &str = "cache_bytes > 0 AND cache_path IS NOT NULL AND st
 /// A row kept on this computer: its own pin, or the pin it inherits.
 const PINNED_SQL: &str = "pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned')";
 
-fn kept_ids_conn(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare_cached(&format!("SELECT file_id FROM files WHERE {PINNED_SQL}"))?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect()
-}
-
 /// Every row without a pin of its own follows the folder it is in now, folder by folder down. A row whose folder has no
 /// row stays as it is. One statement per level of folders.
 fn settle_inherited_conn(conn: &Connection) -> Result<()> {
@@ -36,17 +30,21 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One change row for each row whose keep is not what it was in `kept_before`; their ids.
-fn log_kept_changes_conn<C: std::ops::Deref<Target = Connection>>(
-    tx: &C,
-    kept_before: &HashSet<String>,
-) -> Result<Vec<String>> {
-    let now = kept_ids_conn(tx)?;
-    let mut changed: Vec<String> = now.symmetric_difference(kept_before).cloned().collect();
-    changed.sort_unstable();
+/// One change row for each row whose keep is not what the log last said of it (`files.kept_told`; NULL: nothing yet, as of
+/// a row that is not kept); their ids. Whoever changed the keep: a version before 0.9.4 writes only the pins.
+fn log_kept_changes_conn<C: std::ops::Deref<Target = Connection>>(tx: &C) -> Result<Vec<String>> {
+    let untold = format!("({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)");
+    let changed: Vec<String> = tx
+        .prepare_cached(&format!("SELECT file_id FROM files WHERE {untold} ORDER BY file_id"))?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    if changed.is_empty() {
+        return Ok(changed);
+    }
     for id in &changed {
         record_file_change_conn(tx, id, FpChangeKind::Kept, None)?;
     }
+    tx.execute(&format!("UPDATE files SET kept_told = ({PINNED_SQL}) WHERE {untold}"), [])?;
     Ok(changed)
 }
 
@@ -74,7 +72,7 @@ impl StateDb {
     pub fn set_recursive_pin(&self, root_file_id: &str, pinned: impl Into<Pinned>, now: i64) -> Result<Vec<String>> {
         let pinned: Pinned = pinned.into();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // The subtree is identified by PATH PREFIX, not `parent_id`: live
         // `files` rows leave `parent_id` empty and encode the hierarchy only in
@@ -109,11 +107,6 @@ impl StateDb {
             rows.collect::<Result<Vec<_>>>()?
         };
 
-        // On a Mac Finder holds the copies, so it must hear of every item whose keep really changes.
-        let kept_before = crate::file_provider_port::local_copies_are_finders()
-            .then(|| kept_ids_conn(&tx))
-            .transpose()?;
-
         let state = if pinned.as_bool() {
             PinState::Pinned
         } else {
@@ -136,7 +129,8 @@ impl StateDb {
                AND file_id != ?4",
             params![root_path, state_str, now, root_file_id],
         )?;
-        if let Some(kept_before) = kept_before {
+        // On a Mac Finder holds the copies, so it must hear of every item whose keep really changes.
+        if crate::file_provider_port::local_copies_are_finders() {
             if pinned.as_bool() {
                 // Everything in a kept folder is kept, also what was taken out of an earlier keep of it.
                 tx.execute(
@@ -146,39 +140,34 @@ impl StateDb {
                 )?;
             }
             settle_inherited_conn(&tx)?;
-            log_kept_changes_conn(&tx, &kept_before)?;
+            log_kept_changes_conn(&tx)?;
         }
         tx.commit()?;
         Ok(ids)
     }
 
     /// A Mac's kept rows made whole: an item that came into a kept folder later (made here, moved in, or from another
-    /// device) is kept with it, and one that left it is not. Each row whose keep changed gets a change row in the same
-    /// transaction, and their ids are the answer, for Finder to be told. The first run in a state also logs every kept
-    /// row once: an earlier build kept them without telling Finder. The marks an account switch saved for this account are
-    /// set again first (`kept_marks`).
+    /// device) is kept with it, and one that left it is not. Each row whose keep is not what the log last said gets a
+    /// change row in the same transaction, and their ids are the answer, for Finder to be told: also what an older version
+    /// switched on or off while it ran. The marks an account switch saved for this account are set again first
+    /// (`kept_marks`).
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn settle_inherited_pins(&self) -> Result<Vec<String>> {
-        const TOLD: &str = "finder_told_of_kept";
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let told: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key = ?1)",
-            params![TOLD],
-            |row| row.get(0),
-        )?;
-        let kept_before = kept_ids_conn(&tx)?;
-        let mut changed = Vec::new();
-        if kept_marks::put_back_conn(&tx)? || !kept_before.is_empty() {
-            settle_inherited_conn(&tx)?;
-            changed = log_kept_changes_conn(&tx, &if told { kept_before } else { HashSet::new() })?;
+        kept_marks::put_back_conn(&tx)?;
+        // Nothing is kept and nothing was said to be: one read, and no more.
+        let work: bool = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE {PINNED_SQL} OR kept_told = 1)"
+            ))?
+            .query_row([], |row| row.get(0))?;
+        if !work {
+            tx.commit()?;
+            return Ok(Vec::new());
         }
-        if !told {
-            tx.execute(
-                "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
-                params![TOLD],
-            )?;
-        }
+        settle_inherited_conn(&tx)?;
+        let changed = log_kept_changes_conn(&tx)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -329,7 +318,7 @@ impl StateDb {
     }
     pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64) -> Result<Vec<String>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut total: i64 = tx.query_row(
             &format!("SELECT COALESCE(SUM(cache_bytes), 0) FROM files WHERE {DOWNLOADED_FILE} AND NOT ({PINNED_SQL})"),
             [],
