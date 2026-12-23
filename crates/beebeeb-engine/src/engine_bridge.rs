@@ -144,7 +144,7 @@ mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in or
 mod finder_create;
 mod finder_edit;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
-pub(crate) use finder_edit::is_sealed_office;
+pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
 mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
 mod entry_found;

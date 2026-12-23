@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// Which copies nothing names can go, and which stay as changes that were never sent.
+pub mod unfinished;
+
 /// The bytes of a staged copy are not the bytes that were staged (M13: a power cut, a bad disk). It is never sent.
 #[derive(Debug)]
 pub struct StagedCopyDamaged;
@@ -81,6 +84,8 @@ pub struct StagedPayload {
     /// drop compares against instead of re-opening `source` by path.
     source_file: Option<std::fs::File>,
     retained: bool,
+    /// Let go of after [`Drop`] settled the copy, or [`StagedPayload::retain`] was told its accept committed.
+    _being_made: unfinished::BeingMade,
 }
 impl StagedPayload {
     /// The copy is on the disk (flushed, its directory entry too) and its hash is recorded when this returns: the
@@ -92,6 +97,7 @@ impl StagedPayload {
             .join(uuid::Uuid::new_v4().to_string())
             .to_string_lossy()
             .into_owned();
+        let being_made = unfinished::BeingMade::at(&path);
         // Journal BEFORE creating any plaintext; a crash cannot orphan the copy.
         db.track_staged_payload(&path, Some(&source.to_string_lossy()), false)?;
         let staged = Self {
@@ -100,6 +106,7 @@ impl StagedPayload {
             source: source.to_path_buf(),
             source_file: None,
             retained: false,
+            _being_made: being_made,
         };
         let hash = copy_open_file(&std::fs::File::open(source)?, Path::new(&staged.path))?;
         staged.record_hash(hash)?;
@@ -122,6 +129,7 @@ impl StagedPayload {
             .join(uuid::Uuid::new_v4().to_string())
             .to_string_lossy()
             .into_owned();
+        let being_made = unfinished::BeingMade::at(&path);
         // Journal BEFORE creating any plaintext; a crash cannot orphan the copy.
         db.track_staged_payload(&path, Some(&source.to_string_lossy()), false)?;
         let staged = Self {
@@ -130,6 +138,7 @@ impl StagedPayload {
             source: source.to_path_buf(),
             source_file: Some(source_file),
             retained: false,
+            _being_made: being_made,
         };
         let hash = copy_open_file(file, Path::new(&staged.path))?;
         staged.record_hash(hash)?;
@@ -231,7 +240,7 @@ pub fn remove_released(db: &StateDb, paths: &[String]) -> usize {
 #[cfg(unix)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UnreferencedSweep {
-    /// Journal rows of accepts that never committed, cleared with their copies.
+    /// Journal rows of copies nothing names that went ([`unfinished::settle`]).
     pub unfinished: usize,
     /// Files that no row names, unlinked.
     pub unjournalled: usize,
@@ -258,14 +267,8 @@ impl UnreferencedSweep {
 /// write (spec §8.7 S6): remove every staged plaintext copy in the staging `roots` that nothing
 /// will upload.
 ///
-/// 1. A journal row with `completed = 0` that no op, resume row or finalization names: an accept
-///    that never committed (a crash between its journal row and its transaction, or a refusal
-///    after the copy). Its row is deleted first, guarded ([`StateDb::forget_unfinished_unreferenced`]:
-///    only while it is still unfinished and nothing names it), and only then is its copy unlinked.
-///    An accept still running (a stopping engine's handler) requires that row in its own
-///    transaction, so it either committed first, and its op keeps the row and the copy, or finds
-///    the row gone, queues nothing and is retried. A copy whose unlink fails has no row left, so the
-///    next start's step 2 finds it.
+/// 1. A journal row with `completed = 0` that nothing names: it goes with its copy as [`unfinished::settle`] decides,
+///    which keeps every copy that can be the only one of a change.
 /// 2. A regular file directly in a staging folder that no row of `staged_payloads`,
 ///    `operation_queue`, `upload_resume` or `upload_finalizations` names: a copy whose row an
 ///    older build's sign-out deleted. It is unlinked. Each folder is listed before the rows are
@@ -273,11 +276,9 @@ impl UnreferencedSweep {
 ///    rows read after it, unless nothing names it. Read the other way round, an accept that
 ///    journalled after the read and copied before the listing would lose its copy.
 ///
-/// On macOS the system hands a write's bytes over again when it retries the write, so a copy no
-/// row names is never the only copy of a save still to upload. A write whose accept never
-/// committed was never acknowledged, so the system still holds its bytes as a pending change. A
-/// committed write's copy is named by its op until it lands, and released after. A copy whose op
-/// an older build's sign-out purged belongs to a save that sign-out already discarded.
+/// A copy no row names is never the only copy of a save still to upload: it has a row from before it is made until its
+/// change is sent, or it was kept for the person. A copy whose op an older build's sign-out purged belongs to a save that
+/// sign-out already discarded.
 ///
 /// It never follows a link. Each folder is opened without following one, and must be a directory
 /// this user owns; inside it, only regular files are touched (`lstat`), never a link, a subfolder
@@ -298,42 +299,20 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
             Err(refusal) => sweep.failed(&refusal.into_io_error()),
         }
     }
-    // 1. Accepts that never committed. The row goes first, guarded (`forget_unfinished_unreferenced`),
-    // then the copy: an accept's transaction requires the row, so an accept still running (a
-    // stopping engine's handler) either committed first, and its op keeps the row and the copy, or
-    // finds the row gone and queues nothing (`WriteRetryLater`).
-    for path in db.unfinished_unreferenced_payloads()? {
-        let path_ref = Path::new(&path);
-        let (Some(parent), Some(name)) = (path_ref.parent(), path_ref.file_name()) else {
-            continue;
-        };
-        let Some((_, dir)) = folders.iter().find(|(root, _)| *root == parent) else {
-            continue;
-        };
-        let regular = match dir.stat_entry(name) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                sweep.kept(&e);
-                continue;
-            }
-            // A link or a folder at the journalled name is never followed or removed, and keeps
-            // its row.
-            Ok(stat) if !is_regular_file(&stat) => continue,
-            Ok(_) => true,
-        };
-        if !db.forget_unfinished_unreferenced(&path)? {
-            continue;
+    // 1. Copies nothing names.
+    let settled = unfinished::settle(db, &|path| {
+        let (parent, name) = (path.parent()?, path.file_name()?);
+        let (_, dir) = folders.iter().find(|(root, _)| *root == parent)?;
+        match dir.stat_entry(name) {
+            // A link or a folder is never removed.
+            Ok(stat) if !is_regular_file(&stat) => None,
+            Ok(_) => Some(dir.unlink_entry(name)),
+            Err(error) => Some(Err(error)),
         }
-        sweep.unfinished += 1;
-        // A copy already gone (its accept's own cleanup won the race) is done, not kept. Any other
-        // failure leaves the copy without a row: the next start's step 2 finds it.
-        if regular
-            && let Err(e) = dir.unlink_entry(name)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            sweep.kept(&e);
-        }
-    }
+    })?;
+    sweep.unfinished = settled.gone;
+    sweep.kept += settled.kept;
+    sweep.failure = sweep.failure.or(settled.failure);
     // 2. Files no row names. Every folder is listed before the rows are read: a copy is made only
     // after its journal row (`StagedPayload`), so a copy the listing saw is named by the rows read
     // after it unless nothing names it.
@@ -392,6 +371,14 @@ fn run_between_listing_and_names() {
 #[cfg(unix)]
 fn is_regular_file(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+
+/// Whether the copy at `path` is a sealed document (`beebeeb_core::local_seal`) and no plain file, by its first bytes.
+pub(crate) fn is_sealed_copy(path: &Path) -> bool {
+    let mut start = [0u8; 6];
+    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && start[..5] == *b"BBSN\x01"
+        && (1..=3).contains(&start[5])
 }
 
 pub fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -715,30 +702,43 @@ mod tests {
         assert!(root.is_dir(), "the folder itself stays");
     }
 
-    /// P2-1: a crash between the journal row and the accept's transaction leaves a
-    /// `completed = 0` row that no op names. Its copy and its row go; so does a row whose copy
-    /// was never made.
+    /// A copy nothing names goes with its row when its source still holds the same bytes; so does a row whose copy was
+    /// never made. One whose source says something else, or nothing, stays, and step 2 leaves it alone too.
     #[cfg(unix)]
     #[test]
-    fn the_start_sweep_removes_an_unfinished_copy_and_its_row() {
+    fn the_start_sweep_removes_only_an_unfinished_copy_that_holds_nothing_of_its_own() {
         let temp = tempfile::tempdir().unwrap();
         let db = StateDb::open(temp.path().join("state.db")).unwrap();
         let root = private_root(temp.path());
-        let orphan = copy_in(&root, b"an accept that never committed");
-        db.track_staged_payload(&orphan.to_string_lossy(), Some("/handed-over"), false)
-            .unwrap();
+        let source = temp.path().join("source.txt");
+        std::fs::write(&source, b"still there").unwrap();
+        let track = |copy: &Path, source: Option<&Path>| {
+            let source = source.map(|source| source.to_string_lossy().into_owned());
+            db.track_staged_payload(&copy.to_string_lossy(), source.as_deref(), false)
+                .unwrap();
+        };
+        let twice = copy_in(&root, b"still there");
+        track(&twice, Some(&source));
         let never_made = root.join(uuid::Uuid::new_v4().to_string());
-        db.track_staged_payload(&never_made.to_string_lossy(), None, false)
-            .unwrap();
+        track(&never_made, None);
+        let only = copy_in(&root, b"nowhere else");
+        track(&only, Some(&source));
+        let unknown = copy_in(&root, b"handed over");
+        track(&unknown, Some(Path::new("a-label")));
         let sweep = sweep_unreferenced(&db, std::slice::from_ref(&root)).unwrap();
-        assert!(!orphan.exists(), "the copy is removed");
-        assert!(
-            db.staged_payloads_for_signout().unwrap().is_empty(),
-            "both rows are deleted"
+        assert!(!twice.exists(), "its source holds the same");
+        assert_eq!(std::fs::read(&only).unwrap(), b"nowhere else");
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"handed over");
+        assert_eq!(db.unfinished_copies().unwrap().len(), 2, "their rows stay too");
+        assert_eq!(
+            sweep,
+            UnreferencedSweep {
+                unfinished: 2,
+                unjournalled: 0,
+                kept: 0,
+                failure: None
+            }
         );
-        assert_eq!(sweep.unfinished, 2, "{sweep:?}");
-        assert_eq!(sweep.unjournalled, 0, "{sweep:?}");
-        assert_eq!(sweep.failure, None);
     }
 
     /// A copy any of the four tables names is kept, file and row: an op's payload, a resume row,

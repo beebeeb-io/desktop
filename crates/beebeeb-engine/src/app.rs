@@ -971,6 +971,8 @@ impl<C: CredentialStores> Engine<C> {
             let data = self.local_data_for_start(&sync_root, &identity)?;
             // An older version's folder backups get their owner before anything records a new one (S13).
             self.settle_older_backup_settings(&data, &identity)?;
+            // Staged copies that hold nothing of their own keep no other account out.
+            self.settle_unfinished_copies(&data.db);
             // Another account's data goes first.
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
             // S14: files found in the folder of a new install are asked about before anything is recorded.
@@ -1031,6 +1033,25 @@ impl<C: CredentialStores> Engine<C> {
             ));
             Ok(SyncStart::Started)
         })
+    }
+
+    /// The staged copies in `db` that nothing names: those that hold nothing of their own go, the others stay as changes
+    /// that were never sent (`crate::staged_payload::unfinished`). A failure leaves them for the next start.
+    fn settle_unfinished_copies(&self, db: &crate::state_db::StateDb) {
+        let settled = crate::staged_payload::unfinished::settle(db, &|path| {
+            crate::is_disposable_cache_path(self.identity, path).then(|| std::fs::remove_file(path))
+        });
+        match settled {
+            Ok(settled) if settled == Default::default() => {}
+            Ok(settled) => tracing::info!(
+                removed = settled.gone,
+                stays = settled.stays,
+                kept = settled.kept,
+                reason = settled.failure,
+                "unfinished staged copies at the start"
+            ),
+            Err(_) => tracing::warn!("the unfinished staged copies could not be read"),
+        }
     }
 
     /// Pause sync (the engine keeps running and sends nothing). Written to `desktop.toml`, so a restart stays
