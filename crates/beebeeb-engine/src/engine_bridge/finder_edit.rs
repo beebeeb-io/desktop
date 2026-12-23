@@ -429,13 +429,16 @@ impl EngineBridge {
     }
 
     /// [`Self::start_item_modify`] for a change the sync folder's watcher found or the Files window asks for. `None`:
-    /// the name is one that is never sent (`ignored_names.rs`). The item on disk stays as it is.
+    /// the name is one that is never sent (`ignored_names.rs`). The item on disk stays as it is. An edit under an
+    /// unfinished name the item has already is sent; on a Mac a rename to one is too.
     fn start_finder_modify(
         &self,
         target: &FinderWriteTarget,
         guard: crate::backup_protect::DriveGuard,
     ) -> Result<Option<(String, Option<FileContractState>)>, EngineError> {
-        if !self.is_stopping() && is_ignored_finder_name(&target.filename) {
+        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some())
+            && is_left_out_only_when_new(&target.filename);
+        if !self.is_stopping() && is_ignored_finder_name(&target.filename) && !the_items_own {
             return Ok(None);
         }
         self.start_item_modify(target, guard).map(Some)
