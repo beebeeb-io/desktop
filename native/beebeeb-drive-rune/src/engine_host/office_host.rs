@@ -1201,6 +1201,8 @@ pub struct OfficeHost {
     told_closed: bool,
     /// An editing session (`open_edit`, `new_doc`): the `edit` calls are for it only.
     editing: bool,
+    /// The last edit sent, until [`OfficeHost::poll_edit`] hands over its answer.
+    last_edit: Option<RequestId>,
 }
 
 impl OfficeHost {
@@ -1629,6 +1631,7 @@ fn open_mode_sized<S: Starter>(
         next_request: 0,
         told_closed: false,
         editing: !matches!(mode, Mode::View),
+        last_edit: None,
     };
     if refused.is_some() {
         shared.mark_worker_ended();
