@@ -1,7 +1,7 @@
 //! The Files window's Move to Trash and its Undo, on the real engine: [`TrashCalls`], the part of
 //! `EngineFilesSource` behind `trash` and `restore`.
 //!
-//! - Move to Trash: [`Engine::trash_items_for`], one item at a time. Undo: [`Engine::restore_items_for`]. Each is
+//! - Move to Trash: [`Engine::trash_items_for`], one item at a time. Undo: [`Engine::undo_trash_for`]. Each is
 //!   bound to the session AND the account of its press: both are read on the window's thread, at the press, before
 //!   anything else; the engine sends nothing unless the session in memory is still that one (asked under its
 //!   session-write lock, with the token copy).
@@ -26,9 +26,10 @@ use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
-use beebeeb_engine::app::trash_api::NotTrashed;
+use beebeeb_engine::app::trash_api::{NotPutBack, NotTrashed};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
+use beebeeb_engine::state_db::PlaceOfNew;
 
 use super::stamp::{Stamp, stamp};
 use super::{log, map_drive_err};
@@ -204,11 +205,11 @@ impl<C: CredentialStores> TrashCalls<C> {
                 }
                 _ => {
                     // Put back: no longer in Trash. Not put back: still in Trash, and the window holds it for Undo
-                    // again; so does this guard (it let go of it at the press, `restore`).
+                    // again; so does this guard (it let go of it at the press, `restore`). Not what Undo cannot reach.
                     let left: HashSet<String> = answer
                         .items
                         .iter()
-                        .filter(|item| item.left.is_some())
+                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach)))
                         .map(|item| item.id.clone())
                         .collect();
                     match &mut self.moved {
@@ -264,9 +265,12 @@ fn run<C: CredentialStores>(
                     Some(why) => return outcome(id, Some(why)),
                     None => engine.trash_items_for(session, &[id.as_str()]),
                 },
-                _ => engine
-                    .restore_items_for(session, &[id.as_str()])
-                    .map_err(NotTrashed::Call),
+                _ => match engine.undo_trash_for(session, id) {
+                    Ok(()) => Ok(()),
+                    // Of this item alone: the ones after it are asked for.
+                    Err(NotPutBack::ForGood) => return outcome(id, Some(ActionError::OutOfReach)),
+                    Err(NotPutBack::Call(kind)) => Err(NotTrashed::Call(kind)),
+                },
             };
             let left = result.err().map(|refused| {
                 let (why, stops) = match refused {
@@ -293,6 +297,12 @@ fn refused_here<C: CredentialStores>(engine: &Engine<C>, id: &str) -> Option<Act
     state
         .with(|db| {
             let entry = file_ops::resolve(db, id).ok()?;
+            // A new item in a folder somebody else shared is not sent yet, and does not go up by itself.
+            if entry.remote_updated_at == 0
+                && matches!(db.place_of_new(entry.parent_id.as_deref()), Ok(PlaceOfNew::Share(_)))
+            {
+                return Some(ActionError::NotSent);
+            }
             file_ops::check_trashable(db, &entry).err().map(map_drive_err)
         })
         .ok()

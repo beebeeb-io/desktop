@@ -413,8 +413,10 @@ impl Ui {
                 {
                     viewer.id = was.id;
                 }
-                // Not put back: still in Trash, and still what Undo is for.
-                self.later.undo.extend(left.iter().map(|item| item.0));
+                // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
+                self.later
+                    .undo
+                    .extend(left.iter().filter(|item| item.1 != Left::ForGood).map(|item| item.0));
                 self.say_left(What::Restore, &left);
             }
             Answered::Kept { id, keep, left } => match left {
@@ -458,9 +460,13 @@ impl Ui {
     }
 
     /// One message per answer: where some were left, that is the one (Ctrl+Z still undoes the rest). It counts and
-    /// gives the reason of what asking again can change; where every one left is protected, of those.
+    /// gives the reason of what asking again can change; where there is none of that, of the others.
     fn say_left(&mut self, what: What, left: &[(PhotoId, Left)]) {
-        let again: Vec<(PhotoId, Left)> = left.iter().copied().filter(|item| item.1 != Left::Protected).collect();
+        let again: Vec<(PhotoId, Left)> = left
+            .iter()
+            .copied()
+            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood))
+            .collect();
         let Some(first) = again.first().or(left.first()) else {
             return;
         };
@@ -609,7 +615,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::Failed | Left::InFlight => "",
+            Left::Failed | Left::InFlight | Left::ForGood => "",
         };
         base + reason
     }
