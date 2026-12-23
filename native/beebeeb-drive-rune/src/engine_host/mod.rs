@@ -1784,6 +1784,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.trash.restore(items)
     }
 
+    fn can_restore(&self, id: &str) -> bool {
+        self.trash.can_restore(id)
+    }
+
     fn duplicate(&mut self, items: &[DriveItem], _taken: &[&str]) -> Result<(), ActionError> {
         // A Mac: the copy is a queued create (the File Provider's storage, not the app's empty sync folder), made on
         // a worker (a folder's files are downloaded one by one); each copy arrives through `changes`.

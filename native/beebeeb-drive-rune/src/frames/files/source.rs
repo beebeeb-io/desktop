@@ -324,6 +324,11 @@ pub trait FilesSource: Send + 'static {
     fn set_sort(&mut self, folder: Option<&str>, sort: super::Sort);
     fn trash(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
     fn restore(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
+    /// Can Undo bring back this item, which was moved to Trash? `false`: it is somebody else's and already in its
+    /// owner's Trash.
+    fn can_restore(&self, _id: &str) -> bool {
+        true
+    }
     /// Copies of these, each next to its original; they arrive through [`FilesSource::changes`].
     /// `taken`: the folder's names as the window shows them.
     fn duplicate(&mut self, items: &[DriveItem], taken: &[&str]) -> Result<(), ActionError>;
