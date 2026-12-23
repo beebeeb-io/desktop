@@ -862,7 +862,13 @@ fn fold_a_safe_save(
     // base, and the new bytes are looked at again then.
     let takes_the_bytes = match entry.status {
         FileStatus::Trashing => false,
-        FileStatus::CloudOnly => at_old_place && vacated.had_line,
+        // Online only: a program wrote over it without opening it.
+        FileStatus::CloudOnly => {
+            (at_old_place && vacated.had_line)
+                || (is_somebody_elses(db, &entry.file_id)
+                    && crate::unknown_check::entry_identity_at(&new_bytes)
+                        == crate::unknown_check::EntryIdentity::NotPlaceholder)
+        }
         _ if at_old_place || is_somebody_elses(db, &entry.file_id) => true,
         FileStatus::Local => matches!(
             crate::engine_bridge::sync_folder_content(db, &entry.file_id, &new_bytes, None),
@@ -875,6 +881,13 @@ fn fold_a_safe_save(
     };
     if !takes_the_bytes || !db.fold_local_rename(&entry.file_id, &vacated.path).unwrap_or(false) {
         return false;
+    }
+    // The new bytes were put over the placeholder of an online-only file: its version is what they are a change of.
+    if entry.status == FileStatus::CloudOnly
+        && is_somebody_elses(db, &entry.file_id)
+        && let Err(e) = db.placeholder_came_along(&entry.file_id)
+    {
+        tracing::warn!(error = %e, "upload driver: the version under a safe save could not be recorded");
     }
     tracing::info!("upload driver: a safe save kept the file (rename folded back)");
     handle_settled_path(bridge, sync_root, &new_bytes);
@@ -891,10 +904,15 @@ fn is_somebody_elses(db: &crate::state_db::StateDb, file_id: &str) -> bool {
 /// for an item somebody else shared, is held and listed), and no other item of this PC is there. A program that writes later is met by `saved_over_a_delete`, while the trash waits.
 fn a_save_took_its_place(bridge: &EngineBridge, sync_root: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
     use crate::state_db::FileStatus;
-    if entry.is_dir() || !matches!(entry.status, FileStatus::Local | FileStatus::Uploading | FileStatus::Error) {
+    let db = bridge.db();
+    let has_a_say = match entry.status {
+        FileStatus::Local | FileStatus::Uploading | FileStatus::Error => true,
+        FileStatus::CloudOnly => is_somebody_elses(db, &entry.file_id),
+        _ => false,
+    };
+    if entry.is_dir() || !has_a_say {
         return false;
     }
-    let db = bridge.db();
     let Some(place) = entry_place(db, sync_root, &entry.file_id, &entry.path).filter(|place| place.is_file()) else {
         return false;
     };
