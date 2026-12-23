@@ -362,3 +362,10 @@ fn a_save_being_sent_at_the_answer_is_retired_once_the_answer_landed() {
         assert_eq!(server_bytes(&s, ID), typed);
     });
 }
+
+/// The scenarios need the test build, which does not start on macOS: here only that refusal is tested.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_test_build_is_refused_on_macos() {
+    common::assert_the_test_build_is_refused();
+}
