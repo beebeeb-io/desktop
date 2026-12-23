@@ -474,7 +474,8 @@ fn unused_child_path(dir: &Path, name: &str) -> Result<PathBuf, DriveError> {
 }
 
 /// A file or folder that the server knows (has been synced), that is not mid-upload or in
-/// conflict, outside the protected Backups tree, and not read-only shared.
+/// conflict, outside the protected Backups tree, and not read-only shared. 0.9.4: nor a folder something was moved out of
+/// while that move is still to be sent: the server has it in the folder until then, and would trash it too.
 pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError> {
     if entry.remote_updated_at == 0 || matches!(entry.status, FileStatus::Uploading | FileStatus::Conflict) {
         return Err(DriveError::Conflict);
@@ -486,6 +487,9 @@ pub fn check_trashable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError
     let contract = db.get_file_contract_state(&entry.file_id).map_err(DriveError::db)?;
     if contract.is_some_and(|c| c.namespace == Namespace::SharedWithMe && c.permission_bits & PERMISSION_WRITE == 0) {
         return Err(DriveError::ReadOnly);
+    }
+    if entry.is_dir() && db.has_unsent_move_out_of(&entry.file_id).map_err(DriveError::db)? {
+        return Err(DriveError::Conflict);
     }
     Ok(())
 }

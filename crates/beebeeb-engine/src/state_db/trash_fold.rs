@@ -311,6 +311,20 @@ impl StateDb {
         )
     }
 
+    /// Whether something was moved out of the folder `file_id` and the server does not know yet: what a queued trash of the
+    /// folder waits for (`claim_operation`), for a trash that does not go through the queue.
+    pub fn has_unsent_move_out_of(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM (SELECT ?1 AS file_id) AS this CROSS JOIN operation_queue AS earlier
+                                WHERE {MOVE_OUT_BEFORE_TRASH_SQL})"
+            ),
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
     /// The person took the delete of `file_id` back before its trash was sent: the trash leaves the queue and the item
     /// is live again, a folder with what went with it. `here`: the files whose bytes are wholly on this PC. `false`:
     /// nothing is written; the trash is being sent, was folded into a folder's, or its folder is not live. One that was
