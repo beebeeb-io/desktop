@@ -1043,6 +1043,14 @@ fn event_row(
         tracing::debug!("upload driver: an entry of an item was removed, and the item still has one; nothing is sent");
         return Ok(None);
     }
+    if renamed_to.is_none()
+        && same_place(&row.path, rel)
+        && same_place(&own_place, rel)
+        && bridge.left_behind_takes_over(sync_root, &row)?
+    {
+        tracing::info!("upload driver: an entry of an item was removed, and the item has another one here; nothing is sent");
+        return Ok(None);
+    }
     if same_place(&row.path, rel) || same_place(&own_place, rel) {
         return from_its_place(row);
     }

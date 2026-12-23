@@ -310,6 +310,57 @@ pub(crate) fn entry_found(
     Ok(EntryFound::Followed(row))
 }
 
+impl EngineBridge {
+    /// A walk found the entry at `path` left behind ([`EntryFound::LeftBehind`]), with nothing in it that the account does
+    /// not have.
+    pub(crate) fn note_left_behind(&self, file_id: &str, path: &Path) {
+        let mut noted = self.left_behind.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        noted.insert(file_id.to_string(), path.to_path_buf());
+    }
+
+    /// The person deleted the own entry of `row`, where the account has the item, and the other one a walk found is still
+    /// here: whether that is the item's entry from now on. Its line says so then, and the mover brings it to the row's
+    /// place. Not when something is at that place again (a program's save), nor for a file with other bytes than the item
+    /// had here: they would pass for the item's.
+    pub(crate) fn left_behind_takes_over(&self, sync_root: &Path, row: &FileEntry) -> Result<bool, rusqlite::Error> {
+        let noted = self.left_behind.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&row.file_id).cloned();
+        let Some((path, rel)) = noted.and_then(|path| relative_db_path(sync_root, &path).map(|rel| (path, rel))) else {
+            return Ok(false);
+        };
+        let place_is_free = entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|own| {
+            std::fs::symlink_metadata(own).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+        if !matches!(row.status, FileStatus::Local | FileStatus::CloudOnly)
+            || !place_is_free
+            || !names_item(&self.db, &entry_identity_at(&path), &row.file_id)?
+        {
+            return Ok(false);
+        }
+        #[cfg(target_os = "windows")]
+        let whole = !row.is_dir() && crate::windows_cf::placeholders::fully_on_disk(&path);
+        #[cfg(not(target_os = "windows"))]
+        let whole = !row.is_dir();
+        if whole && !matches!(sync_folder_content(&self.db, &row.file_id, &path, None), Ok(SyncFolderContent::Agreed)) {
+            return Ok(false);
+        }
+        entry_is_at(&self.db, sync_root, &path, &rel, &row.file_id)?;
+        if row.is_dir() {
+            crate::backup_protect::mark_missing_cloud_only(&self.db, sync_root, &row.path);
+        } else {
+            let (was, is) = if whole {
+                (FileStatus::CloudOnly, FileStatus::Local)
+            } else {
+                (FileStatus::Local, FileStatus::CloudOnly)
+            };
+            self.db.set_status_if(&row.file_id, was, is)?;
+        }
+        // Which version the placeholder there shows is not known.
+        self.db.placeholder_is_gone(&row.file_id)?;
+        crate::state_db::note_places_freed();
+        Ok(true)
+    }
+}
+
 /// The entry of `id` is at `path`: its line says so, by the folder it is in when that one is known and is where the
 /// state DB has it, else by its whole path.
 pub(crate) fn entry_is_at(

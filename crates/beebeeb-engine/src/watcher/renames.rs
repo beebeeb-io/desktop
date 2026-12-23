@@ -461,6 +461,10 @@ pub(super) fn folder_found(
             false
         }
         Ok(EntryFound::Later) => false,
+        Ok(EntryFound::LeftBehind(row)) => {
+            bridge.note_left_behind(&row.file_id, path);
+            true
+        }
         Ok(_) => true,
         Err(e) => {
             tracing::warn!(error = %e, "enumeration scan: which folder an entry is could not be read");
