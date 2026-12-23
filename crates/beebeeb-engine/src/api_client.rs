@@ -44,6 +44,7 @@ pub use direct::{
 };
 mod headers;
 use headers::*;
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub(crate) use headers::CLIENT_VERSION_HEADER_VALUE;
 pub use headers::{SealedFor, provenance_headers};
 // #335 review P2-1: a plain-http API base on this computer never goes through a proxy.
