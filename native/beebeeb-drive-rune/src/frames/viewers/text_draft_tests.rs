@@ -194,7 +194,7 @@ fn words_typed_in_a_cell_are_kept_behind_the_no_plan_screen() {
     for taken in [true, false] {
         let mut state = crate::init();
         let (source, seen) = source(None);
-        assert!(super::super::open_from(&mut state, source, board::BUDGET));
+        assert!(super::super::open_from(&mut state, source, board::SHEET));
         state.viewer.ui.as_mut().expect("the workbook is open").office.edit = Some(EditUi::new(EditKind::Xlsx));
         let mut tx = rune::Tx::default();
         assert!(sheet::begin(&mut state, &mut tx, sheet::Begin::Typed("Total 1200".into())));
