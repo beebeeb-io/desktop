@@ -67,6 +67,13 @@ pub trait FileProviderPort: Send + Sync + 'static {
         false
     }
 
+    /// Whether Finder holds the bytes of every one of `item_ids`, by what the shell knows of Finder now: never waits for the
+    /// system. `false` also while Finder has not said. `None`: this port has nobody to ask.
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        let _ = item_ids;
+        None
+    }
+
     /// Takes the app's location out of Finder, for another account's start over this data. The system keeps every file in
     /// it that was never handed to the app, and the shell tells the person where. `Ok` only when no location is registered
     /// now (also when there was none). May wait for the system some seconds: call it from a worker.
@@ -112,6 +119,16 @@ pub(crate) fn request_download(item_id: &str) -> bool {
     }
     let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     port.is_some_and(|port| port.request_download(item_id))
+}
+
+/// [`FileProviderPort::copies_are_here`] through the installed port. `None`: nobody to ask.
+pub(crate) fn copies_are_here(item_ids: &[String]) -> Option<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.copies_are_here(item_ids);
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    port.and_then(|port| port.copies_are_here(item_ids))
 }
 
 /// Whether Finder's own copy of `item_id` has its bytes on this Mac, by its attributes: nothing is opened, so nothing is
@@ -456,10 +473,17 @@ pub struct FinderCopiesPort {
     signals: std::sync::atomic::AtomicUsize,
     requested: Mutex<Vec<String>>,
     containers: Mutex<Vec<Container>>,
+    here: Mutex<Option<Vec<String>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl FinderCopiesPort {
+    /// The shell knows Finder's state: it holds the bytes of exactly these.
+    pub fn holds_only(&self, item_ids: &[&str]) {
+        let ids = item_ids.iter().map(|id| id.to_string()).collect();
+        *self.here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ids);
+    }
+
     /// Finder holds `item_id` at `path` (a file with or without its bytes).
     pub fn put(&self, item_id: &str, path: &std::path::Path) {
         let mut copies = self.copies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -510,6 +534,11 @@ impl FileProviderPort for FinderCopiesPort {
         drop(copies);
         read(&path);
         true
+    }
+
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        let here = self.here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        here.as_ref().map(|here| item_ids.iter().all(|id| here.contains(id)))
     }
 
     fn request_download(&self, item_id: &str) -> bool {

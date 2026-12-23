@@ -397,6 +397,19 @@ pub(crate) mod finder_state {
             })
         }
 
+        /// Whether every one of `ids` is here ([`Self::answer`]; not known is not here). The reader looks in Finder at the
+        /// ones that are not, then at the ones only an earlier look saw (the list never names them, so it cannot say
+        /// that they went), at most [`LOOKS_PER_READ`] per ask: a kept folder may hold thousands.
+        pub(in crate::engine_host) fn all_here(&mut self, ids: &[String]) -> bool {
+            let (here, missing): (Vec<_>, Vec<_>) = ids.iter().partition(|id| self.answer(id) == Some(true));
+            let unlisted = here.into_iter().filter(|id| self.here(id) != Some(true));
+            let look: Vec<&String> = missing.iter().copied().chain(unlisted).take(LOOKS_PER_READ).collect();
+            for id in look {
+                self.want(id);
+            }
+            missing.is_empty()
+        }
+
         /// One look at the system, as the reader makes it: its list when Finder setup is ready, nothing when it is
         /// not. `true`: what is held changed.
         #[cfg_attr(not(test), allow(dead_code))]
@@ -519,6 +532,12 @@ pub(crate) mod finder_state {
             now.extend(self.landed.iter().map(|(id, _)| id.clone()));
             if self.here.as_deref() == Some(&now) {
                 return false;
+            }
+            // A file the list named and names no more may have been made online only: a look that saw it here is old.
+            for id in self.here.iter().flat_map(|was| was.iter()) {
+                if !now.contains(id) && self.looked.get(id) == Some(&true) {
+                    self.to_look.insert(id.clone());
+                }
             }
             self.here = Some(Arc::new(now));
             self.changed = true;
@@ -646,6 +665,22 @@ pub(crate) mod finder_state {
         held.want(id);
         ask(&mut held, source);
         held.answer(id)
+    }
+
+    /// Whether Finder holds the bytes of every one of `ids` ([`Held::all_here`]), by the same answers as [`here`]: the
+    /// mark of a kept folder. A read that begins after this ask follows. Never waits.
+    #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))] // only the Mac shell calls it
+    pub(crate) fn all_here(ids: &[String]) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let Some(source) = super::system() else {
+            return false;
+        };
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = held.all_here(ids);
+        ask(&mut held, source);
+        all
     }
 
     /// Dm-77: a materialise saw the file `id` land on this Mac (`macos_fp::materialise`). It is held as here at
@@ -1277,5 +1312,40 @@ mod tests {
         mac.set_ready(false);
         assert!(held.take(&mac));
         assert_eq!(held.answer("eps"), None);
+    }
+
+    /// A kept folder is here only when each of its files is, by the files' own answers, and a copy made online only in
+    /// Finder is noticed also when nobody looks at its row.
+    #[test]
+    fn a_folder_is_here_when_every_file_of_it_is_and_no_longer_once_finder_let_one_go() {
+        use super::finder_state::{Held, LOOKS_PER_READ};
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let files = ids(&["a", "b", "shell"]);
+        let mac = Mac::setting_up();
+        mac.set_ready(true);
+        // The list does not name "shell" (a shell's read brought it), and "b" is not here.
+        mac.holds(&["a"]);
+        mac.on_disk(&[("a", true), ("b", false), ("shell", true)]);
+        let mut held = Held::default();
+        assert!(!held.all_here(&files), "nothing is known yet");
+        held.take(&mac);
+        assert!(!held.all_here(&files), "one is missing");
+        mac.holds(&["a", "b"]);
+        mac.on_disk(&[("a", true), ("b", true), ("shell", true)]);
+        held.take(&mac);
+        assert!(held.all_here(&files));
+        // "b" is made online only in Finder: the list drops it, and the look that saw it is made again.
+        mac.holds(&["a"]);
+        mac.on_disk(&[("a", true), ("b", false), ("shell", true)]);
+        held.take(&mac);
+        held.take(&mac);
+        assert!(!held.all_here(&files));
+
+        // A large folder that is not here asks for a few looks at a time.
+        let many: Vec<String> = (0..LOOKS_PER_READ * 3).map(|n| format!("f-{n}")).collect();
+        let mut held = Held::default();
+        assert!(!held.all_here(&many));
+        assert_eq!(held.take_looks().len(), LOOKS_PER_READ);
+        assert!(held.take_looks().is_empty());
     }
 }

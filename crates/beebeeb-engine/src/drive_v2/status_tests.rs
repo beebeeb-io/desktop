@@ -299,3 +299,44 @@ fn on_a_mac_a_kept_row_says_whether_its_bytes_are_here() {
         assert_eq!(mark("f"), Some(LocalState::AvailableOffline));
     });
 }
+
+/// A Mac: Finder's own answer decides a kept folder's mark, over the engine's record of its files, both ways.
+#[test]
+fn on_a_mac_a_kept_folder_is_available_offline_only_when_finder_holds_its_files() {
+    use super::dto::LocalState;
+    use super::model::item_for_entry;
+    use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    for (id, path, kind) in [
+        ("d", "D", ItemKind::Folder),
+        ("a", "D/a.txt", ItemKind::File),
+        ("b", "D/sub/b.txt", ItemKind::File),
+        ("free", "free.txt", ItemKind::File),
+    ] {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::Local,
+            size_bytes: 10,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind,
+        };
+        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = entry.item_kind.clone())
+            .unwrap();
+    }
+    db.set_recursive_pin("d", true, 1).unwrap();
+    let mark = || item_for_entry(&db, &db.get_file("d").unwrap().unwrap()).unwrap().local;
+    let port = std::sync::Arc::new(crate::file_provider_port::FinderCopiesPort::default());
+    crate::file_provider_port::with_finder_copies(port.clone(), || {
+        port.holds_only(&["a"]);
+        assert_eq!(mark(), Some(LocalState::Keeping), "Finder let one go, whatever the engine records");
+        port.holds_only(&["a", "b"]);
+        assert_eq!(mark(), Some(LocalState::AvailableOffline));
+        db.set_status("a", FileStatus::CloudOnly).unwrap();
+        assert_eq!(mark(), Some(LocalState::AvailableOffline), "the engine lost its record, Finder holds it");
+    });
+}

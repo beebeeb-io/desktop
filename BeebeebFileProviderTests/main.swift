@@ -1122,27 +1122,37 @@ check("1697: changeBelongsToContainer — per-container filtering (old-or-new pa
         )
     }
     let materialized: Set<String> = ["dir-1"]
-    let kept = XPCBridge.DaemonChange(
-        fileID: "kept-1",
-        kind: "modified",
-        oldParentID: nil,
-        newParentID: "dir-9",
-        item: BeebeebProviderItem(
-            identifier: "kept-1",
-            parentIdentifier: "dir-9",
-            filename: "f.txt",
-            kind: .file,
-            sizeBytes: 1,
-            contentType: nil,
-            status: "cloud_only",
-            capabilities: BeebeebProviderItem.read,
-            versionIdentifier: nil,
-            pinned: true
+    func keep(kind: String, pinned: Bool) -> XPCBridge.DaemonChange {
+        XPCBridge.DaemonChange(
+            fileID: "kept-1",
+            kind: kind,
+            oldParentID: nil,
+            newParentID: "dir-9",
+            item: BeebeebProviderItem(
+                identifier: "kept-1",
+                parentIdentifier: "dir-9",
+                filename: "f.txt",
+                kind: .file,
+                sizeBytes: 1,
+                contentType: nil,
+                status: "cloud_only",
+                capabilities: BeebeebProviderItem.read,
+                versionIdentifier: nil,
+                pinned: pinned
+            )
         )
-    )
+    }
+    for change in [keep(kind: "modified", pinned: true), keep(kind: "kept", pinned: true)] {
+        try expect(
+            FileProviderEnumerator.changeBelongsToContainer(change, container: .workingSet, materialized: materialized),
+            "workingSet: a kept item is reported from a folder nobody opened"
+        )
+    }
     try expect(
-        FileProviderEnumerator.changeBelongsToContainer(kept, container: .workingSet, materialized: materialized),
-        "workingSet: a kept item is reported from a folder nobody opened"
+        FileProviderEnumerator.changeBelongsToContainer(
+            keep(kind: "kept", pinned: false), container: .workingSet, materialized: materialized
+        ),
+        "workingSet: a released item is reported from a folder nobody opened"
     )
     try expect(
         FileProviderEnumerator.changeBelongsToContainer(
@@ -1184,6 +1194,38 @@ check("1697: changeBelongsToContainer — per-container filtering (old-or-new pa
         ),
         "container: a reparent OUT of the container is reported so its view drops the item"
     )
+}
+
+check("changes are reported one page of the log at a time, each with its own anchor") {
+    // 250 changes, pages of 100; the changes 101...200 are of another folder.
+    let page: (String?) -> XPCBridge.ChangesPage = { cursor in
+        let from = cursor.flatMap { Int($0) } ?? 0
+        let to = min(from + 100, 250)
+        let changes = (from..<to).map { index in
+            XPCBridge.DaemonChange(
+                fileID: "f-\(index + 1)",
+                kind: "deleted",
+                oldParentID: (100..<200).contains(index) ? "other" : "dir-1",
+                newParentID: nil,
+                item: nil
+            )
+        }
+        return XPCBridge.ChangesPage(changes: changes, nextAnchor: String(to))
+    }
+    let belongs: (XPCBridge.DaemonChange) -> Bool = { $0.oldParentID == "dir-1" }
+    let first = FileProviderEnumerator.nextBatch(after: nil, belongs: belongs, page: page)
+    try expect(first.deletions.count == 100 && first.anchor == "100" && first.moreComing, "the first page, and more")
+    let second = FileProviderEnumerator.nextBatch(after: first.anchor, belongs: belongs, page: page)
+    try expect(second.deletions.count == 50 && second.anchor == "250" && second.moreComing, "a page with nothing for the container is passed over")
+    try expect(second.deletions.first?.rawValue == "f-201", "nothing is said twice")
+    let last = FileProviderEnumerator.nextBatch(after: second.anchor, belongs: belongs, page: page)
+    try expect(last.deletions.isEmpty && last.anchor == "250" && !last.moreComing, "the end of the log")
+    let tail = FileProviderEnumerator.nextBatch(after: "100", belongs: { _ in false }, page: page)
+    try expect(tail.anchor == "250" && !tail.moreComing, "the anchor passes changes that are not reported")
+    let empty = FileProviderEnumerator.nextBatch(after: nil, belongs: belongs) { _ in
+        XPCBridge.ChangesPage(changes: [], nextAnchor: nil)
+    }
+    try expect(empty.anchor == nil && !empty.moreComing, "an empty log has no anchor")
 }
 
 check("1697: page tokens — system initial pages decode to offset 0, minted tokens resume, garbage restarts") {

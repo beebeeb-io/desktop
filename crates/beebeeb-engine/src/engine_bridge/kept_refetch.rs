@@ -81,6 +81,21 @@ const FINDER_ASKS_PER_STEP: usize = 64;
 /// macOS: the system refusing this many in a row (Beebeeb is not in Finder, the extension is off) ends the step.
 const FINDER_REFUSALS: usize = 8;
 
+/// macOS: what asking the system for the folders above a file came to ([`EngineBridge::list_the_way_to`]).
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct WayInFinder {
+    /// How many folders hold the file.
+    depth: usize,
+    /// The system took the request for a folder it was not asked for before in this step.
+    listed: bool,
+    /// It took every one.
+    whole: bool,
+    /// A folder it refused was named to it.
+    named: bool,
+}
+
 /// macOS: a press changed what is kept and the step has not taken it up yet.
 static PRESSED: AtomicBool = AtomicBool::new(false);
 
@@ -174,6 +189,18 @@ impl KeptRefetch {
         let entry = backoff.entry(file_id.to_string()).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = round + 1 + skip(entry.0);
+    }
+
+    /// A file `depth` folders down that Finder learns of one folder per step: its first `depth` tries follow each other.
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn soon(&self, file_id: &str, depth: usize) {
+        let round = self.round.load(Ordering::SeqCst);
+        if let Some((failures, next)) = self.lock_backoff().get_mut(file_id)
+            && *failures as usize <= depth
+        {
+            *next = round + 1;
+        }
     }
 
     fn lock_backoff(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, u64)>> {
@@ -284,21 +311,34 @@ impl EngineBridge {
         }
         let (mut taken, mut refused, mut in_a_row) = (0usize, 0usize, 0usize);
         let mut unknown = false;
+        let mut folders = HashMap::new();
         for id in &ask {
             if !go_on() || in_a_row == FINDER_REFUSALS {
                 break;
             }
             // Not done until its bytes are here: asked again at a later step.
             state.failed(id);
-            if finder::request_download(id) {
+            let first = !waits.contains_key(id);
+            let mut took = finder::request_download(id);
+            if !took {
+                // Finder may not know the item yet: it knows only what is in a folder it has listed.
+                let way = self.list_the_way_to(id, first, &mut folders, go_on)?;
+                unknown |= way.named;
+                took = way.whole && finder::request_download(id);
+                if way.listed {
+                    // The system answers, and lists a folder in its own time: the next level follows at the next step.
+                    in_a_row = 0;
+                    state.soon(id, way.depth);
+                }
+            }
+            if took {
                 (taken, in_a_row) = (taken + 1, 0);
                 continue;
             }
             (refused, in_a_row) = (refused + 1, in_a_row + 1);
-            // Finder may not know the item yet (its folder was never opened): it is named to it once more.
-            if !waits.contains_key(id) {
+            if first {
                 self.db
-                    .record_file_change(id, crate::state_db::FpChangeKind::Modified, None)?;
+                    .record_file_change(id, crate::state_db::FpChangeKind::Kept, None)?;
                 unknown = true;
             }
         }
@@ -309,6 +349,51 @@ impl EngineBridge {
             tracing::info!(taken, refused, "kept files: the system was asked for their downloads");
         }
         Ok(taken)
+    }
+
+    /// macOS: asks the system to list the folders that hold the file `id`, from the top down (the system's request for a
+    /// folder brings in one level of it, and no bytes). It stops at the first folder the system refuses, which is named
+    /// to Finder when `name`. `asked`: this step's folders and their answers, so each is asked once.
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn list_the_way_to(
+        &self,
+        id: &str,
+        name: bool,
+        asked: &mut HashMap<String, bool>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<WayInFinder, EngineError> {
+        let parent_of = |id: &str| self.db.get_file(id).map(|row| row.and_then(|row| row.parent_id));
+        let mut folders: Vec<String> = Vec::new();
+        let mut at = parent_of(id)?;
+        // A folder met twice is a loop: it ends there.
+        while let Some(folder) = at.filter(|folder| !folders.contains(folder)) {
+            at = parent_of(&folder)?;
+            folders.push(folder);
+        }
+        let mut way = WayInFinder {
+            depth: folders.len(),
+            ..Default::default()
+        };
+        for folder in folders.into_iter().rev() {
+            if !go_on() {
+                return Ok(way);
+            }
+            let known = asked.get(&folder).copied();
+            let took = known.unwrap_or_else(|| crate::file_provider_port::request_download(&folder));
+            way.listed |= took && known.is_none();
+            if !took && name && known.is_none() {
+                self.db
+                    .record_file_change(&folder, crate::state_db::FpChangeKind::Kept, None)?;
+                way.named = true;
+            }
+            asked.insert(folder, took);
+            if !took {
+                return Ok(way);
+            }
+        }
+        way.whole = way.depth > 0;
+        Ok(way)
     }
 
     /// Linux: queue a fetch (`HydrateFile`, reason [`KEPT_REASON`]) for each kept file the plan names whose place holds
@@ -685,6 +770,85 @@ mod tests {
             assert!(port.requested().is_empty(), "paused");
             assert_eq!(bridge.ask_finder_for_kept(&state, true, &|| true).unwrap(), 2);
             assert_eq!(port.requested(), ["cloud", "gone"]);
+        });
+    }
+
+    /// macOS: a file deep in folders nobody opened: the system refuses an item it does not know, so the folders above it
+    /// are listed from the top down, one more each step, and then the file is taken.
+    #[test]
+    fn on_a_mac_the_folders_above_a_refused_file_are_listed_from_the_top_down() {
+        use crate::file_provider_port::*;
+        /// Knows the top level and what is in a folder it was asked for, from the next step on.
+        #[derive(Default)]
+        struct Unopened {
+            known: Mutex<Vec<String>>,
+            listed: Mutex<Vec<String>>,
+            asked: Mutex<Vec<String>>,
+        }
+        impl FileProviderPort for Unopened {
+            fn signal_working_set(
+                &self,
+            ) -> Result<WorkingSetSignalOutcome, crate::finder_setup::error::FpError> {
+                Ok(WorkingSetSignalOutcome::Delivered)
+            }
+            fn request_download(&self, item_id: &str) -> bool {
+                self.asked.lock().unwrap().push(item_id.into());
+                let known = self.known.lock().unwrap().iter().any(|id| id == item_id);
+                if known {
+                    self.listed.lock().unwrap().push(item_id.into());
+                }
+                known
+            }
+        }
+        let (_dir, bridge) = bridge();
+        for (id, path, parent, kind) in [
+            ("top", "Top", None, ItemKind::Folder),
+            ("sub", "Top/Sub", Some("top"), ItemKind::Folder),
+            ("f", "Top/Sub/f.txt", Some("sub"), ItemKind::File),
+        ] {
+            let entry = FileEntry {
+                file_id: id.into(),
+                path: path.into(),
+                status: FileStatus::CloudOnly,
+                size_bytes: 10,
+                modified_at: 1,
+                content_hash: None,
+                remote_updated_at: 1,
+                parent_id: parent.map(str::to_string),
+                item_kind: kind,
+            };
+            bridge
+                .db
+                .upsert_file_with_contract(&entry, |contract| {
+                    contract.item_kind = entry.item_kind.clone();
+                    contract.parent_id = entry.parent_id.clone();
+                })
+                .unwrap();
+        }
+        bridge.db.set_recursive_pin("f", true, 1).unwrap();
+        let port = Arc::new(Unopened::default());
+        port.known.lock().unwrap().push("top".into());
+        with_finder_copies(Default::default(), || {
+            with_port(port.clone(), || {
+                let state = KeptRefetch::default();
+                let step = || {
+                    let taken = bridge.ask_finder_for_kept(&state, false, &|| true).unwrap();
+                    // The system lists the folders it took once the step is over.
+                    for folder in port.listed.lock().unwrap().drain(..) {
+                        let child = if folder == "top" { "sub" } else { "f" };
+                        port.known.lock().unwrap().push(child.into());
+                    }
+                    (taken, std::mem::take(&mut *port.asked.lock().unwrap()))
+                };
+                let of = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+                assert_eq!(step(), (0, of(&["f", "top", "sub"])), "refused at the folder it does not know yet");
+                assert_eq!(step(), (0, of(&["f", "top", "sub", "f"])), "the next step, one folder further");
+                let mut steps = 0;
+                while step().0 == 0 {
+                    steps += 1;
+                    assert!(steps < 4, "the file is taken");
+                }
+            });
         });
     }
 

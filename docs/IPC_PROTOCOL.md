@@ -1001,7 +1001,7 @@ process death and daemon restarts.
 
 Returns `FileProviderChanges { changes: [...], next_anchor: string|null }`.
 Each change row: `{ file_id, kind, old_parent_id, new_parent_id, item? }` —
-`kind` is `created | modified | deleted | reparented`; `item` is the FULL
+`kind` is `created | modified | deleted | reparented | kept`; `item` is the FULL
 `FileProviderItemPayload` for live rows (the replica can call `didUpdateItems`
 without a second round-trip), absent for deletions and for rows that vanished
 since the change was recorded. Paged: at most `limit` (clamped 1..100,
@@ -1010,6 +1010,14 @@ while more remain and as the up-to-date marker when the batch completed the
 window. The anchor is the change-log rowid in decimal ASCII — strictly
 ascending, ≤ 500 bytes for any realistic history (Apple caps anchors and page
 tokens at 500 bytes).
+
+`kept`: whether the item is kept on this Mac changed, on or off (or it is a
+folder the system must know for a kept file in it). The extension reports it in
+the working set whatever folder it is in; every other change of an item that is
+not kept passes the materialized-set filter.
+
+The extension reports one page per `enumerateChanges` call, with that page's
+anchor and `moreComing: true` until the log is at its end.
 
 Parents in a change row (fix-all 2, item 12): `new_parent_id` is the folder the
 item is in when the change was logged (`null`: the top level; for a `deleted`

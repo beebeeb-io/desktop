@@ -99,16 +99,16 @@ impl StateDb {
         rows.collect()
     }
 
-    /// The paths of the kept files below the folder at `path` that the engine holds no copy of.
-    pub(crate) fn kept_files_missing_below(&self, path: &str) -> Result<Vec<String>> {
+    /// On a Mac: the kept files below the folder at `path`: the id, the path, and whether the engine records a copy.
+    pub(crate) fn kept_files_below(&self, path: &str) -> Result<Vec<(String, String, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // '0' is the character after '/': the range is everything below the folder, read through the path index.
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT path FROM files
+            "SELECT file_id, path, status NOT IN ('cloud_only', 'downloading', 'error') FROM files
              WHERE path > ?1 || '/' AND path < ?1 || '0' AND {KEPT_SQL} AND item_kind = 'file'
-               AND status IN ('cloud_only', 'downloading', 'error')"
+               AND namespace != 'shared_with_me'"
         ))?;
-        let rows = stmt.query_map(params![path], |row| row.get(0))?;
+        let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
     }
 
@@ -271,13 +271,14 @@ mod tests {
         db.set_file_contract_state(&contract).unwrap();
     }
 
-    /// The ids in the change log after `since`, in order.
+    /// The ids in the change log after `since`, in order. Each is a change of what is kept.
     fn logged(db: &StateDb, since: i64) -> Vec<String> {
         let page = db
             .list_file_changes_paged(Some(since.to_string().as_bytes()), 100_000)
             .unwrap()
             .unwrap();
-        page.0.into_iter().map(|change| change.file_id).collect()
+        let ids = page.0.into_iter().filter(|change| change.kind == FpChangeKind::Kept);
+        ids.map(|change| change.file_id).collect()
     }
 
     /// On a Mac a keep writes one change row for each item whose keep really changed, and none for the others; another

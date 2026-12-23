@@ -52,6 +52,19 @@ impl FileProviderPort for FileProviderBridgePort {
         }
     }
 
+    /// The answer the files' own rows get (`finder_state`), so a folder never says more than they do.
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        #[cfg(test)]
+        {
+            let _ = item_ids;
+            None
+        }
+        #[cfg(not(test))]
+        {
+            Some(crate::engine_host::macos_downloaded::finder_state::all_here(item_ids))
+        }
+    }
+
     fn request_download(&self, item_id: &str) -> bool {
         #[cfg(test)]
         {
