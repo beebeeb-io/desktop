@@ -1146,11 +1146,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 /// Every `Intent::Open` target the panes can raise, and the file that takes it (`shell::settings_open`).
 #[allow(dead_code)] // the shell lane reads it
-pub const OPEN_TARGETS: [&str; 12] = [
+pub const OPEN_TARGETS: [&str; 13] = [
     "finder-show-app",
     "finder-open",
     "kept-folder-show",
     "kept-folder-dismiss",
+    "unsent-folder-show",
     "login-items-and-extensions",
     "log-folder",
     "open-source-licences",

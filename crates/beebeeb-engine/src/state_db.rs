@@ -631,6 +631,7 @@ pub mod fp_listing;
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
+mod kept_marks;
 mod landing;
 mod missing_files;
 pub use missing_files::LocalFile;

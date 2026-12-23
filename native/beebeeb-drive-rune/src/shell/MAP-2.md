@@ -19,7 +19,7 @@ Modules 42–79, sorted by path.
 | `secret_save.rs` | Saving a secret (the master key words, the backup codes) to a file the person chose: the platform's save panel names the place, the text is | — |
 | `session_gate.rs` | The session gate: the ONE answer to "may the window read or act on the account's files now?". | — |
 | `settings_open.rs` | Settings' `Intent::Open(target)`: the page or place it names, routed to the file that owns it. | — |
-| `settings_open_finder.rs` | Settings' Open targets of Beebeeb in Finder (macOS, dm-18): `finder-show-app`, `finder-open`, `kept-folder-show`, `kept-folder-dismiss` and | — |
+| `settings_open_finder.rs` | Settings' Open targets of Beebeeb in Finder (macOS, dm-18): `finder-show-app`, `finder-open`, `kept-folder-show`, `kept-folder-dismiss`, `unsent-folder-show` and | — |
 | `settings_open_pages.rs` | Settings' Open targets privacy and export-my-data: each is a web page (the data export runs in the web app). | — |
 | `settings_open_pages_tests.rs` | Tests that Settings' Privacy and Export my data each ask the shell for their web page, and that no other target is taken. | — |
 | `settings_open_places.rs` | Settings' Open targets file-explorer, support-bundle and choose-photo. | — |

@@ -173,7 +173,8 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
 const KEPT_NOTICE: u64 = u64::MAX;
 
 /// M11: what `word` adds to the modal: the card that says what was kept (whatever the view says: the start that
-/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept.
+/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept. On a Mac also, when
+/// the question about another account's changes opens again, that they could not be kept.
 pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWord>) -> Option<SyncOff> {
     match word {
         Some(LostFolderWord::Kept(kept)) => Some(SyncOff {
@@ -182,6 +183,7 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 files: kept.files,
                 others: kept.others,
                 sealed: kept.sealed,
+                damaged: kept.damaged,
                 of_another_account: kept.of_another_account,
             },
             // The dated folder is in a folder whose name a person can look for.
@@ -195,6 +197,10 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
         Some(LostFolderWord::NotKept) => refusal.map(|off| match off.kind {
             Refused::FolderMissing => SyncOff {
                 kind: Refused::LostFolderNotKept,
+                ..off
+            },
+            Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
+                kind: Refused::OtherAccountsChangesNotKept,
                 ..off
             },
             _ => off,

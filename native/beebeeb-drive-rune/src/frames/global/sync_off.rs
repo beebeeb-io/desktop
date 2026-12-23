@@ -49,17 +49,20 @@ pub enum Refused {
     UnsentFileOfAnotherAccount,
     /// dc-RC-b: the previous account left files of its own in the sync folder (no synced copies).
     LeftoverFilesOfAnotherAccount,
+    /// macOS: the previous account's unsent changes could not be copied when the person asked for it.
+    OtherAccountsChangesNotKept,
     /// S14: a new install found files in the sync folder.
     FilesFoundInFolder,
     /// M11: the folder is gone and its unsent changes could not be copied, so it was not let go of.
     LostFolderNotKept,
     /// M11, no refusal: the lost folder was let go of. The files that were kept (`SyncOff::folder` names the folder
-    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, and whether they are
-    /// not known to be the signed-in account's own.
+    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, the files kept that may be
+    /// damaged, and whether they are not known to be the signed-in account's own.
     LostFolderKept {
         files: usize,
         others: usize,
         sealed: usize,
+        damaged: usize,
         of_another_account: bool,
     },
     /// No refusal (macOS): the Finder location went, and macOS kept files that hadn't been handed over yet
@@ -75,7 +78,7 @@ pub enum Refused {
 
 impl Refused {
     /// Every kind, for the tests (a code where one is carried).
-    pub const ALL: [Refused; 16] = [
+    pub const ALL: [Refused; 17] = [
         Refused::FolderOfAnotherProvider,
         Refused::FolderUnreadable,
         Refused::FolderMissing,
@@ -85,12 +88,14 @@ impl Refused {
         Refused::OtherAccountsData,
         Refused::UnsentFileOfAnotherAccount,
         Refused::LeftoverFilesOfAnotherAccount,
+        Refused::OtherAccountsChangesNotKept,
         Refused::FilesFoundInFolder,
         Refused::LostFolderNotKept,
         Refused::LostFolderKept {
             files: 3,
             others: 2,
             sealed: 1,
+            damaged: 1,
             of_another_account: false,
         },
         Refused::KeptByFinder,
@@ -268,6 +273,18 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
                 .to_string(),
             LEFTOVER_ON_A_MAC,
         ),
+        Refused::OtherAccountsChangesNotKept => (
+            "Another account\u{2019}s changes couldn\u{2019}t be kept".to_string(),
+            format!(
+                "{product} couldn\u{2019}t copy the changes of the account that was signed in before on {HERE}, so it \
+                 didn\u{2019}t sync. Nothing was uploaded or deleted."
+            ),
+            format!(
+                "Make sure {HERE} has free disk space, then keep them aside again. Or sign in to that account again so it \
+                 can send them."
+            ),
+            LEFTOVER_ON_A_MAC,
+        ),
         Refused::LeftoverFilesOfAnotherAccount => (
             "Files from another account are in the sync folder".to_string(),
             format!(
@@ -308,11 +325,16 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             files,
             others,
             sealed,
+            damaged,
             of_another_account: false,
-        } => lost_folder_kept(files, others, sealed, &folder),
-        Refused::LostFolderKept { files, others, sealed, .. } => {
-            another_accounts_lost_folder_kept(files, others, sealed, &folder)
-        }
+        } => lost_folder_kept(files, others, sealed, damaged, &folder),
+        Refused::LostFolderKept {
+            files,
+            others,
+            sealed,
+            damaged,
+            ..
+        } => another_accounts_lost_folder_kept(files, others, sealed, damaged, &folder),
         Refused::KeptByFinder => (
             format!("Files kept on {HERE}"),
             format!(
@@ -382,11 +404,25 @@ fn some(n: usize, one: &str, more: &str) -> Option<String> {
     }
 }
 
+/// The files that may be damaged, and where they are: beside the other ones when there are any.
+fn may_be_damaged(damaged: usize, files: usize, folder: &str) -> Option<String> {
+    let place = match files {
+        0 => format!("a new folder in {folder}"),
+        _ => "the same folder".to_string(),
+    };
+    some(
+        damaged,
+        &format!("1 file may be damaged. It is in {place}, with \u{201c}may be damaged\u{201d} in its name."),
+        &format!("{{n}} files may be damaged. They are in {place}, with \u{201c}may be damaged\u{201d} in their names."),
+    )
+}
+
 /// M11: what became of a lost sync folder's changes: what was kept and where, and what could not be, never a zero.
 fn lost_folder_kept(
     files: usize,
     others: usize,
     sealed: usize,
+    damaged: usize,
     folder: &str,
 ) -> (String, String, String, &'static [Action]) {
     let happened = [
@@ -395,6 +431,7 @@ fn lost_folder_kept(
             &format!("1 file with changes that were never sent is now in a new folder in {folder}."),
             &format!("{{n}} files with changes that were never sent are now in a new folder in {folder}."),
         ),
+        may_be_damaged(damaged, files, folder),
         some(
             sealed,
             &format!("1 document that was never sent is still encrypted and couldn\u{2019}t be opened. It stays on {HERE}."),
@@ -424,7 +461,7 @@ fn lost_folder_kept(
         "Changes that were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         fix.join(" "),
-        if files > 0 { KEPT } else { NO_FIX },
+        if files + damaged > 0 { KEPT } else { NO_FIX },
     )
 }
 
@@ -434,6 +471,7 @@ fn another_accounts_lost_folder_kept(
     files: usize,
     others: usize,
     sealed: usize,
+    damaged: usize,
     folder: &str,
 ) -> (String, String, String, &'static [Action]) {
     let happened = [
@@ -443,6 +481,7 @@ fn another_accounts_lost_folder_kept(
             &format!("1 file is now in a new folder in {folder}."),
             &format!("{{n}} files are now in a new folder in {folder}."),
         ),
+        may_be_damaged(damaged, files, folder),
         some(
             sealed,
             &format!("1 document is still encrypted and couldn\u{2019}t be opened. It stays on {HERE}."),
@@ -458,7 +497,7 @@ fn another_accounts_lost_folder_kept(
         "Another account\u{2019}s changes were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         "Nothing was changed in your account.".to_string(),
-        if files > 0 { KEPT } else { NO_FIX },
+        if files + damaged > 0 { KEPT } else { NO_FIX },
     )
 }
 

@@ -40,7 +40,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
     sentences.dedup();
     assert_eq!(
         (titles.len(), sentences.len()),
-        (16, 16),
+        (17, 17),
         "one title and one sentence per kind"
     );
     for (kind, words) in Refused::ALL.iter().zip(&all) {
@@ -61,6 +61,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             Refused::OtherAccountsData | Refused::IdentityUnknown => &[Action::Close],
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
+            Refused::OtherAccountsChangesNotKept => &[Action::KeepAside, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount if MAC => &[Action::KeepAside, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
             Refused::FilesFoundInFolder => &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close],
@@ -256,6 +257,27 @@ fn a_mac_offers_to_keep_the_other_accounts_unsent_changes_or_to_close() {
     assert!(w.fix.contains("\u{201c}Changes not sent\u{201d}"), "{}", w.fix);
     assert!(w.fix.contains("can\u{2019}t be kept"), "{}", w.fix);
     assert!(!w.fix.contains("next to the sync folder"), "{}", w.fix);
+}
+
+/// What the card says of kept files that may be damaged: where they are and how to tell them, and the folder's button.
+#[test]
+fn files_that_may_be_damaged_are_named_apart() {
+    let kept = |files, damaged| {
+        let kind = Refused::LostFolderKept {
+            files,
+            others: 0,
+            sealed: 0,
+            damaged,
+            of_another_account: true,
+        };
+        words(&off(1, kind), PRODUCT)
+    };
+    let alone = kept(0, 1);
+    assert_eq!(alone.actions, [Action::ShowKept, Action::Close]);
+    assert!(alone.happened.contains("1 file may be damaged. It is in a new folder in"), "{}", alone.happened);
+    let more = kept(2, 3);
+    assert!(more.happened.contains("3 files may be damaged. They are in the same folder"), "{}", more.happened);
+    assert!(!kept(1, 0).happened.contains("damaged"));
 }
 
 /// dc-RC-b, the red test (the Windows test machine, RC1: "no fix in this version", Close only): files the previous account left offer

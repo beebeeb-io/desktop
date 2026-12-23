@@ -342,6 +342,11 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_unsent_folder: Option<String>,
 
+    /// What the keep of an account switch or a lost sync folder kept, until the window told it: also after a restart.
+    /// Saved with `kept_unsent_folder`, in the same write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_unsent_untold: Option<KeptUnsentNote>,
+
     /// Spec 2026-10-10 W13 (task 1887): every folder whose sign-out was interrupted after its keep step, oldest first.
     /// Saved with `kept_unsent_folder` in one durable write before the purge's first deletion; a later keep adds to
     /// it; only a purge that cleared the rows clears it. Absent from the file while empty.
@@ -377,6 +382,19 @@ pub struct DesktopConfig {
     /// for any other writer of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finder_last_failure: Option<crate::finder_setup::error::FailureRecord>,
+}
+
+/// What was kept of changes that were never sent (`app::KeptFromLostFolder`): counts and the folder, no name of a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptUnsentNote {
+    pub files: usize,
+    pub others: usize,
+    pub sealed: usize,
+    pub damaged: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub of_another_account: bool,
 }
 
 /// `#[serde(default = ...)]` needs a function returning the default.
@@ -505,6 +523,7 @@ impl Default for DesktopConfig {
             kept_unsynced_folder: None,
             kept_unsynced_untold: false,
             kept_unsent_folder: None,
+            kept_unsent_untold: None,
             kept_unsent_unfinished: Vec::new(),
             kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,
