@@ -9,8 +9,9 @@
 //! Owns: what is offered, the refresh, the match and its order. Must not: talk to the server or log a name.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, SearchIndex, tokenize, try_tokenize};
 use beebeeb_types::limits::MAX_SEARCH_INPUT_BYTES;
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 use super::digest::BucketDigests;
 use super::{DesktopSearchIndexState, DesktopSearchResponse, DesktopSearchResult, leaf_name};
 use crate::backup_protect::BackupsTree;
+use crate::preview_store::disk_space;
 use crate::state_db::StateDb;
 use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted};
 
@@ -27,6 +29,13 @@ const PAGE: usize = 1_000;
 
 /// How long a refresh leaves the database alone between two pages.
 const BETWEEN_PAGES: Duration = Duration::from_millis(20);
+
+/// The index is only built with this much free on the disk of `state.db`: the list of a large library takes tens of MB,
+/// twice over while the log holds it, and the engine's own writes need what is left.
+const ROOM_TO_BUILD: u64 = 200 * 1024 * 1024;
+
+/// How long every row is left alone after a read of them all that failed: it would start again from the first row.
+const AFTER_A_FAILED_WALK: Duration = Duration::from_secs(10 * 60);
 
 /// The characters core splits a name at. Only trusted for a name whose tokens were seen to be this split
 /// ([`stored_tokens`]).
@@ -116,10 +125,12 @@ fn format_mark() -> Vec<u8> {
 ///
 /// `stop` is asked while it waits and between pages. Once it says yes the refresh ends in an error ([`Stopped`]), so
 /// that no bucket numbers are made from a half index; a later one does what was left.
+///
+/// Every row is not read on a disk that is nearly full, nor soon after that failed ([`PutOff`], an error too).
 pub(super) fn refresh(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
     let turn = refresh_turn(db);
-    let _one = wait_for_turn(&turn, stop)?;
-    refresh_in_turn(db, stop)
+    let mut one = wait_for_turn(&turn, stop)?;
+    refresh_in_turn(db, &mut one, stop)
 }
 
 /// A refresh that was told to stop.
@@ -134,12 +145,55 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// Why every row is not read now, though the index needs it.
+#[derive(Debug)]
+pub(super) enum PutOff {
+    /// Less than [`ROOM_TO_BUILD`] is free.
+    NoRoom,
+    /// The last time failed less than [`AFTER_A_FAILED_WALK`] ago.
+    JustFailed,
+}
+
+impl std::fmt::Display for PutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoRoom => "too little free disk space to build the search index",
+            Self::JustFailed => "the search index could not be built a moment ago",
+        })
+    }
+}
+
+impl std::error::Error for PutOff {}
+
+/// Whether the index may be built with `free` bytes on the disk (`None`: the system does not say).
+pub(super) fn room_to_build(free: Option<u64>) -> Result<(), PutOff> {
+    if free.is_some_and(|free| free < ROOM_TO_BUILD) {
+        Err(PutOff::NoRoom)
+    } else {
+        Ok(())
+    }
+}
+
+/// What the turn to refresh a database holds: when a read of every row last failed.
+pub(super) type LastFailure = Option<Instant>;
+
+fn not_just_failed(failed: LastFailure) -> Result<(), PutOff> {
+    if failed.is_some_and(|at| at.elapsed() < AFTER_A_FAILED_WALK) {
+        Err(PutOff::JustFailed)
+    } else {
+        Ok(())
+    }
+}
+
 fn go_on(stop: &dyn Fn() -> bool) -> Result<(), Stopped> {
     if stop() { Err(Stopped) } else { Ok(()) }
 }
 
 /// The turn, waited for without blocking in the lock, so that a waiting refresh can be stopped too.
-fn wait_for_turn<'a>(turn: &'a Mutex<()>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, ()>, Stopped> {
+fn wait_for_turn<'a>(
+    turn: &'a Mutex<LastFailure>,
+    stop: &dyn Fn() -> bool,
+) -> Result<MutexGuard<'a, LastFailure>, Stopped> {
     loop {
         go_on(stop)?;
         match turn.try_lock() {
@@ -151,10 +205,17 @@ fn wait_for_turn<'a>(turn: &'a Mutex<()>, stop: &dyn Fn() -> bool) -> Result<Mut
 }
 
 /// The lock a refresh of this database holds, by the database's file.
-fn refresh_turn(db: &StateDb) -> Arc<Mutex<()>> {
-    static TURNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+pub(super) fn refresh_turn(db: &StateDb) -> Arc<Mutex<LastFailure>> {
+    static TURNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<LastFailure>>>>> = LazyLock::new(Mutex::default);
     let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
     turns.entry(db.database_file()).or_default().clone()
+}
+
+/// The free bytes of the disk `state.db` is on.
+fn free_beside(db: &StateDb) -> Option<u64> {
+    let file = db.database_file();
+    let (_, free) = disk_space(Path::new(&file).parent()?)?;
+    Some(free)
 }
 
 /// Between two pages that are each a write transaction: the other connections to the database take the write lock
@@ -164,11 +225,30 @@ fn between_pages(db: &StateDb) {
     std::thread::sleep(BETWEEN_PAGES);
 }
 
-fn refresh_in_turn(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
+fn refresh_in_turn(db: &StateDb, failed: &mut LastFailure, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
+    let mut walked = false;
+    let done = bring_up_to_date(db, *failed, &mut walked, stop);
+    match &done {
+        Ok(_) => *failed = None,
+        Err(error) if walked && !is_database_busy(error) && !error.is::<Stopped>() => *failed = Some(Instant::now()),
+        Err(_) => {}
+    }
+    done
+}
+
+/// `walked` is set once a read of every row began.
+fn bring_up_to_date(
+    db: &StateDb,
+    failed: LastFailure,
+    walked: &mut bool,
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<usize> {
     go_on(stop)?;
     let format = format_mark();
     let rebuild = db.search_format()?.as_deref() != Some(format.as_slice());
     if rebuild {
+        not_just_failed(failed)?;
+        room_to_build(free_beside(db))?;
         db.forget_search_buckets()?;
     }
     let buckets = bucketing();
@@ -177,6 +257,8 @@ fn refresh_in_turn(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usiz
     loop {
         let due = db.search_changes(PAGE)?;
         if walk || due.every_row {
+            not_just_failed(failed)?;
+            *walked = true;
             let last = db.last_search_change()?;
             // Read after the changes: a root that moves from here on leaves a change of its own.
             let backups = BackupsTree::read(db);
@@ -452,7 +534,7 @@ pub fn refresh_search_index(db: &StateDb) -> anyhow::Result<()> {
 /// whole index it waits its turn, and then reads what changed. `false` too when `stop` ended it (see [`refresh`]).
 pub(crate) fn refresh_search_index_unless_busy(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<bool> {
     let turn = refresh_turn(db);
-    let _one = match turn.try_lock() {
+    let mut one = match turn.try_lock() {
         Ok(one) => one,
         Err(TryLockError::Poisoned(one)) => one.into_inner(),
         Err(TryLockError::WouldBlock) if !search_index_built(db) => return Ok(false),
@@ -461,7 +543,7 @@ pub(crate) fn refresh_search_index_unless_busy(db: &StateDb, stop: &dyn Fn() -> 
             Err(Stopped) => return Ok(false),
         },
     };
-    match refresh_in_turn(db, stop) {
+    match refresh_in_turn(db, &mut one, stop) {
         Ok(_) => Ok(true),
         Err(error) if is_database_busy(&error) || error.is::<Stopped>() => Ok(false),
         Err(error) => Err(error),

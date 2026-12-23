@@ -9,7 +9,7 @@ use super::names;
 use super::push_tests::{apply, open_db, records, reference_names};
 use super::*;
 use crate::owner_keys::OwnedKeyRecord;
-use crate::state_db::{FileStatus, ItemKind, Namespace, OperationKind, PendingOperation, StateDb};
+use crate::state_db::{FileEntry, FileStatus, ItemKind, Namespace, OperationKind, PendingOperation, StateDb};
 
 fn library() -> Vec<(String, String)> {
     let mut names = reference_names(600);
@@ -410,4 +410,74 @@ fn a_bucket_is_read_without_the_names_of_the_files_that_only_share_a_word() {
         one.query("annual").len() > home.len(),
         "the word itself, of every file that has it"
     );
+}
+
+/// The index is not started on a disk that is nearly full; a system that does not say how full it is stops nothing.
+#[test]
+fn the_index_is_only_built_with_room_on_the_disk() {
+    assert!(names::room_to_build(None).is_ok());
+    assert!(names::room_to_build(Some(1 << 30)).is_ok());
+    assert!(matches!(
+        names::room_to_build(Some(25 << 20)),
+        Err(names::PutOff::NoRoom)
+    ));
+}
+
+/// Files with these names, no refresh of the index.
+fn add(db: &StateDb, names: &[(String, String)]) {
+    for (id, name) in names {
+        db.upsert_file(&FileEntry {
+            file_id: id.clone(),
+            path: name.clone(),
+            status: FileStatus::Local,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        })
+        .unwrap();
+    }
+}
+
+/// A build that failed is not begun again at once, by the engine or by a window; later it is.
+#[test]
+fn a_build_that_failed_waits_before_the_next() {
+    let (dir, db) = open_db();
+    let names = reference_names(50);
+    add(&db, &names);
+    let other = Connection::open(dir.path().join("state.db")).unwrap();
+    other
+        .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON search_names BEGIN SELECT RAISE(ABORT, 'full'); END;")
+        .unwrap();
+    let put_off = |error: anyhow::Error| error.is::<names::PutOff>();
+    let mut index = IncrementalLocalIndex::new();
+    assert!(!put_off(index.refresh(&db).unwrap_err()), "the failure itself");
+    other.execute_batch("DROP TRIGGER refuse;").unwrap();
+    assert!(put_off(index.refresh(&db).unwrap_err()));
+    assert!(put_off(
+        names::refresh_search_index_unless_busy(&db, &|| false).unwrap_err()
+    ));
+    assert!(!search_index_built(&db));
+
+    // As if the wait is over.
+    *names::refresh_turn(&db).lock().unwrap() = None;
+    assert_eq!(index.refresh(&db).unwrap(), names.len());
+    assert!(search_index_built(&db));
+}
+
+/// A build that was told to stop goes on at the next refresh.
+#[test]
+fn a_build_that_was_stopped_does_not_wait() {
+    let (_dir, db) = open_db();
+    add(&db, &reference_names(50));
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    };
+    assert!(names::refresh(&db, &stop).is_err());
+    assert!(!search_index_built(&db), "stopped in the walk");
+    assert_eq!(names::refresh(&db, &|| false).unwrap(), 50);
 }
