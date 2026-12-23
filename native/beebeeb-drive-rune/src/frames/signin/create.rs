@@ -236,6 +236,10 @@ impl Ui {
         self.drop_waits();
         self.problem = None;
         self.deleted = false;
+        // An earlier account's address is not the new account's. One typed since goes along.
+        if self.email.text.trim() == self.remembered {
+            self.email.clear();
+        }
         // A password typed into the sign-in form is not the new account's.
         self.password.clear();
         self.confirm.clear();
@@ -277,6 +281,10 @@ impl Ui {
                 let from_sign_in = self.create.from_sign_in;
                 self.leave_create();
                 (self.screen, self.focus) = if from_sign_in {
+                    // What was typed for sign-up goes along; with nothing typed the form has its address again.
+                    if self.email.text.trim().is_empty() {
+                        self.email.replace_text(self.remembered.as_str());
+                    }
                     (Screen::SignIn, Some(EMAIL_KEY))
                 } else {
                     // Back to Welcome: the address typed for sign-up is not kept.

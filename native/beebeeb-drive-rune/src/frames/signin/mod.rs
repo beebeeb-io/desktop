@@ -167,6 +167,9 @@ pub struct Ui {
     pub screen: Screen,
     shared: Option<SharedSession>,
     pub email: TextEdit,
+    /// The address an earlier session, or an earlier showing of the window, left in `email`. Sign in keeps it;
+    /// sign-up never starts with it. Only what was typed since goes along ([`create`]).
+    remembered: String,
     pub password: TextEdit,
     /// The password round trips and the vault unlock are running (DW-A18).
     pub busy: bool,
@@ -239,6 +242,7 @@ impl Ui {
             source,
             shared,
             email: TextEdit::new(""),
+            remembered: String::new(),
             // The one place the password field is made. Scenes and tests fill THIS field.
             password: TextEdit::new("").secure(),
             busy: false,
@@ -514,6 +518,9 @@ impl Ui {
         if before == Some(gate) {
             return false;
         }
+        if gate != GateState::SignedOut {
+            self.remember_email();
+        }
         if matches!(self.screen, Screen::Create(_)) {
             let over = gate == GateState::SignedOut && self.screen == Screen::Create(create::Step::Ready);
             if over {
@@ -554,6 +561,11 @@ impl Ui {
                 changed
             }
         }
+    }
+
+    /// The address in the form is a session's, or an earlier showing's: from now on sign-up does not start with it.
+    fn remember_email(&mut self) {
+        self.remembered = self.email.text.trim().to_string();
     }
 
     /// Every wait and every typed secret of the steps is forgotten, WITHOUT telling the engine to discard
@@ -706,6 +718,8 @@ impl Ui {
                 self.reconnecting = false;
                 match status {
                     DeviceStatus::Approved { by } => {
+                        // The other device signed this one in: a password typed in the form before is not needed.
+                        self.password.clear();
                         self.screen = Screen::Approved { by };
                         // "Focus moves to the heading" (DW-A08).
                         self.focus = Some(TITLE_KEY);
