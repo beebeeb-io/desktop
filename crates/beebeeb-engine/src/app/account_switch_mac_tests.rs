@@ -318,6 +318,49 @@ fn going_on_without_an_unreadable_copy_keeps_the_rest() {
     });
 }
 
+/// Another copy turns unreadable between two answers: only that one is asked about, and the next answer is about both.
+#[test]
+fn an_answer_about_an_unreadable_copy_is_not_asked_again() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), || {
+        let pc = Pc::new();
+        a_signed_out(&pc);
+        let staged = an_unsent_edit(&pc, b"typed by A");
+        let other_file = staged.with_extension("new");
+        std::fs::write(&other_file, b"a new file of A").unwrap();
+        row(&pc.db(), IDS[2], "New of A.txt", false, 0);
+        pc.db()
+            .enqueue_operation(&PendingOperation {
+                payload_path: Some(other_file.to_string_lossy().into_owned()),
+                ..queued("op-mac-new", OperationKind::UploadFile, IDS[2], None)
+            })
+            .unwrap();
+        let port = MacPort::new(false);
+        let named = || match pc.engine.lost_folder_word() {
+            Some(LostFolderWord::Unreadable(files)) => files.names,
+            word => panic!("{word:?}"),
+        };
+
+        unreadable(&staged);
+        assert_eq!(pc.engine.keep_aside_and_switch_with(pc.root(), &port), Err(DiscardRefused::KeepFailed));
+        assert_eq!(named(), ["Notes of A.txt"]);
+
+        unreadable(&other_file);
+        assert_eq!(pc.engine.keep_the_rest_and_switch_with(pc.root(), &port), Err(DiscardRefused::KeepFailed));
+        assert_eq!(named(), ["New of A.txt"], "only the one that is new");
+        assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+
+        let done = pc.engine.keep_the_rest_and_switch_with(pc.root(), &port).unwrap();
+
+        assert_eq!(done.start, STARTED);
+        let Some(LostFolderWord::Kept(kept)) = pc.engine.lost_folder_word() else { panic!("it is told") };
+        assert_eq!((kept.files, kept.damaged, kept.others), (0, 0, 2));
+        assert_eq!(pc.db().owner().unwrap(), Some(other()));
+        std::fs::remove_dir(&staged).unwrap();
+        std::fs::remove_dir(&other_file).unwrap();
+    });
+}
+
 /// A copy no program may read, but the disk can still name: it is in the kept folder with the same bytes.
 #[cfg(unix)]
 #[test]

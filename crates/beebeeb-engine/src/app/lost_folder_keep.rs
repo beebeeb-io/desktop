@@ -53,9 +53,9 @@ pub enum LostFolderWord {
 /// The waiting files whose staged copies are there and cannot be read.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnreadableFiles {
-    /// Their names, for the person's own screen only.
+    /// The names of the ones the person was not asked about before, for the person's own screen only.
     pub names: Vec<String>,
-    /// The staged copies: an answer is about these and no others.
+    /// The staged copies, with the ones of earlier questions: an answer is about these and no others.
     copies: Vec<PathBuf>,
 }
 
@@ -242,7 +242,9 @@ impl<C: CredentialStores> Engine<C> {
             keeping.unreadable.names.is_empty().then_some(()).ok_or("a staged copy could not be read")
         });
         let Err(why) = kept else { return Ok(keeping) };
-        let unreadable = std::mem::take(&mut keeping.unreadable);
+        let mut unreadable = std::mem::take(&mut keeping.unreadable);
+        // What was answered before stays answered: the next answer is about all of them.
+        unreadable.copies.extend_from_slice(without);
         keeping.undo();
         Err(NothingKept { why, unreadable })
     }
