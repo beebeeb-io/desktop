@@ -579,6 +579,17 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // The owner of a shared item keeps it: the delete is dropped, and the item is here again.
+                Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
+                    if !self.db.drop_refused_trash(&op, &claimed.claim_id)? {
+                        log_queue_state_moved(&op.op_id, "shared_trash");
+                        continue;
+                    }
+                    #[cfg(target_os = "windows")]
+                    crate::backup_protect::restore_placeholders_soon(self.db.clone(), sync_root);
+                    tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                }
                 // A stale base never becomes valid again: the server's version only grows
                 // (spec §8.4). A File Provider write parks at once, and so does every other
                 // upload sent with a base (a sync-folder edit, task 1640), its bytes kept; an

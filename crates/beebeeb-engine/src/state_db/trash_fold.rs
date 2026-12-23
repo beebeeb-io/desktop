@@ -364,6 +364,32 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The server refused the trash `op`, sent under `claim_id`, for good: it leaves the queue, and the item is live again,
+    /// only online, with what went to the Trash with it. What was in the Trash before, or has a trash of its own in the
+    /// queue, stays there. `false`: the queue moved on, nothing is written.
+    pub fn drop_refused_trash(&self, op: &PendingOperation, claim_id: &str) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(CASE WHEN json_valid(metadata_json)
+                                      THEN json_extract(metadata_json, '$.trashed_before') END, '[]')
+                   FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2 AND kind = 'trash_file'",
+                params![op.op_id, claim_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (Some(before), Some(file_id)) = (before, op.file_id.as_deref()) else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+        for row in rows_of_trash_conn(&tx, file_id, &before)? {
+            take_back_conn(&tx, &row, false, false)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
     /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
     /// only online. So does one of `share` itself, which an older version queued. Found by `parent_id`, so with the new
