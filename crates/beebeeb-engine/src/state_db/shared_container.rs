@@ -52,8 +52,13 @@ fn move_rows(conn: &Connection) -> Result<()> {
         let name = path.trim_matches('/').to_string();
         // Its entry is somewhere else still: that one goes to the new place, with what is in it.
         let elsewhere = place_conn(conn, &id)?.is_some();
-        move_row_with_entry_conn(conn, &id, &path, &crate::shared_container::beside(&name), None)?;
-        if !is_folder || trashing || elsewhere {
+        move_row_with_entry_conn(conn, &id, &path, &crate::shared_container::beside(&name, &id), None)?;
+        if !is_folder || elsewhere {
+            continue;
+        }
+        if trashing {
+            // The folder on disk can have its identity all the same, and it can be restored.
+            left.push(id);
             continue;
         }
         // The folder on disk is the container from now on. The item gets a new one, and what is in it follows one by one.
@@ -87,10 +92,11 @@ fn move_rows(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether the folder `id` was only made here: its create still waits and was never tried, and nothing is in it.
+/// Whether the folder `id` was only made here: its create still waits, and nothing is in it. One that was tried may
+/// have reached the account: the next list gives it back, as an own folder.
 fn never_sent_and_empty(conn: &Connection, id: &str) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'create_folder' AND attempts = 0)
+        "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'create_folder')
             AND NOT EXISTS(SELECT 1 FROM operation_queue
                            WHERE (file_id = ?1 AND kind != 'create_folder') OR parent_id = ?1)
             AND NOT EXISTS(SELECT 1 FROM files WHERE parent_id = ?1)",

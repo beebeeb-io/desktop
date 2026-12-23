@@ -380,6 +380,15 @@ impl StateDb {
         is_new_in_share_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
     }
 
+    /// Whether `file_id` is a new item whose create is still in the queue, in any state. A waiting edit is none.
+    pub(crate) fn create_is_queued(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue o WHERE o.file_id = ?1 AND {CREATE_OP_SQL})"
+        ))?
+        .query_row(params![file_id], |row| row.get(0))
+    }
+
     /// [`new_item_follows_its_row_conn`] for an item whose move was queued by an older version.
     pub fn new_item_follows_its_row(&self, file_id: &str, now: i64) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");

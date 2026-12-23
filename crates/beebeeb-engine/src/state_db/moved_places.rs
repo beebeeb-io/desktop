@@ -553,6 +553,32 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute("UPDATE moved_places SET retry_at = 0 WHERE wait = 'missing' AND retry_at != 0", [])
     }
+    /// Whether a live item that the account has in the folder `file_id`, at any depth, has its entry outside that folder
+    /// here: trashed now, the folder would take it along.
+    pub(crate) fn has_an_entry_outside(&self, file_id: &str) -> Result<bool> {
+        if !self.any_moved_place()? {
+            return Ok(false);
+        }
+        let mut folders: HashSet<String> = self.live_folders_inside(file_id)?.into_iter().collect();
+        folders.insert(file_id.to_string());
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(path) = get_file_conn(&conn, file_id)?.map(|row| row.path) else {
+            return Ok(false);
+        };
+        let own = disk_rel_conn(&conn, path.trim_matches('/'), Some(file_id), 0)?.to_lowercase() + "/";
+        let mut lines = conn.prepare_cached(
+            "SELECT m.file_id, TRIM(f.path, '/'), f.parent_id FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
+             WHERE f.status != 'trashing' AND f.parent_id IS NOT NULL",
+        )?;
+        let mut lines = lines.query([])?;
+        while let Some(line) = lines.next()? {
+            let (id, path, parent): (String, String, String) = (line.get(0)?, line.get(1)?, line.get(2)?);
+            if folders.contains(&parent) && !disk_rel_conn(&conn, &path, Some(&id), 0)?.to_lowercase().starts_with(&own) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// The row paths (trimmed) of every item with a line, for a pass over many rows: only a row at or under one of
     /// them needs [`Self::disk_path_of`].
     pub fn moved_row_paths(&self) -> Result<HashSet<String>> {
