@@ -470,11 +470,13 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
 
 /// Whether the folder `identity` names has something in it, by the rows, that may be at another place here: a plain folder,
 /// whose moves nobody reports, or an item whose rename or move is noted and not sent. `false` for a file: its own delete
-/// takes nothing along. A plain folder of an earlier run is known only once this run's first walk has asked it.
+/// takes nothing along. Until this run's first walk ended nobody knows what was moved while the app was closed, nor the
+/// plain folders of an earlier run: every folder may hold one then.
 fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
     let db = bridge.db();
+    let walk_owed = crate::state_db::first_walk_owed();
     let any_plain = !bridge.plain_folders.ids().folder_of.is_empty();
-    if !any_plain && !bridge.any_renamed_here() {
+    if !walk_owed && !any_plain && !bridge.any_renamed_here() {
         return false;
     }
     let row = match item_id_of(db, identity).and_then(|id| db.get_file(&id)) {
@@ -482,7 +484,7 @@ fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
         Ok(_) => return false,
         Err(_) => return true,
     };
-    if bridge.renames_waiting().holds(&row.file_id) {
+    if walk_owed || bridge.renames_waiting().holds(&row.file_id) {
         return true;
     }
     // The rows first: the database is never asked under the lock of the folders.
@@ -937,8 +939,10 @@ impl Folders {
                     || (path.ancestors().any(|above| over.contains(above)) && is_trashed(bridge, &gone.folder.item)))
             });
         }
-        let quiet = self.last_gone.is_none_or(|at| at.elapsed() >= QUIET)
-            || self.gone.values().any(|gone| gone.since.elapsed() >= QUIET_AT_MOST);
+        // Nor before the first walk ended: what it did not find yet may have been moved out of a gone folder.
+        let quiet = !crate::state_db::first_walk_owed()
+            && (self.last_gone.is_none_or(|at| at.elapsed() >= QUIET)
+                || self.gone.values().any(|gone| gone.since.elapsed() >= QUIET_AT_MOST));
         if !quiet {
             return self.hold(bridge);
         }
