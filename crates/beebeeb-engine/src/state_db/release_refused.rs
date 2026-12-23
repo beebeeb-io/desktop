@@ -778,7 +778,7 @@ mod tests {
         let path = dir.path().join("state.db");
         let db = StateDb::open(&path).unwrap();
         db.set_old_stops_released().unwrap();
-        while db.release_refused_shared_changes(10, 1, &|_| false).unwrap().is_some() {}
+        while db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_some() {}
         db.test_execute(PAUSED).unwrap();
         drop(db);
         let db = StateDb::open(&path).unwrap();
@@ -794,8 +794,8 @@ mod tests {
             assert!(!db.old_stops_released().unwrap());
             assert_eq!(stopped(&db), 1);
             db.set_old_stops_released().unwrap();
-            assert!(db.release_refused_shared_changes(10, 1, &|_| false).unwrap().is_some());
-            assert!(db.release_refused_shared_changes(10, 1, &|_| false).unwrap().is_none());
+            assert!(db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_some());
+            assert!(db.release_refused_shared_changes(10, 1, &|_| false, &|_| true).unwrap().is_none());
             assert!(StateDb::open(&path).unwrap().old_stops_released().unwrap(), "and once");
         }
     }
