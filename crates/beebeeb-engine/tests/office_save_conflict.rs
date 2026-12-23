@@ -330,7 +330,8 @@ fn mine_after_a_lock_and_unlock_leaves_nothing_parked() {
             common::wait_until(60, || s.account.item_state(ID).map(|state| state.0) == Some(3)),
             "mine did not land"
         );
-        assert_eq!(ops(&s, ID).len(), 0);
+        // The server has the version before this app has settled its queue.
+        assert!(common::wait_until(20, || ops(&s, ID).is_empty()), "{} left in the queue", ops(&s, ID).len());
         assert_eq!(server_bytes(&s, ID), typed);
     });
 }

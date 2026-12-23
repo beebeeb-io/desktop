@@ -274,6 +274,13 @@ static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown {
     nav: Nav::OFF,
 });
 
+/// The app's name for the system's own menu items (About, Hide, Quit): those take the process's name, which is the
+/// binary's until it is set. Before the first menu is made.
+#[cfg(target_os = "macos")]
+pub fn name_process(name: &str) {
+    objc2_foundation::NSProcessInfo::processInfo().setProcessName(&objc2_foundation::NSString::from_str(name));
+}
+
 /// Installs the menu on the main app (macOS only): Edit and Window from rune, the rest from [`items`]. The steps start
 /// off: the window's first poll turns on what its arrows can do.
 #[cfg(target_os = "macos")]

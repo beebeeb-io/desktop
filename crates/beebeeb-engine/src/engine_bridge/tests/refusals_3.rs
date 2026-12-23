@@ -73,7 +73,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
     ];
     // (file, the call, the function it is in, lines between that function's start and the
     // call, why it queues no content on a Mac)
-    let allowed: [(&str, &str, &str, &[&str], &str); 9] = [
+    let allowed: [(&str, &str, &str, &[&str], &str); 8] = [
         (
             "engine_bridge/finder_create.rs",
             "self.queue_finder_create_from(target, None)",
@@ -94,14 +94,6 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             "pub fn queue_file_provider_create_from(",
             &["if target.kind == FinderWriteItemKind::Folder {"],
             "a folder: a create_folder op",
-        ),
-        (
-            "engine_bridge/finder_edit.rs",
-            "return self.queue_finder_modify_from(target, contents).map(|outcome| FpWrite {",
-            // The body moved here when Office saves joined the path (queue_file_provider_modify_from forwards to it).
-            "fn queue_modify_staging(",
-            &["let Some(contents_path) = target.contents_path.clone() else {"],
-            "no contents: a rename or move op",
         ),
         (
             "engine_bridge/local_layout.rs",
@@ -201,7 +193,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             && !sources.iter().any(|(rel, _)| rel.contains("windows_cf/")),
         "the module filter sees what a Mac compiles"
     );
-    let mut matched = [0usize; 9];
+    let mut matched = [0usize; 8];
     for (rel, mac) in &sources {
         let lines: Vec<&str> = mac.lines().map(str::trim).collect();
         for (i, line) in lines.iter().enumerate() {

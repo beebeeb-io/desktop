@@ -1,5 +1,6 @@
 //! The editor's minimap (ux-21): an 80 px wide picture of the whole file, one pixel row per line (at most
 //! 2,000 rows), drawn at the editor's right edge with the visible part as a box. Pressing it scrolls the editor.
+//! A line is [`ROW_H`] tall, so a short file has a short map; a file too long for that fills the height.
 //! The picture is cached by a hash of the text, so a frame without an edit only hashes and reuses it.
 
 use std::cell::{Cell, RefCell};
@@ -14,6 +15,8 @@ use crate::theme::tokens::Theme;
 pub const WIDTH: u32 = 80;
 /// The most rows the map has; longer files share rows.
 pub const MAX_ROWS: usize = 2_000;
+/// A line's height on the map, in points.
+const ROW_H: f32 = 2.0;
 /// The editor's line height in points, to turn a line into a scroll offset.
 const LINE_H: f32 = 21.0;
 /// The viewport height before the editor has said it, in points.
@@ -39,6 +42,11 @@ pub fn current_scroll() -> f32 {
 /// The rows a file of `lines` lines gets.
 pub fn rows_for(lines: usize) -> usize {
     lines.clamp(1, MAX_ROWS)
+}
+
+/// The map's height in points for a file of `lines` lines in an editor `view` tall.
+pub fn height_for(lines: usize, view: f32) -> f32 {
+    (rows_for(lines) as f32 * ROW_H).min(view.max(ROW_H))
 }
 
 /// The line a press at `y` of a map `h` tall lands on, in a file of `lines` lines.
@@ -123,7 +131,6 @@ fn picture(text: &str, file_name: &str, t: &Theme) -> Pixels {
 pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -> El {
     let text = &edit.text;
     let lines = text.split('\n').count();
-    let rows = rows_for(lines);
     let view = SCROLL.with(|s| s.get()[1]);
     // Where the visible part is, as a share of the map's height.
     let total = lines as f32 * LINE_H;
@@ -133,7 +140,7 @@ pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -
         (0.0, 1.0)
     };
     let pixels = picture(text, file_name, t);
-    let h = rows as f32;
+    let h = height_for(lines, view);
     col()
         .key("editor-minimap")
         .w(WIDTH as f32)
@@ -142,14 +149,14 @@ pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -
         .a11y_hidden()
         .on_drag_any(move |d, tx| {
             if matches!(d.phase, rune::Phase::Down | rune::Phase::Move) {
-                let line = line_at(d.y, d.h, lines);
+                let line = line_at(d.y, h, lines);
                 tx.scroll_to_y(SCROLL_KEY, scroll_for(line));
             }
         })
         .child(
             el().key("minimap-picture")
                 .w_full()
-                .h_full()
+                .h(h)
                 .pixels(&pixels),
         )
         .child(

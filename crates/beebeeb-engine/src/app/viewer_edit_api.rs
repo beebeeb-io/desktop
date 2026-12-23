@@ -641,8 +641,8 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Keep theirs: the window of the opening `opening` shows the other version now and holds nothing of the saves the
-    /// opening queued before. One that still waits is no longer its own to replace: a later save of the opening is
-    /// refused behind it, as behind any other earlier change ([`EditRefused::EarlierChangeNotSent`]).
+    /// opening queued before. One that still waits is no longer its own to replace: it stays for Sync history, and a
+    /// later save of the opening is made on the version now shown.
     pub fn viewer_opening_starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
         let saves = &self.acct.viewer_saves;
         saves.forget_ops(file_id, opening);

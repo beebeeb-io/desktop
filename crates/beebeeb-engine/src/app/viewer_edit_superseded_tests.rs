@@ -241,8 +241,8 @@ fn a_conflict_that_stored_nothing_names_no_save_and_removes_none() {
     assert_eq!(op_ids(&rig), vec![first]);
 }
 
-/// Keep theirs in the same window: a save that still waits is not in the text on screen any more, so the next save
-/// does not replace it.
+/// Keep theirs in the same window: a save that still waits is not in the text on screen any more, so the next save,
+/// made on the version now shown, does not replace it.
 #[test]
 fn a_window_that_starts_over_does_not_replace_the_save_that_waits() {
     let rig = rig();
@@ -252,8 +252,13 @@ fn a_window_that_starts_over_does_not_replace_the_save_that_waits() {
     let end = rig
         .engine
         .save_office_for(rig.session, DOC, &package("typed"), 5, rig.opening);
-    assert!(end.is_err(), "refused behind the earlier change: {end:?}");
-    assert_eq!(op_ids(&rig), vec![first]);
+    assert_eq!(end, Ok(SaveEnd::Queued { base: 5 }));
+    let queued = ops(&rig);
+    assert_eq!(queued.len(), 2, "beside the one that waits, never in its place");
+    assert_eq!(queued[0].op_id, first);
+    assert_eq!(queued[0].last_error.as_deref(), Some("stale_base"), "as it was");
+    assert_eq!(queued[1].base_version, Some(5));
+    assert!(std::path::Path::new(&staged(&rig, &first)).exists());
 }
 
 #[test]
