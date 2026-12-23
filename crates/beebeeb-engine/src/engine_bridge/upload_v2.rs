@@ -343,7 +343,7 @@ impl EngineBridge {
     /// An item with a key record is this account's own, whatever its row says now: it takes no other key than its own.
     async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
         let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
-        let key = match self.shared_item_key(id, &contract).await {
+        let key = match self.shared_item_key_in_pass(id, &contract).await {
             Ok(Some(key)) => key,
             Ok(None) => return Err(item_key_not_here()),
             Err(error) => {

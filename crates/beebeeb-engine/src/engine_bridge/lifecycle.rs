@@ -35,6 +35,7 @@ impl EngineBridge {
             thumbnails_pending: std::sync::Mutex::new(HashSet::new()),
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
+            keys_of_pass: std::sync::Mutex::default(),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             not_placed: std::sync::Mutex::default(),
             newly_held: Default::default(),
@@ -422,6 +423,7 @@ impl EngineBridge {
             crate::windows_cf::upload_finalization::retry(&self.db, sync_root);
         }
         let mut due = DueOperations::new(self.db.list_due_operations(now)?);
+        let _keys_of_pass = self.keep_share_keys();
         // 0.9.4: since when this step lets changes that were never sent past a brake that is on.
         let mut asking_since: Option<std::time::Instant> = None;
 

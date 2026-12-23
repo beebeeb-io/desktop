@@ -33,6 +33,38 @@ const VERSIONS_ASKED_AT_ONCE: usize = 20;
 static VERSION_ASKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// How long the keys of a share are used without asking for them again.
+const KEYS_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// A share with what its items are opened and sealed with.
+pub(super) struct OpenShare {
+    pub(super) mapping: SharedRootMapping,
+    /// A shared folder's key, and the answer that lists the keys of what is in it.
+    pub(super) folder: Option<(Zeroizing<[u8; 32]>, serde_json::Value)>,
+}
+
+/// 0.9.4: the shares the changes of a queue pass asked for, each with when. Every change asked for the share and the keys
+/// of all that is in it again. Kept only while a pass runs. An older answer can do no harm: the name Beebeeb holds is
+/// read for each change and has to open under the key, else the change waits and asks again.
+#[derive(Default)]
+pub(super) struct KeysOfPass {
+    passes: usize,
+    shares: HashMap<String, (Instant, Arc<OpenShare>)>,
+}
+
+/// A queue pass runs ([`KeysOfPass`]). After the last one nothing is kept.
+pub(super) struct KeepsShareKeys<'a>(&'a EngineBridge);
+
+impl Drop for KeepsShareKeys<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.0.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.passes = kept.passes.saturating_sub(1);
+        if kept.passes == 0 {
+            kept.shares.clear();
+        }
+    }
+}
+
 /// The name of an approved incoming folder, as far as this computer's own state holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KnownFolderName {
@@ -106,6 +138,25 @@ pub(super) fn key_of_served_shared_name(
 }
 
 impl EngineBridge {
+    /// The shares asked for from now on are kept until the guard drops ([`KeysOfPass`]).
+    pub(super) fn keep_share_keys(&self) -> KeepsShareKeys<'_> {
+        self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner).passes += 1;
+        KeepsShareKeys(self)
+    }
+
+    /// The share `share_id`, when this pass asked for it a moment ago.
+    pub(super) fn kept_share(&self, share_id: &str) -> Option<Arc<OpenShare>> {
+        let kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.shares.get(share_id).filter(|(at, _)| at.elapsed() < KEYS_KEPT_FOR).map(|(_, share)| share.clone())
+    }
+
+    pub(super) fn keep_share(&self, share_id: &str, share: &Arc<OpenShare>) {
+        let mut kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.passes > 0 {
+            kept.shares.insert(share_id.to_string(), (Instant::now(), share.clone()));
+        }
+    }
+
     /// The key that opens `served`, the name of the file `root`, shared on its own.
     fn key_of_shared_file(&self, root: &SharedRootMapping, served: Option<&str>) -> Option<beebeeb_core::kdf::FileKey> {
         let from_share = root
