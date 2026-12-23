@@ -31,8 +31,8 @@ this workflow, so a native build reaches only clients that passed through the 0.
 
 ## Versioning
 
-The release version is the workflow's `version` input; the release is tagged `desktop-v<version>`. Releases of
-0.9.0 and later come only from this workflow.
+The release version is the workflow's `version` input; the release is tagged `desktop-v<version>`. Windows
+releases of 0.9.0 and later come only from this workflow; the Mac build of the same version joins that release (below).
 
 ## Signing
 
@@ -50,8 +50,9 @@ The release version is the workflow's `version` input; the release is tagged `de
 
 ## macOS and Linux
 
-- **macOS:** no 0.9.0 build yet. The native macOS app's packaging, signing, notarisation and update steps are
-  carried in
+- **macOS:** built on a Mac by `scripts/macos/release-macos-local.sh`, published by
+  [`.github/workflows/release-native-macos.yml`](.github/workflows/release-native-macos.yml) from the same release and
+  with the same notes. The packaging, signing, notarisation and update steps are in
   [`native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md`](native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md).
   The 0.8.x copy of this file (tag `desktop-v0.8.25`) keeps the Tauri-era sections the macOS phase may read: the
   production signing contract, login item and daemon start-up, File Provider domain persistence, and the safe

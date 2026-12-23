@@ -115,7 +115,8 @@ tested in `tests/releaseChannelChecks.test.ts`):
 
   (`MACOS_NOT_IN_RELEASE_LINE` in `scripts/release-channel-checks.mjs`.) The 0.8.x `release.yml`
   workflow detects the binding `[macOS]` items automatically and passes `--no-macos` to the
-  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS).
+  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS, so its
+  notes carry the macOS line also while a `[macOS]` item holds the Mac build back).
   `scripts/test-release-blockers-check.sh` and `scripts/tests/releaseChannelChecks.test.ts`
   cover both branches. In both modes a sentence about updating or automatic delivery must name Windows and
   not macOS (LD-0077); only the macOS line and the not-in-this-release line are exempt.
@@ -454,7 +455,9 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   it from the website must then follow stable. A build with `starts_on=alpha` keeps new installs on alpha for good:
   only for a build that goes to testers by hand, and it can never go to stable. The release
   carries the answer as `starts-on.txt`, and a publish to stable, a promotion too, refuses anything but `stable`. An
-  install that already has a channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one channel for both.
+  install that already has a channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one
+  channel for both, and nothing refuses a Mac build made for alpha on stable: a Mac build that goes to stable is made
+  with `stable`, or everyone who downloads it stays on alpha.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
   key**: the native line's own, password-protected v2 key (minisign `FED25848C41F2348`; public half committed as

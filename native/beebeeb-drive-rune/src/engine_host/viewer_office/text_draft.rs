@@ -265,11 +265,24 @@ fn seal_all() {
     }
 }
 
-/// The engine's session end, for every open editor: the texts here, then the Office documents
-/// ([`office_host::on_session_end`]).
+/// The engine's session end, for every open editor: the texts here and the Office documents
+/// ([`office_host::on_session_end`]). A lock never waits longer than [`LOCK_FLUSH_BUDGET`]: a text the disk did not
+/// take by then stays in the window, and a quit says to unlock first ([`TextDraft::safe`]).
 pub(crate) fn on_session_end(ending: SessionEnding) {
     match ending {
-        SessionEnding::Lock => seal_all(),
+        SessionEnding::Lock => {
+            let deadline = Instant::now() + LOCK_FLUSH_BUDGET;
+            let (done, sealed) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("viewer-text-lock".into()).spawn(move || {
+                seal_all();
+                let _ = done.send(());
+            });
+            office_host::on_session_end(ending);
+            if started.is_ok() {
+                let _ = sealed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            return;
+        }
         SessionEnding::ScreenLock => {
             SEALING.fetch_add(1, Ordering::SeqCst);
             let started = std::thread::Builder::new().name("viewer-text-lock".into()).spawn(|| {
@@ -293,7 +306,8 @@ pub(crate) fn on_session_end(ending: SessionEnding) {
 
 /// Before the process may end: what is unsaved in every open editor is sealed when this returns, as far as it can be.
 pub(crate) fn seal_for_quit() {
-    on_session_end(SessionEnding::Lock);
+    seal_all();
+    office_host::on_session_end(SessionEnding::Lock);
 }
 
 /// How many open editors hold edits no save has stored: what a sign-out asks about.
