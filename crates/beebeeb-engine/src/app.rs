@@ -65,6 +65,7 @@ mod account_switch;
 pub use account_switch::SwitchRefused;
 // S14: files found in the sync folder of an install that never had an account's list.
 mod found_files;
+pub(crate) use found_files::new_kept_folder;
 // M11: the changes a lost sync folder's database still had to send.
 mod lost_folder_keep;
 pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord, UnreadableFiles};

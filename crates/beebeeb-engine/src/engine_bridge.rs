@@ -178,6 +178,9 @@ pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 pub(crate) use trashed_place::restore_in_place;
 #[cfg(target_os = "windows")]
 use trashed_place::{put_back_unsent, remove_older_leftovers};
+// 0.9.4: files that were never sent, before a delete for good takes them.
+mod unsent_before_delete;
+pub use unsent_before_delete::take_unsent_was_kept;
 mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
@@ -391,6 +394,7 @@ mod tests {
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
     mod trashed_entries;
+    mod unsent_before_delete;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.
