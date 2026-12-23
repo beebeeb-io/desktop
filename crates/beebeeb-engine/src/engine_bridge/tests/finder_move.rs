@@ -813,6 +813,50 @@ fn a_refused_move_of_a_stopped_edit_does_not_hold_the_trash() {
     drop(server.finish());
 }
 
+/// Two edits in a row each moved the file, and both stop: the server has the file in the first folder, and the delete of
+/// that one waits for the move out of it.
+#[cfg(unix)]
+#[test]
+fn a_second_edit_that_moved_the_file_on_leaves_from_where_the_server_has_it() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([175u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let first = fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", THIRD, b"edited again", &first.token.unwrap());
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let edits = ops(&bridge, FILE);
+    assert_eq!(metadata(&edits[1])["vacated_parent_id"], OTHER);
+    stops(&bridge, &edits[0].op_id);
+    stops(&bridge, &edits[1].op_id);
+    let left = ops(&bridge, FILE);
+    assert_eq!(left.len(), 1, "the second took the first one's place");
+    assert_eq!(metadata(&left[0])["parent_changed"], true);
+    assert_eq!(metadata(&left[0])["vacated_parent_id"], DOCS);
+    let trash = ops(&bridge, DOCS).remove(0).op_id;
+    assert!(waits(&bridge, &trash));
+    let moved = ops(&bridge, FILE).remove(0);
+    assert_eq!((&moved.kind, moved.parent_id.as_deref()), (&OperationKind::MoveFile, Some(THIRD)));
+    assert_eq!(metadata(&moved)["vacated_parent_id"], DOCS);
+    lands(&bridge, &moved.op_id);
+    assert!(!waits(&bridge, &trash));
+    drop(server.finish());
+}
+
+/// An edit moved the file, and the folder it went to is deleted for good on another device: the file goes to the top
+/// level, and the edit still says which folder the server has it in.
+#[cfg(unix)]
+#[test]
+fn an_edit_whose_new_folder_is_gone_still_leaves_from_the_first_one() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([176u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    bridge.db.delete_file_subtree(OTHER).unwrap();
+    assert_eq!(place(&bridge, FILE), at("notes.txt", None));
+    let edit = ops(&bridge, FILE).remove(0);
+    assert_eq!(edit.parent_id, None);
+    assert_eq!(metadata(&edit)["vacated_parent_id"], DOCS);
+    drop(server.finish());
+}
+
 /// The file was moved on after the edit that stopped: the delete waits for that move, which says where the file goes.
 #[cfg(unix)]
 #[test]
