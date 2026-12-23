@@ -1200,7 +1200,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.account.signing_out.waiting.is_some() || (s.account.form.saving_name && s.account.pane == Pane::Name) {
         return true;
     }
-    if s.account.dialog.take().is_some() {
+    if let Some(closed) = s.account.dialog.take() {
+        // As its Cancel: "I know, go on" was for the notice that closes here.
+        if closed == Dialog::StoreRenewal {
+            s.account.pages.delete.forget_word();
+        }
         form::arrive(&mut s.account);
         return true;
     }

@@ -391,6 +391,8 @@ fn store_notice(f: &Form, t: &Theme) -> El {
     let (cancel, _) = button(5, "Cancel", Look::Plain, false, t);
     let close = |s: &mut State| {
         s.account.dialog = None;
+        // Cancel after a try that reached nothing: the next press is told again.
+        s.account.pages.delete.forget_word();
         form::arrive(&mut s.account);
     };
     let title = "Delete your Beebeeb account?";
@@ -730,7 +732,8 @@ pub fn undone(name: &str, t: &Theme, cx: &mut Cx<State>) -> El {
 #[derive(Default)]
 pub struct Local {
     /// The account whose person pressed "I know, go on" in this try. It goes along with every request of the try (a
-    /// code or a password asked again too), and is gone once the steps before the link are left (`AccountUi::show`).
+    /// code or a password asked again too), and is gone once the notice is closed or the steps before the link are left
+    /// (`AccountUi::show`).
     known_for: Option<String>,
 }
 
@@ -840,6 +843,33 @@ mod tests {
                 _ => key(&mut rt, rune::Key::Enter),
             }
             assert_eq!(rt.state.account.dialog, None, "{how}");
+            type_code(&mut rt, BOARD_CODE);
+            assert_eq!(rt.state.account.dialog, Some(Dialog::StoreRenewal), "{how}: told again");
+            assert!(asked(&rt).is_empty(), "{how}");
+        }
+    }
+
+    /// "I know, go on" reached nothing and the notice stayed: Cancel, Escape and Enter take the word back.
+    #[test]
+    fn leaving_the_store_notice_after_a_try_that_failed_takes_the_word_back() {
+        for how in ["cancel", "escape", "enter"] {
+            let mut rt = delete_page(BoardAccount::new().with_store_plan());
+            password_step(&mut rt);
+            type_code(&mut rt, BOARD_CODE);
+            // As `know_go_on` leaves it when Beebeeb can't be reached.
+            rt.update(|s, _| {
+                let email = s.account.source.as_ref().unwrap().identity().email;
+                s.account.pages.delete.known_for = Some(email);
+                s.account.form.problem = Some(form::Problem::Offline);
+            });
+            settle(&mut rt);
+            match how {
+                "cancel" => click(&mut rt, "btn-5"),
+                "escape" => key(&mut rt, rune::Key::Escape),
+                _ => key(&mut rt, rune::Key::Enter),
+            }
+            assert_eq!(rt.state.account.dialog, None, "{how}");
+            assert!(!rt.state.account.pages.delete.word_given(), "{how}");
             type_code(&mut rt, BOARD_CODE);
             assert_eq!(rt.state.account.dialog, Some(Dialog::StoreRenewal), "{how}: told again");
             assert!(asked(&rt).is_empty(), "{how}");
