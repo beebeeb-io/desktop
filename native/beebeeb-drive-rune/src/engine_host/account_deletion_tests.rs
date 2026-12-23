@@ -30,6 +30,11 @@ const PLAN_STILL_CHARGED: u8 = 1;
 const CANCEL_ANSWER_LOST: u8 = 2;
 /// The state read answers 500.
 const STATE_FAILS: u8 = 3;
+/// A store renews the plan: `delete-request` answers its notice (409, `can_continue`) before it spends the step-up,
+/// unless the request says the person knows; the state read says it while a deletion is scheduled.
+const STORE_RENEWS: u8 = 4;
+/// `delete-request` answers that notice whatever the request says.
+const STORE_NOTICE_ALWAYS: u8 = 5;
 
 /// The fake Beebeeb, and what it saw.
 struct Fake {
@@ -94,7 +99,21 @@ fn fake() -> Fake {
                 if !authed {
                     return Reply::error(401, "unauthorized");
                 }
-                // As Beebeeb: the extractor consumes the token before the handler reads anything.
+                let store = match mode_in.load(Ordering::SeqCst) {
+                    STORE_RENEWS => req.json()["store_renewal_known"] != json!(true),
+                    mode => mode == STORE_NOTICE_ALWAYS,
+                };
+                if store {
+                    return Reply::json(
+                        409,
+                        json!({
+                            "error": "managed_by_apple", "code": "delete_subscription_active",
+                            "message": "Beebeeb's own words", "store_subscription_active": true,
+                            "can_continue": true, "manage_url": "https://apps.apple.com/account/subscriptions",
+                        }),
+                    );
+                }
+                // As Beebeeb: the step-up's token is consumed before the code is read.
                 if !tokens.spend(req) {
                     return Reply::error(403, "step_up_required");
                 }
@@ -123,6 +142,7 @@ fn fake() -> Fake {
             "GET /api/v1/auth/account/deletion" if authed => match *state_in.lock().unwrap() {
                 "scheduled" => Reply::ok(json!({
                     "state": "scheduled", "shred_after": SHRED_AFTER, "cancel_until": CANCEL_UNTIL,
+                    "store_subscription_active": mode_in.load(Ordering::SeqCst) == STORE_RENEWS,
                 })),
                 "requested" => Reply::ok(json!({ "state": "requested", "link_expires_at": "2099-01-01T00:00:00Z" })),
                 _ => Reply::ok(json!({ "state": "none" })),
@@ -225,7 +245,9 @@ fn deletion_request_schedules_nothing() {
     }
     let confirmation = proven(&mut source);
     assert!(kept(&source));
-    source.request_deletion(confirmation, CODE).expect("the link goes out");
+    source
+        .request_deletion(confirmation, CODE, false)
+        .expect("the link goes out");
     assert_eq!(source.deletion(), Deletion::LinkSent, "a link is out");
     assert_eq!(*fake.state.lock().unwrap(), "requested", "and nothing is scheduled");
     assert!(!kept(&source), "the password goes once the request was asked");
@@ -239,7 +261,7 @@ fn a_wrong_code_hands_the_confirmation_back() {
     let mut source = Source::new(signed_in(&fake));
     let confirmation = proven(&mut source);
     let answer = source
-        .request_deletion(confirmation, WRONG_CODE)
+        .request_deletion(confirmation, WRONG_CODE, false)
         .expect_err("a wrong code is refused");
     assert_eq!(answer.why, CodeRefused::Wrong);
     assert_eq!(*fake.state.lock().unwrap(), "none", "nothing was asked");
@@ -249,7 +271,7 @@ fn a_wrong_code_hands_the_confirmation_back() {
         .confirmation
         .expect("handed back: the code is retyped, not the password");
     source
-        .request_deletion(confirmation, CODE)
+        .request_deletion(confirmation, CODE, false)
         .expect("the right code goes through");
     assert_eq!(*fake.state.lock().unwrap(), "requested");
     assert_eq!(source.deletion(), Deletion::LinkSent);
@@ -273,7 +295,7 @@ fn a_lock_in_between_drops_the_kept_password() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let answer = source
-        .request_deletion(confirmation, CODE)
+        .request_deletion(confirmation, CODE, false)
         .expect_err("nothing is kept");
     assert_eq!(answer.why, CodeRefused::NotConfirmed);
     assert!(answer.confirmation.is_none(), "the password is asked again");
@@ -337,7 +359,7 @@ fn subscription_refusal_is_honest() {
     let mut source = Source::new(signed_in(&fake));
     fake.mode.store(PLAN_STILL_CHARGED, Ordering::SeqCst);
     let confirmation = proven(&mut source);
-    let answer = source.request_deletion(confirmation, CODE).expect_err("refused");
+    let answer = source.request_deletion(confirmation, CODE, false).expect_err("refused");
     assert_ne!(answer.why, CodeRefused::Wrong, "never said as a wrong code");
     assert_ne!(answer.why, CodeRefused::Offline, "never said as 'can't be reached'");
     assert!(answer.confirmation.is_none(), "no code can change it");
@@ -345,6 +367,50 @@ fn subscription_refusal_is_honest() {
     assert!(source.notice_failed());
     assert_eq!(source.deletion(), Deletion::None);
     assert!(!kept(&source));
+}
+
+/// A plan a store renews: told first, with everything typed still kept, and the word goes along with every request
+/// of the same confirmation, a wrong code in between or not.
+#[test]
+fn a_store_plan_is_told_first_and_nothing_is_typed_again() {
+    let fake = fake();
+    let mut source = Source::new(signed_in(&fake));
+    fake.mode.store(STORE_RENEWS, Ordering::SeqCst);
+    let confirmation = proven(&mut source);
+    let told = source
+        .request_deletion(confirmation, CODE, false)
+        .expect_err("told first");
+    assert_eq!(told.why, CodeRefused::StoreRenews);
+    assert_eq!(source.notice(), None, "the page tells it, not a toast");
+    assert_eq!(*fake.state.lock().unwrap(), "none", "no link went out");
+    assert!(kept(&source), "the proof of the password stands");
+    let wrong = source
+        .request_deletion(told.confirmation.expect("handed back"), WRONG_CODE, true)
+        .expect_err("a code that ran out");
+    assert_eq!(wrong.why, CodeRefused::Wrong);
+    source
+        .request_deletion(wrong.confirmation.expect("handed back"), CODE, true)
+        .expect("the link goes out");
+    assert_eq!(source.deletion(), Deletion::LinkSent);
+    *fake.state.lock().unwrap() = "scheduled";
+    assert!(source.deletion_link_used());
+    assert!(matches!(
+        source.deletion(),
+        Deletion::Scheduled { store_renews: true, .. }
+    ));
+}
+
+/// The same notice although the word was sent: said as a plan in the way, and the notice does not come again.
+#[test]
+fn a_store_notice_in_answer_to_the_word_ends_the_request() {
+    let fake = fake();
+    let mut source = Source::new(signed_in(&fake));
+    fake.mode.store(STORE_NOTICE_ALWAYS, Ordering::SeqCst);
+    let confirmation = proven(&mut source);
+    let answer = source.request_deletion(confirmation, CODE, true).expect_err("refused");
+    assert_eq!(answer.why, CodeRefused::NotConfirmed);
+    assert!(answer.confirmation.is_none());
+    assert_eq!(source.notice(), Some(PLAN_FIRST));
 }
 
 #[test]
@@ -359,7 +425,7 @@ fn late_answer_dropped() {
         let _ = locking.lock_screen();
     }));
     let answer = source
-        .request_deletion(confirmation, CODE)
+        .request_deletion(confirmation, CODE, false)
         .expect_err("the answer came for a session that is over");
     assert!(answer.confirmation.is_none());
     assert_eq!(source.deletion(), Deletion::None, "nothing is shown as asked");
@@ -375,7 +441,7 @@ fn requested_under_a_lock(fake: &Fake, engine: &TestEngine, source: &mut Source)
         let _ = locking.lock_screen();
     }));
     source
-        .request_deletion(confirmation, CODE)
+        .request_deletion(confirmation, CODE, false)
         .expect_err("the answer came for a turn that is over");
     assert_eq!(
         fake.asked("POST /api/v1/auth/account/delete-request"),
@@ -453,7 +519,10 @@ fn link_used_reads_the_server() {
     let until = DateTime::parse_from_rfc3339(CANCEL_UNTIL).unwrap().with_timezone(&Utc);
     assert_eq!(
         source.deletion(),
-        Deletion::Scheduled { on: on_words(until) },
+        Deletion::Scheduled {
+            on: on_words(until),
+            store_renews: false,
+        },
         "named by Beebeeb's last moment to undo it, never a length of time this app assumes"
     );
     assert!(on_words(until).contains("2099"), "another year is said");
@@ -465,11 +534,11 @@ fn password_never_logged() {
     let mut source = Source::new(signed_in(&fake));
     let confirmation = proven(&mut source);
     let answer = source
-        .request_deletion(confirmation, WRONG_CODE)
+        .request_deletion(confirmation, WRONG_CODE, false)
         .expect_err("a wrong code");
     let printed = format!("{answer:?}");
     source
-        .request_deletion(answer.confirmation.expect("handed back"), CODE)
+        .request_deletion(answer.confirmation.expect("handed back"), CODE, false)
         .expect("asked");
     assert!(!printed.contains(PASSWORD));
     // OPAQUE: the password is in no request, neither a body nor a header.

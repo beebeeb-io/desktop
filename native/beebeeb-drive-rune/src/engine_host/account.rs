@@ -1282,8 +1282,13 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
     fn deletion(&self) -> Deletion {
         self.account_deletion_deletion()
     }
-    fn request_deletion(&mut self, confirmation: StepUp, code: &str) -> Result<(), DeletionRefused> {
-        self.account_deletion_request_deletion(confirmation, code)
+    fn request_deletion(
+        &mut self,
+        confirmation: StepUp,
+        code: &str,
+        store_renewal_known: bool,
+    ) -> Result<(), DeletionRefused> {
+        self.account_deletion_request_deletion(confirmation, code, store_renewal_known)
     }
     fn cancel_deletion_request(&mut self, confirmation: StepUp) -> Result<Deletion, Refused> {
         self.account_deletion_cancel_deletion_request(confirmation)

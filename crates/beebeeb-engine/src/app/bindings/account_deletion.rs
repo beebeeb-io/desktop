@@ -16,6 +16,9 @@
 //!   (it expires by itself), and Beebeeb answers that as `delete_not_scheduled`.
 //! - Core folds the server's 409s into one `Server(409)`: the two that mean something to the person (a plan that is
 //!   still charged, a deletion that is already scheduled) are read from the answer's code before core sees it.
+//! - A plan a store renews can only be stopped by the person. Beebeeb says so once, before it spends the step-up or
+//!   the code (409 with `can_continue`: [`DeletionError::StoreRenews`]); the same request with `store_renewal_known`
+//!   goes on. That word is the person's: it is sent only when the caller says it was given.
 //!
 //! Session-bound like its neighbours (`*_for(session)`): every call is asked for the session the host read at its
 //! press, sends nothing for any other, and its answer is handed over only while that session is still the one in
@@ -64,6 +67,8 @@ pub enum DeletionState {
     Scheduled {
         shred_after: Option<DateTime<Utc>>,
         cancel_until: Option<DateTime<Utc>>,
+        /// A store still renews the plan, and only the person can stop it there. Not said: `false`.
+        store_renews: bool,
     },
 }
 
@@ -88,6 +93,9 @@ pub enum DeletionError {
     SecondFactorRequired,
     /// 409 `delete_subscription_active`: a plan is still charged; it is cancelled first. No link was sent.
     SubscriptionActive,
+    /// 409 with `can_continue`, and the request did not say the person knows: a store renews the plan, which only the
+    /// person can stop. No link was sent and the code was not used; the same request with the word goes on.
+    StoreRenews,
     /// 409 `delete_already_scheduled`: a deletion is scheduled already (a new request never resets it).
     AlreadyScheduled,
     /// 429 on the request: a link went out less than a minute ago.
@@ -121,6 +129,7 @@ impl DeletionError {
             Self::WrongCode => "wrong code",
             Self::SecondFactorRequired => "no code",
             Self::SubscriptionActive => "a plan is still charged",
+            Self::StoreRenews => "a store plan, the person is asked first",
             Self::AlreadyScheduled => "already scheduled",
             Self::TooSoon => "too soon",
             Self::EmailNotSent => "the email was not sent",
@@ -161,9 +170,23 @@ fn code_of(body: &Value) -> Option<&str> {
     body.get("code").or_else(|| body.get("error")).and_then(Value::as_str)
 }
 
-/// The refusals of `delete-request` that core reads as one generic error, read here first.
-fn request_refusal(response: &ApiResponse) -> Option<DeletionError> {
+/// Whether the refusal is the notice about a plan a store renews, after which the person may go on.
+fn may_go_on(body: &Value) -> bool {
+    body.get("can_continue").and_then(Value::as_bool) == Some(true)
+        && (code_of(body) == Some("delete_subscription_active")
+            || body.get("error").and_then(Value::as_str) == Some("managed_by_apple"))
+}
+
+/// The refusals of `delete-request` that core reads as one generic error, read here first. `store_renewal_known`:
+/// what the request said. The notice in answer to a request that said it is a plan that is in the way, never the
+/// notice again.
+fn request_refusal(response: &ApiResponse, store_renewal_known: bool) -> Option<DeletionError> {
     match (response.status, code_of(&response.body)) {
+        (409, _) if may_go_on(&response.body) => Some(if store_renewal_known {
+            DeletionError::SubscriptionActive
+        } else {
+            DeletionError::StoreRenews
+        }),
         (409, Some("delete_subscription_active")) => Some(DeletionError::SubscriptionActive),
         (409, Some("delete_already_scheduled")) => Some(DeletionError::AlreadyScheduled),
         (429, _) => Some(DeletionError::TooSoon),
@@ -193,6 +216,7 @@ fn state_of(response: &HttpResponse) -> Result<DeletionState, DeletionError> {
         Some("scheduled") => Ok(DeletionState::Scheduled {
             shred_after: time_of(&response.body, "shred_after"),
             cancel_until: time_of(&response.body, "cancel_until"),
+            store_renews: response.body.get("store_subscription_active").and_then(Value::as_bool) == Some(true),
         }),
         _ => Err(DeletionError::Failed),
     }
@@ -242,11 +266,13 @@ impl<C: CredentialStores> Engine<C> {
     /// second factor (`code`: a 6-digit authenticator code or an 8-digit backup code; empty: none). `Ok`: the link
     /// went out; nothing is scheduled until it is used. A code core does not take as a code is
     /// [`DeletionError::WrongCode`] and nothing is sent. The password is wiped when the call ends.
+    /// `store_renewal_known`: the person was told that only they can stop a plan a store renews, and goes on.
     pub fn request_account_deletion_for(
         &self,
         session: SessionGeneration,
         password: Zeroizing<String>,
         code: &str,
+        store_renewal_known: bool,
     ) -> Result<(), DeletionError> {
         let code = code.trim();
         let flow = AccountFlow::delete_account(password.as_str(), (!code.is_empty()).then_some(code))
@@ -255,7 +281,8 @@ impl<C: CredentialStores> Engine<C> {
         let token = self.deletion_session(session)?;
         let sent = AtomicBool::new(false);
         let result = self.runtime.block_on(async {
-            match tokio::time::timeout(DELETION_WITHIN, self.drive_deletion(session, &token, flow, &sent)).await {
+            let driven = self.drive_deletion(session, &token, flow, store_renewal_known, &sent);
+            match tokio::time::timeout(DELETION_WITHIN, driven).await {
                 Ok(result) => result,
                 Err(_) if sent.load(Ordering::SeqCst) => Err(DeletionError::Unconfirmed),
                 Err(_) => Err(DeletionError::Offline),
@@ -336,13 +363,14 @@ impl<C: CredentialStores> Engine<C> {
         session: SessionGeneration,
         token: &str,
         mut flow: AccountFlow,
+        store_renewal_known: bool,
         sent: &AtomicBool,
     ) -> Result<AccountOutcome, DeletionError> {
         let mut step = flow.start().map_err(|error| from_flow(&error))?;
         loop {
             match step {
                 Step::Done(outcome) => return Ok(outcome),
-                Step::Send(request) => {
+                Step::Send(mut request) => {
                     // The first leg of a step-up carries no proof of the password: a 401 there is about the session.
                     let first_leg = request.path.ends_with("/confirm-opaque-start");
                     let guarded = request.confirm_token().is_some();
@@ -350,6 +378,10 @@ impl<C: CredentialStores> Engine<C> {
                         // A lock decided off the window's thread, a sign-out or another sign-in during the step-up:
                         // no link is mailed. Never waits (`deletion_session` only tries the session's locks).
                         self.deletion_session(session)?;
+                        // Replaced by core's `DeleteOptions` (branch account/delete-store-plan) at the next core update.
+                        if store_renewal_known && let Some(Value::Object(body)) = request.body.as_mut() {
+                            body.insert("store_renewal_known".into(), Value::Bool(true));
+                        }
                         sent.store(true, Ordering::SeqCst);
                     }
                     let response = self.send_deletion_call(token, &request).await;
@@ -362,7 +394,7 @@ impl<C: CredentialStores> Engine<C> {
                     if first_leg && response.status == 401 {
                         return Err(DeletionError::SessionEnded);
                     }
-                    if guarded && let Some(refusal) = request_refusal(&response) {
+                    if guarded && let Some(refusal) = request_refusal(&response, store_renewal_known) {
                         return Err(refusal);
                     }
                     step = flow.resume(response).map_err(|error| from_flow(&error))?;

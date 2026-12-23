@@ -225,6 +225,8 @@ pub enum Dialog {
     /// The account password, asked over DW-A81 (Cancel deletion) and DW-A82 (Undo deletion) before the signed-in
     /// cancel: core and the server require the step-up (D-P40-11; the board draws no password there).
     DeletionPassword(delete::DeletionAsk),
+    /// Before a deletion is asked for: only the person can stop a plan a store renews. "I know, go on" asks for it.
+    StoreRenewal,
 }
 
 // By hand: which confirm it is, never the id it holds.
@@ -249,6 +251,7 @@ impl std::fmt::Debug for Dialog {
             Dialog::ApproveExpired { handled } => write!(f, "ApproveExpired {{ handled: {handled} }}"),
             Dialog::ApproveUnsure { denying } => write!(f, "ApproveUnsure {{ denying: {denying} }}"),
             Dialog::ApproveTooLate => f.write_str("ApproveTooLate"),
+            Dialog::StoreRenewal => f.write_str("StoreRenewal"),
             Dialog::DeletionPassword(ask) => write!(f, "DeletionPassword({ask:?})"),
         }
     }
@@ -278,7 +281,8 @@ impl Dialog {
             | Dialog::SignOutAllApps
             | Dialog::PasskeyMenu(_)
             | Dialog::RemovePasskey(_)
-            | Dialog::LeaveCodes => false,
+            | Dialog::LeaveCodes
+            | Dialog::StoreRenewal => false,
             // DW-0708: the plan's size, use, renewal day and billing period. No key material.
             Dialog::Plan => false,
             // DW-0716: four lengths of time. No key material.
@@ -369,6 +373,10 @@ impl AccountUi {
         if pane != Pane::Account {
             self.pages.overview.deletion_cancelled = false;
         }
+        // "I know, go on" is for this try: gone once the person leaves the steps before the link.
+        if !matches!(pane, Pane::Delete | Pane::DeleteFactor) {
+            self.pages.delete.forget_word();
+        }
         self.pane = pane;
         self.dialog = None;
         // Passkeys' "Add a passkey" dialog is open only on its page.
@@ -415,6 +423,16 @@ pub fn end_flows(s: &mut State) {
     // A sign-out that waited for its answer: the session it was for is over, its late answer is the source's to drop.
     ui.signing_out = security_overview::SigningOut::default();
     ui.show(Pane::root(ui.pane.section()).unwrap_or(Pane::Account));
+}
+
+/// The window went to the notification area: a deletion that waits on the notice about a store's plan, or goes on
+/// after it, ends there. The next try starts at its first step and is told again.
+pub fn on_window_closed(s: &mut State) {
+    let ui = &mut s.account;
+    if ui.dialog == Some(Dialog::StoreRenewal) || ui.pages.delete.word_given() {
+        ui.form = form::Form::default();
+        ui.show(Pane::Account);
+    }
 }
 
 /// Backup codes a page held go back to the source when the page ends ([`AccountSource::keep_codes`]).
@@ -932,6 +950,7 @@ const BOARD_FRAMES: &[(&str, SceneFn)] = &[
             source::Deletion::Scheduled {
                 // The board's own sample date (the flow's fixture keeps its own, `board.rs`).
                 on: "5 December at 18:42".into(),
+                store_renews: false,
             },
         )));
         go(s, "DW-A82");
