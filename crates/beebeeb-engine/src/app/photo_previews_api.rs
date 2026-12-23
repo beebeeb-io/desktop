@@ -72,7 +72,7 @@ fn from_call(error: AccountCallError) -> PreviewsRefused {
     match error {
         AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
         AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
-        AccountCallError::Offline => PreviewsRefused::Offline,
+        AccountCallError::Offline | AccountCallError::Unavailable => PreviewsRefused::Offline,
         AccountCallError::ServerError | AccountCallError::Unreadable => PreviewsRefused::Failed,
     }
 }
@@ -185,7 +185,7 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
             AccountCallError::Offline => "offline",
             AccountCallError::Unreadable => "unreadable",
             AccountCallError::NotSignedIn | AccountCallError::SessionEnded => "session_ended",
-            AccountCallError::ServerError => "server_error",
+            AccountCallError::ServerError | AccountCallError::Unavailable => "server_error",
         }
     };
     tracing::warn!(call, kind, status, "photo previews: a read failed");
@@ -511,7 +511,7 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) => {
                 return match super::settings_api::kind_of(&error) {
                     AccountCallError::NotSignedIn | AccountCallError::SessionEnded => moved,
-                    AccountCallError::Offline => stopped(Stopped::Offline),
+                    AccountCallError::Offline | AccountCallError::Unavailable => stopped(Stopped::Offline),
                     _ => stopped(Stopped::Failed),
                 };
             }
@@ -713,7 +713,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -833,7 +833,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -863,7 +863,7 @@ impl<C: CredentialStores> Engine<C> {
             && self.session_is_still(session, &key)
             && self
                 .runtime
-                .block_on(api.upload_thumbnail(file_id, "large", &sealed, None))
+                .block_on(api.upload_thumbnail(file_id, "large", &sealed))
                 .is_err()
         {
             tracing::info!("generated thumbnails: the large thumbnail was not sent");

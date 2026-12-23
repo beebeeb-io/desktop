@@ -45,6 +45,8 @@ pub(crate) struct FakePreviews {
     pub(crate) hold_set: AtomicBool,
     /// A run's work counts nothing (as one waiting for sync's first pass).
     pub(crate) quiet_make: AtomicBool,
+    /// Why every run ends early (`None`: it goes through).
+    pub(crate) make_stops: Mutex<Option<Stopped>>,
 }
 
 pub(crate) fn fake() -> Arc<FakePreviews> {
@@ -73,6 +75,7 @@ pub(crate) fn fake() -> Arc<FakePreviews> {
         saw_stop: AtomicBool::new(false),
         hold_set: AtomicBool::new(false),
         quiet_make: AtomicBool::new(false),
+        make_stops: Mutex::new(None),
     })
 }
 
@@ -178,6 +181,7 @@ impl PreviewsEngine for FakePreviews {
         }
         RunEnd {
             made: 1,
+            stopped: *self.make_stops.lock().unwrap(),
             ..RunEnd::default()
         }
     }
@@ -694,4 +698,43 @@ fn choose_photo_measures_the_picked_photo_and_a_closed_picker_keeps_the_sample()
         Err(crate::shell::platform::PlatformError::NotBuilt("the photo picker"))
     }));
     pump_until(&mut host, "the failed picker", |h| !h.choosing);
+}
+
+/// A start without a connection: the session's run is asked for again once Beebeeb was reached, with no pane open,
+/// and only once.
+#[test]
+fn the_sessions_run_that_could_not_start_offline_starts_once_beebeeb_was_reached() {
+    let fake = fake();
+    *fake.read_fails.lock().unwrap() = Some(PreviewsRefused::Offline);
+    let mut host = PreviewsHost::new(fake.clone(), PreviewRun::new());
+    pump_until(&mut host, "the start got no answer", |host| host.start_unreached);
+    assert!(fake.makes.lock().unwrap().is_empty());
+
+    *fake.read_fails.lock().unwrap() = None;
+    assert!(host.ask_again());
+    runs(&fake, 1);
+    assert!(!host.ask_again(), "it started");
+}
+
+/// A run that lost the connection goes on once Beebeeb was reached; the next one after it waits, and a rebuild that
+/// stopped is the person's to start again.
+#[test]
+fn a_run_that_lost_beebeeb_is_started_again_and_a_rebuild_is_not() {
+    let fake = fake();
+    *fake.make_stops.lock().unwrap() = Some(Stopped::Offline);
+    let stopped = |host: &PreviewsHost| host.run_state() == RunState::Stopped(Stopped::Offline);
+    let mut host = PreviewsHost::new(fake.clone(), PreviewRun::new());
+    pump_until(&mut host, "the run stopped", stopped);
+    assert!(host.ask_again());
+    runs(&fake, 2);
+    pump_until(&mut host, "the second run stopped", stopped);
+    assert!(!host.ask_again(), "the next one waits");
+
+    *fake.session.lock().unwrap() = SessionGeneration::for_test(2);
+    host.pump();
+    runs(&fake, 3);
+    host.rebuild();
+    runs(&fake, 4);
+    pump_until(&mut host, "the rebuild stopped", stopped);
+    assert!(!host.ask_again());
 }

@@ -67,7 +67,7 @@ pub use account_switch::SwitchRefused;
 mod found_files;
 // M11: the changes a lost sync folder's database still had to send.
 mod lost_folder_keep;
-pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord};
+pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord, UnreadableFiles};
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;
@@ -459,6 +459,7 @@ impl<C: CredentialStores> Engine<C> {
         let mut view = self.view.read();
         view.paused = self.acct.sync_paused.load(Ordering::SeqCst);
         view.session_ended = self.acct.auth_health.is_expired();
+        view.server_answers = self.acct.auth_health.answers();
         view
     }
 

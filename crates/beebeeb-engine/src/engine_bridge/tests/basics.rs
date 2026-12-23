@@ -152,7 +152,7 @@ pub(super) fn write_test_png(path: &Path) {
 }
 
 #[test]
-fn test_prepare_thumbnail_uploads_encrypts_medium_and_large_with_blurhash() {
+fn test_prepare_thumbnail_uploads_encrypts_medium_and_large() {
     let dir = tempfile::tempdir().unwrap();
     let payload = dir.path().join("photo.png");
     write_test_png(&payload);
@@ -164,8 +164,6 @@ fn test_prepare_thumbnail_uploads_encrypts_medium_and_large_with_blurhash() {
     assert_eq!(uploads.len(), 2);
     assert_eq!(uploads[0].variant, ThumbnailUploadVariant::Medium);
     assert_eq!(uploads[1].variant, ThumbnailUploadVariant::Large);
-    assert!(uploads[0].blurhash.as_ref().is_some_and(|hash| hash.len() <= 64));
-    assert!(uploads[1].blurhash.is_none());
 
     for upload in &uploads {
         assert!(upload.encrypted.len() <= upload.variant.encrypted_max_bytes());

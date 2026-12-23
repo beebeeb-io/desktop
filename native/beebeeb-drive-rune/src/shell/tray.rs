@@ -51,6 +51,9 @@ pub struct TrayInputs {
     /// is when the windows read their lists again (`host::read_again_after_a_check`); `last_check` moves on every
     /// check, changed or not, and only says "up to date".
     pub changes: Option<u64>,
+    /// How often Beebeeb answered the engine's own calls (`SyncView::server_answers`): a new one is when what did not
+    /// load is asked again (`shell::ask_again`). Nothing the b or the flyout shows.
+    pub server_answers: u64,
 }
 
 /// What the windows read again when the engine's word goes from one [`TrayInputs`] to the next.
@@ -455,6 +458,7 @@ mod tests {
             // When the last check finished says nothing to the b.
             last_check: Some(1_000),
             changes: Some(3),
+            server_answers: 7,
         };
         let label = |inputs: &TrayInputs| tray_model(inputs).label;
         assert_eq!(label(&inputs), "Locked");

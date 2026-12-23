@@ -120,6 +120,10 @@ pub struct Shell {
     /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
+    /// Beebeeb answered the engine since the last round of [`super::ask_again`] (`TrayInputs::server_answers`).
+    pub(super) reached: bool,
+    /// When that round last asked for something.
+    pub(super) asked_again: Option<std::time::Instant>,
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
     /// the list landed: the windows read again at once, not at the end of the (long) tick that brought it.
     first_list_awaited: bool,
@@ -187,6 +191,8 @@ impl Shell {
             #[cfg(test)]
             sync_off_opened: 0,
             check_finished: false,
+            reached: false,
+            asked_again: None,
             first_list_awaited: false,
             files_reread_due: false,
             away: super::away::AwayLock::default(),
@@ -283,6 +289,9 @@ impl Shell {
     pub fn refresh(&mut self) -> bool {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
         let inputs = self.actions.tray_inputs();
+        // Taken by itself: an answer alone moves nothing the b or the flyout shows.
+        let answers = inputs.server_answers;
+        self.reached |= std::mem::replace(&mut self.tray_inputs.server_answers, answers) != answers;
         if inputs != self.tray_inputs {
             // RC2-6b: not every check: on a large idle account the lists read after each one were 16 MB of state.db
             // every 30 s.
@@ -879,6 +888,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     // The storage figure of the account that signed in, once its read answered.
     changed |= super::storage_view::poll(s);
+    // Beebeeb was reached: what failed to load without it is asked again.
+    super::ask_again::after_beebeeb_was_reached(s, tx);
     // Windows Hello's answer to an approval of another device's sign-in (DW-A14). Read after the
     // session: an answer that comes with a lock or a sign-out finds its wait already ended.
     changed |= crate::frames::account::approve::poll(s);

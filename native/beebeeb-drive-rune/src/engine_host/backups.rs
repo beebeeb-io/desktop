@@ -593,6 +593,10 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
         self.devices.opened();
     }
 
+    fn ask_again(&mut self) -> bool {
+        self.devices.ask_again()
+    }
+
     fn read_again(&mut self) {
         self.refused = None;
         self.ask_read();

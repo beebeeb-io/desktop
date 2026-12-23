@@ -103,6 +103,8 @@ pub struct PasskeyCalls<C: CredentialStores> {
     read_at: Option<Instant>,
     /// The session the last read failed for.
     failed_for: Option<SessionGeneration>,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// A change is on its way (one at a time: the system dialog is one).
     changing: Option<Stamp>,
     said: Option<Said>,
@@ -162,6 +164,7 @@ impl<C: CredentialStores + 'static> PasskeyCalls<C> {
             reads: 0,
             read_at: None,
             failed_for: None,
+            unreached: false,
             changing: None,
             said: None,
             showing: false,
@@ -218,6 +221,15 @@ impl<C: CredentialStores + 'static> PasskeyCalls<C> {
     /// "Try again" on a pane that failed.
     pub fn reload(&mut self) {
         self.read();
+    }
+
+    /// Beebeeb was reached: the pane that shows is read again when its last read found no way to it.
+    pub fn ask_again(&mut self) -> bool {
+        let due = self.showing && self.unreached && self.reading.is_none();
+        if due {
+            self.read();
+        }
+        due
     }
 
     /// The rows, as the pane draws them: only this session's, never a row of an earlier one.
@@ -283,6 +295,7 @@ impl<C: CredentialStores + 'static> PasskeyCalls<C> {
             return;
         }
         self.reads += 1;
+        self.unreached = false;
         let number = self.reads;
         let pressed = stamp(&self.engine);
         self.reading = Some(number);
@@ -435,6 +448,7 @@ impl<C: CredentialStores + 'static> PasskeyCalls<C> {
                 if !self.is_now(&pressed) {
                     return;
                 }
+                self.unreached = matches!(result, Err(PasskeyProblem::Offline | PasskeyProblem::RateLimited));
                 match result {
                     Ok(stamped) if stamped.session == pressed.0 => {
                         self.held = Some(Held {

@@ -8,10 +8,9 @@ use super::*;
 /// local data removes the share rows and the guide marks first ([`StateDb::forget_share_trust_rows`]).
 fn sign_out_sync_state_purge() -> String {
     format!(
-        "DELETE FROM sync_state WHERE key NOT LIKE 'shared_folder_custody_seen:%'{}{}{}",
+        "DELETE FROM sync_state WHERE key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
         share_marks::keep_share_trust_rows_sql(),
-        guide_mark::keep_guide_rows_sql(),
-        kept_marks::keep_kept_marks_sql()
+        guide_mark::keep_guide_rows_sql()
     )
 }
 

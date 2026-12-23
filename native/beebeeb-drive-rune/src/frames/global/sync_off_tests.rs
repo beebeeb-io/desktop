@@ -23,7 +23,44 @@ fn off(attempt: u64, kind: Refused) -> SyncOff {
         attempt,
         kind,
         folder: Some(FOLDER.into()),
+        unreadable: UnreadableFiles::default(),
     }
+}
+
+/// The card about `n` files that can't be read.
+fn unreadable(attempt: u64, n: usize) -> SyncOff {
+    let mut off = off(attempt, Refused::OtherAccountsFilesUnreadable);
+    off.unreadable.names = (1..=n).map(|n| format!("Invented {n}.txt")).collect();
+    off
+}
+
+/// The files that can't be read are named, five at most; going on is a press of its own, and says what it costs. No name
+/// is in what a log could print.
+#[test]
+fn files_that_cannot_be_read_are_named_and_going_on_is_asked() {
+    let one = words(&unreadable(1, 1), PRODUCT);
+    assert_eq!(one.title, "1 file can\u{2019}t be read");
+    assert!(one.happened.contains("\u{201c}Invented 1.txt\u{201d}. Nothing was copied"), "{}", one.happened);
+    assert!(one.fix.contains("in that file may be lost"), "{}", one.fix);
+    let many = words(&unreadable(1, 7), PRODUCT);
+    assert_eq!(many.title, "7 files can\u{2019}t be read");
+    assert!(many.happened.contains("\u{201c}Invented 5.txt\u{201d} and 2 more."), "{}", many.happened);
+    assert!(!many.happened.contains("Invented 6"), "{}", many.happened);
+    assert!(!format!("{:?}", unreadable(1, 2)).contains("Invented"));
+
+    let engine = Arc::new(FixtureEngine::ready());
+    let mut rt = runtime(engine.clone());
+    let asked = |engine: &FixtureEngine| engine.calls().iter().filter(|c| **c == FixtureCall::KeepTheRest).count();
+    engine.set_sync_refusal(Some(unreadable(1, 1)));
+    frames(&mut rt, 2);
+    assert!(open(&rt));
+    press(&mut rt, "Close");
+    assert_eq!(asked(&engine), 0, "Close goes on with nothing");
+    engine.set_sync_refusal(Some(unreadable(2, 1)));
+    frames(&mut rt, 2);
+    press(&mut rt, "Go on anyway");
+    assert!(!open(&rt), "the modal closed");
+    assert_eq!(asked(&engine), 1, "the engine was asked once");
 }
 
 /// Every kind has its own title and its own sentence, names the folder by its name and never a path, and offers the
@@ -40,7 +77,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
     sentences.dedup();
     assert_eq!(
         (titles.len(), sentences.len()),
-        (17, 17),
+        (18, 18),
         "one title and one sentence per kind"
     );
     for (kind, words) in Refused::ALL.iter().zip(&all) {
@@ -62,6 +99,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
             Refused::OtherAccountsChangesNotKept => &[Action::KeepAside, Action::Close],
+            Refused::OtherAccountsFilesUnreadable => &[Action::KeepTheRest, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount if MAC => &[Action::KeepAside, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
             Refused::FilesFoundInFolder => &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close],

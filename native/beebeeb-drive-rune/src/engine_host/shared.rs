@@ -98,6 +98,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     /// The read on its way, by number.
     reading: Option<u64>,
     reads: u64,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// A read was asked for while one was on its way: start it when that one lands.
     again: bool,
     /// The section was opened in this session: only then is a finished check followed by a read.
@@ -166,6 +168,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             read_at: None,
             reading: None,
             reads: 0,
+            unreached: false,
             again: false,
             asked: false,
             changing: HashSet::new(),
@@ -280,6 +283,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // Only an answer makes the lists fresh: after a failed read they are old, and the next opening reads
                 // again.
                 self.read_at = result.is_ok().then(Instant::now);
+                self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 match result {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
@@ -660,6 +664,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         if !fresh {
             self.read();
         }
+    }
+
+    fn unreached(&self) -> bool {
+        self.unreached && self.asked && self.reading.is_none()
     }
 
     /// A finished check: lists someone looked at in this session are read again; otherwise the next opening reads.

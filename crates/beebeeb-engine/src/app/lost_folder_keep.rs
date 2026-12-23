@@ -15,6 +15,11 @@
 //! row names), so there it is kept too, as it is, with "may be damaged" in its name, and counted apart; when even that
 //! copy cannot be made, nothing is changed. What was kept is also saved in desktop.toml until the window told it.
 //!
+//! A staged copy that is there and cannot be read at all, at a Mac's account switch: nothing is changed either, and the
+//! person is told which files those are ([`LostFolderWord::Unreadable`]) and can go on without them
+//! ([`Engine::keep_the_rest_and_switch`]). Such a copy then gets a second name in the kept folder, which reads none of
+//! its bytes; when the disk refuses that too, it goes with the account's data and is counted with the other changes.
+//!
 //! Another account can be the one that signed in since: what is told then says that the changes are not its own.
 //!
 //! A Mac's account switch keeps the previous account's changes the same way ([`Engine::keep_what_waits`]). There, and
@@ -41,6 +46,31 @@ pub enum LostFolderWord {
     Kept(KeptFromLostFolder),
     /// Its changes could not be kept, so nothing was changed.
     NotKept,
+    /// Another account's changes: these files could not be read, so nothing was changed, and the person decides.
+    Unreadable(UnreadableFiles),
+}
+
+/// The waiting files whose staged copies are there and cannot be read.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct UnreadableFiles {
+    /// The names of the ones the person was not asked about before, for the person's own screen only.
+    pub names: Vec<String>,
+    /// The staged copies, with the ones of earlier questions: an answer is about these and no others.
+    copies: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for UnreadableFiles {
+    /// The count only: a name is the person's and never goes into a log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnreadableFiles").field("files", &self.names.len()).finish_non_exhaustive()
+    }
+}
+
+/// Why a keep left nothing behind: a fixed word, and the files it could not read (none for another reason).
+#[derive(Debug)]
+pub(super) struct NothingKept {
+    pub(super) why: &'static str,
+    pub(super) unreadable: UnreadableFiles,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,6 +125,8 @@ pub(super) struct Keeping {
     in_kept_root: bool,
     /// The staged copies that now have a copy.
     staged: Vec<PathBuf>,
+    /// The staged copies that could not be read and that the person did not answer for.
+    unreadable: UnreadableFiles,
     /// The sealed copies this call made, and the folder they are in when this call made it.
     sealed: Vec<PathBuf>,
     sealed_folder: Option<PathBuf>,
@@ -102,18 +134,22 @@ pub(super) struct Keeping {
 
 impl Keeping {
     /// Everything this keep made goes again: the staged copies are all still there.
-    pub(super) fn undo(self) {
-        if let Some(folder) = &self.kept.folder {
-            let _ = std::fs::remove_dir_all(folder);
-            if let Some(all) = folder.parent() {
-                let _ = std::fs::remove_dir(all);
-            }
-        }
+    pub(super) fn undo(mut self) {
+        self.drop_folder();
         for copy in &self.sealed {
             let _ = std::fs::remove_file(copy);
         }
         if let Some(folder) = &self.sealed_folder {
             let _ = std::fs::remove_dir(folder);
+        }
+    }
+
+    fn drop_folder(&mut self) {
+        if let Some(folder) = self.kept.folder.take() {
+            let _ = std::fs::remove_dir_all(&folder);
+            if let Some(all) = folder.parent() {
+                let _ = std::fs::remove_dir(all);
+            }
         }
     }
 }
@@ -146,13 +182,19 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Whether the last answer about another account's changes could not keep them ([`LostFolderWord::NotKept`]). What was
-    /// kept and not told yet stays to be told.
-    pub(super) fn set_changes_not_kept(&self, not_kept: bool) {
+    /// Whether the last answer about another account's changes could not keep them, and why ([`LostFolderWord::NotKept`],
+    /// [`LostFolderWord::Unreadable`]). What was kept and not told yet stays to be told.
+    pub(super) fn set_changes_not_kept(&self, word: Option<LostFolderWord>) {
+        if !matches!(self.lost_folder_word(), Some(LostFolderWord::Kept(_))) {
+            self.set_lost_folder_word(word);
+        }
+    }
+
+    /// The staged copies the person was told cannot be read, for the answer that goes on without them.
+    pub(super) fn copies_told_unreadable(&self) -> Vec<PathBuf> {
         match self.lost_folder_word() {
-            None if not_kept => self.set_lost_folder_word(Some(LostFolderWord::NotKept)),
-            Some(LostFolderWord::NotKept) if !not_kept => self.set_lost_folder_word(None),
-            _ => (),
+            Some(LostFolderWord::Unreadable(files)) => files.copies,
+            _ => Vec::new(),
         }
     }
 
@@ -176,10 +218,12 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => return Ok(Keeping::default()),
             Err(_) => return Err("the local list could not be read"),
         };
-        self.keep_what_waits(&db, root, sealed_to, cfg!(target_os = "macos"), !self.is_the_sessions_own(&db))
+        self.keep_what_waits(&db, root, sealed_to, cfg!(target_os = "macos"), !self.is_the_sessions_own(&db), &[])
+            .map_err(|nothing| nothing.why)
     }
 
-    /// Copies what `db` still has to send, or leaves nothing behind (`Err`, a fixed word). Changes nothing in `db`.
+    /// Copies what `db` still has to send, or leaves nothing behind (`Err`). Changes nothing in `db`. `without`: the
+    /// staged copies the person goes on without, when they still cannot be read.
     pub(super) fn keep_what_waits(
         &self,
         db: &StateDb,
@@ -187,19 +231,22 @@ impl<C: CredentialStores> Engine<C> {
         sealed_to: &Path,
         in_kept_root: bool,
         of_another_account: bool,
-    ) -> Result<Keeping, &'static str> {
+        without: &[PathBuf],
+    ) -> Result<Keeping, NothingKept> {
         let mut keeping = Keeping {
             in_kept_root,
             ..Keeping::default()
         };
         keeping.kept.of_another_account = of_another_account;
-        match self.keep_all(db, root, sealed_to, &mut keeping) {
-            Ok(()) => Ok(keeping),
-            Err(why) => {
-                keeping.undo();
-                Err(why)
-            }
-        }
+        let kept = self.keep_all(db, root, sealed_to, without, &mut keeping).and_then(|()| {
+            keeping.unreadable.names.is_empty().then_some(()).ok_or("a staged copy could not be read")
+        });
+        let Err(why) = kept else { return Ok(keeping) };
+        let mut unreadable = std::mem::take(&mut keeping.unreadable);
+        // What was answered before stays answered: the next answer is about all of them.
+        unreadable.copies.extend_from_slice(without);
+        keeping.undo();
+        Err(NothingKept { why, unreadable })
     }
 
     /// Whether `db` is proven to be the signed-in account's.
@@ -216,6 +263,7 @@ impl<C: CredentialStores> Engine<C> {
         db: &StateDb,
         root: &Path,
         sealed_to: &Path,
+        without: &[PathBuf],
         keeping: &mut Keeping,
     ) -> Result<(), &'static str> {
         const UNREADABLE: &str = "the local list could not be read";
@@ -225,6 +273,7 @@ impl<C: CredentialStores> Engine<C> {
             let mut earlier = 0;
             // The newest copy could not be handed over: the save before it is then the best there is.
             let mut newer_given_up = false;
+            let mut named = false;
             // The newest first: it gets the plain name.
             for write in file.writes.iter().rev() {
                 let staged = match (write.state, &write.payload_path) {
@@ -250,7 +299,9 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 // Before a folder is made for it: a copy that cannot be read, or is damaged, is no file to hand over.
                 let recorded = db.staged_payload_hash(&staged.to_string_lossy()).map_err(|_| UNREADABLE)?;
-                let damaged = hash_of_staged(staged).is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash));
+                let hash = hash_of_staged(staged);
+                let unreadable = hash.is_none();
+                let damaged = hash.is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash));
                 if damaged && !keeping.in_kept_root {
                     keeping.kept.others += 1;
                     newer_given_up = true;
@@ -258,6 +309,29 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 let role = if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) };
                 let mut name = kept_relative_path(file.path.as_deref(), &write.op_id, role);
+                if unreadable {
+                    newer_given_up = true;
+                    if !without.contains(staged) {
+                        if !std::mem::replace(&mut named, true) {
+                            keeping.unreadable.names.extend(name.pop());
+                        }
+                        keeping.unreadable.copies.push(staged.clone());
+                    } else if self.give_a_second_name(keeping, root, staged, name) {
+                        keeping.kept.damaged += 1;
+                        keeping.staged.push(staged.clone());
+                    } else {
+                        keeping.kept.others += 1;
+                        // Nothing is in the folder that was made for it.
+                        if keeping.kept.files + keeping.kept.damaged == 0 {
+                            keeping.drop_folder();
+                        }
+                    }
+                    continue;
+                }
+                // Something could not be read, so nothing will be kept: only the names of the rest are looked for.
+                if !keeping.unreadable.names.is_empty() {
+                    continue;
+                }
                 let sealed = is_sealed(op.metadata_json.as_deref());
                 if damaged && !sealed {
                     if let Some(last) = name.last_mut() {
@@ -307,6 +381,20 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
         Ok(())
+    }
+
+    /// A copy that cannot be read, kept without reading it: the same bytes on the disk under a second name, which stay when
+    /// the staged one goes. `false`: the disk refused (another volume, or the fault is there too).
+    fn give_a_second_name(&self, keeping: &mut Keeping, root: &Path, staged: &Path, mut name: Vec<String>) -> bool {
+        if let Some(last) = name.last_mut() {
+            *last = with_suffix(last, DAMAGED);
+        }
+        let Ok((folder, name)) = self.place_for(keeping, root, name) else { return false };
+        (1..1000)
+            .map(|n| folder.join(if n == 1 { name.clone() } else { with_suffix(&name, &format!(" ({n})")) }))
+            .map(|to| std::fs::hard_link(staged, to))
+            .find(|linked| !matches!(linked, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists))
+            .is_some_and(|linked| linked.is_ok())
     }
 
     /// The folder and the file name for one copy, at its own path in the kept folder (made at the first one). A

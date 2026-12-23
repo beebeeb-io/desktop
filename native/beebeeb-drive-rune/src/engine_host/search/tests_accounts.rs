@@ -201,7 +201,10 @@ fn search_never_answers_another_accounts_names() {
     assert_eq!(source.details("f-other"), None);
     assert!(source.recent().is_empty(), "no recent search of the first account");
     assert_eq!(engine.local_state_refusal(), Some(LocalStateRefused::OtherAccount));
-    assert!(SearchHost::index(&*engine).is_err(), "the engine builds no index of it");
+    assert!(
+        SearchHost::prepare(&*engine).is_err(),
+        "the engine builds no index of it"
+    );
     assert_eq!(
         engine.recent_searches_for(engine.session_turn()),
         Err(LocalStateRefused::OtherAccount)

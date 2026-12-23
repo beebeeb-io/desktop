@@ -400,6 +400,28 @@ fn a_read_that_fails_or_answers_nothing_says_it_could_not_load() {
     assert!(source.locations().is_none());
 }
 
+/// The app started before the network was up: the location that did not load is asked for once Beebeeb was reached,
+/// once; one Beebeeb refused is not.
+#[test]
+fn a_location_missed_offline_is_asked_again_and_a_refused_one_is_not() {
+    let account = account("settings-offline-start@example.eu");
+    account.get_mode.store(DROP_CONNECTION, Ordering::SeqCst);
+    let mut source = EngineSettingsSource::new(signed_in(&account));
+    settle(&mut source);
+    assert!(source.locations().is_none());
+
+    account.get_mode.store(ANSWER, Ordering::SeqCst);
+    assert!(source.ask_again());
+    settle(&mut source);
+    assert_eq!(source.general().storage_location, "Germany");
+    assert!(!source.ask_again(), "it is held");
+
+    account.get_mode.store(SERVER_ERROR, Ordering::SeqCst);
+    let mut refused = EngineSettingsSource::new(source.engine.clone());
+    settle(&mut refused);
+    assert!(!refused.ask_again(), "an answer that says no is an answer");
+}
+
 #[test]
 fn a_slow_reply_never_holds_the_window() {
     let account = account("settings-slow@example.eu");

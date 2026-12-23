@@ -10,12 +10,19 @@
 //! The items are made exactly the way core's `SearchIndex::upsert` makes them (`try_tokenize`, `shard_for_file`,
 //! `shard_for_token`); a name or an id core refuses (over its input limit) has no items, as it has no entry in the index.
 //!
-//! Owns: the numbers. Must not: encrypt, talk to the server or keep anything on disk.
+//! The numbers are kept in `state.db` beside the names (`state_db::search`): a change of a name forgets the numbers of its
+//! buckets in the same transaction, and they are made again from the rows of those buckets alone.
+//!
+//! Owns: how a number is made. Must not: encrypt, talk to the server or keep anything on disk.
 
-use beebeeb_core::search_index::{SearchIndex, try_tokenize};
+use beebeeb_core::search_index::SearchIndex;
+#[cfg(test)]
+use beebeeb_core::search_index::try_tokenize;
+#[cfg(test)]
 use beebeeb_types::limits::MAX_SEARCH_INPUT_BYTES;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use super::LocalSearchIndex;
 
 /// One number per bucket of the local index (the XOR of its items' hashes; an empty bucket is 0).
@@ -35,9 +42,39 @@ fn item(parts: &[&[u8]]) -> u128 {
     u128::from_le_bytes(head)
 }
 
+/// Puts the items of one file in `into`, or takes them out again: the numbers are XORs, so it is the same step. Only the
+/// buckets of `asked` (bit `b` is bucket `b`) are touched. `index` only says which bucket a key falls in.
+pub(super) fn toggle_row(
+    index: &SearchIndex,
+    asked: u64,
+    id: &str,
+    normalized: &str,
+    tokens: &[&str],
+    into: &mut [u128],
+) {
+    let wanted = |bucket: u32| asked >> bucket & 1 == 1;
+    let home = index.shard_for_file(id);
+    if wanted(home) {
+        let mut record: Vec<&[u8]> = vec![b"file", id.as_bytes(), normalized.as_bytes()];
+        record.extend(tokens.iter().map(|token| token.as_bytes()));
+        into[home as usize] ^= item(&record);
+    }
+    for token in tokens {
+        let bucket = index.shard_for_token(token);
+        if wanted(bucket) {
+            into[bucket as usize] ^= item(&[b"posting", token.as_bytes(), id.as_bytes()]);
+        }
+    }
+}
+
 impl BucketDigests {
-    /// The numbers of a whole local index: a scan of every record. [`IncrementalLocalIndex`](super::IncrementalLocalIndex)
-    /// keeps them up to date by [`toggle`](Self::toggle) instead.
+    /// The numbers `state.db` holds, one per bucket.
+    pub(super) fn of(numbers: Vec<u128>) -> Self {
+        Self(numbers)
+    }
+
+    /// The numbers of a whole index in memory: a scan of every record. What the kept ones are held against.
+    #[cfg(test)]
     pub fn scan(local: &LocalSearchIndex) -> Self {
         let mut digests = Self(vec![0; local.index.num_shards() as usize]);
         for (id, record) in &local.records {
@@ -46,8 +83,8 @@ impl BucketDigests {
         digests
     }
 
-    /// Puts the file `id` named `name` in, or takes it out again: the numbers are XORs, so it is the same step.
-    /// `index` only says which bucket a key falls in.
+    /// Puts the file `id` named `name` in, or takes it out again ([`toggle_row`]).
+    #[cfg(test)]
     pub fn toggle(&mut self, index: &SearchIndex, id: &str, name: &str) {
         if self.0.is_empty() {
             self.0 = vec![0; index.num_shards() as usize];
@@ -58,12 +95,8 @@ impl BucketDigests {
         let Ok(parsed) = try_tokenize(name) else {
             return;
         };
-        let mut record: Vec<&[u8]> = vec![b"file", id.as_bytes(), parsed.normalized.as_bytes()];
-        record.extend(parsed.tokens.iter().map(|token| token.as_bytes()));
-        self.0[index.shard_for_file(id) as usize] ^= item(&record);
-        for token in &parsed.tokens {
-            self.0[index.shard_for_token(token) as usize] ^= item(&[b"posting", token.as_bytes(), id.as_bytes()]);
-        }
+        let tokens: Vec<&str> = parsed.tokens.iter().map(String::as_str).collect();
+        toggle_row(index, !0, id, &parsed.normalized, &tokens, &mut self.0);
     }
 
     /// The number of `bucket` (0 for a bucket that holds nothing, and for one this index does not have).
