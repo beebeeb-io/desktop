@@ -128,14 +128,14 @@ jobs:
           fi
           echo "RELEASE_BLOCKERS.md lists no item for windows"
 
-      # A native release is Windows only: the notes carry the "macOS: not in this release" line (--no-macos), and
-      # every sentence about updating names Windows. Authored notes stay mandatory (docs/RELEASING.md).
+      # A native release is for Windows and macOS, with one set of notes: they carry the macOS install line, and every
+      # other sentence about updating names Windows. Authored notes stay mandatory (docs/RELEASING.md).
       - name: Validate authored release notes
         shell: bash
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
-        run: node scripts/release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md --no-macos
+        run: node scripts/release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md
 
   test:
     name: Run release test gate

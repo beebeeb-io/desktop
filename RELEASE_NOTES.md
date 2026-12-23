@@ -55,6 +55,8 @@
 
 This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
 
+For Macs that still have Beebeeb 0.9.2 or older:
+
 On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
