@@ -45,9 +45,11 @@
 
 ### Verification
 
-- Tests on Windows, macOS and Linux: OPEN, the lead fills in the numbers of the final code.
-- By hand on Windows and on a Mac: OPEN, the lead fills in what the one run showed.
-- Not verified: OPEN. Linux on real hardware.
+- Tests: all existing tests of the engine, the app and the updater ran once, on a Mac, on Linux and for the engine on Windows. What was red was repaired and run again: mostly tests that asked for the behaviour of another system, one test that uses memory, and one list of photos that asked too often after a cut answer.
+- By hand on Windows 11, with a second device on the same account: the update from 0.9.3 with 4,430 items (still signed in, nothing downloaded again, a change sent), and 64 steps with saves, renames, moves, deletes, undo, two devices at once, the app closed or stopped half way, no connection, a lost sync folder and a shared folder with "Can edit". Two faults were found in this version, repaired, and looked at again in the new build: the delete of one downloaded file was not sent, and a renamed file kept its "syncing" mark.
+- By hand on a Mac: the finished build is tried once before it is published.
+- Still not right, and no file is lost: a file with a name that Windows does not allow, moved to another folder on the PC, stays where it was in your account; a program that saves in a large file while it is still downloading has to wait for the download.
+- Not verified: Linux on real hardware.
 
 ### Install / Update
 
