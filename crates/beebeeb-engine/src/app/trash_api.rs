@@ -309,7 +309,7 @@ impl<C: CredentialStores> Engine<C> {
             && state.session() == session
             && let Ok(Err(error)) = state.with(|db| crate::engine_bridge::trashes_wait(db, file_ids, more))
         {
-            tracing::warn!(%error, "the wait of the deletes of one press could not be set");
+            tracing::warn!(%error, "the wait of more than one delete in the app could not be set");
         }
     }
 
