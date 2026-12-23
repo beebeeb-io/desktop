@@ -17,7 +17,9 @@ Modules 1–42, sorted by path.
 | `cf_streaming.rs` | LD-0105 (Windows Cloud Files streaming), the local records: - **The placeholder's minted version (task 2180, Option 1; spec S3, I4).** When | — |
 | `conn.rs` | `conn` items split out of `state_db.rs`. | — |
 | `conn_lock.rs` | dc-163: the state database's connection lock, re-entrant for the thread that holds a write batch. | — |
+| `content_opens.rs` | `sync_state`: which keys open the content of the version a shared file is at, once its content was asked for. | — |
 | `custody.rs` | Folder custody, owned keys and the shared-index dirty flags (split out of `state_db.rs`). | — |
+| `ended_shares.rs` | 0.9.4: what stays of a share that ended (its owner took the access away, it ran out, it is not in the list of shares any more). | — |
 | `error.rs` | The state database's own error type, for the seams that are no longer strings. | — |
 | `files.rs` | File rows: upsert, lookup, status, content versions and contract state (split out of `state_db.rs`). | — |
 | `fill.rs` | Which version the bytes in a Windows placeholder are of, as the row records it, for the whole-file fetch (`windows_cf::fill_guard`): a place | — |
@@ -30,11 +32,12 @@ Modules 1–42, sorted by path.
 | `ids.rs` | The four values the state database identifies a row, a version and a claim by. | — |
 | `keep_both_edit.rs` | An edit in the sync folder that the server refused because the file moved on: which parked operations may be ended by keeping both, and the | — |
 | `kept.rs` | What this PC keeps (Available offline), read in one query each: the kept rows for This PC's list, and the count and size for a line that onl | — |
-| `kept_marks.rs` | The "Available offline" marks of an account whose local data a Mac's account switch cleared: a table of its own, one row per account. | — |
+| `kept_marks.rs` | The "Available offline" marks of an account whose local data a Mac's account switch clears: one row per account in a table of their own, wit | — |
 | `landing.rs` | Finder writes, accept, the landing transaction and held edits (split out of `state_db.rs`). | — |
 | `missing_files.rs` | 0.9.4: the synced files whose entry in the sync folder is gone without a delete this app saw (`watcher/missing_files.rs`): the rows to compa | — |
 | `moved_places.rs` | 0.9.4: the items whose entry in the sync folder is not where their row says. | — |
 | `name_unreadable.rs` | dc-136b: a row whose newest server name could not be decrypted (an old client, a wrong key, a damaged blob). | — |
+| `new_in_share.rs` | New files and folders in a folder somebody else shared with this account: where one is, by the rows of the folders above it, and the change | — |
 | `ops.rs` | The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`). | — |
 | `over_placeholder.rs` | W4: the version a plain file is based on that was put over an online-only file never opened on this PC. | — |
 | `parent_trashed.rs` | 0.9.3: the queued changes whose folder is in the Trash, read from the queue (never from `files`: an account can hold hundreds of thousands o | — |
@@ -44,8 +47,4 @@ Modules 1–42, sorted by path.
 | `read_only.rs` | Why a state database could not be opened for reading only ([`StateDb::open_read_only`]): one reason per case a viewer tells apart. | — |
 | `reconcile.rs` | `reconcile` items split out of `state_db.rs`. | — |
 | `reconcile_tests/pass.rs` | The reconcile pass against a real database (tasks 1888 + 2226). | — |
-| `release_refused.rs` | 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped, and their release, once per d | — |
-| `removals.rs` | Trashing, pruning, removed folders and the kept copies of a conflict (split out of `state_db.rs`). | — |
-| `schema.rs` | Opening the database and its schema migration (split out of `state_db.rs`). | — |
-| `search_push.rs` | Where the push of the search index keeps its place: one `sync_state` row, `search_push`, its value the progress as JSON (what each bucket of | — |
-| `search_recent.rs` | The recent searches of Search (DW-0801): one `sync_state` row per account, `search_recent:{user id}`, its value the searches as a JSON list, | — |
+| `release_refused.rs` | 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped, and their release, once each | — |
