@@ -59,6 +59,10 @@ impl EngineBridge {
         if same_name && same_parent {
             return Ok(placed(where_it_is(file_id, "unchanged place; nothing to send")));
         }
+        // The server's Trash takes it with its folder, whatever this change says.
+        if self.is_in_trash(row.parent_id.as_deref())? {
+            return Err(anyhow::Error::new(ItemInTrash));
+        }
 
         let item_contract = self.ensure_item_allows_shared_write(&file_id, "modify")?;
         self.refuse_protected_drive_change(&file_id, &target, item_contract.as_ref())?;
@@ -102,11 +106,15 @@ impl EngineBridge {
         if row.parent_id == parent_id || parent_id.as_deref().is_some_and(crate::state_db::is_file_provider_trash) {
             return Ok((parent_id, turn));
         }
+        let out_of_trash = self.is_in_trash(row.parent_id.as_deref())?;
         // An error is a folder that is read-only for this account.
         match self.folder_to_move_into(file_id, parent_id.as_deref()) {
-            Ok(Some(_)) => Ok((parent_id, turn)),
-            Ok(None) | Err(_) => {
-                tracing::warn!(file_id = %file_id, "a save moves its file into a folder that takes no items: kept in place");
+            Ok(Some(_)) if !out_of_trash => Ok((parent_id, turn)),
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    file_id = %file_id,
+                    "a save moves its file out of the Trash or into a folder that takes no items: kept in place"
+                );
                 Ok((row.parent_id, turn))
             }
         }
@@ -141,6 +149,21 @@ impl EngineBridge {
             return Err(anyhow::Error::new(SaveMovePutBack).into());
         }
         Ok(Err(error))
+    }
+
+    /// Whether the folder `parent_id`, or one above it, is in the Trash or on its way there.
+    fn is_in_trash(&self, parent_id: Option<&str>) -> anyhow::Result<bool> {
+        let mut above = parent_id.map(str::to_string);
+        for _ in 0..MOST_LEVELS {
+            let Some(folder) = above.map(|id| self.db.get_file(&id)).transpose()?.flatten() else {
+                return Ok(false);
+            };
+            if folder.status == FileStatus::Trashing {
+                return Ok(true);
+            }
+            above = folder.parent_id;
+        }
+        Ok(false)
     }
 
     /// The path of the folder `parent_id` (`""`: the top level) when `file_id` can move into it. `None`: it has no row,

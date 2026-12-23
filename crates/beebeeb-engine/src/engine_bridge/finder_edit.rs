@@ -863,24 +863,33 @@ impl EngineBridge {
         // the change feed immediately presents the item under the trash
         // container (trash step 2) while the server trash converges, and a
         // failed enqueue leaves the row untouched (nothing hidden without a
-        // queued op).
-        let row = match guard {
-            crate::backup_protect::DriveGuard::Check => crate::state_db::QueuedRow::Trashed { file_id },
-            crate::backup_protect::DriveGuard::Decided => crate::state_db::QueuedRow::TrashedWithContents { file_id },
-        };
-        self.enqueue_finder_operation(
-            OperationKind::TrashFile,
-            Some(file_id.to_string()),
-            None,
-            None,
-            payload,
-            None,
-            parse_base_version_number(base_version_identifier.as_deref()),
-            item_contract
-                .as_ref()
-                .and_then(|contract| contract.current_object_version_id.clone()),
-            row,
-        )
-        .map_err(land_error_to_anyhow)
+        // queued op). What is in a folder goes along: from then on Finder copies
+        // out of the Trash and moves nothing, as the server takes it with the folder.
+        let row = crate::state_db::QueuedRow::TrashedWithContents { file_id };
+        let queued = self
+            .enqueue_finder_operation(
+                OperationKind::TrashFile,
+                Some(file_id.to_string()),
+                None,
+                None,
+                payload,
+                None,
+                parse_base_version_number(base_version_identifier.as_deref()),
+                item_contract
+                    .as_ref()
+                    .and_then(|contract| contract.current_object_version_id.clone()),
+                row,
+            )
+            .map_err(land_error_to_anyhow)?;
+        // Finder reads what is in the folder again now, not at the next tick, which may wait for a connection.
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(self.db.get_file(file_id), Ok(Some(row)) if row.is_dir()) {
+            crate::file_provider_port::tell_finder(crate::file_provider_port::FinderTell {
+                working_set: true,
+                ids: vec![file_id.to_string()],
+                containers: Vec::new(),
+            });
+        }
+        Ok(queued)
     }
 }

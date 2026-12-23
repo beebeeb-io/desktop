@@ -679,3 +679,74 @@ fn a_change_made_elsewhere_during_the_wait_is_asked_for_afterwards() {
     assert!(bridge.db.peek_resnapshot_request().unwrap().is_some());
     drop(server.finish());
 }
+
+/// A move in Finder that is refused: the answer for an item in the Trash.
+fn refused_in_the_trash(bridge: &EngineBridge, name: &str, parent: Option<&str>) -> bool {
+    let error = bridge
+        .queue_file_provider_modify(FinderWriteTarget {
+            file_id: Some(FILE.into()),
+            parent_id: parent.map(str::to_string),
+            filename: name.into(),
+            rel_path: None,
+            kind: FinderWriteItemKind::File,
+            contents_path: None,
+            content_type: None,
+            base_version_identifier: Some("1".into()),
+        })
+        .unwrap_err();
+    engine_cause::<ItemInTrash>(&error).is_some()
+}
+
+/// A folder deleted in Finder before the server heard of it: what is in it, also in a folder below, is in the Trash with
+/// it at once, Finder is told once, and nothing is moved out of there.
+#[test]
+fn what_is_in_a_deleted_folder_is_not_moved_out_of_the_trash() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([169u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    send(&bridge, DOCS, "Docs", Some(OTHER), FinderWriteItemKind::Folder);
+    let port = Arc::new(crate::file_provider_port::FinderCopiesPort::default());
+    crate::file_provider_port::with_port(port.clone(), || bridge.queue_finder_delete(OTHER, None).unwrap());
+    assert_eq!(port.signals(), 1);
+    for id in [OTHER, DOCS, FILE] {
+        assert_eq!(status(&bridge, id), FileStatus::Trashing, "{id}");
+    }
+    for parent in [Some(THIRD), None] {
+        assert!(refused_in_the_trash(&bridge, "notes.txt", parent));
+    }
+    assert!(ops(&bridge, FILE).is_empty());
+    assert_eq!(place(&bridge, FILE), at("Other/Docs/notes.txt", Some(DOCS)));
+    drop(server.finish());
+}
+
+/// The same for an item whose own row is still live in there: an earlier version marked only the folder.
+#[test]
+fn a_live_row_below_a_deleted_folder_is_not_moved_either() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([170u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    send(&bridge, DOCS, "Docs", Some(OTHER), FinderWriteItemKind::Folder);
+    bridge.db.set_status(OTHER, FileStatus::Trashing).unwrap();
+    assert!(refused_in_the_trash(&bridge, "notes.txt", Some(THIRD)));
+    assert!(refused_in_the_trash(&bridge, "renamed.txt", Some(DOCS)));
+    assert!(ops(&bridge, FILE).is_empty());
+    assert_eq!(place(&bridge, FILE), at("Other/Docs/notes.txt", Some(DOCS)));
+    drop(server.finish());
+}
+
+/// The delete of a folder is taken back: what went with it is live again and can be moved, what was in the Trash on its
+/// own stays there.
+#[test]
+fn a_folder_taken_back_leaves_what_was_in_the_trash_on_its_own() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([171u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    send(&bridge, THIRD, "Third", Some(DOCS), FinderWriteItemKind::Folder);
+    bridge.db.mark_subtree_trashing(FILE).unwrap();
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    assert_eq!(status(&bridge, THIRD), FileStatus::Trashing);
+    assert!(bridge.db.undo_unsent_trash(DOCS, &std::collections::HashSet::new()).unwrap());
+    assert_ne!(status(&bridge, DOCS), FileStatus::Trashing);
+    assert_ne!(status(&bridge, THIRD), FileStatus::Trashing);
+    assert_eq!(status(&bridge, FILE), FileStatus::Trashing);
+    send(&bridge, THIRD, "Third", Some(OTHER), FinderWriteItemKind::Folder);
+    assert_eq!(place(&bridge, THIRD), at("Other/Third", Some(OTHER)));
+    drop(server.finish());
+}
