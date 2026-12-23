@@ -400,6 +400,7 @@ impl EngineBridge {
         let owner_only = self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref());
         if owner_only.is_some() {
             payload["owner_only"] = serde_json::Value::Bool(true);
+            payload["owner_only_in"] = target.parent_id.clone().into();
         }
         payload["vacated_parent_id"] = vacated_parent.into();
         let op = self.finder_operation(
@@ -696,6 +697,7 @@ impl EngineBridge {
             .and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()));
         if owner_only.is_some() {
             prepared.payload["owner_only"] = serde_json::Value::Bool(true);
+            prepared.payload["owner_only_in"] = target.parent_id.clone().into();
         }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;

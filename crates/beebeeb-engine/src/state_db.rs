@@ -640,7 +640,8 @@ mod missing_files;
 pub use missing_files::LocalFile;
 // A rename or move made here that the server does not have yet: what waits for it, and its undo.
 mod local_moves;
-use local_moves::save_move_waits_conn;
+use local_moves::{PastSave, past_refused_save_conn, save_move_waits_conn, sent_change_conn, unblock_move_out_conn};
+use local_moves::{moves_into_deleted_go_back_conn, note_own_trash_of_moved_folders_conn, saves_follow_conn};
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;

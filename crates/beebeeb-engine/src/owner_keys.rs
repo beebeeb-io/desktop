@@ -1213,20 +1213,55 @@ pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the w
 
 /// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
 /// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
-static OWNER_ONLY_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves {
+    untold: false,
+    last: None,
+});
 
-/// The item of `metadata` (an op's) moved into a shared folder and only the person can open it.
+struct OwnerOnlyMoves {
+    untold: bool,
+    /// The last such move, once the person was told: those that follow it soon are the same drag, or the same work.
+    last: Option<std::time::Instant>,
+}
+
+/// This long without such a move, the next one is told again.
+const TOLD_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn owner_only_moves() -> std::sync::MutexGuard<'static, OwnerOnlyMoves> {
+    OWNER_ONLY_MOVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The item of `metadata` (an op's) moved into a shared folder and only the person can open it. Nothing when the server
+/// said that nobody else has the folder any more.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
-    if metadata["owner_only"] == serde_json::Value::Bool(true) {
-        OWNER_ONLY_MOVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if metadata["owner_only"] != serde_json::Value::Bool(true)
+        || metadata["owner_only_in"].as_str().is_some_and(moves::shared_now::ended)
+    {
+        return;
+    }
+    let mut moves = owner_only_moves();
+    match moves.last {
+        Some(last) if last.elapsed() < TOLD_AGAIN_AFTER => moves.last = Some(std::time::Instant::now()),
+        _ => moves.untold = true,
     }
 }
 
-/// Whether such a move landed since the last call.
+/// Whether such a move landed that nobody was told of yet; the caller tells it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn take_owner_only_move() -> bool {
-    OWNER_ONLY_MOVED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    let mut moves = owner_only_moves();
+    let untold = std::mem::take(&mut moves.untold);
+    if untold {
+        moves.last = Some(std::time::Instant::now());
+    }
+    untold
+}
+
+/// The account's data left this device: the next account is told nothing of its moves.
+pub(crate) fn forget_owner_only_moves() {
+    *owner_only_moves() = OwnerOnlyMoves { untold: false, last: None };
+    moves::shared_now::forget();
 }
 
 /// Recoverable item copy. Only an authenticated, decrypted label may be passed here.

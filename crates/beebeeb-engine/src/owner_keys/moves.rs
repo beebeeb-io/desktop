@@ -4,30 +4,30 @@
 use super::*;
 
 impl crate::engine_bridge::EngineBridge {
-    /// `id` and every descendant in the local mirror, or `None` when the
-    /// mirror's bound is reached: a silent stop would under-adopt a move.
-    fn subtree_ids(&self, id: &str) -> Option<Vec<String>> {
-        const MAX_IDS: usize = 20_000;
-        let entries = self.db().list_files().ok()?;
+    /// What somebody else added, of `id` and everything in it, in the local mirror. Items of the person's own are walked
+    /// and not counted: they need nothing, however many there are.
+    fn foreign_ids_in(&self, id: &str) -> anyhow::Result<Vec<String>> {
+        let entries = self.db().list_files()?;
         let mut by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
         for entry in &entries {
             if let Some(parent) = entry.parent_id.as_deref() {
                 by_parent.entry(parent).or_default().push(entry.file_id.as_str());
             }
         }
-        let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
-        let mut stack = vec![id.to_string()];
+        let mut seen: HashSet<&str> = HashSet::from([id]);
+        let mut stack = vec![id];
         while let Some(parent) = stack.pop() {
-            for child in by_parent.get(parent.as_str()).into_iter().flatten() {
-                if seen.insert((*child).to_string()) {
-                    stack.push((*child).to_string());
+            for child in by_parent.get(parent).into_iter().flatten() {
+                if seen.insert(child) {
+                    stack.push(child);
                 }
             }
-            if seen.len() > MAX_IDS {
-                return None;
-            }
         }
-        Some(seen.into_iter().collect())
+        Ok(seen
+            .into_iter()
+            .filter(|id| beebeeb_core::item_id::is_foreign_item_id(id).unwrap_or(false))
+            .map(str::to_string)
+            .collect())
     }
 
     /// A19: an owner move that takes an item (or a subtree) out of the shared
@@ -52,20 +52,17 @@ impl crate::engine_bridge::EngineBridge {
         if from_root.is_some() && self.shared_folder_root_of(new_parent) == from_root {
             return Ok(());
         }
-        let subtree = self
-            .subtree_ids(item_id)
-            .ok_or_else(|| MoveNeedsAdoption("it holds more items than this device can check at once".into()))?;
-        let foreign: Vec<String> = subtree
-            .into_iter()
-            .filter(|id| beebeeb_core::item_id::is_foreign_item_id(id).unwrap_or(false))
-            .collect();
+        self.ask_whether_shared_now(item_id, new_parent).await?;
+        let foreign = self.foreign_ids_in(item_id)?;
         // §5: above ten thousand foreign items the move is refused, not judged
         // from a truncated list.
         ensure_adoption_bound(foreign.len())?;
-        // A shared folder that moves along keeps the custody of its own items.
+        // A shared folder that moves along keeps the custody of its own items. Out of a shared folder nothing in it is
+        // shared by itself (the server allows no share in a share): a folder that says so was shared once, and the key
+        // that opened its items went with the share.
         let foreign: Vec<String> = foreign
             .into_iter()
-            .filter(|id| !self.in_shared_folder_below(id, item_id))
+            .filter(|id| from_root.is_some() || !self.in_shared_folder_below(id, item_id))
             .collect();
         if foreign.is_empty() {
             return Ok(());
@@ -94,6 +91,46 @@ impl crate::engine_bridge::EngineBridge {
             }
             None => Ok(()),
         }
+    }
+
+    /// Before a move the person is told of ([`OWNER_ONLY_NOTICE`]): whether the folder it goes into is shared at this
+    /// moment. This device keeps a folder's custody after the sharing ended, and then nobody else is in there to tell of.
+    /// The answer is kept a minute; without one (no connection, another server) the person is told, as before.
+    async fn ask_whether_shared_now(&self, item_id: &str, new_parent: Option<&str>) -> anyhow::Result<()> {
+        let Some(folder) = new_parent.filter(|_| cfg!(any(target_os = "macos", test))) else {
+            return Ok(());
+        };
+        if self.owner_only_notice(Some(item_id), new_parent).is_none() || shared_now::known(folder) {
+            return Ok(());
+        }
+        let scope = self.owner_key_scope();
+        let asked = tokio::join!(self.api().sent_folder_invites(), self.api().own_share_links());
+        scope.check()?;
+        let (Ok(invites), Ok(links)) = asked else {
+            return Ok(());
+        };
+        let mut shared: HashSet<&str> = HashSet::new();
+        for invite in invites["invites"].as_array().into_iter().flatten() {
+            if matches!(invite["status"].as_str(), Some("invited" | "claimed" | "approved")) {
+                shared.extend(invite["file_id"].as_str());
+            }
+        }
+        for link in links["shares"].as_array().into_iter().flatten() {
+            if link["revoked"] != true {
+                shared.extend(link["file_id"].as_str());
+            }
+        }
+        let mut current = Some(folder.to_string());
+        for _ in 0..512 {
+            let Some(id) = current else { break };
+            if shared.contains(id.as_str()) {
+                shared_now::set(folder, true);
+                return Ok(());
+            }
+            current = self.db().get_file(&id)?.and_then(|row| row.parent_id);
+        }
+        shared_now::set(folder, false);
+        Ok(())
     }
 
     /// Whether `id` is in a shared folder that is `top` or inside it: a walk of the rows, ending at `top`.
@@ -128,6 +165,40 @@ impl crate::engine_bridge::EngineBridge {
             return None;
         }
         self.owner_only_notice(Some(item_id), new_parent)
+    }
+}
+
+/// What the server said a moment ago of the folders own items were moved into (`ask_whether_shared_now`).
+pub(super) mod shared_now {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const KEPT: Duration = Duration::from_secs(60);
+    static ANSWERS: Mutex<Option<HashMap<String, (bool, Instant)>>> = Mutex::new(None);
+
+    fn with<T>(act: impl FnOnce(&mut HashMap<String, (bool, Instant)>) -> T) -> T {
+        let mut answers = ANSWERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let answers = answers.get_or_insert_with(HashMap::new);
+        answers.retain(|_, (_, at)| at.elapsed() < KEPT);
+        act(answers)
+    }
+
+    pub(super) fn known(folder: &str) -> bool {
+        with(|answers| answers.contains_key(folder))
+    }
+
+    pub(super) fn set(folder: &str, shared: bool) {
+        with(|answers| answers.insert(folder.to_string(), (shared, Instant::now())));
+    }
+
+    /// The server said nobody has `folder` now, nor a folder above it.
+    pub(in crate::owner_keys) fn ended(folder: &str) -> bool {
+        with(|answers| answers.get(folder).is_some_and(|(shared, _)| !shared))
+    }
+
+    pub(in crate::owner_keys) fn forget() {
+        with(HashMap::clear);
     }
 }
 

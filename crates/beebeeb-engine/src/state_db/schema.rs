@@ -836,6 +836,13 @@ impl StateDb {
             "acknowledged_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        // The trash of a folder asks for the moves that are still to be sent (`MOVES_IN_QUEUE`): this holds only those, not
+        // the uploads that wait. A folder in the Trash is asked for every tick until the server has it there.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_moves_out ON operation_queue(file_id)
+                 WHERE kind = 'move_file'
+                    OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1;",
+        )?;
         Ok(())
     }
 }

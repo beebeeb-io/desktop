@@ -1,8 +1,9 @@
 //! A rename or move made on this computer whose op is still queued: what waits for it, and how the row goes back when the
 //! server refuses it.
 //!
-//! Owns: the undo of the row's new place, and what a save that also moved its file waits for (`ops.rs` asks it).
-//! Must not: queue anything (`landing.rs` `enqueue_app_rename` does), or touch the disk.
+//! Owns: the undo of the row's new place, what a save that also moved its file waits for, and how a rename or move goes
+//! ahead of a save the account cannot take now (`ops.rs` asks both).
+//! Must not: queue a change the person did not make (`landing.rs` `enqueue_app_rename` queues theirs), or touch the disk.
 //! Tests: engine_bridge/tests/finder_move.rs, engine_bridge/tests/app_rename_pull.rs
 
 use super::*;
@@ -102,8 +103,9 @@ fn place_row_conn(
 
 /// `file_id` and what is in it went to the Trash here only with the folder an unsent move had put it in: on the server it
 /// never was in that folder. They are live again; what has a trash of its own queued stays, with everything in it.
-/// Returns how many rows changed.
-fn out_of_trash_conn(conn: &Connection, file_id: &str) -> Result<usize> {
+/// Returns how many rows changed. `own` (a JSON list): items that were in the Trash on their own before; they stay there,
+/// with what is in them.
+fn out_of_trash_conn(conn: &Connection, file_id: &str, own: &str) -> Result<usize> {
     let trashed: Vec<String> = conn
         .prepare_cached(
             "WITH RECURSIVE own(id) AS (
@@ -112,10 +114,11 @@ fn out_of_trash_conn(conn: &Connection, file_id: &str) -> Result<usize> {
                     AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = f.file_id AND q.kind = 'trash_file')
                  UNION
                  SELECT f.file_id FROM own JOIN files f ON f.parent_id = own.id
-                  WHERE NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = f.file_id AND q.kind = 'trash_file'))
+                  WHERE NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = f.file_id AND q.kind = 'trash_file')
+                    AND f.file_id NOT IN (SELECT value FROM json_each(?2)))
              SELECT f.file_id FROM own JOIN files f ON f.file_id = own.id WHERE f.status = 'trashing'",
         )?
-        .query_map(params![file_id], |row| row.get(0))?
+        .query_map(params![file_id, own], |row| row.get(0))?
         .collect::<Result<_>>()?;
     for id in &trashed {
         conn.execute(
@@ -212,149 +215,9 @@ impl StateDb {
         allow(dead_code)
     )]
     pub fn put_back_refused_rename(&self, op: &PendingOperation, item_in_trash: bool) -> Result<bool> {
-        let Some(file_id) = op.file_id.as_deref() else {
-            return Ok(false);
-        };
-        let Some(metadata) = op
-            .metadata_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        else {
-            return Ok(false);
-        };
-        let holds_the_row = metadata["local_rename"] == serde_json::Value::Bool(true);
-        // Put back before, tried again by the person and refused again: it only ends.
-        if !holds_the_row && metadata["put_back"] != serde_json::Value::Bool(true) {
-            return Ok(false);
-        }
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let end_op = |tx: &Connection| {
-            tx.execute(
-                if cfg!(target_os = "windows") {
-                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
-                      WHERE op_id = ?1 AND json_valid(metadata_json)"
-                } else {
-                    "UPDATE operation_queue
-                        SET attempts = max_attempts,
-                            metadata_json = json_set(metadata_json, '$.local_rename', json('false'), '$.put_back', json('true'))
-                      WHERE op_id = ?1 AND json_valid(metadata_json)"
-                },
-                params![op.op_id],
-            )
-        };
-        let row: Option<(String, Option<String>)> = tx
-            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
-            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (true, Some(vacated_path), Some((current_path, current_parent))) =
-            (holds_the_row, metadata["vacated_path"].as_str(), row)
-        else {
-            end_op(&tx)?;
-            tx.commit()?;
-            return Ok(false);
-        };
-        let vacated_parent = metadata["vacated_parent_id"].as_str();
-        if cfg!(target_os = "windows") {
-            end_op(&tx)?;
-            let still_the_ops = current_parent == op.parent_id && op.target_path.as_deref() == Some(leaf_of(&current_path));
-            let put_back = still_the_ops && {
-                let folder = folder_path_conn(&tx, vacated_parent, folder_of(vacated_path))?;
-                let back = (folder.as_str(), vacated_parent);
-                place_row_conn(&tx, file_id, (&current_path, current_parent.as_deref()), back, leaf_of(vacated_path))?
-            };
-            tx.commit()?;
-            return Ok(put_back);
-        }
-        let moves = op.kind == OperationKind::MoveFile;
-        let back_in_trash = moves && in_trash_conn(&tx, vacated_parent)?;
-        let to_top = back_in_trash
-            && !item_in_trash
-            && op.parent_id.is_some()
-            && metadata["to_top"] != serde_json::Value::Bool(true)
-            && tx.execute(
-                "UPDATE operation_queue
-                    SET parent_id = NULL, target_path = ?2, attempts = 0,
-                        next_retry_at = CAST(strftime('%s', 'now') AS INTEGER),
-                        paused_reason = NULL, last_error = NULL, last_error_class = NULL,
-                        metadata_json = json_remove(json_set(metadata_json, '$.to_top', json('true')),
-                                                    '$.name_encrypted', '$.owner_only')
-                  WHERE op_id = ?1 AND json_valid(metadata_json)",
-                params![op.op_id, leaf_of(vacated_path)],
-            )? == 1;
-        if !to_top {
-            end_op(&tx)?;
-        }
-        let (back_folder, back_parent) = if to_top {
-            (String::new(), None)
-        } else {
-            (
-                folder_path_conn(&tx, vacated_parent, folder_of(vacated_path))?,
-                vacated_parent,
-            )
-        };
-        // A later change of the item started where this one put it, which the server never had: it starts where this
-        // one did, so its own refusal goes back to the server's place.
-        later_change_starts_at_conn(
-            &tx,
-            &op.op_id,
-            file_id,
-            (
-                if to_top { "" } else { folder_of(vacated_path) },
-                back_parent,
-            ),
-            Some(leaf_of(vacated_path)),
-            None,
-        )?;
-        if moves && op.parent_id.as_deref() != back_parent {
-            // The saves made since: one that moved nothing lands where the file is, one that moved it on left the
-            // folder this op started in.
-            tx.execute(
-                "UPDATE operation_queue SET parent_id = ?4
-                 WHERE file_id = ?2 AND kind IN ('upload_version', 'upload_file') AND parent_id IS ?3
-                   AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?1)
-                   AND IFNULL(CASE WHEN json_valid(metadata_json)
-                                   THEN json_extract(metadata_json, '$.parent_changed') END, 0) != 1",
-                params![op.op_id, file_id, op.parent_id, back_parent],
-            )?;
-            tx.execute(
-                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_parent_id', ?4)
-                 WHERE file_id = ?2 AND kind IN ('upload_version', 'upload_file') AND parent_id IS NOT ?3
-                   AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?1)
-                   AND CASE WHEN json_valid(metadata_json)
-                       THEN json_extract(metadata_json, '$.parent_changed') = 1
-                            AND json_extract(metadata_json, '$.vacated_parent_id') IS ?3 END",
-                params![op.op_id, file_id, op.parent_id, back_parent],
-            )?;
-        }
-        // The folder and the name go back each on its own: only what is still as this op made it. A later change of the
-        // other one is the person's.
-        let leaf = leaf_of(&current_path);
-        let back_leaf = if op.target_path.as_deref() == Some(leaf) {
-            leaf_of(vacated_path)
-        } else {
-            leaf
-        };
-        let still_there = current_parent == op.parent_id;
-        let back = if still_there {
-            (back_folder.as_str(), back_parent)
-        } else {
-            (folder_of(&current_path), current_parent.as_deref())
-        };
-        let went_with_the_folder = moves
-            && still_there
-            && !item_in_trash
-            && (to_top || !back_in_trash)
-            && gone_or_in_trash_conn(&tx, op.parent_id.as_deref())?;
-        let mut changed = place_row_conn(&tx, file_id, (&current_path, current_parent.as_deref()), back, back_leaf)?;
-        if went_with_the_folder && out_of_trash_conn(&tx, file_id)? > 0 {
-            changed = true;
-            if !to_top {
-                tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
-            }
-            // The server's list says where the item is, or that it is in the Trash after all.
-            Self::request_resnapshot_conn(&tx)?;
-        }
+        let changed = put_back_refused_rename_conn(&tx, op, item_in_trash)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -365,85 +228,54 @@ impl StateDb {
     /// there. The new name stays: the upload publishes it itself. `false`: `op` is no such save, and nothing changes.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub fn put_back_move_of_save(&self, op: &PendingOperation) -> Result<bool> {
-        let Some(file_id) = op.file_id.as_deref() else {
-            return Ok(false);
-        };
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let metadata: serde_json::Value = tx
-            .query_row(
-                "SELECT metadata_json FROM operation_queue
-                 WHERE op_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')",
-                params![op.op_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        let left = metadata["vacated_parent_id"].as_str();
-        if metadata["parent_changed"] != serde_json::Value::Bool(true)
-            || metadata["operation"].as_str() == Some("create_file")
-            || left == op.parent_id.as_deref()
-        {
-            return Ok(false);
-        }
-        let back_in_trash = in_trash_conn(&tx, left)?;
-        let to_top = back_in_trash && op.parent_id.is_some() && metadata["to_top"] != serde_json::Value::Bool(true);
-        let back_parent = left.filter(|_| !to_top);
-        let metadata_sql = if to_top {
-            "json_remove(json_set(metadata_json, '$.to_top', json('true')), '$.owner_only')"
-        } else {
-            "json_remove(json_set(metadata_json, '$.parent_changed', json('false')), '$.vacated_parent_id', '$.owner_only')"
-        };
-        tx.execute(
-            &format!(
-                "UPDATE operation_queue SET parent_id = ?3, metadata_json = {metadata_sql}
-                 WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
-                   AND parent_id IS ?2
-                   AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1"
-            ),
-            params![file_id, op.parent_id, back_parent],
-        )?;
-        // A later save or move that took the file on from there left the folder this one started in.
-        tx.execute(
-            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_parent_id', ?3)
-             WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
-               AND parent_id IS NOT ?2
-               AND CASE WHEN json_valid(metadata_json)
-                   THEN json_extract(metadata_json, '$.parent_changed') = 1
-                        AND json_extract(metadata_json, '$.vacated_parent_id') IS ?2 END",
-            params![file_id, op.parent_id, back_parent],
-        )?;
-        let back_folder = folder_path_conn(&tx, back_parent, "")?;
-        later_change_starts_at_conn(
-            &tx,
-            &op.op_id,
-            file_id,
-            (&back_folder, back_parent),
-            None,
-            Some(op.parent_id.as_deref()),
-        )?;
-        let row: Option<(String, Option<String>)> = tx
-            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
-            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if let Some((path, parent)) = row.filter(|(_, parent)| *parent == op.parent_id) {
-            let went_with_the_folder =
-                (to_top || !back_in_trash) && gone_or_in_trash_conn(&tx, op.parent_id.as_deref())?;
-            place_row_conn(
-                &tx,
-                file_id,
-                (&path, parent.as_deref()),
-                (&back_folder, back_parent),
-                leaf_of(&path),
-            )?;
-            if went_with_the_folder && out_of_trash_conn(&tx, file_id)? > 0 {
-                Self::request_resnapshot_conn(&tx)?;
-            }
+        let put_back = put_back_move_of_save_conn(&tx, op)?;
+        tx.commit()?;
+        Ok(put_back)
+    }
+
+    /// The renames and moves the server refused, or that were given up, whose row was not put back because the engine
+    /// stopped in between: they are put back now. Returns how many.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn put_back_given_up_renames(&self) -> Result<usize> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let given_up = local_changes_conn(&tx, "(attempts >= max_attempts OR paused_reason = 'permission')", params![])?;
+        for op in &given_up {
+            put_back_refused_rename_conn(&tx, op, false)?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(given_up.len())
+    }
+
+    /// The server's list has `file_id` under `leaf` (`None`: it cannot be read) in `parent`, and a rename or move made
+    /// here holds the row. When that is neither where the item was nor where it goes, another device changed it: the
+    /// list is asked for again once the change made here is sent or put back, or that change would never show here.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn note_change_elsewhere(&self, file_id: &str, leaf: Option<&str>, parent: Option<&str>) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let changes = local_changes_conn(&conn, "file_id = ?1", params![file_id])?;
+        let (mut known_name, mut known_folder) = (leaf.is_none(), false);
+        for op in &changes {
+            let metadata: serde_json::Value = op
+                .metadata_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
+            known_name |= op.target_path.as_deref() == leaf
+                || metadata["vacated_path"].as_str().is_none_or(|path| Some(leaf_of(path)) == leaf);
+            known_folder |= metadata["vacated_parent_id"].as_str() == parent
+                || (op.kind == OperationKind::MoveFile && op.parent_id.as_deref() == parent);
+        }
+        if let Some(last) = changes.last().filter(|_| !(known_name && known_folder)) {
+            conn.execute(
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.server_moved', json('true'))
+                  WHERE op_id = ?1",
+                params![last.op_id],
+            )?;
+        }
+        Ok(())
     }
 
     /// A create (folder, file or upload) for `file_id`, or for `parent_id` the item sits in, is still queued, so
@@ -461,6 +293,242 @@ impl StateDb {
             |r| r.get::<_, bool>(0),
         )
     }
+}
+
+/// [`StateDb::put_back_refused_rename`] in the caller's transaction.
+fn put_back_refused_rename_conn(tx: &Connection, op: &PendingOperation, item_in_trash: bool) -> Result<bool> {
+    let Some(file_id) = op.file_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some(metadata) = op
+        .metadata_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return Ok(false);
+    };
+    let kept: Option<(Option<String>, bool)> = tx
+        .prepare_cached(
+            "SELECT json_extract(metadata_json, '$.trashed_before'), COALESCE(json_extract(metadata_json, '$.server_moved'), 0)
+             FROM operation_queue WHERE op_id = ?1 AND json_valid(metadata_json)",
+        )?
+        .query_row(params![op.op_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let (own_trash, moved_elsewhere) = kept.unwrap_or_default();
+    if moved_elsewhere {
+        StateDb::request_resnapshot_conn(tx)?;
+    }
+    let holds_the_row = metadata["local_rename"] == serde_json::Value::Bool(true);
+    // Put back before, tried again by the person and refused again: it only ends.
+    if !holds_the_row && metadata["put_back"] != serde_json::Value::Bool(true) {
+        return Ok(false);
+    }
+    let end_op = |tx: &Connection| {
+        tx.execute(
+            if cfg!(target_os = "windows") {
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+                  WHERE op_id = ?1 AND json_valid(metadata_json)"
+            } else {
+                "UPDATE operation_queue
+                    SET attempts = max_attempts,
+                        metadata_json = json_set(metadata_json, '$.local_rename', json('false'), '$.put_back', json('true'))
+                  WHERE op_id = ?1 AND json_valid(metadata_json)"
+            },
+            params![op.op_id],
+        )
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
+        .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (true, Some(vacated_path), Some((current_path, current_parent))) =
+        (holds_the_row, metadata["vacated_path"].as_str(), row)
+    else {
+        end_op(tx)?;
+        return Ok(false);
+    };
+    let vacated_parent = metadata["vacated_parent_id"].as_str();
+    if cfg!(target_os = "windows") {
+        end_op(tx)?;
+        let still_the_ops = current_parent == op.parent_id && op.target_path.as_deref() == Some(leaf_of(&current_path));
+        let put_back = still_the_ops && {
+            let folder = folder_path_conn(tx, vacated_parent, folder_of(vacated_path))?;
+            let back = (folder.as_str(), vacated_parent);
+            place_row_conn(tx, file_id, (&current_path, current_parent.as_deref()), back, leaf_of(vacated_path))?
+        };
+        return Ok(put_back);
+    }
+    let moves = op.kind == OperationKind::MoveFile;
+    let back_in_trash = moves && in_trash_conn(tx, vacated_parent)?;
+    let to_top = back_in_trash
+        && !item_in_trash
+        && op.parent_id.is_some()
+        && metadata["to_top"] != serde_json::Value::Bool(true)
+        && tx.execute(
+            "UPDATE operation_queue
+                SET parent_id = NULL, target_path = ?2, attempts = 0,
+                    next_retry_at = CAST(strftime('%s', 'now') AS INTEGER),
+                    paused_reason = NULL, last_error = NULL, last_error_class = NULL,
+                    metadata_json = json_remove(json_set(metadata_json, '$.to_top', json('true')),
+                                                '$.name_encrypted', '$.owner_only')
+              WHERE op_id = ?1 AND json_valid(metadata_json)",
+            params![op.op_id, leaf_of(vacated_path)],
+        )? == 1;
+    if !to_top {
+        end_op(tx)?;
+    }
+    let (back_folder, back_parent) = if to_top {
+        (String::new(), None)
+    } else {
+        (
+            folder_path_conn(tx, vacated_parent, folder_of(vacated_path))?,
+            vacated_parent,
+        )
+    };
+    // A later change of the item started where this one put it, which the server never had: it starts where this
+    // one did, so its own refusal goes back to the server's place.
+    later_change_starts_at_conn(
+        tx,
+        &op.op_id,
+        file_id,
+        (
+            if to_top { "" } else { folder_of(vacated_path) },
+            back_parent,
+        ),
+        Some(leaf_of(vacated_path)),
+        None,
+    )?;
+    if moves && op.parent_id.as_deref() != back_parent {
+        // The saves made since: one that moved nothing lands where the file is, one that moved it on left the
+        // folder this op started in.
+        // An op that is gone already was refused after it went ahead: then every one of them followed it.
+        tx.execute(
+            "UPDATE operation_queue SET parent_id = ?4
+             WHERE file_id = ?2 AND kind IN ('upload_version', 'upload_file') AND parent_id IS ?3
+               AND rowid > COALESCE((SELECT rowid FROM operation_queue WHERE op_id = ?1), rowid - 1)
+               AND IFNULL(CASE WHEN json_valid(metadata_json)
+                               THEN json_extract(metadata_json, '$.parent_changed') END, 0) != 1",
+            params![op.op_id, file_id, op.parent_id, back_parent],
+        )?;
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_parent_id', ?4)
+             WHERE file_id = ?2 AND kind IN ('upload_version', 'upload_file') AND parent_id IS NOT ?3
+               AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?1)
+               AND CASE WHEN json_valid(metadata_json)
+                   THEN json_extract(metadata_json, '$.parent_changed') = 1
+                        AND json_extract(metadata_json, '$.vacated_parent_id') IS ?3 END",
+            params![op.op_id, file_id, op.parent_id, back_parent],
+        )?;
+    }
+    // The folder and the name go back each on its own: only what is still as this op made it. A later change of the
+    // other one is the person's.
+    let leaf = leaf_of(&current_path);
+    let back_leaf = if op.target_path.as_deref() == Some(leaf) {
+        leaf_of(vacated_path)
+    } else {
+        leaf
+    };
+    let still_there = current_parent == op.parent_id;
+    let back = if still_there {
+        (back_folder.as_str(), back_parent)
+    } else {
+        (folder_of(&current_path), current_parent.as_deref())
+    };
+    let went_with_the_folder = moves
+        && still_there
+        && !item_in_trash
+        && (to_top || !back_in_trash)
+        && gone_or_in_trash_conn(tx, op.parent_id.as_deref())?;
+    let mut changed = place_row_conn(tx, file_id, (&current_path, current_parent.as_deref()), back, back_leaf)?;
+    if went_with_the_folder && out_of_trash_conn(tx, file_id, own_trash.as_deref().unwrap_or("[]"))? > 0 {
+        changed = true;
+        if !to_top {
+            tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+        }
+        // The server's list says where the item is, or that it is in the Trash after all.
+        StateDb::request_resnapshot_conn(tx)?;
+    }
+    Ok(changed)
+}
+
+/// [`StateDb::put_back_move_of_save`] in the caller's transaction.
+fn put_back_move_of_save_conn(tx: &Connection, op: &PendingOperation) -> Result<bool> {
+    let Some(file_id) = op.file_id.as_deref() else {
+        return Ok(false);
+    };
+    let metadata: serde_json::Value = tx
+        .query_row(
+            "SELECT metadata_json FROM operation_queue
+             WHERE op_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')",
+            params![op.op_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let left = metadata["vacated_parent_id"].as_str();
+    if metadata["parent_changed"] != serde_json::Value::Bool(true)
+        || metadata["operation"].as_str() == Some("create_file")
+        || left == op.parent_id.as_deref()
+    {
+        return Ok(false);
+    }
+    let back_in_trash = in_trash_conn(tx, left)?;
+    let to_top = back_in_trash && op.parent_id.is_some() && metadata["to_top"] != serde_json::Value::Bool(true);
+    let back_parent = left.filter(|_| !to_top);
+    let metadata_sql = if to_top {
+        "json_remove(json_set(metadata_json, '$.to_top', json('true')), '$.owner_only')"
+    } else {
+        "json_remove(json_set(metadata_json, '$.parent_changed', json('false')), '$.vacated_parent_id', '$.owner_only')"
+    };
+    tx.execute(
+        &format!(
+            "UPDATE operation_queue SET parent_id = ?3, metadata_json = {metadata_sql}
+             WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+               AND parent_id IS ?2
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1"
+        ),
+        params![file_id, op.parent_id, back_parent],
+    )?;
+    // A later save or move that took the file on from there left the folder this one started in.
+    tx.execute(
+        "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_parent_id', ?3)
+         WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+           AND parent_id IS NOT ?2
+           AND CASE WHEN json_valid(metadata_json)
+               THEN json_extract(metadata_json, '$.parent_changed') = 1
+                    AND json_extract(metadata_json, '$.vacated_parent_id') IS ?2 END",
+        params![file_id, op.parent_id, back_parent],
+    )?;
+    let back_folder = folder_path_conn(tx, back_parent, "")?;
+    later_change_starts_at_conn(
+        tx,
+        &op.op_id,
+        file_id,
+        (&back_folder, back_parent),
+        None,
+        Some(op.parent_id.as_deref()),
+    )?;
+    let row: Option<(String, Option<String>)> = tx
+        .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
+        .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((path, parent)) = row.filter(|(_, parent)| *parent == op.parent_id) {
+        let went_with_the_folder =
+            (to_top || !back_in_trash) && gone_or_in_trash_conn(tx, op.parent_id.as_deref())?;
+        place_row_conn(
+            tx,
+            file_id,
+            (&path, parent.as_deref()),
+            (&back_folder, back_parent),
+            leaf_of(&path),
+        )?;
+        if went_with_the_folder && out_of_trash_conn(tx, file_id, "[]")? > 0 {
+            StateDb::request_resnapshot_conn(tx)?;
+        }
+    }
+    Ok(true)
 }
 
 /// A save that also moved its file waits for the file's earlier move or rename that is still to be sent: sent first, the
@@ -484,4 +552,491 @@ pub(super) fn save_move_waits_conn(conn: &Connection, op_id: &str) -> Result<boo
         params![op_id],
         |row| row.get(0),
     )
+}
+
+/// The File Provider saves of a file (`?1`), a new file's first upload included.
+const SAVES_OF_FILE_SQL: &str = "file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')";
+
+/// The save says it moved its file.
+const CARRIES_MOVE_SQL: &str =
+    "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1";
+
+/// The same metadata with the move taken out.
+const WITHOUT_ITS_MOVE_SQL: &str =
+    "json_remove(json_set(metadata_json, '$.parent_changed', json('false')), '$.vacated_parent_id', '$.owner_only')";
+
+/// What a rename or move finds when its file has a save the account refused ([`WAITS_FOR_THE_ACCOUNT_SQL`]).
+pub(super) enum PastSave {
+    /// No such save, or the change cannot go ahead of it: it waits for the file's saves.
+    Waits,
+    /// The save waits for space or a plan; the change does not wait for it.
+    GoesAhead,
+    /// The queue was changed instead; the caller commits, and the next pass sends what is due.
+    Changed,
+}
+
+/// Whether the rename or move `op` made on this computer is sent before the file's saves. The account has no room for
+/// the first of them, and everything behind it would wait for that room: also the delete that makes it.
+///
+/// A new file is not on the server, so nothing can be sent for it: its first upload goes to the new folder instead.
+pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -> Result<PastSave> {
+    let metadata: serde_json::Value = op
+        .metadata_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let (true, Some(file_id)) = (metadata["local_rename"] == true, op.file_id.as_deref()) else {
+        return Ok(PastSave::Waits);
+    };
+    let moves = op.kind == OperationKind::MoveFile;
+    match refused_save_conn(conn, file_id)? {
+        None => Ok(PastSave::Waits),
+        // A save before it moved the file too: that move goes first.
+        Some((_, false)) if moves && send_carried_move_conn(conn, file_id, op.updated_at)? => Ok(PastSave::Changed),
+        Some((_, false)) => Ok(PastSave::GoesAhead),
+        Some((create, true)) => {
+            let own_rowid = rowid_conn(conn, &op.op_id)?;
+            let to = op.parent_id.as_deref();
+            if !moves
+                || live_move_before_conn(conn, file_id, own_rowid, true)?
+                || !create_goes_to_conn(conn, &create, file_id, to, own_rowid)?
+            {
+                return Ok(PastSave::Waits);
+            }
+            if metadata["name_changed"] == false {
+                conn.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+            } else {
+                // Only its name is left to send, after the upload.
+                let leaf = metadata["vacated_path"].as_str().map_or("", leaf_of);
+                conn.execute(
+                    "UPDATE operation_queue
+                        SET kind = 'rename_file', claim_id = NULL, claimed_at = NULL,
+                            metadata_json = json_remove(json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3),
+                                                        '$.owner_only')
+                      WHERE op_id = ?1",
+                    params![op.op_id, path_in_conn(conn, to, leaf)?, to],
+                )?;
+            }
+            Ok(PastSave::Changed)
+        }
+    }
+}
+
+fn rowid_conn(conn: &Connection, op_id: &str) -> Result<i64> {
+    conn.query_row("SELECT rowid FROM operation_queue WHERE op_id = ?1", params![op_id], |row| row.get(0))
+}
+
+/// `leaf` in `folder`, as `vacated_path` has it.
+fn path_in_conn(conn: &Connection, folder: Option<&str>, leaf: &str) -> Result<String> {
+    Ok(match folder_path_conn(conn, folder, "")?.as_str() {
+        "" => leaf.to_string(),
+        folder => format!("{folder}/{leaf}"),
+    })
+}
+
+/// The first save of `file_id` that is still to be sent, when the account refused it and it is not being sent now; and
+/// whether it is a new file's first upload.
+fn refused_save_conn(conn: &Connection, file_id: &str) -> Result<Option<(String, bool)>> {
+    let first: Option<(String, bool, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT q.op_id,
+                    q.write_id IS NOT NULL AND q.claim_id IS NULL AND COALESCE(q.{WAITS_FOR_THE_ACCOUNT_SQL}, 0)
+                    AND NOT EXISTS (SELECT 1 FROM upload_resume r
+                                     WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL),
+                    COALESCE(CASE WHEN json_valid(q.metadata_json)
+                                  THEN json_extract(q.metadata_json, '$.operation') END = 'create_file', 0)
+             FROM operation_queue q
+             WHERE q.file_id = ?1 AND q.kind IN ('upload_version', 'upload_file')
+               AND q.attempts < q.max_attempts AND q.paused_reason IS NULL
+             ORDER BY q.rowid LIMIT 1"
+        ))?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    Ok(first.and_then(|(op_id, refused, create)| refused.then_some((op_id, create))))
+}
+
+/// Whether a rename or move of `file_id` made here before `rowid` is still to be sent; `moves_only`: a move.
+fn live_move_before_conn(conn: &Connection, file_id: &str, rowid: i64, moves_only: bool) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue
+           WHERE file_id = ?1 AND rowid < ?2 AND attempts < max_attempts
+             AND (paused_reason IS NULL OR paused_reason = 'auth')
+             AND (kind = 'move_file' OR (kind = 'rename_file' AND NOT ?3)))",
+        params![file_id, rowid, moves_only],
+        |row| row.get(0),
+    )
+}
+
+/// The first upload of a new file, which the server does not have, goes to the folder `to`, with the saves and renames
+/// queued before `rowid`; the session opened for the old folder is not continued. `false`: nothing is written, because
+/// one of the folders is somebody else's or is not known, or `to` is not made yet.
+fn create_goes_to_conn(conn: &Connection, create: &str, file_id: &str, to: Option<&str>, rowid: i64) -> Result<bool> {
+    use super::new_in_share::{PlaceOfNew, place_of_new_conn};
+    let from: Option<String> =
+        conn.query_row("SELECT parent_id FROM operation_queue WHERE op_id = ?1", params![create], |row| row.get(0))?;
+    if place_of_new_conn(conn, from.as_deref())? != PlaceOfNew::OwnDrive
+        || place_of_new_conn(conn, to)? != PlaceOfNew::OwnDrive
+        || folder_not_made_conn(conn, to)?
+    {
+        return Ok(false);
+    }
+    saves_go_to_conn(conn, file_id, to, rowid)?;
+    conn.execute("UPDATE operation_queue SET parent_id = ?2 WHERE op_id = ?1", params![create, to])?;
+    conn.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![create])?;
+    let renames: Vec<(String, String)> = conn
+        .prepare_cached(
+            "SELECT op_id, json_extract(metadata_json, '$.vacated_path') FROM operation_queue
+             WHERE file_id = ?1 AND rowid < ?2 AND kind = 'rename_file'
+               AND CASE WHEN json_valid(metadata_json)
+                   THEN json_type(metadata_json, '$.vacated_path') END = 'text'",
+        )?
+        .query_map(params![file_id, rowid], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    for (rename, vacated) in renames {
+        conn.execute(
+            "UPDATE operation_queue
+                SET metadata_json = json_set(metadata_json, '$.vacated_path', ?2, '$.vacated_parent_id', ?3)
+              WHERE op_id = ?1",
+            params![rename, path_in_conn(conn, to, leaf_of(&vacated))?, to],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Whether the create of `folder` is still queued: the server refuses a move into it.
+fn folder_not_made_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'create_folder')",
+        params![folder],
+        |row| row.get(0),
+    )
+}
+
+/// The saves of `file_id` queued before `rowid` are for the folder `to`, and move nothing themselves.
+fn saves_go_to_conn(conn: &Connection, file_id: &str, to: Option<&str>, rowid: i64) -> Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE operation_queue
+                SET parent_id = ?2,
+                    metadata_json = CASE WHEN {CARRIES_MOVE_SQL} THEN {WITHOUT_ITS_MOVE_SQL} ELSE metadata_json END
+              WHERE {SAVES_OF_FILE_SQL} AND rowid < ?3"
+        ),
+        params![file_id, to, rowid],
+    )?;
+    Ok(())
+}
+
+/// The account refused the first save of `file_id`, and one of its saves carries a move: the move leaves the save and is
+/// sent by itself, first in the queue, so the folder it left does not wait for space. `false`: nothing is written.
+pub(super) fn send_carried_move_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
+    let Some((first, create)) = refused_save_conn(conn, file_id)? else {
+        return Ok(false);
+    };
+    let carrying: Option<(i64, Option<String>, String, i64)> = conn
+        .prepare_cached(&format!(
+            "SELECT rowid, parent_id, metadata_json, created_at FROM operation_queue
+             WHERE {SAVES_OF_FILE_SQL} AND attempts < max_attempts AND paused_reason IS NULL AND {CARRIES_MOVE_SQL}
+             ORDER BY rowid LIMIT 1"
+        ))?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .optional()?;
+    let Some((rowid, parent, metadata, created_at)) = carrying else {
+        return Ok(false);
+    };
+    let to = parent.as_deref();
+    if live_move_before_conn(conn, file_id, rowid, false)? || folder_not_made_conn(conn, to)? {
+        return Ok(false);
+    }
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap_or_default();
+    let left = metadata["vacated_parent_id"].as_str();
+    if create {
+        if !create_goes_to_conn(conn, &first, file_id, to, rowid)? {
+            return Ok(false);
+        }
+    } else {
+        let path: Option<String> = conn
+            .prepare_cached("SELECT path FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |row| row.get(0))
+            .optional()?;
+        let Some(path) = path else {
+            return Ok(false);
+        };
+        let mut moved = serde_json::json!({
+            "operation": "metadata_update",
+            "name_encrypted": null,
+            "name_changed": false,
+            "local_rename": true,
+            "vacated_path": path_in_conn(conn, left, leaf_of(&path))?,
+            "vacated_parent_id": left,
+        });
+        for field in ["owner_only", "owner_only_in", "shared_root_id", "share_id", "permission_bits"] {
+            if !metadata[field].is_null() {
+                moved[field] = metadata[field].clone();
+            }
+        }
+        let op_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO operation_queue (op_id, kind, file_id, parent_id, target_path, metadata_json, attempts,
+                                          max_attempts, next_retry_at, created_at, updated_at)
+             VALUES (?1, 'move_file', ?2, ?3, ?4, ?5, 0, 25, ?6, ?7, ?6)",
+            params![op_id, file_id, to, leaf_of(&path), moved.to_string(), now, created_at],
+        )?;
+        conn.execute(
+            "UPDATE operation_queue SET rowid = (SELECT MIN(rowid) FROM operation_queue) - 1 WHERE op_id = ?1",
+            params![op_id],
+        )?;
+        saves_go_to_conn(conn, file_id, to, rowid)?;
+    }
+    // The saves after it that repeat the same move.
+    conn.execute(
+        &format!(
+            "UPDATE operation_queue SET metadata_json = {WITHOUT_ITS_MOVE_SQL}
+              WHERE {SAVES_OF_FILE_SQL} AND parent_id IS ?2 AND {CARRIES_MOVE_SQL}
+                AND json_extract(metadata_json, '$.vacated_parent_id') IS ?3"
+        ),
+        params![file_id, to, left],
+    )?;
+    Ok(true)
+}
+
+/// A rename or move made here that is about to leave the queue, for [`saves_follow_conn`].
+pub(super) struct SentChange {
+    rowid: i64,
+    moves: bool,
+    file_id: String,
+    parent_id: Option<String>,
+    target_path: Option<String>,
+    metadata: serde_json::Value,
+}
+
+/// `op_id` as [`saves_follow_conn`] needs it. `None`: it is no rename or move made here.
+pub(super) fn sent_change_conn(conn: &Connection, op_id: &str) -> Result<Option<SentChange>> {
+    let change = conn
+        .prepare_cached(
+            "SELECT rowid, kind = 'move_file', file_id, parent_id, target_path, metadata_json FROM operation_queue
+             WHERE op_id = ?1 AND file_id IS NOT NULL AND kind IN ('rename_file', 'move_file')",
+        )?
+        .query_row(params![op_id], |row| {
+            Ok(SentChange {
+                rowid: row.get(0)?,
+                moves: row.get(1)?,
+                file_id: row.get(2)?,
+                parent_id: row.get(3)?,
+                target_path: row.get(4)?,
+                metadata: row
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_default(),
+            })
+        })
+        .optional()?;
+    Ok(change.filter(|change| change.metadata["local_rename"] == true))
+}
+
+/// The server has the rename or move `sent`, which went ahead of saves queued before it: they are for the folder and the
+/// name the file has now. One that has all its bytes on the server starts again: it sealed the old name.
+pub(super) fn saves_follow_conn(conn: &Connection, sent: &SentChange) -> Result<()> {
+    if sent.metadata["server_moved"] == true {
+        StateDb::request_resnapshot_conn(conn)?;
+    }
+    if sent.moves {
+        saves_go_to_conn(conn, &sent.file_id, sent.parent_id.as_deref(), sent.rowid)?;
+    }
+    if sent.metadata["name_changed"] == false {
+        return Ok(());
+    }
+    conn.execute(
+        &format!(
+            "UPDATE operation_queue
+                SET target_path = COALESCE(?3, target_path),
+                    metadata_json = json_set(metadata_json, '$.name_changed', json('false'),
+                        '$.name_encrypted', COALESCE(?4, json_extract(metadata_json, '$.name_encrypted')))
+              WHERE {SAVES_OF_FILE_SQL} AND rowid < ?2 AND json_valid(metadata_json)"
+        ),
+        params![
+            sent.file_id,
+            sent.rowid,
+            sent.target_path,
+            sent.metadata["name_encrypted"].as_str()
+        ],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE upload_resume SET acked_chunks = 0
+              WHERE completed_version IS NULL
+                AND op_id IN (SELECT op_id FROM operation_queue WHERE {SAVES_OF_FILE_SQL} AND rowid < ?2)"
+        ),
+        params![sent.file_id, sent.rowid],
+    )?;
+    Ok(())
+}
+
+/// Whether a rename or move of the save's file is being sent right now: the save waits until it landed.
+pub(super) fn change_being_sent_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM operation_queue AS this
+            JOIN operation_queue AS sent ON sent.file_id = this.file_id AND sent.op_id != this.op_id
+            WHERE this.op_id = ?1 AND this.write_id IS NOT NULL AND sent.kind IN ('rename_file', 'move_file')
+              AND sent.claim_id IS NOT NULL AND sent.attempts < sent.max_attempts AND sent.paused_reason IS NULL
+              AND CASE WHEN json_valid(sent.metadata_json) THEN json_extract(sent.metadata_json, '$.local_rename') END = 1)",
+        params![op_id],
+        |row| row.get(0),
+    )
+}
+
+/// The renames and moves made here that still hold their row, oldest first; `which`: more conditions on the op.
+fn local_changes_conn(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result<Vec<PendingOperation>> {
+    conn.prepare(&format!(
+        "SELECT {PENDING_OPERATION_COLUMNS} FROM {RENAMES_IN_QUEUE}
+         WHERE kind IN ('rename_file', 'move_file') AND {which}
+           AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1
+         ORDER BY rowid"
+    ))?
+    .query_map(values, pending_operation_from_row)?
+    .collect()
+}
+
+/// An older version paused a rename or move that met a busy database or a full account, and nothing resumed it: it is due.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn resume_paused_renames_conn(conn: &Connection, now: i64) -> Result<usize> {
+    conn.execute(
+        "UPDATE operation_queue SET paused_reason = NULL, last_error_class = NULL, next_retry_at = ?1
+          WHERE kind IN ('rename_file', 'move_file') AND paused_reason IN ('locked', 'quota')",
+        params![now],
+    )
+}
+
+/// Whether the create of `folder`, or of a folder above it, was refused or given up: the server never gets that folder.
+fn folder_never_made_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+    conn.query_row(
+        "WITH RECURSIVE up(id) AS (
+             SELECT ?1
+             UNION
+             SELECT f.parent_id FROM up JOIN files f ON f.file_id = up.id WHERE f.parent_id IS NOT NULL)
+         SELECT EXISTS(SELECT 1 FROM up JOIN operation_queue o ON o.file_id = up.id
+                        WHERE o.kind = 'create_folder'
+                          AND (o.attempts >= o.max_attempts OR o.paused_reason IN ('permission', 'key_replaced')))",
+        params![folder],
+        |row| row.get(0),
+    )
+}
+
+/// The trash of a folder waits for the move `op_id` out of it. What can never be sent as it is, is set right, so the
+/// trash does not wait for ever and takes nothing along that the person moved out:
+/// - A move into a folder that is never made goes back, or to the top level.
+/// - A move carried by a save the account refused is sent by itself.
+///
+/// `false`: nothing to set right, the move is still to be sent.
+pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
+    let op = conn.query_row(
+        &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
+        params![op_id],
+        pending_operation_from_row,
+    )?;
+    let being_sent: bool = conn.query_row(
+        "SELECT claim_id IS NOT NULL FROM operation_queue WHERE op_id = ?1",
+        params![op_id],
+        |row| row.get(0),
+    )?;
+    let is_move = op.kind == OperationKind::MoveFile;
+    // Not on Windows: there the entry on disk goes along, and `moves_into_a_new_folder_end_conn` does this.
+    if cfg!(any(target_os = "macos", test)) && !being_sent && folder_never_made_conn(conn, op.parent_id.as_deref())? {
+        return match is_move {
+            // `false` when the row has its place already; the op ended or changed all the same.
+            true => put_back_refused_rename_conn(conn, &op, false).map(|_| true),
+            false => put_back_move_of_save_conn(conn, &op),
+        };
+    }
+    match op.file_id.as_deref() {
+        Some(file_id) if !is_move => send_carried_move_conn(conn, file_id, now),
+        _ => Ok(false),
+    }
+}
+
+/// The folder `folder_id` was deleted for good on another device, before its row and what is in it go here. An item that
+/// a move put in there and that is not sent yet is not gone: on the server it is where it was. It goes back there.
+pub(super) fn moves_into_deleted_go_back_conn(conn: &Connection, folder_id: &str) -> Result<()> {
+    if cfg!(not(any(target_os = "macos", test))) {
+        return Ok(());
+    }
+    const INSIDE: &str = "WITH RECURSIVE inside(id) AS (
+             SELECT ?1
+             UNION
+             SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.id WHERE f.item_kind = 'folder')";
+    let moved = local_changes_conn(
+        conn,
+        &format!(
+            "kind = 'move_file' AND attempts < max_attempts AND file_id != ?1 AND parent_id IN ({INSIDE} SELECT id FROM inside)"
+        ),
+        params![folder_id],
+    )?;
+    for op in moved {
+        // Read again: the one before it may have changed where this one starts.
+        let op = conn.query_row(
+            &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
+            params![op.op_id],
+            pending_operation_from_row,
+        )?;
+        let from_a_live_folder: bool = conn.query_row(
+            &format!(
+                "SELECT ?2 IS NULL OR (EXISTS(SELECT 1 FROM files WHERE file_id = ?2)
+                                       AND ?2 NOT IN ({INSIDE} SELECT id FROM inside))"
+            ),
+            params![
+                folder_id,
+                op.metadata_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .and_then(|metadata| metadata["vacated_parent_id"].as_str().map(str::to_string))
+            ],
+            |row| row.get(0),
+        )?;
+        if !from_a_live_folder {
+            continue;
+        }
+        put_back_refused_rename_conn(conn, &op, false)?;
+        // Nothing was refused, so nothing is said; a move on to the top level stays and is sent.
+        conn.execute(
+            "DELETE FROM operation_queue WHERE op_id = ?1 AND attempts >= max_attempts",
+            params![op.op_id],
+        )?;
+        StateDb::request_resnapshot_conn(conn)?;
+    }
+    Ok(())
+}
+
+/// The folder `folder_id` is about to be marked as in the Trash, with everything in it. A folder an unsent move put in
+/// there comes back live when the server refuses the move; its op says what was in the Trash in it on its own.
+pub(super) fn note_own_trash_of_moved_folders_conn(conn: &Connection, folder_id: &str) -> Result<()> {
+    if cfg!(not(any(target_os = "macos", test))) {
+        return Ok(());
+    }
+    let moved = local_changes_conn(
+        conn,
+        "kind = 'move_file' AND attempts < max_attempts AND file_id != ?1
+         AND EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
+                        AND f.item_kind = 'folder' AND f.status != 'trashing')
+         AND EXISTS (
+             WITH RECURSIVE up(id) AS (
+                 SELECT f.parent_id FROM files f WHERE f.file_id = operation_queue.file_id
+                 UNION
+                 SELECT f.parent_id FROM up JOIN files f ON f.file_id = up.id WHERE f.parent_id IS NOT NULL)
+             SELECT 1 FROM up WHERE up.id = ?1)",
+        params![folder_id],
+    )?;
+    for op in moved {
+        let Some(file_id) = op.file_id.as_deref() else {
+            continue;
+        };
+        let own: Vec<String> = super::trash_fold::trashed_inside_conn(conn, file_id)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        conn.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.trashed_before', json(?2)) WHERE op_id = ?1",
+            params![op.op_id, serde_json::json!(own).to_string()],
+        )?;
+    }
+    Ok(())
 }

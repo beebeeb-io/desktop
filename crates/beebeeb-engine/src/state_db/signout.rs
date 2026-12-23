@@ -745,6 +745,7 @@ impl StateDb {
         tx.execute("INSERT INTO sync_state (key, value) VALUES (?1, '1')", params![mark])?;
         tx.commit()?;
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::owner_keys::forget_owner_only_moves();
         Ok(())
     }
     /// B05e: an account switch that removed `account`'s local data (`app::account_switch`) removes the share marks,

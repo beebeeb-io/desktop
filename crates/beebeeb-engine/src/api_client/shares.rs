@@ -19,6 +19,11 @@ impl ApiClient {
         Ok(self.get_typed("/api/v1/shares/invites/sent").await?)
     }
 
+    /// The links the account made, revoked ones included.
+    pub async fn own_share_links(&self) -> anyhow::Result<serde_json::Value> {
+        Ok(self.get_typed("/api/v1/shares/mine").await?)
+    }
+
     /// `PUT /api/v1/shared-folders/{id}/key` — the folder's custody record.
     ///
     /// `format` declares the key format of the write (task 2258, L10):

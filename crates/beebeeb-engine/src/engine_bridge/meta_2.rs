@@ -606,6 +606,10 @@ pub(super) fn apply_metadata_file_row(
             || entry.parent_id.as_deref() != f["parent_id"].as_str())
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
+        if cfg!(target_os = "macos") {
+            let leaf = path.trim_matches('/').rsplit('/').next().filter(|leaf| !leaf.is_empty());
+            db.note_change_elsewhere(file_id, leaf, f["parent_id"].as_str())?;
+        }
     }
     let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
     let path = match held.as_ref() {

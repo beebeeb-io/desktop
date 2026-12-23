@@ -394,6 +394,10 @@ pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND 
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
 
+/// The queue, for [`MOVE_OUT_BEFORE_TRASH_SQL`]: by the index of the moves alone. Its condition is, word for word, the one
+/// that index has, or the index is not used.
+pub(super) const MOVES_IN_QUEUE: &str = "operation_queue INDEXED BY idx_operation_queue_moves_out";
+
 /// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
 /// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
 /// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
