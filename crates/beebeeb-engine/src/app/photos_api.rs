@@ -187,6 +187,8 @@ pub struct LibraryPhoto {
     pub device: Option<String>,
     /// The version number Beebeeb recorded (1: the only one).
     pub versions: i64,
+    /// The account may delete it: not a photo somebody shared itself, nor one shared to be looked at only.
+    pub can_trash: bool,
 }
 
 impl std::fmt::Debug for LibraryPhoto {
@@ -957,6 +959,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
         .into_iter()
         .map(|row| (row.file_id, row.current_version))
         .collect();
+    let not_ours = db.not_ours_to_trash().ok()?;
     let mut photos = Vec::with_capacity(rows.len());
     for (row, name, taken_at) in rows {
         let mut folders: Vec<String> = row
@@ -978,6 +981,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
             uploading: row.status == FileStatus::Uploading,
             device: photo_meta::backup_device(&roots, &row.path),
             versions: versions.get(&row.file_id).copied().unwrap_or(1).max(1),
+            can_trash: !not_ours.contains(&row.file_id),
             id: row.file_id,
         });
     }

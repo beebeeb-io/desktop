@@ -596,6 +596,7 @@ impl ViewerEngine for TestEngine {
             version: s.versions.get(file_id).copied().unwrap_or(3),
             kept: false,
             can_write: !s.read_only.iter().any(|id| id == file_id),
+            can_trash: true,
             own: s.own,
         })
     }

@@ -193,7 +193,7 @@ impl State {
         if items.is_empty() {
             return false;
         }
-        if self.protects(&items) {
+        if self.keeps_unchanged(&items) {
             self.failed(Action::Move, ActionError::Protected, tx);
             return true;
         }

@@ -467,7 +467,11 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
                     .on_press(|s: &mut State| s.photos.press_offline()),
             )
             .child(act(2, "Details", &icons::INFO).on_press(|s: &mut State| s.photos.open_details()))
-            .child(act(3, "Trash", &icons::TRASH).on_press(|s: &mut State| s.photos.trash_open())),
+            .children(
+                ui.source
+                    .can_trash(viewer.id)
+                    .then(|| act(3, "Trash", &icons::TRASH).on_press(|s: &mut State| s.photos.trash_open())),
+            ),
     );
 
     if let Some(toast) = &ui.toast {

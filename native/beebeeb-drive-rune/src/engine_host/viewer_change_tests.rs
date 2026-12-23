@@ -22,6 +22,7 @@ fn what_the_local_state_says_is_what_the_switch_and_the_version_show() {
         version: 7,
         kept: true,
         can_write: true,
+        can_trash: true,
         own: false,
     });
     let (source, file, _) = opened(&fake, NOTE);
@@ -45,6 +46,7 @@ fn what_the_local_state_says_is_what_the_switch_and_the_version_show() {
         version: 3,
         kept: false,
         can_write: false,
+        can_trash: true,
         own: false,
     });
     let (source, _, _) = opened(&fake, NOTE);
@@ -154,6 +156,7 @@ fn the_three_keeps() {
         version: 5,
         kept: false,
         can_write: true,
+        can_trash: true,
         own: false,
     });
     assert_eq!(source.resolve(NOTE, "mine", Keep::Mine), SaveOutcome::Working);
@@ -211,6 +214,7 @@ fn bump(fake: &Fake, version: i64) {
         version,
         kept: false,
         can_write: true,
+        can_trash: true,
         own: false,
     });
 }

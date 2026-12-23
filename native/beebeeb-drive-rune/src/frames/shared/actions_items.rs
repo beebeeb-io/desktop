@@ -30,8 +30,8 @@ pub fn take(s: &mut State, tx: &mut Tx, intent: &Intent) -> bool {
     true
 }
 
-/// The name a row of Shared carries, for the viewer's type check.
-fn name_of(s: &State, id: &str) -> String {
+/// The name a row of Shared carries, for the viewer's type check and the title of a folder that opens.
+pub(crate) fn name_of(s: &State, id: &str) -> Option<String> {
     let source = &s.frames.shared.source;
     source
         .with_me()
@@ -40,7 +40,6 @@ fn name_of(s: &State, id: &str) -> String {
         .map(|r| r.name)
         .or_else(|| source.links().into_iter().find(|l| l.id == id).map(|l| l.name))
         .or_else(|| source.people_shares().into_iter().find(|p| p.id == id).map(|p| p.name))
-        .unwrap_or_default()
 }
 
 fn say(s: &mut State, notice: Notice) {
@@ -57,7 +56,7 @@ fn show_in_files(s: &mut State, folder: String) {
 }
 
 fn open(s: &mut State, id: &str) {
-    let name = name_of(s, id);
+    let name = name_of(s, id).unwrap_or_default();
     match s.frames.shared.source.target_of(id) {
         Some(RowTarget::Folder(folder)) | Some(RowTarget::Item { id: folder, is_folder: true }) => {
             show_in_files(s, folder);
@@ -75,7 +74,7 @@ fn open(s: &mut State, id: &str) {
 }
 
 fn show_in_file_explorer(s: &mut State, id: &str) {
-    let name = name_of(s, id);
+    let name = name_of(s, id).unwrap_or_default();
     let item = match s.frames.shared.source.target_of(id) {
         Some(RowTarget::Item { id, is_folder }) => drive_item(&id, &name, is_folder),
         Some(RowTarget::Folder(id)) => drive_item(&id, "", true),
@@ -92,7 +91,7 @@ fn people_of_link(s: &mut State, id: &str) {
         return say(s, Notice::NotAvailable);
     };
     if !s.frames.shared.show_people(&item) {
-        let name = name_of(s, id);
+        let name = name_of(s, id).unwrap_or_default();
         s.frames.shared.start_invite_named(&item, &name);
     }
 }

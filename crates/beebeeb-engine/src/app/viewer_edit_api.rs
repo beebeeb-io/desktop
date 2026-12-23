@@ -421,6 +421,8 @@ pub struct EditFacts {
     pub kept: bool,
     /// The account may change the file.
     pub can_write: bool,
+    /// The account may delete the file: it may change it, and it is not what somebody shared itself.
+    pub can_trash: bool,
     /// The version the local state holds is one the saves of the asking opening became (a save answered
     /// [`SaveEnd::Queued`] included, once it landed): not another device's, and not another opening's.
     pub own: bool,
@@ -515,6 +517,7 @@ impl<C: CredentialStores> Engine<C> {
             version: contract.current_version,
             kept: contract.effective_pin_state() == PinState::Pinned,
             can_write: contract.can_write(),
+            can_trash: contract.can_write() && !contract.is_share_root(),
             own,
         })
     }

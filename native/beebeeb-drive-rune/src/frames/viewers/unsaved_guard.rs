@@ -293,9 +293,13 @@ fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
 
 /// The question with nothing to save: `go` (Quit, Sign out, Update) when the ending may go on, and Cancel.
 fn no_save_question(title: &str, words: &str, go: bool, t: &Theme) -> El {
-    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
-    let go_b = set::button("btn-1", title, None, Look::Primary, Size::Medium, false, t).on_press_tx(on_go);
+    // The keys are [`question`]'s: Enter on a focused button presses that button.
+    let cancel_b =
+        banner::pressable(set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t), on_cancel);
+    let go_b = banner::pressable(set::button("btn-1", title, None, Look::Primary, Size::Medium, false, t), on_go);
     let card = if skin::current() == skin::Skin::Mac {
+        // The keyboard arrives on the main button here too, though Cancel comes first.
+        let go_b = go_b.autofocus();
         let buttons = if go { vec![cancel_b, go_b] } else { vec![cancel_b] };
         set::sheet_enter(title, 440.0, title, words, buttons, go.then_some(1), t)
     } else {

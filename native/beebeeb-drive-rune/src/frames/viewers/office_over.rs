@@ -978,7 +978,7 @@ pub fn over(ui: &Ui, cx: &mut Cx<State>, t: &Theme) -> Option<El> {
     let back = doc_key(&ui.file.name);
     if matches!(ui.office.over, Some(Over::Conflict(_))) {
         // This question opens by itself, while the person types: the keyboard is on no button, so the next Enter or
-        // Space of the document answers nothing (the text editor's question has web focus for the same reason).
+        // Space of the document answers nothing (as the text editor's question, `Ui::ask`).
         cx.web_focus();
     }
     Some(match ui.office.over.as_ref()? {

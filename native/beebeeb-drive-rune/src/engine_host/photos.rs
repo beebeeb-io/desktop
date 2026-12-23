@@ -2339,6 +2339,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         )
     }
 
+    fn can_trash(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_none_or(|photo| photo.can_trash)
+    }
+
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left> {
         let now = stamp(&self.engine);
         self.look(&now);

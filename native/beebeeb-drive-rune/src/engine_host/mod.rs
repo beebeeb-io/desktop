@@ -1377,6 +1377,9 @@ fn path_the_system_opens(db: &StateDb, sync_root: &Path, id: &str) -> Result<std
 /// double-click on a file that is not on this PC yet. The copy is the answer's path. Blocks (it runs on the launch
 /// worker, before the launch lock is taken); the press's toast already says it is downloading.
 ///
+/// Nothing reads the copy back, so what is saved in it never reaches Beebeeb: it is read-only, which makes the app ask
+/// for another place at Save, and every open has a folder of its own, so an earlier copy is never replaced.
+///
 /// Dm-91: never on a Mac. A Mac opens Finder's copy ([`mac_copy_to_open`]); decrypted bytes are never written to the
 /// Mac's disk, so this function does not exist there.
 #[cfg(not(target_os = "macos"))]
@@ -1388,12 +1391,21 @@ fn fetch_for_open<C: CredentialStores>(
 ) -> Result<PathBuf, ActionError> {
     use std::sync::atomic::AtomicBool;
     let name = wanted.file_name().ok_or(ActionError::Failed)?;
-    let dest = std::env::temp_dir().join(OPEN_COPIES).join(id).join(name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let dest = std::env::temp_dir().join(OPEN_COPIES).join(id).join(format!("{now:x}")).join(name);
     std::fs::create_dir_all(dest.parent().ok_or(ActionError::Failed)?).map_err(|_| ActionError::Failed)?;
     save_copy::save_copy(engine, turn, id, &dest, &|_, _| {}, &AtomicBool::new(false)).map_err(|why| match why {
         save_copy::SaveRefused::NotSignedIn => ActionError::Unavailable,
         _ => ActionError::Failed,
     })?;
+    // Best effort: a copy that stays writable still opens.
+    if let Ok(meta) = std::fs::metadata(&dest) {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(true);
+        let _ = std::fs::set_permissions(&dest, permissions);
+    }
     Ok(dest)
 }
 
@@ -1719,10 +1731,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         files_facts::changed_label(item, chrono::Utc::now())
     }
 
-    fn can_add(&self, _folder: Option<&str>) -> bool {
-        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits). The
-        // operation itself goes through `local()`, which asks the engine again.
-        self.engine.view().start == Start::Running
+    fn can_add(&self, folder: Option<&str>) -> bool {
+        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits) and it is
+        // not shared to be looked at only. The operation itself goes through `local()`, which asks the engine again.
+        self.engine.view().start == Start::Running && !self.places.read_only(folder)
+    }
+
+    fn read_only(&self, folder: Option<&str>) -> bool {
+        self.places.read_only(folder)
     }
 
     fn sort_of(&self, folder: Option<&str>) -> Option<crate::frames::files::Sort> {
