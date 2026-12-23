@@ -49,6 +49,11 @@ describe('release-native-windows workflow', () => {
     expect(mark).toContain('-F prerelease=false -f make_latest=true')
   })
 
+  test('the short notes are checked before anything is built', () => {
+    const check = step('validate-release-notes', 'Refuse release notes without their short block for the app')
+    expect(check.run).toContain('native-channel-manifest.mjs --check-notes RELEASE_NOTES.md --version "$RELEASE_VERSION"')
+  })
+
   test('one publish can both withdraw a build and keep the Mac entry', () => {
     const generate = step('publish-manifest', 'Generate the v2 channel manifest')
     expect(generate.env!.ALLOW_LOWER).toBe("${{ inputs.publish_existing && 'true' || 'false' }}")

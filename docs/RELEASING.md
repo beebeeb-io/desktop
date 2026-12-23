@@ -59,6 +59,10 @@ On macOS the in-app update cannot install: download the `.dmg` from this release
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets; <!-- 0.8.x only: --> for macOS, the `.dmg` from the same release.
 
+<!-- app-notes X.Y.Z
+- <what changes for a person, one line each>
+-->
+
 <!-- changelog
 title: Desktop X.Y.Z: <short tagline>
 date: YYYY-MM-DD
@@ -71,6 +75,20 @@ improved:
 - <user-visible improvement, one line each>
 -->
 ```
+
+### Short notes for the app (every native release)
+
+The app's release notes dialog does not show the release page. It shows the hidden `<!-- app-notes X.Y.Z` block,
+which both publishing workflows copy into the channel manifest (`scripts/native-channel-manifest.mjs`):
+
+- `<!-- app-notes X.Y.Z` and the closing `-->` each on a line of their own, one block per page.
+- At most 12 lines (empty ones count) and 1,200 characters. Changes only, one per line; do not wrap a line.
+- `**bold**`, `###` headings and list marks show as styles. Links are not opened.
+- A missing, empty or longer block, or one marked with another version, is refused.
+- Publishing an existing release older than 0.9.4 (a withdrawal or a promotion) needs no block: the manifest
+  carries one fixed sentence.
+
+Check it before dispatching: `node scripts/native-channel-manifest.mjs --check-notes RELEASE_NOTES.md --version X.Y.Z`.
 
 ### Changelog step (every release)
 

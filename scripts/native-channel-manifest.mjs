@@ -20,6 +20,17 @@
 // 0.8.x key, never gets a manifest, and so is never published. `--verify` is the same check for any signed file
 // (the workflow runs it on the manifest it has just signed): right key, right bytes, right signed name.
 //
+// The manifest's `notes` are what the app's release notes dialog shows. They are not the release page (--notes)
+// but the block marked in it, hidden on GitHub:
+//     <!-- app-notes 0.9.4
+//     - one change per line
+//     -->
+// The version in the mark must be --version; the block holds at most 12 lines and 1,200 characters. A missing,
+// empty or longer block is refused. One exception: publishing an existing release of a version older than the
+// block (0.9.4) takes a short fixed text. That is a Mac publish, or --allow-lower true (publish_existing).
+//   node scripts/native-channel-manifest.mjs --check-notes <RELEASE_NOTES.md> --version 0.9.4
+//   checks the block before anything is built, and prints it.
+//
 // The installer is published at https://releases.beebeeb.io/desktop/artifacts/<version>/<file name>: the one host
 // the native updater accepts. Exits 1 with one line on any input it does not like; writes nothing in that case.
 
@@ -32,6 +43,10 @@ export const RELEASE_HOST = 'https://releases.beebeeb.io'
 export const CHANNEL_FILES = { alpha: 'alpha.json', beta: 'beta.json', stable: 'stable.json' }
 /** The first native release: nothing older is published to a v2 manifest. */
 export const NATIVE_FLOOR = [0, 9, 0]
+/** The first release whose page carries the `app-notes` block. */
+export const NOTES_BLOCK_FLOOR = [0, 9, 4]
+export const MAX_NOTE_LINES = 12
+export const MAX_NOTE_CHARS = 1200
 
 export function parseVersion(text) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(text ?? '')
@@ -46,6 +61,33 @@ function compareVersions(a, b) {
 function atLeast(version, floor) {
   for (let i = 0; i < 3; i++) if (version[i] !== floor[i]) return version[i] > floor[i]
   return true
+}
+
+/**
+ * The notes the app shows for `version`: the `app-notes` block of the release page `page`, or, for an
+ * `existingRelease` of a version older than the block, a fixed text. Throws an Error naming what is wrong.
+ */
+export function shortNotes(page, version, { existingRelease = false } = {}) {
+  const parsed = parseVersion(version)
+  if (!parsed) throw new Error(`version '${version}' must be plain semver like 0.9.0`)
+  const text = page.replace(/\r\n?/g, '\n')
+  const marks = text.match(/^<!--[ \t]*app-notes\b/gm)?.length ?? 0
+  if (marks === 0) {
+    if (existingRelease && !atLeast(parsed, NOTES_BLOCK_FLOOR)) return `Beebeeb ${version}. The release page on GitHub lists what changed in this version.\n`
+    throw new Error(`the release notes have no '<!-- app-notes ${version}' block: it holds the short notes the app shows (docs/RELEASING.md)`)
+  }
+  if (marks > 1) throw new Error('the release notes have more than one app-notes block')
+  const block = /^<!--[ \t]*app-notes[ \t]+(\S+)[ \t]*\n([\s\S]*?)^-->[ \t]*$/m.exec(text)
+  if (!block) throw new Error(`the app-notes block must open with '<!-- app-notes ${version}' and close with '-->', each on a line of its own`)
+  if (block[1] !== version) throw new Error(`the app-notes block is written for ${block[1]}, not ${version}`)
+  const notes = block[2].trim()
+  if (!notes) throw new Error('the app-notes block is empty')
+  if (notes.includes('<!--') || notes.includes('-->')) throw new Error("the app-notes block holds another comment mark: is its closing '-->' missing?")
+  const lines = notes.split('\n').length
+  if (lines > MAX_NOTE_LINES) throw new Error(`the app-notes block has ${lines} lines, at most ${MAX_NOTE_LINES}`)
+  const characters = [...notes].length
+  if (characters > MAX_NOTE_CHARS) throw new Error(`the app-notes block has ${characters} characters, at most ${MAX_NOTE_CHARS}`)
+  return `${notes}\n`
 }
 
 /** The signed file name in a Tauri/minisign `.sig` (base64 of the signature text), or null. */
@@ -137,12 +179,12 @@ export function keptEntries(existing, { version, channel }, ownTargets, { sameVe
   return Object.fromEntries(Object.entries(existing.platforms ?? {}).filter(([target]) => !ownTargets.includes(target)))
 }
 
-function manifestOf(args, platforms, options = {}) {
+function manifestOf(args, platforms, options = {}, existingRelease = false) {
   const { version, channel, notes, date, existing, allowLower } = args
   const own = Object.keys(platforms)
   return {
     version,
-    notes,
+    notes: shortNotes(notes, version, { existingRelease }),
     pub_date: date,
     product: 'desktop',
     channel,
@@ -153,12 +195,14 @@ function manifestOf(args, platforms, options = {}) {
 /** Builds the Windows manifest object (keeping an `existing` manifest's Mac entry), or throws an Error naming the bad input. */
 export function buildManifest(args) {
   const platform = platformEntry('windows', args)
-  return manifestOf(args, Object.fromEntries(WINDOWS_TARGETS.map((target) => [target, platform])))
+  // `allowLower` is publish_existing: the release is already out.
+  return manifestOf(args, Object.fromEntries(WINDOWS_TARGETS.map((target) => [target, platform])), {}, args.allowLower)
 }
 
 /** Builds the manifest object of a Mac publish: a `darwin-aarch64` entry (url, signature, size), keeping an `existing` manifest's Windows entries. */
 export function buildDarwinManifest(args) {
-  return manifestOf(args, { [DARWIN_TARGET]: platformEntry('darwin', args) }, { sameVersionOnly: true })
+  // A Mac publish always takes the files of a release that is already out.
+  return manifestOf(args, { [DARWIN_TARGET]: platformEntry('darwin', args) }, { sameVersionOnly: true }, true)
 }
 
 function main(argv) {
@@ -177,6 +221,11 @@ function main(argv) {
       throw new Error(`${args.verify} is not the file its signature signs (or another key signed it)`)
     }
     console.log(`verified ${args.verify}: signed as ${args['signed-name']} by the key in ${args.pubkey}`)
+    return
+  }
+  if (args['check-notes']) {
+    if (!args.version) throw new Error('--version is required')
+    process.stdout.write(shortNotes(readFileSync(args['check-notes'], 'utf8'), args.version))
     return
   }
   // A Mac publish names `--mac-artifact`/`--mac-sig`; a Windows one `--installer`/`--sig`.
