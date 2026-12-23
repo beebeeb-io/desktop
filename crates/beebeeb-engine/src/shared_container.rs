@@ -32,19 +32,22 @@ pub(crate) fn shared_item_of(rel: &str) -> Option<&str> {
     Some(&rel[..first.len() + 1 + end])
 }
 
-/// The name on this PC of an own item called `name` in the folder at `folder` ('' at the top level): the account's, but
-/// for one that has the container's name at the top level.
-pub(crate) fn own_leaf(folder: &str, name: String) -> String {
+/// The name on this PC of the own item `file_id`, called `name`, in the folder at `folder` ('' at the top level): the
+/// account's, but for one that has the container's name at the top level.
+pub(crate) fn own_leaf(folder: &str, name: String, file_id: &str) -> String {
     if ON_DISK && folder.trim_matches('/').is_empty() && is_container(&name) {
-        beside(&name)
+        beside(&name, file_id)
     } else {
         name
     }
 }
 
-/// [`own_leaf`]'s other name for `name`.
-pub(crate) fn beside(name: &str) -> String {
-    format!("{} (2)", name.trim_matches('/'))
+/// [`own_leaf`]'s other name for `name`: with the end of the item's id, so that two such folders, or one the person
+/// called "Shared with me (2)", never share a place, and one item gets the same name every time.
+pub(crate) fn beside(name: &str, file_id: &str) -> String {
+    let id: Vec<char> = file_id.chars().filter(char::is_ascii_alphanumeric).collect();
+    let end: String = id[id.len().saturating_sub(4)..].iter().collect();
+    format!("{} ({})", name.trim_matches('/'), end.to_ascii_lowercase())
 }
 
 /// Whether nothing of the person's own can get the name `name` in the folder `parent_id` here.

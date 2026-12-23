@@ -614,7 +614,7 @@ pub(super) fn apply_metadata_file_row(
     } = server_leaf(db, f, existing.as_ref(), file_id, master_key)?;
     let leaf = match namespace {
         Namespace::SharedWithMe => leaf,
-        _ => crate::shared_container::own_leaf(parent_rel_path, leaf),
+        _ => crate::shared_container::own_leaf(parent_rel_path, leaf, file_id),
     };
     // Compose the nested path. An empty leaf means the name didn't decrypt;
     // keep it empty so the placeholder seeder skips the row (and retries next
@@ -1174,7 +1174,7 @@ fn process_metadata_row_decided(
             }
             // Audit S12: its content is this device's to send or settle, its name and folder are the server's.
             let leaf = server_leaf(bridge.db(), f, Some(&entry), file_id, bridge.api().master_key())?.leaf;
-            let leaf = crate::shared_container::own_leaf(parent_rel_path, leaf);
+            let leaf = crate::shared_container::own_leaf(parent_rel_path, leaf, file_id);
             let path = bridge.db().follow_server_place(
                 file_id,
                 Some(leaf.as_str()),
