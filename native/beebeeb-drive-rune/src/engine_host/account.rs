@@ -144,8 +144,10 @@ struct Reads {
     failed_for: Option<SessionGeneration>,
     /// The session the last read was asked for.
     asked_for: Option<SessionGeneration>,
-    /// The last failure (`failed_for`) was Beebeeb out of reach, not an answer.
+    /// The last failure (`failed_for`) was Beebeeb out of reach, not an answer: the pane says so.
     offline: bool,
+    /// The last read, or a part of it, got no answer from Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
 }
 
 #[allow(clippy::large_enum_variant)] // one value per answer, moved once through a channel: boxing would only add a hop
@@ -440,6 +442,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         let now = self.now();
         let reads = self.reads_of(kind);
         reads.asked_for = Some(turn);
+        reads.offline = false;
+        reads.unreached = false;
         if started {
             reads.reading = Some(number);
             reads.started = Some(now);
@@ -492,6 +496,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         reads.read_at = None;
         reads.failed_for = Some(session);
         reads.offline = error == AccountCallError::Offline;
+        reads.unreached = error.asks_again();
     }
 
     /// A read that has been out longer than [`READ_BOUND`] is a failed read (offline, Try again): the pane never
@@ -545,6 +550,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                         // A read with a part that failed is not fresh: the next opening reads.
                         self.overview_reads.read_at = value.whole().then(Instant::now);
                         self.overview_reads.failed_for = None;
+                        self.overview_reads.unreached = value.cut_off;
                         self.overview = Some(Held {
                             session,
                             account,
@@ -805,6 +811,23 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         if !fresh || said_later {
             self.read(kind);
         }
+    }
+
+    /// The two lists whichever pane shows (Settings' head draws the first), the other parts while their pane shows.
+    fn ask_again(&mut self) -> bool {
+        let turn = self.engine.session_turn();
+        let mut asked = false;
+        for kind in [Kind::Overview, Kind::Sessions] {
+            let reads = self.reads_of(kind);
+            if reads.reading.is_none() && reads.unreached && reads.asked_for == Some(turn) {
+                self.read(kind);
+                asked = true;
+            }
+        }
+        asked |= self.activity.ask_again();
+        asked |= self.two_factor_status.ask_again();
+        asked |= self.passkeys.ask_again();
+        asked | self.security.ask_again()
     }
 
     fn head_shown(&mut self) {

@@ -121,7 +121,9 @@ impl ApiClient {
     /// without one.
     pub fn rate_limited_wait(error: &DesktopApiError) -> Option<u64> {
         match error {
-            DesktopApiError::HttpStatus { status, snippet, .. } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            DesktopApiError::HttpStatus { status, snippet, .. }
+                if *status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
                 body_retry_after(snippet)
             }
             _ => None,
@@ -208,9 +210,10 @@ impl ApiClient {
 
     /// Full URL for uploading an encrypted thumbnail variant. The medium
     /// variant intentionally uses `/thumbnail` (no `/medium` suffix), matching
-    /// web/mobile. Other variants use `/thumbnail/{variant}`.
-    pub fn thumbnail_upload_url(&self, file_id: FileId<'_>, variant: &str, blurhash: Option<&str>) -> String {
-        let mut url = if variant == "medium" {
+    /// web/mobile. Other variants use `/thumbnail/{variant}`. Nothing readable
+    /// about the picture goes into the address.
+    pub fn thumbnail_upload_url(&self, file_id: FileId<'_>, variant: &str) -> String {
+        if variant == "medium" {
             format!("{}/api/v1/files/{}/thumbnail", self.base_url, encode(file_id.as_str()))
         } else {
             format!(
@@ -219,14 +222,7 @@ impl ApiClient {
                 encode(file_id.as_str()),
                 encode(variant)
             )
-        };
-        if variant == "medium"
-            && let Some(blurhash) = blurhash.filter(|value| !value.is_empty())
-        {
-            url.push_str("?blurhash=");
-            url.push_str(&encode(blurhash));
         }
-        url
     }
 
     pub fn upload_init_url(&self) -> String {
@@ -558,12 +554,20 @@ impl ApiClient {
                     }
                     _ => body.chars().take(300).collect(),
                 };
-                return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint });
+                return Err(DesktopApiError::HttpStatus {
+                    status,
+                    snippet,
+                    retry_after_secs: hint,
+                });
             }
             self.rate_pause.refused(hint);
             if !again_after_429 || attempt >= MAX_429_RETRIES {
                 let snippet: String = body.chars().take(300).collect();
-                return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint });
+                return Err(DesktopApiError::HttpStatus {
+                    status,
+                    snippet,
+                    retry_after_secs: hint,
+                });
             }
             attempt += 1;
         }
@@ -587,6 +591,10 @@ impl ApiClient {
             return Err(DesktopApiError::UpgradeRequired(UpgradeRequired));
         }
         let snippet: String = body.chars().take(300).collect();
-        Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs })
+        Err(DesktopApiError::HttpStatus {
+            status,
+            snippet,
+            retry_after_secs,
+        })
     }
 }

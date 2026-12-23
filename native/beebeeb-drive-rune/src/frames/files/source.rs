@@ -421,6 +421,11 @@ pub trait FilesSource: Send + 'static {
     }
     /// Read the account's pins again (the window got focus: a pin made on the web shows up).
     fn refresh_pins(&mut self) {}
+    /// Beebeeb was reached (`shell::ask_again`): pins that failed to load for want of an answer are read again.
+    /// `true`: they will be.
+    fn ask_pins_again(&mut self) -> bool {
+        false
+    }
     /// The item with this id, as this account's local state holds it. `None`: not known, or not this account's.
     fn item_of(&self, _id: &str) -> Option<DriveItem> {
         None

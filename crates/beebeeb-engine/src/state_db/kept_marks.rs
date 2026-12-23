@@ -1,12 +1,15 @@
-//! The "Available offline" marks of an account whose local data a Mac's account switch clears: one `sync_state` row per
-//! account, `kept_marks:{user id}`, with the ids of the items it switched on or off itself and nothing else of them (no
-//! name, no path). Saved in the transaction that clears the account's rows ([`StateDb::clear_account_data_of`]), and set
-//! again, once, when its file list is here again ([`put_back_conn`]). Every other clear leaves the rows alone, and they
-//! are not counted as account data, like the guide's marks (`guide_mark`).
+//! The "Available offline" marks of an account whose local data a Mac's account switch clears: one row per account in a
+//! table of their own, with the ids of the items it switched on or off itself and nothing else of them (no name, no path).
+//! Saved in the transaction that clears the account's rows ([`StateDb::clear_account_data_of`]), and set again, once, when
+//! its file list is here again ([`put_back_conn`]). Every other clear leaves the rows alone, and they are not counted as
+//! account data. Never in `sync_state`: a version before 0.9.4 counts a row there as an account's data, and with no owner
+//! recorded (after a sign-out) it starts for nobody.
 
 use super::*;
 
-const PREFIX: &str = "kept_marks:";
+pub(super) fn create_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS kept_marks (user_id TEXT PRIMARY KEY, marks TEXT NOT NULL);")
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Marks {
@@ -14,20 +17,15 @@ struct Marks {
     off: std::collections::BTreeSet<String>,
 }
 
-/// ` AND key NOT LIKE 'kept_marks:%'`: appended to a `sync_state` statement that leaves the marks alone.
-pub(super) fn keep_kept_marks_sql() -> String {
-    format!(" AND key NOT LIKE '{PREFIX}%'")
-}
-
 fn saved_conn(conn: &Connection, user_id: &str) -> Result<Option<Marks>> {
     let saved: Option<String> = conn
-        .query_row("SELECT value FROM sync_state WHERE key = ?1", params![format!("{PREFIX}{user_id}")], |row| row.get(0))
+        .query_row("SELECT marks FROM kept_marks WHERE user_id = ?1", params![user_id], |row| row.get(0))
         .optional()?;
     Ok(saved.map(|text| serde_json::from_str(&text).unwrap_or_default()))
 }
 
 pub(super) fn forget_conn(conn: &Connection, user_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM sync_state WHERE key = ?1", params![format!("{PREFIX}{user_id}")])?;
+    conn.execute("DELETE FROM kept_marks WHERE user_id = ?1", params![user_id])?;
     Ok(())
 }
 
@@ -51,8 +49,8 @@ pub(super) fn save_conn(conn: &Connection, user_id: &str) -> Result<()> {
     }
     let text = serde_json::to_string(&marks).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     conn.execute(
-        "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![format!("{PREFIX}{user_id}"), text],
+        "INSERT INTO kept_marks (user_id, marks) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET marks = excluded.marks",
+        params![user_id, text],
     )?;
     Ok(())
 }
@@ -147,6 +145,13 @@ mod tests {
 
         db.clear_account_data_of("user-a", true).unwrap();
         assert!(!db.has_account_data().unwrap(), "the marks are no account data");
+        let in_sync_state: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sync_state WHERE key LIKE '%kept_marks%'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(in_sync_state, 0, "an older version counts every row there it does not know");
         db.set_owner(&account("user-b")).unwrap();
         list(&db);
         db.settle_inherited_pins().unwrap();

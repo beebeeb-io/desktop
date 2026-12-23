@@ -274,6 +274,8 @@ impl StateDb {
         ensure_column(conn, "files", "inherited_pin_state", "TEXT NOT NULL DEFAULT 'unpinned'")?;
         ensure_column(conn, "files", "last_opened_at", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "files", "last_sync_at", "INTEGER NOT NULL DEFAULT 0")?;
+        // 0.9.4: the change is of what is kept on this Mac (`FpChangeKind::stored`). NULL on every other row.
+        ensure_column(conn, "fp_changes", "kept", "INTEGER")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL
@@ -672,8 +674,10 @@ impl StateDb {
         // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
         super::place_writes::create_tables(conn)?;
         super::moved_places::create_table(conn)?;
+        super::kept_marks::create_table(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;
+        super::search::create_tables(conn)?;
         super::backup_digest_cache::create_table(conn)?;
         super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;

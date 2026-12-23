@@ -68,17 +68,22 @@ pub struct KeptRefetch {
     backoff: Mutex<HashMap<String, (u32, u64)>>,
     /// macOS: how far the look at the copies the engine records has come (a row number; [`LOOKED_AT_ALL`]: done), and
     /// whether this look found one Finder does not hold, so it is made again.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     looked: AtomicI64,
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     missed: AtomicBool,
 }
 
 /// macOS: every recorded copy was looked at, and Finder held each.
+#[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
 const LOOKED_AT_ALL: i64 = i64::MAX;
 
 /// macOS: how many files one step asks the system for, and how many recorded copies it looks at.
+#[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
 const FINDER_ASKS_PER_STEP: usize = 64;
 
 /// macOS: the system refusing this many in a row (Beebeeb is not in Finder, the extension is off) ends the step.
+#[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
 const FINDER_REFUSALS: usize = 8;
 
 /// macOS: what asking the system for the folders above a file came to ([`EngineBridge::list_the_way_to`]).

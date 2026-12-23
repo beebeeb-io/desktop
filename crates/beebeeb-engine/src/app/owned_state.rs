@@ -95,6 +95,27 @@ enum Mode {
     Change,
     /// [`Mode::Change`] for a save made in the app: it waits longer for the write lock (`StateDb::open_for_save`).
     Save,
+    /// [`Mode::Read`] for Search: a busy database is [`LocalStateRefused::NothingSynced`] (getting ready).
+    Search,
+    /// [`Mode::Change`] for Search's index: a busy database as [`Mode::Search`].
+    SearchIndex,
+}
+
+impl Mode {
+    /// What a database that could not be read or opened is refused as. `busy`: another connection holds it.
+    fn unopened(self, busy: bool) -> LocalStateRefused {
+        if busy && matches!(self, Mode::Search | Mode::SearchIndex) {
+            LocalStateRefused::NothingSynced
+        } else {
+            LocalStateRefused::Unreadable
+        }
+    }
+}
+
+/// Whether SQLite said only that another connection holds the database.
+fn is_busy(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
 }
 
 /// Whether a session the server ended (the refusal run, `auth_health.is_expired()`) is refused.
@@ -149,6 +170,13 @@ impl OwnedState<'_> {
         Ok(answer)
     }
 
+    /// Bring Search's index up to date for a window (`desktop_search`, on a handle for the index). The walk ends
+    /// between two pages once the session is no longer the one this handle was made for (a lock, a sign-out, another
+    /// account). `Ok(false)`: not done for now.
+    pub fn refresh_search_index_unless_busy(&self) -> Result<anyhow::Result<bool>, LocalStateRefused> {
+        self.with_while(|db, still| crate::desktop_search::refresh_search_index_unless_busy(db, &|| !still()))
+    }
+
     /// [`Self::with`] for the engine's own operations that need the database shared (the sync bridge takes an
     /// `Arc`). The same checks, before and after; the engine's alone, so a shell cannot keep the `Arc`.
     pub(crate) fn with_shared<T>(
@@ -186,6 +214,18 @@ impl<C: CredentialStores> Engine<C> {
     /// file manager, which reach the sync folder on a locked screen by design, use [`Self::local_state_for_work`].
     pub fn local_state(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
         self.owned_state(Mode::Read, PERSON)
+    }
+
+    /// [`Self::local_state`] for Search: a database that is only busy is refused as `NothingSynced`, which Search
+    /// says as getting ready.
+    pub fn local_state_for_search(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
+        self.owned_state(Mode::Search, PERSON)
+    }
+
+    /// [`Self::local_state_for_changes`] for bringing Search's index up to date, busy as
+    /// [`Self::local_state_for_search`].
+    pub fn local_state_for_search_index(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
+        self.owned_state(Mode::SearchIndex, PERSON)
     }
 
     /// A locked screen refuses `call` as `Locked` (core's `call_may_run`); the work is not refused.
@@ -454,7 +494,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         // mac-253: a read-only handle that already opened this very file for this very session is kept and reused
         // (a fresh connection starts with a cold page cache). The owner is proven again on it every time, below.
-        let cacheable = mode == Mode::Read && ended == Ended::Refused;
+        let cacheable = matches!(mode, Mode::Read | Mode::Search) && ended == Ended::Refused;
         let stamp = read_handles::file_stamp(&path);
         let kept = if cacheable {
             stamp.and_then(|stamp| read_handles::take(&self.acct, generation, &path, stamp, &session))
@@ -466,12 +506,13 @@ impl<C: CredentialStores> Engine<C> {
             Some(db) => db,
             None => std::sync::Arc::new(StateDb::open_read_only(&path).map_err(|error| match error {
                 ReadOnlyOpenError::NotFound => LocalStateRefused::NothingSynced,
-                _ => LocalStateRefused::Unreadable,
+                ReadOnlyOpenError::Locked => mode.unopened(true),
+                _ => mode.unopened(false),
             })?),
         };
         let owner = proof
             .owner()
-            .map_err(|_| LocalStateRefused::Unreadable)?
+            .map_err(|error| mode.unopened(is_busy(&error)))?
             .filter(Identity::is_known);
         let Some(owner) = owner else {
             // No record of an owner: nothing is read, whatever is there. With account data it is somebody's.
@@ -489,10 +530,10 @@ impl<C: CredentialStores> Engine<C> {
             Binding::Refuse => return Err(LocalStateRefused::IdentityUnknown),
         }
         let db = match mode {
-            Mode::Read => proof,
-            Mode::Change => {
+            Mode::Read | Mode::Search => proof,
+            Mode::Change | Mode::SearchIndex => {
                 drop(proof);
-                std::sync::Arc::new(StateDb::open(&path).map_err(|_| LocalStateRefused::Unreadable)?)
+                std::sync::Arc::new(StateDb::open(&path).map_err(|error| mode.unopened(is_busy(&error)))?)
             }
             Mode::Save => {
                 drop(proof);
@@ -511,7 +552,7 @@ impl<C: CredentialStores> Engine<C> {
         };
         state.still_this_session()?;
         // A delete a session end could not make is made at the account's next open for changes.
-        if matches!(mode, Mode::Change | Mode::Save)
+        if matches!(mode, Mode::Change | Mode::Save | Mode::SearchIndex)
             && ended == Ended::Refused
             && let Some(user_id) = session.user_id.as_deref()
         {

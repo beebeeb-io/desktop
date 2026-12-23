@@ -619,12 +619,44 @@ impl<C: CredentialStores> LiveEngine<C> {
             identity: opened.identity,
             messages: Mutex::new(messages),
             status: Mutex::new(EngineStatusView::default()),
-            starts: sync::StartWorker::default(),
+            starts: {
+                let engine = opened.engine.clone();
+                sync::StartWorker::telling(move || engine.wake_host())
+            },
             kept_folder: Mutex::default(),
             first_run: Arc::default(),
             launcher: launcher::Launcher::default(),
             sign_in_watch: Mutex::default(),
         }
+    }
+
+    /// [`EngineActions::keep_aside_and_switch`] on the start worker, by either answer of the engine.
+    fn keep_aside(
+        &self,
+        keep: fn(
+            &Engine<C>,
+            std::path::PathBuf,
+        ) -> Result<beebeeb_engine::account_binding::DiscardDone, beebeeb_engine::account_binding::DiscardRefused>,
+    ) -> Result<(), actions::ActionError> {
+        let folder = setup::refused_folder(&*self.engine, &self.first_run);
+        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
+        self.starts
+            .ask(move || match keep(&engine, folder.clone()) {
+                Ok(done) => {
+                    tracing::info!(kept = done.kept, "keep aside: done");
+                    // S14: in a first run this was the start that worked.
+                    if done.start == Ok(beebeeb_engine::app::SyncStart::Started) {
+                        finder_setup::after_a_start();
+                        setup::note_started_in(&*engine, &first_run, folder);
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(?why, "keep aside: nothing was moved");
+                    sync::start_sync_now(&engine, &name, &first_run);
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
     /// win-35: a sign-in (the sign-in form was shown in this run), with the sync folder gone: the first run's folder step asks
@@ -922,11 +954,12 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     }
 
     fn sync_refusal(&self) -> Option<crate::frames::global::sync_off::SyncOff> {
-        let refusal = sync::sync_refusal(&self.engine.view(), self.starts.folder_name());
-        // M11: said once the worker that let go of the lost folder is done (it may open the first run's folder step).
+        // Said once the worker is done, which wakes the window: until then the view can already hold the refusal while
+        // the word about what could not be kept is still to come, and a card is shown once per attempt.
         if self.starts.busy() {
-            return refusal;
+            return None;
         }
+        let refusal = sync::sync_refusal(&self.engine.view(), self.starts.folder_name());
         let off = sync::with_lost_folder_word(refusal, self.engine.lost_folder_word());
         sync::with_finders_folder(off, finder_setup::untold_folder())
     }
@@ -972,25 +1005,12 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     /// start follows, on the start worker (the engine copies files). A refused move changed nothing in the sync
     /// folder; a plain start then follows, so the refusal modal opens again with the truth.
     fn keep_aside_and_switch(&self) -> Result<(), actions::ActionError> {
-        let folder = setup::refused_folder(&*self.engine, &self.first_run);
-        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
-        self.starts
-            .ask(move || match engine.keep_aside_and_switch(folder.clone()) {
-                Ok(done) => {
-                    tracing::info!(kept = done.kept, "keep aside: done");
-                    // S14: in a first run this was the start that worked.
-                    if done.start == Ok(beebeeb_engine::app::SyncStart::Started) {
-                        finder_setup::after_a_start();
-                        setup::note_started_in(&*engine, &first_run, folder);
-                    }
-                }
-                Err(why) => {
-                    tracing::warn!(?why, "keep aside: nothing was moved");
-                    sync::start_sync_now(&engine, &name, &first_run);
-                }
-            })
-            .map(|_| ())
-            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
+        self.keep_aside(Engine::keep_aside_and_switch)
+    }
+
+    /// The same, without the files the card named as unreadable (macOS).
+    fn keep_the_rest_and_switch(&self) -> Result<(), actions::ActionError> {
+        self.keep_aside(Engine::keep_the_rest_and_switch)
     }
 
     /// M11: the card about a lost folder's changes, or about files macOS kept, opened: it is told, its folder kept for the
@@ -1982,6 +2002,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
 
     fn refresh_pins(&mut self) {
         self.pins.refresh();
+    }
+
+    fn ask_pins_again(&mut self) -> bool {
+        self.pins.ask_again()
     }
 
     fn item_of(&self, id: &str) -> Option<DriveItem> {

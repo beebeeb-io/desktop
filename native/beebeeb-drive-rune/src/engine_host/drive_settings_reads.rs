@@ -178,7 +178,8 @@ pub(crate) fn insights<E: DriveEngine>(engine: &E, account: &str) -> (Insights, 
     let usage = match engine.storage_info() {
         Ok(usage) => usage,
         Err(kind) => {
-            let words = if kind == "offline" {
+            let away = [AccountCallError::Offline, AccountCallError::Unavailable];
+            let words = if away.iter().any(|away| kind == away.words()) {
                 INSIGHTS_OFFLINE
             } else {
                 INSIGHTS_FAILED

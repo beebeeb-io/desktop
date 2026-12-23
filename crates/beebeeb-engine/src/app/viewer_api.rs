@@ -330,7 +330,9 @@ pub(crate) fn failure(error: EngineError) -> OpenFileError {
         AccountCallError::SessionEnded => OpenFileError::SessionEnded,
         AccountCallError::Offline => OpenFileError::Offline,
         AccountCallError::NotSignedIn => OpenFileError::NotSignedIn,
-        AccountCallError::ServerError | AccountCallError::Unreadable => OpenFileError::Failed,
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+            OpenFileError::Failed
+        }
     }
 }
 

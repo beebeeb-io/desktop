@@ -568,7 +568,7 @@ mod versions {
         let runtime = runtime();
         account.add_file_with_content(SEEDED, None, "notes.txt", b"version one");
         runtime
-            .block_on(api.upload_thumbnail(SEEDED, "medium", b"sealed picture of version one", None))
+            .block_on(api.upload_thumbnail(SEEDED, "medium", b"sealed picture of version one"))
             .unwrap();
         assert!(account.has_picture(SEEDED));
         let before = account.item_state(SEEDED).unwrap();

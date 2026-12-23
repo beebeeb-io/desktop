@@ -223,14 +223,24 @@ impl FpChangeKind {
         }
     }
 
-    pub(super) fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "created" => Some(FpChangeKind::Created),
-            "modified" => Some(FpChangeKind::Modified),
-            "deleted" => Some(FpChangeKind::Deleted),
-            "reparented" => Some(FpChangeKind::Reparented),
-            "kept" => Some(FpChangeKind::Kept),
-            _ => None,
+    /// The word in the log's `kind` column. A version before 0.9.4 reads no page of the log with a word it does not know,
+    /// so [`Self::Kept`] is written as `modified`, with the row's `kept` column set, which such a version does not read.
+    pub(super) fn stored(self) -> (&'static str, Option<bool>) {
+        match self {
+            FpChangeKind::Kept => (FpChangeKind::Modified.as_str(), Some(true)),
+            kind => (kind.as_str(), None),
+        }
+    }
+
+    /// The change a row of the log says ([`Self::stored`]). A word of a later version is a change of the item like any
+    /// other: one row must never keep the rest of the log from Finder.
+    pub(super) fn from_stored(kind: &str, kept: Option<bool>) -> Self {
+        match kind {
+            "created" => FpChangeKind::Created,
+            "deleted" => FpChangeKind::Deleted,
+            "reparented" => FpChangeKind::Reparented,
+            _ if kept == Some(true) => FpChangeKind::Kept,
+            _ => FpChangeKind::Modified,
         }
     }
 }

@@ -606,9 +606,7 @@ impl EngineBridge {
             .metadata_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-        let sealed_office = op_metadata
-            .as_ref()
-            .is_some_and(super::finder_edit::is_sealed_office);
+        let sealed_office = op_metadata.as_ref().is_some_and(super::finder_edit::is_sealed_office);
         // A Finder write: the hash of its staged copy, taken when it was queued (dm-214), so the next modify of the
         // same bytes is recognised without reading the copy again.
         let staged_hash = op_metadata
@@ -1311,12 +1309,7 @@ impl EngineBridge {
         let uploads = prepare_thumbnail_uploads_with_pin(payload_path, mime_type, file_key, pin)?;
         for upload in uploads {
             self.api
-                .upload_thumbnail(
-                    server_file_id.as_str(),
-                    upload.variant.label(),
-                    &upload.encrypted,
-                    upload.blurhash.as_deref(),
-                )
+                .upload_thumbnail(server_file_id.as_str(), upload.variant.label(), &upload.encrypted)
                 .await
                 .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
         }

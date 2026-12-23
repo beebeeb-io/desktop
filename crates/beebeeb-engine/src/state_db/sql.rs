@@ -5,7 +5,10 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 36] = [
+pub(super) const ACCOUNT_TABLES: [&str; 37] = [
+    // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
+    // and the delete of every `files` row has no name left to look for.
+    "search_names",
     "owned_key_records",
     "files",
     "operation_queue",
@@ -89,7 +92,11 @@ pub(super) fn guarded_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardedRo
 }
 
 /// Per-device tables: not counted as account data, emptied by a reset anyway.
-pub(super) const DEVICE_TABLES: [&str; 2] = [
+pub(super) const DEVICE_TABLES: [&str; 4] = [
+    // The search index's work: which `files` rows it has still to read (ids, last deletes included) and a number per
+    // bucket. They follow `files` and `search_names`, which are counted; alone they are no account's data.
+    "search_dirty",
+    "search_buckets",
     "bandwidth_samples",
     // LD-0113 Amendment 9: which of this device's folders OneDrive moved and the question about each (paths).
     "backup_source_questions",
@@ -595,11 +602,12 @@ pub(super) fn record_file_change_conn<C: std::ops::Deref<Target = Connection>>(
     // after asking File Provider to enumerate it — Finder received an empty
     // feed and missed every update.
     let recorded_at = now_secs();
+    let (word, kept) = kind.stored();
     conn.prepare_cached(
-        "INSERT INTO fp_changes (seq, file_id, kind, old_parent_id, new_parent_id, recorded_at)
-         VALUES (0, ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO fp_changes (seq, file_id, kind, old_parent_id, new_parent_id, recorded_at, kept)
+         VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![file_id, kind.as_str(), old_parent_id, new_parent_id, recorded_at])?;
+    .execute(params![file_id, word, old_parent_id, new_parent_id, recorded_at, kept])?;
     let seq = conn.last_insert_rowid();
     conn.prepare_cached("UPDATE fp_changes SET seq = ?1 WHERE id = ?1")?.execute(params![seq])?;
     // The anchor cursor tracks the log tip even before any consumer reads:
@@ -880,15 +888,15 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// local-state wipe, so counting it would keep `has_account_data` true after a completed sign-out — permanently,
 /// because the set only grows — and the next engine start would want a reset or refuse on Windows. B05e's share
 /// rows (`share_marks::SHARE_TRUST_ROWS`) survive a sign-out for the same reason and are not counted either, nor
-/// are the first-time guide marks (`guide_mark`) and the saved "Available offline" marks (`kept_marks`).
+/// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
+/// in neither list (`kept_marks`).
 pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
     let mut rows: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM sync_state
-             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}{}",
+             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
             super::share_marks::keep_share_trust_rows_sql(),
-            super::guide_mark::keep_guide_rows_sql(),
-            super::kept_marks::keep_kept_marks_sql()
+            super::guide_mark::keep_guide_rows_sql()
         ),
         params![
             OWNER_USER_ID_KEY,
