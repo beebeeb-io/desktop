@@ -327,8 +327,9 @@ impl EngineBridge {
     /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a
     /// folder's with what went with it. `true`: it is.
     pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
-        let (named, plain) = match entry_identity_at(path) {
-            EntryIdentity::Names(named) => (named, None),
+        let seen = entry_identity_at(path);
+        let (named, plain) = match &seen {
+            EntryIdentity::Names(named) => (named.clone(), None),
             EntryIdentity::NotPlaceholder if path.is_dir() => match crate::watcher::deleted_plain_folder(self, path) {
                 Some((folder, item)) => (item, Some(folder)),
                 None => return false,
@@ -336,6 +337,10 @@ impl EngineBridge {
             _ => return false,
         };
         let _landing = trash_landing();
+        // A delete in the app took the entry away while this waited for it.
+        if entry_identity_at(path) != seen {
+            return false;
+        }
         let undone = (|| -> Result<bool, rusqlite::Error> {
             let id = item_id_of(&self.db, &named)?;
             let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
@@ -442,11 +447,25 @@ impl EngineBridge {
                 || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
     }
 
+    /// Whether the folder the item `file_id` is in is one somebody else shared, or in one.
+    pub(super) fn is_in_a_share(&self, file_id: &str) -> Result<bool, rusqlite::Error> {
+        let Some(row) = self.db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let place = self.db.place_of_new(row.parent_id.as_deref())?;
+        Ok(matches!(place, crate::state_db::PlaceOfNew::Share(_)))
+    }
+
+    /// 0.9.4: whether no earlier try of the trash `op` reached the server.
+    pub(super) fn trash_was_never_sent(op: &PendingOperation) -> bool {
+        op.kind == OperationKind::TrashFile
+            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+    }
+
     /// 0.9.4: whether no try of the trash `op` of a shared item has reached the server, this one, which failed with `error`,
     /// included: only a request that got no connection is known not to have.
     pub(super) fn trash_never_left(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
-        op.kind == OperationKind::TrashFile
-            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+        Self::trash_was_never_sent(op)
             && error
                 .chain()
                 .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))

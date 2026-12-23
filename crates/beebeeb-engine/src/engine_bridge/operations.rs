@@ -82,9 +82,13 @@ impl EngineBridge {
             base_version,
             base_object_version_id,
         )?;
-        // One that cannot be read waits as a shared one: the longer of the two.
+        // One that cannot be read waits as a shared one: the longer of the two. So does a new item made here in a shared
+        // folder, whose row is an own one (`release_held_trashes` tells them apart in the same way).
         let shared = op.kind == OperationKind::TrashFile
-            && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(true));
+            && op
+                .file_id
+                .as_deref()
+                .is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(true) || self.is_in_a_share(id).unwrap_or(true));
         self.trash_hold.hold(&mut op, shared);
         let op_id = op.op_id.clone();
         // Spec 2026-10-10 §5.2 step 6: the sign-out's fence is read in the transaction that queues the op, and a

@@ -459,6 +459,14 @@ impl EngineBridge {
             let Some(_in_flight) = self.begin_op(&op.op_id) else {
                 continue;
             };
+            // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
+            // read. Asked under the guard above, which is held until that time is set.
+            if op.kind == OperationKind::TrashFile
+                && let Some(trash) = self.db.get_operation(&op.op_id)?
+                && trash.next_retry_at > due.present(now)
+            {
+                continue;
+            }
             // The list is read once per pass, and an upload that lands moves
             // the later ops of its file along (`StateDb::apply_landing`),
             // so run each op as it is NOW: the claim re-reads it, enforces its
@@ -651,6 +659,10 @@ impl EngineBridge {
                 Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
                     let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
                         (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
+                    } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
+                        // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
+                        let longest = retry_delay_seconds(i64::MAX);
+                        (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))
                     } else {
                         let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
                         (attempts, retry_delay_seconds(attempts))

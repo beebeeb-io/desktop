@@ -151,7 +151,7 @@ mod missing_files;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
 #[cfg(target_os = "windows")]
-pub(crate) use trash_hold::QUIET as TRASH_WAITS;
+pub(crate) use trash_hold::{HELD_BY_A_PRESS_SECS, QUIET as TRASH_WAITS};
 
 /// One pass of the enumeration scan: walk the tree under `sync_root` and
 /// dispatch every genuinely-new file for upload, and every change of a tracked

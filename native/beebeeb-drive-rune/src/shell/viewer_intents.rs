@@ -308,6 +308,16 @@ fn trash(s: &mut State, tx: &mut Tx, item: DriveItem) {
     } else {
         // A file Files' list does not show: ask the source, and hold it for Undo.
         match s.actions.source.trash(std::slice::from_ref(&item)) {
+            // Accepted, not done: said with its Undo once it is (`State::trash_answered`). The empty id is no folder and
+            // never the one shown (the top level is `None`), so Undo puts no row in a list the file is not in.
+            Ok(()) if s.actions.source.answers_later() => {
+                s.actions.trash.moving.push(crate::frames::files::to_trash::Moving {
+                    place: 0,
+                    item,
+                    folder: Some(String::new()),
+                });
+                Ok(())
+            }
             Ok(()) => {
                 s.actions.undo = vec![(0, item)];
                 s.actions.toast = Some(Toast::Trashed);

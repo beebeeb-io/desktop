@@ -259,7 +259,7 @@ pub(super) fn set_telemetry_state(telemetry: &Arc<Mutex<TelemetryState>>, state:
 
 /// Refresh the Windows Explorer breadcrumb status-flyout snapshot with the live
 /// sync state, derived from the SAME counts `sync_status` exposes (downloading +
-/// uploading ⇒ syncing; conflict rows ⇒ error). The COM `GetStatusUI` reads only
+/// uploading ⇒ syncing; conflict rows and unsent changes at rest ⇒ error). The COM `GetStatusUI` reads only
 /// this cached snapshot (cheap atomics), so it never opens the DB or blocks the
 /// shell. Counting reuses the `db` the loop already holds, so this adds one
 /// indexed count query per tick. No-op on non-Windows.
@@ -267,18 +267,35 @@ pub(super) fn file_status_count(db: &StateDb, status: FileStatus) -> u32 {
     db.count_by_status(status).unwrap_or(0)
 }
 
-pub(super) fn sync_in_flight_count(db: &StateDb) -> u32 {
-    file_status_count(db, FileStatus::Downloading).saturating_add(file_status_count(db, FileStatus::Uploading))
+/// The uploads that rest ([`StateDb::resting_uploads`]). A failed read counts as none.
+pub(super) fn resting_upload_count(db: &StateDb) -> u32 {
+    db.resting_uploads().map_or(0, |resting| resting.len() as u32)
 }
 
-pub(super) fn unresolved_sync_issue_count(db: &StateDb) -> u32 {
-    file_status_count(db, FileStatus::Conflict).saturating_add(file_status_count(db, FileStatus::Error))
+/// Without the uploads that rest (`resting`): nothing of them is on its way.
+pub(super) fn sync_in_flight_count(db: &StateDb, resting: u32) -> u32 {
+    file_status_count(db, FileStatus::Downloading)
+        .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
+}
+
+/// What is not synced and not on its way either: the uploads that rest and the changes that wait for the key of their
+/// item, whose row can say `error` after a restart. A change can count in both: only "more than 0" matters.
+fn unsent_at_rest(db: &StateDb, resting: u32) -> u32 {
+    resting.saturating_add(db.count_waiting_for_key().unwrap_or(0))
+}
+
+pub(super) fn unresolved_sync_issue_count(db: &StateDb, resting: u32) -> u32 {
+    file_status_count(db, FileStatus::Conflict)
+        .saturating_add(file_status_count(db, FileStatus::Error))
+        .saturating_add(unsent_at_rest(db, resting))
 }
 
 #[cfg(target_os = "windows")]
 pub(super) fn refresh_status_ui_snapshot(db: &StateDb, mode: RunMode, engine_error: bool) {
-    let syncing = sync_in_flight_count(db);
-    let conflicts = file_status_count(db, FileStatus::Conflict);
+    let resting = resting_upload_count(db);
+    let syncing = sync_in_flight_count(db, resting);
+    // A file that is only on this PC and is not being sent needs attention too: never "Up to date".
+    let conflicts = file_status_count(db, FileStatus::Conflict).saturating_add(unsent_at_rest(db, resting));
     crate::windows_cf::status_ui::set_engine_state(mode.is_paused(), syncing, conflicts, engine_error);
 }
 

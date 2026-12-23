@@ -164,7 +164,7 @@ mod trashed_place;
 #[cfg(target_os = "windows")]
 mod trash_waits;
 #[cfg(target_os = "windows")]
-pub(crate) use trash_waits::take_back_waiting_trash;
+pub(crate) use trash_waits::{take_back_waiting_trash, trashes_wait};
 mod over_placeholder; // W4: a plain file put over an online-only one.
 mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};

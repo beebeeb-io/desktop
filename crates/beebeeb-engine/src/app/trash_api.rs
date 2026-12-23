@@ -159,6 +159,20 @@ impl<C: CredentialStores> Engine<C> {
         Err(NotPutBack::ForGood)
     }
 
+    /// Whether [`Engine::undo_trash_for`] can still bring `file_id` back, which was moved to Trash in the app: an own item,
+    /// or on Windows one somebody else shared whose delete waits in the queue. This PC's local state alone, sends nothing.
+    pub fn undo_reaches(&self, file_id: &str) -> bool {
+        if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        return self.local_state().is_ok_and(|state| {
+            state.with(|db| matches!(db.rows_of_unsent_trash(file_id), Ok(Some(_)))).unwrap_or(false)
+        });
+        #[cfg(not(target_os = "windows"))]
+        false
+    }
+
     fn put_back(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotPutBack> {
         let mut restored = false;
         let mut outcome = Ok(());
@@ -269,7 +283,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The delete of `id`, somebody else's item, waits in the queue now, under the session of the press. `false`: it does
-    /// not (sync is off, or its entry has to stay), nothing is changed, and it is sent at once as an own item's is.
+    /// not (sync is off, or its entry has to stay), the item is live, and it is sent at once as an own item's is.
     #[cfg(target_os = "windows")]
     fn queue_shared_trash(&self, session: SessionGeneration, id: &str) -> bool {
         if !self.is_syncing() {
@@ -299,24 +313,39 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it was
-    /// sent, or tried.
+    /// One press moves many items to Trash, each with a call of its own ([`Engine::trash_items_for`]). The deletes of
+    /// `file_ids` that wait in the queue wait on while there are `more` items to go, and their usual time from now after
+    /// the last: the person can undo none of them before that. Sends nothing; not Windows: nothing waits.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub fn trashes_of_a_press_wait(&self, session: SessionGeneration, file_ids: &[&str], more: bool) {
+        #[cfg(target_os = "windows")]
+        if let Ok(state) = self.local_state_for_changes()
+            && state.session() == session
+            && let Ok(Err(error)) = state.with(|db| crate::engine_bridge::trashes_wait(db, file_ids, more))
+        {
+            tracing::warn!(%error, "the wait of more than one delete in the app could not be set");
+        }
+    }
+
+    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it
+    /// may have reached the server.
     #[cfg(target_os = "windows")]
     fn take_back_waiting(&self, session: SessionGeneration, id: &str) -> Result<(), NotPutBack> {
-        // Nothing was read or written: asking again may do it.
+        // Nothing was written, and asking again may do it: also while the delete is being tried, perhaps without a
+        // connection.
         let not_now = NotPutBack::Call(AccountCallError::ServerError);
         let state = self.local_state_for_changes().map_err(|_| not_now)?;
         if state.session() != session {
             return Err(NotPutBack::Call(AccountCallError::NotSignedIn));
         }
         match state.with(|db| crate::engine_bridge::take_back_waiting_trash(db, id)) {
-            Ok(Ok(true)) => {
+            Ok(Ok(Some(true))) => {
                 // The runner makes its entry again.
                 self.nudge_runner();
                 Ok(())
             }
-            Ok(Ok(false)) => Err(NotPutBack::ForGood),
-            Ok(Err(_)) | Err(_) => Err(not_now),
+            Ok(Ok(Some(false))) => Err(NotPutBack::ForGood),
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err(not_now),
         }
     }
 
