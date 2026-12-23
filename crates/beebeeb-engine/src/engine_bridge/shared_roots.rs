@@ -1308,9 +1308,11 @@ fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
 }
 
 /// Whether `row`, online only or deleted here, has no bytes at its place in the sync folder: nothing is there, or an
-/// entry that holds none. A folder holds none itself, and a name Windows does not take has no entry.
+/// entry that holds none, or that is another item's (two items of one name). A folder holds none itself, and a name
+/// Windows does not take has no entry.
 #[cfg(target_os = "windows")]
 fn holds_nothing_here(db: &StateDb, row: &FileEntry) -> bool {
+    use crate::unknown_check::{Ownership, entry_identity_at, ownership};
     use crate::windows_cf::placeholders::placeholder_local_entry_trusting;
     let Some(sync_root) = crate::windows_cf::sync_root().filter(|sync_root| sync_root.is_dir()) else {
         return false;
@@ -1322,7 +1324,11 @@ fn holds_nothing_here(db: &StateDb, row: &FileEntry) -> bool {
         return !crate::stored_path::has_place_on_windows(&on_disk);
     };
     match std::fs::symlink_metadata(&place) {
-        Ok(_) => row.is_dir() || placeholder_local_entry_trusting(&place, false) == LocalEntry::NothingLocal,
+        Ok(_) => {
+            row.is_dir()
+                || placeholder_local_entry_trusting(&place, false) == LocalEntry::NothingLocal
+                || ownership(db, &entry_identity_at(&place), &row.file_id, &on_disk) == Ownership::Other
+        }
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }

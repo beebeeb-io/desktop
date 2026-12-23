@@ -746,11 +746,12 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
     }
 }
 
-/// The names the Office owner file of the document `name` can have.
+/// The names the Office owner file of the document `name` can have: the whole name, or without its first letter or two,
+/// by its length.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 pub(super) fn office_owner_names(name: &str) -> Vec<String> {
     let mut owners = vec![format!("~${name}")];
-    if let Some((cut, _)) = name.char_indices().nth(2) {
+    for (cut, _) in name.char_indices().skip(1).take(2) {
         owners.push(format!("~${}", &name[cut..]));
     }
     owners

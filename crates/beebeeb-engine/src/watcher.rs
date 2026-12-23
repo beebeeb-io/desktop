@@ -841,6 +841,14 @@ fn fold_a_safe_save(
     if !new_bytes.is_file() {
         return false;
     }
+    // The file there is a new item of this PC (under other capitals): its bytes are not this item's. The delete is queued
+    // and waits, and the rename is taken back when it is looked at (`a_save_is_no_rename`).
+    if is_somebody_elses(db, &entry.file_id)
+        && crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &vacated.on_disk, &entry.file_id)
+            .unwrap_or(true)
+    {
+        return false;
+    }
     // Another row may have the item's path in the account, but not its entry's place here. One that is only online and
     // has no line has nothing on this PC (a new file made elsewhere under the old name): these bytes are not its.
     if vacated.had_line

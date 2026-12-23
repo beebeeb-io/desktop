@@ -24,6 +24,19 @@ impl std::fmt::Display for StepOfASave {
 
 impl std::error::Error for StepOfASave {}
 
+/// A delete that is not sent: a program saved the file by delete and write, under other capitals
+/// ([`EngineBridge::is_saved_under_other_capitals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedUnderOtherCapitals;
+
+impl std::fmt::Display for SavedUnderOtherCapitals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a new file is at the item's place, under other capitals")
+    }
+}
+
+impl std::error::Error for SavedUnderOtherCapitals {}
+
 /// Whether the entry at `place` in the sync folder is that of another item than `file_id`, a new one whose create is in
 /// the queue ([`StateDb::new_item_waits_at`]). Windows reads names whatever their case, so the new item can be there
 /// under other capitals than `place` has. One with the path of the row whose entry is at `place` has its own elsewhere.
@@ -82,6 +95,16 @@ impl EngineBridge {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a new item of this PC is at the place of `entry`, a deleted file somebody else shared, under other capitals.
+    /// Its owner's file is not to go once that one leaves the place: the delete ends, and the file is online only.
+    pub(super) fn is_saved_under_other_capitals(&self, sync_root: &Path, entry: &FileEntry) -> Result<bool, EngineError> {
+        if entry.is_dir() || self.db.new_item_waits_at(&entry.path, &entry.file_id)? {
+            return Ok(false);
+        }
+        let place = self.db.disk_path_of(&entry.file_id, &entry.path)?;
+        Ok(new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?)
     }
 
     /// Ends the attempt of `op`, a rename or move of a file somebody else shared, when new bytes are where it took the file

@@ -488,10 +488,11 @@ impl EngineBridge {
     }
 
     /// 0.9.4: whether `error` refuses the trash `op` for good, of an item somebody else shared with this person or that
-    /// this person put in their folder. Not a refusal that ends by itself or by what the person does about the account.
+    /// this person put in their folder, or ends it as the step of a save it was. Not a refusal that ends by itself or by what the person does about the account.
     pub(super) fn is_refused_shared_trash(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
         let refused = error_http_status(error) == Some(403)
-            || engine_cause::<crate::api_client::ProtectedFolderRefused>(error).is_some();
+            || engine_cause::<crate::api_client::ProtectedFolderRefused>(error).is_some()
+            || engine_cause::<super::shared_create::SavedUnderOtherCapitals>(error).is_some();
         let Some(file_id) = op.file_id.as_deref().filter(|_| refused && op.kind == OperationKind::TrashFile) else {
             return false;
         };

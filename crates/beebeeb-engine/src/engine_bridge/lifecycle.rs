@@ -627,7 +627,11 @@ impl EngineBridge {
                     }
                     // Its entry is made by the next tick's placeholder pass, one for all of them.
                     crate::state_db::note_places_freed();
-                    tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
+                        tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
+                    } else {
+                        tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
+                    }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }
                 // A stale base never becomes valid again: the server's version only grows
@@ -1218,6 +1222,9 @@ impl EngineBridge {
                     && let Some(entry) = &activity_entry
                     && self.its_replacement_waits(sync_root, entry)?
                 {
+                    if Self::trash_was_never_sent(op) && self.is_saved_under_other_capitals(sync_root, entry)? {
+                        return Err(anyhow::Error::new(super::shared_create::SavedUnderOtherCapitals).into());
+                    }
                     return Err(upload_v2::item_key_not_here());
                 }
                 self.api.trash_file(file_id, whose).await?;

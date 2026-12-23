@@ -139,7 +139,6 @@ mod upload_v2;
 use upload_v2::SharedMaterial;
 // A new file or folder in a folder somebody else shared with this account.
 mod shared_create;
-#[cfg(target_os = "windows")]
 pub(crate) use shared_create::new_item_waits_on_disk_at;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
