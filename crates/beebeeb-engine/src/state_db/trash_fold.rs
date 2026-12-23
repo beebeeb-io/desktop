@@ -12,7 +12,7 @@ use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
 use std::collections::HashSet;
 
-/// The trashes that wait for the deletes to end: never tried, with a time to come. A trash that failed has an attempt.
+/// The trashes that wait for the deletes to end: never tried, and due after `?1`. A trash that failed has an attempt.
 const HELD_TRASH_SQL: &str =
     "kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL AND paused_reason IS NULL AND next_retry_at > ?1";
 
@@ -520,17 +520,18 @@ impl StateDb {
     }
 
     /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
-    /// only when `in_shares`. Returns how many.
-    pub fn release_held_trashes(&self, now: i64, in_shares: bool) -> Result<usize> {
+    /// only when `in_shares`. One that is due within `wait` seconds goes by its own time: a delete in the app, which Undo
+    /// can take back until then. Returns how many.
+    pub fn release_held_trashes(&self, now: i64, wait: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             &format!(
-                "UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1
+                "UPDATE operation_queue SET next_retry_at = ?3, updated_at = ?3
                   WHERE {HELD_TRASH_SQL}
                     AND (?2 OR NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
                                               AND f.namespace = 'shared_with_me'))"
             ),
-            params![now, in_shares],
+            params![now + wait, in_shares, now],
         )
     }
 }

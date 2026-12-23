@@ -119,7 +119,7 @@ pub(super) fn release(bridge: &EngineBridge, sync_root: &Path, in_shares: bool) 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
-    match bridge.db().release_held_trashes(now, in_shares) {
+    match bridge.db().release_held_trashes(now, QUIET.as_secs() as i64, in_shares) {
         Ok(0) => {}
         Ok(released) => tracing::info!(released, "upload driver: the deletes ended; their trashes are due"),
         Err(e) => tracing::warn!(error = %e, "upload driver: the waiting trashes could not be made due; they go later"),
