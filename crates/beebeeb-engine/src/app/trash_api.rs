@@ -19,7 +19,7 @@ use super::settings_api::{kind_of, AccountCallError};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::account_dto::DesktopTrashItem;
-use crate::api_client::{ApiClient, ProtectedFolderRefused, SealedFor};
+use crate::api_client::{AccountRefused, ApiClient, ProtectedFolderRefused, SealedFor};
 use crate::owner_keys;
 
 /// The account's Trash as the server listed it, and the session it was listed for.
@@ -34,9 +34,11 @@ pub struct TrashListing {
 /// Why an item was not moved to Trash ([`Engine::trash_items_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotTrashed {
-    /// It is refused for what the item is (the Backups folder, or what somebody shared with this account itself):
-    /// asking again changes nothing.
+    /// It is refused for what the item is (the Backups folder): asking again changes nothing.
     Protected,
+    /// Somebody else shared it, and only they can delete it: what was shared itself, or an item the server refused it
+    /// for. Asking again changes nothing.
+    SomebodyElses,
     /// The call failed, by its kind. `NotSignedIn`: the session of the press is gone, and nothing was sent.
     Call(AccountCallError),
 }
@@ -240,7 +242,7 @@ impl<C: CredentialStores> Engine<C> {
         for id in file_ids {
             // Its owner's to delete: nothing is sent.
             if self.is_share_root(id) {
-                outcome = Err(NotTrashed::Protected);
+                outcome = Err(NotTrashed::SomebodyElses);
                 break;
             }
             let id_str = *id;
@@ -252,19 +254,28 @@ impl<C: CredentialStores> Engine<C> {
             }
             let sent = self.account_call_for(session, move |api| async move {
                 match api.trash_file_sent(&id, whose).await {
-                    Ok(()) => Ok(true),
-                    Err(error) if error.chain().any(|cause| cause.is::<ProtectedFolderRefused>()) => Ok(false),
+                    Ok(()) => Ok(None),
+                    Err(error) if error.chain().any(|cause| cause.is::<ProtectedFolderRefused>()) => {
+                        Ok(Some(NotTrashed::Protected))
+                    }
+                    Err(error)
+                        if matches!(whose, SealedFor::ItsOwner)
+                            && crate::engine_bridge::error_http_status(&error) == Some(403)
+                            && !error.chain().any(|cause| cause.is::<AccountRefused>()) =>
+                    {
+                        Ok(Some(NotTrashed::SomebodyElses))
+                    }
                     Err(error) => Err(error),
                 }
             });
             outcome = match sent {
-                Ok(true) => {
+                Ok(None) => {
                     self.mark_trashed_locally(id_str);
                     #[cfg(target_os = "macos")]
                     moved.push(id_str.to_string());
                     Ok(())
                 }
-                Ok(false) => Err(NotTrashed::Protected),
+                Ok(Some(refused)) => Err(refused),
                 Err(kind) => Err(NotTrashed::Call(kind)),
             };
             if outcome.is_err() {
@@ -369,6 +380,7 @@ impl<C: CredentialStores> Engine<C> {
     fn mark_trashed_locally(&self, id: &str) {
         let root = self.sync_root();
         if let Ok(state) = self.local_state_for_changes() {
+            let _ = state.with(|db| db.forget_refused_delete(id));
             let _ = state.with(|db| match &root {
                 Ok(root) => crate::engine_bridge::trash_in_place(db, root, id),
                 Err(_) => {

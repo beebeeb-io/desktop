@@ -786,6 +786,13 @@ pub(crate) async fn handle_delete_with(
             keep_a_share(bridge, sync_root, &entry.file_id);
         }
         left_the_folder(bridge, sync_root, &entry);
+        crate::engine_bridge::tell_refused(true);
+        return;
+    }
+    // Somebody else's, to be looked at only: nothing is queued, and it comes back at its place.
+    if matches!(crate::file_ops::is_shared_read_only(bridge.db(), &entry.file_id), Ok(true)) {
+        left_the_folder(bridge, sync_root, &entry);
+        crate::engine_bridge::tell_refused(true);
         return;
     }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
@@ -797,8 +804,7 @@ pub(crate) async fn handle_delete_with(
             // for `CloudOnly`) does NOT re-create the on-disk placeholder
             // the user just deleted before the queued TrashFile op
             // round-trips. The row stays `Trashing` while the item is in the
-            // Trash; a permanent trash failure leaves it so too (recoverable —
-            // the file still exists on the server) rather than reappearing.
+            // Trash; a delete that ends unsent brings it back.
             // 0.9.3: with everything in it, as the server's trash takes it: a
             // child left live here would answer for a file of a new folder of
             // this name.

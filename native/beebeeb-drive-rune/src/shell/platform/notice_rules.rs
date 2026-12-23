@@ -35,6 +35,10 @@ pub(crate) enum Kind {
     /// Backups move, [`Notice::BackupRefusal`], is DW-1182 too). No row of its own: the person did it a moment
     /// ago, so only "Allow notifications" decides.
     ServiceFolder,
+    /// A delete was not done, and the item is here again. No row of its own, as [`Kind::ServiceFolder`].
+    DeleteRefused,
+    /// The same for a delete or move of what somebody else shared.
+    SomebodyElses,
 }
 
 /// This PC's notification switches ([`DesktopConfig`]'s `notify_*`), the ones a toast honours.
@@ -69,6 +73,8 @@ pub(crate) fn kind_of(notice: &Notice) -> Kind {
         Notice::Conflict { .. } => Kind::NeedsDecision,
         Notice::BackupRefusal { .. } => Kind::ServiceFolder,
         Notice::ServiceFolderRefused => Kind::ServiceFolder,
+        Notice::DeleteRefused { shared: false } => Kind::DeleteRefused,
+        Notice::DeleteRefused { shared: true } => Kind::SomebodyElses,
     }
 }
 
@@ -83,7 +89,7 @@ pub(crate) fn wanted(kind: Kind, switches: &Switches) -> bool {
         Kind::NeedsDecision => switches.needs_decision,
         Kind::LocalSpace => switches.local_space,
         Kind::BackupAttention => switches.backup_attention,
-        Kind::ServiceFolder => true,
+        Kind::ServiceFolder | Kind::DeleteRefused | Kind::SomebodyElses => true,
     }
 }
 
@@ -125,6 +131,14 @@ pub(crate) fn words(kind: Kind) -> Words {
         Kind::ServiceFolder => Words {
             title: "Beebeeb manages this folder",
             body: "Backups and the folders Beebeeb services keep can't be moved, renamed or deleted. You can open and download what's inside.",
+        },
+        Kind::DeleteRefused => Words {
+            title: "Couldn't move to Trash",
+            body: "It is back in its folder. Nothing was lost.",
+        },
+        Kind::SomebodyElses => Words {
+            title: "Couldn't move or delete",
+            body: beebeeb_engine::drive_v2::status::SOMEBODY_ELSES,
         },
     }
 }

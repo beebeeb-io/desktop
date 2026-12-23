@@ -9,6 +9,7 @@
 //!
 //! Must not: carry a path, a file's name, an email, an id, a key or a token.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::app::SyncStartRefused;
@@ -76,6 +77,9 @@ pub struct SyncView {
     pub last_check_at: Option<i64>,
     /// What is still to go, as the running engine last reported it; `None` when nothing is moving or it said no totals.
     pub left: Option<Left>,
+    /// How many changes of this device are not in the account and not on their way either, as the running engine last
+    /// counted them: refused, held back or given up. While there are any, nothing says "Up to date".
+    pub not_synced: u32,
 }
 
 impl Default for SyncView {
@@ -93,9 +97,13 @@ impl Default for SyncView {
             reported: None,
             last_check_at: None,
             left: None,
+            not_synced: 0,
         }
     }
 }
+
+/// [`SyncView::not_synced`] as the engine's pulse counted it last, which then sends the report that carries it.
+pub(crate) static NOT_SYNCED: AtomicU32 = AtomicU32::new(0);
 
 /// The engine task's report of its own start: it connected the root (and how the Explorer entry went), it refused
 /// (and why), or it ended.
@@ -168,6 +176,7 @@ impl EngineHost for ViewHost {
                 view.reported = Some(state);
                 view.last_check_at = checked_at;
                 view.left = left;
+                view.not_synced = NOT_SYNCED.load(Ordering::Relaxed);
             });
         }
         self.inner.event(event);

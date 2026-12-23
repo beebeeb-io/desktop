@@ -35,6 +35,8 @@ pub enum DriveError {
     InvalidName,
     Quota,
     ReadOnly,
+    /// A delete or move of what somebody else shared: only its owner can do it.
+    SomebodyElses,
     Conflict,
     /// The entry at the item's place on disk is another item's (`case_place`: two server items with one name, or one
     /// name but for case on a volume that compares names without case). Refused; the other item's file is untouched.
@@ -53,7 +55,7 @@ impl DriveError {
             DriveError::NotFound => "not-found",
             DriveError::NameTaken => "name-taken",
             DriveError::Quota => "quota",
-            DriveError::ReadOnly => "read-only",
+            DriveError::ReadOnly | DriveError::SomebodyElses => "read-only",
             DriveError::Conflict | DriveError::SharedPlace(_) => "conflict",
             DriveError::Locked => "locked",
             DriveError::SignedOut => "signed-out",

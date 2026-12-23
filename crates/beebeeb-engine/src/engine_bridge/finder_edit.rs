@@ -434,7 +434,9 @@ impl EngineBridge {
             .file_id
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Finder modify callback did not include a file id"))?;
-        let item_contract = self.ensure_item_allows_shared_write(&file_id, "modify")?;
+        let moved = target.parent_id.is_some()
+            && self.db.get_file(&file_id)?.is_some_and(|row| row.parent_id.is_some() && row.parent_id != target.parent_id);
+        let item_contract = self.ensure_item_allows_shared_write(&file_id, if moved { "move" } else { "modify" })?;
         if guard == crate::backup_protect::DriveGuard::Check {
             self.refuse_protected_drive_change(&file_id, target, item_contract.as_ref())?;
         }

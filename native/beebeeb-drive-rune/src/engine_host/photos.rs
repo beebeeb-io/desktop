@@ -1521,6 +1521,7 @@ fn row_of(id: String) -> DriveItem {
 fn left_of(why: ActionError) -> Left {
     match why {
         ActionError::Protected => Left::Protected,
+        ActionError::SomebodyElses => Left::SomebodyElses,
         ActionError::Offline => Left::Offline,
         ActionError::Unavailable => Left::Unavailable,
         ActionError::InFlight => Left::InFlight,

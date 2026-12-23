@@ -207,6 +207,8 @@ pub enum Notice {
     /// Windows: File Explorer was refused moving, renaming or deleting a folder a Beebeeb service keeps
     /// (`windows_cf::refuse_service_folders`). No words of its own: the host says it in the board's words (DW-1182).
     ServiceFolderRefused,
+    /// A delete was not done and the item is here again. `shared`: somebody else shared it (then a refused move out too).
+    DeleteRefused { shared: bool },
 }
 
 /// The program around the engine. The engine holds one `Arc<dyn EngineHost>` for its lifetime.
@@ -293,6 +295,7 @@ impl std::fmt::Debug for Notice {
             Notice::Conflict { .. } => "Notice::Conflict(<redacted>)",
             Notice::BackupRefusal { .. } => "Notice::BackupRefusal(<redacted>)",
             Notice::ServiceFolderRefused => "Notice::ServiceFolderRefused",
+            Notice::DeleteRefused { .. } => "Notice::DeleteRefused",
         })
     }
 }

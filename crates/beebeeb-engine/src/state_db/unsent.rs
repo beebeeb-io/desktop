@@ -73,6 +73,9 @@ pub struct UnsentChange {
     /// choice checks again (`state_db::parked_exit`). Empty when not parked, or when nothing in this build settles it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<super::ParkExit>,
+    /// The item is somebody else's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     /// Task 2530: for a parked change with a way out, the file's version when the list was read: the version a choice
     /// is made against (a file past it answers `Moved`, nothing changed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,7 +167,7 @@ fn unsent_sql(tail: &str) -> String {
 fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
     format!(
         "{with} unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
-                      error_class, claimed) AS (
+                      error_class, claimed, shared) AS (
              SELECT q.op_id, q.file_id, q.kind, q.metadata_json, q.origin,
                     COALESCE(q.source_path, f.path, q.target_path, ''),
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
@@ -176,14 +179,15 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
                          ELSE 'waiting' END,
-                    q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL
+                    q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
+                    COALESCE(f.namespace = 'shared_with_me', 0)
              FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
              WHERE {UNSENT_KINDS_SQL}
              UNION ALL
              -- Always a new file: the landing journals a finalization for a `create_file` upload only
              -- (`defer_local_upload_finalization` in `engine_bridge/upload.rs` returns none for an edit).
              SELECT 'finalization:' || u.op_id, u.local_file_id, 'upload_file', NULL, 'sync', u.target_path,
-                    'not_marked_synced', COALESCE(u.review_at, 0), 0, 0, NULL, 0
+                    'not_marked_synced', COALESCE(u.review_at, 0), 0, 0, NULL, 0, 0
              FROM upload_finalizations u WHERE u.review IS NOT NULL
          ) {tail}"
     )
@@ -243,7 +247,7 @@ impl StateDb {
         let mut items = {
             let mut stmt = tx.prepare(&unsent_sql(
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
-                        error_class, claimed
+                        error_class, claimed, shared
                  FROM unsent
                  ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
                                    WHEN 'paused:waiting_for_folder' THEN 2
@@ -287,6 +291,7 @@ impl StateDb {
                         blocked: None,
                         park: parked.then(|| park_word(error_class.as_deref().unwrap_or_default())),
                         exits: Vec::new(),
+                        shared: row.get(12)?,
                         version: None,
                     })
                 })?
@@ -359,6 +364,7 @@ impl StateDb {
                     blocked: None,
                     park: None,
                     exits: Vec::new(),
+                    shared: false,
                     version: None,
                 })
             })?

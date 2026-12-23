@@ -621,16 +621,17 @@ impl EngineBridge {
                 }
                 // The delete of a shared item was refused for good: it is dropped, and the item is here again.
                 Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
-                    if !self.db.drop_refused_trash(&op, &claimed.claim_id)? {
+                    if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
+                        // No delete of the person's: nothing to tell or list.
+                        if !self.db.drop_refused_trash(&op, &claimed.claim_id, None)? {
+                            log_queue_state_moved(&op.op_id, "shared_trash");
+                            continue;
+                        }
+                        crate::state_db::note_places_freed();
+                        tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
+                    } else if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
                         log_queue_state_moved(&op.op_id, "shared_trash");
                         continue;
-                    }
-                    // Its entry is made by the next tick's placeholder pass, one for all of them.
-                    crate::state_db::note_places_freed();
-                    if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
-                        tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
-                    } else {
-                        tracing::info!(op_id = %op.op_id, "the server refused the delete of a shared item; the item is put back");
                     }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }
@@ -786,6 +787,16 @@ impl EngineBridge {
                         // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
                         && !(error_http_status(&error) == Some(404) && self.create_not_landed(&op));
                     match failed_attempt_rule(class, stage) {
+                        // Asked again it is refused again, and until then the item would be hidden here.
+                        FailedAttemptRule::Pause(OperationPauseReason::Permission)
+                            if Self::is_ended_delete(&op, &claimed.origin, &error) =>
+                        {
+                            if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
+                                log_queue_state_moved(&op.op_id, "trash");
+                                continue;
+                            }
+                            outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        }
                         FailedAttemptRule::Pause(reason) => {
                             if !self.db.record_pause_claimed(
                                 &op.op_id,
@@ -800,6 +811,11 @@ impl EngineBridge {
                             #[cfg(any(target_os = "macos", target_os = "windows"))]
                             if refused_rename {
                                 self.put_back_a_refused_rename(&op, &mut outcome);
+                                if op.kind == OperationKind::MoveFile
+                                    && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(false))
+                                {
+                                    super::refused_deletes::tell_refused(true);
+                                }
                             }
                             outcome.paused_op_ids.push(op.op_id);
                         }
@@ -843,6 +859,17 @@ impl EngineBridge {
                             // backoff and never use up their attempts.
                             let uses_up_attempts = count == AttemptCount::UsesUp;
                             let attempts = next_attempt_count(op.attempts, op.max_attempts, count);
+                            if uses_up_attempts
+                                && attempts >= op.max_attempts
+                                && Self::is_ended_delete(&op, &claimed.origin, &error)
+                            {
+                                if !self.put_back_a_delete(&op, &claimed.claim_id, false)? {
+                                    log_queue_state_moved(&op.op_id, "trash");
+                                    continue;
+                                }
+                                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                                continue;
+                            }
                             if completed {
                                 log_completed_landing_retried(&op.op_id, op.file_id.as_deref(), attempts);
                             }
@@ -1229,6 +1256,7 @@ impl EngineBridge {
                 }
                 self.api.trash_file(file_id, whose).await?;
                 self.db.forget_ended_moves(file_id)?;
+                self.db.forget_refused_delete(file_id)?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
                 }

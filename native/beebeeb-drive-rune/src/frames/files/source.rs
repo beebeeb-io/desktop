@@ -51,6 +51,8 @@ pub enum Outside {
 pub enum ActionError {
     /// Backups and service folders cannot change (DW-0425).
     Protected,
+    /// A delete or move of what somebody else shared: only they can do it. Asking again changes nothing.
+    SomebodyElses,
     /// It needs a connection, and there is none.
     Offline,
     /// Nothing is connected that could do it (a window that only reads a database).

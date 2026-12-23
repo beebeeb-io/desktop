@@ -332,7 +332,8 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     let not_synced = count(db.held_edit_count().unwrap_or(0))
         .saturating_add(u32::try_from(places).unwrap_or(u32::MAX))
         .saturating_add(db.count_waiting_for_key().unwrap_or(0))
-        .saturating_add(beebeeb_engine::engine_bridge::files_not_sent(500).len() as u32);
+        .saturating_add(beebeeb_engine::engine_bridge::files_not_sent(500).len() as u32)
+        .saturating_add(db.refused_delete_count().unwrap_or(0));
 
     // On its way now: the newest files the database has as moving.
     let mut rows: Vec<Row> = Vec::new();
@@ -387,7 +388,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     // Sync history lists it. After the rows above, which are the given-up ones alone.
     if let Some(hold) = &hold {
         for group in &hold.held {
-            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked") {
+            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked" | "folder_in_trash") {
                 gave_up = gave_up.saturating_add(count(group.count));
             }
         }

@@ -184,6 +184,8 @@ pub use parent_trashed::StrandedOps;
 mod operations;
 // 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
 mod release_refused;
+mod refused_deletes;
+pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};

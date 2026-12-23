@@ -1,6 +1,7 @@
 //! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
-//! what the person wanted then may not be what they want now, so those stay listed under "Not sent". A refused rename or
+//! what the person wanted then may not be what they want now, so a rename or move stays listed under "Not sent", and a
+//! delete is dropped: its item is here again and listed ([`EngineBridge::take_back_stopped_deletes`]). A refused rename or
 //! move of an item somebody else shared is, unless it was a step of a save, and a delete of one is taken back, with
 //! the renames that rest with it ([`EngineBridge::release_refused_shared_changes`]).
 //!
@@ -148,6 +149,8 @@ impl EngineBridge {
         if done.is_some_and(|done| done.taken_back > 0) {
             crate::state_db::note_places_freed();
         }
+        // Every start: what an older version leaves behind can come later too, and there is nothing to read otherwise.
+        self.take_back_stopped_deletes(now)?;
         Ok(done)
     }
 }
