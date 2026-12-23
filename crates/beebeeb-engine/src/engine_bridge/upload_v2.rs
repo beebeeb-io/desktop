@@ -289,6 +289,8 @@ pub(super) struct SharedMaterial {
     pub(super) key: FileKey,
     pub(super) record: ContentRecord,
     pub(super) name: String,
+    /// The folder the server has the item in. `None`: it says none.
+    pub(super) parent_id: Option<String>,
 }
 
 /// What the calls of a change declare: a write into somebody else's item only for one sealed with the key of its share.
@@ -381,6 +383,7 @@ impl EngineBridge {
             key,
             record,
             name: name.unwrap_or_else(|| served.to_string()),
+            parent_id: row["parent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string),
         })
     }
 
