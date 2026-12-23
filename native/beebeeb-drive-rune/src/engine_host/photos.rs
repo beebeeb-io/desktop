@@ -1525,6 +1525,7 @@ fn left_of(why: ActionError) -> Left {
         ActionError::Offline => Left::Offline,
         ActionError::Unavailable => Left::Unavailable,
         ActionError::InFlight => Left::InFlight,
+        ActionError::OwnersTrash => Left::OwnersTrash,
         ActionError::NotSent | ActionError::OutOfReach => Left::ForGood,
         _ => Left::Failed,
     }

@@ -206,6 +206,8 @@ pub struct OfficeUi {
     pub grid: crate::frames::office::edit::sheet::SheetGrid,
     /// How many saves were begun on this opening of the document: the "save N" of the log's "save N landed as version V".
     pub saves: u32,
+    /// The file on screen is the copy a Keep both made in a folder somebody else shared: nothing sends it.
+    pub copy_only_here: bool,
 }
 
 impl Default for OfficeUi {
@@ -221,6 +223,7 @@ impl Default for OfficeUi {
             recovery: None,
             grid: Default::default(),
             saves: 0,
+            copy_only_here: false,
         }
     }
 }
@@ -816,6 +819,8 @@ pub(crate) enum Keeping {
     Queued,
     /// The last save is kept on this PC and uploading now (online).
     Uploading,
+    /// The last save is kept on this PC only, and nothing sends it.
+    OnlyHere,
     /// The last save found a newer version; the question is open (DW-1554).
     Conflict,
     /// The editor did not start: the file is shown by nothing here (DW-1556).
@@ -848,7 +853,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (
             super::source::Body::Doc(d),
             None,
-            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
+            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::OnlyHere | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
         ) => Some(d),
         _ => None,
     };
@@ -903,6 +908,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (Keeping::Saving, _) => "saving\u{2026}".to_string(),
         (Keeping::Queued, _) => crate::frames::office::edit::save::QUEUED_STATUS.to_string(),
         (Keeping::Uploading, _) => crate::frames::office::edit::save::UPLOADING_TOAST.to_string(),
+        (Keeping::OnlyHere, _) => crate::frames::office::edit::save::ONLY_HERE_TOAST.to_string(),
         (Keeping::Conflict, _) => "not saved \u{00B7} conflict".to_string(),
         (Keeping::NoEditor, _) | (Keeping::Saved, None) => "read-only for now".to_string(),
     };
@@ -1208,7 +1214,9 @@ pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: Option<&WordDoc>) -> 
                 .as_ref()
                 .is_some_and(|edit| edit.queued == Some(ui.file.version)) =>
         {
-            if ui.office.edit.as_ref().is_some_and(|edit| edit.uploading) {
+            if ui.office.edit.as_ref().is_some_and(|edit| edit.only_here) {
+                Keeping::OnlyHere
+            } else if ui.office.edit.as_ref().is_some_and(|edit| edit.uploading) {
                 Keeping::Uploading
             } else {
                 Keeping::Queued

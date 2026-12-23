@@ -168,6 +168,7 @@ impl ViewerEngine for World {
                 can_write: true,
                 can_trash: true,
                 own: false,
+                only_here: false,
             })
     }
 

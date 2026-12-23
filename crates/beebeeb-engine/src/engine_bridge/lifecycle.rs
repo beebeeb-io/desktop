@@ -1258,7 +1258,8 @@ impl EngineBridge {
                 self.db.forget_ended_moves(file_id)?;
                 self.db.forget_refused_delete(file_id)?;
                 if let Some(entry) = activity_entry {
-                    record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
+                    // `now` is when this pass began, which can be before the delete was asked for.
+                    record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now.max(op.created_at))?;
                 }
                 // Trace logs keep only the opaque id; plaintext names stay in the
                 // local state DB, where file paths already live.

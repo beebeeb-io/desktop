@@ -149,6 +149,7 @@ impl Fake {
                     can_write: true,
                     can_trash: true,
                     own: false,
+                    only_here: false,
                 }),
                 kept_calls: Vec::new(),
                 kept_refused: false,
@@ -437,6 +438,7 @@ impl ViewerEngine for Fake {
                 ", 09:41).txt"
             )
             .into(),
+            only_here: false,
         })
     }
 }

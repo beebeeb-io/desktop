@@ -47,11 +47,40 @@ pub enum NotTrashed {
 /// Why an item was not put back from Trash ([`Engine::undo_trash_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotPutBack {
-    /// This account cannot put it back: it is in the Trash of who shared it, or in no Trash any more. Asking again
-    /// changes nothing.
+    /// Its delete was sent, and it is in the Trash of who shared it: only they can put it back.
+    OwnersTrash,
+    /// This account cannot put it back, and it is not known to be in its owner's Trash. Asking again changes nothing.
     ForGood,
     /// The call failed, by its kind.
     Call(AccountCallError),
+}
+
+/// How the delete of an item of somebody else's left the app.
+#[derive(Clone, Copy)]
+enum SharedTrash {
+    /// Queued, by a press at this time (unix seconds).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Queued(i64),
+    /// Sent at the press, and the server took it.
+    Sent,
+}
+
+/// The deletes of somebody else's items made in the app, by item, with the session of the press. Kept beside the item's
+/// row, which goes soon after its delete is sent.
+#[derive(Default)]
+pub(super) struct SharedTrashes(std::sync::Mutex<std::collections::HashMap<String, (SessionGeneration, SharedTrash)>>);
+
+impl SharedTrashes {
+    fn note(&self, session: SessionGeneration, id: &str, trash: SharedTrash) {
+        let mut trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        trashes.retain(|_, (made_in, _)| *made_in == session);
+        trashes.insert(id.to_string(), (session, trash));
+    }
+
+    fn of(&self, session: SessionGeneration, id: &str) -> Option<SharedTrash> {
+        let trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        trashes.get(id).filter(|(made_in, _)| *made_in == session).map(|(_, trash)| *trash)
+    }
 }
 
 /// How many items, never one of them: a listing holds decrypted names, and a `{:?}` must not print one.
@@ -138,7 +167,7 @@ impl<C: CredentialStores> Engine<C> {
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn restore_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), AccountCallError> {
         self.put_back(session, file_ids).map_err(|why| match why {
-            NotPutBack::ForGood => AccountCallError::ServerError,
+            NotPutBack::OwnersTrash | NotPutBack::ForGood => AccountCallError::ServerError,
             NotPutBack::Call(kind) => kind,
         })
     }
@@ -146,15 +175,20 @@ impl<C: CredentialStores> Engine<C> {
     /// WRITES: Undo of a move to Trash of `file_id` made in the app ([`Engine::trash_items_for`]), for the session of the
     /// press and no other. An own item is restored as [`Engine::restore_items_for`] does it. One in a folder somebody else
     /// shared goes to its owner's Trash, which this account cannot restore from: its delete is taken out of the queue
-    /// while it still waits there (Windows), and otherwise nothing is sent and the answer is [`NotPutBack::ForGood`].
+    /// while it still waits there (Windows). Otherwise nothing is sent, and the answer is [`NotPutBack::OwnersTrash`] when
+    /// the delete is known to have reached the server.
     ///
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn undo_trash_for(&self, session: SessionGeneration, file_id: &str) -> Result<(), NotPutBack> {
-        if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
+        let trash = self.shared_trashes.of(session, file_id);
+        if trash.is_none() && !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
             return self.put_back(session, &[file_id]);
         }
         if self.session_turn() != session {
             return Err(NotPutBack::Call(AccountCallError::NotSignedIn));
+        }
+        if matches!(trash, Some(SharedTrash::Sent)) {
+            return Err(NotPutBack::OwnersTrash);
         }
         #[cfg(target_os = "windows")]
         return self.take_back_waiting(session, file_id);
@@ -165,8 +199,10 @@ impl<C: CredentialStores> Engine<C> {
     /// Whether [`Engine::undo_trash_for`] can still bring `file_id` back, which was moved to Trash in the app: an own item,
     /// or on Windows one somebody else shared whose delete waits in the queue. This PC's local state alone, sends nothing.
     pub fn undo_reaches(&self, file_id: &str) -> bool {
-        if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) {
-            return true;
+        match self.shared_trashes.of(self.session_turn(), file_id) {
+            Some(SharedTrash::Sent) => return false,
+            None if !matches!(self.whose_item(file_id), SealedFor::ItsOwner) => return true,
+            _ => {}
         }
         #[cfg(target_os = "windows")]
         return self.local_state().is_ok_and(|state| {
@@ -271,6 +307,9 @@ impl<C: CredentialStores> Engine<C> {
             });
             outcome = match sent {
                 Ok(None) => {
+                    if matches!(whose, SealedFor::ItsOwner) {
+                        self.shared_trashes.note(session, id_str, SharedTrash::Sent);
+                    }
                     self.mark_trashed_locally(id_str);
                     #[cfg(target_os = "macos")]
                     moved.push(id_str.to_string());
@@ -310,12 +349,18 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return false;
         }
+        let pressed_at = super::uploads_api::unix_now();
         let queued = state.with_shared(|db| {
             let api = std::sync::Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
             crate::engine_bridge::EngineBridge::new(self.identity, db, api).queue_trash_that_waits(&root, id)
         });
         match queued {
-            Ok(Ok(queued)) => queued,
+            Ok(Ok(queued)) => {
+                if queued {
+                    self.shared_trashes.note(session, id, SharedTrash::Queued(pressed_at));
+                }
+                queued
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "a delete in the app of a shared item could not be queued");
                 false
@@ -339,8 +384,8 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::ForGood`]: it
-    /// may have reached the server.
+    /// Takes the delete of `id`, somebody else's item, out of the queue: it is live again. [`NotPutBack::OwnersTrash`]:
+    /// the server took it. [`NotPutBack::ForGood`]: it is not in the queue as it was, and nothing says that it was sent.
     #[cfg(target_os = "windows")]
     fn take_back_waiting(&self, session: SessionGeneration, id: &str) -> Result<(), NotPutBack> {
         // Nothing was written, and asking again may do it: also while the delete is being tried, perhaps without a
@@ -356,7 +401,16 @@ impl<C: CredentialStores> Engine<C> {
                 self.nudge_runner();
                 Ok(())
             }
-            Ok(Ok(Some(false))) => Err(NotPutBack::ForGood),
+            Ok(Ok(Some(false))) => {
+                let accepted = match self.shared_trashes.of(session, id) {
+                    Some(SharedTrash::Queued(at)) => {
+                        matches!(state.with(|db| db.trash_was_accepted_since(id, at)), Ok(Ok(true)))
+                    }
+                    Some(SharedTrash::Sent) => true,
+                    None => false,
+                };
+                Err(if accepted { NotPutBack::OwnersTrash } else { NotPutBack::ForGood })
+            }
             Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err(not_now),
         }
     }

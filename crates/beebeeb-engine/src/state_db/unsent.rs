@@ -76,6 +76,10 @@ pub struct UnsentChange {
     /// The item is what somebody else shared itself, not something in a shared folder.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// A new item in a folder somebody else shared, or in a new folder there: it is only on this PC and this version does
+    /// not send it (`state_db/new_in_share.rs`). Never [`Self::retryable`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_in_share: bool,
     /// Task 2530: for a parked change with a way out, the file's version when the list was read: the version a choice
     /// is made against (a file past it answers `Moved`, nothing changed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,11 +296,21 @@ impl StateDb {
                         park: parked.then(|| park_word(error_class.as_deref().unwrap_or_default())),
                         exits: Vec::new(),
                         shared: row.get(12)?,
+                        new_in_share: false,
                         version: None,
                     })
                 })?
                 .collect::<Result<Vec<_>>>()?
         };
+        // The create of an item waits for a key in a shared folder alone; one that waits for its folder can be anywhere.
+        for item in items.iter_mut().filter(|item| matches!(item.kind, "new_file" | "folder") && !item.parked) {
+            item.new_in_share = match (item.group.as_str(), item.file_id.as_deref()) {
+                ("waiting_for_key", _) => true,
+                ("waiting_for_folder", Some(file_id)) => super::new_in_share::is_new_in_share_conn(&tx, file_id)?,
+                _ => false,
+            };
+            item.retryable &= !item.new_in_share;
+        }
         // Task 2414: Try again's own checks (spec D8, the reconcile pass's), so the list never offers it for a change
         // the command would refuse, and says why instead. Only the failed rows on this page, by primary key.
         for item in items.iter_mut().filter(|item| item.retryable) {
@@ -365,6 +379,7 @@ impl StateDb {
                     park: None,
                     exits: Vec::new(),
                     shared: false,
+                    new_in_share: false,
                     version: None,
                 })
             })?

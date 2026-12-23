@@ -101,9 +101,10 @@ pub enum ActionError {
     NameNotAllowed,
     /// Pin to sidebar left it: the sidebar already holds as many pins as web allows. Nothing was changed.
     PinLimit,
-    /// Undo of a move to Trash left it: this account cannot put it back (it is in the Trash of who shared it, or in none
-    /// any more). Asking again changes nothing.
+    /// Undo of a move to Trash left it: this account cannot put it back. Asking again changes nothing.
     OutOfReach,
+    /// Undo of a move to Trash left it: its delete was sent, and it is in the Trash of who shared it.
+    OwnersTrash,
 }
 
 /// What a person asked for, in the words the failure message uses (DW-0109: "Couldn't rename.").

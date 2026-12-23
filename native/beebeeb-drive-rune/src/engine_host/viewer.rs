@@ -1705,10 +1705,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         false
     }
 
-    /// The editor opens for a text or a note the account may change, whose version was read.
+    /// The editor opens for a text or a note the account may change, whose version was read or which stays on this PC.
     fn can_save(&self) -> bool {
         self.change_facts()
-            .is_some_and(|(_, edit)| edit.can_write && edit.version > 0)
+            .is_some_and(|(_, edit)| edit.can_write && (edit.version > 0 || edit.only_here))
             && self
                 .open
                 .as_ref()

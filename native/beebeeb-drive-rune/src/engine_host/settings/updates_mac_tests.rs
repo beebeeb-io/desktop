@@ -542,6 +542,7 @@ fn change(id: &str, file: &str, group: &str, retry_at: Option<i64>) -> UnsentCha
         park: None,
         exits: Vec::new(),
         shared: false,
+        new_in_share: false,
         version: None,
     }
 }

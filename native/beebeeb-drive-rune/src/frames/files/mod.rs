@@ -225,6 +225,7 @@ impl Toast {
                  file in the web app first."
             }
             ActionError::NotSent => " It has changes that are not uploaded yet.",
+            ActionError::OwnersTrash => " It's in the owner's Trash, and only the owner can restore it.",
             ActionError::PinLimit => " Unpin a folder first.",
             ActionError::HoldsKept => concat!(" Something in it is kept on ", beebeeb_engine::device_word!(), "."),
             ActionError::NotToRecycleBin => " This file can't go to the Recycle Bin, so it was left as it is.",

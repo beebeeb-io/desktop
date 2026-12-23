@@ -43,6 +43,7 @@ fn change(id: &str, file_id: Option<&str>, kind: &'static str, group: &str) -> U
         park: None,
         exits: Vec::new(),
         shared: false,
+        new_in_share: false,
         version: None,
     }
 }
