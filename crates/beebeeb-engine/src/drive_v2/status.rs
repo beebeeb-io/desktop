@@ -293,10 +293,12 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 }
 
 /// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
-/// move was listed nowhere), or was uploaded but not marked as synced.
+/// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
+/// shared, also one that waits for its folder: nothing sends that folder.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
+        || change.new_in_share
         || matches!(
             change.group.as_str(),
             "gave_up"

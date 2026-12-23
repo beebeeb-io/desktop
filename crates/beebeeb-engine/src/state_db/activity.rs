@@ -29,8 +29,10 @@ impl StateDb {
         tx.commit()?;
         Ok(())
     }
+
     /// Whether a queued trash of `file_id` was accepted by the server at `since` (unix seconds) or later.
-    pub fn trash_was_accepted_since(&self, file_id: &str, since: i64) -> Result<bool> {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn trash_was_accepted_since(&self, file_id: &str, since: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_activity WHERE event_type = ?1 AND file_id = ?2 AND occurred_at >= ?3)",
@@ -38,6 +40,7 @@ impl StateDb {
             |row| row.get(0),
         )
     }
+
     /// The items a delete made on this PC took out of the sync folder, as the activity log still knows them. The delete of
     /// an item in the app is not in it. `.1`: the log holds all of them; a full one dropped the oldest.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

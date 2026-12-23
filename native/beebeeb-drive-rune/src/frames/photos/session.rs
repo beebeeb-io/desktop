@@ -614,6 +614,10 @@ impl Toast {
         if why == Left::SomebodyElses {
             return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
         }
+        if why == Left::OwnersTrash {
+            return "Couldn\u{2019}t put it back. It\u{2019}s in the owner\u{2019}s Trash, and only the owner can restore it."
+                .into();
+        }
         let several = count > 1;
         let base = match what {
             What::Trash if several => format!("Couldn\u{2019}t move {count} to Trash"),
@@ -629,8 +633,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::OwnersTrash => ". It\u{2019}s in the owner\u{2019}s Trash, and only the owner can restore it.",
-            Left::Failed | Left::InFlight | Left::ForGood | Left::SomebodyElses => "",
+            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses => "",
         };
         base + reason
     }

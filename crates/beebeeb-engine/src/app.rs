@@ -315,8 +315,7 @@ pub struct Engine<C: CredentialStores> {
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
     trash_moves: AtomicU64,
-    /// The deletes of somebody else's items that `trash_api` queued, for their Undo.
-    #[cfg(target_os = "windows")]
+    /// The deletes of somebody else's items made through `trash_api`, for their Undo.
     shared_trashes: trash_api::SharedTrashes,
     /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
     no_thumbnail: photos_api::NoThumbnailSeen,
@@ -440,7 +439,6 @@ impl<C: CredentialStores> Engine<C> {
             session_watch_started: AtomicBool::new(false),
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
-            #[cfg(target_os = "windows")]
             shared_trashes: trash_api::SharedTrashes::default(),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
