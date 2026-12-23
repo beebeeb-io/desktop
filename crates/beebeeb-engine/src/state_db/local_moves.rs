@@ -594,7 +594,8 @@ pub(super) enum PastSave {
 /// Whether the rename or move `op` made on this computer is sent before the file's saves. The account has no room for
 /// the first of them, and everything behind it would wait for that room: also the delete that makes it.
 ///
-/// - A new file is not on the server, so nothing can be sent for it: its first upload goes to the new folder instead.
+/// - A new file is not on the server, so nothing can be sent for it: its first upload goes to the new folder instead,
+///   from the File Provider or from the sync folder.
 /// - A save of a file that was still being written (`settling.rs`) has bytes the new name must not stand for: the name
 ///   waits for it, and only the folder is sent.
 pub(super) fn past_refused_save_conn(conn: &Connection, op: &PendingOperation) -> Result<PastSave> {
@@ -754,12 +755,23 @@ fn create_goes_to_conn(
         conn.query_row("SELECT parent_id FROM operation_queue WHERE op_id = ?1", params![create], |row| row.get(0))?;
     if place_of_new_conn(conn, from.as_deref())? != PlaceOfNew::OwnDrive
         || place_of_new_conn(conn, to)? != PlaceOfNew::OwnDrive
-        || folder_not_made_conn(conn, to)?
+        // Elsewhere the create itself waits for its folder (`DUE_PARENT_GATE_SQL`).
+        || (cfg!(any(target_os = "macos", test)) && folder_not_made_conn(conn, to)?)
     {
         return Ok(false);
     }
     saves_go_to_conn(conn, file_id, to, place)?;
-    conn.execute("UPDATE operation_queue SET parent_id = ?2 WHERE op_id = ?1", params![create, to])?;
+    // The sync folder's create names its whole place.
+    let named: Option<String> = conn.query_row(
+        "SELECT CASE WHEN write_id IS NULL THEN target_path END FROM operation_queue WHERE op_id = ?1",
+        params![create],
+        |row| row.get(0),
+    )?;
+    let named = named.map(|path| path_in_conn(conn, to, leaf_of(&path))).transpose()?;
+    conn.execute(
+        "UPDATE operation_queue SET parent_id = ?2, target_path = COALESCE(?3, target_path) WHERE op_id = ?1",
+        params![create, to, named],
+    )?;
     conn.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![create])?;
     renames_start_in_conn(conn, file_id, to, place)?;
     Ok(true)
@@ -1039,16 +1051,22 @@ fn folder_never_made_conn(conn: &Connection, folder: Option<&str>) -> Result<boo
 /// trash does not wait for ever and takes nothing along that the person moved out:
 /// - A move into a folder that is never made goes back, or to the top level.
 /// - A move carried by a save the account refused is sent by itself.
-/// - A new file's first upload carries none: the server never had the file in the folder.
+/// - A move of a new file there is no room for is no change for the server: the first upload goes where the file is.
 ///
 /// `false`: nothing to set right, the move is still to be sent.
 pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
+    let found: Option<(bool, bool)> = conn
+        .query_row(
+            "SELECT claim_id IS NOT NULL, paused_reason IS NOT NULL FROM operation_queue WHERE op_id = ?1",
+            params![op_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    // Gone: the one before it was set right, and this one with it.
+    let Some((being_sent, paused)) = found else {
+        return Ok(false);
+    };
     let op = queued_conn(conn, op_id)?;
-    let being_sent: bool = conn.query_row(
-        "SELECT claim_id IS NOT NULL FROM operation_queue WHERE op_id = ?1",
-        params![op_id],
-        |row| row.get(0),
-    )?;
     let is_move = op.kind == OperationKind::MoveFile;
     // Not where entries are on disk: the move waits there until its folder can be made (`HELD_FOLDER_CTE`), and the
     // window names the folder it waits for.
@@ -1067,8 +1085,45 @@ pub(super) fn unblock_move_out_conn(conn: &Connection, op_id: &str, now: i64) ->
     }
     match op.file_id.as_deref() {
         Some(file_id) if !is_move => send_carried_move_conn(conn, file_id, now),
+        Some(file_id) if !being_sent && !paused => unblock_move_of_new_file_conn(conn, &op, file_id, now),
         _ => Ok(false),
     }
+}
+
+/// [`unblock_move_out_conn`] for the move `op` of a file whose first upload the account refused: that upload names the
+/// folder whose trash waits, and nothing would ever send the move.
+fn unblock_move_of_new_file_conn(conn: &Connection, op: &PendingOperation, file_id: &str, now: i64) -> Result<bool> {
+    let Some(create) = refused_save_conn(conn, file_id)?.filter(|save| save.create) else {
+        return Ok(false);
+    };
+    if matches!(past_refused_save_conn(conn, op)?, PastSave::Changed) {
+        return Ok(true);
+    }
+    new_file_goes_to_share_conn(conn, &create.op_id, file_id, now)
+}
+
+/// The new file, made in an own folder, is in a folder somebody else shared now. A file made there waits for a key and is
+/// not sent (`new_in_share.rs`), so its first upload waits there too. `false`: it is not in such a folder.
+fn new_file_goes_to_share_conn(conn: &Connection, create: &str, file_id: &str, now: i64) -> Result<bool> {
+    use super::new_in_share::{PlaceOfNew, new_item_follows_its_row_conn, place_of_new_conn};
+    let folder: Option<String> = conn
+        .query_row("SELECT parent_id FROM files WHERE file_id = ?1", params![file_id], |row| row.get(0))
+        .optional()?
+        .flatten();
+    if !matches!(place_of_new_conn(conn, folder.as_deref())?, PlaceOfNew::Share(_)) {
+        return Ok(false);
+    }
+    let refused: Option<String> =
+        conn.query_row("SELECT last_error FROM operation_queue WHERE op_id = ?1", params![create], |row| row.get(0))?;
+    let set_reason = |reason: Option<&str>| {
+        conn.execute("UPDATE operation_queue SET last_error = ?2 WHERE op_id = ?1", params![create, reason])
+    };
+    set_reason(Some(WAITS_FOR_ITEM_KEY))?;
+    let follows = new_item_follows_its_row_conn(conn, file_id, now)?;
+    if !follows {
+        set_reason(refused.as_deref())?;
+    }
+    Ok(follows)
 }
 
 /// The folder `folder_id` was deleted for good on another device, before its row and what is in it go here. An item that
@@ -1213,5 +1268,123 @@ mod tests {
         assert_eq!(resume_paused_renames_conn(&db.0.lock().unwrap(), 5).unwrap(), 2);
         let due: Vec<String> = db.list_due_operations(5).unwrap().into_iter().map(|op| op.op_id).collect();
         assert_eq!(due, ["locked", "quota"]);
+    }
+
+    /// The folders `a` and `b`, and the new file `x` in `a`, made in the sync folder: its create waits for `refused`. Then
+    /// `x` is moved to `b`, and `a` is deleted.
+    fn new_file_moved_out_of_a_deleted_folder(db: &StateDb, refused: &str) {
+        for (id, path, kind) in [
+            ("a", "A", ItemKind::Folder),
+            ("b", "B", ItemKind::Folder),
+            ("x", "A/x.txt", ItemKind::File),
+        ] {
+            db.upsert_file(&FileEntry {
+                file_id: id.into(),
+                path: path.into(),
+                status: FileStatus::Uploading,
+                size_bytes: 1,
+                modified_at: 1,
+                content_hash: None,
+                remote_updated_at: 0,
+                parent_id: None,
+                item_kind: kind,
+            })
+            .unwrap();
+        }
+        db.0.lock()
+            .unwrap()
+            .execute_batch("UPDATE files SET parent_id = 'a' WHERE file_id = 'x'; UPDATE files SET status = 'cloud_only' WHERE item_kind = 'folder';")
+            .unwrap();
+        let create = PendingOperation {
+            kind: OperationKind::UploadVersion,
+            file_id: Some("x".into()),
+            parent_id: Some("a".into()),
+            target_path: Some("A/x.txt".into()),
+            metadata_json: Some(serde_json::json!({ "operation": "create_file" }).to_string()),
+            payload_path: Some("/staged/x".into()),
+            ..move_op("create")
+        };
+        db.enqueue_operation(&create).unwrap();
+        db.record_operation_attempt("create", 1, 0, Some(refused)).unwrap();
+        let moved = PendingOperation {
+            file_id: Some("x".into()),
+            parent_id: Some("b".into()),
+            target_path: Some("x.txt".into()),
+            metadata_json: Some(
+                serde_json::json!({ "local_rename": true, "name_changed": false, "name_encrypted": null,
+                                    "vacated_path": "A/x.txt", "vacated_parent_id": "a" })
+                .to_string(),
+            ),
+            created_at: 2,
+            ..move_op("move")
+        };
+        db.enqueue_local_rename(&moved, "x", "B/x.txt", Some("b"), None).unwrap();
+        let trash = PendingOperation {
+            kind: OperationKind::TrashFile,
+            file_id: Some("a".into()),
+            target_path: None,
+            metadata_json: None,
+            created_at: 3,
+            ..move_op("trash")
+        };
+        db.enqueue_finder_change(&trash, QueuedRow::TrashedWithContents { file_id: "a" }).unwrap();
+    }
+
+    fn waits(db: &StateDb, op_id: &str) -> bool {
+        matches!(db.claim_operation(op_id, 5).unwrap(), ClaimOutcome::Wait)
+    }
+
+    /// A new file of the sync folder there is no room for, moved, and its old folder deleted: the file is made in the
+    /// folder it was moved to, and the delete that makes room does not wait for it.
+    #[test]
+    fn a_new_file_of_the_sync_folder_does_not_hold_the_trash_of_the_folder_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_SPACE);
+        assert!(waits(&db, "trash"), "the create is set right first");
+        assert!(db.get_operation("move").unwrap().is_none(), "the server has nothing to move");
+        let create = db.get_operation("create").unwrap().unwrap();
+        assert_eq!(create.parent_id.as_deref(), Some("b"));
+        assert_eq!(create.target_path.as_deref(), Some("B/x.txt"));
+        assert!(!waits(&db, "trash"));
+    }
+
+    /// The same without the delete asking: the move, in its turn, does it.
+    #[test]
+    fn the_move_of_a_new_file_of_the_sync_folder_takes_its_first_upload_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_SPACE);
+        assert!(waits(&db, "move"));
+        assert!(db.get_operation("move").unwrap().is_none());
+        assert!(!waits(&db, "trash"));
+    }
+
+    /// In somebody else's share the new file is not sent, and its create goes along with the move: the server never had
+    /// the file in the old folder, so its delete does not wait.
+    #[test]
+    fn a_new_file_in_a_share_does_not_hold_the_trash_of_the_folder_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_ITEM_KEY);
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("b"));
+        assert!(db.get_operation("move").unwrap().is_some(), "it still says where the file is");
+        assert!(!waits(&db, "trash"));
+    }
+
+    /// There is no room for a new file of the person's own, and it is moved into somebody else's folder: it waits there,
+    /// as a file made there does, and its old folder goes.
+    #[test]
+    fn a_new_file_moved_into_a_share_does_not_hold_the_trash_of_the_folder_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_deleted_folder(&db, WAITS_FOR_SPACE);
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE files SET namespace = 'shared_with_me' WHERE file_id = 'b'", [])
+            .unwrap();
+        assert!(waits(&db, "trash"));
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("b"));
+        assert!(!waits(&db, "trash"));
     }
 }

@@ -408,7 +408,9 @@ pub(super) const EARLIER_MOVES_IN_QUEUE: &str = "operation_queue AS earlier INDE
 /// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
 /// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
 /// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
-/// for good (`permission`), or sealed under a key that was replaced. Nothing makes a move wait for a trash.
+/// for good (`permission`), or sealed under a key that was replaced; nor the move of an item whose own create is still
+/// queued and already goes to the move's folder: the server makes it there, and never had it in this one. Nothing makes
+/// a move wait for a trash.
 ///
 /// The folder a move starts from is the one it recorded (`vacated_parent_id`; null: the top level). A plain Finder move
 /// recorded none and leaves its row there until the echo, so it is the row's. From there up by primary key, with
@@ -429,7 +431,14 @@ pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = "earlier.attempts < earlier.m
             UNION ALL
             SELECT folder.parent_id, above.depth + 1 FROM files AS folder JOIN above ON folder.file_id = above.id
              WHERE above.depth < 512)
-        SELECT 1 FROM above WHERE above.id = this.file_id)";
+        SELECT 1 FROM above WHERE above.id = this.file_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM operation_queue AS made
+         WHERE made.file_id = earlier.file_id AND NULLIF(made.parent_id, '') IS NULLIF(earlier.parent_id, '')
+           AND (made.kind = 'create_folder'
+                OR (made.kind IN ('upload_version', 'upload_file')
+                    AND CASE WHEN json_valid(made.metadata_json)
+                             THEN json_extract(made.metadata_json, '$.operation') END = 'create_file')))";
 
 /// The moves the trash `?1` of a folder waits for, as its claim reads them; kept in one place for its query-plan test.
 pub(super) fn moves_before_trash_sql() -> String {
