@@ -1069,7 +1069,7 @@ impl EngineBridge {
             if unreadable && let Some(name) = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf) {
                 display_name = name;
             }
-            let root_path = format!("Shared with me/{display_name}");
+            let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
 

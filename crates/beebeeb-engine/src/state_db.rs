@@ -659,6 +659,7 @@ mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // 0.9.4: items whose entry in the sync folder is not where their row says.
 mod moved_places;
+mod shared_container;
 pub use moved_places::{
     FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_places_freed,
     take_places_freed,

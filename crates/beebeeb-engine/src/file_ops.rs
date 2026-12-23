@@ -140,6 +140,9 @@ fn folder_on_disk(db: &StateDb, parent_id: Option<&str>, parent_rel: &str) -> Re
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
 /// (case-insensitively): on disk, or in the mirror (a cloud-only item has no bytes but has a name).
 pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, parent_rel: &str, name: &str) -> bool {
+    if crate::shared_container::has_the_name(parent_id, name) {
+        return true;
+    }
     let lower = name.to_lowercase();
     if db
         .child_names_lowercase(parent_id)
