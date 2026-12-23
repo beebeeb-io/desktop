@@ -399,10 +399,6 @@ pub(super) fn upload_init_request_for_operation(
     }
 }
 
-pub(super) fn sign_pow(value: f64, exp: f64) -> f64 {
-    value.abs().powf(exp).copysign(value)
-}
-
 /// `op`'s metadata with its encrypted name (if it carries one) re-encrypted
 /// for `file_id`. The plaintext name is the op's display name; the MIME hint
 /// is the op's content type, else the one guessed from the name, as the
