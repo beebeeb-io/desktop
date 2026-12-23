@@ -376,7 +376,7 @@ pub fn preview_needs_connection(s: &mut State) -> bool {
     let Some(item) = s.selected.and_then(|i| s.listing.items.get(i)) else {
         return false;
     };
-    if item.is_folder || item.pc_status.as_deref() != Some("online_only") {
+    if item.is_folder || !item.is_online_only() {
         return false;
     }
     let (id, name) = (item.id.clone(), item.name.clone());

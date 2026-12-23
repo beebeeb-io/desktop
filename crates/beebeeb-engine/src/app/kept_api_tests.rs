@@ -143,3 +143,27 @@ fn keep_on_this_pc_of_a_twin_is_refused_and_writes_nothing() {
         pin_of("upper", false).expect("released again");
     });
 }
+
+/// On a Mac a kept copy is Finder's, and what another person shares is not in Finder: keeping it is refused and writes
+/// nothing. Releasing one an earlier build kept still works, and another system keeps it as before.
+#[test]
+fn on_a_mac_an_item_another_person_shares_is_not_kept() {
+    use crate::state_db::Namespace;
+    let dir = tempfile::tempdir().unwrap();
+    let sync_root = tempfile::tempdir().unwrap();
+    let db = Arc::new(StateDb::open(dir.path().join("state.db")).unwrap());
+    put(&db, "theirs", "Shared with me/theirs.txt", false);
+    let mut contract = db.get_file_contract_state("theirs").unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    db.set_file_contract_state(&contract).unwrap();
+    let keep = |on| pin(&TEST, "http://127.0.0.1:9", db.clone(), sync_root.path(), "theirs", on);
+    let kept = || db.kept_rows().unwrap().len();
+    crate::file_provider_port::with_finder_copies(Default::default(), || {
+        assert_eq!(keep(true).err().as_deref(), Some(super::NOT_IN_FINDER));
+        assert_eq!(kept(), 0);
+    });
+    keep(true).expect("kept elsewhere");
+    assert_eq!(kept(), 1);
+    crate::file_provider_port::with_finder_copies(Default::default(), || keep(false).expect("released"));
+    assert_eq!(kept(), 0);
+}

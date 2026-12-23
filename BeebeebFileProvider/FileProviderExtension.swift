@@ -1008,6 +1008,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     ///   materialized-set filter — report when old-or-new parent is
     ///   materialized (the root container always is; task 1701 removed the
     ///   synthetic namespace roots that used to be always-materialized too).
+    ///   A kept item always passes: the system must hear that it is kept to
+    ///   download it, also in a folder nobody opened in Finder yet.
     /// - Any other container: only items whose old-or-new parent IS that
     ///   container (the system also drives per-container change
     ///   enumerations; delivering unrelated items would confuse it).
@@ -1017,6 +1019,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         materialized: Set<String>?
     ) -> Bool {
         if container == .workingSet {
+            if change.item?.pinned == true {
+                return true
+            }
             return WorkingSetStore.changeTouchesMaterialized(
                 oldParent: change.oldParentID,
                 newParent: change.newParentID ?? change.item?.parentIdentifier,

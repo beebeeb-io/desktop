@@ -47,7 +47,7 @@ pub fn pc_summary(s: &State) -> String {
         ),
         grouped(count("on_this_pc")),
         grouped(count("available_offline")),
-        grouped(count("online_only"))
+        grouped(s.listing.items.iter().filter(|i| i.is_online_only()).count())
     );
     if s.global.source.status().loading.is_some() {
         format!("Listed so far: {counts}")

@@ -1122,6 +1122,28 @@ check("1697: changeBelongsToContainer — per-container filtering (old-or-new pa
         )
     }
     let materialized: Set<String> = ["dir-1"]
+    let kept = XPCBridge.DaemonChange(
+        fileID: "kept-1",
+        kind: "modified",
+        oldParentID: nil,
+        newParentID: "dir-9",
+        item: BeebeebProviderItem(
+            identifier: "kept-1",
+            parentIdentifier: "dir-9",
+            filename: "f.txt",
+            kind: .file,
+            sizeBytes: 1,
+            contentType: nil,
+            status: "cloud_only",
+            capabilities: BeebeebProviderItem.read,
+            versionIdentifier: nil,
+            pinned: true
+        )
+    )
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(kept, container: .workingSet, materialized: materialized),
+        "workingSet: a kept item is reported from a folder nobody opened"
+    )
     try expect(
         FileProviderEnumerator.changeBelongsToContainer(
             change(kind: "modified", itemParent: "dir-1", oldParent: nil, newParent: nil),
@@ -1291,7 +1313,7 @@ check("1698-C3: a PINNED FOLDER also reports .downloadEagerlyAndKeepDownloaded (
     try expect(item.contentPolicy == .downloadEagerlyAndKeepDownloaded, "pinned folder contentPolicy got \(item.contentPolicy.rawValue)")
 }
 
-check("1698-C4: an UNPINNED item reports .inherited (root default governs)") {
+check("1698-C4: an UNPINNED item reports .downloadLazily itself (a kept parent does not keep it)") {
     var model = item1697(capabilities: BeebeebProviderItem.read)
     model = BeebeebProviderItem(
         identifier: model.identifier,
@@ -1306,7 +1328,7 @@ check("1698-C4: an UNPINNED item reports .inherited (root default governs)") {
         pinned: false
     )
     let item = FileProviderItem(model: model)
-    try expect(item.contentPolicy == .inherited, "unpinned contentPolicy got \(item.contentPolicy.rawValue)")
+    try expect(item.contentPolicy == .downloadLazily, "unpinned contentPolicy got \(item.contentPolicy.rawValue)")
 }
 
 check("1698-C5: decodeItem reads the daemon's `pinned` field (absent = false, older daemons)") {

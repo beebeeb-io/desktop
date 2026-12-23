@@ -2149,6 +2149,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.file_of(id).is_some_and(|photo| photo.kept)
     }
 
+    fn kept_is_here(&self, id: PhotoId) -> bool {
+        self.file_of(id)
+            .is_some_and(|photo| crate::source_engine::kept_is_here(&photo.id))
+    }
+
     fn keep_offline(&mut self, id: PhotoId, keep: bool) -> Result<(), Left> {
         // The session and account of the press, read before anything else.
         let pressed = stamp(&self.engine);

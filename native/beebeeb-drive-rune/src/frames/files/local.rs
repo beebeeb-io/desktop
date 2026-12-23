@@ -82,9 +82,7 @@ impl State {
     pub fn selection_is_kept(&self) -> bool {
         let items = self.selected_items();
         !items.is_empty()
-            && items
-                .iter()
-                .all(|i| i.pc_status.as_deref() == Some("available_offline"))
+            && items.iter().all(DriveItem::is_kept)
     }
 
     /// Make the selection available offline, or Remove from this PC when all of it already is.

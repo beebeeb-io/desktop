@@ -122,7 +122,7 @@ impl<C: CredentialStores> FilesEngine for Engine<C> {
 /// also while its download has not finished. The listing's model has no word for that and says "online only",
 /// which would leave the menu offering Keep on this PC for an item that is kept, and never Remove from this PC.
 /// Only then: a kept file that is uploading, in conflict or in error reads the listing's own mark of that state,
-/// never "available_offline" over it (review of 2468, L256.4).
+/// never "available_offline" over it (review of 2468, L256.4). On a Mac the listing has the word ("keeping").
 /// A row whose place on this PC (below `sync_root`) is another item's reads the listing's mark of that
 /// (`case_place::mark_shared_places`), kept or not.
 /// `None`: no such row, or it could not be read.
@@ -133,6 +133,7 @@ fn marks_in(
 ) -> Vec<Option<Option<String>>> {
     use beebeeb_engine::drive_v2::dto::LocalState;
     use beebeeb_engine::state_db::{FileStatus, PinState};
+    let in_finder = cfg!(all(target_os = "macos", not(test)));
     ids.iter()
         .map(|id| {
             let entry = db.get_file(id).ok().flatten()?;
@@ -145,7 +146,12 @@ fn marks_in(
                 entry.status,
                 FileStatus::Local | FileStatus::Downloading | FileStatus::CloudOnly
             );
-            let mut row = beebeeb_engine::drive_v2::model::item_from(&entry, contract.as_ref(), None);
+            let mut row = if in_finder {
+                // A kept folder's mark needs its files read too.
+                beebeeb_engine::drive_v2::model::item_for_entry(db, &entry).ok()?
+            } else {
+                beebeeb_engine::drive_v2::model::item_from(&entry, contract.as_ref(), None)
+            };
             if let Some(sync_root) = sync_root {
                 beebeeb_engine::drive_v2::case_place::mark_shared_places(db, sync_root, std::slice::from_mut(&mut row));
             }
@@ -153,10 +159,12 @@ fn marks_in(
                 row.local,
                 Some(LocalState::NameShared | LocalState::NameSharedButCase | LocalState::NameNotAllowed)
             );
-            if kept && nothing_unsent && !entry.is_dir() && !shared {
+            let mark = crate::source_engine::item(row).pc_status;
+            // A Mac's mark already says the file is kept, and whether its bytes are here.
+            if kept && nothing_unsent && !entry.is_dir() && !shared && !in_finder {
                 return Some(Some("available_offline".to_string()));
             }
-            Some(crate::source_engine::item(row).pc_status)
+            Some(mark)
         })
         .collect()
 }
@@ -164,11 +172,12 @@ fn marks_in(
 /// Why Keep on this PC or Remove from this PC left an item, from the engine's fixed words: another item at its place
 /// on this PC (`kept_api::SHARED_PLACE*`: asking again changes nothing), else a plain failure.
 pub(crate) fn kept_refusal(why: &str) -> ActionError {
-    use beebeeb_engine::app::kept_api::{NAME_NOT_ALLOWED, SHARED_PLACE, SHARED_PLACE_BUT_CASE};
+    use beebeeb_engine::app::kept_api::{NAME_NOT_ALLOWED, NOT_IN_FINDER, SHARED_PLACE, SHARED_PLACE_BUT_CASE};
     match why {
         SHARED_PLACE => ActionError::NameShared,
         SHARED_PLACE_BUT_CASE => ActionError::NameSharedButCase,
         NAME_NOT_ALLOWED => ActionError::NameNotAllowed,
+        NOT_IN_FINDER => ActionError::NotOnThisSystem,
         _ => ActionError::Failed,
     }
 }
@@ -179,8 +188,8 @@ pub(crate) fn kept_refusal(why: &str) -> ActionError {
 fn reached(action: Action, now: &Option<Option<String>>) -> bool {
     let Some(mark) = now else { return false };
     match action {
-        Action::KeepOffline => mark.as_deref() == Some("available_offline"),
-        Action::RemoveOffline => mark.as_deref() != Some("available_offline"),
+        Action::KeepOffline => crate::source::is_kept_mark(mark.as_deref()),
+        Action::RemoveOffline => !crate::source::is_kept_mark(mark.as_deref()),
         _ => mark.as_deref() == Some("online_only"),
     }
 }

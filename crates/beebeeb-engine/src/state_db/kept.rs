@@ -63,6 +63,55 @@ impl StateDb {
         .collect()
     }
 
+    /// On a Mac: the kept files the engine holds no copy of (oldest row first, at most `limit`), for Finder to download:
+    /// also an empty file (Finder shows it as online only too) and one whose last download failed. Not one with
+    /// something queued or an edit held, and not one another person shares: Finder does not hold those.
+    pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
+        self.kept_finder_rows("status IN ('cloud_only', 'error')", 0, limit)
+            .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// On a Mac: the kept files the engine records a copy of, after the row `after`, at most `limit`, each with its row
+    /// number. Finder may have let such a copy go.
+    pub(crate) fn kept_files_held_after(&self, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+        self.kept_finder_rows("status = 'local'", after, limit)
+    }
+
+    fn kept_finder_rows(&self, status: &str, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, file_id, path, size_bytes FROM files
+             WHERE rowid > ?1 AND {KEPT_SQL} AND item_kind = 'file' AND {status} AND namespace != 'shared_with_me'
+               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+               AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
+             ORDER BY rowid LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok((
+                row.get(0)?,
+                KeptRow {
+                    file_id: row.get(1)?,
+                    path: row.get(2)?,
+                    size_bytes: row.get(3)?,
+                },
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// The paths of the kept files below the folder at `path` that the engine holds no copy of.
+    pub(crate) fn kept_files_missing_below(&self, path: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // '0' is the character after '/': the range is everything below the folder, read through the path index.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT path FROM files
+             WHERE path > ?1 || '/' AND path < ?1 || '0' AND {KEPT_SQL} AND item_kind = 'file'
+               AND status IN ('cloud_only', 'downloading', 'error')"
+        ))?;
+        let rows = stmt.query_map(params![path], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Every kept row (files and folders, a kept folder's contents included), by path, with nothing else of the file
     /// list: one query.
     pub fn kept_rows(&self) -> Result<Vec<FileEntry>> {
@@ -209,6 +258,93 @@ mod tests {
                 size_bytes: 10
             }
         );
+    }
+
+    fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {
+        crate::file_provider_port::with_finder_copies(Default::default(), f)
+    }
+
+    fn put_in(db: &StateDb, id: &str, path: &str, parent: Option<&str>, folder: bool) {
+        put(db, id, path, 10, folder, FileStatus::CloudOnly);
+        let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+        contract.parent_id = parent.map(str::to_string);
+        db.set_file_contract_state(&contract).unwrap();
+    }
+
+    /// The ids in the change log after `since`, in order.
+    fn logged(db: &StateDb, since: i64) -> Vec<String> {
+        let page = db
+            .list_file_changes_paged(Some(since.to_string().as_bytes()), 100_000)
+            .unwrap()
+            .unwrap();
+        page.0.into_iter().map(|change| change.file_id).collect()
+    }
+
+    /// On a Mac a keep writes one change row for each item whose keep really changed, and none for the others; another
+    /// system's log does not move.
+    #[test]
+    fn a_keep_on_a_mac_logs_exactly_the_items_it_changed() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "one", "D/one.txt", Some("d"), false);
+        put_in(&db, "two", "D/two.txt", Some("d"), false);
+        put_in(&db, "else", "else.txt", None, false);
+        let tip = || db.fp_change_tip().unwrap();
+        let since = tip();
+        db.set_recursive_pin("one", true, 1).unwrap();
+        db.set_recursive_pin("one", false, 1).unwrap();
+        assert_eq!(tip(), since, "nothing is logged off a Mac");
+        on_a_mac(|| {
+            db.set_recursive_pin("one", true, 2).unwrap();
+            assert_eq!(logged(&db, since), ["one"]);
+            let since = tip();
+            db.set_recursive_pin("d", true, 3).unwrap();
+            assert_eq!(logged(&db, since), ["d", "two"], "the file kept already is not said again");
+            let since = tip();
+            db.set_recursive_pin("d", true, 4).unwrap();
+            assert!(logged(&db, since).is_empty(), "kept again changes nothing");
+            db.set_recursive_pin("d", false, 5).unwrap();
+            assert_eq!(logged(&db, since), ["d", "two"], "the file with a keep of its own stays kept");
+        });
+    }
+
+    /// A folder of many files is logged once each.
+    #[test]
+    fn a_kept_folder_of_many_files_is_logged_in_one_change() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        for n in 0..2_000 {
+            put_in(&db, &format!("f{n:05}"), &format!("D/{n}.txt"), Some("d"), false);
+        }
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| db.set_recursive_pin("d", true, 1).unwrap());
+        assert_eq!(logged(&db, since).len(), 2_001);
+    }
+
+    /// A Mac: what comes into a kept folder later is kept, what leaves it is not, an item taken out of the keep by its
+    /// own switch stays out, and a row whose folder is not known yet is left as it is.
+    #[test]
+    fn items_follow_the_kept_folder_they_are_in() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "out", "D/out.txt", Some("d"), false);
+        put_in(&db, "off", "D/off.txt", Some("d"), false);
+        on_a_mac(|| {
+            db.set_recursive_pin("d", true, 1).unwrap();
+            db.set_recursive_pin("off", false, 1).unwrap();
+        });
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "out"], "the first run says every kept item once");
+        assert!(db.settle_inherited_pins().unwrap().is_empty(), "and then only what changed");
+        // A new folder with a file in it, a file moved out, and one whose folder has no row.
+        put_in(&db, "sub", "D/sub", Some("d"), true);
+        put_in(&db, "new", "D/sub/new.txt", Some("sub"), false);
+        put_in(&db, "out", "out.txt", None, false);
+        put_in(&db, "lost", "X/lost.txt", Some("no-such-folder"), false);
+        let since = db.fp_change_tip().unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["new", "out", "sub"]);
+        assert_eq!(logged(&db, since), ["new", "out", "sub"]);
+        let kept: Vec<String> = db.kept_rows().unwrap().into_iter().map(|e| e.file_id).collect();
+        assert_eq!(kept, ["d", "sub", "new"]);
     }
 
     /// Nothing kept: no rows, zero and zero.

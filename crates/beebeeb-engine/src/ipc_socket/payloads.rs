@@ -224,13 +224,17 @@ pub(super) fn file_entry_payload(
     // content version back as the base of its next write.
     let content_version =
         crate::engine_bridge::item_content_version(contract.current_version, entry.content_hash.as_deref());
+    let pinned = matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned);
     let metadata_version = format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}{}",
         entry.modified_at,
         entry.size_bytes,
         parent_identifier,
         filename_from_path(&entry.path),
-        entry.status.as_str()
+        entry.status.as_str(),
+        // The system takes an item's new content policy only with a new version. An item that is not kept keeps the
+        // version it had.
+        if pinned { ":kept" } else { "" }
     );
 
     FileProviderItemPayload {
@@ -254,7 +258,7 @@ pub(super) fn file_entry_payload(
         child_item_count: None,
         content_version: Some(content_version),
         metadata_version: Some(metadata_version),
-        pinned: matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned),
+        pinned,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.

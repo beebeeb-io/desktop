@@ -711,13 +711,18 @@ pub(crate) mod finder_state {
     /// whatever the engine holds, and one Finder holds is on this Mac. While Finder has not said (`here` is `None`
     /// on a Mac: setup is not ready, no list was read yet) the file has NO mark: not the engine's own record of a
     /// copy, and not "online only" for everything either. Without a system to ask, the engine's mark stands. A kept
-    /// file keeps its own mark, and so does a row the engine marks another way (a shared place, nothing yet).
+    /// file stays marked as kept: available offline once Finder holds its bytes, and until then (also while Finder has
+    /// not said, or is not set up) "keeping", never a copy that may not be there. A row the engine marks another way (a
+    /// shared place, nothing yet) keeps that mark.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the Mac shell calls it
     pub(in crate::engine_host) fn mark_on(mark: Option<String>, here: Option<bool>, finder: bool) -> Option<String> {
         match (mark.as_deref(), here) {
             (Some("on_this_pc"), Some(false)) => Some("online_only".to_string()),
             (Some("online_only"), Some(true)) => Some("on_this_pc".to_string()),
             (Some("on_this_pc" | "online_only"), None) if finder => None,
+            (Some("available_offline"), Some(false)) => Some("keeping".to_string()),
+            (Some("available_offline"), None) if finder => Some("keeping".to_string()),
+            (Some("keeping"), Some(true)) => Some("available_offline".to_string()),
             _ => mark,
         }
     }
@@ -826,8 +831,12 @@ mod tests {
         // And the other way: Finder downloaded a file the engine still calls online only.
         assert_eq!(mark(on("online_only"), held.here("a")), on("on_this_pc"));
         assert_eq!(mark(on("on_this_pc"), held.here("a")), on("on_this_pc"));
-        // A kept file's mark, a shared place's and no mark at all are the engine's.
-        assert_eq!(mark(on("available_offline"), held.here("mov")), on("available_offline"));
+        // A kept file says which of the two it is, whatever the engine records.
+        assert_eq!(mark(on("available_offline"), held.here("mov")), on("keeping"));
+        assert_eq!(mark(on("available_offline"), held.here("kept")), on("available_offline"));
+        assert_eq!(mark(on("keeping"), held.here("kept")), on("available_offline"));
+        assert_eq!(mark(on("keeping"), held.here("mov")), on("keeping"));
+        // A shared place's mark and no mark at all are the engine's.
         assert_eq!(mark(on("name_shared"), held.here("mov")), on("name_shared"));
         assert_eq!(mark(None, held.here("mov")), None);
         // Where there is no system to ask (not a Mac), the engine's word stands.
@@ -1013,12 +1022,15 @@ mod tests {
         }
         assert!(!held.reads_on(began));
         assert_eq!(row(&held, "on_this_pc", "zip"), None);
-        // A kept file's own mark, a shared place's and no mark are the engine's, as ever.
-        assert_eq!(row(&held, "available_offline", "zip"), on("available_offline"));
+        // A kept file is still kept, and no copy of it is promised.
+        assert_eq!(row(&held, "available_offline", "zip"), on("keeping"));
+        assert_eq!(row(&held, "keeping", "zip"), on("keeping"));
+        // A shared place's mark and no mark are the engine's, as ever.
         assert_eq!(row(&held, "name_shared", "zip"), on("name_shared"));
         // Where there is no system to ask (not a Mac), the engine's word stands.
         assert_eq!(mark_on(on("on_this_pc"), None, false), on("on_this_pc"));
         assert_eq!(mark_on(on("online_only"), None, false), on("online_only"));
+        assert_eq!(mark_on(on("available_offline"), None, false), on("available_offline"));
 
         // A materialise saw "mov" land meanwhile, by its own attributes: that is Finder's state, so it is marked,
         // and the window is told. Nothing else is.

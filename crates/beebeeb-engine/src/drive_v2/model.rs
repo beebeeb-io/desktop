@@ -127,6 +127,14 @@ pub fn local_state(status: &FileStatus, is_folder: bool, pinned: bool) -> Option
     if is_folder {
         return pinned.then_some(LocalState::AvailableOffline);
     }
+    // On a Mac a kept file stays marked as kept from the press on, and says whether its bytes are here.
+    if pinned && crate::file_provider_port::local_copies_are_finders() {
+        return Some(match status {
+            FileStatus::Local | FileStatus::Uploading | FileStatus::Conflict => LocalState::AvailableOffline,
+            FileStatus::CloudOnly | FileStatus::Downloading | FileStatus::Error => LocalState::Keeping,
+            FileStatus::Trashing => LocalState::Failed,
+        });
+    }
     Some(match status {
         FileStatus::CloudOnly => LocalState::OnlineOnly,
         FileStatus::Local if pinned => LocalState::AvailableOffline,
@@ -139,7 +147,12 @@ pub fn local_state(status: &FileStatus, is_folder: bool, pinned: bool) -> Option
 /// A file whose upload is still queued (parked while sync is paused included) has not reached the server: it
 /// shows as waiting (`Syncing`), never as synced. Reads the queue, not the file status.
 pub fn with_queue(mut local: Option<LocalState>, upload_queued: bool) -> Option<LocalState> {
-    if upload_queued && matches!(local, Some(LocalState::Downloaded | LocalState::AvailableOffline)) {
+    let kept_in_finder =
+        local == Some(LocalState::AvailableOffline) && crate::file_provider_port::local_copies_are_finders();
+    if upload_queued
+        && matches!(local, Some(LocalState::Downloaded | LocalState::AvailableOffline))
+        && !kept_in_finder
+    {
         local = Some(LocalState::Syncing);
     }
     local
@@ -151,6 +164,25 @@ fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     if !entry.is_dir() && entry.status == FileStatus::Local {
         let queued = db.sync_folder_upload_queued(&entry.file_id).unwrap_or(false);
         item.local = with_queue(item.local.take(), queued);
+    }
+    kept_folder_mark(db, entry, item);
+}
+
+/// On a Mac a kept folder is available offline only once every file in it that is kept is here.
+fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
+    if !entry.is_dir()
+        || item.local != Some(LocalState::AvailableOffline)
+        || !crate::file_provider_port::local_copies_are_finders()
+    {
+        return;
+    }
+    let missing = db.kept_files_missing_below(&entry.path).unwrap_or_default();
+    if missing.is_empty() {
+        return;
+    }
+    let backups = crate::backup_protect::BackupsTree::read(db);
+    if missing.iter().any(|path| !backups.is_hidden(path)) {
+        item.local = Some(LocalState::Keeping);
     }
 }
 
@@ -217,7 +249,12 @@ pub fn item_from(entry: &FileEntry, contract: Option<&FileContractState>, child_
         modified_at: iso(entry.modified_at),
         mime,
         shared,
-        local: local_state(&entry.status, is_folder, is_pinned(contract)),
+        // What another person shares is not in Finder, so a Mac never says it is kept (`app::kept_api`).
+        local: local_state(
+            &entry.status,
+            is_folder,
+            is_pinned(contract) && !(shared_with_me && crate::file_provider_port::local_copies_are_finders()),
+        ),
         read_only,
         has_thumbnail: !is_folder && has_thumbnail(&name),
         name_unreadable: None,
@@ -562,6 +599,7 @@ pub fn children_of(
         let count = if entry.is_dir() { Some(*child_count) } else { None };
         let mut item = item_from(entry, Some(contract), count);
         marks.apply(entry, &mut item);
+        kept_folder_mark(db, entry, &mut item);
         item.backup = crate::backup_actions::BackupMark::at(backups.position(&entry.path));
         items.push(item);
     }

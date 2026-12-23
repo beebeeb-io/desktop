@@ -13,6 +13,8 @@ pub enum LocalState {
     OnlineOnly,
     Downloaded,
     AvailableOffline,
+    /// On a Mac: kept, and its bytes are not here yet.
+    Keeping,
     Syncing,
     Failed,
     /// The entry at its place on this computer is another server item's with the very same name
