@@ -84,7 +84,7 @@ impl Pc {
     }
 
     fn rename(&self, id: &str, name: &str) {
-        self.put(id, &self.place(id).parent().unwrap().to_path_buf(), name);
+        self.put(id, self.place(id).parent().unwrap(), name);
     }
 
     /// A save in the app's editor of `text`, made from `version`.
