@@ -155,7 +155,8 @@ impl StateDb {
     /// A Mac's kept rows made whole: an item that came into a kept folder later (made here, moved in, or from another
     /// device) is kept with it, and one that left it is not. Each row whose keep changed gets a change row in the same
     /// transaction, and their ids are the answer, for Finder to be told. The first run in a state also logs every kept
-    /// row once: an earlier build kept them without telling Finder.
+    /// row once: an earlier build kept them without telling Finder. The marks an account switch saved for this account are
+    /// set again first (`kept_marks`).
     pub(crate) fn settle_inherited_pins(&self) -> Result<Vec<String>> {
         const TOLD: &str = "finder_told_of_kept";
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -167,7 +168,7 @@ impl StateDb {
         )?;
         let kept_before = kept_ids_conn(&tx)?;
         let mut changed = Vec::new();
-        if !kept_before.is_empty() {
+        if kept_marks::put_back_conn(&tx)? || !kept_before.is_empty() {
             settle_inherited_conn(&tx)?;
             changed = log_kept_changes_conn(&tx, &if told { kept_before } else { HashSet::new() })?;
         }

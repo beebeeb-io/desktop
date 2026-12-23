@@ -149,6 +149,11 @@ fn unsent_changes_are_asked_about_and_stay_for_their_account() {
 /// kept and what could not be, and the second account's start goes on.
 #[test]
 fn keep_aside_copies_the_unsent_changes_tells_it_and_starts() {
+    let settings = tempfile::tempdir().unwrap();
+    crate::config::CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), kept_told_and_started);
+}
+
+fn kept_told_and_started() {
     let pc = Pc::new();
     a_signed_out(&pc);
     let staged = an_unsent_edit(&pc, b"typed by A, never sent");
@@ -166,10 +171,22 @@ fn keep_aside_copies_the_unsent_changes_tells_it_and_starts() {
             files: 1,
             others: 1,
             sealed: 0,
+            damaged: 0,
             folder: Some(done.kept_in.clone()),
             of_another_account: true,
         }))
     );
+    // Told once, also when the app ends before the window could.
+    let config = || crate::config::DesktopConfig::load_for(&TEST).unwrap();
+    assert_eq!(config().kept_unsent_folder.as_deref(), done.kept_in.to_str());
+    let word = pc.engine.lost_folder_word();
+    *pc.engine.lost_folder.lock().unwrap() = None;
+    pc.engine.recall_lost_folder_word();
+    assert_eq!(pc.engine.lost_folder_word(), word);
+    pc.engine.forget_lost_folder_word();
+    pc.engine.recall_lost_folder_word();
+    assert_eq!(pc.engine.lost_folder_word(), None);
+    assert!(config().kept_unsent_folder.is_some(), "Settings still names it");
     assert!(!staged.exists(), "the staged copy went with the rows");
     assert_eq!(pc.db().owner().unwrap(), Some(other()));
     assert!(!pc.contents().join("\n").contains("op-mac"), "nothing of A's is sent for B");
@@ -203,4 +220,63 @@ fn a_clear_that_fails_leaves_the_data_with_its_owner_and_can_be_asked_again() {
     let done = pc.engine.keep_aside_and_switch_with(pc.root(), &port).unwrap();
     assert_eq!((done.kept, done.start), (1, STARTED));
     assert_eq!(pc.db().owner().unwrap(), Some(other()));
+}
+
+/// An edit whose staged copy no longer holds what was saved is still the only copy there is: it is kept as it is, with a
+/// name that says so, and counted apart.
+#[test]
+fn a_damaged_copy_is_kept_as_it_is_and_counted_apart() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A, half of it");
+    record_another_hash(&pc, &staged);
+
+    let done = pc.engine.keep_aside_and_switch_with(pc.root(), &MacPort::new(false)).unwrap();
+
+    assert_eq!(
+        std::fs::read(done.kept_in.join("Notes of A (may be damaged).txt")).unwrap(),
+        b"typed by A, half of it"
+    );
+    let Some(LostFolderWord::Kept(kept)) = pc.engine.lost_folder_word() else { panic!("it is told") };
+    assert_eq!((kept.files, kept.damaged, kept.others), (0, 1, 0));
+    assert_eq!(pc.db().owner().unwrap(), Some(other()));
+}
+
+/// One that cannot even be read stays with its account, and the question that opens again says that it was not kept.
+/// The account's own start forgets that.
+#[test]
+fn a_copy_that_cannot_be_read_changes_nothing_and_is_said() {
+    let pc = Pc::new();
+    a_signed_out(&pc);
+    let staged = an_unsent_edit(&pc, b"typed by A");
+    // Something is there, and its bytes cannot be read: a folder at its place.
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    let port = MacPort::new(false);
+
+    assert_eq!(
+        pc.engine.keep_aside_and_switch_with(pc.root(), &port),
+        Err(DiscardRefused::KeepFailed)
+    );
+
+    assert_eq!(pc.engine.lost_folder_word(), Some(LostFolderWord::NotKept));
+    assert_eq!(pc.db().owner().unwrap(), Some(owner()));
+    assert!(pc.contents().join("\n").contains("op-mac-edit"));
+    assert!(staged.exists());
+    assert_eq!(
+        pc.engine.start_sync_with(pc.root(), &port),
+        Err(SyncStartRefused::LeftoverFilesOfAnotherAccount)
+    );
+    assert_eq!(pc.engine.lost_folder_word(), Some(LostFolderWord::NotKept));
+    pc.sign_in(&owner());
+    assert_eq!(pc.engine.start_sync_with(pc.root(), &port), STARTED);
+    assert_eq!(pc.engine.lost_folder_word(), None);
+    std::fs::remove_dir(&staged).unwrap();
+}
+
+/// The staged copy's row, with a hash its bytes do not have.
+fn record_another_hash(pc: &Pc, staged: &Path) {
+    let path = staged.to_string_lossy();
+    pc.db().track_staged_payload(&path, None, true).unwrap();
+    pc.db().set_staged_payload_hash(&path, &"0".repeat(64)).unwrap();
 }

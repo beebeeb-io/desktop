@@ -281,16 +281,21 @@ impl<C: CredentialStores> Engine<C> {
                 files = kept.files,
                 others = kept.others,
                 sealed = kept.sealed,
+                damaged = kept.damaged,
                 "lost folder: its unsent changes were kept"
             );
             let kept_in = kept.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
-            if kept.files + kept.others + kept.sealed > 0 {
+            let untold = (kept.files + kept.others + kept.sealed + kept.damaged > 0).then(|| kept.to_note());
+            if untold.is_some() {
                 self.set_lost_folder_word(Some(LostFolderWord::Kept(kept)));
             }
             DesktopConfig::update_for(self.identity, |config| {
                 config.sync_root = None;
                 if kept_in.is_some() {
                     config.kept_unsent_folder = kept_in;
+                }
+                if untold.is_some() {
+                    config.kept_unsent_untold = untold;
                 }
                 if reopen_setup {
                     config.native_setup_done = Some(false);

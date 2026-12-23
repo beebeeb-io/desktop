@@ -653,10 +653,11 @@ impl<C: CredentialStores> LiveEngine<C> {
     }
 
     /// At the app's start, before the window's first frame: read whether this PC still has its first run to do
-    /// (the settings file, once). From then on a session that is signed in and unlocked shows the first-run steps
+    /// (the settings file, once), and whether the last run kept changes nobody was told of. From then on a session that is signed in and unlocked shows the first-run steps
     /// until they end ([`EngineActions::session`]).
     pub fn wire_first_run(&self) {
         self.first_run.read(&*self.engine);
+        self.engine.recall_lost_folder_word();
     }
 
 

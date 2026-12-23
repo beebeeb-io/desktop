@@ -1,0 +1,190 @@
+//! The "Available offline" marks of an account whose local data a Mac's account switch clears: one `sync_state` row per
+//! account, `kept_marks:{user id}`, with the ids of the items it switched on or off itself and nothing else of them (no
+//! name, no path). Saved in the transaction that clears the account's rows ([`StateDb::clear_account_data_of`]), and set
+//! again, once, when its file list is here again ([`put_back_conn`]). Every other clear leaves the rows alone, and they
+//! are not counted as account data, like the guide's marks (`guide_mark`).
+
+use super::*;
+
+const PREFIX: &str = "kept_marks:";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Marks {
+    on: std::collections::BTreeSet<String>,
+    off: std::collections::BTreeSet<String>,
+}
+
+/// ` AND key NOT LIKE 'kept_marks:%'`: appended to a `sync_state` statement that leaves the marks alone.
+pub(super) fn keep_kept_marks_sql() -> String {
+    format!(" AND key NOT LIKE '{PREFIX}%'")
+}
+
+fn saved_conn(conn: &Connection, user_id: &str) -> Result<Option<Marks>> {
+    let saved: Option<String> = conn
+        .query_row("SELECT value FROM sync_state WHERE key = ?1", params![format!("{PREFIX}{user_id}")], |row| row.get(0))
+        .optional()?;
+    Ok(saved.map(|text| serde_json::from_str(&text).unwrap_or_default()))
+}
+
+pub(super) fn forget_conn(conn: &Connection, user_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM sync_state WHERE key = ?1", params![format!("{PREFIX}{user_id}")])?;
+    Ok(())
+}
+
+/// Saves `user_id`'s own marks from its rows. Marks saved earlier that were never set again (the account left before its
+/// list was here) stay, unless a row says otherwise now.
+pub(super) fn save_conn(conn: &Connection, user_id: &str) -> Result<()> {
+    let mut marks = saved_conn(conn, user_id)?.unwrap_or_default();
+    let mut own = conn
+        .prepare("SELECT file_id, pin_state FROM files WHERE pin_state IN ('pinned', 'unpinned') AND status != 'trashing'")?;
+    for row in own.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+        let (id, state) = row?;
+        let (now, before) = match PinState::from_str(&state) {
+            PinState::Pinned => (&mut marks.on, &mut marks.off),
+            _ => (&mut marks.off, &mut marks.on),
+        };
+        before.remove(&id);
+        now.insert(id);
+    }
+    if marks.on.is_empty() {
+        return forget_conn(conn, user_id);
+    }
+    let text = serde_json::to_string(&marks).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![format!("{PREFIX}{user_id}"), text],
+    )?;
+    Ok(())
+}
+
+/// Sets the owner's saved marks on its rows and forgets them, once its whole file list is here. An item the person
+/// switched on or off since keeps that; one that is gone from the account is passed over. `true`: there were marks.
+pub(super) fn put_back_conn(conn: &Connection) -> Result<bool> {
+    let Some(user_id) = read_owner(conn)?.and_then(|owner| owner.user_id) else {
+        return Ok(false);
+    };
+    let Some(marks) = saved_conn(conn, &user_id)? else {
+        return Ok(false);
+    };
+    let listed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key = ?1)",
+        params![StateDb::SYNC_CURSOR_KEY],
+        |row| row.get(0),
+    )?;
+    if !listed {
+        return Ok(false);
+    }
+    for (ids, state) in [(&marks.on, PinState::Pinned), (&marks.off, PinState::Unpinned)] {
+        let mut set = conn.prepare(
+            "UPDATE files SET pin_state = ?2, inherited_pin_state = ?2 WHERE file_id = ?1 AND pin_state = 'inherit'",
+        )?;
+        for id in ids {
+            set.execute(params![id, state.as_str()])?;
+        }
+    }
+    forget_conn(conn, &user_id)?;
+    Ok(true)
+}
+
+impl StateDb {
+    /// The account `user_id` signed out for good: nothing is set again for it.
+    pub fn forget_kept_marks(&self, user_id: &str) -> Result<()> {
+        forget_conn(&self.0.lock().expect("state_db mutex poisoned"), user_id.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_binding::Identity;
+
+    fn put(db: &StateDb, id: &str, path: &str, parent: Option<&str>, folder: bool) {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: parent.map(str::to_owned),
+            item_kind: if folder { ItemKind::Folder } else { ItemKind::File },
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.item_kind = entry.item_kind.clone();
+            contract.parent_id = entry.parent_id.clone();
+        })
+        .unwrap();
+    }
+
+    fn list(db: &StateDb) {
+        put(db, "d", "D", None, true);
+        put(db, "in", "D/in.txt", Some("d"), false);
+        put(db, "off", "D/off.txt", Some("d"), false);
+        put(db, "alone", "alone.txt", None, false);
+        db.set_sync_cursor(1).unwrap();
+    }
+
+    fn kept(db: &StateDb) -> Vec<String> {
+        db.kept_rows().unwrap().into_iter().map(|row| row.file_id).collect()
+    }
+
+    fn account(name: &str) -> Identity {
+        Identity::new(Some(name), None)
+    }
+
+    /// One switch away and back: the folder and what is in it are kept again once the whole list is here, the file that
+    /// was taken out of it is not, and Finder hears of each.
+    #[test]
+    fn the_marks_come_back_with_the_accounts_list_and_never_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        list(&db);
+        db.set_recursive_pin("d", true, 1).unwrap();
+        db.set_recursive_pin("off", false, 1).unwrap();
+        assert_eq!(kept(&db), ["d", "in"]);
+
+        db.clear_account_data_of("user-a", true).unwrap();
+        assert!(!db.has_account_data().unwrap(), "the marks are no account data");
+        db.set_owner(&account("user-b")).unwrap();
+        list(&db);
+        db.settle_inherited_pins().unwrap();
+        assert!(kept(&db).is_empty(), "not the second account's");
+
+        db.clear_account_data_of("user-b", true).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        db.settle_inherited_pins().unwrap();
+        // Leaving again before the list is here loses nothing.
+        db.clear_account_data_of("user-a", true).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        list(&db);
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "in"]);
+        assert_eq!(kept(&db), ["d", "in"]);
+        db.set_recursive_pin("d", false, 2).unwrap();
+        db.settle_inherited_pins().unwrap();
+        assert!(kept(&db).is_empty(), "set once");
+    }
+
+    #[test]
+    fn an_account_that_signed_out_leaves_no_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        list(&db);
+        db.set_recursive_pin("d", true, 1).unwrap();
+        db.clear_account_data_of("user-a", true).unwrap();
+        db.forget_kept_marks("user-a").unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        list(&db);
+        db.settle_inherited_pins().unwrap();
+        assert!(kept(&db).is_empty());
+
+        db.set_recursive_pin("d", true, 1).unwrap();
+        db.clear_account_data_of("user-a", false).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        list(&db);
+        db.settle_inherited_pins().unwrap();
+        assert!(kept(&db).is_empty());
+    }
+}
