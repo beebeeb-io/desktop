@@ -82,7 +82,7 @@ impl EngineBridge {
 
     /// Make the changes of items somebody else shared that the server refused due again, and take back their deletes that
     /// rest, once per database: `Some(how many)` the one time it is done, `None` after that. A start that was cut goes on
-    /// where it was. The placeholder pass of this start makes the entries of what came back.
+    /// where it was. The next placeholder pass makes the entries of what came back.
     pub fn release_refused_shared_changes(&self, sync_root: &Path, now: i64) -> Result<Option<RefusedShared>, EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder, so an empty place says nothing.
         let gone = |rel: &str| cfg!(any(target_os = "windows", test)) && nothing_is_at(sync_root, rel);
@@ -95,6 +95,9 @@ impl EngineBridge {
                 released: so_far.released + more.released,
                 taken_back: so_far.taken_back + more.taken_back,
             });
+        }
+        if done.is_some_and(|done| done.taken_back > 0) {
+            crate::state_db::note_places_freed();
         }
         Ok(done)
     }

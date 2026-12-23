@@ -82,8 +82,9 @@ impl StateDb {
 ///   synced since: a later save of it landed, and the old one would come back as a second copy;
 /// - an edit of a file the server has names the version it was made on: without one it would go over a newer version.
 ///
-/// `stopped`: the condition of a change that was stopped. `saves_too`: a save made in the app goes on a superseded version
-/// as well (it stops as a stale base then, with its own ways out).
+/// `stopped`: the condition of a change that was stopped. `saves_too`, for an item somebody else shared, which the server
+/// always has: a save made in the app goes on a superseded version as well (it stops as a stale base then, with its own
+/// ways out).
 fn may_be_sent_conn(conn: &Connection, op_id: &str, stopped: &str, saves_too: bool) -> Result<bool> {
     type Row = (String, bool, bool, bool, bool, Option<String>, bool);
     let row: Option<Row> = conn
@@ -121,7 +122,7 @@ fn may_be_sent_conn(conn: &Connection, op_id: &str, stopped: &str, saves_too: bo
         return Ok(false);
     };
     let is_edit = kind != "create_folder" && !creates_file;
-    if is_edit && server_known && !has_base {
+    if is_edit && !has_base && (server_known || saves_too) {
         return Ok(false);
     }
     Ok(match presend_block_conn(conn, op_id)? {
@@ -155,7 +156,7 @@ const SHARED_DONE: &str = "done";
 /// or parked with their class. Older versions sealed them with a key of this account, and the server takes no change of
 /// such an item from a version that does not say what it is sealed with.
 ///
-/// Never a delete: it is taken back ([`RESTING_SHARED_TRASH_SQL`]). Nor a new file or folder: [`stopped_sql`] has those.
+/// Never a delete: it is taken back ([`resting_shared_trash_sql`]). Nor a new file or folder: [`stopped_sql`] has those.
 const REFUSED_SHARED_SQL: &str = "origin IS NOT 'backup' AND claim_id IS NULL
     AND kind IN ('upload_version', 'upload_file', 'rename_file', 'move_file')
     AND COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operation') END, '') != 'create_file'
@@ -289,7 +290,7 @@ fn take_back_resting_trashes_conn(tx: &Connection, limit: usize, gone: &dyn Fn(&
     Ok(resting.len())
 }
 
-/// The shared item `file_id`, whose delete is not sent, is only online again, so the placeholder pass makes its entry.
+/// The shared item `file_id`, whose delete is not sent (and that has no other one in the queue), is only online again, so the placeholder pass makes its entry.
 /// With what is below it in the same share, found by `parent_id`, never an own row: what is in the Trash here, but not an
 /// item with a delete of its own in the queue or one of `before` (a JSON list of ids: there before the folder's delete);
 /// and what is no longer on this PC because the folder went, unless something of it is open.
@@ -299,6 +300,7 @@ fn shared_item_is_back_conn(tx: &Connection, file_id: &str, before: &str, gone: 
         .prepare_cached(
             "WITH RECURSIVE inside(id) AS (
                  SELECT file_id FROM files WHERE file_id = ?1 AND namespace = 'shared_with_me'
+                    AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = ?1 AND o.kind = 'trash_file')
                  UNION
                  SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.id
                   WHERE +f.namespace = 'shared_with_me'
