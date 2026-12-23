@@ -358,6 +358,25 @@ impl StateDb {
         Ok(changes)
     }
 
+    /// How many of `ids` are files whose name the index does not have and would take: no folder, none left out for a
+    /// blocked key record, and `offered` says yes to its path.
+    pub(crate) fn count_new_search_names(&self, ids: &[String], offered: impl Fn(&str) -> bool) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT path FROM files f WHERE file_id = ?1 AND item_kind <> ?2
+             AND NOT EXISTS (SELECT 1 FROM search_names WHERE file_id = f.file_id)
+             AND NOT EXISTS (SELECT 1 FROM search_hidden WHERE file_id = f.file_id)",
+        )?;
+        let mut new = 0;
+        for id in ids {
+            let path: Option<String> = stmt
+                .query_row(params![id, ItemKind::Folder.as_str()], |row| row.get(0))
+                .optional()?;
+            new += usize::from(path.is_some_and(|path| offered(&path)));
+        }
+        Ok(new)
+    }
+
     /// The newest change there is: a walk that starts after this reads all of them.
     pub(crate) fn last_search_change(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
