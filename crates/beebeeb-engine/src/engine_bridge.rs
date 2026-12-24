@@ -331,6 +331,8 @@ mod tests {
     mod conflicts;
     mod cancelled_create; // 0.9.5: a new file deleted before the account has it stays deleted.
     mod finder_move;
+    #[cfg(target_os = "macos")]
+    mod refused_folder; // 0.9.5: a move into a folder the account refuses waits as long as the folder does.
     mod finder_queue;
     mod heal_2446;
     mod hydration;
