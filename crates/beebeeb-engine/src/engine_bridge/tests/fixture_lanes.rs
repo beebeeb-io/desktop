@@ -140,7 +140,19 @@ impl Rig {
         let account = Arc::new(account);
         seed(&account);
         let gate = Arc::new(Gate::default());
-        let api = FakeApi::start(gate.handler(account_handler(account.clone())));
+        // The fake answers a new folder but does not keep it; an upload into it needs it there.
+        let (served, holder) = (account_handler(account.clone()), account.clone());
+        let keeps_folders: Handler = Arc::new(move |req: &Request| {
+            let reply = served(req);
+            if req.route() == "POST /api/v1/files/folder" && reply.status == 200 {
+                let body = req.json();
+                if let Some(folder) = body["folder_id"].as_str() {
+                    holder.add_item(folder, body["parent_id"].as_str(), folder, true, 0);
+                }
+            }
+            reply
+        });
+        let api = FakeApi::start(gate.handler(keeps_folders));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Beebeeb");
         std::fs::create_dir_all(&root).unwrap();

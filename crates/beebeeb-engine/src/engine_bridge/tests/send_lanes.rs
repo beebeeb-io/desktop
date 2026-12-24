@@ -412,7 +412,7 @@ async fn a_refused_a_paused_and_a_given_up_change_stop_no_other() {
     let rig = Rig::start(|_| {}).await;
     let forbidden = rig.create(&id(1), None, b"403");
     let failing = rig.create(&id(2), None, b"500");
-    let last_try = rig.create(&id(3), None, b"500, its last attempt");
+    let last_try = rig.create(&id(3), None, b"400, its last attempt");
     rig.db()
         .hold_lock_for_test()
         .execute("UPDATE operation_queue SET attempts = 4 WHERE op_id = ?1", [&last_try])
@@ -422,8 +422,10 @@ async fn a_refused_a_paused_and_a_given_up_change_stop_no_other() {
     rig.gate.refuse(move |what| {
         if what == first {
             Some(Reply::error(403, "forbidden"))
-        } else if what == second || what == third {
+        } else if what == second {
             Some(Reply::error(500, "broken"))
+        } else if what == third {
+            Some(Reply::error(400, "bad_request"))
         } else {
             None
         }
