@@ -124,13 +124,15 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
 
 /// Rows kept for an account that is not the one on this computer now: a version before 0.9.5 signed out or switched
 /// accounts without knowing this table, and a row with no owner is nobody's. They are never shown or counted (`the
-/// binding` would take them for another account's data), so they go.
+/// binding` would take them for another account's data), so they go. Every opening of the database comes here: without
+/// a `WHERE`, SQLite empties the table by writing its first page again, also when nothing is in it, and that empties the
+/// page cache of every other connection.
 fn drop_rows_of_no_one(conn: &Connection) -> Result<()> {
-    let Some(owner) = super::backup::owner_key_conn(conn)? else {
-        conn.execute("DELETE FROM backup_failures", [])?;
-        return Ok(());
-    };
-    conn.execute("DELETE FROM backup_failures WHERE account_owner != ?1", params![owner])?;
+    let owner = super::backup::owner_key_conn(conn)?;
+    conn.execute(
+        "DELETE FROM backup_failures WHERE ?1 IS NULL OR account_owner != ?1",
+        params![owner],
+    )?;
     Ok(())
 }
 

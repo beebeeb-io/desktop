@@ -969,8 +969,21 @@ fn what_is_in_a_deleted_folder_is_not_moved_out_of_the_trash() {
     for id in [OTHER, DOCS, FILE] {
         assert_eq!(status(&bridge, id), FileStatus::Trashing, "{id}");
     }
+    // It comes back with its folder, never by itself: Finder is told where it is.
     for parent in [Some(THIRD), None] {
-        assert!(refused_in_the_trash(&bridge, "notes.txt", parent));
+        let answer = bridge
+            .queue_file_provider_modify(FinderWriteTarget {
+                file_id: Some(FILE.into()),
+                parent_id: parent.map(str::to_string),
+                filename: "notes.txt".into(),
+                rel_path: None,
+                kind: FinderWriteItemKind::File,
+                contents_path: None,
+                content_type: None,
+                base_version_identifier: Some("1".into()),
+            })
+            .unwrap();
+        assert!(matches!(&answer.outcome, FinderWriteOutcome::Queued { op_id, .. } if op_id == "unchanged"), "{answer:?}");
     }
     assert!(ops(&bridge, FILE).is_empty());
     assert_eq!(place(&bridge, FILE), at("Other/Docs/notes.txt", Some(DOCS)));

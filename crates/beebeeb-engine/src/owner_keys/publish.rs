@@ -33,6 +33,9 @@ pub(crate) struct MemberKeyPasses {
     failed_at: Option<i64>,
     /// Folders without custody, and when they were asked.
     without: HashMap<String, i64>,
+    /// The engine's own tests count requests: only a test about these passes has them.
+    #[cfg(test)]
+    pub(crate) in_this_test: bool,
 }
 
 /// The shared folders an item goes into by the person's own change.
@@ -178,6 +181,10 @@ impl EngineBridge {
     /// Learns which of the account's folders were shared on another device, from the one list of the invites it sent
     /// and of its folder links, and a folder's custody record. Reads only.
     pub(super) async fn look_for_own_shared_folders(&self, now: i64) {
+        #[cfg(test)]
+        if !self.member_keys().in_this_test {
+            return;
+        }
         {
             let passes = self.member_keys();
             let within = |at: Option<i64>, secs| at.is_some_and(|at| now >= at && now.saturating_sub(at) < secs);

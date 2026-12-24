@@ -353,7 +353,13 @@ impl SharedDrive {
                 return reply;
             }
             let of_the_owner = match named(req) {
-                (Some(id), _) => a.stored_name(&id).is_some(),
+                // A new item in the owner's folder is the owner's too.
+                (Some(id), _) => {
+                    let new_in = req.json()["parent_id"].as_str().filter(|_| req.method == "POST").map(str::to_string);
+                    a.stored_name(&id).is_some()
+                        || new_in.is_some_and(|folder| a.stored_name(&folder).is_some())
+                        || theirs.lock().unwrap().sessions.values().any(|(file, ..)| *file == id)
+                }
                 (_, Some(session)) => theirs.lock().unwrap().sessions.contains_key(&session),
                 _ => false,
             };

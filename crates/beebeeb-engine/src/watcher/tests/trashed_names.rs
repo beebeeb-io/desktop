@@ -811,3 +811,31 @@ async fn a_folder_put_back_twice_is_still_asked_for() {
     assert_eq!(ops.len(), 1, "{ops:?}");
     assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::RestoreFile, Some(OLD)));
 }
+
+/// 0.9.5: a folder in another was put back after its delete was sent, and before the account was asked for it the folder
+/// around it is deleted, that is sent, and it is put back too: the account is asked for both, the outer one first.
+#[tokio::test]
+async fn a_folder_put_back_inside_one_put_back_later_is_still_asked_for() {
+    let f = Fixture::new();
+    const INNER: &str = "0a950000-0000-4000-8000-00000000000a";
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.folder(INNER, "Reports/May", Some(OLD), FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/May/a.txt", Some(INNER), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/May/a.txt", b"hello");
+    let (reports, may) = (f.root.join("Reports"), f.root.join("Reports/May"));
+    f.deleted(&may, None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&may, INNER);
+    assert!(f.bridge.undo_delete_at(&f.root, &may));
+    f.deleted(&reports, None).await;
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::TrashFile, Some(OLD)));
+    f.db.remove_operation(&ops[0].op_id).unwrap();
+    names(&reports, OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    let ops = f.ops();
+    let asked: Vec<_> = ops.iter().map(|op| (op.kind.clone(), op.file_id.as_deref())).collect();
+    assert_eq!(asked, [(OperationKind::RestoreFile, Some(OLD)), (OperationKind::RestoreFile, Some(INNER))]);
+}

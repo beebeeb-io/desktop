@@ -105,8 +105,9 @@ fn an_item_the_person_may_write_may_be_moved_and_no_other() {
             );
         }
     }
+    // Out of the Trash: that puts it back.
+    assert!(may_move(&payload(FileStatus::Trashing, ItemKind::File, own, Namespace::MyFiles)));
     for status in [
-        FileStatus::Trashing,
         FileStatus::Conflict,
         FileStatus::Error,
         FileStatus::Downloading,

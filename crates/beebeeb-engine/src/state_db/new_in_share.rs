@@ -551,18 +551,25 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
 }
 
 /// The marker in `sync_state` that the once-at-first-start pass for new items in somebody else's folder ran.
-const NEW_IN_SHARE_SENDING_KEY: &str = "new_in_share_sending";
+/// It says nothing of an account: a new database has it before anybody signed in (`sql::account_rows`).
+pub(super) const NEW_IN_SHARE_SENDING_KEY: &str = "new_in_share_sending";
 
 /// The places a file left go with its row, and so do the moves its trash ended, what is known of its content, the newer
 /// version of it that did not open and the person's wish to have it again.
 /// Once at the first start of a version that sends new items into somebody else's folder: what 0.9.4 held with
 /// `last_error` item_key_not_here is due again now, instead of resting its day.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
-    let first_start = conn.execute(
-        "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+    // Read first: every opening of the database comes here, and one that writes empties the page cache of the others.
+    let ran: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key = ?1)",
         params![NEW_IN_SHARE_SENDING_KEY],
+        |row| row.get(0),
     )?;
-    if first_start > 0 {
+    if !ran {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+            params![NEW_IN_SHARE_SENDING_KEY],
+        )?;
         conn.execute(
             &format!(
                 "UPDATE operation_queue

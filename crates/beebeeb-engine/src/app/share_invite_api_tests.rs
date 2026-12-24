@@ -139,6 +139,7 @@ fn handler(server: Arc<Mutex<Server>>, probe: Arc<StateDb>) -> crate::test_api::
         }
         match route.as_str() {
             "GET /api/v1/shares/invites/sent" => Reply::ok(s.sent.clone()),
+            "GET /api/v1/shares/folder-links" => Reply::ok(json!({ "links": [] })),
             INVITES => match s.recipient {
                 Some(key) => Reply::json(
                     201,

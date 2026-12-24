@@ -23,10 +23,12 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS trash_undo_folders (
             folder_id TEXT PRIMARY KEY,
             trashed_at INTEGER NOT NULL,
-            trashed_before TEXT NOT NULL DEFAULT '[]'
+            trashed_before TEXT NOT NULL DEFAULT '[]',
+            restores TEXT NOT NULL DEFAULT '[]'
         );",
     )?;
-    Ok(())
+    // A test build of 0.9.5 made it without.
+    ensure_column(conn, "trash_undo_folders", "restores", "TEXT NOT NULL DEFAULT '[]'")
 }
 
 /// The trash `op` was queued in this transaction. When it is a folder's, the trashes of what is in it leave the queue:
@@ -260,7 +262,8 @@ pub(super) fn note_trashed_before_conn(
 }
 
 /// 0.9.5: a folder deleted in its own account can be put back within a day of its delete reaching the account, with what
-/// went with that delete ([`rows_of_sent_folder_trash_conn`]). Its row, the time, and what was in the Trash before it are
+/// went with that delete ([`rows_of_sent_folder_trash_conn`]). Its row, the time, what was in the Trash before it, and what
+/// its trash took a waiting restore from ([`restores_of_trash_conn`]; the account has those in its Trash on their own) are
 /// kept here; a folder in one somebody else shared is not, as its owner's Trash takes it.
 fn remember_trash_undo_conn(conn: &Connection, folder_id: &str, before: &[String]) -> Result<()> {
     conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![folder_id])?;
@@ -280,11 +283,12 @@ fn remember_trash_undo_conn(conn: &Connection, folder_id: &str, before: &[String
         return Ok(());
     }
     conn.execute(
-        "INSERT INTO trash_undo_folders(folder_id, trashed_at, trashed_before) VALUES (?1, ?2, ?3)",
+        "INSERT INTO trash_undo_folders(folder_id, trashed_at, trashed_before, restores) VALUES (?1, ?2, ?3, ?4)",
         params![
             folder_id,
             now_secs(),
-            serde_json::Value::from(before.to_vec()).to_string()
+            serde_json::Value::from(before.to_vec()).to_string(),
+            serde_json::Value::from(restores_of_trash_conn(conn, folder_id)?).to_string()
         ],
     )?;
     Ok(())
@@ -677,11 +681,19 @@ impl StateDb {
         let Some(rows) = rows_of_sent_folder_trash_conn(&tx, file_id, now)? else {
             return Ok(None);
         };
+        // Before the rows: with the folder's own row its line goes.
+        let restores: String = tx
+            .prepare_cached("SELECT restores FROM trash_undo_folders WHERE folder_id = ?1")?
+            .query_row(params![file_id], |row| row.get(0))
+            .optional()?
+            .unwrap_or_default();
         for row in &rows {
             take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
         }
         tx.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
         insert_operation_conn(&tx, restore)?;
+        // After the folder's own: what is in it is restored into it.
+        ask_again_conn(&tx, &ids_of(&restores))?;
         tx.commit()?;
         Ok(Some(rows))
     }

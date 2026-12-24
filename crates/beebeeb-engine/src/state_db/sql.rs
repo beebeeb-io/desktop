@@ -966,7 +966,7 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
     let mut rows: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM sync_state
-             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
+             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5, ?6) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
             super::share_marks::keep_share_trust_rows_sql(),
             super::guide_mark::keep_guide_rows_sql()
         ),
@@ -975,7 +975,8 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
             OWNER_EMAIL_KEY,
             FINDER_REMOVAL_OWED_KEY,
             FINDER_DOMAIN_GONE_KEY,
-            FINDER_ACCEPTS_CLOSED_KEY
+            FINDER_ACCEPTS_CLOSED_KEY,
+            super::new_in_share::NEW_IN_SHARE_SENDING_KEY
         ],
         |row| row.get(0),
     )?;
