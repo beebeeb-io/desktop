@@ -108,9 +108,12 @@ pub(super) fn waits_for_a_restore_conn(conn: &Connection, op: &PendingOperation)
             .flatten(),
         None => None,
     };
-    // Of every change of the file: a later save must not pass the move that waits.
-    let left: Vec<String> = conn
-        .prepare_cached(
+    // Of every change of the file: a later save must not pass the move that waits. Not for a restore: the folder its item
+    // left can be in the item by now, and it would wait for itself. The folders its item is in have no such round.
+    let left: Vec<String> = if op.kind == OperationKind::RestoreFile {
+        Vec::new()
+    } else {
+        conn.prepare_cached(
             "SELECT DISTINCT gone FROM (
                  SELECT CASE WHEN json_valid(metadata_json)
                              THEN json_extract(metadata_json, '$.vacated_parent_id') END AS gone
@@ -118,7 +121,8 @@ pub(super) fn waits_for_a_restore_conn(conn: &Connection, op: &PendingOperation)
               WHERE gone IS NOT NULL AND gone != ''",
         )?
         .query_map(params![op.file_id], |row| row.get(0))?
-        .collect::<Result<_>>()?;
+        .collect::<Result<_>>()?
+    };
     let near = [folder.as_deref(), op.parent_id.as_deref()].into_iter().flatten();
     for folder in near.chain(left.iter().map(String::as_str)) {
         if super::trash_fold::is_asked_conn(conn, folder, OperationKind::RestoreFile, true)? {

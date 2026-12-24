@@ -95,7 +95,7 @@ pub enum IpcRequest {
     QueueFinderDelete {
         file_id: String,
         base_version_identifier: Option<String>,
-        /// The item is deleted for good (the Trash is emptied, or a delete that passes it by), not moved to the Trash.
+        /// The item was in the Trash and is deleted for good, not moved to the Trash.
         /// Absent from an older extension: then it may still be put back.
         #[serde(default)]
         for_good: bool,

@@ -170,3 +170,18 @@ fn a_delete_that_was_being_sent_at_a_stop_is_restored_in_the_account() {
     assert_eq!(kinds(&bridge, FILE), [OperationKind::RestoreFile]);
     drop(server.finish());
 }
+
+/// The folder a put-back item left is moved into that item before the restore is sent: the restore waits for nothing.
+#[test]
+fn a_restore_never_waits_for_itself() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([189u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    put(&bridge, THIRD, "Third", Some(DOCS), FinderWriteItemKind::Folder);
+    deleted_and_sent(&bridge, THIRD);
+    put(&bridge, THIRD, "Third", Some(OTHER), FinderWriteItemKind::Folder);
+    put(&bridge, DOCS, "Docs", Some(THIRD), FinderWriteItemKind::Folder);
+    let restore = ops(&bridge, THIRD).remove(0);
+    assert_eq!(restore.kind, OperationKind::RestoreFile);
+    assert!(!waits(&bridge, &restore.op_id));
+    drop(server.finish());
+}

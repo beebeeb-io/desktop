@@ -778,14 +778,42 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The files in the folder `folder_id` that the server never had and whose bytes wait here. Of a folder that is not in
+    /// the Trash itself, not what was put there on its own.
+    pub fn never_sent_inside(&self, folder_id: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(file_id) AS (
+                 SELECT file_id FROM files WHERE parent_id = ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+             )
+             SELECT f.file_id FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+              WHERE f.item_kind != 'folder' AND f.namespace = 'my_files'
+                AND f.current_version <= 0 AND f.remote_updated_at <= 0
+                AND (f.status != 'trashing'
+                     OR EXISTS (SELECT 1 FROM files g WHERE g.file_id = ?1 AND g.status = 'trashing'))
+                AND EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = f.file_id
+                               AND q.kind IN ('upload_version', 'upload_file') AND q.payload_path IS NOT NULL)",
+        )?
+        .query_map(params![folder_id], |row| row.get(0))?
+        .collect()
+    }
+
     /// The person deletes the item `file_id`, which is in the Trash, for good (a Mac). Whether a delete that says so is still
     /// to be queued: for an item the server never had, whose own delete is not in the queue. One that is gets the mark, and
     /// is due. For an item the server has nothing is written: that is in the account's Trash.
     pub fn unsent_trash_is_for_good(&self, file_id: &str, now: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let never_sent: bool = conn.query_row(
+            // A folder the account just made keeps such a row until the next pull: its create is out of the queue.
             "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND namespace = 'my_files'
-                              AND current_version <= 0 AND remote_updated_at <= 0)",
+                              AND current_version <= 0 AND remote_updated_at <= 0)
+                AND EXISTS(SELECT 1 FROM operation_queue c WHERE c.file_id = ?1
+                              AND (c.kind = 'create_folder'
+                                   OR (c.kind IN ('upload_version', 'upload_file')
+                                       AND CASE WHEN json_valid(c.metadata_json)
+                                           THEN json_extract(c.metadata_json, '$.operation') END = 'create_file')))",
             params![file_id],
             |row| row.get(0),
         )?;

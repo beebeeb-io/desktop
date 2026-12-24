@@ -863,8 +863,7 @@ impl EngineBridge {
         )
     }
 
-    /// [`Self::queue_finder_delete`] of an item that is deleted for good in Finder: its Trash is emptied, or the delete
-    /// passes that by. Only then does a file the account never had go with its last copy (`drop_never_sent_conn`).
+    /// [`Self::queue_finder_delete`] of an item that is deleted for good in Finder, out of the Trash. Only then does a file the account never had go with its last copy (`drop_never_sent_conn`).
     pub fn queue_finder_delete_for_good(
         &self,
         file_id: &str,
@@ -943,6 +942,13 @@ impl EngineBridge {
             )
         {
             return Err(anyhow::Error::new(crate::backup_protect::DriveChangeRefused { message }));
+        }
+        // Deleted for good with its folder: a file the account never had gets a delete that says so too. Else it goes up at
+        // the top level once the account lets go of the folder.
+        if for_good && cfg!(target_os = "macos") {
+            for inside in self.db.never_sent_inside(file_id)? {
+                self.queue_finder_delete_guarded(&inside, None, guard, true)?;
+            }
         }
         // A Mac: it is in the Trash already (the system asks again when an answer was lost, or the Trash is emptied). The
         // first delete stays the only one: it alone knows what was in the Trash in a folder before it.

@@ -318,8 +318,9 @@ pub(super) fn rehome_kept_row_conn<C: std::ops::Deref<Target = Connection>>(conn
 }
 
 /// 0.9.5: the writes of `file_id` that stopped because its folder was in the Trash are due: that folder is gone for good, and
-/// nothing would make them due again. The row leaves the Trash with them, unless it has a delete of its own in the queue,
-/// which is sent after them. Not a file that was in the Trash on its own before its folder was: that one stays deleted.
+/// nothing would make them due again. The row leaves the Trash with any write that is still to be sent, as the account makes
+/// the file again from it, unless it has a delete of its own in the queue, which is sent after that. A file that was in
+/// the Trash on its own before its folder was stays deleted: its writes count as given up, for the person to try again.
 fn send_rehomed_writes_conn<C: std::ops::Deref<Target = Connection>>(conn: &C, file_id: &str) -> Result<()> {
     let (own_trash, trashed_before): (bool, bool) = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'),
@@ -330,17 +331,27 @@ fn send_rehomed_writes_conn<C: std::ops::Deref<Target = Connection>>(conn: &C, f
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if trashed_before && !own_trash {
+        conn.execute(
+            "UPDATE operation_queue SET last_error = 'its folder was deleted for good', updated_at = ?2
+              WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+                AND last_error = ?3 AND claim_id IS NULL",
+            params![file_id, now_secs(), STOPPED_PARENT_TRASHED],
+        )?;
         return Ok(());
     }
-    let due = conn.execute(
+    conn.execute(
         "UPDATE operation_queue SET attempts = 0, last_error = NULL, next_retry_at = ?2, updated_at = ?2
           WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
             AND last_error = ?3 AND claim_id IS NULL AND paused_reason IS NULL AND last_error_class IS NULL",
         params![file_id, now_secs(), STOPPED_PARENT_TRASHED],
     )?;
-    if due > 0 && !own_trash {
+    if !own_trash {
         conn.execute(
-            "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status IN ('trashing', 'error', 'cloud_only')",
+            "UPDATE files SET status = 'uploading'
+              WHERE file_id = ?1 AND status IN ('trashing', 'error', 'cloud_only')
+                AND EXISTS (SELECT 1 FROM operation_queue
+                             WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+                               AND attempts < max_attempts AND paused_reason IS NULL)",
             params![file_id],
         )?;
     }
