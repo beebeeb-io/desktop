@@ -599,11 +599,7 @@ fn notifications_are_set_for_the_session_of_the_press_and_said_only_once_answere
     assert_eq!(set.engine.notified.lock().unwrap().clone(), [(session(1), true)]);
     assert_eq!(
         set.source.take_outcomes(),
-        [Outcome {
-            switch: Switch::Notifications,
-            done: true,
-            now: Some(true)
-        }]
+        [Outcome::switched(Switch::Notifications, true, Some(true))]
     );
     assert!(set.source.take_outcomes().is_empty(), "said once");
     set.source.set_notifications(false);
@@ -618,11 +614,7 @@ fn notifications_are_set_for_the_session_of_the_press_and_said_only_once_answere
         settle(&mut set, wakes + 1);
         assert_eq!(
             set.source.take_outcomes(),
-            [Outcome {
-                switch: Switch::Notifications,
-                done: false,
-                now: None
-            }],
+            [Outcome::switched(Switch::Notifications, false, None)],
             "{refusal:?}"
         );
     }
@@ -637,11 +629,7 @@ fn open_at_login_is_the_platforms_entry_and_the_answer_is_what_the_entry_is() {
     assert_eq!(set.platform.autostart_writes(), [true]);
     assert_eq!(
         set.source.take_outcomes(),
-        [Outcome {
-            switch: Switch::OpenAtLogin,
-            done: true,
-            now: Some(true)
-        }]
+        [Outcome::switched(Switch::OpenAtLogin, true, Some(true))]
     );
     set.source.set_open_at_login(false);
     settle(&mut set, 2);
@@ -652,7 +640,7 @@ fn open_at_login_is_the_platforms_entry_and_the_answer_is_what_the_entry_is() {
     let mut set = set_on(fake(), FakePlatform::unbuilt());
     set.source.set_open_at_login(true);
     settle(&mut set, 1);
-    let outcome = set.source.take_outcomes()[0];
+    let outcome = set.source.take_outcomes().swap_remove(0);
     assert!(!outcome.done);
     assert_ne!(outcome.now, Some(true));
 }
@@ -706,11 +694,7 @@ fn a_worker_that_panics_still_answers() {
     settle(&mut set, 1);
     assert_eq!(
         set.source.take_outcomes(),
-        [Outcome {
-            switch: Switch::Notifications,
-            done: false,
-            now: None
-        }]
+        [Outcome::switched(Switch::Notifications, false, None)]
     );
     set.engine.panics.store(true, Ordering::SeqCst);
     set.source.finish();

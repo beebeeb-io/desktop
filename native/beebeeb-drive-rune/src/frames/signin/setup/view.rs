@@ -882,6 +882,15 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+/// How many folders are backing up now ("3 folders on", "1 folder on").
+fn folders_on(n: usize) -> String {
+    if n == 1 {
+        "1 folder on".to_string()
+    } else {
+        format!("{n} folders on")
+    }
+}
+
 fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let r = &ui.results;
     let explorer = match &ui.explorer {
@@ -893,6 +902,8 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let backup = match ui.answered(Switch::Backup) {
         Some(Answered::Waiting) => "Saving\u{2026}".to_string(),
         Some(Answered::Unknown | Answered::NotChanged) => "Not changed".to_string(),
+        // Folders were switched on: say how many are on now ("3 folders on").
+        Some(Answered::On) => folders_on(r.backup.len()),
         _ if r.backup.is_empty() => "Off".to_string(),
         _ => r.backup.join(", "),
     };
@@ -902,7 +913,7 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         Some(Answered::NotAsked) => "Not set here",
         Some(Answered::Waiting) => "Saving\u{2026}",
         Some(Answered::Unknown) => "Not changed",
-        Some(Answered::NotChanged) | None => on_off(on),
+        Some(Answered::NotChanged) | Some(Answered::On) | None => on_off(on),
     };
     // The passkey's answer may still be out (step 1 was left while Windows' dialog or Beebeeb was answering): no value
     // is claimed before it.
@@ -921,7 +932,7 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 Some(Answered::NotAsked) => "Not set here".into(),
                 Some(Answered::Waiting) => "Saving\u{2026}".into(),
                 Some(Answered::Unknown | Answered::NotChanged) => "Not changed".into(),
-                None => ui.preview_name(),
+                Some(Answered::On) | None => ui.preview_name(),
             },
             Setting::Previews,
         ),
@@ -1014,6 +1025,17 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 format!(
                     "Couldn't change {}. You can set it in Settings.",
                     not_changed.join(" and ")
+                ),
+            )
+        }))
+        .children((!ui.backup_waiting.is_empty()).then(|| {
+            let names = ui.backup_waiting.join(" and ");
+            let verb = if ui.backup_waiting.len() == 1 { "needs" } else { "need" };
+            note(
+                "backup-waiting",
+                k,
+                format!(
+                    "{names} {verb} a choice of which folder to back up. You can set it in Settings."
                 ),
             )
         }))

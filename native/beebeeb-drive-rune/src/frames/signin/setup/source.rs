@@ -128,13 +128,24 @@ pub enum PasskeyAnswer {
 }
 
 /// How a change asked through the source ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub switch: Switch,
     /// The change was made.
     pub done: bool,
     /// What the switch is now, when that is known (after a change that failed it may not be).
     pub now: Option<bool>,
+    /// Step 3: the names of the folders that really started (switched on and backing up).
+    pub started: Vec<String>,
+    /// Step 3: the folders that were switched on but moved, and which folder to back up is not chosen yet.
+    pub waiting: Vec<String>,
+}
+
+impl Outcome {
+    /// An answer for a switch other than step 3's folders, which has no folders to report.
+    pub const fn switched(switch: Switch, done: bool, now: Option<bool>) -> Self {
+        Self { switch, done, now, started: Vec::new(), waiting: Vec::new() }
+    }
 }
 
 /// One folder the Windows app can back up (DW-0203), in the app's own order.

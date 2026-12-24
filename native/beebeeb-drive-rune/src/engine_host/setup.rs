@@ -1043,19 +1043,12 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
 
     /// Step 6, for the session of the press. The answer says what is set: on a failure, not known.
     fn set_notifications(&mut self, on: bool) {
-        let not_done = Outcome {
-            switch: Switch::Notifications,
-            done: false,
-            now: None,
-        };
+        let not_done = Outcome::switched(Switch::Notifications, false, None);
+        let fallback = not_done.clone();
         self.ask(
             "first-run-notifications",
             move |engine, session| match engine.set_notifications_for(session, on) {
-                Ok(()) => Answer::Switched(Outcome {
-                    done: true,
-                    now: Some(on),
-                    ..not_done
-                }),
+                Ok(()) => Answer::Switched(Outcome::switched(Switch::Notifications, true, Some(on))),
                 Err(refused) => {
                     log(format!(
                         "first run: notifications were not changed ({})",
@@ -1064,18 +1057,14 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                     Answer::Switched(not_done)
                 }
             },
-            Some(Answer::Switched(not_done)),
+            Some(Answer::Switched(fallback)),
         );
     }
 
     /// Step 7: the platform's start-at-login entry; the answer is what the entry is after the change.
     fn set_open_at_login(&mut self, on: bool) {
         let platform = self.hooks.platform.clone();
-        let not_done = Outcome {
-            switch: Switch::OpenAtLogin,
-            done: false,
-            now: None,
-        };
+        let not_done = Outcome::switched(Switch::OpenAtLogin, false, None);
         self.ask(
             "first-run-login",
             move |_, _| {
@@ -1083,11 +1072,11 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                 if !done {
                     log("first run: open at login was not changed");
                 }
-                Answer::Switched(Outcome {
-                    switch: Switch::OpenAtLogin,
+                Answer::Switched(Outcome::switched(
+                    Switch::OpenAtLogin,
                     done,
-                    now: platform.autostart_enabled().ok(),
-                })
+                    platform.autostart_enabled().ok(),
+                ))
             },
             Some(Answer::Switched(not_done)),
         );
@@ -1201,7 +1190,7 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
     /// first run's session. The answer says whether every one was; a folder that did not switch is said in "You're
     /// set up" ("Couldn't change backup"), never drawn as on.
     fn start_backup(&mut self, folders: &[String]) {
-        let keys: Vec<(String, Option<KnownFolderSource>)> = self
+        let keys: Vec<(String, String, Option<KnownFolderSource>)> = self
             .backups
             .iter()
             .filter(|choice| folders.contains(&choice.name))
@@ -1209,31 +1198,40 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                 // An answer that stands already is not given again: that would start its backup over.
                 let stands = choice.moved.as_ref().and_then(|moved| moved.answer);
                 let answer = self.moved_answers.get(&choice.key).copied().filter(|answer| Some(*answer) != stands);
-                (choice.key.clone(), answer)
+                (choice.key.clone(), choice.name.clone(), answer)
             })
             .collect();
-        let not_done = Outcome {
-            switch: Switch::Backup,
-            done: false,
-            now: None,
-        };
+        let not_done = Outcome::switched(Switch::Backup, false, None);
         self.ask(
             "first-run-backup",
             move |engine, session| {
                 // The answer first: a moved folder is switched on only once it is known which one to back up.
-                let start = |(key, answer): &(String, Option<KnownFolderSource>)| {
-                    answer.is_none_or(|choice| engine.choose_backup_source(session, key, choice))
-                        && engine.switch_backup_on(key)
-                        // OneDrive moved it a moment ago: it is on and not backed up, so it is not said to be.
-                        && !engine.backup_waits_for_an_answer(key)
-                };
                 // Every folder is tried: one that fails does not keep the others off.
-                let started = keys.iter().filter(|folder| start(folder)).count();
-                let all = !keys.is_empty() && started == keys.len();
+                let mut started = Vec::new();
+                let mut waiting = Vec::new();
+                for (key, name, answer) in &keys {
+                    let answered = answer.is_none_or(|choice| engine.choose_backup_source(session, key, choice));
+                    if !answered || !engine.switch_backup_on(key) {
+                        continue;
+                    }
+                    // OneDrive moved it a moment ago: it is on and not backed up, so it is not said to be.
+                    if engine.backup_waits_for_an_answer(key) {
+                        waiting.push(name.clone());
+                    } else {
+                        started.push(name.clone());
+                    }
+                }
+                let all = !keys.is_empty() && started.len() == keys.len() && waiting.is_empty();
                 if !all {
                     log("first run: a backup folder was not switched on");
                 }
-                Answer::Switched(Outcome { done: all, ..not_done })
+                Answer::Switched(Outcome {
+                    switch: Switch::Backup,
+                    done: all,
+                    now: None,
+                    started,
+                    waiting,
+                })
             },
             Some(Answer::Switched(not_done)),
         );

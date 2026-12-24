@@ -173,6 +173,8 @@ pub enum Answered {
     Waiting,
     /// The change did not happen, and what the switch is now is known (`results` holds it).
     NotChanged,
+    /// Step 3: folders were switched on (`results.backup` holds the ones that started); the row says how many.
+    On,
     /// The change did not happen, and what the switch is now is not known.
     Unknown,
 }
@@ -243,6 +245,8 @@ pub struct Ui {
     answered: Vec<(Switch, Answered)>,
     /// The switches that were asked of the source at all.
     asked: Vec<Switch>,
+    /// Step 3: folders that were switched on but moved, so which folder to back up is still to be chosen.
+    backup_waiting: Vec<String>,
     /// A size or format was chosen on step 4: the stored one no longer moves it.
     previews_chosen: bool,
     /// The account password step 1 hands to "Add a passkey" (owner ruling: a passkey change proves the password).
@@ -287,6 +291,7 @@ impl Ui {
             unsaved: source.folder_unsaved(),
             answered: Vec::new(),
             asked: Vec::new(),
+            backup_waiting: Vec::new(),
             compare: None,
             explorer: source.explorer(),
             // Step 2 draws the switch where app lock is while the person never chose (on; off on a Mac without Touch
@@ -429,6 +434,11 @@ impl Ui {
     /// The source answered a change: the value it names is the one drawn, never the one that was asked for.
     fn take_in(&mut self, outcome: Outcome) {
         self.answered.retain(|(s, _)| *s != outcome.switch);
+        if outcome.switch == Switch::Backup {
+            // The folders that really started are the ones "You're set up" names; never those that were only asked for.
+            self.results.backup = outcome.started.clone();
+            self.backup_waiting = outcome.waiting.clone();
+        }
         if let Some(now) = outcome.now {
             match outcome.switch {
                 Switch::Notifications => self.results.notifications = now,
@@ -438,6 +448,11 @@ impl Ui {
             }
         }
         match (outcome.done, outcome.now) {
+            // Step 3 began but not every folder started: the row says how many are on now, never "Not changed".
+            // When every folder started, the row names them as before.
+            _ if outcome.switch == Switch::Backup && !outcome.done && !outcome.started.is_empty() => {
+                self.answered.push((outcome.switch, Answered::On));
+            }
             // Made (when what is set could not be read back, the value that was asked for stands).
             (true, _) => {}
             (false, None) => self.answered.push((outcome.switch, Answered::Unknown)),

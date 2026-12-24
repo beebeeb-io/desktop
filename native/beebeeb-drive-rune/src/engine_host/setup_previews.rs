@@ -189,11 +189,8 @@ impl<E: SetupEngine> EngineSetupSource<E> {
             format: wire_of(format),
             px: px_of(size),
         };
-        let not_done = Outcome {
-            switch: Switch::Previews,
-            done: false,
-            now: None,
-        };
+        let not_done = Outcome::switched(Switch::Previews, false, None);
+        let fallback = not_done.clone();
         let engine = self.engine.clone();
         self.ask(
             "first-run-previews",
@@ -209,18 +206,14 @@ impl<E: SetupEngine> EngineSetupSource<E> {
                     if !started {
                         log("first run: the preview run could not start");
                     }
-                    Answer::Switched(Outcome {
-                        done: true,
-                        now: Some(true),
-                        ..not_done
-                    })
+                    Answer::Switched(Outcome::switched(Switch::Previews, true, Some(true)))
                 }
                 Err(why) => {
                     log(format!("first run: previews were not turned on ({})", why.kind()));
                     Answer::Switched(not_done)
                 }
             },
-            Some(Answer::Switched(not_done)),
+            Some(Answer::Switched(fallback)),
         );
     }
 
