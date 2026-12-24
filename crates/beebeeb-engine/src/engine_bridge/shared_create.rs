@@ -66,6 +66,18 @@ pub(crate) fn new_item_waits_on_disk_at(
 }
 
 impl EngineBridge {
+    /// The id of a new item at `parent_id`: a foreign-class id when it is in a folder somebody else shared (its wrap
+    /// under the folder's key derives from it there, and the owner's clients derive nothing of it), an owner-class id
+    /// everywhere else, as before.
+    pub(super) fn new_item_id_in(&self, parent_id: Option<&str>) -> Result<String, EngineError> {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api().master_key());
+        let id = match self.db.place_of_new(parent_id)? {
+            PlaceOfNew::Share(_) => beebeeb_core::item_id::NewItemId::foreign(&master)?,
+            PlaceOfNew::OwnDrive | PlaceOfNew::Unknown => beebeeb_core::item_id::NewItemId::owner(&master)?,
+        };
+        Ok(id.as_str().to_string())
+    }
+
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
     pub(super) fn share_around(&self, parent_id: Option<&str>) -> Result<Option<FileContractState>, EngineError> {
         Ok(match self.db.place_of_new(parent_id)? {

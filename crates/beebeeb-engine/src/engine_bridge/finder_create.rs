@@ -156,11 +156,7 @@ impl EngineBridge {
         // (L13: the class tag is minted with the id, never a bare uuid).
         let file_id = match target.file_id.clone() {
             Some(id) => id,
-            None => beebeeb_core::item_id::NewItemId::owner(&beebeeb_core::kdf::MasterKey::from_bytes(
-                *self.api().master_key(),
-            ))?
-            .as_str()
-            .to_string(),
+            None => self.new_item_id_in(target.parent_id.as_deref())?,
         };
         // Full server-relative key for this item: the FULL nested path when the
         // caller supplied one (`docs/a.txt`), else the leaf filename (top-level /

@@ -218,6 +218,50 @@ impl ApiClient {
         Ok(resp.json().await?)
     }
 
+    /// `POST /api/v1/shares/invites/{id}/folder-keys` — the member's wraps of the keys of new items in a folder
+    /// somebody else shared, as `(file_id, encrypted_file_key)` pairs. At most [`MAX_FOLDER_KEYS_ADDED`] a call.
+    /// Returns how many keys the server wrote; one that already held the same key counts as skipped.
+    ///
+    /// The write declares `"l7"`, the format of a custody folder's wraps. The server accepts it on a legacy folder
+    /// too (those wraps are legacy there), and refuses a legacy write on a custody folder with `409 upgrade_required`.
+    pub async fn add_folder_keys(&self, invite_id: &str, keys: &[(String, String)]) -> Result<usize, FolderKeysError> {
+        if keys.len() > MAX_FOLDER_KEYS_ADDED {
+            return Err(FolderKeysError::Other);
+        }
+        let url = self.folder_keys_url(InviteId::new(invite_id));
+        let body = serde_json::json!({
+            "keys": keys
+                .iter()
+                .map(|(file_id, encrypted_file_key)| serde_json::json!({
+                    "file_id": file_id,
+                    "encrypted_file_key": encrypted_file_key,
+                }))
+                .collect::<Vec<_>>(),
+            "format": "l7",
+        });
+        let response = self
+            .send_paced(&self.client, || self.client.post(&url).json(&body))
+            .await
+            .map_err(|_| FolderKeysError::Other)?;
+        match response.status().as_u16() {
+            200..=299 => {
+                let answer: serde_json::Value = response.json().await.map_err(|_| FolderKeysError::Other)?;
+                Ok(answer["count"].as_u64().unwrap_or(0) as usize)
+            }
+            409 => {
+                let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+                match body["error"].as_str() {
+                    Some("share_busy") => Err(FolderKeysError::Busy),
+                    Some("upgrade_required") => Err(FolderKeysError::UpgradeRequired),
+                    _ => Err(FolderKeysError::Other),
+                }
+            }
+            400 => Err(FolderKeysError::NotInFolder),
+            404 => Err(FolderKeysError::NoInvite),
+            _ => Err(FolderKeysError::Other),
+        }
+    }
+
     pub async fn list_shared_roots(&self) -> anyhow::Result<serde_json::Value> {
         let url = self.shares_incoming_url();
         let resp = self
@@ -227,6 +271,38 @@ impl ApiClient {
         Ok(resp.json().await?)
     }
 }
+
+/// Most keys one `POST /api/v1/shares/invites/{id}/folder-keys` carries (the server's `MAX_FOLDER_KEYS_PER_CALL`).
+pub const MAX_FOLDER_KEYS_ADDED: usize = 1000;
+
+/// Why [`ApiClient::add_folder_keys`] did not write the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKeysError {
+    /// `409 share_busy`: another sharing change of the folder runs. Asking again helps.
+    Busy,
+    /// `409 upgrade_required`: the folder's owner must upgrade it before its keys can be shared here.
+    UpgradeRequired,
+    /// `400`: not a folder share, an invalid entry, or an item that does not lie in the folder.
+    NotInFolder,
+    /// `404`: no such invite this account is part of.
+    NoInvite,
+    /// Anything else: the request failed, or the server answered with another refusal.
+    Other,
+}
+
+impl std::fmt::Display for FolderKeysError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "another sharing change of this folder runs",
+            Self::UpgradeRequired => "the owner must upgrade this folder before its keys can be shared here",
+            Self::NotInFolder => "an item is not in this shared folder, or the invite is not a folder share",
+            Self::NoInvite => "this share invite was not found",
+            Self::Other => "the folder keys were not written",
+        })
+    }
+}
+
+impl std::error::Error for FolderKeysError {}
 
 /// How far a wall clock may drift from the monotonic clock over one request before the request counts as having
 /// seen a clock step (NTP slews at most 0.5 ms a second; a step is seconds).
