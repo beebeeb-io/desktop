@@ -731,8 +731,10 @@ impl EngineBridge {
                 self.trash_goes_without_a_key(op, sync_root)?;
                 return Ok(Start::Skip);
             }
+            // The rows are gone: Finder is told with the tick's signal.
             ClaimOutcome::Dropped(released) => {
                 self.unlink_released(&released);
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
                 return Ok(Start::Skip);
             }
             // The hand-over committed (spec §8.4); the successor itself still waits.
@@ -937,7 +939,7 @@ impl EngineBridge {
             Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
                 let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
                     (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
-                } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
+                } else if Self::trash_was_never_sent(&op) {
                     // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
                     let longest = retry_delay_seconds(i64::MAX);
                     (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))

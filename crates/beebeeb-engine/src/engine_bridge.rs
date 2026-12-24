@@ -329,6 +329,7 @@ mod tests {
     mod fixture_lanes;
     mod send_lanes; // Several changes at once, and the rules that hold while they go.
     mod conflicts;
+    mod cancelled_create; // 0.9.5: a new file deleted before the account has it stays deleted.
     mod finder_move;
     mod finder_queue;
     mod heal_2446;

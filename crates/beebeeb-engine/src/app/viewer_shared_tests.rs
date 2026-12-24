@@ -437,10 +437,6 @@ fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
         pc.send();
         assert_eq!(pc.drive.member.find_by_path("new.txt"), Some(new_id), "{uploaded:?}: moved out, it is sent");
         assert_eq!(inits(), 2, "{uploaded:?}");
-        // A Mac's queue keeps its own order: the changes of the deleted folder still stand in the list there.
-        if cfg!(target_os = "macos") {
-            continue;
-        }
         let mut waiting = pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().items;
         waiting.retain(|change| change.group != "not_marked_synced");
         assert!(waiting.is_empty(), "{uploaded:?}: nothing waits");
