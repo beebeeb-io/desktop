@@ -191,6 +191,21 @@ fn settle(source: &mut EngineSharedSource<MemoryCredentials>) -> Vec<Notice> {
     }
 }
 
+/// [`settle`], saying whether any poll on the way asked for a redraw.
+fn settle_changed(source: &mut EngineSharedSource<MemoryCredentials>) -> bool {
+    let began = Instant::now();
+    let mut changed = false;
+    loop {
+        let pumped = source.pump();
+        changed |= pumped.changed;
+        if !pumped.busy && !source.busy() {
+            return changed;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn opened(source: &mut EngineSharedSource<MemoryCredentials>) -> Vec<Notice> {
     source.opened();
     settle(source)
@@ -307,6 +322,29 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
     // Opening again while the lists are fresh reads nothing.
     assert!(opened(&mut source).is_empty());
     assert_eq!(asked(&fake.fake).len(), 4);
+}
+
+/// A redraw of the whole window is dear: lists that say what is shown already ask for none.
+#[test]
+fn lists_that_say_the_same_ask_no_redraw_and_different_ones_do() {
+    let fake = fake("same");
+    let mut source = EngineSharedSource::new(signed_in(&fake));
+    opened(&mut source);
+    let rev = source.rev();
+
+    source.read_at = None;
+    source.opened();
+    assert!(!settle_changed(&mut source), "the same lists and the same marks");
+    assert_eq!(asked(&fake.fake).len(), 8, "they were read");
+    assert_eq!(source.rev(), rev, "the arranged rows are still good");
+
+    // What is held is not what Beebeeb answers.
+    source.held.as_mut().expect("lists are held").people[0].name = "An earlier invented name".into();
+    source.read_at = None;
+    source.opened();
+    assert!(settle_changed(&mut source));
+    assert_ne!(source.rev(), rev);
+    assert_eq!(source.people_shares()[0].name, "Invented trip");
 }
 
 #[test]

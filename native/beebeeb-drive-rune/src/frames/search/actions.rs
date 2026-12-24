@@ -139,6 +139,18 @@ pub fn notice(s: &State) -> Option<&str> {
         .map(|(words, _)| words.as_str())
 }
 
+/// The notice's time is over: it goes. `true`: it was there. Until then a poll is asked for when it is: the wake of
+/// [`say`] counts from the start of its frame, so it can come a moment too early.
+pub(super) fn end_notice(ui: &mut super::SearchUi, tx: &mut Tx) -> bool {
+    let Some(left) = ui.notice.as_ref().map(|(_, at)| NOTICE_FOR.saturating_sub(at.elapsed())) else { return false };
+    if left.is_zero() {
+        ui.notice = None;
+        return true;
+    }
+    tx.wake_after(left);
+    false
+}
+
 fn share(s: &mut State, tx: &mut Tx, id: &str) -> bool {
     let Some(item) = item_of(s, id) else { return false };
     s.frames.find.menu = None;

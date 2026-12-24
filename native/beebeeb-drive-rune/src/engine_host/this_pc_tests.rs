@@ -247,6 +247,20 @@ fn settle<E: ThisPcEngine>(source: &mut EngineThisPcSource<E>) {
     }
 }
 
+/// [`settle`], saying whether any pump on the way asked for a redraw.
+fn settle_changed<E: ThisPcEngine>(source: &mut EngineThisPcSource<E>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut changed = false;
+    loop {
+        changed |= source.pump().changed;
+        if source.idle() {
+            return source.pump().changed || changed;
+        }
+        assert!(Instant::now() < deadline, "the worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn names(changes: &[Change]) -> Vec<&str> {
     changes.iter().map(|c| c.name.as_str()).collect()
 }
@@ -1041,6 +1055,69 @@ fn remove_is_refused_by_the_engine_when_the_session_moves_after_the_check() {
     );
     assert!(fake.kept_calls.lock().unwrap().is_empty(), "and changed nothing");
     assert_eq!(inbox.try_recv().unwrap().refused, Some(NOT_REMOVED));
+}
+
+/// A read that finds what is held asks for no redraw; one that finds something new does.
+#[test]
+fn only_a_read_that_differs_asks_for_a_redraw() {
+    let fake = busy_pc();
+    let mut source = EngineThisPcSource::new(fake.clone());
+    assert!(settle_changed(&mut source), "the first answer is drawn");
+    source.ask_read();
+    assert!(!settle_changed(&mut source), "the same lists: nothing to draw");
+    gave_up(&fake.db(), "op-2", "f-report", now() - 10);
+    source.ask_read();
+    assert!(settle_changed(&mut source), "a new problem is drawn");
+    assert_eq!(source.problems().len(), 2);
+}
+
+/// A failed read is drawn when it is news, not each time it fails the same way; with nothing held, the answer that
+/// ends "Reading" is drawn, also when it says what the one before it said.
+#[test]
+fn a_read_that_fails_the_same_way_again_asks_for_no_redraw() {
+    let fake = busy_pc();
+    let mut source = EngineThisPcSource::new(fake.clone());
+    settle(&mut source);
+    fake.broken.store(true, Ordering::SeqCst);
+    source.ask_read();
+    settle(&mut source);
+    source.ask_read();
+    assert!(!settle_changed(&mut source), "the lists stay, the failure is known");
+
+    source.held = None;
+    source.ask_read();
+    assert_eq!(source.standing(), Standing::Reading);
+    assert!(settle_changed(&mut source), "Reading gives way to the failure");
+    assert_eq!(source.standing(), Standing::Unreadable);
+}
+
+/// With no This PC section on screen, a kept item that is not here yet is not read for on a timer.
+#[test]
+fn a_waited_for_copy_is_not_followed_while_no_section_is_open() {
+    let fake = busy_pc();
+    let mut source = EngineThisPcSource::new(fake.clone());
+    settle(&mut source);
+    source.read_at = Some(Instant::now() - WAITING_EVERY - Duration::from_secs(1));
+    let pumped = source.pump();
+    assert!(!source.reading, "no read is asked");
+    assert!(!pumped.busy, "and the window is not kept awake");
+}
+
+/// With a section on screen it is: read when due, and until then the window is told when to look, not kept busy.
+#[test]
+fn a_waited_for_copy_is_followed_while_a_section_is_open() {
+    let fake = busy_pc();
+    let mut source = EngineThisPcSource::new(fake.clone());
+    settle(&mut source);
+    source.on_screen(true);
+    source.read_at = Some(Instant::now() - WAITING_EVERY - Duration::from_secs(1));
+    let pumped = source.pump();
+    assert!(source.reading, "due: a read is asked");
+    assert!(pumped.busy);
+    settle(&mut source);
+    let pumped = source.pump();
+    assert!(!pumped.busy, "nothing is out");
+    assert!(pumped.later.is_some_and(|wait| wait <= WAITING_EVERY), "{:?}", pumped.later);
 }
 
 // Task 2530: a way out of a parked change, through this adapter.

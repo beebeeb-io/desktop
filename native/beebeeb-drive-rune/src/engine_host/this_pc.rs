@@ -33,8 +33,9 @@
 //! account (the engine's account-bound handle, `Engine::local_state`); otherwise the lists are empty.
 //!
 //! When it reads (P2-2): when the gate or the account changes to an open vault, when a section opens and the last
-//! answer is older than [`FRESH_FOR`], and after each change. Never on a timer; never a query per row (the kept items
-//! are one query, `StateDb::kept_rows`).
+//! answer is older than [`FRESH_FOR`], and after each change or finished check. On a timer only while a This PC section
+//! is open and a kept copy is coming down or waited for. Never a query per row (the kept items are one query,
+//! `StateDb::kept_rows`).
 //!
 //! Must not: show a name while the vault is locked, no one is signed in, or the local state is another account's;
 //! log a name, a path or an id; show a value it has not read.
@@ -327,6 +328,8 @@ pub struct EngineThisPcSource<E: ThisPcEngine> {
     reading: bool,
     /// A read that was answered "not now" is asked again at this time (never in the pump that heard it).
     retry_at: Option<Instant>,
+    /// A This PC section is on screen: only then are the rows' copies followed on a timer.
+    shown: bool,
 }
 
 impl<E: ThisPcEngine> EngineThisPcSource<E> {
@@ -346,6 +349,7 @@ impl<E: ThisPcEngine> EngineThisPcSource<E> {
             read_at: None,
             reading: false,
             retry_at: None,
+            shown: false,
         }
     }
 
@@ -953,48 +957,55 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
                 done,
                 read,
             } = answer;
-            if generation == self.generation {
-                // The read of this generation is back, whoever it was for: another may be asked.
-                self.reading = false;
-                pumped.changed = true;
-            }
-            if !counts(generation, self.generation, whose.as_ref(), self.seen.as_ref()) {
+            // One of an earlier generation is nothing of this window's.
+            if generation != self.generation {
                 continue;
             }
-            if let Some(words) = refused {
-                pumped.refusal = Some(words);
-            }
-            if let Some(words) = done {
-                pumped.done = Some(words);
-            }
-            self.read_at = Some(Instant::now());
-            match read {
-                Ok(snapshot) => {
-                    self.held = Some(snapshot);
-                    self.no_read = None;
+            // Drawn again only when what a view reads differs after the answer: a redraw is slow without a graphics
+            // card, and most reads find what is already held.
+            let before = (self.standing(), self.no_read);
+            // The read of this generation is back, whoever it was for: another may be asked.
+            self.reading = false;
+            if counts(generation, self.generation, whose.as_ref(), self.seen.as_ref()) {
+                if let Some(words) = refused {
+                    pumped.refusal = Some(words);
                 }
-                // Another account's local state: nothing of an earlier answer stays either.
-                Err(NoRead::AnotherAccounts) => {
-                    self.held = None;
-                    self.no_read = Some(NoRead::AnotherAccounts);
+                if let Some(words) = done {
+                    pumped.done = Some(words);
                 }
-                // A read that failed keeps what is held of this account (before the first answer: it says so).
-                Err(NoRead::Unreadable) => self.no_read = Some(NoRead::Unreadable),
-                // Nothing was learned: what is held and what is said stay; the next opening asks again.
-                // Asked again shortly: with nothing held, the window would say "reading" until it was reopened.
-                Err(NoRead::NotNow) => {
-                    self.read_at = None;
-                    self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                self.read_at = Some(Instant::now());
+                match read {
+                    Ok(snapshot) => {
+                        pumped.changed |= self.held.as_ref() != Some(&snapshot);
+                        self.held = Some(snapshot);
+                        self.no_read = None;
+                    }
+                    // Another account's local state: nothing of an earlier answer stays either.
+                    Err(NoRead::AnotherAccounts) => {
+                        pumped.changed |= self.held.is_some();
+                        self.held = None;
+                        self.no_read = Some(NoRead::AnotherAccounts);
+                    }
+                    // A read that failed keeps what is held of this account (before the first answer: it says so).
+                    Err(NoRead::Unreadable) => self.no_read = Some(NoRead::Unreadable),
+                    // Nothing was learned: what is held and what is said stay; the next opening asks again.
+                    // Asked again shortly: with nothing held, the window would say "reading" until it was reopened.
+                    Err(NoRead::NotNow) => {
+                        self.read_at = None;
+                        self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                    }
                 }
             }
+            pumped.changed |= before != (self.standing(), self.no_read);
         }
         if self.retry_at.is_some_and(|at| at <= Instant::now()) && !self.reading && self.current() {
             self.retry_at = None;
             self.ask_read();
         }
         // A copy comes down (or a kept item still waits to): read again for its bar and for the moment it lands. The
-        // board is the engine's, so no pulse reaches this window for it. Only while the section is held and open.
-        if !self.reading && self.current() {
+        // board is the engine's, so no pulse reaches this window for it. Only while a This PC section is on screen and
+        // its lists are held.
+        if self.shown && !self.reading && self.current() {
             let every = self.held().and_then(|held| {
                 if !held.downloads.is_empty() {
                     Some(PROGRESS_EVERY)
@@ -1004,11 +1015,18 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
                     None
                 }
             });
-            if every.is_some_and(|every| self.read_at.is_none_or(|at| at.elapsed() >= every)) {
-                self.ask_read();
+            if let Some(every) = every {
+                let wait = self.read_at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
+                if wait.is_zero() {
+                    self.ask_read();
+                } else {
+                    // Nothing is out: the window sleeps until the read is due.
+                    pumped.later = Some(wait);
+                }
             }
-            pumped.busy |= every.is_some();
         }
+        // A read asked just now may already be answered, after the inbox was drained.
+        pumped.busy |= self.reading;
         pumped.busy |= self.retry_at.is_some();
         pumped.busy |= self.pending.load(Ordering::SeqCst) > 0;
         pumped
@@ -1037,6 +1055,10 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
         } else {
             self.read_at = None;
         }
+    }
+
+    fn on_screen(&mut self, shown: bool) {
+        self.shown = shown;
     }
 
     /// A section opened: read again when what is held is older than [`FRESH_FOR`].

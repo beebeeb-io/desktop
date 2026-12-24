@@ -11,7 +11,7 @@
 use rune::Color;
 
 /// A file or folder in a listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriveItem {
     pub id: String,
     pub parent_id: Option<String>,
@@ -50,21 +50,21 @@ pub fn is_kept_mark(mark: Option<&str>) -> bool {
     matches!(mark, Some("available_offline" | "keeping"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SharedBadge {
     pub initials: String,
     pub color: Color,
 }
 
 /// A breadcrumb segment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Crumb {
     pub id: Option<String>,
     pub name: String,
 }
 
 /// A folder listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub folder: Crumb,
     pub path: Vec<Crumb>,

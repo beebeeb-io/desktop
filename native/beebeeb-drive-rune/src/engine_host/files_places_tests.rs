@@ -315,6 +315,31 @@ fn places_of_an_earlier_account_answer_nothing() {
 }
 
 #[test]
+fn an_arrival_is_said_once_and_the_same_answer_again_is_not_one() {
+    let (world, mut source) = first_signed_in("arrived");
+    assert!(!source.arrived(), "nothing was read");
+    // Two reads of one folder; the first is held back and lands after the second with the same answer.
+    let (release, ended) = hold_next_call(&mut source);
+    source.folder_shown(Some(ROOT));
+    let second = watch_next_call(&mut source);
+    source.folder_shown(Some(ROOT));
+    second.recv_timeout(WAIT).expect("the second read ended");
+    source.changes();
+    source.changes();
+    assert!(source.arrived(), "the places came in, and a later poll keeps the word");
+    assert!(!source.arrived(), "handed out once");
+    release.send(()).expect("the first worker waits");
+    ended.recv_timeout(WAIT).expect("the first read ended");
+    source.changes();
+    assert!(!source.arrived(), "the same answer draws nothing new");
+
+    // What is held goes with its session: the marks go too.
+    world.engine.sign_out_keeping_local_data().expect("signed out");
+    source.changes();
+    assert!(source.arrived());
+}
+
+#[test]
 fn an_answer_for_a_folder_no_longer_asked_is_dropped() {
     let (_world, mut source) = first_signed_in("stale-folder");
     let (release, ended) = hold_next_call(&mut source);

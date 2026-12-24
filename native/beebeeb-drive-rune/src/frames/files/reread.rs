@@ -85,17 +85,25 @@ impl State {
     /// A read that failed: a list with rows keeps them when the data could not be read for a moment (the next check
     /// reads again); a folder that is gone, or data that is not this account's, shows what navigation shows, and
     /// nothing of the rows stays.
-    pub(crate) fn take_reread(&mut self, read: Listing, error: Option<SourceError>) -> Option<f32> {
+    ///
+    /// Whether the window shows something else for it, and the scroll that keeps the rows in view in place. A read that
+    /// says what is shown already changes nothing (win/094: each check that found nothing drew the whole window).
+    pub(crate) fn take_reread(&mut self, read: Listing, error: Option<SourceError>) -> (bool, Option<f32>) {
         if let Some(error) = error {
             if error == SourceError::Unreadable && self.list_error.is_none() && !self.listing.items.is_empty() {
-                return None;
+                return (false, None);
             }
-            self.listing = self.unread_listing(read, error);
+            let shown = self.unread_listing(read, error);
+            let same = self.list_error == Some(error)
+                && self.listing == shown
+                && self.selected.is_none()
+                && self.actions.selection.is_empty();
+            self.listing = shown;
             self.list_error = Some(error);
             self.selected = None;
             self.actions.selection.clear();
             self.actions.anchor = None;
-            return None;
+            return (!same, None);
         }
         let id_of = |s: &State, row: usize| s.listing.items.get(row).map(|item| item.id.clone());
         let focus = self.selected.and_then(|row| id_of(self, row));
@@ -156,7 +164,17 @@ impl State {
             rows.extend(kept);
             rows
         };
-        self.listing = Listing { folder, path, items };
+        let merged = Listing { folder, path, items };
+        if self.list_error.is_none() && self.listing == merged {
+            // The same rows in the same places: the selection and the rows in view stand as they are. The cache does not: a
+            // change made in the window (a move, a rename) is in the rows shown and not in it. Only an item still waiting
+            // to be shown (`reveal`) can be found now.
+            self.remember_listing();
+            let waited = self.actions.reveal.is_some();
+            let scroll = self.apply_reveal();
+            return (waited && self.actions.reveal.is_none(), scroll);
+        }
+        self.listing = merged;
         self.list_error = None;
         self.remember_listing();
         // Each id's row, read once: with every row of a large folder chosen, a search per id would stop the window.
@@ -176,11 +194,13 @@ impl State {
         self.actions.anchor = anchor;
         self.actions.selection = selection;
         if let Some(y) = self.apply_reveal() {
-            return Some(y);
+            return (true, Some(y));
         }
-        let (before, now) = held?;
-        let now = now?;
-        (now != before).then(|| (scrolled + (now as f32 - before as f32) * ROW_H).max(0.0))
+        let scroll = held.and_then(|(before, now)| {
+            let now = now?;
+            (now != before).then(|| (scrolled + (now as f32 - before as f32) * ROW_H).max(0.0))
+        });
+        (true, scroll)
     }
 }
 

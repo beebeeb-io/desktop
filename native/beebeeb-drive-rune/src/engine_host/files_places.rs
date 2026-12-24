@@ -117,10 +117,12 @@ impl<C: CredentialStores> Places<C> {
     }
 
     /// Take in what the worker answered. An answer counts only for the session AND the account of its event, and only
-    /// for the folder asked last.
-    pub fn pump(&mut self) {
+    /// for the folder asked last. `true`: what is held is not what it was, so the marks may be drawn differently.
+    pub fn pump(&mut self) -> bool {
         let now = stamp(&self.engine);
+        let had = self.held.is_some();
         self.look(&now);
+        let mut drawn = had && self.held.is_none();
         let here = self.engine.has_session();
         while let Ok(answer) = self.inbox.try_recv() {
             if !(here && answer.pressed == now) {
@@ -129,12 +131,14 @@ impl<C: CredentialStores> Places<C> {
             }
             match answer.places {
                 Ok(places) if self.asked.as_ref() == Some(&places.folder) => {
+                    drawn |= self.held.as_ref() != Some(&places);
                     self.held = Some(places);
                 }
                 // A read that failed holds nothing: `protection` says nothing and the engine refuses a change.
                 _ => {}
             }
         }
+        drawn
     }
 
     /// What is held, only while it is the session's and the account's that are here now.

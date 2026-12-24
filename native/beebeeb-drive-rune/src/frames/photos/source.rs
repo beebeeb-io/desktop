@@ -273,6 +273,9 @@ pub trait PhotosSource {
     fn answers_later(&self) -> bool {
         false
     }
+    /// Whether Photos is on screen, said at every poll before [`Self::pump`]: a source that follows what only its
+    /// view draws does so only then.
+    fn on_screen(&mut self, _shown: bool) {}
     /// What stands in the library's place.
     fn loaded(&self) -> Loaded {
         Loaded::Ready

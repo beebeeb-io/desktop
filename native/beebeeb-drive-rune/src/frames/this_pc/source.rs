@@ -288,6 +288,8 @@ pub struct Pumped {
     pub changed: bool,
     /// An answer is still out: look again soon.
     pub busy: bool,
+    /// Nothing is out, but the source reads again after this long: look again then.
+    pub later: Option<std::time::Duration>,
     /// A change the person asked for was refused: the window says so (a fixed sentence).
     pub refusal: Option<&'static str>,
     /// Task 2530: a way out the person picked was taken: the window says what it did (a fixed sentence).
@@ -301,6 +303,9 @@ pub trait ThisPcSource {
     fn pump(&mut self) -> Pumped {
         Pumped::default()
     }
+    /// Whether one of the two sections is on screen, said at every poll before [`Self::pump`]: a source that follows
+    /// a running copy on a timer does so only then.
+    fn on_screen(&mut self, _shown: bool) {}
     /// One of the two sections opened (`frames::this_pc::poll` saw the route arrive): a source that reads late reads
     /// again when what it holds is old.
     fn opened(&mut self) {}

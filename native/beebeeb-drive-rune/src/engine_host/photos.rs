@@ -98,6 +98,8 @@ struct DayOf {
 /// The library as it was read, grouped once: the accessors only index it.
 struct Library {
     session: SessionGeneration,
+    /// The local date the days' titles were made for.
+    day: NaiveDate,
     /// Newest first.
     photos: Vec<LibraryPhoto>,
     /// The number handed out for each photo, by place.
@@ -739,6 +741,17 @@ struct KeepJob {
     says: Option<Result<(), ()>>,
 }
 
+/// What a draw was last handed of Photo sources' folders and the backup line. `photos_folders.rs` reads both on
+/// workers of its own, which only wake the window: `pump` looks again for a while and says when one moved.
+#[derive(Default)]
+struct Lines {
+    /// When a draw or a read of the library last asked for them.
+    asked_at: Option<Instant>,
+    /// `None`: never drawn in this session.
+    backup: Option<Option<BackupStatus>>,
+    folders: Option<Vec<Folder>>,
+}
+
 /// Photos on the real engine. See the module's doc.
 pub struct EnginePhotos<C: CredentialStores> {
     engine: Arc<Engine<C>>,
@@ -810,6 +823,12 @@ pub struct EnginePhotos<C: CredentialStores> {
     keep_says: Option<Result<(), ()>>,
     /// `photos_folders.rs`: what it keeps between a press and its answer: the held folder list and the calls on their way.
     photos_folders: photos_folders::PhotoFolderCalls,
+    lines: Mutex<Lines>,
+    /// Photos is on screen: only then is a finished read of the library followed by a look at the lines.
+    shown: bool,
+    /// Reads numbered up to this may follow a change of Photo sources' folders: the window is told even when the
+    /// photos are the same.
+    folder_reads: u64,
     /// The counts the last "dates" line said (taken, modified): the line is written again only when they change.
     dates_logged: Option<(usize, usize)>,
     /// The photos whose original this Mac downloaded and made no picture of, in a way that is the same on every ask
@@ -868,6 +887,9 @@ impl<C: CredentialStores> EnginePhotos<C> {
             #[cfg(test)]
             keep_says: None,
             photos_folders: Default::default(),
+            lines: Mutex::new(Lines::default()),
+            shown: false,
+            folder_reads: 0,
             dates_logged: None,
             unshowable: HashSet::new(),
         }
@@ -1096,6 +1118,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
         *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.end_original();
         self.unshowable.clear();
+        *self.lines.get_mut().unwrap_or_else(PoisonError::into_inner) = Lines::default();
         self.original_answers.clear();
         self.offered.clear();
         self.answered.clear();
@@ -1219,7 +1242,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
     }
 
-    /// Takes `photos` in as the library of `session`, and cuts the days once.
+    /// Takes `photos` in as the library of `session`, and cuts the days once. The library that is held already (the
+    /// same photos, session, devices and date) stays as it is and asks for no redraw.
     fn take_in(&mut self, session: SessionGeneration, mut photos: Vec<LibraryPhoto>) {
         photos.sort_by(|a, b| {
             b.date()
@@ -1227,6 +1251,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 .then_with(|| (&a.folders, &a.name).cmp(&(&b.folders, &b.name)))
         });
         self.log_date_sources(&photos);
+        let today = Local::now().date_naive();
+        let known = self.devices.len();
         for photo in &photos {
             if let Some(device) = &photo.device
                 && !self.devices.iter().any(|(name, _)| name == device)
@@ -1234,10 +1260,55 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 self.devices.push((device.clone(), true));
             }
         }
+        if self.devices.len() == known
+            && self.loaded == Loaded::Ready
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|held| held.session == session && held.day == today && held.photos == photos)
+        {
+            return;
+        }
         let ids: Vec<PhotoId> = photos.iter().map(|photo| self.number_of(&photo.id)).collect();
-        self.library = Some(group(session, photos, ids, &self.devices, Local::now().date_naive()));
+        self.library = Some(group(session, photos, ids, &self.devices, today));
         self.loaded = Loaded::Ready;
         self.dirty = true;
+    }
+
+    /// `true`: the folders or the backup line are not what a draw was last handed (never while Photos is not on
+    /// screen: opening it draws, and asks for both). `read_again`: the library was
+    /// just read; when it is the same, no redraw follows that would ask for these lines again. Looks only for
+    /// [`FRESH_FOR`] after they were asked for, so an idle window does not keep reading them.
+    fn lines_moved(&mut self, read_again: bool) -> bool {
+        if !self.shown || !self.engine.has_session() {
+            return false;
+        }
+        let mut lines = std::mem::take(self.lines.get_mut().unwrap_or_else(PoisonError::into_inner));
+        if read_again {
+            lines.asked_at = Some(Instant::now());
+        }
+        let mut moved = false;
+        if lines.asked_at.is_some_and(|at| at.elapsed() < FRESH_FOR) {
+            if let Some(held) = lines.backup.as_mut() {
+                let now = self.photos_folders_backup_status();
+                moved |= *held != now;
+                *held = now;
+            }
+            if let Some(held) = lines.folders.as_mut() {
+                let now = self.photos_folders_folders();
+                moved |= *held != now;
+                *held = now;
+            }
+        }
+        *self.lines.get_mut().unwrap_or_else(PoisonError::into_inner) = lines;
+        moved
+    }
+
+    /// A change of Photo sources' folders was sent when `reads` moved past `before`.
+    fn note_folder_change(&mut self, before: u64) {
+        if self.reads != before {
+            self.folder_reads = self.reads;
+        }
     }
 
     /// The days again, from the library that is here (a device was shown or hidden, a photo left or came back).
@@ -1629,6 +1700,7 @@ fn group(
     let place = ids.iter().enumerate().map(|(place, id)| (*id, place)).collect();
     Library {
         session,
+        day: today,
         photos,
         ids,
         place,
@@ -1704,6 +1776,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let here = self.engine.has_session();
         let mut progress: Option<(u64, u64, u64)> = None;
         let mut preview_arrived = Vec::new();
+        let mut read_again = false;
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::OriginalProgress(number, done, total) => {
@@ -1761,11 +1834,15 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                     if !(here && pressed == now) {
                         continue;
                     }
+                    if number <= self.folder_reads {
+                        self.dirty = true;
+                    }
                     match read {
                         // A read that began before a change was answered does not know of it: read again.
                         Ok(_) if number <= self.stale_up_to => self.again = true,
                         Ok((session, photos)) if session == now.0 => {
                             self.take_read(session, photos);
+                            read_again = true;
                             self.read_at = Some(Instant::now());
                         }
                         Ok(_) => {}
@@ -1823,6 +1900,13 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             self.again = false;
             self.read();
         }
+        if self.lines_moved(read_again) {
+            self.dirty = true;
+        }
+        // A photo's thumbnail comes after its row and is no part of it: the library can be the same and a picture new.
+        if read_again && self.shown && self.thumbs.ask_again() {
+            self.dirty = true;
+        }
         let arrived = self.thumbs.take_arrived();
         Pumped {
             changed: std::mem::take(&mut self.dirty) || arrived,
@@ -1869,7 +1953,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
 
     /// The folders from Files the account added, as the engine last answered (`photos_folders.rs`).
     fn folders(&self) -> Vec<Folder> {
-        self.photos_folders_folders()
+        let folders = self.photos_folders_folders();
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.asked_at = Some(Instant::now());
+        lines.folders = Some(folders.clone());
+        folders
     }
 
     fn folder_refused(&mut self) -> bool {
@@ -1906,18 +1994,28 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     }
 
     fn add_folder(&mut self, folder_id: &str) -> bool {
-        self.photos_folders_add(folder_id)
+        let before = self.reads;
+        let sent = self.photos_folders_add(folder_id);
+        self.note_folder_change(before);
+        sent
     }
 
     fn remove_folder(&mut self, source: SourceRef) {
-        self.photos_folders_remove(source)
+        let before = self.reads;
+        self.photos_folders_remove(source);
+        self.note_folder_change(before);
     }
 
     fn set_shown(&mut self, source: SourceRef, shown: bool) {
         let place = match source {
             SourceRef::Device(place) => place,
             // A folder from Files: asked of the engine (`photos_folders.rs`).
-            SourceRef::Folder(index) => return self.photos_folders_set_shown(index, shown),
+            SourceRef::Folder(index) => {
+                let before = self.reads;
+                self.photos_folders_set_shown(index, shown);
+                self.note_folder_change(before);
+                return;
+            }
         };
         if self.current().is_none() {
             return;
@@ -1947,7 +2045,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
 
     /// The newest backup pass of the other devices (`photos_folders.rs`).
     fn backup_status(&self) -> Option<BackupStatus> {
-        self.photos_folders_backup_status()
+        let status = self.photos_folders_backup_status();
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.asked_at = Some(Instant::now());
+        lines.backup = Some(status.clone());
+        status
     }
 
     fn origin(&self) -> String {

@@ -1301,6 +1301,10 @@ pub struct EngineFilesSource<C: CredentialStores> {
     edits_later: Arc<MacEditsLater>,
     /// The sidebar's figures and each folder's sort.
     facts: files_facts::Facts<C>,
+    /// When the rows' "Just now" ends.
+    just_now: files_facts::JustNow,
+    /// Something the window draws came in since `arrived` was last asked.
+    arrived: bool,
     /// The sidebar's Pinned folders.
     pins: files_pins::Pins<C>,
     /// A file's versions and the restore of one.
@@ -1341,6 +1345,8 @@ impl<C: CredentialStores> EngineFilesSource<C> {
             downloads: files_downloads::DownloadCalls::new(engine.clone()),
             links: files_link::LinkCalls::new(engine.clone()),
             facts: files_facts::Facts::new(engine.clone()),
+            just_now: files_facts::JustNow::default(),
+            arrived: false,
             pins: files_pins::Pins::new(engine.clone()),
             versions: files_versions::VersionCalls::new(engine.clone()),
             conflicts: files_conflicts::ConflictCalls::new(engine.clone()),
@@ -1790,7 +1796,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn changed_label(&self, item: &DriveItem) -> Option<String> {
-        files_facts::changed_label(item, chrono::Utc::now())
+        self.just_now.label(item, chrono::Utc::now())
     }
 
     fn can_add(&self, folder: Option<&str>) -> bool {
@@ -2393,11 +2399,24 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
                 self.uploads.ask();
             }
         }
-        // Where the rows stand in the Backups tree: an arrival redraws by its wake.
-        self.places.pump();
-        // The sidebar's figures are read again after a change (`files_facts`); an arrival redraws by its wake.
-        self.facts.pump(!changes.is_empty());
-        self.pins.pump();
+        // What these take in is drawn only if the poll says so (`arrived`): the wake of an answer draws nothing by
+        // itself. Where the rows stand in the Backups tree, then the sidebar's figures (read again after a change,
+        // `files_facts`) and its pinned folders.
+        self.arrived |= self.places.pump();
+        self.arrived |= self.facts.pump(!changes.is_empty());
+        self.arrived |= self.pins.pump();
+        // Taken in above: the rows' "Two versions", and the version list a dialog waits for.
+        self.arrived |= self.conflicts.arrived();
+        self.arrived |= self.versions.arrived();
+        let (ended, wake) = self.just_now.poll(chrono::Utc::now());
+        self.arrived |= ended;
+        if let Some(after) = wake {
+            self.copies.wake_after(after);
+        }
         changes
+    }
+
+    fn arrived(&mut self) -> bool {
+        std::mem::take(&mut self.arrived)
     }
 }

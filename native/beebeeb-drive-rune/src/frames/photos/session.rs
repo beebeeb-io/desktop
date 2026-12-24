@@ -769,6 +769,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         .cursor
         .and_then(|(day, index)| ui.source.photo(ui.filter, day, index))
         .map(|p| p.id);
+    ui.source.on_screen(open);
     let pumped = ui.source.pump();
     // A folder change the engine refused (it answers after the press): said, not only logged.
     if later && ui.source.folder_refused() {

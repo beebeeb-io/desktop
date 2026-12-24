@@ -1214,3 +1214,34 @@ mod kept_refetch_s6;
 /// Drive-complete win-04: the copy in the sync folder takes a save made in the app.
 #[path = "own_save_native_tests.rs"]
 mod own_save_w04;
+
+/// win/094: the marks the engine (and Explorer's pin) set on a placeholder are records in the change journal, and no
+/// change waiting for the scan: the status stays "Up to date" and an idle window draws nothing for them. The paths are
+/// still named, so a native pin is still read back.
+#[test]
+fn win094_native_our_marks_are_named_but_are_no_change_waiting() {
+    use crate::watcher::{ChangeFeed, Changes, Gathered};
+    let mut qa = QaRoot::new(crate::windows_cf::HYDRATION_POLICY);
+    qa.connect(serve_first_64k);
+    let path = qa.path("marked.bin");
+    std::fs::write(&path, content(1 << 16)).unwrap();
+    placeholders::convert_to_in_sync_placeholder(&path, "qa-marked").unwrap();
+    let mut feed = Gathered::new(crate::watcher::change_feed::open(&qa.root));
+    let _ = feed.take();
+
+    placeholders::mark_not_in_sync_path(&path).unwrap();
+    placeholders::set_pin_state(&path, true, false).unwrap();
+    placeholders::set_pin_state(&path, false, false).unwrap();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated, alive for the call.
+    unsafe { crate::windows_cf::callbacks::mark_in_sync(&wide) };
+    feed.gather();
+    assert!(!feed.named(), "our own marks are no change waiting");
+    let taken = feed.take();
+    println!("win094-native: marks named by the feed: {}", matches!(taken, Changes::Paths(_)));
+    assert!(matches!(taken, Changes::Paths(_)), "the marks are still named for the passes: {taken:?}");
+
+    std::fs::write(&path, content(100)).unwrap();
+    feed.gather();
+    assert!(feed.named(), "a write waits for the scan");
+}

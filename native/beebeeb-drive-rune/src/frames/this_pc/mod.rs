@@ -544,6 +544,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.source.opened();
     }
     ui.was_open = here;
+    ui.source.on_screen(open);
     // The selected kept ITEM and the one a menu is open for, before the lists change under them: a read lands between
     // polls, and an index would then name another item (the menu would act on it).
     let kept_ids: Vec<String> = if ui.selected.is_some() || ui.menu.is_some() {
@@ -586,6 +587,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     if pumped.busy || ui.refusal.is_some() || ui.said.is_some() {
         tx.wake_after(POLL_EVERY);
+    } else if let Some(later) = pumped.later {
+        tx.wake_after(later.max(POLL_EVERY));
     }
     changed
 }

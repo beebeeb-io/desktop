@@ -66,6 +66,11 @@ impl CountState {
     pub(super) fn busy(&self) -> bool {
         self.counting.is_some()
     }
+
+    /// The number held and the session and account it was said to, current or not.
+    pub(super) fn held(&self) -> Option<(Stamp, usize)> {
+        self.badge.as_ref().map(|badge| (badge.stamp.clone(), badge.items))
+    }
 }
 
 impl<C: CredentialStores> EngineTrashSource<C> {
