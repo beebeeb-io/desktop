@@ -1108,6 +1108,7 @@ pub(super) async fn apply_ops_page(
 ) -> anyhow::Result<Vec<String>> {
     let mut applied_item_ids: Vec<String> = Vec::new();
     let mut left_out: HashSet<String> = HashSet::new();
+    let mut move_left_out = false;
     let mut max_seq = cursor;
     for original in ops {
         if bridge.applied_ahead.holds(original.seq_id) {
@@ -1125,14 +1126,33 @@ pub(super) async fn apply_ops_page(
             break;
         }
         let item = original.payload["id"].as_str().unwrap_or_default().to_string();
-        if beside && (left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+        // The trash of a folder takes along what is in it, and a move that was left out may be one into it: it waits too.
+        let after_a_move = beside
+            && move_left_out
+            && matches!(original.op_type.as_str(), "file_trash" | "file_delete")
+            && bridge.db().get_file(&item)?.is_some_and(|row| row.is_dir());
+        if beside && (after_a_move || left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+            move_left_out |= bridge.moves_its_item(original)?;
             left_out.insert(item);
             continue;
         }
-        let prepared = prepare_owned_sync_op(bridge, original).await?;
+        let prepared = match prepare_owned_sync_op(bridge, original).await {
+            Ok(prepared) => prepared,
+            // What was applied before it is told now: the next pull beside finds those items as they are and names none.
+            Err(error) if beside && !applied_item_ids.is_empty() => {
+                tracing::warn!(
+                    reason = error_category(&error),
+                    seq_id = original.seq_id,
+                    "a change could not be read; the next pull beside the step retries it"
+                );
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
         bridge.owner_key_scope().check()?;
         // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
         if beside && bridge.waits_for_the_queue(original)? {
+            move_left_out |= bridge.moves_its_item(original)?;
             left_out.insert(item);
             continue;
         }
