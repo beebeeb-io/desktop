@@ -662,6 +662,9 @@ mod search_push;
 mod search_recent;
 mod share_marks;
 pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
+// The items whose key a shared folder is still owed, and the ones answered "Not now" to (W16).
+mod share_keys;
+pub use share_keys::OwedShareKey;
 // Task 2523: copies on this PC whose agreed content is behind the current version.
 mod stale_copies;
 pub use stale_copies::StaleCopy;
