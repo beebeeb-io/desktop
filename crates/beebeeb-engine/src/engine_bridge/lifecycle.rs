@@ -729,6 +729,22 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // A folder an older version queued in somebody else's folder under an own-class id: held, not sent,
+                // until it is in an own folder again or a later version sends it under a foreign-class id.
+                Err(error) if !completed && engine_cause::<super::shared_create::OldFolderInShare>(&error).is_some() => {
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        0,
+                        now.saturating_add(super::shared_create::NEW_IN_SHARE_WAIT_SECS),
+                        None,
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
                     if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
                         log_queue_state_moved(&op.op_id, "protected");
@@ -1163,12 +1179,14 @@ impl EngineBridge {
                 let name = metadata["name_encrypted"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("create folder operation missing encrypted name"))?;
-                if self.folder_create_landed(op).await? {
-                    return Ok(OpDone::Remove { release: None });
+                if !self.folder_create_landed(op).await? {
+                    self.api
+                        .create_folder(name, op.parent_id.as_deref(), op.file_id.as_deref())
+                        .await?;
                 }
-                self.api
-                    .create_folder(name, op.parent_id.as_deref(), op.file_id.as_deref())
-                    .await?;
+                // A new folder in somebody else's folder: its key goes into the share after the folder exists and
+                // before the op leaves the queue (repeated after a restart: the write is idempotent).
+                self.write_new_folder_key(op).await?;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::MoveFile | OperationKind::RenameFile => {

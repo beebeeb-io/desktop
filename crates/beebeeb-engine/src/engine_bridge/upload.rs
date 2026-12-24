@@ -31,14 +31,15 @@ impl EngineBridge {
             return self.replan_request_edit_as_new_item(local_file_id, op, sync_root).await;
         }
         // An item from a share: its key first, so a change that cannot be sealed yet leaves its row as it is.
-        let is_create = operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata));
+        let metadata = operation_metadata(op)?;
+        let is_create = is_create_file_operation(&metadata);
         let shared = if is_create {
-            // Nothing of a new item in somebody else's folder is sent: it waits with its bytes, listed as not sent. One
-            // the server has completely is only written down here.
+            // A new item in somebody else's folder is sent under a foreign-class id with this member's key, and its key is
+            // written into the share right before it is complete. A move of its row since it was queued is followed first.
             if self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none()) {
                 self.wait_for_new_in_share(op)?;
             }
-            None
+            self.create_in_share_material(op, &metadata, local_file_id).await?
         } else {
             self.shared_material_of(op, local_file_id).await?
         };
@@ -222,7 +223,13 @@ impl EngineBridge {
         // A fresh replacement's record and sealed name, as the server holds them (set at its init, below).
         let mut served: Option<(crate::content_record::ContentRecord, Option<String>)> = None;
         if let Some(previous) = self.db.get_upload_resume(&op.op_id)? {
-            if previous.is_create && !previous.self_minted {
+            // A new item in somebody else's folder is sent under the foreign-class id of its share material (a session
+            // opened under another id, e.g. an owner-class one an older version proposed, is not continued).
+            let other_new_item_id = previous.is_create
+                && shared
+                    .and_then(|item| item.new_item.as_ref().map(|new_item| new_item.id != previous.server_file_id))
+                    .unwrap_or(false);
+            if previous.is_create && (!previous.self_minted || other_new_item_id) {
                 // SF-0001 (L13): an older version let the server mint a create's id.
                 // Such a session can never be ours again, whatever its payload: it
                 // is abandoned and this attempt starts a fresh, self-minted upload.
@@ -285,23 +292,26 @@ impl EngineBridge {
                     InitKind::Replace
                 };
                 guard_init_base(op.base_version, init_kind)?;
-                // SF-0001 (L13): this device chooses the item id. A create proposes
-                // its own id when that id is canonical; otherwise (a local-only id)
-                // it mints a fresh one for this init. A replace keeps the row's id.
-                let proposed_id = if is_create && !is_canonical_item_id(local_file_id.as_str()) {
-                    uuid::Uuid::new_v4().to_string()
-                } else {
-                    local_file_id.as_str().to_string()
+                // SF-0001 (L13): this device chooses the item id. A new item in somebody else's folder proposes the
+                // foreign-class id of its share material; otherwise a create proposes its own id when that id is
+                // canonical and mints a fresh one for a local-only id. A replace keeps the row's id.
+                let proposed_id = match shared.and_then(|item| item.new_item.as_ref()) {
+                    Some(new_item) => new_item.id.clone(),
+                    None if is_create && !is_canonical_item_id(local_file_id.as_str()) => uuid::Uuid::new_v4().to_string(),
+                    None => local_file_id.as_str().to_string(),
                 };
                 // The name init carries. A create's is the row's name until `complete` publishes the
                 // one with the version commitment: sealed for the id this init proposes (the queued
                 // name was sealed for the local id). A replacement's is not stored by the server,
                 // which keeps the file's name until `complete`; it wants the file's CURRENT sealed
                 // name as the version metadata instead, when that version is protected.
-                let init_name = if is_create && proposed_id != local_file_id.as_str() {
-                    owned_metadata_for_name(
-                        &self.db,
-                        self.api.master_key(),
+                let init_name = if let Some(item) = shared.filter(|item| item.new_item.is_some()) {
+                    item.name.clone()
+                } else if is_create
+                    && (proposed_id != local_file_id.as_str()
+                        || matches!(beebeeb_core::item_id::item_class(&proposed_id), Ok(beebeeb_core::item_id::ItemClass::Foreign)))
+                {
+                    self.new_item_init_name(
                         &proposed_id,
                         metadata_display_name(&metadata, op).as_deref().unwrap_or(&proposed_id),
                         content_type.as_deref(),
@@ -988,6 +998,15 @@ impl EngineBridge {
             completion_name
         };
 
+        // A new item in somebody else's folder: its key goes into the share right before `complete` (the row exists
+        // since init; the write is idempotent, so a repeated attempt writes it again). No operation is done without it.
+        if let Some((item, new_item)) = shared.and_then(|item| {
+            item.new_item
+                .as_ref()
+                .map(|new_item| (item, new_item))
+        }) {
+            self.write_item_key_in_share(&new_item.share_id, &new_item.id, new_item.kind, &item.key).await?;
+        }
         let completed = self
             .api
             .complete_upload_session_for(&session.upload_session_id, completion_name.as_deref(), whose)
@@ -1236,18 +1255,24 @@ impl EngineBridge {
 
     async fn abandon_upload_session(&self, session: &UploadResume) -> Result<(), EngineError> {
         if session.is_create {
-            match self.api.abandon_upload(&session.server_file_id).await {
-                Ok(()) => tracing::info!(
-                    op_id = %session.op_id,
-                    file_id = %session.server_file_id,
-                    "upload: abandoned the in-progress server row of an abandoned create"
-                ),
-                Err(e) => tracing::warn!(
-                    op_id = %session.op_id,
-                    file_id = %session.server_file_id,
-                    error = %e,
-                    "upload: could not abandon the in-progress server row; the server's stale-upload sweep reaps it"
-                ),
+            if matches!(beebeeb_core::item_id::item_class(&session.server_file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign)) {
+                // Only the owner may abandon a create in somebody else's folder: the heartbeat without the capability
+                // is how this member gives it up. Its answer decides nothing here.
+                let _ = self.api.upload_session_is_live(&session.upload_session_id).await;
+            } else {
+                match self.api.abandon_upload(&session.server_file_id).await {
+                    Ok(()) => tracing::info!(
+                        op_id = %session.op_id,
+                        file_id = %session.server_file_id,
+                        "upload: abandoned the in-progress server row of an abandoned create"
+                    ),
+                    Err(e) => tracing::warn!(
+                        op_id = %session.op_id,
+                        file_id = %session.server_file_id,
+                        error = %e,
+                        "upload: could not abandon the in-progress server row; the server's stale-upload sweep reaps it"
+                    ),
+                }
             }
         }
         self.db.clear_upload_resume(&session.op_id)?;

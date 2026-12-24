@@ -505,8 +505,29 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
     Ok(())
 }
 
+/// The marker in `sync_state` that the once-at-first-start pass for new items in somebody else's folder ran.
+const NEW_IN_SHARE_SENDING_KEY: &str = "new_in_share_sending";
+
 /// The places a file left go with its row, and so do the moves its trash ended and what is known of its content.
+/// Once at the first start of a version that sends new items into somebody else's folder: what 0.9.4 held with
+/// `last_error` item_key_not_here is due again now, instead of resting its day.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
+    let first_start = conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+        params![NEW_IN_SHARE_SENDING_KEY],
+    )?;
+    if first_start > 0 {
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue
+                    SET attempts = 0, next_retry_at = 0, updated_at = ?1
+                  WHERE last_error = '{WAITS_FOR_ITEM_KEY}'
+                    AND kind IN ('upload_version', 'upload_file', 'create_folder')
+                    AND origin != 'backup'"
+            ),
+            params![now_secs()],
+        )?;
+    }
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
          BEGIN

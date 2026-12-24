@@ -15,6 +15,7 @@
 use super::*;
 use crate::api_client::SealedFor;
 use crate::content_record::ContentRecord;
+use crate::state_db::PlaceOfNew;
 use beebeeb_core::chunk_stream::{ChunkEncryptor, ExpectedChunkFormat};
 use beebeeb_core::kdf::FileKey;
 
@@ -291,6 +292,22 @@ pub(super) fn item_key_not_here() -> EngineError {
     anyhow::Error::new(ItemKeyNotHere).into()
 }
 
+/// The key and record a new item of `id` takes: an owned key record when one is here, this member's derived key for a
+/// foreign-class id (a new item in somebody else's folder, or one moved into an own folder since), else the own item's.
+pub(super) fn new_item_material_any(
+    db: &crate::state_db::StateDb,
+    master: &[u8; 32],
+    id: &str,
+) -> Result<(FileKey, ContentRecord), EngineError> {
+    if matches!(beebeeb_core::item_id::item_class(id), Ok(beebeeb_core::item_id::ItemClass::Foreign)) {
+        if db.get_owned_key_record(id)?.is_some() {
+            return owned_key_and_record(db, master, id);
+        }
+        return Ok((file_key_for(master, id), ContentRecord::UNRECORDED));
+    }
+    new_item_material(db, master, id)
+}
+
 /// What a change of an item from a share is sealed with: the item's key from the share, and the record and sealed name
 /// of its current version. The name opens under the key. Its owner has that key, so a call that sends what this sealed
 /// says so ([`sealed_for`]).
@@ -300,6 +317,17 @@ pub(super) struct SharedMaterial {
     pub(super) name: String,
     /// The folder the server has the item in. `None`: it says none.
     pub(super) parent_id: Option<String>,
+    /// Set for a new item: the foreign-class id it is sent under, and the share its key goes into.
+    pub(super) new_item: Option<NewItemInShare>,
+}
+
+/// A new item this member sends into somebody else's folder: its id, and the share invite whose folder keys take its
+/// key right before `complete` (a folder: after it exists).
+pub(super) struct NewItemInShare {
+    pub(super) id: String,
+    pub(super) share_id: String,
+    /// 1 file, 2 folder (the wrap's kind).
+    pub(super) kind: u8,
 }
 
 /// What the calls of a change declare: a write into somebody else's item only for one sealed with the key of its share.
@@ -397,7 +425,75 @@ impl EngineBridge {
             record,
             name: name.unwrap_or_else(|| served.to_string()),
             parent_id: row["parent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string),
+            new_item: None,
         })
+    }
+
+    /// The material a new item in somebody else's folder is sent with: a foreign-class id (the one a persisted session
+    /// already opened, the row's own when it is foreign, else a fresh one — an owner-class id an older version queued is
+    /// replaced at init), this member's key derived from it, and the queued display name sealed under that key. `None`:
+    /// the item is not in a share, or its row is in an own folder now.
+    pub(super) async fn create_in_share_material(
+        &self,
+        op: &PendingOperation,
+        metadata: &serde_json::Value,
+        local_file_id: &str,
+    ) -> Result<Option<SharedMaterial>, EngineError> {
+        let row = self.db.get_file(local_file_id)?;
+        let row_parent = row.as_ref().and_then(|row| row.parent_id.clone());
+        let (parent_id, folder) = match self.db.place_of_new(row_parent.as_deref())? {
+            PlaceOfNew::Share(folder) => (row_parent, Some(folder)),
+            _ => match self.db.place_of_new(op.parent_id.as_deref())? {
+                PlaceOfNew::Share(folder) => (op.parent_id.clone(), Some(folder)),
+                PlaceOfNew::Unknown if super::parent_trashed::is_shared(op) => return Err(item_key_not_here()),
+                _ => (None, None),
+            },
+        };
+        let Some(folder) = folder else {
+            return Ok(None);
+        };
+        let contract = self.db.get_file_contract_state(&folder)?.ok_or_else(item_key_not_here)?;
+        let share_id = contract.share_id.as_deref().ok_or_else(item_key_not_here)?;
+        let foreign = |id: &str| {
+            matches!(beebeeb_core::item_id::item_class(id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
+        };
+        let id = match self.db.get_upload_resume(&op.op_id)? {
+            Some(session) if session.is_create && foreign(&session.server_file_id) => session.server_file_id,
+            _ if foreign(local_file_id) => local_file_id.to_string(),
+            _ => beebeeb_core::item_id::NewItemId::foreign(&beebeeb_core::kdf::MasterKey::from_bytes(
+                *self.api.master_key(),
+            ))?
+            .as_str()
+            .to_string(),
+        };
+        let key = file_key_for(self.api.master_key(), &id);
+        let record = ContentRecord::UNRECORDED;
+        let name = metadata_display_name(metadata, op).unwrap_or_else(|| id.clone());
+        let content_type = metadata["content_type"].as_str().map(str::to_string);
+        let sealed = record.seal_name(&key, &name, content_type.as_deref())?;
+        Ok(Some(SharedMaterial {
+            key,
+            record,
+            name: sealed,
+            parent_id,
+            new_item: Some(NewItemInShare {
+                id,
+                share_id: share_id.to_string(),
+                kind: 1,
+            }),
+        }))
+    }
+
+    /// The sealed name a create's init carries under the key of `proposed_id`: the queued display name, sealed under
+    /// the item's key (a foreign-class id has its member-derived key; an owned key record, if any, decides).
+    pub(super) fn new_item_init_name(
+        &self,
+        proposed_id: &str,
+        name: &str,
+        content_type: Option<&str>,
+    ) -> Result<String, EngineError> {
+        let (key, record) = new_item_material_any(&self.db, self.api.master_key(), proposed_id)?;
+        Ok(record.seal_name(&key, name, content_type)?)
     }
 
     /// The key and current record an upload of `id` seals with: the share's for an item from a share, the new item's
@@ -413,7 +509,7 @@ impl EngineBridge {
                 let key = FileKey::from_bytes(*item.key.as_bytes());
                 newest_material(&self.db, id, key, item.record, None).map(|(key, record, _)| (key, record))
             }
-            None if is_create => new_item_material(&self.db, self.api.master_key(), id),
+            None if is_create => new_item_material_any(&self.db, self.api.master_key(), id),
             None => owned_key_and_record(&self.db, self.api.master_key(), id),
         }
     }
