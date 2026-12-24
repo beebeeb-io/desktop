@@ -21,13 +21,17 @@ const KEEP_BOTH_HELD_SQL: &str = "held.reason = 'base_unknown' AND file.status =
 
 /// 0.9.5: a held file (`held`, its row `file`) that is only partly on this PC and that nobody can say was changed: no
 /// byte of it reads as modified (the last word of the fingerprint `partly <size> <written> <modified>`,
-/// `windows_cf::fill_guard`), and nothing is queued or placed for it. It never opens by itself, so the person may ask for
-/// it again ([`StateDb::ask_for_it_again`]). Its row says [`DOWNLOAD_AGAIN`].
+/// `windows_cf::fill_guard`), and nothing is queued or placed for it. The version in Beebeeb opens with the keys here, as
+/// `stale_copies` asks too: otherwise nothing could take the place of these bytes. It never opens by itself, so the
+/// person may ask for it again ([`StateDb::ask_for_it_again`]). Its row says [`DOWNLOAD_AGAIN`].
 const DOWNLOAD_AGAIN_SQL: &str = "(held.reason IN ('partly_on_disk', 'content_unknown') AND held.fingerprint LIKE 'partly % 0'
      AND file.item_kind = 'file' AND file.status IN ('local', 'cloud_only', 'error')
      AND NOT EXISTS (SELECT 1 FROM operation_queue AS q WHERE q.file_id = file.file_id)
      AND NOT EXISTS (SELECT 1 FROM cf_poison AS p WHERE p.file_id = file.file_id)
-     AND NOT EXISTS (SELECT 1 FROM place_writes AS w WHERE w.file_id = file.file_id))";
+     AND NOT EXISTS (SELECT 1 FROM place_writes AS w WHERE w.file_id = file.file_id)
+     AND COALESCE(file.name_unreadable, 0) = 0
+     AND (file.namespace = 'shared_with_me' OR NOT EXISTS (SELECT 1 FROM owned_key_records AS k WHERE k.file_id = file.file_id
+         AND CASE WHEN json_valid(k.record) THEN json_extract(k.record, '$.blocked_fingerprint') END IS NOT NULL)))";
 
 /// The reason such a file is listed with.
 pub const DOWNLOAD_AGAIN: &str = "download_again";

@@ -110,7 +110,7 @@ pub struct EngineSharedSource<C: CredentialStores> {
     unreached: bool,
     /// A read was asked for while one was on its way: start it when that one lands.
     again: bool,
-    /// The section was opened in this session: only then is a finished check followed by a read.
+    /// The section was opened in this session: a finished check is then followed by a read (`wants_the_lists`).
     asked: bool,
     /// The ids (an invitation's, a person's) with a change on its way: one change per id at a time.
     changing: HashSet<String>,
@@ -164,6 +164,8 @@ pub(crate) struct Held {
     pub(crate) link_shares: HashMap<String, Vec<(String, Option<i64>)>>,
     /// The link rows made for a folder itself: ended through their own route, never changed or copied here.
     pub(crate) folder_links: HashSet<String>,
+    /// The link rows that are one link over several files, of which only the first is known here.
+    pub(crate) bundles: HashSet<String>,
     /// The link rows with nothing to copy: made for a folder, over several files, or past their end when read.
     pub(crate) no_copy: HashSet<String>,
     /// A link row's id to the item it is a link to (OwnedLink.item_id).
@@ -175,6 +177,22 @@ pub(crate) struct Held {
     pub(crate) claimed: HashSet<String>,
     /// A request's id to the folder its uploads land in, when it has one (what View files opens).
     pub(crate) request_folders: HashMap<String, String>,
+}
+
+impl Held {
+    /// Whether the item `id` itself is shared with people, or has a link that still opens at `now`. `None`: not known,
+    /// since a link over several files may have it.
+    fn shared_by_itself(&self, id: &str, now: i64) -> Option<bool> {
+        let opens = |row: &str| {
+            self.link_shares.get(row).is_some_and(|links| links.iter().any(|(_, ends)| ends.is_none_or(|at| at > now)))
+        };
+        if self.people.iter().any(|share| share.id == id)
+            || self.link_items.iter().any(|(row, item)| item == id && opens(row))
+        {
+            return Some(true);
+        }
+        (!self.bundles.iter().any(|row| opens(row))).then_some(false)
+    }
 }
 
 enum Answer {
@@ -259,6 +277,30 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.held
             .as_ref()
             .filter(|held| held.session == now && self.engine.has_session())
+    }
+
+    /// The lists, and what was asked about them, go with the session they were read for.
+    fn forget_the_lists(&mut self) {
+        self.rev += 1;
+        self.shared_requests_forget();
+        self.shared_safety_forget();
+        self.engine.forget_shared_folder_names();
+        self.held = None;
+        self.again = false;
+        self.asked = false;
+        self.changing.clear();
+        self.inviting.clear();
+        self.invite_answers.clear();
+        self.unmade = None;
+        self.read_at = None;
+        self.notice = None;
+        self.loaded = Loaded::Loading;
+        self.dirty = true;
+    }
+
+    /// Someone looked at the lists in this session, or they say which of the files in shared folders are the person's alone.
+    fn wants_the_lists(&self) -> bool {
+        self.asked || !self.only_yours.is_empty()
     }
 
     /// What the server can do, as the current session heard it (nothing known: nothing offered).
@@ -511,6 +553,10 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             log(format!("shared: the files only you can open did not load ({kind})"));
                         }
                     }
+                }
+                // Whether one of them is shared by itself is in the lists: one read, unless they are here or on their way.
+                if !self.only_yours.is_empty() && self.current().is_none() && self.reading.is_none() {
+                    self.read();
                 }
             }
             Answer::Shared(root, session, done) => {
@@ -827,6 +873,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         &self.only_yours
     }
 
+    fn shared_by_itself(&self, id: &str) -> Option<bool> {
+        self.current()?.shared_by_itself(id, chrono::Utc::now().timestamp())
+    }
+
     fn only_yours_read(&mut self) -> bool {
         if !self.engine.has_session() {
             return false;
@@ -964,15 +1014,15 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 
     fn unreached(&self) -> bool {
-        (self.unreached && self.asked && self.reading.is_none()) || (self.only_yours_unreached && self.only_yours_reading.is_none())
+        (self.unreached && self.wants_the_lists() && self.reading.is_none()) || (self.only_yours_unreached && self.only_yours_reading.is_none())
     }
 
-    /// A finished check: lists someone looked at in this session are read again; otherwise the next opening reads.
+    /// A finished check: lists that are used in this session are read again; otherwise the next opening reads.
     fn refresh(&mut self) {
         if !self.engine.has_session() {
             return;
         }
-        if self.asked {
+        if self.wants_the_lists() {
             self.read();
         } else {
             self.read_at = None;
@@ -983,7 +1033,12 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         let mut changed = std::mem::take(&mut self.dirty);
         // The session moved on since the lists were read: they go now, on the window's side.
         if self.held.is_some() && self.current().is_none() {
-            self.forget();
+            // Only written again: the question about files only the person can open, and a share on its way, go on.
+            if self.engine.has_session() {
+                self.forget_the_lists();
+            } else {
+                self.forget();
+            }
             self.dirty = false;
             changed = true;
         }
@@ -1006,16 +1061,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 
     fn forget(&mut self) {
-        self.rev += 1;
-        self.shared_requests_forget();
-        self.shared_safety_forget();
-        self.engine.forget_shared_folder_names();
-        self.held = None;
-        self.again = false;
-        self.asked = false;
-        self.changing.clear();
-        self.inviting.clear();
-        self.invite_answers.clear();
+        self.forget_the_lists();
         self.only_yours.clear();
         self.only_yours_reading = None;
         self.only_yours_again = false;
@@ -1024,11 +1070,6 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.only_yours_unreached = false;
         self.sharing = None;
         self.shared_answer = None;
-        self.unmade = None;
-        self.read_at = None;
-        self.notice = None;
-        self.loaded = Loaded::Loading;
-        self.dirty = true;
     }
 }
 
@@ -1125,6 +1166,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
     let mut link_shares = HashMap::new();
     let mut link_items = HashMap::new();
     let mut folder_links = HashSet::new();
+    let mut bundles = HashSet::new();
     let mut no_copy = HashSet::new();
     let links = overview
         .links
@@ -1135,6 +1177,9 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
             link_items.insert(link.share_id.clone(), link.item_id.clone());
             if link.folder_link {
                 folder_links.insert(link.share_id.clone());
+            }
+            if link.bundle {
+                bundles.insert(link.share_id.clone());
             }
             let expiry = link.expires_at.as_deref().and_then(seconds_of);
             let expired = expiry.is_some_and(|at| at <= now.timestamp());
@@ -1201,6 +1246,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
         links,
         link_shares,
         folder_links,
+        bundles,
         no_copy,
         link_items,
         requests,

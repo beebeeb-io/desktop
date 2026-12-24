@@ -139,3 +139,19 @@ fn a_reason_this_build_does_not_know_says_only_that_it_is_held_back() {
 fn nothing_held_lists_nothing() {
     assert!(held_edit_problems(&HeldEdits::default()).is_empty());
 }
+
+/// The bytes of a partly downloaded file are given up only for a version that opens with the keys here.
+#[test]
+fn a_partly_downloaded_file_is_asked_for_again_only_while_its_version_opens() {
+    let (_dir, db) = db();
+    db.upsert_file(&entry("p-1", "Plan.pdf")).unwrap();
+    db.hold_unsent_edit("p-1", "partly_on_disk", "partly 9 5 0", 1).unwrap();
+    let reason = || db.held_edit_overview(LIMIT).unwrap().each[0].2.clone();
+    assert_eq!(reason(), crate::state_db::DOWNLOAD_AGAIN);
+    db.test_execute("UPDATE files SET name_unreadable = 1 WHERE file_id = 'p-1'").unwrap();
+    assert_eq!(reason(), "partly_on_disk", "listed as held, with its bytes");
+    assert_eq!(db.held_edit_count().unwrap(), 1);
+    assert!(!db.ask_for_it_again("p-1", 5).unwrap());
+    db.test_execute("UPDATE files SET name_unreadable = 0 WHERE file_id = 'p-1'").unwrap();
+    assert_eq!(reason(), crate::state_db::DOWNLOAD_AGAIN);
+}

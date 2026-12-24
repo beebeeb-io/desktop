@@ -395,6 +395,11 @@ pub trait SharedSource {
     fn only_yours(&self) -> &[OnlyYours] {
         &[]
     }
+    /// Whether the item `id` is shared by itself: with people, or by a link that still opens. `None`: not known. Rows
+    /// ask while they are drawn, so it only looks at what the source holds.
+    fn shared_by_itself(&self, id: &str) -> Option<bool> {
+        Some(self.people_shares().iter().any(|share| share.id == id))
+    }
     /// The same of one folder: what the window People lists.
     fn only_yours_of(&self, root_id: &str) -> Option<OnlyYours> {
         self.only_yours().iter().find(|folder| folder.root_id == root_id).cloned()
@@ -455,7 +460,8 @@ pub trait SharedSource {
     /// The Shared section opened: read the lists if they are missing or old.
     fn opened(&mut self) {}
     /// A sync check finished: what this PC knows of the account may have changed. A source that reads late reads
-    /// the lists again when someone looked at them in this session; otherwise the next opening reads.
+    /// the lists again when someone looked at them in this session, or while there are items only the person can open yet
+    /// ([`Self::shared_by_itself`]); otherwise the next opening reads.
     fn refresh(&mut self) {}
     /// Take in what arrived since the last call (the window's poll).
     fn pump(&mut self) -> Pumped {

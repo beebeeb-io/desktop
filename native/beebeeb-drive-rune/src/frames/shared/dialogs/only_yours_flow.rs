@@ -115,7 +115,7 @@ impl SharedUi {
                 (files > 0).then(|| NotShared {
                     folder: folder.folder_name.clone(),
                     files: u32::try_from(files).unwrap_or(u32::MAX),
-                    somebody_else: folder.items.iter().any(|item| askable(item) && item.moved),
+                    somebody_else: folder.items.iter().any(|item| askable(item) && self.others_may_open(item)),
                 })
             })
             .collect()
@@ -125,18 +125,23 @@ impl SharedUi {
     pub fn only_yours_line(&self) -> Option<String> {
         let waiting = self.only_yours_waiting();
         let count = waiting.iter().map(|(_, items)| items).sum();
-        // Somebody may have opened a moved item where it was before: "Only you" is not said then.
-        let moved = self
+        let others = self
             .source
             .only_yours()
             .iter()
             .flat_map(|folder| &folder.items)
-            .any(|item| askable(item) && item.moved);
+            .any(|item| askable(item) && self.others_may_open(item));
         match waiting.as_slice() {
             [] => None,
-            [(folder, _)] => Some(only_yours::waiting_line(count, Some(folder), 1, moved)),
-            folders => Some(only_yours::waiting_line(count, None, folders.len(), moved)),
+            [(folder, _)] => Some(only_yours::waiting_line(count, Some(folder), 1, others)),
+            folders => Some(only_yours::waiting_line(count, None, folders.len(), others)),
         }
+    }
+
+    /// Somebody may be able to open it already: a moved item where it was before, one that is shared by itself or has a
+    /// link of its own, and one of which that is not known. "Only you" is not said then.
+    fn others_may_open(&self, item: &OnlyYoursItem) -> bool {
+        item.moved || self.source.shared_by_itself(&item.id) != Some(false)
     }
 
     /// The item with its shared folder, while its members cannot open it.
@@ -147,24 +152,25 @@ impl SharedUi {
             .find_map(|folder| folder.items.iter().find(|item| item.id == id).map(|item| (folder, item)))
     }
 
-    /// Whether the row of this item in Files says "Only you", also after "Not now". Only the rows in view ask, and it
-    /// allocates nothing.
+    /// Whether the row of this item in Files says "Only you", also after "Not now": never for an item that is shared by
+    /// itself or has a link of its own, nor while that is not known. Only the rows in view ask, and nothing is read.
     pub fn is_only_yours(&self, id: &str) -> bool {
         self.only_yours_item(id)
-            .is_some_and(|(_, item)| only_the_persons(item) && !self.snapshot().people.iter().any(|share| share.id == id))
+            .is_some_and(|(_, item)| only_the_persons(item) && self.source.shared_by_itself(id) == Some(false))
     }
 
     /// What the details of this item say; `None`: its folder's members can open it, or it is in no shared folder.
     pub fn only_yours_note(&self, id: &str) -> Option<Note> {
         let (folder, item) = self.only_yours_item(id)?;
-        // Shared by itself with somebody already: "Only you" would not be true.
+        // Shared by itself already, or not known: "Only you" would not be true.
+        let alone = self.source.shared_by_itself(id) == Some(false);
         let others = self.snapshot().people.iter().find(|share| share.id == id).map(|share| share.names.clone());
         let line = match &item.can_share {
-            Ok(()) if item.moved || others.is_some() => {
+            Ok(()) if item.moved || !alone => {
                 format!("The people in {} can't open this until you share it.", folder.folder_name)
             }
             Ok(()) => "Only you can open this until you share it.".to_string(),
-            Err(WhyNot::Uploading) if others.is_none() => {
+            Err(WhyNot::Uploading) if alone => {
                 "Only you can open this. You can share it when it is uploaded.".to_string()
             }
             Err(why) => only_yours::why_not(why),
@@ -173,7 +179,7 @@ impl SharedUi {
             .can_share
             .is_ok()
             .then(|| (only_yours::share_with_words(folder.people.len(), folder.by_link), folder.root_id.clone()));
-        let shared = others.or_else(|| only_the_persons(item).then(|| only_yours::MARK.to_string()));
+        let shared = others.or_else(|| (alone && only_the_persons(item)).then(|| only_yours::MARK.to_string()));
         Some(Note { line, share, shared })
     }
 

@@ -385,6 +385,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None => placeholder::window(s, cx, group),
     };
     let behind = crate::frames::viewers::new_file::over(s, cx, behind);
+    let behind = crate::frames::files::shared_delete::over(s, cx, behind); // the question before a shared delete
     let behind = crate::frames::shared::dialogs::only_yours_over(s, cx, behind); // files only the person can open yet
     let behind = crate::frames::viewers::unsaved_guard::over(s, cx, behind); // the unsaved-changes question of a quit
     let behind = crate::frames::signin::setup::guide::over(s, cx, behind); // the first-time guide's tip, over the frame

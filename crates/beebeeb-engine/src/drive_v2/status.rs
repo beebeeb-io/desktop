@@ -196,15 +196,16 @@ fn leaf(path: &str) -> (String, String) {
 
 const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
 
-/// A new item in a folder somebody else shared ([`UnsentChange::new_in_share`]): nothing sends it, so nothing says so.
+/// A new item in a folder somebody else shared that is not there yet ([`UnsentChange::new_in_share`]): this one waits for
+/// a key or a folder, while others there may well be sent. Whether it ever is sent is not known, so nothing says so.
 const NEW_IN_SHARE: &str = concat!(
-    "This version can’t add files to a folder somebody else shared. The file is only on ",
+    "This file wasn’t added to the folder somebody else shared. It is only on ",
     device_word!(),
     "."
 );
 /// The same for a new folder.
 const NEW_FOLDER_IN_SHARE: &str = concat!(
-    "This version can’t add files to a folder somebody else shared. The folder is only on ",
+    "This folder wasn’t added to the folder somebody else shared. It is only on ",
     device_word!(),
     "."
 );
@@ -318,7 +319,7 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 
 /// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
 /// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
-/// shared, also one that waits for its folder: nothing sends that folder.
+/// shared that could not go, also one that waits for its folder.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
