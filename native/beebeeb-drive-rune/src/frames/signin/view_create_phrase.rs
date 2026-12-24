@@ -18,7 +18,7 @@ use super::view_steps::{escape_first, open};
 use super::{icons, Intent, Ui};
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
-use crate::theme::tokens::Theme;
+use crate::theme::tokens::{type_, Theme};
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
 use crate::ui::au_entry::{self, type_entry, WORD_WIDTH};
 use crate::ui::kit;
@@ -116,6 +116,17 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             t,
         ))
         .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).children(print))
+        .children(ui.phrase_copied().then(|| {
+            kit::label(
+                "phrase-copied",
+                "Copied. It leaves the clipboard after 60 seconds, or when your account is made.",
+                type_::CAPTION,
+                t.text_secondary,
+            )
+            .role("status")
+            .wrap()
+            .w_full()
+        }))
         .children(ui.print_failed().then(|| {
             au::banner(
                 k,

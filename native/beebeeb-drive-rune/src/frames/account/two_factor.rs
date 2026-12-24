@@ -220,6 +220,21 @@ fn setup(f: &Form, t: &Theme) -> El {
         ));
     }
     body.push(group("group-two-factor-key", None, vec![key_row], None, t));
+    if f.copied.is_some() {
+        body.push(
+            kit::label(
+                "copied",
+                "Copied. It leaves the clipboard after 60 seconds.",
+                grid::grid::ROW_DESC,
+                t.text_tertiary,
+            )
+            .role("status")
+            .wrap()
+            .w_full()
+            .mt(-16.0)
+            .px(grid::grid::GROUP_INSET),
+        );
+    }
     body.push(group(
         "group-two-factor-code",
         None,
@@ -331,6 +346,21 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
                 .w_full()
                 .mt(-16.0)
                 .px(grid::grid::GROUP_INSET),
+        );
+    }
+    if f.copied.is_some() {
+        body.push(
+            kit::label(
+                "copied",
+                "Copied. It leaves the clipboard after 60 seconds.",
+                grid::grid::ROW_DESC,
+                t.text_tertiary,
+            )
+            .role("status")
+            .wrap()
+            .w_full()
+            .mt(-16.0)
+            .px(grid::grid::GROUP_INSET),
         );
     }
     // Copy and Save at the left, the main button at -16 of the column.

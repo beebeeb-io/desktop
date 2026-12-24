@@ -116,6 +116,8 @@ pub struct Create {
     saved: bool,
     /// The phrase on the clipboard, while this window put it there.
     pub(super) phrase_copy: Option<SecretCopy>,
+    /// Copy was pressed on the phrase step: the step says the words leave the clipboard after 60 seconds.
+    phrase_copied: bool,
     /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
     pub(super) recording: bool,
     /// The engine would not record the phrase as saved (nothing was shown): the step says so.
@@ -152,6 +154,7 @@ impl Create {
             password_problem: None,
             saved: false,
             phrase_copy: None,
+            phrase_copied: false,
             recording: false,
             creating: false,
             create_problem: None,
@@ -559,6 +562,10 @@ impl Ui {
         self.create.saved
     }
 
+    pub fn phrase_copied(&self) -> bool {
+        self.create.phrase_copied
+    }
+
     pub fn toggle_saved(&mut self) {
         if self.at(Step::Phrase) {
             self.create.saved = !self.create.saved;
@@ -596,6 +603,7 @@ impl Ui {
             old.clear_now();
         }
         self.create.phrase_copy = Some(tx.copy_secret(text, Duration::from_secs(PHRASE_COPY_SECONDS)));
+        self.create.phrase_copied = true;
     }
 
     /// The twelve words as one line, for a file the person chose. `None` when they are not showing. The caller
@@ -669,6 +677,7 @@ impl Ui {
         self.create.print = None;
         self.create.print_failed = false;
         self.create.saved = false;
+        self.create.phrase_copied = false;
         self.source.sign_up_phrase_left();
     }
 
