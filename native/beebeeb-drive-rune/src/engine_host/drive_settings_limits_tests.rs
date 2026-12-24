@@ -282,7 +282,7 @@ fn the_previews_row_shows_the_store_and_save_sets_its_cap_and_clear_empties_it()
     source.clear(Kept::Previews);
     settle_stored(&mut source);
     assert_eq!(engine.clears.load(Ordering::SeqCst), 1);
-    assert_eq!(source.storage().previews.used, "0 bytes");
+    assert_eq!(source.storage().previews.used, "0 B");
     assert_eq!(source.take_toast(), None);
 }
 

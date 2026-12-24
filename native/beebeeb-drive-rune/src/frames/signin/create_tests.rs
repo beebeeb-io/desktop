@@ -404,7 +404,7 @@ fn both_boxes_must_be_ticked_and_the_pages_open_outside_the_app() {
     assert!(boxes.iter().all(|b| b.role == "checkbox"));
     assert_eq!(
         boxes[1].label.as_deref(),
-        Some("I understand that Beebeeb cannot recover my account if I lose both my password and my master key.")
+        Some("I understand that Beebeeb can't recover my account if I forget my password and lose my master key.")
     );
     tab_to(&mut rt, "check-0-row");
     space(&mut rt);

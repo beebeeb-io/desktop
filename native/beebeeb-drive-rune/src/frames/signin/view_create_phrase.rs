@@ -101,7 +101,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("Back", 4, "Master key", t)
         .child(au::heading(
             "Your master key",
-            Some("This master key protects Drive and Pass. The same 12 words."),
+            Some("Your master key: 12 words. Your password only unlocks it on this device. Anyone with these words can open your vault; without them, a forgotten password means the data is gone. Beebeeb can't recover it."),
             false,
             t,
         ))
@@ -128,7 +128,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             )
         }))
         .child(
-            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key offline.", false, t)
+            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key somewhere safe, outside Beebeeb.", true, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
         .children(ui.not_recorded().then(|| {
@@ -160,7 +160,7 @@ pub fn device(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("", 6, "This device", t)
         .child(au::heading(
             concat!("Name ", beebeeb_engine::device_word!()),
-            Some("You'll see this name in Devices and sessions, and when you approve a sign-in on another device."),
+            Some("You'll see this name in Devices and sessions, and when you sign in a new device."),
             false,
             t,
         ))

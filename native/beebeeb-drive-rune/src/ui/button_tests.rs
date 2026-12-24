@@ -7,7 +7,8 @@ use super::*;
 use crate::theme::icons;
 use crate::theme::tokens::theme;
 
-const VARIANTS: [Variant; 4] = [Variant::Primary, Variant::Secondary, Variant::Ghost, Variant::Danger];
+const VARIANTS: [Variant; 5] =
+    [Variant::Primary, Variant::Secondary, Variant::Ghost, Variant::GhostDanger, Variant::Danger];
 const SIZES: [(Size, f32); 3] = [(Size::Sm, 22.0), (Size::Md, 28.0), (Size::Lg, 32.0)];
 
 /// One button on a page, and how often it was pressed.
@@ -100,6 +101,7 @@ fn each_variant_and_size_has_its_height_radius_fill_ink_keys_and_role() {
             Variant::Primary => (t.accent, t.accent_text_on),
             Variant::Secondary => (t.paper, t.text),
             Variant::Ghost => (Color::TRANSPARENT, t.text_secondary),
+            Variant::GhostDanger => (Color::TRANSPARENT, tokens::red_text(false)),
             Variant::Danger => (tokens::red_fill(), t.white),
         };
         for (size, h) in SIZES {

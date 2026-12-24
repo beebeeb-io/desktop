@@ -16,7 +16,7 @@ use crate::State;
 pub const DECRYPTED_HERE: &str = concat!(
     "Decrypted on ",
     beebeeb_engine::device_word!(),
-    " \u{00B7} the key never left it"
+    " \u{00B7} we never hold its key in a form we can use"
 );
 
 fn intent(intent: Intent) -> impl Fn(&mut State) + 'static {
@@ -87,7 +87,9 @@ pub fn panel_with(file: &OpenFile, offline_known: bool, reduced_quality: bool, t
             DECRYPTED_HERE,
             type_::CAPTION,
             t.text_tertiary,
-        ));
+        )
+        .wrap()
+        .w_full());
     if reduced_quality {
         pane = pane.child(kit::label(
             "detail-reduced",

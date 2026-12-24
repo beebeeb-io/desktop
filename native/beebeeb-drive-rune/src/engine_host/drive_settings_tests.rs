@@ -495,7 +495,7 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
     assert!(!sync.open_at_login);
     assert_eq!(sync.limit_gb, 50);
     assert_eq!(sync.offline, "1 item · 212 MB");
-    assert_eq!(sync.downloaded, "0 bytes");
+    assert_eq!(sync.downloaded, "0 B");
     assert_eq!(
         sync.status,
         SyncStatus::Running(crate::ui::status_line::CHECKING.to_string())
@@ -771,7 +771,7 @@ fn another_accounts_local_state_reads_as_nothing() {
                 data.kinds.is_empty() && data.largest.is_empty() && data.more.is_none(),
                 "A never sees B's kinds or largest files"
             );
-            assert_eq!(data.totals, "0 files · 0 bytes");
+            assert_eq!(data.totals, "0 files · 0 B");
         }
         other => panic!("the use is still shown, not {other:?}"),
     }
@@ -826,7 +826,7 @@ fn sizes_counts_and_paths_read_as_the_board_writes_them() {
     assert_eq!(size_words(221_600_000_000), "221.6 GB");
     assert_eq!(size_words(940_000_000), "940 MB");
     assert_eq!(size_words(1_000 * GB), "1 TB");
-    assert_eq!(size_words(512), "512 bytes");
+    assert_eq!(size_words(512), "512 B");
     assert_eq!(count_words(3_140, "file", "files"), "3,140 files");
     assert_eq!(count_words(1, "item", "items"), "1 item");
     let long = "Backups/Invented-Laptop/Desktop/Screen recording 14 Oct.mov";

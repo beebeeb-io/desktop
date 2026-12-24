@@ -50,25 +50,10 @@ impl Storage {
     }
 }
 
-/// A size as the board writes it: whole units, decimal ("950 GB", "1 TB", "0 B").
+/// A storage figure, the one way it is written on every page (the Account card, Storage, Insights, the sidebar, the
+/// tray): core's decimal form with one decimal, rounded, and no ".0" ("239.9 GB", "240 GB", "1 TB", "0 B").
 pub fn size_words(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 4] = [
-        ("TB", 1_000_000_000_000),
-        ("GB", 1_000_000_000),
-        ("MB", 1_000_000),
-        ("KB", 1_000),
-    ];
-    for (unit, size) in UNITS {
-        if bytes >= size {
-            let tenths = bytes.saturating_mul(10) / size;
-            return if tenths.is_multiple_of(10) || tenths >= 100 {
-                format!("{} {unit}", tenths / 10)
-            } else {
-                format!("{}.{} {unit}", tenths / 10, tenths % 10)
-            };
-        }
-    }
-    format!("{bytes} B")
+    beebeeb_engine::format_compact(i64::try_from(bytes).unwrap_or(i64::MAX), 1).replacen(".0 ", " ", 1)
 }
 
 /// A step of the first load (DW-0118: "File list: In progress · Thumbnails: Waiting for the file list").

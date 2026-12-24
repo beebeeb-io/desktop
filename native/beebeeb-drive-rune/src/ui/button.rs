@@ -1,4 +1,4 @@
-//! The one button (`.kit-btn`): four variants, three sizes, four states.
+//! The one button (`.kit-btn`): five variants, three sizes, four states.
 //!
 //! Keys: `<key>`, `<key>-icon`, `<key>-label` (see [`keys`]), or any three a caller names.
 //! The look is the app's main sidebar and settings look: on paper or transparent, hover `t.hover`
@@ -27,6 +27,8 @@ pub enum Variant {
     Secondary,
     /// Transparent, `t.text_secondary` words.
     Ghost,
+    /// Transparent, `tokens::red_text` words: a destructive action that still asks.
+    GhostDanger,
     /// `tokens::red_fill()`, white words, in both themes.
     Danger,
 }
@@ -135,6 +137,10 @@ pub fn button(
         Variant::Ghost => {
             b = b.hover(t.hover).press(t.press);
             t.text_secondary
+        }
+        Variant::GhostDanger => {
+            b = b.hover(t.hover).press(t.press);
+            tokens::red_text(t.dark)
         }
         Variant::Danger => {
             let fill = tokens::red_fill();

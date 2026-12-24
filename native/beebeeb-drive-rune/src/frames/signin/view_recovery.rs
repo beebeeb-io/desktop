@@ -134,14 +134,14 @@ pub fn cannot_recover(k: &mut Keys, t: &Theme) -> El {
         ViewState::Failed {
             key: "cannot-recover",
             title: "Beebeeb is zero-knowledge by design",
-            why: "We never see your password or your encryption keys. Without your master key or a signed-in device, we have no way to restore access to your data.",
+            why: "We never see your password, and we never hold your keys in a form we can use. Without your master key, a signed-in device or a passkey that unlocks your data, we have no way to restore access to your data.",
             retry: Some(try_again("cannot-recover", t).on_press_tx(act(|ui| ui.cannot_recover(false)))),
         },
         t,
     );
     let why = paragraph(
         k,
-        "Your files are encrypted with keys only you hold. Even with a court order we could not hand over your data in readable form.",
+        "Your files are encrypted before they reach us. Even with a court order we could not hand over your data in readable form.",
         t,
     );
     let head = kit::label(k.next("note"), "What we can still do", type_::HEAD, t.text)
@@ -166,7 +166,7 @@ pub fn cannot_recover(k: &mut Keys, t: &Theme) -> El {
         );
     let warning = kit::label(
         k.next("note"),
-        "Include the account email. Do not send us your master key: it is useless to us and dangerous to send.",
+        "Include the account email. Do not send us your master key: it is dangerous to send.",
         type_::CAPTION,
         t.text_tertiary,
     )
@@ -300,7 +300,7 @@ pub fn no_phrase(k: &mut Keys, t: &Theme) -> El {
         .child(au::heading(
             "We can't restore your keys",
             Some(
-                "Beebeeb never holds your keys, so without your master key nothing here can be opened. This is what we can do.",
+                "We never hold your keys in a form we can use. Without your master key, another signed-in device or a passkey that unlocks your data, nothing here can be opened. This is what we can do.",
             ),
             false,
             t,

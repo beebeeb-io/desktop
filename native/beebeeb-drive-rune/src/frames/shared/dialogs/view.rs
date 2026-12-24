@@ -601,7 +601,7 @@ fn invite(s: &State, share: &str, name: &str, t: &Theme) -> El {
     // Why the last try shared nothing (a changed key, a refusal), until the next try.
     if let Some(problem) = ui.fields.problem {
         body.push(
-            ui_kit::label("invite-problem", problem, kit::NOTE, t.red)
+            ui_kit::label("invite-problem", problem, kit::NOTE, crate::theme::tokens::red_text(t.dark))
                 .role("alert")
                 .label(problem)
                 .w_full(),
@@ -772,7 +772,7 @@ fn purge(s: &State, target: Option<&str>, t: &Theme) -> Option<El> {
     let mut body = vec![paragraph, password];
     if let Some(problem) = ui.fields.problem {
         body.push(
-            ui_kit::label("purge-problem", problem, kit::NOTE, t.red)
+            ui_kit::label("purge-problem", problem, kit::NOTE, crate::theme::tokens::red_text(t.dark))
                 .role("alert")
                 .label(problem)
                 .w_full(),

@@ -1077,7 +1077,7 @@ fn use_row(name: &str) -> (UseKind, &'static str) {
     }
 }
 
-/// Bytes in a size as `size_words` writes it ("234.4 MB", "940 bytes"); 0 when it is not one.
+/// Bytes in a size as `size_words` writes it ("234.4 MB", "940 B"); 0 when it is not one.
 fn words_bytes(words: &str) -> f64 {
     let mut parts = words.split_whitespace();
     let (Some(n), Some(unit)) = (parts.next(), parts.next()) else {
@@ -1088,7 +1088,7 @@ fn words_bytes(words: &str) -> f64 {
         "GB" => 1e9,
         "MB" => 1e6,
         "KB" => 1e3,
-        "bytes" => 1.0,
+        "B" => 1.0,
         _ => return 0.0,
     };
     n.replace(',', "").parse::<f64>().unwrap_or(0.0) * scale
@@ -1691,7 +1691,6 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             // The size of what is in it (the frame's); the item count when the server listed no size.
             trash: self.trash.filter(|_| mine).map_or_else(String::new, |n| {
                 match self.trash_bytes {
-                    Some(0) => binary_words(0),
                     Some(bytes) => size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
                     None => count_words(n as usize, "item", "items"),
                 }
@@ -1763,7 +1762,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 SyncStatus::Running(says)
             },
             open_at_login: self.open_at_login.filter(|_| mine).unwrap_or(false),
-            downloaded: on_pc.map(|p| size_words(p.downloaded)).unwrap_or_default(),
+            // In the limit's unit, as the Storage page and "Free up space" say it: never above the limit under it.
+            downloaded: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
             limit_gb: on_pc.map_or(0, |p| limit_gb(p.limit_bytes)),
             offline: on_pc
                 .map(|p| {

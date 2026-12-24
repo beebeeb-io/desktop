@@ -286,33 +286,9 @@ pub fn sidebar_in(s: &State, t: &Theme, standing: Standing) -> El {
     super::drive_sidebar::drive_sidebar(s, Lit::Section(s.sidebar_section), standing, t)
 }
 
-/// Format bytes as "240 GB", "1 TB" (base 10, as the board shows storage).
+/// "240 GB", "1 TB": the storage figure every page writes ([`crate::frames::global::source::size_words`]).
 pub(crate) fn format_storage(bytes: i64) -> String {
-    const GB: i64 = 1_000_000_000;
-    const TB: i64 = 1_000_000_000_000;
-
-    if bytes >= TB {
-        let tb = bytes as f64 / TB as f64;
-        if (tb - tb.round()).abs() < 0.05 {
-            format!("{} TB", tb.round() as i64)
-        } else {
-            format!("{tb:.1} TB")
-        }
-    } else if bytes >= GB {
-        let gb = bytes as f64 / GB as f64;
-        if (gb - gb.round()).abs() < 0.05 {
-            format!("{} GB", gb.round() as i64)
-        } else {
-            format!("{gb:.1} GB")
-        }
-    } else if bytes >= 1_000_000 {
-        format!("{} MB", bytes / 1_000_000)
-    } else if bytes >= 1_000 {
-        format!("{} KB", bytes / 1_000)
-    } else {
-        // A new account: "0 B of 1 TB" (DW-0114).
-        format!("{} B", bytes.max(0))
-    }
+    crate::frames::global::source::size_words(u64::try_from(bytes).unwrap_or(0))
 }
 
 #[cfg(test)]
