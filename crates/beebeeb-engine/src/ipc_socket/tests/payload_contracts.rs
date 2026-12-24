@@ -205,7 +205,7 @@ fn test_1697_cloud_only_item_keeps_reparent_and_trash_unset() {
 }
 
 #[test]
-fn test_1697_trashing_item_keeps_reparent_and_trash_unset() {
+fn an_item_at_the_top_of_the_trash_may_only_be_read_and_moved_out() {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     let entry = live_file_entry(FileStatus::Trashing);
@@ -213,9 +213,9 @@ fn test_1697_trashing_item_keeps_reparent_and_trash_unset() {
     db.set_file_contract_state(&live_contract()).unwrap();
     let payload = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
     assert_eq!(
-        payload.capabilities & (CAP_REPARENT | CAP_TRASH),
-        0,
-        "an item on its way out cannot be moved or trashed again"
+        payload.capabilities,
+        CAP_READ | CAP_REPARENT,
+        "a move puts it back; it is not changed or trashed again there"
     );
 }
 
@@ -572,6 +572,8 @@ fn test_1698_children_of_a_trashed_folder_stay_inside_the_folder() {
         children[0].parent_identifier, "1698-folder",
         "the child stays parented inside the trashed folder"
     );
+    assert_eq!(items[0].capabilities & CAP_REPARENT, CAP_REPARENT, "the folder can be put back");
+    assert_eq!(children[0].capabilities & CAP_REPARENT, 0, "the child comes back with its folder");
 }
 
 #[test]

@@ -731,8 +731,10 @@ impl EngineBridge {
                 self.trash_goes_without_a_key(op, sync_root)?;
                 return Ok(Start::Skip);
             }
+            // The rows are gone: Finder is told with the tick's signal.
             ClaimOutcome::Dropped(released) => {
                 self.unlink_released(&released);
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
                 return Ok(Start::Skip);
             }
             // The hand-over committed (spec §8.4); the successor itself still waits.
@@ -937,7 +939,7 @@ impl EngineBridge {
             Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
                 let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
                     (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
-                } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
+                } else if Self::trash_was_never_sent(&op) {
                     // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
                     let longest = retry_delay_seconds(i64::MAX);
                     (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))
@@ -1176,14 +1178,15 @@ impl EngineBridge {
                         } else {
                             count
                         };
-                        // 0.9.4: a rename or move that waiting cures (no connection, a 5xx, a lock, a create that
-                        // did not land yet: the only 404 that is no refusal) is still sent when that is over.
-                        #[cfg(target_os = "windows")]
+                        // 0.9.4: a rename or move that waiting cures (no connection, a 5xx, a lock) is still sent when that
+                        // is over. So is one whose item, or the folder it goes into, is not made yet, however long the
+                        // account refuses that folder: a 400 or 404 is no refusal then, and the row keeps the answer.
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         let count = if count == AttemptCount::UsesUp
                             && matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
                             && !refused_rename
                             && (finder_write_failure_is_transient(class, &error)
-                                || error_http_status(&error) == Some(404))
+                                || (self.create_not_landed(&op) && !self.holds_back_a_later_change(&op)?))
                         {
                             AttemptCount::UpToTheBackoffCap
                         } else {
@@ -1311,7 +1314,24 @@ impl EngineBridge {
             .has_queued_create_for(file_id, op.parent_id.as_deref())
             .unwrap_or(false)
             // A file made in the sync folder is queued as an upload that says so.
-            || (cfg!(target_os = "windows") && self.db.has_unsent_create(file_id).unwrap_or(true))
+            || self.db.has_unsent_create(file_id).unwrap_or(true)
+    }
+
+    /// Whether the item of `op`, a move into a folder that is not made yet, was deleted or moved on after it. A Mac sends
+    /// that only once `op` is over (`StateDb::claim_operation`; elsewhere the claim ends such a move itself), so `op` uses
+    /// up its tries then: a delete must not wait for a folder the account may never take.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn holds_back_a_later_change(&self, op: &PendingOperation) -> Result<bool, EngineError> {
+        let (true, Some(file_id)) = (cfg!(target_os = "macos"), op.file_id.as_deref()) else {
+            return Ok(false);
+        };
+        let queued = self.db.list_operations_for_file(file_id)?;
+        let mut later = queued.iter().skip_while(|queued| queued.op_id != op.op_id).skip(1);
+        Ok(later.any(|later| match later.kind {
+            OperationKind::TrashFile => true,
+            OperationKind::MoveFile | OperationKind::UploadVersion => later.parent_id != op.parent_id,
+            _ => false,
+        }))
     }
 
     /// Fix-all 2, item 17: `op` is a rename or move of the Files window that the server will never have (it
@@ -1326,6 +1346,8 @@ impl EngineBridge {
         if !matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
             return;
         }
+        // A Mac comes here only with an answer that is about the item itself, or with a move that has to make way for a
+        // later change (`holds_back_a_later_change`).
         if cfg!(target_os = "windows") && self.create_not_landed(op) {
             return;
         }
@@ -1683,7 +1705,11 @@ impl EngineBridge {
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("restore file operation missing file_id"))?;
                 // What an undo of its delete needs went when it was put back. What is kept now is of a newer delete.
-                self.api.restore_file(file_id).await?;
+                let answer = self.api.restore_file(file_id).await?;
+                #[cfg(target_os = "macos")]
+                self.leave_what_stays_in_trash(op, &answer).await;
+                #[cfg(not(target_os = "macos"))]
+                let _ = answer;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::RestoreVersion => {

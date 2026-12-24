@@ -226,15 +226,19 @@ pub(super) fn keep_unchanged_place(
             .and_then(|server_id| db.get_file(&server_id).ok().flatten()),
         row => row.ok().flatten(),
     };
-    // An item in the Trash is shown somewhere else than where its row is.
-    let Some(row) = row.filter(|row| row.status != crate::state_db::FileStatus::Trashing) else {
+    let Some(row) = row else {
         return;
     };
     if name_changed == Some(false) && super::payloads::has_file_name(&row.path) {
         target.filename = super::payloads::filename_from_path(&row.path);
     }
     if parent_changed == Some(false) {
-        target.parent_id = row.parent_id;
+        // An item in the Trash is shown somewhere else than where its row is, and only a move takes it out.
+        target.parent_id = if row.status == crate::state_db::FileStatus::Trashing {
+            Some(FP_TRASH_APPLE.to_string())
+        } else {
+            row.parent_id
+        };
     }
 }
 

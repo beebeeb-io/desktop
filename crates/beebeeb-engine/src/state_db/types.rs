@@ -252,6 +252,10 @@ impl FpChangeKind {
 /// both). A plain `None` still means "no parent known": a new row is logged before its parent is written.
 pub const FP_LOG_TOP: &str = "NSFileProviderRootContainerItemIdentifier";
 
+/// How the change log names the Trash as the folder an item left: the File Provider's own name for its Trash container,
+/// which is always held too.
+pub(super) const FP_LOG_TRASH: &str = "NSFileProviderTrashContainerItemIdentifier";
+
 /// One change-log row returned by [`StateDb::list_file_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {

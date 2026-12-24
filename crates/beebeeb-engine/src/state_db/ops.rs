@@ -485,6 +485,10 @@ impl StateDb {
         else {
             return Ok(ClaimOutcome::Gone);
         };
+        // A Mac: an item put back from the Trash is changed in the account only once it is restored there.
+        if cfg!(target_os = "macos") && super::put_back::waits_for_a_restore_conn(&tx, &op)? {
+            return Ok(ClaimOutcome::Wait);
+        }
         if is_content_kind(&op.kind) {
             // Uploads of one file wait for its earlier uploads that can still run. A
             // restore waits only for Finder writes (an upload with a write id), and only
