@@ -227,6 +227,8 @@ impl StateDb {
                 recorded_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_fp_changes_seq ON fp_changes(seq);
+            -- The latest changes of one item (`fp_signal_parents`), and whether an item has any.
+            CREATE INDEX IF NOT EXISTS idx_fp_changes_file ON fp_changes(file_id, seq);
             -- The persistent, monotonic sync-anchor cursor the replica reads
             -- back after process death (keyed per domain id; one domain today).
             CREATE TABLE IF NOT EXISTS fp_sync_anchor (

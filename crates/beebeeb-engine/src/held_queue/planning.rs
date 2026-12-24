@@ -38,6 +38,13 @@ pub fn plan(
         .filter(|op| !landed_ops.contains(op.op_id.as_str()))
         .filter_map(|op| op.file_id.as_deref())
         .collect();
+    // The ops of each file, in queue order: read once, not the whole queue per ghost.
+    let mut ops_of: HashMap<&str, Vec<&Op>> = HashMap::new();
+    for op in ops {
+        if let Some(id) = op.file_id.as_deref() {
+            ops_of.entry(id).or_default().push(op);
+        }
+    }
     let mut server_folders: HashMap<Option<&str>, Vec<&Row>> = HashMap::new();
     for row in rows.iter().filter(|r| r.is_folder && r.server_known && !r.trashed) {
         server_folders.entry(row.parent_id.as_deref()).or_default().push(row);
@@ -128,9 +135,12 @@ pub fn plan(
             }
             continue;
         }
-        let others: Vec<&Op> = ops
-            .iter()
-            .filter(|op| op.file_id.as_deref() == Some(id) && op.op_id != create.op_id)
+        let others: Vec<&Op> = ops_of
+            .get(id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|op| op.op_id != create.op_id)
             .collect();
         // 0.9.4: deleted here before its create was sent: the create goes out and the trash follows it. Never folded
         // into a twin: the trash would then take that folder, another device's. The server allows two of one name.

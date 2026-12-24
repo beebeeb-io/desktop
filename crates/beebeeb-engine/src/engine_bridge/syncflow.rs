@@ -2301,7 +2301,14 @@ pub(super) fn rebase_folder_descendants(
     now: i64,
     applied: &mut Vec<String>,
 ) -> Result<(), EngineError> {
-    let rows = bridge.db().list_files()?;
+    // One read of what is in the folder, sorted per parent: not every row of the account per subfolder.
+    let rows = bridge.db().rows_inside(folder_id)?;
+    let mut children_of: HashMap<&str, Vec<&FileEntry>> = HashMap::new();
+    for row in &rows {
+        if let Some(parent) = row.parent_id.as_deref() {
+            children_of.entry(parent).or_default().push(row);
+        }
+    }
     let mut parents = vec![folder_id.to_string()];
     let mut visited = std::collections::HashSet::new();
     while let Some(parent_id) = parents.pop() {
@@ -2311,7 +2318,7 @@ pub(super) fn rebase_folder_descendants(
         let Some(parent) = bridge.db().get_file(&parent_id)? else {
             continue;
         };
-        for child in rows.iter().filter(|row| row.parent_id.as_deref() == Some(&parent_id)) {
+        for child in children_of.remove(parent_id.as_str()).unwrap_or_default() {
             let Some(contract) = bridge.db().get_file_contract_state(&child.file_id)? else {
                 continue;
             };

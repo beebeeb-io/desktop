@@ -446,9 +446,12 @@ pub(super) async fn scan_loop(
                     local_folders::set_scan_runs(false);
                     feed = Some(gathered);
                 }
-                // As for a scan: the feed is lost, the next pass opens a new one and walks everything.
+                // As for a scan: the feed is lost with the changes it held. The next pass opens a new one, which
+                // starts at now, so that pass walks everything.
                 Err(e) => {
                     local_folders::set_scan_runs(false);
+                    memo.owe_full = true;
+                    memo.owed_why.get_or_insert("changes unknown");
                     tracing::warn!(error = %e, "change feed read panicked; continuing");
                 }
             }

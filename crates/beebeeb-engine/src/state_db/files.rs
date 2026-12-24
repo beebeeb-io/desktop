@@ -782,6 +782,25 @@ impl StateDb {
         conn.prepare_cached(&format!("SELECT {SHARED_ITEM_WAITS_SQL}"))?
             .query_row(params![file_id], |row| row.get(0))
     }
+    /// Every item at any depth in the folder `folder` by `parent_id`, not the folder itself, in the order of
+    /// [`Self::list_files`]. Read through `idx_files_parent_id`: a small folder of a large account is a short read.
+    pub(crate) fn rows_inside(&self, folder: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(file_id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+             )
+             SELECT f.file_id, f.path, f.status, f.size_bytes, f.modified_at, f.content_hash, f.remote_updated_at,
+                    f.parent_id, f.item_kind
+             FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+             WHERE f.file_id != ?1
+             ORDER BY f.path ASC",
+        )?
+        .query_map(params![folder], file_entry_from_path_row)?
+        .collect()
+    }
     /// The items at any depth in the shared folder `folder` that are on this PC by their rows.
     pub(crate) fn shared_items_here_in(&self, folder: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
