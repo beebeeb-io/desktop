@@ -916,7 +916,7 @@ impl EngineBridge {
                 // The Files window moved the row when it queued the op; the server will never have the change. (On
                 // Windows `restore_after_protected_refusal` did that already.)
                 #[cfg(target_os = "macos")]
-                self.put_back_a_refused_rename(&op, &error, &mut outcome);
+                self.put_back_a_refused_rename(&op, &error, outcome);
                 outcome.invalidated_item_ids.extend(op.file_id.clone());
             }
             // The move this save carried was refused for good and is put back: the edit is due again at once, for
@@ -1004,7 +1004,7 @@ impl EngineBridge {
                         }
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         if refused_rename {
-                            self.put_back_a_refused_rename(&op, &error, &mut outcome);
+                            self.put_back_a_refused_rename(&op, &error, outcome);
                             if op.kind == OperationKind::MoveFile
                                 && op.file_id.as_deref().is_some_and(|id| super::refused_deletes::is_share_root(&self.db, id))
                             {
@@ -1125,7 +1125,7 @@ impl EngineBridge {
                                 || engine_cause::<crate::api_client::MoveConflictRefused>(&error).is_some());
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         if put_back {
-                            self.put_back_a_refused_rename(&op, &error, &mut outcome);
+                            self.put_back_a_refused_rename(&op, &error, outcome);
                         }
                         outcome.retried_op_ids.push(op.op_id);
                     }
