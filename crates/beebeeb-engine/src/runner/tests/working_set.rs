@@ -43,17 +43,22 @@ fn tick1697_working_set_signal_merges_local_and_remote_into_one_signal() {
 fn task_2190_a_commands_undelivered_signal_is_carried_by_the_next_tick() {
     owe_working_set_signal(&["parked".to_string()]);
     owe_working_set_signal(&["parked".to_string(), "copy".to_string()]);
+    // The list is one for the whole process, and other tests owe to it at the same time: only this test's ids count.
+    let own = |ids: &[String]| -> Vec<String> {
+        let mine = |id: &&String| ["parked", "copy", "tick"].contains(&id.as_str());
+        ids.iter().filter(mine).cloned().collect()
+    };
     let mut owed = OwedWorkingSetSignal::default();
     owed.take_command_debt();
     assert_eq!(
-        owed.merged_with(&[]),
+        own(&owed.merged_with(&[])),
         vec!["parked".to_string(), "copy".to_string()],
         "the next tick signals them"
     );
     owed.take_command_debt();
     let merged = owed.merged_with(&["tick".to_string()]);
     assert_eq!(
-        merged,
+        own(&merged),
         vec!["parked".to_string(), "copy".to_string(), "tick".to_string()],
         "taken once"
     );

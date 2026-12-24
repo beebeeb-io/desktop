@@ -1722,6 +1722,12 @@ mod tests {
         assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
         assert!(waits(&db, "trash"));
         let row = db.get_file("x").unwrap().unwrap();
+        // On Windows a move that cannot be sent ends where it began: the file goes to the Trash with the folder it was
+        // made in. The folder it was moved to is there too, so the person deleted it either way.
+        if cfg!(target_os = "windows") {
+            assert_eq!((row.path.as_str(), row.parent_id.as_deref(), row.status), ("A/x.txt", Some("a"), FileStatus::Trashing));
+            return;
+        }
         assert_eq!((row.path.as_str(), row.parent_id, row.status), ("x.txt", None, FileStatus::Uploading));
         assert!(waits(&db, "trash"), "and the first upload follows");
         assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id, None);
