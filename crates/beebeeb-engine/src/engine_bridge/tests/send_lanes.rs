@@ -294,9 +294,12 @@ async fn a_pause_on_a_429_holds_every_lane_and_uses_up_no_change() {
             return None;
         }
         left -= 1;
-        // The pause begins at the first refusal; the others of the burst were asked before it.
-        std::thread::sleep(Duration::from_millis(60));
-        at.lock().unwrap().get_or_insert_with(Instant::now);
+        // The pause begins at the first refusal; the others of the burst were asked before it. Only the first answer
+        // waits, so that the gate takes the rest of the burst right after it and the pause begins with the burst's end.
+        if at.lock().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(60));
+            at.lock().unwrap().get_or_insert_with(Instant::now);
+        }
         Some(Reply::error(429, "rate_limited"))
     });
     let step = rig.step();
