@@ -19,7 +19,7 @@ fn folder_of(path: &str) -> &str {
 }
 
 /// Whether `folder` or a folder above it is in the Trash here. The top level (`None`) never is.
-fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+pub(super) fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
     conn.query_row(
         "WITH RECURSIVE up(id) AS (
              SELECT ?1
@@ -32,7 +32,7 @@ fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
 }
 
 /// Whether the folder an unsent move put its item in is in the Trash here, or is not in the list any more.
-fn gone_or_in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+pub(super) fn gone_or_in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
     let known: bool = conn.query_row(
         "SELECT ?1 IS NULL OR EXISTS(SELECT 1 FROM files WHERE file_id = ?1)",
         params![folder],

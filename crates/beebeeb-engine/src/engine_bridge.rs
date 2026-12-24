@@ -333,6 +333,8 @@ mod tests {
     mod finder_move;
     #[cfg(target_os = "macos")]
     mod refused_folder; // 0.9.5: a move into a folder the account refuses waits as long as the folder does.
+    #[cfg(unix)] // `fp_create_in`
+    mod waits_in_trash; // 0.9.5: what Finder makes in a folder that is in the Trash waits until it is live again.
     mod finder_queue;
     mod heal_2446;
     mod hydration;
