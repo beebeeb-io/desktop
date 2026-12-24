@@ -747,15 +747,8 @@ impl<C: CredentialStores> LiveEngine<C> {
         let mut count = 0;
         for message in messages.try_iter() {
             fold(&mut status, &message);
-            // A notice of the engine as a Windows toast (`windows_toast::show`) or a Mac notification
-            // (`macos_notify::show`): one rule (`notice_rules`), two OS calls.
-            #[cfg(windows)]
             if let HostMessage::Notice(notice) = &message {
-                crate::shell::platform::windows_toast::show(notice);
-            }
-            #[cfg(target_os = "macos")]
-            if let HostMessage::Notice(notice) = &message {
-                crate::shell::platform::macos_notify::show(notice);
+                notifications::show(notice);
             }
             count += 1;
         }

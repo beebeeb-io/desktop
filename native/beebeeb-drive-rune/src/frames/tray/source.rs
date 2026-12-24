@@ -10,6 +10,8 @@
 //! runs without an engine draw it. The running app's flyout reads the engine instead
 //! (`engine_host::EngineTraySource`, the words in `live.rs`); `FRAMES.md` lists what is wired.
 
+use crate::shell::tray::{SharePrompt, share_prompt};
+
 /// The states of the status block, in the board's order of frames, then the states of the
 /// running app that the board draws no frame for (`FRAMES.md`, "States the board does not
 /// draw").
@@ -73,6 +75,8 @@ pub enum Status {
     KeysUnreadable,
     /// Signed in and unlocked, and sync is not running on this PC.
     NotSyncing,
+    /// DW-0532: up to date, and files only the person can open yet wait in folders they share.
+    NotShared(SharePrompt),
 }
 
 /// Why Recent changes shows no rows while there may be some (DW-1211: no file names while
@@ -109,6 +113,8 @@ pub enum Action {
     Resume,
     SyncAnyway,
     Review,
+    /// The question about files not shared yet.
+    ReviewShares,
     TryAgain,
     ShowProblems,
     AddStorage,
@@ -125,7 +131,7 @@ impl Action {
             Action::Pause => "Pause",
             Action::Resume => "Resume",
             Action::SyncAnyway => "Sync anyway",
-            Action::Review => "Review\u{2026}",
+            Action::Review | Action::ReviewShares => "Review\u{2026}",
             Action::TryAgain | Action::RetryExplorer => "Try again",
             Action::ShowProblems => "Show",
             Action::AddStorage => "Add storage",
@@ -175,6 +181,7 @@ impl Status {
             Status::NeedsRecoveryPhrase => "Master key needed".into(),
             Status::KeysUnreadable => "Can't read your keys".into(),
             Status::NotSyncing => "Sync isn't running".into(),
+            Status::NotShared(prompt) => prompt.title.clone(),
         }
     }
 
@@ -232,6 +239,7 @@ impl Status {
                 )
             }
             Status::NoPlan { waiting: true } => "Waiting for your plan.".into(),
+            Status::NotShared(prompt) => prompt.line.clone(),
             Status::AddingToExplorer => format!("{name} adds itself to File Explorer after sign-in."),
             Status::ExplorerFailed { .. } => format!("Windows didn't finish adding {name} to File Explorer."),
             Status::SignedOut => "Enter your password to keep syncing. Nothing has been lost.".into(),
@@ -277,6 +285,7 @@ impl Status {
             Status::Paused { .. } => (Action::Resume, true),
             Status::WaitingMetered => (Action::SyncAnyway, false),
             Status::NeedsDecision { .. } => (Action::Review, true),
+            Status::NotShared(_) => (Action::ReviewShares, true),
             Status::Offline => (Action::TryAgain, false),
             Status::NeedsChoice { .. } | Status::Stopped { .. } => (Action::ShowProblems, true),
             Status::StorageAlmostFull { .. } => (Action::AddStorage, false),
@@ -313,6 +322,7 @@ impl Status {
             Status::NeedsRecoveryPhrase => "needs the master key",
             Status::KeysUnreadable => "can't read the keys",
             Status::NotSyncing => "not syncing",
+            Status::NotShared(_) => "files not shared yet",
         }
     }
 }
@@ -444,6 +454,8 @@ pub struct BoardFixture {
     frame: &'static str,
     /// The plans page was opened from DW-1213: the line reads "Waiting for your plan."
     plan_opened: bool,
+    /// Files not shared yet, as the shell's tray state says: in place of "Up to date" (DW-0532).
+    not_shared: Option<SharePrompt>,
     /// What was asked of it, for tests: the engine calls a real source would make.
     pub asked: Vec<String>,
 }
@@ -461,6 +473,7 @@ impl BoardFixture {
         Some(BoardFixture {
             frame,
             plan_opened: false,
+            not_shared: None,
             asked: Vec::new(),
         })
     }
@@ -478,6 +491,9 @@ impl TraySource for BoardFixture {
         let (mut status, changes) = frame_content(self.frame);
         if let Status::NoPlan { waiting } = &mut status {
             *waiting = self.plan_opened;
+        }
+        if let (Status::UpToDate { .. }, Some(prompt)) = (&status, &self.not_shared) {
+            status = Status::NotShared(prompt.clone());
         }
         Snapshot {
             button: status.action(),
@@ -509,6 +525,7 @@ impl TraySource for BoardFixture {
 
     fn follow(&mut self, shell: &crate::shell::tray::TrayInputs) {
         self.show(super::frame_for(shell));
+        self.not_shared = share_prompt(shell);
     }
 }
 

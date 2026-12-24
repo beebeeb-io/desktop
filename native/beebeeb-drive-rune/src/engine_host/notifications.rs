@@ -1,96 +1,48 @@
-//! The notification when files only you can open yet sit in a folder you share (DW-0531):
-//! one question per batch, without names, and its click opens the question in the Beebeeb
-//! window. The words are fixed here; the shell's platform layer shows them (`notice_rules`,
-//! `windows_toast`, `macos_notify` do not know this kind by name: the shell passes a
-//! `HostMessage::Notice` built from these words).
+//! The notices outside the window: the one function that shows them ([`show`]), and what the one about files only the
+//! person can open yet in a folder they share (DW-0531) says and does. One per batch
+//! (`SharedUi::take_only_yours_notice`), and its click opens the question in the window ([`clicked`]).
 //!
 //! Must not: name a folder, a person, a file or an address. Holds no token, key or link.
 
-#![allow(dead_code)]
-
-use std::sync::atomic::{AtomicBool, Ordering};
+use beebeeb_engine::host::Notice;
 
 /// The notification's title.
 pub const TITLE: &str = "You added something to a folder you share";
 /// Its line: no folder name, no file name, no person.
 pub const BODY: &str = "The others can't open it yet. Open Beebeeb if you want to share it.";
-/// Settings' line for this kind of notification.
+/// Settings' line for the switch this kind of notification is under.
 pub const SETTING_WORDS: &str = "When a file changed in two places, or isn't shared yet";
 
-/// Whether a click on the notification asked for the question to open.
-static CLICKED: AtomicBool = AtomicBool::new(false);
-
-/// One question per batch: raised when the first folder with files only you can open shows up,
-/// and not again until there is nothing left to ask (`folders` back to 0). `busy`: a question
-/// is already open, so no notification stands over it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OnlyYoursNotice {
-    shown: bool,
+/// A notice as a Windows toast (`windows_toast::show`) or a Mac notification (`macos_notify::show`): one rule
+/// (`notice_rules`), two OS calls.
+pub(crate) fn show(notice: &Notice) {
+    #[cfg(windows)]
+    crate::shell::platform::windows_toast::show(notice);
+    #[cfg(target_os = "macos")]
+    crate::shell::platform::macos_notify::show(notice);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = notice;
 }
 
-impl OnlyYoursNotice {
-    /// The window's poll: whether to show the notification now. One per batch.
-    pub fn due(&mut self, folders: usize, busy: bool) -> bool {
-        if folders == 0 {
-            self.shown = false;
-            return false;
-        }
-        if busy || self.shown {
-            return false;
-        }
-        self.shown = true;
-        true
-    }
+/// The main window, which a click opens on the question. Empty until the app has one (`shell::run`).
+#[cfg(any(windows, target_os = "macos"))]
+static MAIN: std::sync::Mutex<Option<rune::AppHandle<crate::State>>> = std::sync::Mutex::new(None);
 
-    /// Folders went back to none (everything was shared or the question was answered): the next
-    /// batch may raise its notification again.
-    pub fn clear(&mut self) {
-        self.shown = false;
-    }
-
-    /// Whether this notification was shown in the current batch.
-    pub fn was_shown(&self) -> bool {
-        self.shown
-    }
+/// Clicks go to this window. On a Mac the system is told who takes them, before the app's loop runs: the click that
+/// starts the app arrives as soon as it does.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn clicks_go_to(main: rune::AppHandle<crate::State>) {
+    *MAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main);
+    #[cfg(target_os = "macos")]
+    crate::shell::platform::macos_notify::take_clicks();
 }
 
-/// A click on the notification: the window takes it and opens the question (`take_click`).
-pub fn click() {
-    CLICKED.store(true, Ordering::SeqCst);
-}
-
-/// Whether a click is waiting; once: the window opens the question and clears it.
-pub fn take_click() -> bool {
-    CLICKED.swap(false, Ordering::SeqCst)
-}
-
-/// The words the notification shows: title and body, no names.
-pub fn words() -> (&'static str, &'static str) {
-    (TITLE, BODY)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_notification_per_batch_and_none_while_a_question_is_open() {
-        let mut notice = OnlyYoursNotice::default();
-        assert!(!notice.due(0, false));
-        assert!(notice.due(2, false), "the first folder asks once");
-        assert!(!notice.due(2, false), "not a second time in the same batch");
-        assert!(!notice.due(3, true), "nothing over an open question");
-        notice.clear();
-        assert!(notice.due(1, false), "a new batch asks again");
-        assert!(!notice.due(0, false));
-        assert!(notice.due(1, false));
-    }
-
-    #[test]
-    fn a_click_is_taken_once() {
-        let _ = take_click();
-        click();
-        assert!(take_click());
-        assert!(!take_click());
+/// The notification about files not shared yet was clicked. Called on a thread of the system's: the window is reached on
+/// its own turn.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn clicked() {
+    let main = MAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(main) = main {
+        main.update(|s, _| crate::shell::host::review_shares(s));
     }
 }

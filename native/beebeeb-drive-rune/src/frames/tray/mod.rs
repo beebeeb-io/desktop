@@ -57,6 +57,8 @@ pub enum Intent {
     OpenTrash,
     /// "Review…": the first file's choice (DW-0429).
     ReviewConflict,
+    /// "Review…" of files not shared yet: the window on their question (DW-0520).
+    ReviewShares,
     /// "Sign in" and "Unlock with Windows Hello": the window, which shows what the session
     /// needs (DW-1109, DW-0009).
     OpenWindow,
@@ -181,6 +183,7 @@ impl Ui {
             Action::Pause => vec![Intent::PauseSync],
             Action::Resume => vec![Intent::ResumeSync],
             Action::Review => vec![Intent::ReviewConflict, Intent::Close],
+            Action::ReviewShares => vec![Intent::ReviewShares, Intent::Close],
             Action::ShowProblems => vec![Intent::OpenSyncHistory { problems: true }, Intent::Close],
             Action::SignIn | Action::Unlock => vec![Intent::OpenWindow, Intent::Close],
             // The plans page opens in the browser, the installer takes over: the flyout is
@@ -336,6 +339,11 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
             Intent::OpenSyncHistory { .. } => go(s, Go::Go(Route::section(Section::SyncHistory))),
             Intent::OpenTrash => go(s, Go::Go(Route::section(Section::Trash))),
             Intent::ReviewConflict => go(s, Go::ReviewConflict { file: None }),
+            Intent::ReviewShares => {
+                if let Some(main) = &s.main {
+                    main.update(|state: &mut State, _| host::review_shares(state));
+                }
+            }
             Intent::OpenInFileExplorer => {
                 if let Err(error) = s.actions.open_in_file_explorer() {
                     log(format!("the flyout could not open File Explorer ({error:?})"));

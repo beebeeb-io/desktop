@@ -54,8 +54,9 @@ pub struct TrayInputs {
     /// How often Beebeeb answered the engine's own calls (`SyncView::server_answers`): a new one is when what did not
     /// load is asked again (`shell::ask_again`). Nothing the b or the flyout shows.
     pub server_answers: u64,
-    /// Files in shared folders that only you can open yet (DW-0532), by folder: `(folder name, files)`.
-    /// The b keeps its normal look; the flyout says so and Review... opens the question.
+    /// Files in shared folders that only you can open yet (DW-0532), by folder. The main window's state has them, not
+    /// the engine (`host::Shell::refresh`). The b keeps its normal look; the flyout says so and Review… opens the
+    /// question.
     pub not_shared: Vec<NotShared>,
 }
 
@@ -64,24 +65,21 @@ pub struct TrayInputs {
 pub struct NotShared {
     pub folder: String,
     pub files: u32,
-    /// One of these files can already be opened by somebody else (INDEX.md, DW-0532): the line
-    /// in place of "Only you can open them." is "The people in <folder> can't open them yet.".
+    /// One of them was moved here, so somebody may have opened it where it was before (INDEX.md, DW-0532): the line says
+    /// "The people in <folder> can't open them yet." in place of "Only you can open them.".
     pub somebody_else: bool,
 }
 
-/// The flyout's line about files only you can open yet (DW-0532): its title, its line and its button.
-#[allow(dead_code)]
+/// The flyout's words about files only you can open yet (DW-0532): its title and its line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharePrompt {
     pub title: String,
     pub line: String,
-    pub button: &'static str,
 }
 
 /// Files only you can open yet in a shared folder, when nothing more pressing is on (DW-1201's
 /// order: locked, signed out, paused, stopped, syncing and storage full come first). The b's
 /// icon, label and tooltip do not change: only the flyout shows this.
-#[allow(dead_code)]
 pub fn share_prompt(inputs: &TrayInputs) -> Option<SharePrompt> {
     if !inputs.signed_in
         || inputs.session_expired
@@ -101,24 +99,18 @@ pub fn share_prompt(inputs: &TrayInputs) -> Option<SharePrompt> {
         return None;
     }
     let title = format!("{files} {} not shared yet", if files == 1 { "file" } else { "files" });
+    let them = if files == 1 { "it" } else { "them" };
     let somebody_else = inputs.not_shared.iter().any(|f| f.somebody_else);
     let line = match inputs.not_shared.as_slice() {
-        [one] if somebody_else => format!("In {}. The people in {} can't open them yet.", one.folder, one.folder),
-        [one] => format!("In {}. Only you can open them.", one.folder),
+        [one] if somebody_else => format!("In {}. The people in {} can't open {them} yet.", one.folder, one.folder),
+        [one] => format!("In {}. Only you can open {them}.", one.folder),
         many if somebody_else => format!(
             "In {} folders you share. The people in them can't open them yet.",
             many.len()
         ),
-        many => format!(
-            "In {} folders you share. Only you can open them.",
-            many.len()
-        ),
+        many => format!("In {} folders you share. Only you can open them.", many.len()),
     };
-    Some(SharePrompt {
-        title,
-        line,
-        button: "Review\u{2026}",
-    })
+    Some(SharePrompt { title, line })
 }
 
 /// What the windows read again when the engine's word goes from one [`TrayInputs`] to the next.
@@ -678,7 +670,6 @@ mod tests {
         let prompt = share_prompt(&inputs).expect("files not shared yet");
         assert_eq!(prompt.title, "3 files not shared yet");
         assert_eq!(prompt.line, "In Lisbon trip. Only you can open them.");
-        assert_eq!(prompt.button, "Review\u{2026}");
         // A more pressing state wins: the b does not change, but the flyout says that instead.
         for stop in [
             |i: &mut TrayInputs| i.locked = true,
@@ -699,7 +690,7 @@ mod tests {
         let prompt = share_prompt(&inputs).expect("files not shared yet");
         assert_eq!(prompt.title, "4 files not shared yet");
         assert_eq!(prompt.line, "In 2 folders you share. Only you can open them.");
-        // One that somebody else can open already: the people who are there can't open it yet.
+        // One that was moved here: somebody may have opened it where it was before.
         inputs.not_shared = vec![NotShared {
             folder: "Lisbon trip".into(),
             files: 3,

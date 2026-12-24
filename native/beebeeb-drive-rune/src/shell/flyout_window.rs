@@ -11,7 +11,7 @@ use std::time::Instant;
 use rune::{AppHandle, Cx, El, Key, KeyEvent, Tx};
 
 use super::actions::{FixtureEngine, HostActions, ShellActions};
-use super::tray::{TrayInputs, TrayModel, tray_model};
+use super::tray::{NotShared, TrayInputs, TrayModel, tray_model};
 use super::{placeholder, platform, registry};
 use crate::State;
 
@@ -52,7 +52,16 @@ impl FlyoutState {
 
     /// Reads the tray inputs again. Called each time the flyout opens and when they change.
     pub fn refresh(&mut self) {
+        let not_shared = std::mem::take(&mut self.inputs.not_shared);
+        self.refresh_with(not_shared);
+    }
+
+    /// [`Self::refresh`], with the files not shared yet as the main window has them now: the engine does not say those.
+    pub fn refresh_with(&mut self, not_shared: Vec<NotShared>) {
         self.inputs = self.actions.tray_inputs();
+        if self.inputs.signed_in && !self.inputs.locked {
+            self.inputs.not_shared = not_shared;
+        }
         self.model = tray_model(&self.inputs);
         self.tray.follow(&self.inputs);
     }

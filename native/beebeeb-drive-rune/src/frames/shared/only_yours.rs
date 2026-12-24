@@ -916,6 +916,7 @@ fn tray_scene(s: &mut State, folders: &[(&str, u32)]) {
             .map(|(folder, files)| NotShared {
                 folder: (*folder).to_string(),
                 files: *files,
+                somebody_else: false,
             })
             .collect(),
         ..TrayInputs::default()

@@ -14,6 +14,7 @@ use super::only_yours::{self, Ask, Banner, Held, Screen};
 use crate::State;
 use crate::frames::shared::SharedUi;
 use crate::shell::app::GateState;
+use crate::shell::tray::NotShared;
 
 /// A batch is asked about when nothing came in for this long, or its oldest item waits this long, in seconds.
 const QUIET_SECS: i64 = 30;
@@ -93,7 +94,7 @@ impl SharedUi {
         self.waiting = Waiting { front, ..Waiting::default() };
     }
 
-    /// The files of each shared folder that wait for an answer, for the line by the clock and the one in Files:
+    /// The files of each shared folder that wait for an answer, for the line in Files:
     /// (folder, items).
     pub fn only_yours_waiting(&self) -> Vec<(String, usize)> {
         self.source
@@ -101,6 +102,22 @@ impl SharedUi {
             .iter()
             .map(|folder| (folder.folder_name.clone(), folder.items.iter().filter(|item| askable(item)).count()))
             .filter(|(_, items)| *items > 0)
+            .collect()
+    }
+
+    /// The same for the line by the clock (DW-0532), with whether somebody may have opened one of them already.
+    pub fn only_yours_by_the_clock(&self) -> Vec<NotShared> {
+        self.source
+            .only_yours()
+            .iter()
+            .filter_map(|folder| {
+                let files = folder.items.iter().filter(|item| askable(item)).count();
+                (files > 0).then(|| NotShared {
+                    folder: folder.folder_name.clone(),
+                    files: u32::try_from(files).unwrap_or(u32::MAX),
+                    somebody_else: folder.items.iter().any(|item| askable(item) && item.moved),
+                })
+            })
             .collect()
     }
 

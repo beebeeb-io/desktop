@@ -22,6 +22,7 @@ use chrono::{DateTime, Datelike, Local as LocalTime, TimeZone, Weekday};
 
 use super::source::{Action, Change, Changes, Hidden, MAX_ROWS, Origin, Snapshot, Status, Tile, What};
 use crate::frames::global::source::size_words;
+use crate::shell::tray::SharePrompt;
 
 /// The session gate, as the engine says it (`signin::gate::GateState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +144,9 @@ pub struct Facts {
     /// The state database exists and could not be read (not "nothing has synced yet"): the list says so
     /// and offers Try again, never an empty list.
     pub unreadable: bool,
+    /// Files only the person can open yet wait in folders they share (`shell::tray::share_prompt` of the shell's tray
+    /// state).
+    pub not_shared: Option<SharePrompt>,
 }
 
 /// "Open in Finder" is on when the shell says Beebeeb is in the file manager or the macOS Finder setup is `Ready`
@@ -252,6 +256,10 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
         };
     }
     if facts.report == Report::Idle {
+        // DW-0532: after everything about sync itself, before "Up to date".
+        if let Some(prompt) = &facts.not_shared {
+            return Status::NotShared(prompt.clone());
+        }
         return Status::UpToDate {
             files: local.files,
             last_change: newest(Some(local)).map(|at| last_change(at, now)),
@@ -273,6 +281,7 @@ fn offered(action: Action, gate: Gate) -> bool {
         Action::Pause
         | Action::Resume
         | Action::Review
+        | Action::ReviewShares
         | Action::ShowProblems
         | Action::TryAgain
         | Action::AddStorage
