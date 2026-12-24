@@ -105,6 +105,9 @@ pub struct LoopState {
     /// Held by a tick from its pull to the end of its passes, and by a mid-tick step for its whole run: a change is
     /// never sent while the pull or a reconcile pass reads the rows, and neither starts while one is being sent.
     pub(super) pull: tokio::sync::Mutex<()>,
+    /// The items the pulls beside a queue step changed since a tick last looked (Windows: its placeholder passes run
+    /// for them).
+    pub(super) changed_beside: std::sync::atomic::AtomicUsize,
 }
 
 impl LoopState {
@@ -307,6 +310,11 @@ impl EngineRunner {
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-support"))), allow(dead_code))]
     pub fn is_running(&self) -> bool {
         !self.stopping.load(Ordering::SeqCst) && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    /// The flag [`Self::abort`] sets first: a send outside the runner's task stops on it too.
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stopping.clone()
     }
 
     /// Test-only constructor: wraps an already-spawned task in a runner

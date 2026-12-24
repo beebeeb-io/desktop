@@ -1,6 +1,7 @@
 //! `lifecycle` — the `EngineBridge` impl for construction, accessors, the pass loop and its operation dispatch, split out of `engine_bridge.rs`.
 
 use super::*;
+use super::send_lanes::{SendQueue, Start, StepTurn, is_backup_op};
 
 impl EngineBridge {
     /// Build a bridge with its own private, never-flipped stop flag. Correct
@@ -49,8 +50,10 @@ impl EngineBridge {
             gone_from_old_place: Default::default(),
             left_behind: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
+            paused: Arc::new(AtomicBool::new(false)),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
+            applied_ahead: Default::default(),
             superseded: Default::default(),
             trash_hold: Default::default(),
             plain_folders: Default::default(),
@@ -178,12 +181,21 @@ impl EngineBridge {
         self
     }
 
+    /// Share the runner's pause: what is in flight finishes, and nothing more is started while it is set.
+    pub fn with_pause(mut self, paused: Arc<AtomicBool>) -> Self {
+        self.paused = paused;
+        self
+    }
+
     /// Review P2 (task 1888): a release asked for a pass that no committed pass has served yet. A released change may
     /// be a ghost folder's create the pass has not seen; sent now, it would make a folder the server already has a
     /// second time (anti-goal 1). The next successful tick runs the pass.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    ///
+    /// While one is owed only a save of a file the server has is started. Never on a Mac: its queue does not wait for
+    /// the pass.
     fn a_pass_is_owed(&self) -> bool {
-        self.resume.pass_wanted.load(Ordering::SeqCst) > self.resume.pass_served.load(Ordering::SeqCst)
+        cfg!(not(target_os = "macos"))
+            && self.resume.pass_wanted.load(Ordering::SeqCst) > self.resume.pass_served.load(Ordering::SeqCst)
     }
 
     /// The transfer board: the first listing (syncflow), tests, and a Windows range session's Activity row (LD-0105 W2).
@@ -345,27 +357,65 @@ impl EngineBridge {
     }
 
     pub async fn process_due_operations(&self, sync_root: &Path, now: i64) -> anyhow::Result<TransferLoopOutcome> {
-        self.process_due(sync_root, now, true).await
+        self.process_due(sync_root, now, StepScope::Everything).await
     }
 
     /// w36: [`Self::process_due_operations`] without the backup's uploads: the step a save's nudge gets while a tick
-    /// runs. The queue is sent oldest first, so a step that took the backup's uploads too would put a save behind
-    /// every one of them. Safe beside the tick's own step: an op one step is sending is skipped by the other
-    /// (`ops_in_flight`), and the claim keeps each file's order (a later change of a file waits while an earlier one
-    /// is queued, sent or not).
+    /// runs. While another whole step runs it only asks that one to look at the queue again ([`StepTurn`]).
     pub async fn process_due_changes(&self, sync_root: &Path, now: i64) -> anyhow::Result<TransferLoopOutcome> {
-        self.process_due(sync_root, now, false).await
+        self.process_due(sync_root, now, StepScope::Changes).await
+    }
+
+    /// The due changes of `file_id` alone, beside any other step: a save the viewer sends itself. An item another step
+    /// is sending is left to that step ([`Self::begin_item`]).
+    pub async fn process_due_file(
+        &self,
+        sync_root: &Path,
+        now: i64,
+        file_id: &str,
+    ) -> anyhow::Result<TransferLoopOutcome> {
+        self.process_due(sync_root, now, StepScope::File(file_id)).await
     }
 
     /// w36: `op_id` is this step's to send until the guard drops, or `None`: another step is sending it.
-    pub(super) fn begin_op(&self, op_id: &str) -> Option<OpInFlight<'_>> {
-        // Keyed by the database too: two engines (tests) can hold the same op id.
-        let key = format!("{}\u{0}{op_id}", self.db.file_key());
-        let mut in_flight = OPS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
-        in_flight.insert(key.clone()).then(|| OpInFlight {
-            ops: &OPS_IN_FLIGHT,
-            op_id: key,
-        })
+    pub(super) fn begin_op(&self, op_id: &str) -> Option<InFlight> {
+        InFlight::begin(format!("op\u{0}{}\u{0}{op_id}", self.queue_key()))
+    }
+
+    /// `file_id` is this step's until the guard drops, or `None`: another step is sending a change of the same item, and
+    /// two changes of one item are never sent at once.
+    pub(super) fn begin_item(&self, file_id: &str) -> Option<InFlight> {
+        InFlight::begin(format!("item\u{0}{}\u{0}{file_id}", self.queue_key()))
+    }
+
+    /// Which queue this bridge sends: two engines (tests) can hold the same ids. An in-memory database has no file.
+    fn queue_key(&self) -> String {
+        let key = self.db.file_key();
+        if key.is_empty() {
+            format!("{:p}", Arc::as_ptr(&self.db))
+        } else {
+            key
+        }
+    }
+
+    /// The due work of one step: listed for its scope, in the queue's order.
+    fn list_due(&self, scope: StepScope<'_>, at: i64) -> anyhow::Result<Vec<PendingOperation>> {
+        let mut due = self.db.list_due_operations(at)?;
+        due.retain(|op| scope.takes(op));
+        // A Mac's list has no parent gate (`DUE_PARENT_GATE_SQL`), and the folder's create is not in the list of one
+        // file: a change in a folder that is not made yet, and every later change of that file, is left to the runner's
+        // step, which makes the folder first.
+        if cfg!(target_os = "macos") && matches!(scope, StepScope::File(_)) {
+            for at in 0..due.len() {
+                if let Some(folder) = due[at].parent_id.as_deref()
+                    && self.db.has_queued_create_for(folder, None)?
+                {
+                    due.truncate(at);
+                    break;
+                }
+            }
+        }
+        Ok(due)
     }
 
     /// A save of `file_id` was refused because the file moved on. The pull passes over a file with a queued write, so
@@ -410,571 +460,791 @@ impl EngineBridge {
         }
     }
 
-    async fn process_due(&self, sync_root: &Path, now: i64, backups: bool) -> anyhow::Result<TransferLoopOutcome> {
-        let mut outcome = TransferLoopOutcome {
-            completed_op_ids: Vec::new(),
-            retried_op_ids: Vec::new(),
-            paused_op_ids: Vec::new(),
-            invalidated_item_ids: Vec::new(),
-            post_complete_errors: Vec::new(),
-            link_failed: false,
-            session_refused: false,
-            account_refused: false,
-            storage_country_refusals: Vec::new(),
-        };
+    /// One queue step: sends the due changes, several at once ([`SendQueue`] decides which), until nothing is left that
+    /// it could send. It looks at the queue again while it runs, so a save, or files added while a large one goes up,
+    /// do not wait for the next step.
+    async fn process_due(
+        &self,
+        sync_root: &Path,
+        now: i64,
+        mut scope: StepScope<'_>,
+    ) -> anyhow::Result<TransferLoopOutcome> {
+        use futures_util::StreamExt;
+        let mut outcome = TransferLoopOutcome::default();
         #[cfg(target_os = "windows")]
         if !self.is_stopping() {
             crate::windows_cf::upload_finalization::retry(&self.db, sync_root);
         }
-        let mut due = DueOperations::new(self.db.list_due_operations(now)?);
+        let mut turn = match scope {
+            StepScope::File(_) => None,
+            StepScope::Everything | StepScope::Changes => match StepTurn::take(self.queue_key(), matches!(scope, StepScope::Everything)) {
+                Some(turn) => Some(turn),
+                None => return Ok(outcome),
+            },
+        };
         let _keys_of_pass = self.keep_share_keys();
         // 0.9.4: since when this step lets changes that were never sent past a brake that is on.
         let mut asking_since: Option<std::time::Instant> = None;
+        let clock = StepClock::new(now);
+        let limited = crate::config::DesktopConfig::load_for(self.identity).is_ok_and(|c| c.upload_kbps_limit > 0);
+        let mut queue = SendQueue::new(limited);
+        // The ids are read before the list: a change queued between the two is in the list, and in the first look.
+        let mut known = match scope {
+            StepScope::File(_) => HashSet::new(),
+            StepScope::Everything | StepScope::Changes => self.db.operation_ids()?,
+        };
+        let mut listed_at = tokio::time::Instant::now();
+        queue.replace(&self.db, self.list_due(scope, now)?)?;
+        let mut list_cost = listed_at.elapsed();
+        let mut looked_at = listed_at;
 
-        while let Some(op) = due.next(&self.db, now)? {
-            // stop draining
-            // the queue the instant a caller asks this engine to stop,
-            // rather than finishing every due operation first. `abort()`'s
-            // graceful window is bounded (3s) before it force-terminates the
-            // whole task — a caller waiting on that to purge the queue on
-            // sign-out needs this loop to actually stop promptly on its own,
-            // not "eventually, once the batch happens to finish".
-            if self.is_stopping() {
-                break;
-            }
-            // Review P2 (task 1888): a release that asked for a pass after this list was read stops the queue here, so
-            // a released ghost create is never sent before a pass has seen it; the next successful tick runs the pass.
-            #[cfg(not(target_os = "macos"))]
-            if self.a_pass_is_owed() {
-                break;
-            }
-            // w36: a backup upload is the tick's own step's (every backup op carries its folder's key).
-            if !backups && op.backup_source_key.is_some() {
-                continue;
-            }
-            // 0.9.4: the account refused one upload after another: those that failed before ask again in a moment. One
-            // that was never sent asks once, so a small change that still fits is not held behind the others; for a while
-            // per step, as the next pull and the trash that makes room wait for the step. The rest ask in the next ones.
-            if self.refusal_brake.holds(&op.kind)
-                && (op.attempts > 0
-                    || asking_since.get_or_insert_with(std::time::Instant::now).elapsed() > retry_rule::ASKING_PER_STEP)
-            {
-                continue;
-            }
-            // w36: another step is sending this op; that attempt records its outcome.
-            let Some(_in_flight) = self.begin_op(&op.op_id) else {
-                continue;
-            };
-            // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
-            // read. Asked under the guard above, which is held until that time is set.
-            if op.kind == OperationKind::TrashFile
-                && let Some(trash) = self.db.get_operation(&op.op_id)?
-                && trash.next_retry_at > due.present(now)
-            {
-                continue;
-            }
-            // The list is read once per pass, and an upload that lands moves
-            // the later ops of its file along (`StateDb::apply_landing`),
-            // so run each op as it is NOW: the claim re-reads it, enforces its
-            // file's content order and marks this attempt, in one transaction.
-            // Every write that records the attempt's outcome names the claim.
-            // Every outcome below that changes how an item is presented (spec §9.1) puts the
-            // item's id in `invalidated_item_ids`, once its transaction committed, so the tick's
-            // one working-set signal tells the system to read it again. Without it a park
-            // reached Finder only at the next unrelated signal, and the person could keep
-            // editing a file whose saves would not upload.
-            self.seam("claim:before_tx");
-            let claimed = match self.db.claim_operation(&op.op_id, now)? {
-                // Waiting for an earlier content op of its file is not an attempt.
-                ClaimOutcome::Gone => continue,
-                ClaimOutcome::Wait => {
-                    self.trash_goes_without_a_key(&op, sync_root)?;
-                    continue;
+        let mut lanes = futures_util::stream::FuturesUnordered::new();
+        // Something landed or was asked for that can make more due: list again when nothing listed can start.
+        let mut list_again = false;
+        // Something may stand in the queue before what this step would add (a trash it left to the list, a change whose
+        // outcome could not be written): nothing is added until the whole list, which has the order, is read.
+        let mut whole_list_owed = false;
+        // Ops that moved under their attempt, and when: this step leaves them alone for a while.
+        let mut moved: HashMap<String, tokio::time::Instant> = HashMap::new();
+        // Nothing more is started until then: the account was refused for a while, or the queue could not be read or
+        // written. A step that a large file keeps open for hours goes on after it, as the next tick would.
+        let mut closed_until: Option<tokio::time::Instant> = None;
+        let mut failed: Option<anyhow::Error> = None;
+        let mut stopping_since: Option<tokio::time::Instant> = None;
+        loop {
+            if !lanes.is_empty() && closed_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                closed_until = None;
+                // Not from the old list: a change that went wrong is off it, and one behind it would pass it.
+                queue.drop_waiting();
+                whole_list_owed = true;
+                list_again = true;
+                if let Some(error) = failed.take() {
+                    tracing::warn!(%error, "a queue step could not read or write the queue; it goes on");
                 }
-                ClaimOutcome::Dropped(released) => {
-                    self.unlink_released(&released);
-                    continue;
-                }
-                // The hand-over committed (spec §8.4); the successor itself still waits.
-                ClaimOutcome::WaitAfterHandOver(took_over) => {
-                    self.after_hand_over(&op, &took_over);
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    continue;
-                }
-                ClaimOutcome::Claimed(claimed) => {
-                    if let Some(took_over) = &claimed.took_over {
-                        self.after_hand_over(&claimed.op, took_over);
-                        outcome.invalidated_item_ids.extend(claimed.op.file_id.clone());
+            }
+            while closed_until.is_none() && !self.is_stopping() && !self.paused.load(Ordering::Relaxed) {
+                let started = queue.start_next(&self.db, self.a_pass_is_owed(), &mut |op| {
+                    self.start_op(op, sync_root, &clock, &mut outcome, &mut asking_since)
+                });
+                match started {
+                    Ok(Some(job)) => lanes.push(self.send_one(job, sync_root, &clock)),
+                    Ok(None) => break,
+                    Err(error) => {
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        failed.get_or_insert(error);
                     }
-                    *claimed
                 }
-                // The park committed in the claim's transaction, with any hand-over: the
-                // successor is the op that parked, so its id covers both.
-                ClaimOutcome::Parked {
-                    op_id,
-                    file_id,
-                    reason,
-                    took_over,
-                } => {
-                    if let Some(took_over) = &took_over {
-                        self.after_hand_over(&op, took_over);
+            }
+            let may_list = closed_until.is_none()
+                && !self.is_stopping()
+                && !self.a_pass_is_owed()
+                && !self.paused.load(Ordering::Relaxed);
+            let mut look = false;
+            if lanes.is_empty() {
+                if !may_list {
+                    break;
+                }
+                if !list_again {
+                    // Nothing in flight, nothing that can start and nothing new: the step is over.
+                    if turn.as_mut().is_none_or(StepTurn::end) {
+                        break;
                     }
-                    log_parked(&op_id, file_id.as_deref(), reason);
-                    outcome.invalidated_item_ids.extend(file_id);
-                    outcome.retried_op_ids.push(op_id);
-                    continue;
+                    list_again = true;
                 }
-            };
-            let op = claimed.op.clone();
-            let result = self
-                .execute_operation(&claimed, sync_root, now, &mut outcome.post_complete_errors)
-                .await
-                .map_err(land_error_to_anyhow);
-            self.seam("outcome:before_tx");
-            // §8.6 rule 6: an upload whose completion is recorded never parks, is never paused
-            // and is never abandoned: whatever failed, its retry repeats the landing (rule 4).
-            // Write-keyed: only a File Provider write records a completion.
-            let completed = matches!(&result, Err(error) if engine_cause::<QueueStateMoved>(error).is_none())
-                && claimed.write.is_some()
-                && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
-                && self
-                    .db
-                    .get_upload_resume(&op.op_id)?
-                    .and_then(|resume| resume.completed_version)
-                    .is_some();
-            match result {
-                Ok(done) => {
-                    let release = match done {
-                        OpDone::Remove { release } => {
-                            if !self
-                                .db
-                                .finish_claimed(&op.op_id, &claimed.claim_id, release.as_deref())?
-                            {
-                                log_queue_state_moved(&op.op_id, "landing");
-                                continue;
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(sent) = lanes.next() => {
+                        let SentOp { op_id, outcome: one, settled } = sent;
+                        queue.finished(&op_id);
+                        if one.refused_for_now {
+                            closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        }
+                        outcome.absorb(one);
+                        match settled {
+                            Ok(Settled::FolderLanded | Settled::UploadLanded) => list_again = true,
+                            Ok(Settled::Recorded) => {}
+                            Ok(Settled::Moved) => {
+                                moved.insert(op_id, tokio::time::Instant::now());
                             }
-                            release
+                            Err(error) => {
+                                closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                                failed.get_or_insert(error);
+                            }
                         }
-                        // The landing transaction removed the op.
-                        OpDone::Removed { release } => release,
-                        // LD-0113: a backup op dropped with no record; the next pass queues the file again.
-                        OpDone::Dropped => {
-                            outcome.retried_op_ids.push(op.op_id);
-                            continue;
-                        }
-                    };
-                    // LD-0113: a backup claim never releases a path to unlink (its source is the person's own file).
-                    let release = match claimed.origin {
-                        crate::state_db::OpOrigin::Backup => None,
-                        crate::state_db::OpOrigin::Sync => release,
-                    };
-                    if let Some(path) = release.as_deref() {
-                        crate::staged_payload::remove_or_log(&self.db, Path::new(path));
                     }
-                    if let Some(file_id) = &op.file_id {
-                        outcome.invalidated_item_ids.push(file_id.clone());
-                    }
-                    self.refusal_brake.landed(&op.kind);
-                    if op.kind == OperationKind::CreateFolder {
-                        due.folder_landed();
-                    }
-                    if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile) {
-                        due.upload_landed();
-                    }
-                    outcome.completed_op_ids.push(op.op_id);
+                    () = tokio::time::sleep(STEP_POLL) => {}
                 }
-                // The attempt already logged the step that found the op gone.
-                Err(error) if engine_cause::<QueueStateMoved>(&error).is_some() => continue,
-                Err(error) if !completed && engine_cause::<ParkNow>(&error).is_some() => {
-                    let reason = engine_cause::<ParkNow>(&error)
-                        .map(|park| park.0)
-                        .unwrap_or(ParkReason::BaseUnknown);
-                    if !self.db.park_claimed(&op.op_id, &claimed.claim_id, reason, now)? {
-                        log_queue_state_moved(&op.op_id, "park");
-                        continue;
+                if self.is_stopping() {
+                    // A stop (sign-out, lock, quit) waits 3 s for the whole engine: what is about to be answered gets
+                    // a moment to be recorded, and what is not is dropped here, with the bridge it borrows.
+                    let since = *stopping_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= STOP_GRACE {
+                        break;
                     }
-                    log_parked(&op.op_id, op.file_id.as_deref(), reason);
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
+                    continue;
                 }
-                // New bytes are where this rename took a shared file from. No try is used up: the delete that ends a save
-                // takes back only a rename that was not tried. It is asked again after as long as it waits.
-                Err(error) if engine_cause::<super::shared_create::StepOfASave>(&error).is_some() => {
-                    let wait = now
-                        .saturating_sub(op.created_at)
-                        .clamp(retry_delay_seconds(1), retry_delay_seconds(i64::MAX));
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        op.attempts,
-                        now.saturating_add(wait),
-                        Some(crate::state_db::WAITS_FOR_ITEM_KEY),
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
-                    }
-                    if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
-                        tracing::info!(op_id = %op.op_id, "a rename of a shared item waits: a new file is at its old place");
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
-                }
-                // The delete of a shared item was refused for good: it is dropped, and the item is here again.
-                Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
-                    if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
-                        // No delete of the person's: nothing to tell or list.
-                        if !self.db.drop_refused_trash(&op, &claimed.claim_id, None)? {
-                            log_queue_state_moved(&op.op_id, "shared_trash");
-                            continue;
-                        }
-                        crate::state_db::note_places_freed();
-                        tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
-                    } else if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
-                        log_queue_state_moved(&op.op_id, "shared_trash");
-                        continue;
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                }
-                // A stale base never becomes valid again: the server's version only grows
-                // (spec §8.4). A File Provider write parks at once, and so does every other
-                // upload sent with a base (a sync-folder edit, task 1640), its bytes kept; an
-                // upload without a base keeps today's retries.
-                Err(error)
-                    if !completed
-                        && init_conflict_class(&error) == Some(crate::api_client::InitConflictClass::StaleBase)
-                        && (claimed.write.is_some() || op.base_version.is_some()) =>
-                {
-                    if !self
+                look = may_list && looked_at.elapsed() >= LOOK_EVERY;
+            }
+            if look {
+                looked_at = tokio::time::Instant::now();
+                list_again |= turn.as_ref().is_some_and(StepTurn::asked_again);
+                if turn.is_some() {
+                    // What was queued since: read from the newest row back to one this step knows.
+                    let read = self
                         .db
-                        .park_claimed(&op.op_id, &claimed.claim_id, ParkReason::StaleBase, now)?
-                    {
-                        log_queue_state_moved(&op.op_id, "park");
+                        .operations_queued_since(&known)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|mut new| {
+                            known.extend(new.iter().map(|op| op.op_id.clone()));
+                            new.retain(|op| {
+                                scope.takes(op) && op.next_retry_at <= clock.present() && op.attempts < op.max_attempts
+                            });
+                            // A trash goes after the changes queued before it. This step may have dropped one of those
+                            // as not due yet, and only the whole list has it in front of the trash. What was queued
+                            // after the trash waits for that list too, or it would pass the trash.
+                            if whole_list_owed {
+                                new.clear();
+                            } else if let Some(at) = new.iter().position(|op| op.kind == OperationKind::TrashFile) {
+                                new.truncate(at);
+                                whole_list_owed = true;
+                            }
+                            Ok(queue.append(&self.db, new)?)
+                        });
+                    // What is in flight is still answered and recorded; nothing more is started for a while.
+                    if let Err(error) = read {
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        failed.get_or_insert(error);
                         continue;
                     }
-                    log_refused_upload(
-                        &op,
-                        op.attempts.saturating_add(1),
-                        crate::api_client::InitConflictClass::StaleBase,
-                        true,
-                    );
-                    if claimed.write.is_some()
-                        && let Some(file_id) = op.file_id.as_deref()
-                    {
-                        self.learn_refusing_version(file_id).await;
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
                 }
-                // The item's key is not here yet: nothing was changed, and the change is asked again without using up its
-                // attempts. For a new item in somebody else's folder a try is none: it rests, however many there are.
-                Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
-                    let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
-                        (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
-                    } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
-                        // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
-                        let longest = retry_delay_seconds(i64::MAX);
-                        (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))
-                    } else {
-                        let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
-                        (attempts, retry_delay_seconds(attempts))
-                    };
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        attempts,
-                        now.saturating_add(wait),
-                        Some(crate::state_db::WAITS_FOR_ITEM_KEY),
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
+                // A change that failed in this step waits out its backoff; a step that a large file keeps open for
+                // hours takes it again when it is due.
+                list_again |= whole_list_owed;
+                list_again |= queue.has_room() && listed_at.elapsed() >= LIST_AGAIN_FOR_RETRIES;
+            }
+            // The tick's own step was turned away by this one: the backup's uploads it would have sent are this step's
+            // now.
+            if turn.as_ref().is_some_and(StepTurn::backups_asked) {
+                scope = StepScope::Everything;
+                list_again = true;
+            }
+            // A list of a long queue is not free: at most a twentieth of the step's time goes to reading it.
+            let spaced = listed_at.elapsed() >= LOOK_EVERY.max(list_cost * 20);
+            if may_list && list_again && (lanes.is_empty() || (spaced && (whole_list_owed || queue.has_room()))) {
+                list_again = false;
+                listed_at = tokio::time::Instant::now();
+                let read = self.list_due(scope, clock.present()).and_then(|mut due| {
+                    due.retain(|op| moved.get(&op.op_id).is_none_or(|at| at.elapsed() >= LIST_AGAIN_FOR_RETRIES));
+                    Ok(queue.replace(&self.db, due)?)
+                });
+                match read {
+                    Ok(()) => whole_list_owed = false,
+                    Err(error) => {
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        failed.get_or_insert(error);
                     }
-                    if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
-                        tracing::info!(op_id = %op.op_id, "a queued change waits for the key of its item");
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
                 }
-                // LD-0113 §6.3: the server refused a change of a protected folder (the Backups root).
-                // It never becomes allowed, so the op is dropped, never retried or held, and the local
-                // state is put back.
-                // Review (2026-11-07): a backup op is the backup's own write, not a drive change: nothing in the sync
-                // root to put back and nothing to tell the person. It is dropped and the next pass decides again.
+                list_cost = listed_at.elapsed();
+            }
+        }
+        match failed {
+            Some(error)
+                if outcome.completed_op_ids.is_empty()
+                    && outcome.retried_op_ids.is_empty()
+                    && outcome.paused_op_ids.is_empty()
+                    && outcome.invalidated_item_ids.is_empty() =>
+            {
                 Err(error)
-                    if !completed
-                        && claimed.origin == crate::state_db::OpOrigin::Backup
-                        && protected_folder_refusal(&error).is_some() =>
-                {
-                    if !self.db.drop_backup_op_claimed(&op.op_id, &claimed.claim_id)? {
-                        log_queue_state_moved(&op.op_id, "backup_protected");
-                        continue;
-                    }
-                    tracing::warn!(op_id = %op.op_id, "backup: the server refused a backup write as protected; dropped");
-                    outcome.retried_op_ids.push(op.op_id);
+            }
+            // What did land, park or pause is told all the same; the rest is asked again by the next step.
+            Some(error) => {
+                tracing::warn!(%error, "operation queue processing failed");
+                Ok(outcome)
+            }
+            None => Ok(outcome),
+        }
+    }
+
+    /// Take one due change for this step: the two guards, the row as it is now, and its claim.
+    fn start_op(
+        &self,
+        op: &mut PendingOperation,
+        sync_root: &Path,
+        clock: &StepClock,
+        outcome: &mut TransferLoopOutcome,
+        asking_since: &mut Option<std::time::Instant>,
+    ) -> anyhow::Result<Start<ClaimedJob>> {
+        // 0.9.4: the account refused one upload after another: those that failed before ask again in a moment. One
+        // that was never sent asks once, so a small change that still fits is not held behind the others; for a while
+        // per step, as the next pull and the trash that makes room wait for the step. The rest ask in the next ones.
+        if self.refusal_brake.holds(&op.kind)
+            && (op.attempts > 0
+                || asking_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    > retry_rule::ASKING_PER_STEP)
+        {
+            return Ok(Start::Skip);
+        }
+        // w36: another step is sending this op; that attempt records its outcome.
+        let Some(op_guard) = self.begin_op(&op.op_id) else {
+            return Ok(Start::Skip);
+        };
+        // Read again under the guard: the list may be minutes old, and another step may have sent this op since and
+        // recorded a failure. Its backoff holds here too.
+        match self.db.get_operation(&op.op_id)? {
+            Some(fresh) if fresh.next_retry_at <= clock.present() => *op = fresh,
+            _ => return Ok(Start::Skip),
+        }
+        // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
+        // read. Asked under the guard above, which is held until that time is set.
+        if op.kind == OperationKind::TrashFile
+            && let Some(trash) = self.db.get_operation(&op.op_id)?
+            && trash.next_retry_at > clock.present()
+        {
+            return Ok(Start::Skip);
+        }
+        let item_guard = match op.file_id.as_deref() {
+            Some(file_id) => match self.begin_item(file_id) {
+                Some(guard) => Some(guard),
+                None => return Ok(Start::Busy),
+            },
+            None => None,
+        };
+        // The list is read once per pass, and an upload that lands moves
+        // the later ops of its file along (`StateDb::apply_landing`),
+        // so run each op as it is NOW: the claim re-reads it, enforces its
+        // file's content order and marks this attempt, in one transaction.
+        // Every write that records the attempt's outcome names the claim.
+        // Every outcome that changes how an item is presented (spec §9.1) puts the
+        // item's id in `invalidated_item_ids`, once its transaction committed, so the tick's
+        // one working-set signal tells the system to read it again. Without it a park
+        // reached Finder only at the next unrelated signal, and the person could keep
+        // editing a file whose saves would not upload.
+        self.seam("claim:before_tx");
+        let claimed = match self.db.claim_operation(&op.op_id, clock.now())? {
+            // Waiting for an earlier content op of its file is not an attempt.
+            ClaimOutcome::Gone => return Ok(Start::Skip),
+            ClaimOutcome::Wait => {
+                self.trash_goes_without_a_key(op, sync_root)?;
+                return Ok(Start::Skip);
+            }
+            ClaimOutcome::Dropped(released) => {
+                self.unlink_released(&released);
+                return Ok(Start::Skip);
+            }
+            // The hand-over committed (spec §8.4); the successor itself still waits.
+            ClaimOutcome::WaitAfterHandOver(took_over) => {
+                self.after_hand_over(op, &took_over);
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                return Ok(Start::Skip);
+            }
+            ClaimOutcome::Claimed(claimed) => {
+                if let Some(took_over) = &claimed.took_over {
+                    self.after_hand_over(&claimed.op, took_over);
+                    outcome.invalidated_item_ids.extend(claimed.op.file_id.clone());
                 }
-                // 0.9.3: its folder is in the Trash, so it was not sent: no attempt is of use until that changes. It
-                // stops as given up; `repair_ops_under_trashed` makes it due again.
-                Err(error) if engine_cause::<FolderInTrash>(&error).is_some() => {
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        op.max_attempts,
-                        now,
-                        Some(&error.to_string()),
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
-                    }
-                    self.abandon_upload_after_give_up(&op).await;
-                    tracing::info!(op_id = %op.op_id, "a queued change stopped: its folder is in the Trash");
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
+                *claimed
+            }
+            // The park committed in the claim's transaction, with any hand-over: the
+            // successor is the op that parked, so its id covers both.
+            ClaimOutcome::Parked {
+                op_id,
+                file_id,
+                reason,
+                took_over,
+            } => {
+                if let Some(took_over) = &took_over {
+                    self.after_hand_over(op, took_over);
                 }
-                // A rename 0.8.25 could not send, of an item renamed or moved elsewhere since: it stops, listed, and the
-                // account keeps the newer one, which comes here with the next full list. The mark goes last: cut before
-                // that, a later Try again asks the account once more.
-                Err(error) if engine_cause::<super::release_refused::ChangedElsewhere>(&error).is_some() => {
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        op.max_attempts,
-                        now,
-                        Some(&error.to_string()),
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
-                    }
-                    self.db.too_old_rename_stopped(&op.op_id)?;
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    {
-                        self.put_back_a_refused_rename(&op, &error, &mut outcome);
-                        self.db.request_resnapshot()?;
-                    }
-                    tracing::info!(op_id = %op.op_id, "a queued change stopped: renamed or moved elsewhere since");
-                    outcome.retried_op_ids.push(op.op_id);
-                }
-                Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
-                    if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
-                        log_queue_state_moved(&op.op_id, "protected");
-                        continue;
-                    }
-                    let words = protected_folder_refusal(&error).unwrap_or_default();
-                    self.restore_after_protected_refusal(&op, sync_root, &words);
-                    // The Files window moved the row when it queued the op; the server will never have the change. (On
-                    // Windows `restore_after_protected_refusal` did that already.)
-                    #[cfg(target_os = "macos")]
-                    self.put_back_a_refused_rename(&op, &error, &mut outcome);
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                }
-                // The move this save carried was refused for good and is put back: the edit is due again at once, for
-                // the folder its file is in now. No attempt of the edit's own.
-                Err(error) if engine_cause::<SaveMovePutBack>(&error).is_some() => {
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        op.attempts,
-                        now,
-                        Some(&error.to_string()),
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
-                }
-                Err(error) => {
-                    let finder_write = claimed.write.is_some()
-                        && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile);
-                    // §8.4: for a File Provider write, a refusal the person cures is a quota refusal.
-                    let class = if finder_write && is_curable_refusal(&error) {
-                        OperationFailureClass::Quota
-                    } else {
-                        classify_operation_error(&error.to_string())
-                    };
-                    outcome.link_failed |= crate::link_health::classify_error(&error).is_some();
-                    outcome.session_refused |= class == OperationFailureClass::Auth;
-                    let waits = if completed || finder_write {
-                        None
-                    } else {
-                        super::retry_rule::waiting_cures(&op, class, &error)
-                    };
-                    if waits == Some(AttemptState::AccountRefused) {
-                        self.refusal_brake.refused(&op.kind);
-                    }
-                    outcome.account_refused |=
-                        waits == Some(AttemptState::AccountRefused) || (finder_write && is_curable_refusal(&error));
-                    // m-11: a recorded completion is never paused (a busy database reads as
-                    // `Locked`), because a paused op is not listed again.
-                    let stage = if completed {
-                        AttemptState::Completed
-                    } else if let Some(waits) = waits {
-                        waits
-                    } else if !finder_write {
-                        AttemptState::Upload
-                    } else if finder_write_failure_is_transient(class, &error) {
-                        AttemptState::FinderWriteTransient
-                    } else {
-                        AttemptState::FinderWriteFinal
-                    };
-                    // Fix-all 2, item 17 (0.9.4: on Windows too): a rename or move the server refused for good. Its row
-                    // was moved by the Files window (or the watcher) when the op was queued, and it holds against the
-                    // server's rows until the op is gone or put back: the old place comes back here, with the file under
-                    // a folder's new name.
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    let refused_rename = !completed
-                        && waits.is_none()
-                        && is_final_refusal(class, &error)
-                        // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
-                        // A folder the server does not have yet is a 400.
-                        && !(matches!(error_http_status(&error), Some(400 | 404)) && self.create_not_landed(&op));
-                    match failed_attempt_rule(class, stage) {
-                        // Asked again it is refused again, and until then the item would be hidden here.
-                        FailedAttemptRule::Pause(OperationPauseReason::Permission)
-                            if Self::is_ended_delete(&op, &claimed.origin, &error) =>
+                log_parked(&op_id, file_id.as_deref(), reason);
+                outcome.invalidated_item_ids.extend(file_id);
+                outcome.retried_op_ids.push(op_id);
+                return Ok(Start::Skip);
+            }
+        };
+        Ok(Start::Go(ClaimedJob {
+            claimed,
+            _guards: (op_guard, item_guard),
+        }))
+    }
+
+    /// One lane's work: send the claimed change and record what became of it. The guards go after the record.
+    async fn send_one(&self, job: ClaimedJob, sync_root: &Path, clock: &StepClock) -> SentOp {
+        let ClaimedJob { claimed, _guards } = job;
+        let op_id = claimed.op.op_id.clone();
+        let mut outcome = TransferLoopOutcome::default();
+        let result = self
+            .execute_operation(&claimed, sync_root, clock.now(), &mut outcome.post_complete_errors)
+            .await
+            .map_err(land_error_to_anyhow);
+        let settled = self.settle(claimed, result, sync_root, clock.now(), &mut outcome).await;
+        SentOp {
+            op_id,
+            outcome,
+            settled,
+        }
+    }
+
+    /// Record what became of one attempt (`result`) in the queue, and in `outcome`. Every write names the claim.
+    async fn settle(
+        &self,
+        claimed: ClaimedOp,
+        result: anyhow::Result<OpDone>,
+        sync_root: &Path,
+        now: i64,
+        outcome: &mut TransferLoopOutcome,
+    ) -> anyhow::Result<Settled> {
+        let op = claimed.op.clone();
+        self.seam("outcome:before_tx");
+        // §8.6 rule 6: an upload whose completion is recorded never parks, is never paused
+        // and is never abandoned: whatever failed, its retry repeats the landing (rule 4).
+        // Write-keyed: only a File Provider write records a completion.
+        let completed = matches!(&result, Err(error) if engine_cause::<QueueStateMoved>(error).is_none())
+            && claimed.write.is_some()
+            && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+            && self
+                .db
+                .get_upload_resume(&op.op_id)?
+                .and_then(|resume| resume.completed_version)
+                .is_some();
+        match result {
+            Ok(done) => {
+                let release = match done {
+                    OpDone::Remove { release } => {
+                        if !self
+                            .db
+                            .finish_claimed(&op.op_id, &claimed.claim_id, release.as_deref())?
                         {
-                            if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
+                            log_queue_state_moved(&op.op_id, "landing");
+                            return Ok(Settled::Moved);
+                        }
+                        release
+                    }
+                    // The landing transaction removed the op.
+                    OpDone::Removed { release } => release,
+                    // LD-0113: a backup op dropped with no record; the next pass queues the file again.
+                    OpDone::Dropped => {
+                        outcome.retried_op_ids.push(op.op_id);
+                        return Ok(Settled::Recorded);
+                    }
+                };
+                // LD-0113: a backup claim never releases a path to unlink (its source is the person's own file).
+                let release = match claimed.origin {
+                    crate::state_db::OpOrigin::Backup => None,
+                    crate::state_db::OpOrigin::Sync => release,
+                };
+                if let Some(path) = release.as_deref() {
+                    crate::staged_payload::remove_or_log(&self.db, Path::new(path));
+                }
+                if let Some(file_id) = &op.file_id {
+                    outcome.invalidated_item_ids.push(file_id.clone());
+                }
+                self.refusal_brake.landed(&op.kind);
+                outcome.completed_op_ids.push(op.op_id);
+                return Ok(match op.kind {
+                    OperationKind::CreateFolder => Settled::FolderLanded,
+                    OperationKind::UploadVersion | OperationKind::UploadFile => Settled::UploadLanded,
+                    _ => Settled::Recorded,
+                });
+            }
+            // The attempt already logged the step that found the op gone.
+            Err(error) if engine_cause::<QueueStateMoved>(&error).is_some() => return Ok(Settled::Moved),
+            Err(error) if !completed && engine_cause::<ParkNow>(&error).is_some() => {
+                let reason = engine_cause::<ParkNow>(&error)
+                    .map(|park| park.0)
+                    .unwrap_or(ParkReason::BaseUnknown);
+                if !self.db.park_claimed(&op.op_id, &claimed.claim_id, reason, now)? {
+                    log_queue_state_moved(&op.op_id, "park");
+                    return Ok(Settled::Moved);
+                }
+                log_parked(&op.op_id, op.file_id.as_deref(), reason);
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // New bytes are where this rename took a shared file from. No try is used up: the delete that ends a save
+            // takes back only a rename that was not tried. It is asked again after as long as it waits.
+            Err(error) if engine_cause::<super::shared_create::StepOfASave>(&error).is_some() => {
+                let wait = now
+                    .saturating_sub(op.created_at)
+                    .clamp(retry_delay_seconds(1), retry_delay_seconds(i64::MAX));
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    op.attempts,
+                    now.saturating_add(wait),
+                    Some(crate::state_db::WAITS_FOR_ITEM_KEY),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
+                    tracing::info!(op_id = %op.op_id, "a rename of a shared item waits: a new file is at its old place");
+                }
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // The delete of a shared item was refused for good: it is dropped, and the item is here again.
+            Err(error) if !completed && self.is_refused_shared_trash(&op, &error) => {
+                if engine_cause::<super::shared_create::SavedUnderOtherCapitals>(&error).is_some() {
+                    // No delete of the person's: nothing to tell or list.
+                    if !self.db.drop_refused_trash(&op, &claimed.claim_id, None)? {
+                        log_queue_state_moved(&op.op_id, "shared_trash");
+                        return Ok(Settled::Moved);
+                    }
+                    crate::state_db::note_places_freed();
+                    tracing::info!(op_id = %op.op_id, "the delete of a shared item was a step of a save; the item is put back");
+                } else if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
+                    log_queue_state_moved(&op.op_id, "shared_trash");
+                    return Ok(Settled::Moved);
+                }
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+            }
+            // A stale base never becomes valid again: the server's version only grows
+            // (spec §8.4). A File Provider write parks at once, and so does every other
+            // upload sent with a base (a sync-folder edit, task 1640), its bytes kept; an
+            // upload without a base keeps today's retries.
+            Err(error)
+                if !completed
+                    && init_conflict_class(&error) == Some(crate::api_client::InitConflictClass::StaleBase)
+                    && (claimed.write.is_some() || op.base_version.is_some()) =>
+            {
+                if !self
+                    .db
+                    .park_claimed(&op.op_id, &claimed.claim_id, ParkReason::StaleBase, now)?
+                {
+                    log_queue_state_moved(&op.op_id, "park");
+                    return Ok(Settled::Moved);
+                }
+                log_refused_upload(
+                    &op,
+                    op.attempts.saturating_add(1),
+                    crate::api_client::InitConflictClass::StaleBase,
+                    true,
+                );
+                if claimed.write.is_some()
+                    && let Some(file_id) = op.file_id.as_deref()
+                {
+                    self.learn_refusing_version(file_id).await;
+                }
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // The item's key is not here yet: nothing was changed, and the change is asked again without using up its
+            // attempts. For a new item in somebody else's folder a try is none: it rests, however many there are.
+            Err(error) if !completed && upload_v2::waits_for_its_items_key(&error) => {
+                let (attempts, wait) = if super::parent_trashed::makes_an_item(&op) {
+                    (0, super::shared_create::NEW_IN_SHARE_WAIT_SECS)
+                } else if !cfg!(target_os = "macos") && Self::trash_was_never_sent(&op) {
+                    // Nothing was sent, so it can still be taken back. It is asked again after as long as it waits.
+                    let longest = retry_delay_seconds(i64::MAX);
+                    (0, now.saturating_sub(op.created_at).clamp(retry_delay_seconds(1), longest))
+                } else {
+                    let attempts = next_attempt_count(op.attempts, op.max_attempts, AttemptCount::UpToTheBackoffCap);
+                    (attempts, retry_delay_seconds(attempts))
+                };
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    attempts,
+                    now.saturating_add(wait),
+                    Some(crate::state_db::WAITS_FOR_ITEM_KEY),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                if op.last_error.as_deref() != Some(crate::state_db::WAITS_FOR_ITEM_KEY) {
+                    tracing::info!(op_id = %op.op_id, "a queued change waits for the key of its item");
+                }
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // LD-0113 §6.3: the server refused a change of a protected folder (the Backups root).
+            // It never becomes allowed, so the op is dropped, never retried or held, and the local
+            // state is put back.
+            // Review (2026-11-07): a backup op is the backup's own write, not a drive change: nothing in the sync
+            // root to put back and nothing to tell the person. It is dropped and the next pass decides again.
+            Err(error)
+                if !completed
+                    && claimed.origin == crate::state_db::OpOrigin::Backup
+                    && protected_folder_refusal(&error).is_some() =>
+            {
+                if !self.db.drop_backup_op_claimed(&op.op_id, &claimed.claim_id)? {
+                    log_queue_state_moved(&op.op_id, "backup_protected");
+                    return Ok(Settled::Moved);
+                }
+                tracing::warn!(op_id = %op.op_id, "backup: the server refused a backup write as protected; dropped");
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // 0.9.3: its folder is in the Trash, so it was not sent: no attempt is of use until that changes. It
+            // stops as given up; `repair_ops_under_trashed` makes it due again.
+            Err(error) if engine_cause::<FolderInTrash>(&error).is_some() => {
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    op.max_attempts,
+                    now,
+                    Some(&error.to_string()),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                self.abandon_upload_after_give_up(&op).await;
+                tracing::info!(op_id = %op.op_id, "a queued change stopped: its folder is in the Trash");
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            // A rename 0.8.25 could not send, of an item renamed or moved elsewhere since: it stops, listed, and the
+            // account keeps the newer one, which comes here with the next full list. The mark goes last: cut before
+            // that, a later Try again asks the account once more.
+            Err(error) if engine_cause::<super::release_refused::ChangedElsewhere>(&error).is_some() => {
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    op.max_attempts,
+                    now,
+                    Some(&error.to_string()),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                self.db.too_old_rename_stopped(&op.op_id)?;
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    self.put_back_a_refused_rename(&op, &error, outcome);
+                    self.db.request_resnapshot()?;
+                }
+                tracing::info!(op_id = %op.op_id, "a queued change stopped: renamed or moved elsewhere since");
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
+                if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
+                    log_queue_state_moved(&op.op_id, "protected");
+                    return Ok(Settled::Moved);
+                }
+                let words = protected_folder_refusal(&error).unwrap_or_default();
+                self.restore_after_protected_refusal(&op, sync_root, &words);
+                // The Files window moved the row when it queued the op; the server will never have the change. (On
+                // Windows `restore_after_protected_refusal` did that already.)
+                #[cfg(target_os = "macos")]
+                self.put_back_a_refused_rename(&op, &error, outcome);
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+            }
+            // The move this save carried was refused for good and is put back: the edit is due again at once, for
+            // the folder its file is in now. No attempt of the edit's own.
+            Err(error) if engine_cause::<SaveMovePutBack>(&error).is_some() => {
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    op.attempts,
+                    now,
+                    Some(&error.to_string()),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
+            Err(error) => {
+                let finder_write = claimed.write.is_some()
+                    && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile);
+                // §8.4: for a File Provider write, a refusal the person cures is a quota refusal.
+                let class = if finder_write && is_curable_refusal(&error) {
+                    OperationFailureClass::Quota
+                } else {
+                    classify_operation_error(&error.to_string())
+                };
+                outcome.link_failed |= crate::link_health::classify_error(&error).is_some();
+                outcome.session_refused |= class == OperationFailureClass::Auth;
+                let waits = if completed || finder_write {
+                    None
+                } else {
+                    super::retry_rule::waiting_cures(&op, class, &error)
+                };
+                if waits == Some(AttemptState::AccountRefused) {
+                    self.refusal_brake.refused(&op.kind);
+                }
+                outcome.account_refused |=
+                    waits == Some(AttemptState::AccountRefused) || (finder_write && is_curable_refusal(&error));
+                // m-11: a recorded completion is never paused (a busy database reads as
+                // `Locked`), because a paused op is not listed again.
+                let stage = if completed {
+                    AttemptState::Completed
+                } else if let Some(waits) = waits {
+                    waits
+                } else if !finder_write {
+                    AttemptState::Upload
+                } else if finder_write_failure_is_transient(class, &error) {
+                    AttemptState::FinderWriteTransient
+                } else {
+                    AttemptState::FinderWriteFinal
+                };
+                // Fix-all 2, item 17 (0.9.4: on Windows too): a rename or move the server refused for good. Its row
+                // was moved by the Files window (or the watcher) when the op was queued, and it holds against the
+                // server's rows until the op is gone or put back: the old place comes back here, with the file under
+                // a folder's new name.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let refused_rename = !completed
+                    && waits.is_none()
+                    && is_final_refusal(class, &error)
+                    // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
+                    // A folder the server does not have yet is a 400.
+                    && !(matches!(error_http_status(&error), Some(400 | 404)) && self.create_not_landed(&op));
+                match failed_attempt_rule(class, stage) {
+                    // Asked again it is refused again, and until then the item would be hidden here.
+                    FailedAttemptRule::Pause(OperationPauseReason::Permission)
+                        if Self::is_ended_delete(&op, &claimed.origin, &error) =>
+                    {
+                        if !self.put_back_a_delete(&op, &claimed.claim_id, true)? {
+                            log_queue_state_moved(&op.op_id, "trash");
+                            return Ok(Settled::Moved);
+                        }
+                        outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    }
+                    FailedAttemptRule::Pause(reason) => {
+                        if !self.db.record_pause_claimed(
+                            &op.op_id,
+                            &claimed.claim_id,
+                            reason,
+                            Some(&error.to_string()),
+                            now,
+                        )? {
+                            log_queue_state_moved(&op.op_id, "pause");
+                            return Ok(Settled::Moved);
+                        }
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if refused_rename {
+                            self.put_back_a_refused_rename(&op, &error, outcome);
+                            if op.kind == OperationKind::MoveFile
+                                && op.file_id.as_deref().is_some_and(|id| super::refused_deletes::is_share_root(&self.db, id))
+                            {
+                                super::refused_deletes::tell_refused(true);
+                            }
+                        }
+                        outcome.paused_op_ids.push(op.op_id);
+                    }
+                    // The park settled the row in its transaction (spec §9.2).
+                    FailedAttemptRule::Park(reason) => {
+                        if !self.db.park_claimed(&op.op_id, &claimed.claim_id, reason, now)? {
+                            log_queue_state_moved(&op.op_id, "park");
+                            return Ok(Settled::Moved);
+                        }
+                        log_parked(&op.op_id, op.file_id.as_deref(), reason);
+                        outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        outcome.retried_op_ids.push(op.op_id);
+                    }
+                    FailedAttemptRule::Retry(count) => {
+                        // Task 2054: a strict storage-country refusal is the server's state, not this file's
+                        // fault: the file stays queued and never uses up its attempts. Say the country.
+                        outcome.refused_for_now |= engine_cause::<crate::api_client::DesktopApiError>(&error)
+                            .is_some_and(ApiClient::is_refused_for_now);
+                        let count = if let Some(refused) = engine_cause::<StorageCountryRefused>(&error) {
+                            outcome.storage_country_refusals.push(StorageCountryRefusal {
+                                op_id: op.op_id.clone(),
+                                country: refused.country.clone().unwrap_or_default(),
+                            });
+                            AttemptCount::UpToTheBackoffCap
+                        } else if count == AttemptCount::UsesUp && error_http_status(&error) == Some(429) {
+                            // The account is asked to slow down: not this change's fault. Several changes are in
+                            // flight when that comes, and a burst of them must never use up what is left of each.
+                            AttemptCount::UpToTheBackoffCap
+                        } else {
+                            count
+                        };
+                        // 0.9.4: a rename or move that waiting cures (no connection, a 5xx, a lock, a create that
+                        // did not land yet: the only 404 that is no refusal) is still sent when that is over.
+                        #[cfg(target_os = "windows")]
+                        let count = if count == AttemptCount::UsesUp
+                            && matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
+                            && !refused_rename
+                            && (finder_write_failure_is_transient(class, &error)
+                                || error_http_status(&error) == Some(404))
+                        {
+                            AttemptCount::UpToTheBackoffCap
+                        } else {
+                            count
+                        };
+                        // §8.6 rule 6 and §8.4: a recorded completion, and a File Provider
+                        // write whose failure waiting cures, keep retrying on the normal
+                        // backoff and never use up their attempts.
+                        let uses_up_attempts = count == AttemptCount::UsesUp;
+                        let attempts = next_attempt_count(op.attempts, op.max_attempts, count);
+                        if uses_up_attempts
+                            && attempts >= op.max_attempts
+                            && Self::is_ended_delete(&op, &claimed.origin, &error)
+                        {
+                            if !self.put_back_a_delete(&op, &claimed.claim_id, false)? {
                                 log_queue_state_moved(&op.op_id, "trash");
-                                continue;
+                                return Ok(Settled::Moved);
                             }
                             outcome.invalidated_item_ids.extend(op.file_id.clone());
+                            return Ok(Settled::Moved);
                         }
-                        FailedAttemptRule::Pause(reason) => {
-                            if !self.db.record_pause_claimed(
-                                &op.op_id,
-                                &claimed.claim_id,
-                                reason,
-                                Some(&error.to_string()),
-                                now,
-                            )? {
-                                log_queue_state_moved(&op.op_id, "pause");
-                                continue;
-                            }
-                            #[cfg(any(target_os = "macos", target_os = "windows"))]
-                            if refused_rename {
-                                self.put_back_a_refused_rename(&op, &error, &mut outcome);
-                                if op.kind == OperationKind::MoveFile
-                                    && op.file_id.as_deref().is_some_and(|id| super::refused_deletes::is_share_root(&self.db, id))
-                                {
-                                    super::refused_deletes::tell_refused(true);
-                                }
-                            }
-                            outcome.paused_op_ids.push(op.op_id);
+                        if completed {
+                            log_completed_landing_retried(&op.op_id, op.file_id.as_deref(), attempts);
                         }
-                        // The park settled the row in its transaction (spec §9.2).
-                        FailedAttemptRule::Park(reason) => {
-                            if !self.db.park_claimed(&op.op_id, &claimed.claim_id, reason, now)? {
-                                log_queue_state_moved(&op.op_id, "park");
-                                continue;
+                        if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+                            && error_http_status(&error) == Some(409)
+                        {
+                            let class =
+                                init_conflict_class(&error).unwrap_or(crate::api_client::InitConflictClass::Other);
+                            log_refused_upload(&op, attempts, class, false);
+                        }
+                        let next_retry_at =
+                            now.saturating_add(super::retry_rule::wait_seconds(count, op.attempts, attempts));
+                        let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
+                            "the server refused it (409): the folder is in the Trash".to_string()
+                        } else if self.trash_never_left(&op, &error) {
+                            crate::state_db::NO_CONNECTION.to_string()
+                        } else {
+                            super::retry_rule::kept_reason(stage, class, &error, error.to_string())
+                        };
+                        if !self.db.record_attempt_claimed(
+                            &op.op_id,
+                            &claimed.claim_id,
+                            attempts,
+                            next_retry_at,
+                            Some(&why),
+                        )? {
+                            log_queue_state_moved(&op.op_id, "attempt");
+                            return Ok(Settled::Moved);
+                        }
+                        if uses_up_attempts && attempts >= op.max_attempts {
+                            // A File Provider write parked by the queue's rule: its line, once,
+                            // after the record committed. A 409 says so on its own line above.
+                            if finder_write && error_http_status(&error) != Some(409) {
+                                log_parked_attempts_used_up(&op.op_id, op.file_id.as_deref());
                             }
-                            log_parked(&op.op_id, op.file_id.as_deref(), reason);
+                            self.abandon_upload_after_give_up(&op).await;
+                            // Its attempts are used up, so it has parked by the queue's rule,
+                            // and the attempt's transaction settled the row (spec §9.2).
                             outcome.invalidated_item_ids.extend(op.file_id.clone());
-                            outcome.retried_op_ids.push(op.op_id);
                         }
-                        FailedAttemptRule::Retry(count) => {
-                            // Task 2054: a strict storage-country refusal is the server's state, not this file's
-                            // fault: the file stays queued and never uses up its attempts. Say the country.
-                            let count = if let Some(refused) = engine_cause::<StorageCountryRefused>(&error) {
-                                outcome.storage_country_refusals.push(StorageCountryRefusal {
-                                    op_id: op.op_id.clone(),
-                                    country: refused.country.clone().unwrap_or_default(),
-                                });
-                                AttemptCount::UpToTheBackoffCap
-                            } else {
-                                count
-                            };
-                            // 0.9.4: a rename or move that waiting cures (no connection, a 5xx, a lock, a create that
-                            // did not land yet: the only 404 that is no refusal) is still sent when that is over.
-                            #[cfg(target_os = "windows")]
-                            let count = if count == AttemptCount::UsesUp
-                                && matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
-                                && !refused_rename
-                                && (finder_write_failure_is_transient(class, &error)
-                                    || error_http_status(&error) == Some(404))
-                            {
-                                AttemptCount::UpToTheBackoffCap
-                            } else {
-                                count
-                            };
-                            // §8.6 rule 6 and §8.4: a recorded completion, and a File Provider
-                            // write whose failure waiting cures, keep retrying on the normal
-                            // backoff and never use up their attempts.
-                            let uses_up_attempts = count == AttemptCount::UsesUp;
-                            let attempts = next_attempt_count(op.attempts, op.max_attempts, count);
-                            if uses_up_attempts
-                                && attempts >= op.max_attempts
-                                && Self::is_ended_delete(&op, &claimed.origin, &error)
-                            {
-                                if !self.put_back_a_delete(&op, &claimed.claim_id, false)? {
-                                    log_queue_state_moved(&op.op_id, "trash");
-                                    continue;
-                                }
-                                outcome.invalidated_item_ids.extend(op.file_id.clone());
-                                continue;
-                            }
-                            if completed {
-                                log_completed_landing_retried(&op.op_id, op.file_id.as_deref(), attempts);
-                            }
-                            if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
-                                && error_http_status(&error) == Some(409)
-                            {
-                                let class =
-                                    init_conflict_class(&error).unwrap_or(crate::api_client::InitConflictClass::Other);
-                                log_refused_upload(&op, attempts, class, false);
-                            }
-                            let next_retry_at =
-                                now.saturating_add(super::retry_rule::wait_seconds(count, op.attempts, attempts));
-                            let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
-                                "the server refused it (409): the folder is in the Trash".to_string()
-                            } else if self.trash_never_left(&op, &error) {
-                                crate::state_db::NO_CONNECTION.to_string()
-                            } else {
-                                super::retry_rule::kept_reason(stage, class, &error, error.to_string())
-                            };
-                            if !self.db.record_attempt_claimed(
-                                &op.op_id,
-                                &claimed.claim_id,
-                                attempts,
-                                next_retry_at,
-                                Some(&why),
-                            )? {
-                                log_queue_state_moved(&op.op_id, "attempt");
-                                continue;
-                            }
-                            if uses_up_attempts && attempts >= op.max_attempts {
-                                // A File Provider write parked by the queue's rule: its line, once,
-                                // after the record committed. A 409 says so on its own line above.
-                                if finder_write && error_http_status(&error) != Some(409) {
-                                    log_parked_attempts_used_up(&op.op_id, op.file_id.as_deref());
-                                }
-                                self.abandon_upload_after_give_up(&op).await;
-                                // Its attempts are used up, so it has parked by the queue's rule,
-                                // and the attempt's transaction settled the row (spec §9.2).
-                                outcome.invalidated_item_ids.extend(op.file_id.clone());
-                            }
-                            // A rename or move the server answered for good (a 403 never gets here: it pauses), or one
-                            // given up, is not coming: the old place is the server's. On Windows only one that is both: it
-                            // is tried until then (the entry on disk would go back and forth), and one given up for another
-                            // reason was never refused: the person's name stays, and it holds the row.
-                            #[cfg(any(target_os = "macos", target_os = "windows"))]
-                            let given_up = uses_up_attempts && attempts >= op.max_attempts;
-                            #[cfg(target_os = "macos")]
-                            let put_back = refused_rename || given_up;
-                            // One that says "later" is an answer of the server too, once the attempts are used up.
-                            #[cfg(target_os = "windows")]
-                            let put_back = given_up
-                                && (refused_rename
-                                    || engine_cause::<crate::api_client::MoveConflictRefused>(&error).is_some());
-                            #[cfg(any(target_os = "macos", target_os = "windows"))]
-                            if put_back {
-                                self.put_back_a_refused_rename(&op, &error, &mut outcome);
-                            }
-                            outcome.retried_op_ids.push(op.op_id);
+                        // A rename or move the server answered for good (a 403 never gets here: it pauses), or one
+                        // given up, is not coming: the old place is the server's. On Windows only one that is both: it
+                        // is tried until then (the entry on disk would go back and forth), and one given up for another
+                        // reason was never refused: the person's name stays, and it holds the row.
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        let given_up = uses_up_attempts && attempts >= op.max_attempts;
+                        #[cfg(target_os = "macos")]
+                        let put_back = refused_rename || given_up;
+                        // One that says "later" is an answer of the server too, once the attempts are used up.
+                        #[cfg(target_os = "windows")]
+                        let put_back = given_up
+                            && (refused_rename
+                                || engine_cause::<crate::api_client::MoveConflictRefused>(&error).is_some());
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if put_back {
+                            self.put_back_a_refused_rename(&op, &error, outcome);
                         }
+                        outcome.retried_op_ids.push(op.op_id);
                     }
                 }
             }
         }
-
-        Ok(outcome)
+        Ok(Settled::Recorded)
     }
 
     /// `op` waits. A trash that waits only for a rename of its item that waits for the item's key goes at the next step,
@@ -1419,19 +1689,109 @@ fn protected_folder_refusal(error: &anyhow::Error) -> Option<String> {
     engine_cause::<crate::api_client::ProtectedFolderRefused>(error).map(|refused| refused.message.clone())
 }
 
-/// w36: one op a queue step is sending ([`EngineBridge::begin_op`]); dropping it lets the next step take the op again.
-/// mac-247: the ops a step is sending, process-wide: a save sends its own upload at once from its own bridge while the
-/// runner's loop has another, and the two must never both send one op.
-static OPS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-
-pub(super) struct OpInFlight<'a> {
-    ops: &'a std::sync::Mutex<HashSet<String>>,
-    op_id: String,
+/// What [`EngineBridge::settle`] recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// A folder's create landed: the changes in that folder may be due now.
+    FolderLanded,
+    /// An upload landed: a later save of the same file may be due now.
+    UploadLanded,
+    /// Anything else, recorded.
+    Recorded,
+    /// The op moved since its claim: nothing was recorded.
+    Moved,
 }
 
-impl Drop for OpInFlight<'_> {
-    fn drop(&mut self) {
-        self.ops.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.op_id);
+/// w36: one op, or one item, a queue step is sending ([`EngineBridge::begin_op`], [`EngineBridge::begin_item`]);
+/// dropping it lets the next step take it again.
+/// mac-247: process-wide: a save sends its own upload at once from its own bridge while the runner's loop has another,
+/// and the two must never both send one op.
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+pub(super) struct InFlight {
+    key: String,
+}
+
+impl InFlight {
+    fn begin(key: String) -> Option<Self> {
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        // Built only when the key was free: a guard that is dropped takes the key away, and locks this again.
+        in_flight.insert(key.clone()).then(|| Self { key })
     }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.key);
+    }
+}
+
+/// How often a step with work in flight looks whether it must stop.
+const STEP_POLL: Duration = Duration::from_millis(100);
+/// How often a step looks for changes queued since it began.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// How long a step sends before it lists the changes again whose backoff may have run out.
+const LIST_AGAIN_FOR_RETRIES: Duration = Duration::from_secs(30);
+/// What a stop leaves the requests in flight: a third of the runner's own window (`GRACEFUL_ABORT_TIMEOUT`, 3 s).
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// Which changes one step takes.
+#[derive(Debug, Clone, Copy)]
+enum StepScope<'a> {
+    Everything,
+    /// All but the backup's own uploads.
+    Changes,
+    File(&'a str),
+}
+
+impl StepScope<'_> {
+    fn takes(self, op: &PendingOperation) -> bool {
+        match self {
+            StepScope::Everything => true,
+            StepScope::Changes => !is_backup_op(op),
+            StepScope::File(file_id) => op.file_id.as_deref() == Some(file_id),
+        }
+    }
+}
+
+/// The step's time: the second its caller named, moved on by what the step took. A step can run for hours.
+struct StepClock {
+    began_at: i64,
+    began: std::time::Instant,
+}
+
+impl StepClock {
+    fn new(now: i64) -> Self {
+        Self {
+            began_at: now,
+            began: std::time::Instant::now(),
+        }
+    }
+
+    fn now(&self) -> i64 {
+        let took = i64::try_from(self.began.elapsed().as_secs()).unwrap_or(i64::MAX);
+        self.began_at.saturating_add(took)
+    }
+
+    /// The time a later look at the queue asks at: one second more than [`Self::now`], for the part of its second that
+    /// `began_at` left out. A save queued while the step sent another is due from its own, later, second; asked at
+    /// `began_at` it waited for the next tick, half a minute (drive-complete win-04). Never behind the present; a
+    /// retry time may be met up to a second early.
+    fn present(&self) -> i64 {
+        self.now().saturating_add(1)
+    }
+}
+
+/// A claimed change on its way into a lane. The guards keep every other step off it, and off its item.
+struct ClaimedJob {
+    claimed: ClaimedOp,
+    _guards: (InFlight, Option<InFlight>),
+}
+
+/// What a lane gives back.
+struct SentOp {
+    op_id: String,
+    outcome: TransferLoopOutcome,
+    settled: anyhow::Result<Settled>,
 }

@@ -41,6 +41,66 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Whether anything is queued (due, waiting, paused or parked) for the item `id`, for an item in the folder `id`, or
+    /// into that folder. The folder is matched by path, as the removals match it.
+    pub fn has_queued_change_at(&self, id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let own: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if own {
+            return Ok(true);
+        }
+        let folder: Option<String> = conn
+            .query_row(
+                "SELECT trim(path, '/') FROM files WHERE file_id = ?1 AND item_kind = 'folder'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(folder) = folder else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM operation_queue AS op
+                WHERE op.parent_id = ?1
+                   OR EXISTS(SELECT 1 FROM files AS f
+                             WHERE f.file_id IN (op.file_id, op.parent_id) AND ?2 != ''
+                               AND substr(ltrim(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
+            params![id, folder],
+            |row| row.get(0),
+        )
+    }
+    /// The id of every queued op, due or not.
+    pub fn operation_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+    /// The ops queued since `known` was read, oldest first. A new row always gets a rowid above every row there is, so
+    /// the rows are read from the newest back to the first known one: the cost is the new rows, not the queue, and a
+    /// rowid used a second time (the newest row went) hides nothing.
+    pub fn operations_queued_since(&self, known: &HashSet<String>) -> Result<Vec<PendingOperation>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue ORDER BY rowid DESC"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut new = Vec::new();
+        while let Some(row) = rows.next()? {
+            let op = pending_operation_from_row(row)?;
+            if known.contains(&op.op_id) {
+                break;
+            }
+            new.push(op);
+        }
+        new.reverse();
+        Ok(new)
+    }
     /// Return operations that need user-visible review. This is broader
     /// than the retry worker's "due now" view: terminal failures whose
     /// attempts hit max_attempts must still appear in the conflict/version
