@@ -1784,8 +1784,10 @@ fn apply_snapshot_rows(
         applied.extend(pruned.iter().map(|row| row.file_id.clone()));
     }
 
-    bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    // Forgotten before the cursor moves: a pull beside a step asks without the lock, and must not take the new cursor with
+    // what was noted for the old one.
     bridge.applied_ahead.forget_all();
+    bridge.db().set_sync_cursor(snapshot.seq_id)?;
     bridge.set_not_placed(under_unplaced);
     #[cfg(target_os = "windows")]
     if bridge.db().trash_list_owed()? {

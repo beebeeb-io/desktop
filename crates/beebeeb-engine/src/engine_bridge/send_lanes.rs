@@ -256,6 +256,12 @@ impl SendQueue {
         Ok(())
     }
 
+    /// Forget what waits, until the due work is read again; what is in flight stays.
+    pub(super) fn drop_waiting(&mut self) {
+        self.changes.clear();
+        self.backups.clear();
+    }
+
     /// Changes queued since the list was read: behind what waits.
     pub(super) fn append(&mut self, db: &StateDb, new: Vec<PendingOperation>) -> Result<(), EngineError> {
         // A folder may have moved since the list was read: what comes in now is looked up where it is now.

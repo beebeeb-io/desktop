@@ -501,6 +501,9 @@ impl EngineBridge {
         let mut lanes = futures_util::stream::FuturesUnordered::new();
         // Something landed or was asked for that can make more due: list again when nothing listed can start.
         let mut list_again = false;
+        // Something may stand in the queue before what this step would add (a trash it left to the list, a change whose
+        // outcome could not be written): nothing is added until the whole list, which has the order, is read.
+        let mut whole_list_owed = false;
         // Ops that moved under their attempt, and when: this step leaves them alone for a while.
         let mut moved: HashMap<String, tokio::time::Instant> = HashMap::new();
         // Nothing more is started until then: the account was refused for a while, or the queue could not be read or
@@ -511,6 +514,9 @@ impl EngineBridge {
         loop {
             if !lanes.is_empty() && closed_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
                 closed_until = None;
+                // Not from the old list: a change that went wrong is off it, and one behind it would pass it.
+                queue.drop_waiting();
+                whole_list_owed = true;
                 list_again = true;
                 if let Some(error) = failed.take() {
                     tracing::warn!(%error, "a queue step could not read or write the queue; it goes on");
@@ -595,10 +601,13 @@ impl EngineBridge {
                                 scope.takes(op) && op.next_retry_at <= clock.present() && op.attempts < op.max_attempts
                             });
                             // A trash goes after the changes queued before it. This step may have dropped one of those
-                            // as not due yet, and only the whole list has it in front of the trash.
-                            if new.iter().any(|op| op.kind == OperationKind::TrashFile) {
-                                new.retain(|op| op.kind != OperationKind::TrashFile);
-                                list_again = true;
+                            // as not due yet, and only the whole list has it in front of the trash. What was queued
+                            // after the trash waits for that list too, or it would pass the trash.
+                            if whole_list_owed {
+                                new.clear();
+                            } else if let Some(at) = new.iter().position(|op| op.kind == OperationKind::TrashFile) {
+                                new.truncate(at);
+                                whole_list_owed = true;
                             }
                             Ok(queue.append(&self.db, new)?)
                         });
@@ -611,6 +620,7 @@ impl EngineBridge {
                 }
                 // A change that failed in this step waits out its backoff; a step that a large file keeps open for
                 // hours takes it again when it is due.
+                list_again |= whole_list_owed;
                 list_again |= queue.has_room() && listed_at.elapsed() >= LIST_AGAIN_FOR_RETRIES;
             }
             // The tick's own step was turned away by this one: the backup's uploads it would have sent are this step's
@@ -621,16 +631,19 @@ impl EngineBridge {
             }
             // A list of a long queue is not free: at most a twentieth of the step's time goes to reading it.
             let spaced = listed_at.elapsed() >= LOOK_EVERY.max(list_cost * 20);
-            if may_list && list_again && (lanes.is_empty() || (spaced && queue.has_room())) {
+            if may_list && list_again && (lanes.is_empty() || (spaced && (whole_list_owed || queue.has_room()))) {
                 list_again = false;
                 listed_at = tokio::time::Instant::now();
                 let read = self.list_due(scope, clock.present()).and_then(|mut due| {
                     due.retain(|op| moved.get(&op.op_id).is_none_or(|at| at.elapsed() >= LIST_AGAIN_FOR_RETRIES));
                     Ok(queue.replace(&self.db, due)?)
                 });
-                if let Err(error) = read {
-                    closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
-                    failed.get_or_insert(error);
+                match read {
+                    Ok(()) => whole_list_owed = false,
+                    Err(error) => {
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        failed.get_or_insert(error);
+                    }
                 }
                 list_cost = listed_at.elapsed();
             }
