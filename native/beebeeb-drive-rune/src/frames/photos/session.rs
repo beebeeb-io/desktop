@@ -15,7 +15,8 @@ use rune::{El, Tx, col};
 use super::source::{Answered, Kind, Left, Loaded, OriginalAnswer, PhotoId, Shape, Viewing};
 use super::{Intent, Original, Toast, Ui, Viewer, icons};
 use crate::State;
-use crate::frames::files::dialogs::Purpose;
+use crate::frames::files::dialogs::{Dialog, Purpose};
+use crate::frames::files::shared_delete::Asked;
 use crate::frames::files::source::ActionError;
 use crate::shell::app::GateState;
 use crate::source::DriveItem;
@@ -64,6 +65,8 @@ pub struct Later {
     /// The photos whose move to Trash was accepted and is not answered yet: Move… on one of them is refused, as in
     /// Files (the file is renamed on this PC while the request runs).
     trashing: Vec<PhotoId>,
+    /// The photos a move to Trash was left for until the person said yes: the poll opens Files' question for them.
+    ask: Vec<PhotoId>,
     /// How many answers of a selection's Keep are still to come: their failures are ONE message with a count.
     several: usize,
     /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open.
@@ -196,6 +199,16 @@ impl Ui {
         self.end_selecting();
         self.toast = Some(Toast::Trashed(ids));
         self.relayout();
+    }
+
+    /// Delete, in the question before a delete in somebody else's folder: as the press that was left for it.
+    pub(crate) fn trash_agreed(&mut self, ids: &[PhotoId]) {
+        match self.viewer.as_ref().filter(|viewer| viewer.gone.is_none()) {
+            Some(viewer) if ids == [viewer.id] => self.trash_open(),
+            _ => {
+                self.ask_trash(ids);
+            }
+        }
     }
 
     /// Undo, Ctrl+Z: brings back what the message is about.
@@ -381,7 +394,11 @@ impl Ui {
         match answer {
             Answered::Trashed(items) => {
                 self.later.trashing.retain(|id| !items.iter().any(|item| item.0 == *id));
-                let (done, left) = split(&items);
+                let (done, mut left) = split(&items);
+                // Asked about first: not a failure, its question says it.
+                self.later
+                    .ask
+                    .extend(left.extract_if(.., |item| item.1 == Left::AskFirst).map(|item| item.0));
                 let open = self
                     .later
                     .open_trash
@@ -594,6 +611,7 @@ impl Ui {
         self.filter = None;
         self.later.open_trash = None;
         self.later.trashing.clear();
+        self.later.ask.clear();
         self.later.undo.clear();
         self.later.several = 0;
         self.relayout();
@@ -638,7 +656,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses => "",
+            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses | Left::AskFirst => "",
         };
         base + reason
     }
@@ -835,6 +853,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             Pick::Folder => s.open_move_for(Vec::new(), Purpose::PhotosFolder),
             Pick::Move(items) => s.open_move_for(items, Purpose::PhotosMove),
         }
+        changed = true;
+    }
+    // The question before a delete in somebody else's folder: not over something else that is open.
+    if open
+        && !s.photos.later.ask.is_empty()
+        && s.free_for_a_question()
+        && s.photos.dialog.is_none()
+        && s.photos.menu.is_none()
+    {
+        let ids = std::mem::take(&mut s.photos.later.ask);
+        s.actions.dialog = Some(Dialog::SharedDelete(Asked::Photos(ids)));
         changed = true;
     }
     changed

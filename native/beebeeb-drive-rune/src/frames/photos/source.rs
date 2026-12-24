@@ -203,6 +203,8 @@ pub enum Left {
     OwnersTrash,
     /// Somebody else shared it: only they can move or delete it.
     SomebodyElses,
+    /// It goes for everybody and Undo could not bring it back: the window asks first. Nothing was sent.
+    AskFirst,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was

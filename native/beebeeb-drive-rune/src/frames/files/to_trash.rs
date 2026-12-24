@@ -41,6 +41,8 @@ pub struct Ui {
     /// The last answer moved items, and Undo brings none of them back (`FilesSource::can_restore`): its message has no
     /// Undo button.
     pub for_good: bool,
+    /// The rows a move to Trash was left for until the person said yes, not asked about yet (`shared_delete.rs`).
+    pub ask: Vec<Moving>,
 }
 
 /// A row whose move to Trash is on its way: the row, the place it had at the press and the folder it was shown in.
@@ -53,7 +55,8 @@ pub struct Moving {
 
 impl State {
     /// Move the selection to Trash, without a question: Undo and Trash both bring it back. An item in a folder somebody
-    /// else shared is in its owner's Trash once its delete is sent; Undo brings it back until then.
+    /// else shared is in its owner's Trash once its delete is sent; Undo brings it back until then. Where it could not,
+    /// the first such delete of a session is asked about (`shared_delete.rs`).
     /// Like the other actions it answers whether anything is to be drawn: a change, or the message of a failure.
     pub fn trash_selection(&mut self, tx: &mut Tx) -> bool {
         if self.needs_session(tx) {
@@ -208,7 +211,9 @@ impl State {
             .filter(|item| item.left.is_none())
             .map(|item| item.id.clone())
             .collect();
-        let left: Vec<&TrashOutcome> = items.iter().filter(|item| item.left.is_some()).collect();
+        // One the person is asked about first is not a failure: its question says it.
+        let asks = |item: &TrashOutcome| item.left == Some(ActionError::AskFirst);
+        let left: Vec<&TrashOutcome> = items.iter().filter(|item| item.left.is_some() && !asks(item)).collect();
         // What is selected now, by id: it may have been chosen since the press, and stays.
         let chosen: Vec<String> = self.selected_items().into_iter().map(|item| item.id).collect();
         let answered: HashSet<&str> = items.iter().map(|outcome| outcome.id.as_str()).collect();
@@ -230,6 +235,10 @@ impl State {
             // Undo is for it too, with the place and the folder it had at the press (L318).
             for moving in pressed {
                 let id = moving.item.id.clone();
+                if items.iter().any(|item| item.id == id && asks(item)) {
+                    self.actions.trash.ask.push(moving);
+                    continue;
+                }
                 if done.contains(&id) && !moved.iter().any(|(_, item)| item.id == id) {
                     self.actions.trash.from.insert(id, moving.folder);
                     moved.push((moving.place, moving.item));

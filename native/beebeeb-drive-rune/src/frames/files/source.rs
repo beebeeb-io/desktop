@@ -106,6 +106,9 @@ pub enum ActionError {
     OutOfReach,
     /// Undo of a move to Trash left it: its delete was sent, and it is in the Trash of who shared it.
     OwnersTrash,
+    /// Move to Trash left it: it goes for everybody and Undo could not bring it back, so the window asks first
+    /// (`shared_delete.rs`). Nothing was sent.
+    AskFirst,
 }
 
 /// What a person asked for, in the words the failure message uses (DW-0109: "Couldn't rename.").
@@ -333,6 +336,9 @@ pub trait FilesSource: Send + 'static {
     fn can_restore(&self, _id: &str) -> bool {
         true
     }
+    /// The person agreed that a delete in somebody else's folder is for everybody: `trash` does not answer
+    /// [`ActionError::AskFirst`] again in this session. A source that never does has nothing to remember.
+    fn agree_to_shared_deletes(&mut self) {}
     /// Copies of these, each next to its original; they arrive through [`FilesSource::changes`].
     /// `taken`: the folder's names as the window shows them.
     fn duplicate(&mut self, items: &[DriveItem], taken: &[&str]) -> Result<(), ActionError>;

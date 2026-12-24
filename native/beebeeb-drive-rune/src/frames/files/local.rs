@@ -223,8 +223,9 @@ impl State {
     ///
     /// A message that still offers Try again is not taken away by an answer nobody pressed for: a failure and
     /// "Moved to Trash" wait until it went, a plain "done" is not said at all (the rows show it).
+    /// The question before a delete in somebody else's folder opens here too.
     pub(super) fn say_late(&mut self) -> bool {
-        let mut said = false;
+        let mut said = self.ask_shared_delete();
         while let Some(next) = self.actions.local.unsaid.first() {
             let busy =
                 matches!(self.live_toast(), Some(Toast::Failed(action, why)) if self.offers_try_again(action, why));

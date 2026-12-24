@@ -295,6 +295,7 @@ fn run<C: CredentialStores>(
                 let (why, stops) = match refused {
                     NotTrashed::Protected => (ActionError::Protected, false),
                     NotTrashed::SomebodyElses => (ActionError::SomebodyElses, false),
+                    NotTrashed::AskFirst => (ActionError::AskFirst, false),
                     NotTrashed::Refused => (ActionError::OutOfReach, false),
                     NotTrashed::Call(AccountCallError::NotSignedIn) => (ActionError::Unavailable, true),
                     NotTrashed::Call(AccountCallError::Offline) => (ActionError::Offline, true),
