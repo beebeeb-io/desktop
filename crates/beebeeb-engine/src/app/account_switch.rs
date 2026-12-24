@@ -335,8 +335,10 @@ impl<C: CredentialStores> Engine<C> {
         // file that is not at rest; left there, every answered switch ended in the plain refusal. From here on the
         // previous account's rows describe only what is still in the folder.
         if answered {
-            self.forget_the_answered_work(db, sync_root)?;
+            self.forget_the_answered_work(db)?;
         }
+        // Also what an earlier switch forgot and could not delete before the app ended.
+        self.remove_the_left_copies(db, sync_root)?;
         if db.has_account_data().map_err(|_| "unreadable")? {
             port.remove_synced_items(db, sync_root, &unasked).map_err(|_| ITEMS_STAY)?;
         }
@@ -351,18 +353,25 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The previous account's waiting work goes, once nothing of it is only on this PC: an answer kept it, or there was
     /// nothing to keep. A no-op when none waits.
-    fn forget_the_answered_work(&self, db: &StateDb, sync_root: &Path) -> Result<(), &'static str> {
+    fn forget_the_answered_work(&self, db: &StateDb) -> Result<(), &'static str> {
         if db.work_waiting_for_a_person().map_err(|_| "unreadable")?.is_none() {
             return Ok(());
         }
-        let payloads = db
-            .forget_work_in_the_folder()
-            .map_err(|_| "unreadable")?
-            .ok_or("its work changed")?;
+        if !db.forget_work_in_the_folder().map_err(|_| "unreadable")? {
+            return Err("its work changed");
+        }
         tracing::info!("account switch: the previous account's answered changes were forgotten");
-        // Their staged copies hold nothing the answer did not keep. One that is not ours to delete stays.
-        let _ = self.remove_its_copies(&payloads, sync_root);
         Ok(())
+    }
+
+    /// The staged copies of the work that was forgotten go: they hold nothing the answer did not keep. One that is not
+    /// ours to delete stays. One that cannot be deleted now refuses the switch, which tries it again; until then the list
+    /// of them stays.
+    fn remove_the_left_copies(&self, db: &StateDb, sync_root: &Path) -> Result<(), &'static str> {
+        let mut left = db.copies_left_by_a_switch().map_err(|_| "unreadable")?;
+        left.retain(|path| crate::is_disposable_cache_path(self.identity, Path::new(path)));
+        self.remove_its_copies(&left, sync_root)?;
+        db.forget_copies_left_by_a_switch().map_err(|_| "unreadable")
     }
 
     /// macOS: the rows first. Until they are gone the staged copies are the previous account's to send; a copy that is
@@ -741,10 +750,14 @@ impl<C: CredentialStores> Engine<C> {
     /// The answer's last step, under its locks: every byte of the waiting work is in the new folder. A failure leaves the
     /// staged copies and their rows, and the next start asks about them again.
     fn forget_what_was_kept(&self, db: &StateDb, sync_root: &Path) -> Result<(), DiscardRefused> {
-        self.forget_the_answered_work(db, sync_root).map_err(|why| {
+        self.forget_the_answered_work(db).map_err(|why| {
             tracing::warn!(why, "account switch: the copies were made; the previous account's local data stays");
             DiscardRefused::KeepFailed
-        })
+        })?;
+        // The rows are gone, so the answer stands. A copy that could not go is on the list: the start right after this
+        // tries it again.
+        let _ = self.remove_the_left_copies(db, sync_root);
+        Ok(())
     }
 
     /// The local data, when it is recorded as another account's by user id (the only proof the switch accepts).

@@ -792,7 +792,7 @@ fn a_queued_save_from_the_app_is_not_work_in_the_folder() {
     sql(&db, "UPDATE operation_queue SET write_id = 'w-save'", []);
 
     assert_eq!(db.work_in_the_folder().unwrap(), None);
-    assert_eq!(db.forget_work_in_the_folder().unwrap(), None);
+    assert!(!db.forget_work_in_the_folder().unwrap());
     let queued: i64 =
         db.0.lock()
             .unwrap()
@@ -835,7 +835,7 @@ fn a_new_file_in_the_trash_that_was_never_sent_keeps_its_staged_copy() {
     sql(&db, "UPDATE files SET status = 'trashing', current_version = 0", []);
 
     assert_eq!(db.work_in_the_folder().unwrap(), None);
-    assert_eq!(db.forget_work_in_the_folder().unwrap(), None);
+    assert!(!db.forget_work_in_the_folder().unwrap());
     assert_eq!(db.staged_copy_of_new_file("file-new").unwrap(), Some(path), "it is still queued");
     assert!(staged.exists());
 }

@@ -123,14 +123,15 @@ impl StateDb {
     /// with no bytes on this PC. The caller's removal of the synced items refuses while any of this is left (the
     /// Windows purge's first gate), which is what kept every answered switch out (the Windows test machine, rc3/f1).
     ///
-    /// `Some`: the payload paths the forgotten rows named, for the caller to delete outside the sync folder.
-    /// `None`, nothing changed: other work waits (see [`Self::work_in_the_folder`]).
-    pub fn forget_work_in_the_folder(&self) -> Result<Option<Vec<String>>> {
+    /// `true`: done. The payload paths the forgotten rows named are written down in the same transaction, for the caller
+    /// to delete outside the sync folder ([`Self::copies_left_by_a_switch`]). `false`, nothing changed: other work waits (see [`Self::work_in_the_folder`]).
+    pub fn forget_work_in_the_folder(&self) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if other_work_waits(&tx)? {
-            return Ok(None);
+            return Ok(false);
         }
+        let mut left = copies_left_conn(&tx)?;
         let payloads = {
             let mut paths = tx.prepare(
                 "SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL
@@ -140,6 +141,9 @@ impl StateDb {
             let paths = paths.query_map([], |row| row.get::<_, String>(0))?;
             paths.collect::<Result<Vec<_>>>()?
         };
+        left.extend(payloads);
+        left.sort_unstable();
+        left.dedup();
         // Before the queue goes: the rows it made that the server never had.
         tx.execute(
             "DELETE FROM files WHERE current_version = 0 AND remote_updated_at = 0
@@ -159,9 +163,33 @@ impl StateDb {
         tx.execute("DELETE FROM staged_payloads", [])?;
         tx.execute("DELETE FROM held_edits", [])?;
         tx.execute("DELETE FROM operation_queue", [])?;
+        if !left.is_empty() {
+            tx.execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![COPIES_LEFT_KEY, serde_json::json!(left).to_string()],
+            )?;
+        }
         tx.commit()?;
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(Some(payloads))
+        Ok(true)
+    }
+
+    /// The copies a switch forgot the rows of ([`Self::forget_work_in_the_folder`]) and did not delete yet, also when the
+    /// app ended in between. One a row names (again) is that row's, and left out.
+    pub fn copies_left_by_a_switch(&self) -> Result<Vec<String>> {
+        let left = copies_left_conn(&self.0.lock().expect("state_db mutex poisoned"))?;
+        if left.is_empty() {
+            return Ok(left);
+        }
+        let named = self.local_state_file_paths()?;
+        Ok(left.into_iter().filter(|path| !named.contains(path)).collect())
+    }
+
+    /// They are gone.
+    pub fn forget_copies_left_by_a_switch(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM sync_state WHERE key = ?1", params![COPIES_LEFT_KEY])?;
+        Ok(())
     }
 
     /// Where each file row of unknown content is, as the database writes paths (w27). Such a row alone is no work of
@@ -174,6 +202,16 @@ impl StateDb {
         let paths = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<_>>>()?;
         places_on_disk_conn(&conn, paths)
     }
+}
+
+/// `sync_state`: the paths of [`StateDb::copies_left_by_a_switch`], a JSON list. It goes with the account.
+const COPIES_LEFT_KEY: &str = "copies_left_by_a_switch";
+
+fn copies_left_conn(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    let left: Option<String> = conn
+        .query_row("SELECT value FROM sync_state WHERE key = ?1", params![COPIES_LEFT_KEY], |row| row.get(0))
+        .optional()?;
+    Ok(left.and_then(|left| serde_json::from_str(&left).ok()).unwrap_or_default())
 }
 
 /// Where each of `rows` (its path and its id) has its entry in the sync folder.
