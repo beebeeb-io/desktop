@@ -444,11 +444,15 @@ impl StateDb {
     }
 
     /// Where the entry of the shared file `file_id` was in the sync folder before it was renamed or moved here, the newest
-    /// first. Each by its folder, wherever that is now; one whose folder has no row any more is left out.
-    pub fn places_left(&self, file_id: &str) -> Result<Vec<String>> {
+    /// first, and only those it left at `since` or later (Unix seconds). Each by its folder, wherever that is now; one
+    /// whose folder has no row any more is left out. One an older version wrote down has no time, and counts.
+    pub fn places_left(&self, file_id: &str, since: i64) -> Result<Vec<String>> {
         let left = places_left_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)?;
         let mut places = Vec::with_capacity(left.len());
-        for (folder, name) in left {
+        for LeftAt { place: (folder, name), at } in left {
+            if at.is_some_and(|at| at < since) {
+                continue;
+            }
             places.extend(self.line_on_disk(folder.as_deref(), &name)?);
         }
         Ok(places)
@@ -468,14 +472,47 @@ pub(super) fn new_item_is_at_conn(conn: &Connection, path: &str, file_id: &str) 
 }
 
 /// `sync_state`: the places the entry of a shared file left (this and its id), a JSON list, each as a line of
-/// `moved_places` has it: the folder and the name in it, or no folder and the whole path. Kept until the row goes: once a
-/// rename was sent, nothing else says where the file was.
+/// `moved_places` has it: the folder and the name in it, or no folder and the whole path; then when it left (Unix seconds,
+/// 0.9.5). Kept until the row goes: once a rename was sent, nothing else says where the file was.
 const PLACES_LEFT_KEY: &str = "places_left:";
 const MOST_PLACES_LEFT: usize = 8;
 
 type PlaceLeft = (Option<String>, String);
 
-fn places_left_conn(conn: &Connection, file_id: &str) -> Result<Vec<PlaceLeft>> {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "LeftLine", into = "LeftLine")]
+struct LeftAt {
+    place: PlaceLeft,
+    at: Option<i64>,
+}
+
+/// A place as it is written down: with its time, or as 0.9.4 wrote it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum LeftLine {
+    Timed(Option<String>, String, i64),
+    Untimed(Option<String>, String),
+}
+
+impl From<LeftLine> for LeftAt {
+    fn from(line: LeftLine) -> Self {
+        match line {
+            LeftLine::Timed(folder, name, at) => Self { place: (folder, name), at: Some(at) },
+            LeftLine::Untimed(folder, name) => Self { place: (folder, name), at: None },
+        }
+    }
+}
+
+impl From<LeftAt> for LeftLine {
+    fn from(LeftAt { place: (folder, name), at }: LeftAt) -> Self {
+        match at {
+            Some(at) => Self::Timed(folder, name, at),
+            None => Self::Untimed(folder, name),
+        }
+    }
+}
+
+fn places_left_conn(conn: &Connection, file_id: &str) -> Result<Vec<LeftAt>> {
     let left: Option<String> = conn
         .prepare_cached("SELECT value FROM sync_state WHERE key = ?1 || ?2")?
         .query_row(params![PLACES_LEFT_KEY, file_id], |row| row.get(0))
@@ -495,8 +532,8 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
         None => (None, row.path.trim_matches('/').to_string()),
     };
     let mut left = places_left_conn(conn, &row.file_id)?;
-    left.retain(|other| *other != place);
-    left.insert(0, place);
+    left.retain(|other| other.place != place);
+    left.insert(0, LeftAt { place, at: Some(now_secs()) });
     left.truncate(MOST_PLACES_LEFT);
     conn.execute(
         "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -505,7 +542,8 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
     Ok(())
 }
 
-/// The places a file left go with its row, and so do the moves its trash ended and what is known of its content.
+/// The places a file left go with its row, and so do the moves its trash ended, what is known of its content, the newer
+/// version of it that did not open and the person's wish to have it again.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
@@ -519,7 +557,13 @@ pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS content_opens_follow_delete AFTER DELETE ON files
          BEGIN
              DELETE FROM sync_state WHERE key = '{content}' || OLD.file_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS newer_and_asked_again_follow_delete AFTER DELETE ON files
+         BEGIN
+             DELETE FROM sync_state WHERE key IN ('{newer}' || OLD.file_id, '{again}' || OLD.file_id);
          END;",
-        content = super::content_opens::CONTENT_OPENS_KEY
+        content = super::content_opens::CONTENT_OPENS_KEY,
+        newer = super::name_unreadable::NEWER_NOT_OPENED_KEY,
+        again = super::fill::ASKED_AGAIN_KEY
     ))
 }

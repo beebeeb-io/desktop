@@ -65,6 +65,10 @@ pub(crate) fn new_item_waits_on_disk_at(
     Ok(spelled != place && same_place(&spelled, place) && waits_at(&spelled)?)
 }
 
+/// How long before the delete of a file a place it left still counts as part of a save: a program can keep the old file
+/// under another name for as long as the document is open. What came to a place it left earlier is another file.
+const SAVED_WITHIN_SECS: i64 = 86_400;
+
 impl EngineBridge {
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
     pub(super) fn share_around(&self, parent_id: Option<&str>) -> Result<Option<FileContractState>, EngineError> {
@@ -75,17 +79,23 @@ impl EngineBridge {
     }
 
     /// Whether what replaces `entry`, an item somebody else shared whose delete is about to be sent, is on this PC only: at
-    /// its place, or at one it was renamed away from here ([`StateDb::places_left`]). That is a new item whose create is
+    /// its place, or at one it was renamed away from here in the day before the delete, asked for at `deleted_at`
+    /// ([`StateDb::places_left`]). That is a new item whose create is
     /// in the queue, or (Windows) an ordinary file that is no item of the account yet. Where another item the server has
     /// is by now, two items changed places, and the delete is one.
-    pub(super) fn its_replacement_waits(&self, sync_root: &Path, entry: &FileEntry) -> Result<bool, EngineError> {
+    pub(super) fn its_replacement_waits(
+        &self,
+        sync_root: &Path,
+        entry: &FileEntry,
+        deleted_at: i64,
+    ) -> Result<bool, EngineError> {
         if self.db.new_item_waits_at(&entry.path, &entry.file_id)? {
             return Ok(true);
         }
         if cfg!(target_os = "macos") {
             return Ok(false);
         }
-        let mut places = self.db.places_left(&entry.file_id)?;
+        let mut places = self.db.places_left(&entry.file_id, deleted_at.saturating_sub(SAVED_WITHIN_SECS))?;
         places.push(self.db.disk_path_of(&entry.file_id, &entry.path)?);
         for place in places {
             if new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?

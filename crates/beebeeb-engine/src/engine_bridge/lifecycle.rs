@@ -1283,7 +1283,7 @@ impl EngineBridge {
                 // What replaces it is not sent: its owner would be left with neither of the two.
                 if whose == crate::api_client::SealedFor::ItsOwner
                     && let Some(entry) = &activity_entry
-                    && self.its_replacement_waits(sync_root, entry)?
+                    && self.its_replacement_waits(sync_root, entry, op.created_at)?
                 {
                     if Self::trash_was_never_sent(op) && self.is_saved_under_other_capitals(sync_root, entry)? {
                         return Err(anyhow::Error::new(super::shared_create::SavedUnderOtherCapitals).into());
