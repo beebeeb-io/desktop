@@ -9,7 +9,7 @@
 //!   it out; it checks the copy is listed whole under the name meant, and only then lets the write go.
 //! - Remove from the list: `StateDb::remove_parked_without_bytes`, only while no bytes of the change are on this PC.
 //! - 0.9.4, for what this device holds and does not send (`held:…`, no queued change): Keep both on a held edit and
-//!   Upload as a new file (`engine_bridge/held_exits.rs`).
+//!   Upload as a new file; 0.9.5: Download again (`engine_bridge/held_exits.rs`).
 //! - Try again is not here: it is the row's Try again (`StateDb::retry_unsent_change`, then `try_parked_again`).
 //!
 //! Every choice checks the write again inside the transaction that acts on it; one that moved is [`Settled::Moved`],
@@ -41,6 +41,8 @@ pub enum ParkedPick {
     KeepBoth,
     /// 0.9.4: a file that is not sent (`held:here:<number>`) goes up as a new file.
     UploadAsNew,
+    /// 0.9.5: a file that is only partly here (`held:<file id>`) is downloaded again.
+    DownloadAgain,
     RemoveFromList,
 }
 
@@ -55,6 +57,8 @@ pub enum Settled {
     KeptBoth,
     /// Upload as a new file: its bytes are in a new file beside it, which is sent.
     SentAsNew,
+    /// Download again: the part on this device is given up; the file is fetched now, or when it is opened.
+    DownloadsAgain,
     /// Remove from the list: the change is gone from the list; the file on Beebeeb is as it was.
     Removed,
     /// The change moved since the row was read (sent, settled, another change queued, the file past the version
@@ -321,8 +325,8 @@ impl<C: CredentialStores> Engine<C> {
                 .map_err(local)?;
         }
         let choice = match pick {
-            // Only a file that is not sent has it.
-            ParkedPick::UploadAsNew => return Ok(Settled::Moved),
+            // Only a file that is held has them.
+            ParkedPick::UploadAsNew | ParkedPick::DownloadAgain => return Ok(Settled::Moved),
             ParkedPick::RemoveFromList => {
                 return match state.with(|db| db.remove_parked_without_bytes(op_id)).map_err(local)? {
                     Ok(RemoveParked::Removed) => Ok(Settled::Removed),
@@ -395,9 +399,14 @@ impl<C: CredentialStores> Engine<C> {
                     Settled::KeptBoth,
                 )
             }
+            (ParkedPick::DownloadAgain, None, _) => {
+                let file_id = problem.strip_prefix("held:").unwrap_or(problem);
+                (bridge.download_held_again(&root, file_id), Settled::DownloadsAgain)
+            }
             _ => return Ok(Settled::Moved),
         };
         match done {
+            Ok(HeldSettled::DownloadsAgain) => Ok(settled),
             Ok(HeldSettled::Copied) => {
                 self.retry_first_list();
                 Ok(settled)

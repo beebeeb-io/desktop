@@ -122,6 +122,7 @@ pub const SETTLE_FAILED: &str = "Couldn't do that. The change is still listed.";
 pub const SETTLED_KEPT_OTHER: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is in Changes not sent, in Beebeeb's app data.");
 pub const SETTLED_KEPT_BOTH: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued as a new file next to the original.");
 pub const SETTLED_SENT_AS_NEW: &str = "A copy is next to it and is sent as a new file.";
+pub const SETTLED_DOWNLOADS_AGAIN: &str = "The file downloads again from Beebeeb, now or when you open it.";
 pub const SETTLED_SENT_AGAIN: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued to be sent.");
 pub const SETTLED_REMOVED: &str = "Removed from the list. The file on Beebeeb is as it was.";
 
@@ -515,6 +516,7 @@ fn settle<E: ThisPcEngine>(
             Ok(Settled::KeptOther { .. }) => Ok(SETTLED_KEPT_OTHER),
             Ok(Settled::KeptBoth) => Ok(SETTLED_KEPT_BOTH),
             Ok(Settled::SentAsNew) => Ok(SETTLED_SENT_AS_NEW),
+            Ok(Settled::DownloadsAgain) => Ok(SETTLED_DOWNLOADS_AGAIN),
             Ok(Settled::SentAgain) => Ok(SETTLED_SENT_AGAIN),
             Ok(Settled::Removed) => Ok(SETTLED_REMOVED),
             Ok(Settled::Moved) => Err(SETTLE_MOVED),
@@ -696,6 +698,7 @@ fn exits_of(p: &SyncProblem) -> Vec<Exit> {
             status::Exit::KeepOther => Exit::KeepOther,
             status::Exit::KeepThisPcs => Exit::KeepThisPcs,
             status::Exit::UploadAsNew => Exit::UploadAsNew,
+            status::Exit::DownloadAgain => Exit::DownloadAgain,
             status::Exit::RemoveFromList => Exit::RemoveFromList,
         })
         .collect()
@@ -1084,6 +1087,7 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
             Exit::KeepOther => ParkedPick::KeepOther,
             Exit::KeepThisPcs => ParkedPick::KeepThisPcs,
             Exit::UploadAsNew => ParkedPick::UploadAsNew,
+            Exit::DownloadAgain => ParkedPick::DownloadAgain,
             Exit::RemoveFromList => ParkedPick::RemoveFromList,
             // Try again is the row's own (`retry`).
             Exit::TryAgain => return,

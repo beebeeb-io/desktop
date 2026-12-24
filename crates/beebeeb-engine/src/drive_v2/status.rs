@@ -478,6 +478,11 @@ fn held_reason(reason: &str, keep_both: bool) -> &'static str {
             )
         }
         "read_only_share" => NO_PERMISSION,
+        crate::state_db::DOWNLOAD_AGAIN => concat!(
+            "This file doesn’t open: only a part of it is on ",
+            device_word!(),
+            ", and Beebeeb can’t tell whether that part was changed. Download again replaces it with the file in Beebeeb."
+        ),
         _ => concat!("Not sent: ", device_word!(), " is holding this change back."),
     }
 }
@@ -488,7 +493,8 @@ const UNCHECKED_WORDS: &str = concat!("Not sent until they are checked: ", devic
 /// Task 2524: what the engine holds and does not send, as problems so it never looks synced: one per held edit whose
 /// base is unknown (id `held:<file id>`), and ONE summary row for the `content_unknown` files (id
 /// `held:content_unknown`: the count and the first names). None can be tried again (`retryable` is false). 0.9.4: one
-/// whose base is unknown offers Keep both where the engine can do it (`engine_bridge/held_exits.rs`).
+/// whose base is unknown offers Keep both where the engine can do it (`engine_bridge/held_exits.rs`). 0.9.5: a partly
+/// downloaded file that never opens by itself has a row of its own, with Download again.
 pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
     let at = |t: i64| (t > 0).then(|| super::model::iso(t));
     let mut out: Vec<SyncProblem> = held
@@ -505,7 +511,11 @@ pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
                 retryable: false,
                 backup: false,
                 at: at(*detected_at),
-                exits: version.iter().map(|_| Exit::KeepBoth).collect(),
+                exits: if reason == crate::state_db::DOWNLOAD_AGAIN {
+                    vec![Exit::DownloadAgain]
+                } else {
+                    version.iter().map(|_| Exit::KeepBoth).collect()
+                },
                 version: *version,
                 still_called: None,
                 is_folder: false,

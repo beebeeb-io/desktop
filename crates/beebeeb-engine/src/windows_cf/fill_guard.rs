@@ -67,6 +67,8 @@ impl Holds {
     /// - Its last write is the moment it was made. The engine makes a placeholder with one time for both, and no fetch,
     ///   mark, pin or freeing moves either; a write moves the last one.
     /// - Its last write is the time of the row's version, which the engine gives a placeholder it empties.
+    /// - The person asked for the file again (`StateDb::ask_for_it_again`), and nothing was written since: whatever was
+    ///   written before that is given up.
     /// - It was made on this PC (so its creation has a fraction) and was last written before the account had it. Only
     ///   part of it is here, so it was freed since, and what came back is the account's.
     fn unwritten(&self, db: &StateDb, file_id: &str) -> bool {
@@ -77,6 +79,7 @@ impl Holds {
         }
         self.written == self.created
             || matches!(db.get_file(file_id), Ok(Some(row)) if ticks(row.modified_at) == self.written)
+            || matches!(db.asked_again_at(file_id), Ok(Some(at)) if at == self.written)
             || (!self.created.is_multiple_of(SECOND)
                 && matches!(db.server_created_at(file_id), Ok(Some(at)) if ticks(at) > self.written))
     }
@@ -173,6 +176,25 @@ pub fn hold_if_edited(db: &StateDb, path: &Path, file_id: &str) {
     if identity == file_id.as_bytes() && holds.edited() && !holds.given_up(db, file_id) {
         holds.hold(db, file_id);
     }
+}
+
+/// The person asked for the partly downloaded file at `path` again: from here on what it holds counts as the engine's to
+/// empty ([`Holds::unwritten`]), and the stale-ranges pass does. `false`: it is not such a file any more (a program wrote
+/// into it, it is whole or empty by now, or it cannot be read), and nothing was written down.
+pub fn ask_for_it_again(db: &StateDb, path: &Path, file_id: &str) -> rusqlite::Result<bool> {
+    let Some((holds, identity)) = super::placeholders::open_for_state(path).ok().and_then(|file| read(&file)) else {
+        return Ok(false);
+    };
+    if identity != file_id.as_bytes()
+        || holds.nothing()
+        || holds.whole()
+        || holds.in_sync
+        || holds.modified != 0
+        || holds.written == 0
+    {
+        return Ok(false);
+    }
+    db.ask_for_it_again(file_id, holds.written)
 }
 
 /// The file `index` on the volume of `root`, opened for its attributes only.

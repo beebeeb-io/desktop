@@ -1,5 +1,6 @@
 //! 0.9.4: the ways out of an edit or a file that this device keeps and does not send (This PC's Sync history ›
 //! Problems): its bytes go up as a new file beside it. Nothing is overwritten and nothing of the person's is deleted.
+//! 0.9.5: Download again, for a file that is only partly here, gives that part up for the file in Beebeeb.
 //!
 //! - Keep both, a held edit whose base is not known (`held:<file id>`): the copy first; then those bytes are on record
 //!   as older than the account's version (`StateDb::held_edit_kept_beside`), and the stale-copy pass
@@ -23,6 +24,8 @@ use crate::unknown_check::EntryIdentity;
 pub enum HeldSettled {
     /// The bytes are in a new file beside the original.
     Copied,
+    /// The part on this device is given up, and the file is downloaded again.
+    DownloadsAgain,
     /// It is not what the person saw any more: nothing was done.
     Moved,
     /// No copy could be made (it is open in another program, not wholly on this device, or no folder takes a new
@@ -99,6 +102,23 @@ impl EngineBridge {
         }
         drop(open);
         Ok(HeldSettled::Copied)
+    }
+
+    /// Download again, on the partly downloaded file `file_id` (`state_db::DOWNLOAD_AGAIN`; Windows). Its other bytes were
+    /// never here, so it can be neither sent nor copied, and no byte of it reads as changed.
+    pub fn download_held_again(&self, sync_root: &Path, file_id: &str) -> Result<HeldSettled, EngineError> {
+        #[cfg(target_os = "windows")]
+        if let Some(row) = self.db.get_file(file_id)? {
+            let place = try_entry_place(&self.db, sync_root, file_id, &row.path)?;
+            if matches!(crate::name_alias::conflict_below(sync_root, &place), Ok(None))
+                && crate::windows_cf::fill_guard::ask_for_it_again(&self.db, &place, file_id)?
+            {
+                crate::windows_cf::stale_ranges::empty_and_fetch(sync_root, file_id);
+                return Ok(HeldSettled::DownloadsAgain);
+            }
+        }
+        let _ = (sync_root, file_id);
+        Ok(HeldSettled::Moved)
     }
 
     /// Upload as a new file, on the file listed as `seq` (`not_sent_here.rs`).

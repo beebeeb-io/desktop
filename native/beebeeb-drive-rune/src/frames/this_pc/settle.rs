@@ -29,6 +29,9 @@ pub const KEEP_TITLE: &str = "Two versions";
 /// 0.9.4: the title of the question about a file that is not sent: it is no version of anything.
 pub const NEW_FILE_TITLE: &str = "Upload as a new file?";
 
+/// 0.9.5: the title of the question about a file that is only partly here.
+pub const DOWNLOAD_TITLE: &str = "Download again?";
+
 /// What each answer does, said before it is pressed: one line per answer the row offers.
 pub fn keep_line(exit: Exit) -> Option<&'static str> {
     Some(match exit {
@@ -42,6 +45,9 @@ pub fn keep_line(exit: Exit) -> Option<&'static str> {
         Exit::UploadAsNew => {
             concat!("A copy with ", beebeeb_engine::device_word!(), "'s name and the time added goes up as a new file. This one goes once the copy is there. Nothing in Beebeeb is replaced.")
         }
+        Exit::DownloadAgain => {
+            concat!("The part of this file on ", beebeeb_engine::device_word!(), " goes, with any change in it, and the file in Beebeeb takes its place.")
+        }
         Exit::TryAgain | Exit::RemoveFromList => return None,
     })
 }
@@ -53,6 +59,7 @@ pub fn label(exit: Exit) -> &'static str {
         Exit::KeepOther => "Keep the other",
         Exit::KeepThisPcs => concat!("Keep ", beebeeb_engine::device_word!(), "'s"),
         Exit::UploadAsNew => "Upload as a new file",
+        Exit::DownloadAgain => "Download again",
         Exit::RemoveFromList => "Remove from the list",
         Exit::TryAgain => "Try again",
     }
@@ -64,6 +71,7 @@ fn press(exit: Exit) -> banner::Handler {
         Exit::KeepOther => |s: &mut State, _| s.this_pc.settle(Exit::KeepOther),
         Exit::KeepThisPcs => |s: &mut State, _| s.this_pc.settle(Exit::KeepThisPcs),
         Exit::UploadAsNew => |s: &mut State, _| s.this_pc.settle(Exit::UploadAsNew),
+        Exit::DownloadAgain => |s: &mut State, _| s.this_pc.settle(Exit::DownloadAgain),
         Exit::RemoveFromList => |s: &mut State, _| s.this_pc.settle(Exit::RemoveFromList),
         Exit::TryAgain => |s: &mut State, _| {
             s.this_pc.ask_cancelled();
@@ -74,6 +82,7 @@ fn press(exit: Exit) -> banner::Handler {
 /// The card, over the window. Keys: `dialog-settle`, the answers `settle-<n>` in the order drawn, `settle-cancel`.
 pub fn ask(asking: &Asking, t: &Theme) -> El {
     let remove = asking.exits == [Exit::RemoveFromList];
+    let download = asking.exits == [Exit::DownloadAgain];
     let (name, title, body) = if remove {
         ("Remove this change", REMOVE_TITLE, Vec::new())
     } else {
@@ -90,6 +99,8 @@ pub fn ask(asking: &Asking, t: &Theme) -> El {
             .collect();
         if asking.exits == [Exit::UploadAsNew] {
             ("Upload as a new file", NEW_FILE_TITLE, lines)
+        } else if download {
+            ("Download again", DOWNLOAD_TITLE, lines)
         } else {
             ("Two versions", KEEP_TITLE, lines)
         }
@@ -98,11 +109,11 @@ pub fn ask(asking: &Asking, t: &Theme) -> El {
     for (i, exit) in asking.exits.iter().enumerate() {
         let words = label(*exit);
         // The first answer is the default (Keep both when listed), as the two-versions question draws it; the others
-        // are outlined. Remove from the list is the only answer of its question, and never the default: a stray Enter
-        // removes nothing.
+        // are outlined. Remove from the list and Download again are the only answer of their question, and never the default:
+        // a stray Enter removes nothing.
         let b = if i == 0 {
             let b = settings_dialog::button(i, words, Weight::Primary, t).w_full();
-            if remove { b } else { b.default_button() }
+            if remove || download { b } else { b.default_button() }
         } else {
             button::outline_button(&format!("btn-{i}"), words, None, t).w_full()
         };

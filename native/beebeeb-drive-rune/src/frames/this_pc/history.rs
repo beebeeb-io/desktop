@@ -275,7 +275,7 @@ fn origin_icon(origin: &Origin) -> &'static Icon {
 /// `change-<i>-tile|icon|name|sub|device-icon|device|time`; a problem's button is
 /// `btn-try-again`, the second in the frame `btn-try-again-2` (+ `-icon`, `-label`). Task 2530: the button is only
 /// a way out the engine listed for the row: Try again; else Choose (`change-<i>-choose`), which asks the two-versions
-/// question; else Remove (`change-<i>-remove`), which asks once. A row with none has no button.
+/// question; else Download again (`change-<i>-again`) or Remove (`change-<i>-remove`), which asks once. A row with none has no button.
 fn change_row(i: usize, change: &Change, retry_no: usize, count: usize, t: &Theme) -> El {
     let k = format!("change-{i}");
     let line = change.what.line();
@@ -298,6 +298,13 @@ fn change_row(i: usize, change: &Change, retry_no: usize, count: usize, t: &Them
     } else if let Some(problem) = failed.clone().filter(|_| exits.iter().any(|exit| exit.is_keep())) {
         retry = retry.child(
             button::button(button::keys(&format!("{k}-choose")), "Choose", None, button::Variant::Secondary, button::Size::Sm, button::ButtonState::Enabled, t)
+                .on_press(move |s: &mut State| s.this_pc.ask_exit(&problem, false)),
+        );
+    } else if let Some(problem) = failed.clone().filter(|_| exits.contains(&Exit::DownloadAgain)) {
+        let words = super::settle::label(Exit::DownloadAgain);
+        let hugs = button::natural_width(words, false, button::Variant::Secondary, button::Size::Sm);
+        retry = retry.w(hugs.max(96.0)).child(
+            button::button(button::keys(&format!("{k}-again")), words, None, button::Variant::Secondary, button::Size::Sm, button::ButtonState::Enabled, t)
                 .on_press(move |s: &mut State| s.this_pc.ask_exit(&problem, false)),
         );
     } else if let Some(problem) = failed.clone().filter(|_| exits.contains(&Exit::RemoveFromList)) {

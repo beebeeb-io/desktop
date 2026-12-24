@@ -90,6 +90,8 @@ pub enum ParkExit {
     KeepThisPcs,
     /// 0.9.4: a file of no item (or a left-behind copy of one) goes up as a new file.
     UploadAsNew,
+    /// 0.9.5: a partly downloaded file that never opens by itself is downloaded again.
+    DownloadAgain,
     RemoveFromList,
 }
 

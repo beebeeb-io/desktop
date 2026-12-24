@@ -19,12 +19,26 @@ const KEEP_BOTH_HELD_SQL: &str = "held.reason = 'base_unknown' AND file.status =
      AND file.current_version > 1
      AND NOT EXISTS (SELECT 1 FROM operation_queue AS q WHERE q.file_id = file.file_id)";
 
+/// 0.9.5: a held file (`held`, its row `file`) that is only partly on this PC and that nobody can say was changed: no
+/// byte of it reads as modified (the last word of the fingerprint `partly <size> <written> <modified>`,
+/// `windows_cf::fill_guard`), and nothing is queued or placed for it. It never opens by itself, so the person may ask for
+/// it again ([`StateDb::ask_for_it_again`]). Its row says [`DOWNLOAD_AGAIN`].
+const DOWNLOAD_AGAIN_SQL: &str = "(held.reason IN ('partly_on_disk', 'content_unknown') AND held.fingerprint LIKE 'partly % 0'
+     AND file.item_kind = 'file' AND file.status IN ('local', 'cloud_only', 'error')
+     AND NOT EXISTS (SELECT 1 FROM operation_queue AS q WHERE q.file_id = file.file_id)
+     AND NOT EXISTS (SELECT 1 FROM cf_poison AS p WHERE p.file_id = file.file_id)
+     AND NOT EXISTS (SELECT 1 FROM place_writes AS w WHERE w.file_id = file.file_id))";
+
+/// The reason such a file is listed with.
+pub const DOWNLOAD_AGAIN: &str = "download_again";
+
 /// The held edits as This PC lists them ([`StateDb::held_edit_overview`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldEdits {
-    /// Every held edit but a `content_unknown` one, oldest first, at most the read's limit.
+    /// Every held edit but a `content_unknown` one, oldest first, at most the read's limit. Of those, the ones the person
+    /// can ask for again ([`DOWNLOAD_AGAIN`]) are here too.
     pub each: Vec<HeldRow>,
-    /// How many `content_unknown` files are held (all of them, whatever the limit).
+    /// How many other `content_unknown` files are held (all of them, whatever the limit).
     pub unchecked: i64,
     /// The first [`HELD_UNCHECKED_NAMES`] of them, oldest first: `(file_id, path, detected_at)`.
     pub unchecked_first: Vec<(String, String, i64)>,
@@ -50,10 +64,11 @@ impl StateDb {
         let tx = conn.transaction()?;
         let each = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT held.file_id, file.path, held.reason, held.detected_at,
+                "SELECT held.file_id, file.path,
+                        CASE WHEN {DOWNLOAD_AGAIN_SQL} THEN '{DOWNLOAD_AGAIN}' ELSE held.reason END, held.detected_at,
                         CASE WHEN {KEEP_BOTH_HELD_SQL} THEN file.current_version END
                  FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
-                 WHERE held.reason != 'content_unknown'
+                 WHERE held.reason != 'content_unknown' OR {DOWNLOAD_AGAIN_SQL}
                  ORDER BY held.detected_at, held.file_id LIMIT ?1"
             ))?;
             stmt.query_map(params![i64::from(limit)], |row| {
@@ -69,18 +84,20 @@ impl StateDb {
             .collect::<Result<Vec<_>>>()?
         };
         let unchecked: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
-             WHERE held.reason = 'content_unknown'",
+            &format!(
+                "SELECT COUNT(*) FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
+                 WHERE held.reason = 'content_unknown' AND NOT {DOWNLOAD_AGAIN_SQL}"
+            ),
             [],
             |row| row.get(0),
         )?;
         let unchecked_first = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT held.file_id, file.path, held.detected_at
                  FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
-                 WHERE held.reason = 'content_unknown'
-                 ORDER BY held.detected_at, held.file_id LIMIT ?1",
-            )?;
+                 WHERE held.reason = 'content_unknown' AND NOT {DOWNLOAD_AGAIN_SQL}
+                 ORDER BY held.detected_at, held.file_id LIMIT ?1"
+            ))?;
             stmt.query_map(params![i64::from(HELD_UNCHECKED_NAMES)], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
@@ -93,13 +110,13 @@ impl StateDb {
             unchecked_first,
         })
     }
-    /// 0.9.4: how many held edits This PC lists one by one (all but the `content_unknown` ones), for the tray.
+    /// 0.9.4: how many held edits This PC lists one by one ([`HeldEdits::each`]), for the tray.
     pub fn held_edit_count(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
+        conn.prepare_cached(&format!(
             "SELECT COUNT(*) FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
-             WHERE held.reason != 'content_unknown'",
-        )?
+             WHERE held.reason != 'content_unknown' OR {DOWNLOAD_AGAIN_SQL}"
+        ))?
         .query_row([], |row| row.get(0))
     }
 
@@ -129,6 +146,18 @@ impl StateDb {
         tx.commit()?;
         Ok(true)
     }
+}
+
+/// Whether `file_id` is held so that the person can ask for it again ([`DOWNLOAD_AGAIN_SQL`]).
+pub(super) fn download_again_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM held_edits AS held JOIN files AS file ON file.file_id = held.file_id
+             WHERE held.file_id = ?1 AND {DOWNLOAD_AGAIN_SQL})"
+        ),
+        params![file_id],
+        |row| row.get(0),
+    )
 }
 
 fn kept_beside_conn(conn: &Connection, file_id: &str, shown: i64) -> Result<bool> {

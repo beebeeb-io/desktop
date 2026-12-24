@@ -74,6 +74,8 @@ pub enum Exit {
     KeepThisPcs,
     /// 0.9.4: a file that is not sent goes up as a new file.
     UploadAsNew,
+    /// 0.9.5: a file that is only partly on this PC is downloaded again.
+    DownloadAgain,
     RemoveFromList,
 }
 
