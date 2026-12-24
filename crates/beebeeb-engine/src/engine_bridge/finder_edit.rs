@@ -203,20 +203,56 @@ impl EngineBridge {
         item_contract: Option<FileContractState>,
     ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
-        self.enqueue_finder_operation(
-            kind,
-            Some(file_id),
-            target.parent_id,
-            Some(target.filename),
-            payload,
-            None,
-            None,
-            item_contract
-                .as_ref()
-                .and_then(|contract| contract.current_object_version_id.clone()),
-            crate::state_db::QueuedRow::Unchanged,
-        )
-        .map_err(land_error_to_anyhow)
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), None);
+        let outcome = self
+            .enqueue_finder_operation(
+                kind,
+                Some(file_id.clone()),
+                target.parent_id,
+                Some(target.filename),
+                payload,
+                None,
+                None,
+                item_contract
+                    .as_ref()
+                    .and_then(|contract| contract.current_object_version_id.clone()),
+                crate::state_db::QueuedRow::Unchanged,
+            )
+            .map_err(land_error_to_anyhow)?;
+        self.owe_members_a_moved_item(moved, &file_id);
+        Ok(outcome)
+    }
+
+    /// A move of `file_id` to the folder `parent`, before it is queued: the shared folders it goes into and the folder it
+    /// comes from. `None`: a rename, or into no shared folder. `place` as [`Self::for_members`] takes it.
+    fn move_for_members(
+        &self,
+        kind: &OperationKind,
+        file_id: &str,
+        parent: Option<&str>,
+        place: Option<&str>,
+    ) -> Option<(crate::owner_keys::publish::ForMembers, Option<String>)> {
+        if *kind != OperationKind::MoveFile {
+            return None;
+        }
+        let to = self.for_members(parent, place);
+        if to.is_empty() {
+            return None;
+        }
+        let from = self.db.get_file(file_id).ok().flatten().and_then(|row| row.parent_id);
+        Some((to, from))
+    }
+
+    /// The move is queued: the keys of the item, and of all in it, are owed to those members.
+    fn owe_members_a_moved_item(
+        &self,
+        moved: Option<(crate::owner_keys::publish::ForMembers, Option<String>)>,
+        file_id: &str,
+    ) {
+        if let Some((to, from)) = moved {
+            let from = from.as_deref();
+            self.owe_member_keys(&to, file_id, crate::owner_keys::publish::Added::Moved { from });
+        }
     }
 
     /// A metadata-only modify's kind and payload: a move is a change of parent, read against
@@ -330,6 +366,7 @@ impl EngineBridge {
         if let Some((folder, name)) = was_at {
             payload["vacated_line"] = serde_json::json!({ "parent_id": folder, "name": name });
         }
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
         let mut op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -350,13 +387,16 @@ impl EngineBridge {
             .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref(), entry_at)?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: "queued for encrypted sync".to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                self.owe_members_a_moved_item(moved, &file_id);
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: "queued for encrypted sync".to_string(),
+                })
+            }
         }
     }
 
@@ -402,7 +442,12 @@ impl EngineBridge {
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         let vacated_parent = row.and_then(|row| row.parent_id);
         // L15: said in the reply, and by the app once the server has the move (`owner_keys::note_owner_only_move`).
-        let owner_only = self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref());
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
+        let owner_only = if moved.is_some() {
+            None
+        } else {
+            self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref())
+        };
         if owner_only.is_some() {
             payload["owner_only"] = serde_json::Value::Bool(true);
             payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
@@ -423,13 +468,16 @@ impl EngineBridge {
             .enqueue_app_rename(&op, &file_id, old_path, new_path, target.parent_id.as_deref())?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                self.owe_members_a_moved_item(moved, &file_id);
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
+                })
+            }
         }
     }
 
@@ -701,10 +749,19 @@ impl EngineBridge {
         }
         let mut prepared =
             self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed, skip_same_content)?;
-        let owner_only = self
-            .db
-            .get_file(&file_id)?
-            .and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()));
+        let row = self.db.get_file(&file_id)?;
+        let from_parent = row.as_ref().and_then(|row| row.parent_id.clone());
+        let moved = if from_parent.as_deref() != target.parent_id.as_deref() {
+            let to = self.for_members(target.parent_id.as_deref(), None);
+            (!to.is_empty()).then(|| (to, from_parent.clone()))
+        } else {
+            None
+        };
+        let owner_only = if moved.is_some() {
+            None
+        } else {
+            row.and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()))
+        };
         if owner_only.is_some() {
             prepared.payload["owner_only"] = serde_json::Value::Bool(true);
             prepared.payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
@@ -767,6 +824,7 @@ impl EngineBridge {
             }
         };
         prepared.staged.retain();
+        self.owe_members_a_moved_item(moved, &file_id);
         // L15/A14b: a version of an existing item never claims the owner-only
         // copy — the item may be foreign or already wrapped. A move into a
         // shared folder does, for an item of the person's own.

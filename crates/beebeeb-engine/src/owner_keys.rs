@@ -736,6 +736,7 @@ impl crate::engine_bridge::EngineBridge {
                 scope.check()?;
             }
         }
+        self.look_for_own_shared_folders(now).await;
         Ok(())
     }
 

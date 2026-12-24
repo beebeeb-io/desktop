@@ -7,15 +7,28 @@
 //! shares exactly what it showed (`crate::app::shares_api::share_these`). Nothing that the server reports adds an
 //! item: no listing, no sync change and no move made elsewhere.
 //!
-//! The note helpers are kept for the hooks of the person's own changes (create, move, upload), which are not in this
-//! tree yet.
-#![allow(dead_code)]
+//! The hooks of the person's own changes (create, move, upload) are in `engine_bridge/finder_create.rs`,
+//! `engine_bridge/finder_edit.rs` and `engine_bridge/upload.rs`.
 
 use super::*;
-use crate::engine_bridge::EngineBridge;
+use crate::engine_bridge::{EngineBridge, error_http_status};
 
 /// The most folders a walk up goes through.
 const MOST_FOLDERS_UP: usize = 256;
+/// The most folders asked about in one look for shared ones.
+const MOST_ASKED: usize = 50;
+/// Between two looks for folders this account shared on another device.
+const LOOK_EVERY_SECS: i64 = 10 * 60;
+/// Between two questions for the custody of one folder that had none.
+const ASK_AGAIN_SECS: i64 = 60 * 60;
+
+/// What the passes remember while the engine runs.
+#[derive(Default)]
+pub(crate) struct MemberKeyPasses {
+    looked_at: Option<i64>,
+    /// Folders without custody, and when they were asked.
+    without: HashMap<String, i64>,
+}
 
 /// The shared folders an item goes into by the person's own change.
 pub(crate) struct ForMembers {
@@ -38,6 +51,10 @@ pub(crate) enum Added<'a> {
 }
 
 impl EngineBridge {
+    fn member_keys(&self) -> std::sync::MutexGuard<'_, MemberKeyPasses> {
+        self.member_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The shared folders of this account that `parent` is in, itself included, as the person sees them at this moment.
     /// `place`: the item's path as the person's own change named it. A shared folder counts only when its path is part of
     /// that path; without one (a change that names its folder by id only) only when the person made every folder between.
@@ -94,10 +111,13 @@ impl EngineBridge {
         let made = matches!(added, Added::Made);
         let mut owed = false;
         for root in &to.roots {
+            if let Added::Moved { from } = added
+                && self.is_in_folder(from, root)
+            {
+                continue;
+            }
             let written = self.db().owe_share_key(root, item, made, to.revision).and_then(|()| match added {
-                Added::Moved { from } if !self.is_in_folder(from, root) => {
-                    self.db().owe_share_keys_in(root, item, to.revision).map(|_| ())
-                }
+                Added::Moved { .. } => self.db().owe_share_keys_in(root, item, to.revision).map(|_| ()),
                 _ => Ok(()),
             });
             match written {
@@ -131,6 +151,81 @@ impl EngineBridge {
             above = self.db().get_file(&id).ok().flatten().and_then(|row| row.parent_id);
         }
         false
+    }
+
+    /// Learns which of the account's folders were shared on another device, from the one list of the invites it sent
+    /// and of its folder links, and a folder's custody record. Reads only.
+    pub(super) async fn look_for_own_shared_folders(&self, now: i64) {
+        {
+            let mut passes = self.member_keys();
+            if passes
+                .looked_at
+                .is_some_and(|at| now >= at && now.saturating_sub(at) < LOOK_EVERY_SECS)
+            {
+                return;
+            }
+            passes.looked_at = Some(now);
+        }
+        if let Err(e) = self.learn_own_shared_folders(now).await {
+            tracing::debug!(status = error_http_status(&e).unwrap_or(0), "member keys: shared folders not read");
+        }
+    }
+
+    async fn learn_own_shared_folders(&self, now: i64) -> anyhow::Result<()> {
+        let scope = self.owner_key_scope();
+        let body = scope.api.sent_folder_invites().await?;
+        scope.check()?;
+        let mut folders: std::collections::BTreeSet<String> = body["invites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|invite| invite["is_folder_share"] == true)
+            .filter_map(|invite| invite["file_id"].as_str().map(str::to_string))
+            .collect();
+        if let Ok(links) = scope.api.own_folder_links().await {
+            folders.extend(
+                links["links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|link| link["folder_id"].as_str().map(str::to_string)),
+            );
+        }
+        let mut asked = 0;
+        for id in &folders {
+            let lately = self
+                .member_keys()
+                .without
+                .get(id)
+                .is_some_and(|at| now >= *at && now.saturating_sub(*at) < ASK_AGAIN_SECS);
+            if lately
+                || asked >= MOST_ASKED
+                || self.db().has_seen_folder_custody(id)?
+                || self.db().get_file(id)?.is_none()
+            {
+                continue;
+            }
+            asked += 1;
+            let custody = scope.api.get_shared_folder(id).await;
+            scope.check()?;
+            let opens = match custody {
+                Ok(row) => {
+                    let master = MasterKey::from_bytes(*scope.api.master_key());
+                    normalize_wrap(&row["owner_wrapped_folder_key"])
+                        .ok()
+                        .flatten()
+                        .is_some_and(|wrap| keys::unwrap_folder_custody(&master, id, &wrap).is_ok())
+                }
+                Err(error) if custody_absent(&error) => false,
+                Err(error) => return Err(error),
+            };
+            if opens {
+                scope.remember_custody(id)?;
+            } else {
+                self.member_keys().without.insert(id.clone(), now);
+            }
+        }
+        Ok(())
     }
 }
 

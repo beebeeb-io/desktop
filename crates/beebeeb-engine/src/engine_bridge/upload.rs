@@ -1258,7 +1258,7 @@ impl EngineBridge {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .and_then(|metadata| metadata["content_type"].as_str().map(str::to_string));
-        self.queue_finder_create(FinderWriteTarget {
+        let copy = self.queue_finder_create(FinderWriteTarget {
             file_id: None,
             parent_id: entry.parent_id.clone(),
             filename: rel.rsplit('/').next().unwrap_or(&leaf).to_string(),
@@ -1268,6 +1268,7 @@ impl EngineBridge {
             content_type,
             base_version_identifier: None,
         })?;
+        self.owe_no_member_key(&copy);
         // The edited bytes now belong to the queued create; the original op is
         // done and the request row keeps its server row and version.
         Ok(OpDone::Remove { release: None })
