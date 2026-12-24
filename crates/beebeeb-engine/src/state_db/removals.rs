@@ -41,7 +41,7 @@ pub(super) fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Res
 
 /// Which rows in a folder [`subtree_conn`] gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Inside {
+pub(super) enum Inside {
     OfItsKind,
     /// The folder is gone for good: nothing in it has a place any more.
     All,
@@ -58,7 +58,7 @@ enum Inside {
 ///
 /// [`Inside::OfItsKind`]: what went to the Trash or comes back with the folder, so the person's own files in an own folder,
 /// and in a shared one the files of that share. A row found by its path alone is always of the folder's kind.
-fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) -> rusqlite::Result<Vec<PrunedRow>> {
+pub(super) fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) -> rusqlite::Result<Vec<PrunedRow>> {
     let root_path = root.path.trim_matches('/');
     if root_path.is_empty() {
         return Ok(Vec::new());
@@ -132,7 +132,7 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
 }
 
 /// `row` is live again, with its change-log row. `false`: it was not `Trashing`.
-fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
+pub(super) fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
     // Flip only Trashing rows: the restore must not touch live rows
     // that happen to sit in the subtree (e.g. a child the local
     // flow never parked), and a no-op must not mint a change row.
@@ -165,7 +165,7 @@ fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
     // Moved to the Trash again it is a new trash, not one of an older version.
     conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
     conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
-    record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+    super::files::record_out_of_trash_conn(conn, &row.file_id)?;
     Ok(true)
 }
 
@@ -232,7 +232,7 @@ impl StateDb {
     /// can never repair the descendants). Flips every `Trashing` row in the
     /// subtree (the row itself plus, for a folder, everything in it, found by
     /// `subtree_conn` as `mark_subtree_trashing` does) to `CloudOnly`,
-    /// records a `Modified` change per actual flip, and returns the flipped
+    /// records a change per actual flip (`files::record_out_of_trash_conn`), and returns the flipped
     /// rows deepest-first (children before parent). Rows not in `Trashing`
     /// are left untouched; a no-op flip records no change row. Same subtree
     /// matching contract as `mark_subtree_trashing` (children always stored

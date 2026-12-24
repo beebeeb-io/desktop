@@ -157,6 +157,7 @@ mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in or
 mod finder_create;
 mod finder_edit;
 mod finder_move;
+mod put_back; // 0.9.5: a move out of the system's Trash.
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
 use finder_move::SaveMovePutBack;
@@ -331,6 +332,8 @@ mod tests {
     mod conflicts;
     mod cancelled_create; // 0.9.5: a new file deleted before the account has it stays deleted.
     mod finder_move;
+    #[cfg(target_os = "macos")]
+    mod put_back; // 0.9.5: an item put back from Finder's Trash.
     #[cfg(target_os = "macos")]
     mod refused_folder; // 0.9.5: a move into a folder the account refuses waits as long as the folder does.
     mod finder_queue;

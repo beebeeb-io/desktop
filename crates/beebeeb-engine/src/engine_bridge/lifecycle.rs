@@ -1705,7 +1705,11 @@ impl EngineBridge {
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("restore file operation missing file_id"))?;
                 // What an undo of its delete needs went when it was put back. What is kept now is of a newer delete.
-                self.api.restore_file(file_id).await?;
+                let answer = self.api.restore_file(file_id).await?;
+                #[cfg(target_os = "macos")]
+                self.leave_what_stays_in_trash(op, &answer).await;
+                #[cfg(not(target_os = "macos"))]
+                let _ = answer;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::RestoreVersion => {

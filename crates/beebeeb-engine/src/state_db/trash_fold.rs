@@ -340,7 +340,7 @@ fn has_trash_conn(conn: &Connection, file_id: &str) -> Result<bool> {
 
 /// Whether the queue has a request of `kind` for the item `file_id` or for a folder it is in. `waiting`: only one that is
 /// still tried.
-fn is_asked_conn(conn: &Connection, file_id: &str, kind: OperationKind, waiting: bool) -> Result<bool> {
+pub(super) fn is_asked_conn(conn: &Connection, file_id: &str, kind: OperationKind, waiting: bool) -> Result<bool> {
     // `CROSS JOIN` fixes the plan: up by the key of each row.
     conn.prepare_cached(
         "WITH RECURSIVE above(id, depth) AS (
@@ -450,7 +450,7 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
         // As `flip_out_of_trash_conn`: moved to the Trash again it is a new trash.
         conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
         conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
-        record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+        super::files::record_out_of_trash_conn(conn, &row.file_id)?;
         super::new_in_share::queue_ended_moves_again_conn(conn, &row.file_id)?;
     }
     Ok(())

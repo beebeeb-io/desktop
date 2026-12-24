@@ -650,6 +650,11 @@ mod removals;
 mod unsent_before_delete;
 pub use unsent_before_delete::{SubtreeDelete, UnsentCopy, UnsentFile, UnsentKeeping};
 mod trash_fold;
+// 0.9.5: an item taken out of the Trash, with what went there with it.
+mod put_back;
+#[cfg(target_os = "macos")]
+pub(crate) use put_back::{ASK_WHAT_STAYS_KEY, ids_of_listed};
+pub use put_back::PutBack;
 // 0.9.4: the deletes that were not done, listed for the person.
 mod refused_deletes;
 pub use refused_deletes::{DeleteEnd, RefusedDelete};
