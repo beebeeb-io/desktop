@@ -153,6 +153,28 @@ impl Entry {
 /// In place of a shortcut: this entry opens another menu beside this one (`Entry::keyed(id, label, SUBMENU)`).
 pub const SUBMENU: &str = "\u{203A}";
 
+/// The keys of a menu line as this OS writes them. An entry keeps the board's keys ("Alt+Enter"); every menu asks here
+/// when it draws them. Keys already in this OS's notation (`files::key_label`) come back as they are.
+pub fn keys_here(keys: &'static str) -> &'static str {
+    if !cfg!(target_os = "macos") {
+        return keys;
+    }
+    match keys.strip_prefix("Ctrl+") {
+        Some(rest) => crate::frames::files::key_label(rest),
+        None => mac_keys(keys).unwrap_or(keys),
+    }
+}
+
+/// A Mac's words for the board's keys without Ctrl, or `None` when a Mac writes them the same ("Space").
+pub fn mac_keys(keys: &str) -> Option<&'static str> {
+    Some(match keys {
+        "Alt+Enter" => "\u{2325}\u{21A9}",
+        "Alt+Shift+P" => "\u{2325}\u{21E7}P",
+        "F2" => "fn F2",
+        _ => return None,
+    })
+}
+
 /// How tall a menu of these entries is, so its owner can keep it inside the window.
 pub fn height(entries: &[Entry]) -> f32 {
     height_with(entries, ITEM_H)
@@ -443,7 +465,7 @@ fn surface(
                     item = item.child(
                         kit::glyph(format!("{k}-chevron"), &icons::CHEVRON_RIGHT, 11.0, t.text_tertiary).ml(24.0),
                     );
-                } else if let Some(keys) = shortcut {
+                } else if let Some(keys) = shortcut.map(keys_here) {
                     item = item.shortcut_hint(keys).child(
                         kit::label(
                             format!("{k}-shortcut"),
