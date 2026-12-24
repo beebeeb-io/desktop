@@ -190,6 +190,15 @@ impl Change {
         self.exits().contains(&Exit::TryAgain)
     }
 
+    /// [`Self::can_retry`], for "Try all again": not a rename that would go over a newer name, which has its own button.
+    pub fn can_retry_with_all(&self) -> bool {
+        let over_a_newer_name = matches!(
+            &self.what,
+            What::Failed { reason: Reason::Said(words), .. } if *words == beebeeb_engine::drive_v2::status::RENAMED_ELSEWHERE
+        );
+        self.can_retry() && !over_a_newer_name
+    }
+
     /// The ways out of a problem, as the engine listed them (task 2530); none for any other change.
     pub fn exits(&self) -> &[Exit] {
         match &self.what {

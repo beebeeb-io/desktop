@@ -744,6 +744,7 @@ pub use new_in_share::PlaceOfNew;
 mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
+pub use release_refused::OldStops;
 pub use release_refused::RefusedShared;
 // A refused edit in the sync folder: kept both.
 #[cfg(not(target_os = "macos"))]
@@ -765,11 +766,12 @@ pub use types::{
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NO_CONNECTION, NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
-    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
     WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
+pub use types::{SERVER_TIME_UNKNOWN, date_is_known};
 mod types_surface;
 pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 

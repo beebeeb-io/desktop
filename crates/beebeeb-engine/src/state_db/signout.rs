@@ -525,47 +525,71 @@ impl StateDb {
         )
         .optional()
     }
+    /// The person dismissed that folder's line: nothing names it any more. The folder and what is in it stay.
+    #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
+    pub fn forget_last_kept_dir(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM sync_state WHERE key = ?1", params![KEPT_DIR_KEY])?;
+        Ok(())
+    }
     /// every change held as `found_while_paused`, by kind, for the card,
     /// oldest first. A change is in a shared folder when its row, or any folder up the parent links from its row or
     /// from the folder it acts in, is not a My Files row.
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn found_while_paused_changes(&self) -> Result<Vec<HeldChange>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut rows: std::collections::HashMap<String, (Option<String>, bool)> = std::collections::HashMap::new();
-        {
-            let mut stmt = conn.prepare("SELECT file_id, NULLIF(parent_id, ''), namespace != 'my_files' FROM files")?;
-            for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?))))? {
-                let (id, row) = row?;
-                rows.insert(id, row);
-            }
-        }
-        let shared = |anchor: Option<String>| {
-            let mut seen = std::collections::HashSet::new();
-            let mut id = anchor;
-            while let Some(current) = id.filter(|current| seen.insert(current.clone())) {
-                match rows.get(&current) {
-                    Some((_, true)) => return true,
-                    Some((parent, false)) => id = parent.clone(),
-                    None => return false,
-                }
-            }
-            false
-        };
+        // The held changes first: nearly always there are none, and the files are never read for that.
         let mut stmt = conn.prepare(&format!(
             "SELECT o.op_id, o.kind, {CREATE_OP_SQL}, NULLIF(o.file_id, ''), NULLIF(o.parent_id, '')
              FROM operation_queue o WHERE o.paused_reason = ?1
              ORDER BY o.created_at ASC, o.rowid ASC"
         ))?;
-        let changes = stmt.query_map(params![OperationPauseReason::FoundWhilePaused.as_str()], |row| {
-            let (file_id, parent_id): (Option<String>, Option<String>) = (row.get(3)?, row.get(4)?);
-            Ok(HeldChange {
-                op_id: row.get(0)?,
-                kind: row.get(1)?,
-                creates: row.get(2)?,
-                shared: shared(file_id) || shared(parent_id),
+        type Held = (String, String, bool, Option<String>, Option<String>);
+        let held = stmt
+            .query_map(params![OperationPauseReason::FoundWhilePaused.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<Result<Vec<Held>>>()?;
+        let mut row_of =
+            conn.prepare("SELECT NULLIF(parent_id, ''), namespace != 'my_files' FROM files WHERE file_id = ?1")?;
+        // Whether each row met so far is in a shared folder: the changes of one folder walk up once.
+        let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut shared = |anchor: Option<String>| -> Result<bool> {
+            let mut walked = std::collections::HashSet::new();
+            let mut id = anchor;
+            let mut found = false;
+            while let Some(current) = id {
+                if let Some(&answer) = known.get(&current) {
+                    found = answer;
+                    break;
+                }
+                if !walked.insert(current.clone()) {
+                    break;
+                }
+                let row: Option<(Option<String>, bool)> =
+                    row_of.query_row(params![current], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                match row {
+                    Some((_, true)) => {
+                        found = true;
+                        break;
+                    }
+                    Some((parent, false)) => id = parent,
+                    None => break,
+                }
+            }
+            known.extend(walked.into_iter().map(|id| (id, found)));
+            Ok(found)
+        };
+        held.into_iter()
+            .map(|(op_id, kind, creates, file_id, parent_id)| {
+                Ok(HeldChange {
+                    op_id,
+                    kind,
+                    creates,
+                    shared: shared(file_id)? || shared(parent_id)?,
+                })
             })
-        })?;
-        changes.collect()
+            .collect()
     }
     /// Task 2267, "Upload to my Beebeeb": the changes in `op_ids` still held as `found_while_paused` are due again at
     /// `now`, keeping their attempts. Returns how many.

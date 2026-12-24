@@ -64,6 +64,9 @@ const METERED_FOOT: &str = "Sync resumes by itself on a connection that isn't me
 #[derive(Default)]
 pub struct Local {
     pub restart: bool,
+    /// What waits for the person's answer here, and where kept files are (`kept_here.rs`).
+    #[cfg(any(target_os = "windows", test))]
+    pub here: super::kept_here::Slot,
 }
 
 /// What the card's button does.
@@ -262,7 +265,7 @@ fn progress_bar(p: SyncProgress, t: &Theme) -> El {
 }
 
 /// A 28-high button (the notice's and the card's).
-fn btn(key: &str, label: &str, primary: bool, t: &Theme) -> El {
+pub(super) fn btn(key: &str, label: &str, primary: bool, t: &Theme) -> El {
     button::button(
         button::keys(key),
         label,
@@ -438,6 +441,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             t,
         ));
     }
+
+    #[cfg(any(target_os = "windows", test))]
+    body.extend(super::kept_here::above_the_card(&ui.pages.sync.here, t));
 
     // The sync card.
     let progress = sy

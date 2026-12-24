@@ -2475,7 +2475,7 @@ pub(super) fn synthesize_op_row(
     // — see [`RowSource::Op`].
     let versionless = payload["version_number"].as_i64().is_none() && !op.op_type.ends_with("_create");
     let kept_server_time = if versionless {
-        existing.as_ref().map(|e| e.remote_updated_at).filter(|secs| *secs > 0)
+        existing.as_ref().map(|e| e.remote_updated_at).filter(|secs| crate::state_db::date_is_known(*secs))
     } else {
         None
     };

@@ -100,7 +100,8 @@ const ITS_QUEUE_STAYS: &str = "its unsent changes stay";
 impl<C: CredentialStores> Engine<C> {
     /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
     /// the local data is bound to, unless another account was used on this PC and nothing shows this one turned it on
-    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data nobody can be told. Then it is off
+    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data it is the account's
+    /// that signed out of the older version last ([`Self::signed_out_last`]), or nobody can be told. Then it is off
     /// for everybody, and the Backups page says why. All before
     /// the binding records the session's account as the owner. Data whose owner cannot be told or compared keeps it
     /// unowned, backing up nothing: the binding refuses that start, or (an owner and a session both known by the same
@@ -127,6 +128,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             Some(_) => return Ok(()),
             None if data.db.has_account_data().map_err(|_| super::SyncStartRefused::Other)? => return Ok(()),
+            None if self.signed_out_last(session) => (Some(session.clone()), true),
             None => (None, false),
         };
         let unsure = match &to {
@@ -178,6 +180,19 @@ impl<C: CredentialStores> Engine<C> {
                     Err(super::SyncStartRefused::Other)
                 }
             }
+        }
+    }
+
+    /// Whether `session` is the account that signed out of 0.8.25 last: that version wrote its email into the settings at
+    /// each sign-out, and this one never writes it. That sign-out emptied the local data, so nothing else says whose
+    /// the switches in the settings are.
+    fn signed_out_last(&self, session: &Identity) -> bool {
+        let last = DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|config| config.last_signed_in_email);
+        match (last.as_deref(), session.email.as_deref()) {
+            (Some(last), Some(now)) => session.user_id.is_some() && canonical_email(last) == canonical_email(now),
+            _ => false,
         }
     }
 
@@ -798,6 +813,43 @@ impl<C: CredentialStores> Engine<C> {
         return Some(self.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME));
         #[cfg(not(test))]
         crate::sign_out::kept_names::kept_root_for_this_app(self.identity)
+    }
+
+    /// The folders with unsent files that the signed-in account is shown, read in the session `turn`, each with whether it
+    /// is certainly this account's: its own, or one an older version kept while no other account was used on this PC.
+    /// Empty for any other session, or while its keys are not in memory. BLOCKS (the disk): a worker's.
+    pub fn kept_unsent_folders_for(&self, turn: crate::account::SessionGeneration) -> Vec<(String, bool)> {
+        let Ok(owner) = self.session_identity() else {
+            return Vec::new();
+        };
+        let mut folders = DesktopConfig::load_for(self.identity)
+            .map(|config| config.kept_unsent_for(&owner))
+            .unwrap_or_default();
+        if folders.iter().any(|(_, own)| !own) {
+            let alone = self.parked_ids().iter().all(|id| owner.user_id.as_deref() == Some(id.as_str()))
+                && self
+                    .local_state()
+                    .is_ok_and(|state| matches!(state.with(|db| db.finder_domain_gone()), Ok(Ok(false))));
+            folders.iter_mut().for_each(|(_, own)| *own |= alone);
+        }
+        if self.session_turn() != turn {
+            return Vec::new();
+        }
+        folders
+    }
+
+    /// Dismiss of the line of `folder`, shown by [`Self::kept_unsent_folders_for`] in the session `turn`: it is not named
+    /// again. Never another account's; the folder and what is in it stay. BLOCKS (the disk): a worker's.
+    pub fn forget_kept_unsent_folder_for(
+        &self,
+        turn: crate::account::SessionGeneration,
+        folder: &str,
+    ) -> Result<(), String> {
+        let owner = self.session_identity().map_err(|refused| refused.kind().to_string())?;
+        if self.session_turn() != turn {
+            return Ok(());
+        }
+        DesktopConfig::update_for(self.identity, |config| (config.forget_kept_unsent(&owner, folder), ()))
     }
 
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.

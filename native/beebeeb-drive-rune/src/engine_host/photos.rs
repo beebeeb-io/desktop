@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::photos_api::{LibraryPhoto, ThumbCut};
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
+use beebeeb_engine::state_db::date_is_known;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 use rune::Pixels;
 
@@ -1656,6 +1657,15 @@ pub(super) fn day_title(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+/// The title of the day a photo of this date stands under; one whose date is not known yet comes last, under its own.
+fn photo_day(date: i64, today: NaiveDate) -> String {
+    if date_is_known(date) {
+        day_title(local(date).date_naive(), today)
+    } else {
+        "Date not known yet".into()
+    }
+}
+
 /// `places` (newest first) cut into days.
 fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: NaiveDate) -> Vec<DayOf> {
     let mut out: Vec<(NaiveDate, DayOf)> = Vec::new();
@@ -1666,7 +1676,7 @@ fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: Nai
             _ => out.push((
                 day,
                 DayOf {
-                    title: day_title(day, today),
+                    title: photo_day(photos[place].date(), today),
                     items: vec![place],
                 },
             )),
@@ -2193,7 +2203,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             } else {
                 Kind::Photo
             },
-            taken: format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M")),
+            taken: if date_is_known(photo.date()) {
+                format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M"))
+            } else {
+                photo_day(photo.date(), today)
+            },
             // A photo outside Backups: it is in the account's own folders.
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
             name: photo.name.clone(),
@@ -2235,7 +2249,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         if photo.date_is_taken() {
             lines.push(line("Taken", when(photo.date()), true));
         }
-        lines.push(line("Changed", when(photo.modified_at), true));
+        if date_is_known(photo.modified_at) {
+            lines.push(line("Changed", when(photo.modified_at), true));
+        }
         if let Some(device) = &photo.device {
             lines.push(line("From", device.clone(), false));
         }

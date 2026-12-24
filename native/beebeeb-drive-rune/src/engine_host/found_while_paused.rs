@@ -21,6 +21,7 @@ use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::found_while_paused::{KeepResult, Review};
 
 use super::on_worker;
+use crate::frames::settings::kept_here::{Here, KeptFolder, Pumped, Which};
 use crate::frames::this_pc::found_while_paused::{Action, Card, Held, Kept};
 
 #[cfg(test)]
@@ -36,6 +37,13 @@ pub trait Decisions: Send + Sync + 'static {
     fn kept_folder(&self, turn: SessionGeneration) -> Result<PathBuf, String>;
     /// Open a folder the engine named. A worker's.
     fn open_folder(&self, folder: &std::path::Path) -> bool;
+    /// The folders a switch of account or a lost folder kept files in that were not sent, each with whether they are
+    /// certainly this account's.
+    fn unsent_folders(&self, _turn: SessionGeneration) -> Vec<(String, bool)> {
+        Vec::new()
+    }
+    /// The person dismissed the line of `folder`: it is not named again, and nothing in it changes.
+    fn forget_folder(&self, _turn: SessionGeneration, _which: Which, _folder: &str) {}
 }
 
 impl<C: CredentialStores> Decisions for Engine<C> {
@@ -57,6 +65,18 @@ impl<C: CredentialStores> Decisions for Engine<C> {
     fn open_folder(&self, folder: &std::path::Path) -> bool {
         super::open_path(folder, &|| true).is_ok()
     }
+    fn unsent_folders(&self, turn: SessionGeneration) -> Vec<(String, bool)> {
+        self.kept_unsent_folders_for(turn)
+    }
+    fn forget_folder(&self, turn: SessionGeneration, which: Which, folder: &str) {
+        let done = match which {
+            Which::NotUploaded => self.forget_kept_folder_for(turn),
+            Which::Unsent | Which::UnsentOfSomebody => self.forget_kept_unsent_folder_for(turn, folder),
+        };
+        if done.is_err() {
+            tracing::warn!("settings: the kept folder could not be dismissed");
+        }
+    }
 }
 
 /// One worker's answer, with the turn it was asked under.
@@ -65,6 +85,8 @@ enum Answer {
     Uploaded(Result<usize, String>),
     Kept(Result<KeepResult, String>),
     Shown(Result<bool, String>),
+    Folders(SessionGeneration, Vec<KeptFolder>),
+    FolderShown(bool),
 }
 
 /// What the window's card holds, and the asks it makes.
@@ -73,6 +95,13 @@ pub struct FoundWhilePausedSource<E: Decisions> {
     pub card: Card,
     /// The session turn the held changes were read under: every decision is stamped with it.
     turn: Option<SessionGeneration>,
+    /// The folders outside Beebeeb that hold files of the person's, as last read, and the session of the read.
+    folders: Vec<KeptFolder>,
+    folders_turn: Option<SessionGeneration>,
+    /// A folder's Show did not open it: the window says so once.
+    not_opened: bool,
+    /// Asks whose answer did not come yet.
+    out: usize,
     tx: mpsc::Sender<Answer>,
     rx: mpsc::Receiver<Answer>,
 }
@@ -84,6 +113,10 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
             engine,
             card: Card::default(),
             turn: None,
+            folders: Vec::new(),
+            folders_turn: None,
+            not_opened: false,
+            out: 0,
             tx,
             rx,
         }
@@ -97,6 +130,7 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         }
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
         let turn = engine.turn();
+        self.out += 1;
         on_worker("found-while-paused-review", move || {
             let _ = tx.send(Answer::Reviewed(turn, engine.review(turn)));
         });
@@ -107,6 +141,7 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         let Some((turn, ids)) = self.decision() else { return false };
         self.begin(Action::Upload);
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
+        self.out += 1;
         on_worker("found-while-paused-upload", move || {
             let _ = tx.send(Answer::Uploaded(engine.upload(turn, &ids)));
         });
@@ -118,6 +153,7 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         let Some((turn, ids)) = self.decision() else { return false };
         self.begin(Action::Keep);
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
+        self.out += 1;
         on_worker("found-while-paused-keep", move || {
             let _ = tx.send(Answer::Kept(engine.keep(turn, &ids)));
         });
@@ -129,6 +165,7 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         let Some(turn) = self.turn.filter(|_| self.card.can_show()) else { return false };
         self.begin(Action::Show);
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
+        self.out += 1;
         on_worker("found-while-paused-show", move || {
             let _ = tx.send(Answer::Shown(engine.kept_folder(turn).map(|folder| engine.open_folder(&folder))));
         });
@@ -162,7 +199,13 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         let mut changed = false;
         while let Ok(answer) = self.rx.try_recv() {
             changed = true;
+            self.out = self.out.saturating_sub(1);
             match answer {
+                Answer::Folders(turn, folders) => {
+                    self.folders_turn = Some(turn);
+                    self.folders = folders;
+                }
+                Answer::FolderShown(shown) => self.not_opened |= !shown,
                 Answer::Reviewed(turn, Ok(review)) => {
                     self.turn = Some(turn);
                     self.card.held = Some(held_of(review));
@@ -199,6 +242,79 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
             }
         }
         changed
+    }
+}
+
+impl<E: Decisions> FoundWhilePausedSource<E> {
+    /// Read the kept folders again.
+    fn read_folders(&mut self) {
+        self.out += 1;
+        let (engine, tx) = (self.engine.clone(), self.tx.clone());
+        on_worker("kept-folders", move || {
+            let turn = engine.turn();
+            let there = |folder: &str| std::path::Path::new(folder).is_dir();
+            let unsent = engine.unsent_folders(turn).into_iter().filter(|(folder, _)| there(folder));
+            let kept = engine.kept_folder(turn).ok().map(|folder| folder.to_string_lossy().into_owned());
+            let folders = unsent
+                .map(|(folder, own)| (if own { Which::Unsent } else { Which::UnsentOfSomebody }, folder))
+                .chain(kept.map(|folder| (Which::NotUploaded, folder)))
+                .map(|(which, folder)| KeptFolder { which, folder })
+                .collect();
+            let _ = tx.send(Answer::Folders(turn, folders));
+        });
+    }
+}
+
+impl<E: Decisions> Here for FoundWhilePausedSource<E> {
+    fn card(&self) -> &Card {
+        &self.card
+    }
+
+    fn folders(&self) -> &[KeptFolder] {
+        &self.folders
+    }
+
+    fn opened(&mut self) {
+        self.refresh();
+        self.read_folders();
+    }
+
+    fn press(&mut self, action: Action) {
+        FoundWhilePausedSource::press(self, action);
+    }
+
+    fn show(&mut self, folder: &KeptFolder) {
+        self.out += 1;
+        let (engine, tx, folder) = (self.engine.clone(), self.tx.clone(), folder.folder.clone());
+        on_worker("kept-folder-show", move || {
+            let _ = tx.send(Answer::FolderShown(engine.open_folder(std::path::Path::new(&folder))));
+        });
+    }
+
+    fn dismiss(&mut self, folder: &KeptFolder) {
+        let Some(turn) = self.folders_turn else { return };
+        self.folders.retain(|held| held != folder);
+        let (engine, folder) = (self.engine.clone(), folder.clone());
+        on_worker("kept-folder-dismiss", move || engine.forget_folder(turn, folder.which, &folder.folder));
+    }
+
+    fn pump(&mut self) -> Pumped {
+        let mut changed = FoundWhilePausedSource::pump(self);
+        // Another session, or none: what was read for the last one is not shown.
+        let now = self.engine.turn();
+        let read_for = [self.turn, self.folders_turn];
+        let moved = read_for.into_iter().flatten().any(|turn| turn != now);
+        if moved {
+            (self.card, self.turn, self.folders_turn) = (Card::default(), None, None);
+            self.folders.clear();
+            changed = true;
+        }
+        Pumped {
+            changed,
+            waits: self.out > 0,
+            moved,
+            toast: std::mem::take(&mut self.not_opened).then_some(NOT_OPENED),
+        }
     }
 }
 

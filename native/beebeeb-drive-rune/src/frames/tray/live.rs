@@ -471,6 +471,9 @@ fn weekday(day: Weekday) -> &'static str {
 /// A row's time as the board writes it (DW-1201): now, 2 min, 44 min, 2 h, Yesterday, a weekday
 /// within 7 days, then 26 Oct (and the year, when it is another year's). Days are this PC's.
 pub fn when(at: i64, now: DateTime<LocalTime>) -> String {
+    if !beebeeb_engine::state_db::date_is_known(at) {
+        return String::new();
+    }
     let Some(then) = LocalTime.timestamp_opt(at, 0).single() else {
         return String::new();
     };

@@ -393,7 +393,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     // Sync history lists it. After the rows above, which are the given-up ones alone.
     if let Some(hold) = &hold {
         for group in &hold.held {
-            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked" | "folder_in_trash") {
+            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked" | "folder_in_trash" | "renamed_elsewhere") {
                 gave_up = gave_up.saturating_add(count(group.count));
             }
         }

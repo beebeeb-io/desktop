@@ -741,6 +741,9 @@ pub(crate) fn seconds_of(stamp: &str) -> Option<i64> {
 
 /// A time as the board shows it, on this computer's clock: "Today, 07:02", "Yesterday, 16:42", else "2 Nov 2026".
 pub(crate) fn when(seconds: i64, now: DateTime<Local>) -> String {
+    if !beebeeb_engine::state_db::date_is_known(seconds) {
+        return crate::ui::file_list::NO_DATE.into();
+    }
     let Some(at) = Local.timestamp_opt(seconds, 0).single() else {
         return String::new();
     };

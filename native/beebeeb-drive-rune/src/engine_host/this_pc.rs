@@ -1091,7 +1091,11 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
     }
 
     fn retry_all(&mut self) {
-        let ids = self.held().map(|s| s.retryable.clone()).unwrap_or_default();
+        let with_all = |c: &Change| c.problem().filter(|_| c.can_retry_with_all()).map(str::to_string);
+        let ids: Vec<String> = self
+            .held()
+            .map(|s| s.problems.iter().filter_map(with_all).collect())
+            .unwrap_or_default();
         if !ids.is_empty() {
             self.send(Ask::Retry(ids));
         }

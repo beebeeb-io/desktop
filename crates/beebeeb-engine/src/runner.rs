@@ -423,7 +423,8 @@ async fn run(
             .with_transfers(transfers.clone())
             .with_resume(resume.clone()),
     );
-    // 0.9.4: what an older version stopped for good is sent again, once, and before the first tick's reconcile pass.
+    // 0.9.4: what an older version stopped for good is sent again, once (what the server refused because that version was too old:
+    // whenever there is some), and before the first tick's reconcile pass.
     {
         let bridge = bridge.clone();
         let release = move || bridge.release_what_an_older_version_stopped(now_secs());

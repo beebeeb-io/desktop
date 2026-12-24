@@ -729,6 +729,29 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // A rename 0.8.25 could not send, of an item renamed or moved elsewhere since: it stops, listed, and the
+                // account keeps the newer one, which comes here with the next full list. The mark goes last: cut before
+                // that, a later Try again asks the account once more.
+                Err(error) if engine_cause::<super::release_refused::ChangedElsewhere>(&error).is_some() => {
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.max_attempts,
+                        now,
+                        Some(&error.to_string()),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    self.db.too_old_rename_stopped(&op.op_id)?;
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        self.put_back_a_refused_rename(&op, &error, &mut outcome);
+                        self.db.request_resnapshot()?;
+                    }
+                    tracing::info!(op_id = %op.op_id, "a queued change stopped: renamed or moved elsewhere since");
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
                     if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
                         log_queue_state_moved(&op.op_id, "protected");
@@ -1207,6 +1230,10 @@ impl EngineBridge {
                 if nothing_to_send {
                     tracing::info!(op_id = %op.op_id, "a rename that was taken back is not at the server; nothing is sent");
                     return Ok(OpDone::Remove { release: None });
+                }
+                // A rename the server refused only because the app was too old: the account's newer name or place stands.
+                if self.changed_elsewhere(op, &metadata).await? {
+                    return Err(anyhow::Error::new(super::release_refused::ChangedElsewhere).into());
                 }
                 // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
                 if op.kind == OperationKind::MoveFile && shared.is_none() {

@@ -1012,6 +1012,8 @@ impl<C: CredentialStores> Engine<C> {
             })?;
             crate::app::bindings::backup_folders::retag_at_start(self.identity, &identity); // P3-5: re-tag to the id.
             self.settle_moved_aside(&data.db, &identity, &sync_root, thrown_away);
+            // Going back to 0.8.25 keeps this account's folder backups on (`config/backup_accounts.rs`).
+            let _ = crate::config::DesktopConfig::update_for(self.identity, |c| (c.set_backup_current(&identity), ()));
             self.settle_an_interrupted_keep(data, &sync_root, &slot);
             // (8) The folder exists.
             crate::config::ensure_directory(&sync_root).map_err(|_| SyncStartRefused::Other)?;
