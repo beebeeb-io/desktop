@@ -263,6 +263,48 @@ fn a_folder_put_back_while_its_trash_waits_goes_up_once_it_landed() {
     assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
 }
 
+/// 0.9.5: a folder of 40, 9 downloaded, deleted and put back after its delete reached the account: all 40 are live again.
+#[tokio::test]
+async fn a_folder_of_forty_put_back_after_its_delete_landed_is_all_live() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000000{0:03}{n:04}", 1);
+    let mut downloaded = Vec::new();
+    for n in 0..40 {
+        let (rel, status, size) = (format!("Reports/f{n:02}.txt"), if n < 9 { FileStatus::Local } else { FileStatus::CloudOnly }, if n < 9 { 4 } else { 0 });
+        f.file(&id(n), &rel, Some(OLD), status, size);
+        if n < 9 {
+            let bytes = format!("f{n:02}");
+            let place = f.write(&rel, bytes.as_bytes());
+            f.agreed(&id(n), &sha(bytes.as_bytes()));
+            downloaded.push((id(n), rel, place, bytes));
+        }
+    }
+    f.deleted(&f.root.join("Reports"), None).await;
+    assert_eq!(f.status(OLD), FileStatus::Trashing);
+    assert_eq!(f.ops().len(), 1, "one trash, the folder's: {:?}", f.ops());
+    // The delete reached the account: the op is gone, the folder is still in the Trash.
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    // It is put back: the folder and the 9 downloaded files are on disk again.
+    for (_, rel, _, bytes) in &downloaded {
+        f.write(rel, bytes.as_bytes());
+    }
+    names(&f.root.join("Reports"), OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &f.root.join("Reports")));
+    assert_eq!(f.status(OLD), FileStatus::CloudOnly, "live again");
+    for n in 0..40 {
+        let status = f.status(&id(n));
+        if n < 9 {
+            assert_eq!(status, FileStatus::Local, "downloaded file {n} is live again");
+        } else {
+            assert_eq!(status, FileStatus::CloudOnly, "online-only file {n} is live again");
+        }
+    }
+    let restore: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::RestoreFile).collect();
+    assert_eq!(restore.len(), 1, "{:?}", f.ops());
+    assert_eq!(restore[0].file_id.as_deref(), Some(OLD));
+}
+
 /// The leftover placeholder of a trashed file is not an edit of the new file that has its name.
 #[test]
 fn a_leftover_placeholder_is_not_an_edit_of_the_live_file() {

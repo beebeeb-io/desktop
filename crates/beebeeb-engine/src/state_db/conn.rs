@@ -546,6 +546,7 @@ pub(super) fn delete_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
         .optional()?
         .flatten();
     conn.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
+    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
     record_file_change_conn(conn, file_id, FpChangeKind::Deleted, old_parent)?;
     Ok(())
 }

@@ -675,6 +675,7 @@ impl StateDb {
         // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
         super::place_writes::create_tables(conn)?;
         super::moved_places::create_table(conn)?;
+        super::trash_fold::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
         super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;

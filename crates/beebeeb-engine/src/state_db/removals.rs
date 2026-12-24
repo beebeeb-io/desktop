@@ -163,6 +163,7 @@ fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
     )?;
     // Moved to the Trash again it is a new trash, not one of an older version.
     conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
+    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
     record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
     Ok(true)
 }

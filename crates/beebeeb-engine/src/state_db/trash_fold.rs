@@ -8,7 +8,7 @@
 //! it all the same, so a restore is queued then. A new delete drops that restore. An item somebody else shared cannot be
 //! restored from here: its delete is taken back only while no try of it reached the server ([`NO_CONNECTION`]).
 
-use super::new_in_share::place_of_new_conn;
+use super::new_in_share::{PlaceOfNew, place_of_new_conn};
 use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
 use std::collections::HashSet;
@@ -16,6 +16,18 @@ use std::collections::HashSet;
 /// The trashes that wait for the deletes to end: never tried, and due after `?1`. A trash that failed has an attempt.
 const HELD_TRASH_SQL: &str =
     "kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL AND paused_reason IS NULL AND next_retry_at > ?1";
+
+/// 0.9.5: what a folder deleted here needs to be put back with what went with it after its delete reached the account.
+pub(super) fn create_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS trash_undo_folders (
+            folder_id TEXT PRIMARY KEY,
+            trashed_at INTEGER NOT NULL,
+            trashed_before TEXT NOT NULL DEFAULT '[]'
+        );",
+    )?;
+    Ok(())
+}
 
 /// The trash `op` was queued in this transaction. When it is a folder's, the trashes of what is in it leave the queue:
 /// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the
@@ -138,14 +150,94 @@ pub(super) fn note_trashed_before_conn(
             own.push(file_id);
         }
     }
+    let listed = serde_json::Value::from(own.clone()).to_string();
     if !own.is_empty() {
         tx.execute(
             "UPDATE operation_queue SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.trashed_before', json(?2))
               WHERE op_id = ?1",
-            params![op.op_id, serde_json::Value::from(own).to_string()],
+            params![op.op_id, listed],
         )?;
     }
+    if op.kind == OperationKind::TrashFile
+        && let Some(folder_id) = op.file_id.as_deref()
+    {
+        remember_trash_undo_conn(tx, folder_id, &own)?;
+    }
     Ok(())
+}
+
+/// 0.9.5: a folder deleted in its own account can be put back within a day of its delete reaching the account, with what
+/// went with that delete ([`rows_of_sent_folder_trash_conn`]). Its row, the time, and what was in the Trash before it are
+/// kept here; a folder in one somebody else shared is not, as its owner's Trash takes it.
+fn remember_trash_undo_conn(conn: &Connection, folder_id: &str, before: &[String]) -> Result<()> {
+    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![folder_id])?;
+    let row: Option<(Option<String>, String)> = conn
+        .prepare_cached(
+            "SELECT parent_id, namespace FROM files
+              WHERE file_id = ?1 AND item_kind = 'folder' AND status = 'trashing'",
+        )?
+        .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((parent, namespace)) = row else {
+        return Ok(());
+    };
+    if namespace != "my_files"
+        || !matches!(place_of_new_conn(conn, parent.as_deref())?, PlaceOfNew::OwnDrive)
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO trash_undo_folders(folder_id, trashed_at, trashed_before) VALUES (?1, ?2, ?3)",
+        params![
+            folder_id,
+            now_secs(),
+            serde_json::Value::from(before.to_vec()).to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+/// 0.9.5: how long after a folder's delete reached the account, putting the folder back restores what went with it.
+const FOLDER_UNDO_SECS: i64 = 86_400;
+
+/// 0.9.5: the rows putting back the folder `file_id` brings back after its delete reached the account less than a day
+/// ago: what went with it, never one that was in the Trash before it, and never one in a folder somebody else shared.
+/// `None`: not a folder of its own whose delete was sent from here, it is a day or more ago, or its trash is still to be
+/// sent (or was refused).
+fn rows_of_sent_folder_trash_conn(conn: &Connection, file_id: &str, now: i64) -> Result<Option<Vec<PrunedRow>>> {
+    let row: Option<(i64, String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT u.trashed_at, u.trashed_before, f.parent_id
+               FROM trash_undo_folders u JOIN files f ON f.file_id = u.folder_id
+              WHERE u.folder_id = ?1 AND f.item_kind = 'folder' AND f.status = 'trashing'
+                AND f.namespace = 'my_files'
+                AND NOT EXISTS (SELECT 1 FROM operation_queue o
+                                 WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND o.claim_id IS NULL)
+              LIMIT 1",
+        )?
+        .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((trashed_at, before, parent)) = row else {
+        return Ok(None);
+    };
+    if now.saturating_sub(trashed_at) >= FOLDER_UNDO_SECS
+        || !matches!(place_of_new_conn(conn, parent.as_deref())?, PlaceOfNew::OwnDrive)
+    {
+        return Ok(None);
+    }
+    let mut mine = Vec::new();
+    for row in rows_of_trash_conn(conn, file_id, &before)? {
+        let parent: Option<(Option<String>,)> = conn
+            .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1 AND namespace = 'my_files'")?
+            .query_row(params![row.file_id], |r| Ok((r.get(0)?,)))
+            .optional()?;
+        if let Some((parent,)) = parent
+            && matches!(place_of_new_conn(conn, parent.as_deref())?, PlaceOfNew::OwnDrive)
+        {
+            mine.push(row);
+        }
+    }
+    Ok(Some(mine))
 }
 
 fn has_trash_conn(conn: &Connection, file_id: &str) -> Result<bool> {
@@ -226,6 +318,7 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry
     if back == 1 {
         // As `flip_out_of_trash_conn`: moved to the Trash again it is a new trash.
         conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
+        conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
         record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
         super::new_in_share::queue_ended_moves_again_conn(conn, &row.file_id)?;
     }
@@ -393,6 +486,52 @@ impl StateDb {
     /// The rows [`Self::undo_unsent_trash`] would bring back; `None`: it would do nothing.
     pub fn rows_of_unsent_trash(&self, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
         rows_to_take_back_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
+    /// 0.9.5: the rows putting back the folder `file_id` brings back after its delete reached the account less than a day
+    /// ago; `None`: it does not ([`Self::take_back_sent_folder_trash`]).
+    pub fn rows_of_sent_folder_trash(&self, file_id: &str, now: i64) -> Result<Option<Vec<PrunedRow>>> {
+        rows_of_sent_folder_trash_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id, now)
+    }
+
+    /// 0.9.5: the folder `file_id` was put back at its place after its delete reached the account less than a day ago: it
+    /// is live again with what went with that delete, but for what was in the Trash before it and what is in a folder
+    /// somebody else shared. `here`: the files whose bytes are wholly on this PC. The account is asked to restore the
+    /// folder. `None`: nothing is written; it was not such a folder, its delete was too long ago, or its trash waits.
+    pub fn take_back_sent_folder_trash(
+        &self,
+        file_id: &str,
+        now: i64,
+        here: &HashSet<String>,
+    ) -> Result<Option<Vec<PrunedRow>>> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rows) = rows_of_sent_folder_trash_conn(&tx, file_id, now)? else {
+            return Ok(None);
+        };
+        for row in &rows {
+            take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
+        }
+        tx.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
+        tx.commit()?;
+        Ok(Some(rows))
+    }
+
+    /// 0.9.5: the delete of the folder `file_id` reached the account at `at` ([`Self::take_back_sent_folder_trash`]).
+    pub fn note_folder_trash_sent(&self, file_id: &str, at: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE trash_undo_folders SET trashed_at = MAX(trashed_at, ?2) WHERE folder_id = ?1",
+            params![file_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// 0.9.5: the folder `file_id` is no longer in the Trash ([`Self::take_back_sent_folder_trash`] is not needed any more).
+    pub fn forget_trash_undo(&self, file_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
+        Ok(())
     }
 
     /// Whether the trash of `file_id` in the queue was tried before, or was not sent because what replaces the item waits

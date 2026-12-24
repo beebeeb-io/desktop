@@ -1293,8 +1293,9 @@ impl EngineBridge {
                 self.api.trash_file(file_id, whose).await?;
                 self.db.forget_ended_moves(file_id)?;
                 self.db.forget_refused_delete(file_id)?;
+                // `now` is when this pass began, which can be before the delete was asked for.
+                self.db.note_folder_trash_sent(file_id, now.max(op.created_at))?;
                 if let Some(entry) = activity_entry {
-                    // `now` is when this pass began, which can be before the delete was asked for.
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now.max(op.created_at))?;
                 }
                 // Trace logs keep only the opaque id; plaintext names stay in the
@@ -1311,6 +1312,7 @@ impl EngineBridge {
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("restore file operation missing file_id"))?;
                 self.api.restore_file(file_id).await?;
+                self.db.forget_trash_undo(file_id)?;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::RestoreVersion => {

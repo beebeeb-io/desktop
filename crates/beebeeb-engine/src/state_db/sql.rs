@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 37] = [
+pub(super) const ACCOUNT_TABLES: [&str; 38] = [
     // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
     // and the delete of every `files` row has no name left to look for.
     "search_names",
@@ -67,6 +67,9 @@ pub(super) const ACCOUNT_TABLES: [&str; 37] = [
     "own_placements",
     // 0.9.4: where the entry of an item is while its row is somewhere else (file ids, names): the account's.
     "moved_places",
+    // 0.9.5: folders deleted here whose delete reached the account, to put back within a day (folder ids, times,
+    // ids of what was in the Trash before): the account's.
+    "trash_undo_folders",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
