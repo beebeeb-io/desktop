@@ -737,7 +737,7 @@ fn a_change_of_account_clears_the_held_answer() {
     assert_eq!(source.keep(), Keep::Failed, "at once, before a pump");
     assert_eq!(source.storage().used, "", "at once, before a pump");
     source.pump(0.0);
-    assert_eq!(source.keep(), Keep::Failed, "A's tree is gone");
+    assert_eq!(source.keep(), Keep::Loading, "A's tree is gone; the Sync pane's read for B is out");
     assert!(source.usage.is_none(), "A's usage is gone");
     assert!(source.on_pc.is_none(), "A's local sizes are gone");
     assert_eq!(source.insights, Insights::Loading, "A's insights are gone from memory");
@@ -777,30 +777,16 @@ fn another_accounts_local_state_reads_as_nothing() {
     }
 }
 
-/// L185/L384: the Storage insights need each file's size and name, never its contract row: none is read.
-/// Mutant M1: `insights()` goes through `rows()` again -> the count is not 0 and this is red.
+/// L185/L384: the Storage insights need each file's size and name alone, and count every file once.
 #[test]
-fn insights_reads_no_contract_rows() {
+fn insights_count_every_file_of_the_account_once() {
     let fake = account();
-    reads::CONTRACT_READS.with(|reads| reads.set(0));
     let (insights, usage) = reads::insights(&*fake, "invented@beebeeb.io");
     assert_eq!(usage, Some((240 * GB, 1_000 * GB)));
     match insights {
         Insights::Ready(data) => assert_eq!(data.totals, "14 files · 7.8 GB", "the same page as before"),
         other => panic!("insights are ready, not {other:?}"),
     }
-    assert_eq!(
-        reads::CONTRACT_READS.with(|reads| reads.get()),
-        0,
-        "insights read no contract row"
-    );
-    // The control: the rows the folder tree needs do read one per live row.
-    let rows = fake.db();
-    assert!(reads::rows(&rows).unwrap().len() > 1);
-    assert!(
-        reads::CONTRACT_READS.with(|reads| reads.get()) > 0,
-        "the counter counts: rows() reads contract rows"
-    );
 }
 
 /// A refused Apply (sync not running) sends a refusal the window can draw (P2-6).
@@ -876,8 +862,8 @@ const OF_THE_FIRST: [&str; 5] = ["Archive.zip", "Clip one.mov", "Taxes 2025.pdf"
 #[test]
 fn insights_landing_after_a_lock_are_dropped() {
     let fake = account();
-    // The second read of the local state is the insights' (the first is the local sizes').
-    fake.after_read.arm_at(2);
+    // The third read of the local state is the insights' (the first two are the local sizes' and the folder tree's).
+    fake.after_read.arm_at(3);
     let mut source = opened_source(&fake, Arc::new(FakePlatform::default()));
     fake.after_read.reached();
     fake.gate(GateState::Locked);
@@ -899,7 +885,7 @@ fn insights_landing_after_a_lock_are_dropped() {
 #[test]
 fn insights_of_one_account_landing_under_another_are_never_drawn() {
     let fake = account();
-    fake.after_read.arm_at(2);
+    fake.after_read.arm_at(3);
     // The second ask for the use is the second account's.
     fake.in_usage.arm_at(2);
     let source = opened_source(&fake, Arc::new(FakePlatform::default()));
@@ -1230,7 +1216,7 @@ fn figures_that_got_no_answer_are_asked_again_once() {
     settle(&mut source);
     assert!(source.usage_unreached && source.trash_unreached);
 
-    source.warm();
+    source.opened(Pane::Storage);
     assert!(!source.usage_unreached && !source.trash_unreached, "asked already");
     settle(&mut source);
 

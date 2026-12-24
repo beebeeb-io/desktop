@@ -4,12 +4,12 @@
 //! Read from the signed-in account's local state, through the account-bound handle (task 2488): a state that is not
 //! the session's answers nothing. The answer carries the session it was read for, for the host to compare.
 //!
-//! BLOCKS: both figures read every row of the local state; call it from a worker, and only after a change (never
+//! BLOCKS: the figures come from one read of every row of the local state; call it from a worker, and only after a change (never
 //! per frame). No network. Must not: log or return a name or a path.
 
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
-use crate::drive_v2::model::{available_offline_count, storage_split};
+use crate::drive_v2::model::sidebar_figures;
 
 #[cfg(test)]
 #[path = "files_facts_api_tests.rs"]
@@ -34,10 +34,10 @@ impl<C: CredentialStores> Engine<C> {
     pub fn files_facts(&self) -> Result<FilesFacts, LocalStateRefused> {
         // First: a session change during the read makes the facts older than the session, never newer.
         let session = self.acct.session_generation();
-        let (available_offline, split) = self
+        let (available_offline, (files_bytes, photos_bytes, backups_bytes)) = self
             .local_state()?
-            .with(|db| (available_offline_count(db), storage_split(db)))?;
-        let (files_bytes, photos_bytes, backups_bytes) = split.map_err(|_| LocalStateRefused::Unreadable)?;
+            .with(sidebar_figures)?
+            .map_err(|_| LocalStateRefused::Unreadable)?;
         Ok(FilesFacts {
             session,
             available_offline,

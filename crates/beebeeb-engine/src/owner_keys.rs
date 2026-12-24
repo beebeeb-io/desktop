@@ -778,17 +778,28 @@ impl crate::engine_bridge::EngineBridge {
     }
 
     pub async fn prepare_owned_rows(&self, rows: &[Value]) -> anyhow::Result<Vec<PreparedOwnedRow>> {
-        self.prepare_owned_rows_reporting(rows.to_vec(), &mut |_| {}).await
+        self.prepare_rows_as(rows.to_vec(), &mut |_| {}, |prepared| prepared).await
     }
 
-    /// RE-a: [`Self::prepare_owned_rows`], telling `progress` how many rows are done before each row (the first
-    /// listing's bar and log; the caller decides how often it reports). It takes the rows: a whole list is a few GB on a
-    /// large account, so each row moves into its prepared one and is never copied.
+    /// RE-a: the rows alone of [`Self::prepare_owned_rows`], for a whole list, telling `progress` how many rows are done
+    /// before each row (the first listing's bar and log; the caller decides how often it reports). It takes the rows: a
+    /// whole list is a few GB on a large account, so each row is moved on and never copied, and its key record goes once
+    /// it is stored.
     pub async fn prepare_owned_rows_reporting(
         &self,
         rows: Vec<Value>,
         progress: &mut (dyn FnMut(usize) + Send),
-    ) -> anyhow::Result<Vec<PreparedOwnedRow>> {
+    ) -> anyhow::Result<Vec<Value>> {
+        self.prepare_rows_as(rows, progress, |prepared| prepared.row).await
+    }
+
+    /// The prepare pass; `keep` takes what the caller needs of each prepared row.
+    async fn prepare_rows_as<T: Send>(
+        &self,
+        rows: Vec<Value>,
+        progress: &mut (dyn FnMut(usize) + Send),
+        keep: fn(PreparedOwnedRow) -> T,
+    ) -> anyhow::Result<Vec<T>> {
         let scope = self.owner_key_scope();
         let master = MasterKey::from_bytes(*self.api().master_key());
         let mut batch = Batch::default();
@@ -874,11 +885,11 @@ impl crate::engine_bridge::EngineBridge {
             let Ok(outcome) = outcome else {
                 pending.flush(&scope)?;
                 block_malformed_row(&scope, old.as_ref(), &mut record)?;
-                prepared.push(PreparedOwnedRow {
+                prepared.push(keep(PreparedOwnedRow {
                     row,
                     record,
                     readable: false,
-                });
+                }));
                 continue;
             };
             // Review 4 P2-2: carrying but unresolved is never an owner row.
@@ -983,7 +994,7 @@ impl crate::engine_bridge::EngineBridge {
                     }
                 }
             }
-            prepared.push(PreparedOwnedRow { row, record, readable });
+            prepared.push(keep(PreparedOwnedRow { row, record, readable }));
         }
         pending.flush(&scope)?;
         scope.check()?;

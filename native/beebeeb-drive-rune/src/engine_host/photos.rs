@@ -1765,6 +1765,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         }
     }
 
+    fn outdated(&mut self) {
+        self.read_at = None;
+    }
+
     fn forget(&mut self) {
         self.seen = Some(stamp(&self.engine));
         self.drop_everything();

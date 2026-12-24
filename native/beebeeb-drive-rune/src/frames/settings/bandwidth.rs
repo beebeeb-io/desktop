@@ -112,6 +112,7 @@ pub fn scene(s: &mut State, frame: &'static str) {
 /// `true` only while Settings is on screen: the figures are read behind the window after every sync, and only Settings
 /// draws them (it draws what is held when it opens).
 pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
+    s.settings.drive.window_shown(s.shell.main_is_shown());
     let (changed, more) = s.settings.drive.pump(seconds);
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));

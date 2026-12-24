@@ -148,9 +148,10 @@ impl Shell {
         self.tray_inputs.engine != EngineState::NotRunning
     }
 
-    /// The main window is on screen (a minimized one counts).
+    /// The main window is on screen, not closed to the b (a minimized or covered one counts as shown). Without a
+    /// window (tests, tooling): yes.
     pub(crate) fn main_is_shown(&self) -> bool {
-        self.wiring.main.as_ref().is_some_and(AppHandle::is_visible)
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible)
     }
 
     pub fn new(actions: Arc<dyn ShellActions>, platform: Arc<dyn Platform>, wiring: Wiring) -> Shell {

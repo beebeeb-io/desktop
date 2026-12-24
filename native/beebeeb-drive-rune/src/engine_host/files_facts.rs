@@ -64,6 +64,8 @@ pub struct Facts<C: CredentialStores> {
     reading: bool,
     /// What is held is older than something that happened: read again.
     old: bool,
+    /// Part of that is a change made here: it is read at once, also while files are on their way.
+    made_here: bool,
     /// The engine's sync word at the last pump.
     word: Option<&'static str>,
     /// Each folder's sort (`None`: the root), for this session.
@@ -87,6 +89,7 @@ impl<C: CredentialStores> Facts<C> {
             wanted: Cell::new(false),
             reading: false,
             old: true,
+            made_here: false,
             word: None,
             sorts: HashMap::new(),
             #[cfg(test)]
@@ -177,7 +180,11 @@ impl<C: CredentialStores> Facts<C> {
             self.old = true;
         }
         self.word = word;
-        if here && self.old && !self.reading && self.wanted.replace(false) {
+        // Every row of the account is read for these: while files are on their way what is held stays drawn, and the end
+        // of that is a change of word too.
+        self.made_here |= changed;
+        let midway = !self.made_here && self.held.is_some() && word == Some(crate::ui::status_line::SYNCING);
+        if here && self.old && !midway && !self.reading && self.wanted.replace(false) {
             self.read(now);
         }
         drawn
@@ -208,6 +215,7 @@ impl<C: CredentialStores> Facts<C> {
         }
         self.reading = true;
         self.old = false;
+        self.made_here = false;
     }
 
     /// Is a read on its way?

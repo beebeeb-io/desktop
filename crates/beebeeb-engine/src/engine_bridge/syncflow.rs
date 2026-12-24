@@ -1065,10 +1065,7 @@ async fn sync_tick_pull(
             Ok(mut snap) if snap.seq_id < cursor => {
                 snap.nodes = bridge
                     .prepare_owned_rows_reporting(std::mem::take(&mut snap.nodes), &mut |_| {})
-                    .await?
-                    .into_iter()
-                    .map(|p| p.row)
-                    .collect();
+                    .await?;
                 tracing::warn!(
                     cursor,
                     server_seq = snap.seq_id,
@@ -1497,8 +1494,8 @@ pub(crate) async fn ingest_snapshot(
     let prepared = bridge
         .prepare_owned_rows_reporting(std::mem::take(&mut snapshot.nodes), &mut |done| progress.decrypted(done))
         .await;
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
+    snapshot.nodes = match prepared {
+        Ok(rows) => rows,
         Err(error) => {
             // RE-a: one row's canonical fetch failing (a 401) failed the whole list, which the next tick fetched
             // again, with nothing in the log. Its status and category only, never its text.
@@ -1510,7 +1507,6 @@ pub(crate) async fn ingest_snapshot(
             return Err(error.into());
         }
     };
-    snapshot.nodes = prepared.into_iter().map(|p| p.row).collect();
     progress.phase("ingest");
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut applied =
