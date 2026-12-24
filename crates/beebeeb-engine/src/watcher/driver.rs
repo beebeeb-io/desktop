@@ -110,9 +110,10 @@ pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
         }
         _ => return,
     };
-    let item = item_id_of(bridge.db(), id).ok();
     let since = Instant::now();
     while since.elapsed() < LEAVES_WITHIN {
+        // Read inside the loop: an upload that lands meanwhile changes the row's id.
+        let item = item_id_of(bridge.db(), id).ok();
         let still_there = match entry_identity_at(path) {
             EntryIdentity::Names(there) => item.is_some() && item_id_of(bridge.db(), &there).ok() == item,
             EntryIdentity::Unreadable => true,
@@ -185,7 +186,7 @@ pub(super) async fn debounce_loop(
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
                             bridge.trash_hold.delete_arrived();
-                            handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
+                            handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check);
                         }
                     }
                     Some(NotifyEvent::Rename { source, target, file_id, by_this_process }) => {

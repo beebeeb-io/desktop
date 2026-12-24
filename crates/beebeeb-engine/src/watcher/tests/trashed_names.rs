@@ -134,7 +134,7 @@ impl Fixture {
     }
 
     async fn deleted(&self, path: &Path, identity: Option<&str>) {
-        handle_delete_with(&self.bridge, &self.root, path, identity, ProtectionCheck::Check).await;
+        handle_delete_with(&self.bridge, &self.root, path, identity, ProtectionCheck::Check);
     }
 
     async fn renamed(&self, from: &Path, to: &Path, identity: Option<&str>) {
@@ -596,4 +596,50 @@ fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {
     let sent: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::UploadVersion).collect();
     assert_eq!(sent.len(), 20);
     assert!(sent.iter().all(|op| op.parent_id.as_deref() == Some(live.file_id.as_str())));
+}
+
+/// 0.9.5: of 300 files deleted, one delete's event never came; the change journal names every delete, and the next
+/// scan queues the one whose event was dropped, as if it had come, and nothing twice.
+#[tokio::test]
+async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
+    let f = Fixture::new();
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000002{n:05}");
+    let rel = |n: usize| format!("Bulk/f{n:03}.txt");
+    let mut paths = std::collections::BTreeSet::new();
+    for n in 0..300 {
+        let bytes = format!("file-{n}");
+        f.file(&id(n), &rel(n), None, FileStatus::Local, bytes.len() as i64);
+        f.write(&rel(n), bytes.as_bytes());
+        f.agreed(&id(n), &sha(bytes.as_bytes()));
+        paths.insert(f.root.join(rel(n)));
+    }
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    for n in 0..300 {
+        fs::remove_file(f.root.join(rel(n))).unwrap();
+    }
+    for n in 0..299 {
+        f.deleted(&f.root.join(rel(n)), None).await;
+    }
+    let queued: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(queued.len(), 299, "299 events came");
+    assert_eq!(f.status(&id(299)), FileStatus::Local, "its event was dropped");
+    struct Journal(std::collections::BTreeSet<PathBuf>);
+    impl crate::watcher::ChangeFeed for Journal {
+        fn take(&mut self) -> crate::watcher::Changes {
+            crate::watcher::Changes::Nothing
+        }
+        fn take_deleted(&mut self) -> std::collections::BTreeSet<PathBuf> {
+            std::mem::take(&mut self.0)
+        }
+    }
+    let mut feed = Journal(paths);
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut feed);
+    for n in 0..300 {
+        assert_eq!(f.status(&id(n)), FileStatus::Trashing, "file {n} is in the Trash");
+    }
+    let queued: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(queued.len(), 300, "300 trashes, none twice");
+    let ids: std::collections::BTreeSet<_> = queued.iter().filter_map(|op| op.file_id.clone()).collect();
+    assert_eq!(ids.len(), 300);
 }

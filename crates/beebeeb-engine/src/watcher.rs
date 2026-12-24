@@ -133,7 +133,7 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 
 mod local_folders;
 #[cfg(target_os = "windows")]
-pub(crate) use local_folders::{folder_gone_here, scan_runs};
+pub(crate) use local_folders::{folder_gone_here, pending_delete_here, scan_runs};
 pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, in_a_folder_in_doubt, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 /// What the driver does with a delete or a move into the Recycle Bin that Windows tells of.
@@ -141,7 +141,7 @@ pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_re
 pub(crate) async fn take_delete_for_tests(bridge: &EngineBridge, sync_root: &std::path::Path, event: NotifyEvent) {
     driver::until_it_left(bridge, &event).await;
     if let Some(NotifyEvent::Delete { path, file_id, .. }) = local_folders::as_delete(bridge, sync_root, event) {
-        handle_delete_with(bridge, sync_root, &path, file_id.as_deref(), ProtectionCheck::Check).await;
+        handle_delete_with(bridge, sync_root, &path, file_id.as_deref(), ProtectionCheck::Check);
     }
 }
 
@@ -725,7 +725,7 @@ pub fn dispatch_local_create_verdict(
 /// to propagate.
 #[cfg(test)]
 pub(crate) async fn handle_delete(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
-    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check).await;
+    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check);
 }
 
 /// LD-0113: whether a delete or rename that already happened is checked against the protection rule.
@@ -743,7 +743,7 @@ impl ProtectionCheck {
 }
 
 /// [`handle_delete`], with the LD-0113 check as told.
-pub(crate) async fn handle_delete_with(
+pub(crate) fn handle_delete_with(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
     path: &std::path::Path,
@@ -1342,7 +1342,7 @@ pub async fn handle_rename_with(
     // Explorer's delete is a move into the Recycle Bin. Windows reports it as a delete too: the second one finds the
     // item in the Trash already.
     if target_rel.is_none() && mutation == beebeeb_core::backup::Mutation::Trash {
-        handle_delete_with(bridge, sync_root, source, identity, ProtectionCheck::Skip).await;
+        handle_delete_with(bridge, sync_root, source, identity, ProtectionCheck::Skip);
         return;
     }
     let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {

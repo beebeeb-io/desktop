@@ -51,7 +51,8 @@ impl TrashHold {
     }
 
     /// The person deleted something: called before its trash is queued. Or a delete is being taken back: a trash that waits
-    /// is not released while that looks at the files.
+    /// is not released while that looks at the files. 0.9.5: a scan's own delete already is inside this scan, so its
+    /// trash waits for the next scan (and the deletes that arrive meanwhile).
     pub(crate) fn delete_arrived(&self) {
         let now = Instant::now();
         let mut deletes = self.deletes();

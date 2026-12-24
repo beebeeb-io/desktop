@@ -500,7 +500,9 @@ impl Pass<'_> {
             }
         }
         // 0.9.4: a folder just deleted in Explorer is not made again, nor anything in it, before its delete is judged.
+        // 0.9.5: nor an item whose delete the journal named and the scan has not handled yet.
         if crate::watcher::folder_gone_here(&local_path)
+            || crate::watcher::pending_delete_here(&local_path)
             || (!self.gone_now.is_empty() && local_path.ancestors().skip(1).any(|above| self.gone_now.contains(above)))
         {
             self.stats.deferred += 1;

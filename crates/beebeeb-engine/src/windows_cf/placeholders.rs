@@ -1164,6 +1164,25 @@ pub fn promote_fetched_content(
 /// ever reached that path. Under the same handle and the same checks it becomes the row's placeholder, in sync, and
 /// kept on this PC when the row says so (the pin went with the old file).
 pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> anyhow::Result<bool> {
+    stamp_agreed(db, file_id, path, false)
+}
+
+/// 0.9.5: an ordinary file put back from the Recycle Bin at its item's place was an item of the account, with its
+/// bytes agreed and its delete taken back. It is the item's placeholder again even before the first walk of a run.
+pub fn stamp_if_agreed_put_back(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+) -> anyhow::Result<bool> {
+    stamp_agreed(db, file_id, path, true)
+}
+
+fn stamp_agreed(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+    put_back: bool,
+) -> anyhow::Result<bool> {
     super::refuse_alias(path)?;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -1176,7 +1195,7 @@ pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std:
     }
     // 0.9.4: an ordinary file waits for the first walk of a run: its item may be under another name here, renamed while the
     // app was closed, and this is then a copy put at the old name.
-    if state.is_none() && crate::state_db::first_walk_owed() {
+    if state.is_none() && !put_back && crate::state_db::first_walk_owed() {
         return Ok(false);
     }
     if db.sync_folder_upload_queued(file_id)? {

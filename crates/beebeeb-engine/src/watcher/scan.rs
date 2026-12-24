@@ -509,6 +509,22 @@ pub fn scan_tick(
     feed: &mut dyn super::change_feed::ChangeFeed,
 ) {
     use super::change_feed::Changes;
+    // Taken before the walk, so a change made while it runs is named next tick.
+    let changes = feed.take();
+    // 0.9.5: a file whose delete the journal names and whose event never came is handled as if it had.
+    for path in feed.take_deleted() {
+        local_folders::note_pending_delete(&path);
+        if crate::engine_bridge::path_is_engine_internal(sync_root, &path)
+            || crate::engine_bridge::relative_db_path(sync_root, &path).is_none()
+            || take_engine_delete_suppressed(&path)
+        {
+            local_folders::clear_pending_delete(&path);
+            continue;
+        }
+        bridge.trash_hold.delete_arrived();
+        handle_delete_with(bridge, sync_root, &path, None, ProtectionCheck::Check);
+        local_folders::clear_pending_delete(&path);
+    }
     memo.missing.look(bridge, sync_root);
     // Why a full walk runs, for the line at its end only: the first reason that holds. What decides is `full` below.
     let mut why = memo.owed_why.take().or(memo.owe_full.then_some("left work"));
@@ -516,8 +532,6 @@ pub fn scan_tick(
         memo.owe_full = true;
         why = why.or(Some("files missing"));
     }
-    // Taken before the walk, so a change made while it runs is named next tick.
-    let changes = feed.take();
     if memo.folders.note(bridge, feed.take_folders()) {
         memo.owe_full = true;
         why = why.or(Some("folders changed"));

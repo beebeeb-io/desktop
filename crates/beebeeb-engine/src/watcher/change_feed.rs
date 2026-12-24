@@ -58,6 +58,12 @@ pub trait ChangeFeed: Send {
     fn take_folders(&mut self) -> FolderChanges {
         FolderChanges::default()
     }
+
+    /// 0.9.5: paths the journal says were deleted, by their name, since the last take. A feed that cannot say names
+    /// none.
+    fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
 }
 
 /// No feed: every pass walks the whole tree.
@@ -120,6 +126,8 @@ pub(super) fn set_changes_pending(pending: bool) {
 pub struct Gathered {
     feed: Box<dyn ChangeFeed>,
     held: Changes,
+    /// 0.9.5: the paths the inner feed said were deleted, held until the scan takes them.
+    deleted: BTreeSet<PathBuf>,
     named: bool,
 }
 
@@ -128,6 +136,7 @@ impl Gathered {
         Self {
             feed,
             held: Changes::Nothing,
+            deleted: BTreeSet::new(),
             named: false,
         }
     }
@@ -135,21 +144,35 @@ impl Gathered {
     /// Read the inner feed and hold what it says until the scan takes it.
     pub fn gather(&mut self) {
         let more = self.feed.take();
-        if matches!(more, Changes::Paths(_)) {
+        let gone = self.feed.take_deleted();
+        if matches!(more, Changes::Paths(_)) || !gone.is_empty() {
             self.named = true;
         }
         self.held = match (std::mem::replace(&mut self.held, Changes::Nothing), more) {
-            (Changes::Unknown, _) | (_, Changes::Unknown) => Changes::Unknown,
+            (Changes::Unknown, _) | (_, Changes::Unknown) => {
+                self.deleted.clear();
+                Changes::Unknown
+            }
             (Changes::Nothing, other) | (other, Changes::Nothing) => other,
             (Changes::Paths(mut held), Changes::Paths(more)) => {
                 held.extend(more);
                 if held.len() > MAX_PATHS_PER_TAKE {
+                    self.deleted.clear();
                     Changes::Unknown
                 } else {
                     Changes::Paths(held)
                 }
             }
         };
+        if matches!(self.held, Changes::Unknown) {
+            self.deleted.clear();
+        } else {
+            self.deleted.extend(gone);
+            if self.deleted.len() > MAX_PATHS_PER_TAKE {
+                self.deleted.clear();
+                self.held = Changes::Unknown;
+            }
+        }
     }
 
     /// The feed named a change since the scan last took.
@@ -167,6 +190,11 @@ impl ChangeFeed for Gathered {
 
     fn take_folders(&mut self) -> FolderChanges {
         self.feed.take_folders()
+    }
+
+    fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+        self.gather();
+        std::mem::take(&mut self.deleted)
     }
 }
 
@@ -249,6 +277,8 @@ mod usn {
         last_rename: Option<(u64, u64)>,
         /// The folders not taken yet that were renamed to a place that cannot be opened, with their index in `folders`.
         unplaced: HashMap<u64, usize>,
+        /// 0.9.5: see [`ChangeFeed::take_deleted`].
+        deleted: BTreeSet<PathBuf>,
     }
 
     impl UsnFeed {
@@ -314,6 +344,7 @@ mod usn {
                     folders: FolderChanges::default(),
                     last_rename: None,
                     unplaced: HashMap::new(),
+                    deleted: BTreeSet::new(),
                 };
                 let mut buf = vec![0u8; BUF];
                 if feed.read(&mut buf).is_some() {
@@ -367,6 +398,7 @@ mod usn {
                 self.next_usn = data.next_usn;
             }
             self.parents.clear();
+            self.deleted.clear();
             self.lose_folders();
         }
 
@@ -471,6 +503,7 @@ mod usn {
         fn take(&mut self) -> Changes {
             let mut buf = vec![0u8; BUF];
             let mut paths = BTreeSet::new();
+            let mut deleted = BTreeSet::new();
             let mut forget_parents = false;
             // RC2-1: nameless records by file id, so a file with many records in one take is opened once.
             let mut nameless: HashMap<u64, Option<PathBuf>> = HashMap::new();
@@ -489,6 +522,7 @@ mod usn {
                     if forget_parents {
                         self.parents.clear();
                     }
+                    self.deleted.extend(deleted);
                     return if paths.is_empty() {
                         Changes::Nothing
                     } else {
@@ -543,7 +577,13 @@ mod usn {
                                 .iter()
                                 .map(|c| u16::from_le_bytes(*c))
                                 .collect();
-                            paths.insert(dir.join(String::from_utf16_lossy(&name)));
+                            let path = dir.join(String::from_utf16_lossy(&name));
+                            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                                && reason & USN_REASON_FILE_DELETE != 0
+                            {
+                                deleted.insert(path.clone());
+                            }
+                            paths.insert(path);
                         }
                     }
                     at += len;
@@ -553,7 +593,7 @@ mod usn {
                     self.parents.clear();
                     forget_parents = false;
                 }
-                if paths.len() > MAX_PATHS_PER_TAKE {
+                if paths.len() > MAX_PATHS_PER_TAKE || deleted.len() > MAX_PATHS_PER_TAKE {
                     self.resync();
                     return Changes::Unknown;
                 }
@@ -566,6 +606,10 @@ mod usn {
         fn take_folders(&mut self) -> FolderChanges {
             self.unplaced.clear();
             std::mem::take(&mut self.folders)
+        }
+
+        fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+            std::mem::take(&mut self.deleted)
         }
     }
 

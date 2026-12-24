@@ -365,6 +365,12 @@ impl EngineBridge {
             return Ok(None);
         }
         tracing::info!("upload driver: a deleted file has bytes at its place again; its delete is not sent");
+        // 0.9.5: a file put back from the Recycle Bin is an ordinary file; it is the item's placeholder again.
+        #[cfg(target_os = "windows")]
+        match crate::windows_cf::placeholders::stamp_if_agreed_put_back(&self.db, file_id, path) {
+            Ok(_) => {}
+            Err(e) => tracing::warn!(file_id = %file_id, error = %e, "a file put back could not be made the row's placeholder again"),
+        }
         Ok(self.db.get_file(file_id)?)
     }
 
