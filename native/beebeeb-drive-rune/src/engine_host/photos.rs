@@ -1742,6 +1742,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         true
     }
 
+    fn on_screen(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
     fn loaded(&self) -> Loaded {
         if !self.engine.has_session() {
             return Loaded::SignedOut;
