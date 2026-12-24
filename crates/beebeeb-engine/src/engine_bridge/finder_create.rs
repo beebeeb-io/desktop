@@ -74,6 +74,7 @@ impl EngineBridge {
                     "name_encrypted": metadata,
                 });
                 apply_shared_context(&mut payload, parent_contract.as_ref());
+                let owed = self.owe_member_keys(&members, &file_id, crate::owner_keys::publish::Added::Made);
                 let mut outcome = self
                     .enqueue_finder_operation(
                         OperationKind::CreateFolder,
@@ -93,7 +94,7 @@ impl EngineBridge {
                         },
                     )
                     .map_err(land_error_to_anyhow)?;
-                self.owe_members_a_new_item(&members, &mut outcome);
+                say_it_is_owed(owed, &mut outcome);
                 Ok(outcome)
             }
             FinderWriteItemKind::File => {
@@ -106,6 +107,7 @@ impl EngineBridge {
                     payload,
                     ..
                 } = self.prepare_finder_create(&target, contents, start)?;
+                let owed = self.owe_member_keys(&members, &file_id, crate::owner_keys::publish::Added::Made);
                 let mut outcome = self
                     .enqueue_finder_operation(
                         OperationKind::UploadVersion,
@@ -129,27 +131,9 @@ impl EngineBridge {
                     )
                     .map_err(land_error_to_anyhow)?;
                 staged.retain();
-                self.owe_members_a_new_item(&members, &mut outcome);
+                say_it_is_owed(owed, &mut outcome);
                 Ok(outcome)
             }
-        }
-    }
-
-    /// A create that was queued: its key is owed to the members of the shared folders in `to`, and the answer no longer
-    /// says that only the owner can open it.
-    fn owe_members_a_new_item(
-        &self,
-        to: &crate::owner_keys::publish::ForMembers,
-        outcome: &mut FinderWriteOutcome,
-    ) {
-        if let FinderWriteOutcome::Queued {
-            file_id: Some(id),
-            message,
-            ..
-        } = outcome
-            && self.owe_member_keys(to, id, crate::owner_keys::publish::Added::Made)
-        {
-            *message = "queued for encrypted sync".to_string();
         }
     }
 
@@ -300,6 +284,7 @@ impl EngineBridge {
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);
+        let owed = self.owe_member_keys(&members, &prepared.file_id, crate::owner_keys::publish::Added::Made);
         self.seam("accept:before_tx");
         let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
@@ -352,7 +337,7 @@ impl EngineBridge {
             ignored: false,
             message: notice.unwrap_or("queued for encrypted sync").to_string(),
         };
-        self.owe_members_a_new_item(&members, &mut outcome);
+        say_it_is_owed(owed, &mut outcome);
         Ok(Some((
             FpWrite {
                 outcome,
@@ -593,5 +578,13 @@ impl EngineBridge {
             return Err(anyhow::Error::new(ThumbnailNotYet));
         }
         self.fetch_thumbnail_to_memory(&file_id, variant).await
+    }
+}
+
+/// A create whose key is owed to the members of a shared folder: the answer no longer says that only the owner can
+/// open it.
+fn say_it_is_owed(owed: bool, outcome: &mut FinderWriteOutcome) {
+    if owed && let FinderWriteOutcome::Queued { message, .. } = outcome {
+        *message = "queued for encrypted sync".to_string();
     }
 }

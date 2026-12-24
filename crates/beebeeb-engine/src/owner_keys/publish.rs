@@ -19,13 +19,18 @@ const MOST_FOLDERS_UP: usize = 256;
 const MOST_ASKED: usize = 50;
 /// Between two looks for folders this account shared on another device.
 const LOOK_EVERY_SECS: i64 = 10 * 60;
+/// After a pass that did not read everything.
+const LOOK_AGAIN_SECS: i64 = 60;
 /// Between two questions for the custody of one folder that had none.
 const ASK_AGAIN_SECS: i64 = 60 * 60;
 
 /// What the passes remember while the engine runs.
 #[derive(Default)]
 pub(crate) struct MemberKeyPasses {
+    /// The last pass that read everything.
     looked_at: Option<i64>,
+    /// The last pass that did not.
+    failed_at: Option<i64>,
     /// Folders without custody, and when they were asked.
     without: HashMap<String, i64>,
 }
@@ -57,7 +62,8 @@ impl EngineBridge {
 
     /// The shared folders of this account that `parent` is in, itself included, as the person sees them at this moment.
     /// `place`: the item's path as the person's own change named it. A shared folder counts only when its path is part of
-    /// that path; without one (a change that names its folder by id only) only when the person made every folder between.
+    /// that path; without one (a change that names its folder by id only) every shared folder above counts, since the
+    /// person chose that folder itself.
     pub(crate) fn for_members(&self, parent: Option<&str>, place: Option<&str>) -> ForMembers {
         let roots = if parent.is_some() {
             self.shared_folders_above(parent, place).unwrap_or_default()
@@ -80,7 +86,6 @@ impl EngineBridge {
         }
         let place = place.map(|place| place.trim_matches('/'));
         let mut roots = Vec::new();
-        let mut own_so_far = true;
         let mut above = parent.map(str::to_string);
         for _ in 0..MOST_FOLDERS_UP {
             let Some(id) = above else { break };
@@ -89,25 +94,27 @@ impl EngineBridge {
                 let path = row.path.trim_matches('/');
                 let seen = match place {
                     Some(place) => !path.is_empty() && place.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')),
-                    None => own_so_far,
+                    None => true,
                 };
                 if seen {
                     roots.push(id.clone());
                 }
             }
-            own_so_far &= matches!(class_of(&id), Ok(ItemClass::Owner));
             above = row.parent_id;
         }
         Ok(roots)
     }
 
-    /// The person's change of `item` is queued: its key, and of a folder that came from outside those of all in it, are
-    /// owed to the folders of `to`. Never fails the change. Returns whether the item's key is owed. Only noted: the
+    /// The person changes `item`, noted before the change is queued so that no crash between the two loses it: its key,
+    /// and of a folder that came from outside those of all in it, are owed to the folders of `to`. An item with another
+    /// person's id has no own note, what is in it does; a note of a change that was refused after all names an item
+    /// outside the folder and asks nothing. Never fails the change. Returns whether the item's key is owed. Only noted: the
     /// window sends (`crate::app::shares_api::share_these`), never this.
     pub(crate) fn owe_member_keys(&self, to: &ForMembers, item: &str, added: Added<'_>) -> bool {
-        if to.is_empty() || !matches!(class_of(item), Ok(ItemClass::Owner)) || self.is_request_row(item) {
+        if to.is_empty() {
             return false;
         }
+        let own = matches!(class_of(item), Ok(ItemClass::Owner)) && !self.is_request_row(item);
         let made = matches!(added, Added::Made);
         let mut owed = false;
         for root in &to.roots {
@@ -116,25 +123,38 @@ impl EngineBridge {
             {
                 continue;
             }
-            let written = self.db().owe_share_key(root, item, made, to.revision).and_then(|()| match added {
+            let noted = if own {
+                self.db().owe_share_key(root, item, made, to.revision)
+            } else {
+                Ok(())
+            };
+            let written = noted.and_then(|()| match added {
                 Added::Moved { .. } => self.db().owe_share_keys_in(root, item, to.revision).map(|_| ()),
                 _ => Ok(()),
             });
             match written {
-                Ok(()) => owed = true,
+                Ok(()) => owed |= own,
                 Err(e) => tracing::warn!(error = %e, "member keys: an item could not be noted"),
             }
         }
         owed
     }
 
-    /// The item of this create was made by the queue, not by the person: its key is owed to nobody.
+    /// The item of this create was made by the queue, not by the person: it is not asked about. It stays noted, as
+    /// answered "Not now", so that a later invitation or link leaves it out.
     pub(crate) fn owe_no_member_key(&self, created: &crate::engine_bridge::FinderWriteOutcome) {
         let crate::engine_bridge::FinderWriteOutcome::Queued { file_id: Some(id), .. } = created else {
             return;
         };
         for root in self.db().roots_owed_share_keys().unwrap_or_default() {
-            if let Err(e) = self.db().forget_owed_share_keys(&root, [id.as_str()]) {
+            let written = self.db().owed_share_key_ids(&root).and_then(|owed| {
+                if owed.contains(id) {
+                    self.db()
+                        .waive_owed_share_keys(&root, [id.as_str()], chrono::Utc::now().timestamp())?;
+                }
+                Ok(())
+            });
+            if let Err(e) = written {
                 tracing::warn!(error = %e, "member keys: the noted items could not be read");
             }
         }
@@ -157,16 +177,21 @@ impl EngineBridge {
     /// and of its folder links, and a folder's custody record. Reads only.
     pub(super) async fn look_for_own_shared_folders(&self, now: i64) {
         {
-            let mut passes = self.member_keys();
-            if passes
-                .looked_at
-                .is_some_and(|at| now >= at && now.saturating_sub(at) < LOOK_EVERY_SECS)
-            {
+            let passes = self.member_keys();
+            let within = |at: Option<i64>, secs| at.is_some_and(|at| now >= at && now.saturating_sub(at) < secs);
+            if within(passes.looked_at, LOOK_EVERY_SECS) || within(passes.failed_at, LOOK_AGAIN_SECS) {
                 return;
             }
-            passes.looked_at = Some(now);
         }
-        if let Err(e) = self.learn_own_shared_folders(now).await {
+        let read = self.learn_own_shared_folders(now).await;
+        {
+            let mut passes = self.member_keys();
+            match read {
+                Ok(()) => (passes.looked_at, passes.failed_at) = (Some(now), None),
+                Err(_) => passes.failed_at = Some(now),
+            }
+        }
+        if let Err(e) = read {
             tracing::debug!(status = error_http_status(&e).unwrap_or(0), "member keys: shared folders not read");
         }
     }
@@ -182,14 +207,19 @@ impl EngineBridge {
             .filter(|invite| invite["is_folder_share"] == true)
             .filter_map(|invite| invite["file_id"].as_str().map(str::to_string))
             .collect();
-        if let Ok(links) = scope.api.own_folder_links().await {
-            folders.extend(
+        // What could not be read makes the pass incomplete, not shorter: the other folders are still asked about.
+        let mut missed = None;
+        match scope.api.own_folder_links().await {
+            Ok(links) => folders.extend(
                 links["links"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|link| link["folder_id"].as_str().map(str::to_string)),
-            );
+            ),
+            // Not on for this account (501): it has no folder links.
+            Err(error) if error_http_status(&error) == Some(501) => {}
+            Err(error) => missed = Some(error),
         }
         let mut asked = 0;
         for id in &folders {
@@ -199,11 +229,14 @@ impl EngineBridge {
                 .get(id)
                 .is_some_and(|at| now >= *at && now.saturating_sub(*at) < ASK_AGAIN_SECS);
             if lately
-                || asked >= MOST_ASKED
                 || self.db().has_seen_folder_custody(id)?
                 || self.db().get_file(id)?.is_none()
             {
                 continue;
+            }
+            if asked >= MOST_ASKED {
+                missed.get_or_insert_with(|| anyhow::anyhow!("more folders to ask about"));
+                break;
             }
             asked += 1;
             let custody = scope.api.get_shared_folder(id).await;
@@ -217,7 +250,10 @@ impl EngineBridge {
                         .is_some_and(|wrap| keys::unwrap_folder_custody(&master, id, &wrap).is_ok())
                 }
                 Err(error) if custody_absent(&error) => false,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    missed.get_or_insert(error);
+                    continue;
+                }
             };
             if opens {
                 scope.remember_custody(id)?;
@@ -225,7 +261,7 @@ impl EngineBridge {
                 self.member_keys().without.insert(id.clone(), now);
             }
         }
-        Ok(())
+        missed.map_or(Ok(()), Err)
     }
 }
 

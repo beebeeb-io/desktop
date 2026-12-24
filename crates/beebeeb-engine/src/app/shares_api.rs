@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::settings_api::AccountCallError;
+use super::owned_state::OwnedState;
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 
@@ -490,7 +491,14 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return Err(AccountCallError::NotSignedIn);
             }
-            let Ok((custody, wraps)) = read else { continue };
+            let (custody, wraps) = match read {
+                Ok(read) => read,
+                // Nothing is said about files whose state could not be asked: the next read does it.
+                Err(
+                    error @ (AccountCallError::Offline | AccountCallError::Unavailable | AccountCallError::SessionEnded),
+                ) => return Err(error),
+                Err(_) => continue,
+            };
             let Some(folder_key) = custody_key(&custody, &master, &folder.root_id) else {
                 continue;
             };
@@ -540,7 +548,10 @@ impl<C: CredentialStores> Engine<C> {
                     there.insert(id.clone());
                 }
             }
-            db.forget_owed_share_keys(root, there.iter().map(String::as_str))?;
+            // They are stored, also when the note cannot be taken off now: the next read tries again.
+            if db.forget_owed_share_keys(root, there.iter().map(String::as_str)).is_err() {
+                tracing::warn!("member keys: the noted items could not be forgotten");
+            }
             Ok(there)
         });
         match read {
@@ -840,6 +851,69 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
+impl<C: CredentialStores> Engine<C> {
+    /// A later invitation or link of the folder `root`, which is shared already: only the folder's own key and those it
+    /// holds already stay in the `folder_keys` of `req`, read off the server at this moment. What is left out is noted
+    /// (`revision`: the account's, when the share began), so that the question asks about it: a file added elsewhere, or
+    /// one this computer has no note of, is never handed out along the way. A list that cannot be read stops the
+    /// request. A folder without a custody record (no `format`) has no question; there only the noted ones stay out.
+    pub(crate) fn keep_what_is_stored(
+        &self,
+        session: SessionGeneration,
+        state: &OwnedState<'_>,
+        revision: u64,
+        root: &str,
+        req: &mut HttpRequest,
+    ) -> Result<(), ShareRefused> {
+        let ids = folder_key_ids(req);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let owed = state
+            .with(|db| db.owed_share_key_ids(root))
+            .map_err(share_refusal)?
+            .map_err(|_| ShareRefused::Refused)?;
+        let l7 = req.body.as_ref().is_some_and(|body| text(body, "format") == Some("l7"));
+        if !l7 {
+            leave_out(req, |id| owed.contains(id));
+            return Ok(());
+        }
+        let (token, key, _, now) = self.share_session().ok_or(ShareRefused::NotSignedIn)?;
+        if now != session || !self.session_is_still(session, &key) {
+            return Err(ShareRefused::NotSignedIn);
+        }
+        let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareRefused::Offline)?;
+        let base = self.config.api_base.trim_end_matches('/');
+        let stored = self
+            .runtime
+            .block_on(stored_wraps(base, &client, &token, root, &ids))
+            .map_err(read_refusal)?;
+        let new: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != root && !stored.contains_key(*id))
+            .collect();
+        state
+            .with(|db| {
+                let mut noted = Vec::new();
+                for id in new.iter().copied().filter(|id| !owed.contains(*id)) {
+                    // Another person's item is theirs to share, and one from a file request cannot be shared here.
+                    if matches!(item_class(id), Ok(ItemClass::Owner))
+                        && !db.get_owned_key_record(id)?.is_some_and(|record| record.request_row)
+                    {
+                        noted.push(id);
+                    }
+                }
+                db.owe_left_out_share_keys(root, noted, revision)
+            })
+            .map_err(share_refusal)?
+            .map_err(|_| ShareRefused::Refused)?;
+        let new: HashSet<&str> = new.into_iter().collect();
+        leave_out(req, |id| new.contains(id));
+        Ok(())
+    }
+}
+
 /// The items' wrapped keys, ready to send: (item id, wrapped key), the item ids still owed, and the folder's key.
 type SealedKeys = (Vec<(String, String)>, Vec<String>, FileKey);
 
@@ -897,16 +971,25 @@ fn folder_has_link(mine: &Value, links: &Value, root: &str) -> bool {
     })
 }
 
-/// Leaves the keys of the items in `owed` out of the `folder_keys` of `req`: they were answered "Not now" (or left
-/// out), so a later invitation or new link must not hand them to anybody. `rewrap` is never touched.
-pub(crate) fn leave_out_owed(req: &mut HttpRequest, owed: &HashSet<String>) {
+/// The items whose keys `req` hands out, by its `folder_keys`.
+pub(crate) fn folder_key_ids(req: &HttpRequest) -> HashSet<String> {
+    req.body
+        .iter()
+        .flat_map(|body| list(body, "folder_keys"))
+        .filter_map(|key| text(key, "file_id").map(str::to_string))
+        .collect()
+}
+
+/// Leaves the keys of the items `out` names out of the `folder_keys` of `req`: a later invitation or new link must not
+/// hand them to anybody. `rewrap` is never touched.
+fn leave_out(req: &mut HttpRequest, out: impl Fn(&str) -> bool) {
     if let Some(keys) = req
         .body
         .as_mut()
         .and_then(|b| b.get_mut("folder_keys"))
         .and_then(Value::as_array_mut)
     {
-        keys.retain(|k| !k["file_id"].as_str().is_some_and(|id| owed.contains(id)))
+        keys.retain(|k| !k["file_id"].as_str().is_some_and(&out))
     }
 }
 

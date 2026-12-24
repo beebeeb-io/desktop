@@ -375,11 +375,31 @@ impl SharedUi {
         };
         let folder = self.source.only_yours().iter().find(|folder| folder.root_id == ask.shown.root_id);
         if unanswered {
+            let Some(folder) = folder else {
+                // Nothing of it is owed any more, or the folder is not shared any more: which of the two is not known,
+                // so nothing is said to be shared.
+                self.next_only_yours();
+                return (true, None);
+            };
             let (left, shared): (Vec<String>, Vec<String>) = ask
                 .chosen_ids()
                 .into_iter()
-                .partition(|id| folder.is_some_and(|folder| folder.items.iter().any(|item| &item.id == id)));
+                .partition(|id| folder.items.iter().any(|item| &item.id == id));
+            // The engine did not get to write down what was left out, since it did not know the answer.
+            let chosen = ask.chosen_ids();
+            let left_out: Vec<String> = ask
+                .shown
+                .items
+                .iter()
+                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !chosen.contains(&item.id))
+                .map(|item| item.id.clone())
+                .collect();
             held.screen = Screen::Ask;
+            if left.is_empty()
+                && let Some(ask) = held.current_mut()
+            {
+                ask.left_out.extend(left_out);
+            }
             let line = self.only_yours_landed(&shared, &left, true);
             return (true, line);
         }

@@ -24,11 +24,12 @@ pub(super) const SHARE_TRUST_ROWS: [&str; 5] = [
     "share_accepted:%",
 ];
 
-/// ` AND key NOT LIKE '…'` for each of [`SHARE_TRUST_ROWS`]: appended to a `sync_state` statement that
+/// ` AND key NOT LIKE '…'` for each of [`SHARE_TRUST_ROWS`] and [`share_keys::SHARE_KEY_NOTES`]: appended to a `sync_state` statement that
 /// leaves them alone (the sign-out's purge, and the count of account rows they are not part of).
 pub(super) fn keep_share_trust_rows_sql() -> String {
     SHARE_TRUST_ROWS
         .iter()
+        .chain(&share_keys::SHARE_KEY_NOTES)
         .map(|pattern| format!(" AND key NOT LIKE '{pattern}'"))
         .collect()
 }

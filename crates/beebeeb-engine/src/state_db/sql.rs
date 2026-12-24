@@ -952,7 +952,8 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// custody memory (`shared_folder_custody_seen:%`, task 2279 N1). That memory is device-wide and survives every
 /// local-state wipe, so counting it would keep `has_account_data` true after a completed sign-out — permanently,
 /// because the set only grows — and the next engine start would want a reset or refuse on Windows. B05e's share
-/// rows (`share_marks::SHARE_TRUST_ROWS`) survive a sign-out for the same reason and are not counted either, nor
+/// rows (`share_marks::SHARE_TRUST_ROWS`) and the notes of owed keys (`share_keys::SHARE_KEY_NOTES`) survive a sign-out
+/// for the same reason and are not counted either, nor
 /// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
 /// in neither list (`kept_marks`).
 pub(super) fn account_rows(conn: &Connection) -> Result<i64> {

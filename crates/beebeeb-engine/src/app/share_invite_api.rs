@@ -47,6 +47,8 @@
 //! Must not: log or return a key, a sealed or wrapped key, an email, a name, an id or a server's words. A
 //! `ShareFlowError`, an `HttpRequest` or a `FolderSend` is never formatted: they can carry server text and key blobs.
 
+use std::collections::HashSet;
+
 use beebeeb_core::auth_flow::{HttpRequest, HttpResponse};
 use beebeeb_core::item_id::{ItemClass, item_class};
 use beebeeb_core::kdf::{FileKey, MasterKey};
@@ -59,6 +61,7 @@ use zeroize::Zeroizing;
 
 use super::bindings::share_folder_link::get;
 use super::owned_state::{LocalStateRefused, OwnedState};
+use super::shares_api::{ShareRefused, folder_key_ids};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::state_db::{FileStatus, MarkKind, Namespace, StateDb, normalized_email};
@@ -251,8 +254,7 @@ impl<C: CredentialStores> Engine<C> {
             let shared_before = links
                 .as_ref()
                 .is_none_or(|links| crate::app::shares_api::shared_with_somebody(&sent, links, item, &run.key));
-            let leave_out = shared_before.then_some(item);
-            // What this first share hands out: noted here, and with no change in the queue any more.
+            // What is noted here, and with no change in the queue any more: forgotten when this first share hands it out.
             let noted = if shared_before {
                 Vec::new()
             } else {
@@ -272,9 +274,12 @@ impl<C: CredentialStores> Engine<C> {
             let started = FolderShare::invite(input, &master);
             drop(master);
             let (flow, first) = started.map_err(flow_refusal)?;
-            let (outcome, approval_sent) = self.drive_folder(&run, &state, revision, flow, first, leave_out)?;
+            let mut handed_out = HashSet::new();
+            let shared_root = shared_before.then_some(item);
+            let (outcome, approval_sent) =
+                self.drive_folder(&run, &state, revision, flow, first, shared_root, &mut handed_out)?;
             if !noted.is_empty() {
-                let ids = noted.iter().map(|owed| owed.item.as_str());
+                let ids = noted.iter().map(|owed| owed.item.as_str()).filter(|id| handed_out.contains(*id));
                 let forgotten = state.with(|db| db.forget_owed_share_keys(item, ids));
                 if !matches!(forgotten, Ok(Ok(()))) {
                     tracing::warn!("share invite: the noted keys could not be forgotten");
@@ -412,6 +417,8 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// `shared_root`: the folder, when it is shared already. `handed_out` takes the items whose keys were sent.
+    #[allow(clippy::too_many_arguments)]
     fn drive_folder(
         &self,
         run: &Run<'_>,
@@ -419,7 +426,8 @@ impl<C: CredentialStores> Engine<C> {
         revision: u64,
         mut flow: FolderShare,
         first: FolderStep,
-        leave_out: Option<&str>,
+        shared_root: Option<&str>,
+        handed_out: &mut HashSet<String>,
     ) -> Result<(InviteOutcome, bool), InviteRefused> {
         let mut step = first;
         // The status of the last answer: only a 4xx proves the approval was refused (see `approval_may_have_landed`).
@@ -444,15 +452,17 @@ impl<C: CredentialStores> Engine<C> {
                     .map_err(state_refusal)?
                     .map_err(|_| InviteRefused::Failed)?;
             }
-            // A folder that is shared already leaves out the items answered "Not now" (or left out), read at this
-            // moment: nothing that was answered that way goes to the new person or to those already there.
-            if let Some(root) = leave_out {
-                let owed = state
-                    .with(|db| db.owed_share_key_ids(root))
-                    .map_err(state_refusal)?
-                    .map_err(|_| InviteRefused::Failed)?;
-                crate::app::shares_api::leave_out_owed(&mut request, &owed);
+            // A folder that is shared already hands out only what its members can open already: nothing that was
+            // answered "Not now", or not asked about yet, goes to the new person or to those already there.
+            if let Some(root) = shared_root {
+                self.keep_what_is_stored(run.session, state, revision, root, &mut request)
+                    .map_err(|refused| match refused {
+                        ShareRefused::NotSignedIn | ShareRefused::SessionEnded => InviteRefused::SessionEnded,
+                        ShareRefused::Offline => InviteRefused::Offline,
+                        ShareRefused::Changed | ShareRefused::Refused => InviteRefused::Failed,
+                    })?;
             }
+            handed_out.extend(folder_key_ids(&request));
             let resp = match self.invite_send(run, request) {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(Unanswered)) => {

@@ -204,6 +204,7 @@ impl EngineBridge {
     ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), None);
+        self.owe_members_a_moved_item(moved, &file_id);
         let outcome = self
             .enqueue_finder_operation(
                 kind,
@@ -219,7 +220,6 @@ impl EngineBridge {
                 crate::state_db::QueuedRow::Unchanged,
             )
             .map_err(land_error_to_anyhow)?;
-        self.owe_members_a_moved_item(moved, &file_id);
         Ok(outcome)
     }
 
@@ -243,7 +243,7 @@ impl EngineBridge {
         Some((to, from))
     }
 
-    /// The move is queued: the keys of the item, and of all in it, are owed to those members.
+    /// The move is about to be queued: the keys of the item, and of all in it, are owed to those members.
     fn owe_members_a_moved_item(
         &self,
         moved: Option<(crate::owner_keys::publish::ForMembers, Option<String>)>,
@@ -380,6 +380,7 @@ impl EngineBridge {
         // S0.4: a safe save's rename, new file and delete arrive within this; until then the
         // rename is not sent, and a file at the vacated path waits.
         op.next_retry_at = now_secs() + RENAME_SETTLE_SECS;
+        self.owe_members_a_moved_item(moved, &file_id);
         // L15/A14b: a rename or move of an existing item never claims the
         // owner-only copy (it may be foreign or already wrapped).
         match self
@@ -388,7 +389,6 @@ impl EngineBridge {
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
             crate::state_db::FinderEnqueue::Queued => {
-                self.owe_members_a_moved_item(moved, &file_id);
                 Ok(FinderWriteOutcome::Queued {
                     op_id: op.op_id,
                     file_id: Some(file_id),
@@ -463,13 +463,13 @@ impl EngineBridge {
             None,
             item_contract.and_then(|contract| contract.current_object_version_id),
         )?;
+        self.owe_members_a_moved_item(moved, &file_id);
         match self
             .db
             .enqueue_app_rename(&op, &file_id, old_path, new_path, target.parent_id.as_deref())?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
             crate::state_db::FinderEnqueue::Queued => {
-                self.owe_members_a_moved_item(moved, &file_id);
                 Ok(FinderWriteOutcome::Queued {
                     op_id: op.op_id,
                     file_id: Some(file_id),
@@ -773,6 +773,7 @@ impl EngineBridge {
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&target.filename);
+        self.owe_members_a_moved_item(moved, &file_id);
         self.seam("accept:before_tx");
         let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
@@ -824,7 +825,6 @@ impl EngineBridge {
             }
         };
         prepared.staged.retain();
-        self.owe_members_a_moved_item(moved, &file_id);
         // L15/A14b: a version of an existing item never claims the owner-only
         // copy — the item may be foreign or already wrapped. A move into a
         // shared folder does, for an item of the person's own.

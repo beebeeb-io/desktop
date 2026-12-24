@@ -1,6 +1,7 @@
 //! The items whose key still has to be stored for the members of a shared folder (`owner_keys/publish.rs`), and the
 //! ones the person answered "Not now" to: `sync_state` rows per (shared folder, item), ids only, never a key. A
-//! sign-out and an account switch clear them with the other rows of that table.
+//! sign-out and an account switch keep them, as they keep the custody ids: without them a later invitation would hand
+//! out what was answered "Not now". Another account is never asked about them, since the folders are not its own.
 
 use super::*;
 
@@ -9,6 +10,8 @@ const OWED: &str = "shared_key_owed:";
 const OWED_END: &str = "shared_key_owed;";
 /// One row per item the person answered "Not now" to (or left out): the folder's question does not name it again.
 const NOT_NOW: &str = "shared_key_not_now:";
+/// The notes as `LIKE` patterns: kept with the share rows (`share_marks::keep_share_trust_rows_sql`).
+pub(super) const SHARE_KEY_NOTES: [&str; 2] = ["shared_key_owed:%", "shared_key_not_now:%"];
 /// At most this many items of one shared folder are read or added at once.
 const MOST_AT_ONCE: i64 = 100_000;
 
@@ -69,6 +72,30 @@ impl StateDb {
              ON CONFLICT(key) DO UPDATE SET value = substr(sync_state.value, 1, 2) || ?3 WHERE ?4",
         )?
         .execute(params![owed_key(root, item), if made_here { "c:" } else { "m:" }, now, answered])?;
+        tx.commit()
+    }
+
+    /// Notes `items` as owed to the members of `root`, in one transaction: a later invitation or link left them out,
+    /// because the folder does not hold their keys. One that is noted already stays as it is, its answer too.
+    pub fn owe_left_out_share_keys<'a>(
+        &self,
+        root: &str,
+        items: impl IntoIterator<Item = &'a str>,
+        revision: u64,
+    ) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        if self.1.load(std::sync::atomic::Ordering::Acquire) != revision {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING")?;
+            let value = format!("m:{}", chrono::Utc::now().timestamp());
+            for item in items {
+                stmt.execute(params![owed_key(root, item), value])?;
+            }
+        }
         tx.commit()
     }
 

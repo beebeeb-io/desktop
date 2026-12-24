@@ -397,6 +397,12 @@ impl EngineBridge {
                     )
                     .into());
                 }
+                // An item that gets another id here is owed to the members of its shared folders under that one.
+                if is_create && shared.is_none() && proposed_id != local_file_id.as_str() {
+                    let place = self.db.get_file(local_file_id.as_str())?.map(|row| row.path);
+                    let members = self.for_members(op.parent_id.as_deref(), place.as_deref());
+                    self.owe_member_keys(&members, &proposed_id, crate::owner_keys::publish::Added::Made);
+                }
                 let session = UploadResume {
                     op_id: op.op_id.clone(),
                     payload_path: payload_path_str.clone(),
