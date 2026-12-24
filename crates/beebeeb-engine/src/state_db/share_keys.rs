@@ -68,23 +68,25 @@ impl StateDb {
              DELETE FROM sync_state WHERE key IN (SELECT ?1 || file_id FROM sub)",
         )?
         .execute(params![not_now_prefix(root), folder])?;
-        let insert = tx.prepare_cached(
-            "WITH RECURSIVE sub(file_id) AS (
-                 SELECT file_id FROM files WHERE parent_id = ?4
-                 UNION
-                 SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
-             )
-             INSERT INTO sync_state (key, value)
-             SELECT ?3 || file_id, 'm:' FROM sub WHERE length(file_id) = 36 LIMIT ?5
-             ON CONFLICT(key) DO NOTHING",
-        )?;
-        let count = insert.execute(params![
-            not_now_prefix(root),
-            folder,
-            owed_key(root, ""),
-            folder,
-            MOST_AT_ONCE
-        ])?;
+        let count = {
+            let mut insert = tx.prepare_cached(
+                "WITH RECURSIVE sub(file_id) AS (
+                     SELECT file_id FROM files WHERE parent_id = ?4
+                     UNION
+                     SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
+                 )
+                 INSERT INTO sync_state (key, value)
+                 SELECT ?3 || file_id, 'm:' FROM sub WHERE length(file_id) = 36 LIMIT ?5
+                 ON CONFLICT(key) DO NOTHING",
+            )?;
+            insert.execute(params![
+                not_now_prefix(root),
+                folder,
+                owed_key(root, ""),
+                folder,
+                MOST_AT_ONCE
+            ])?
+        };
         tx.commit()?;
         Ok(count)
     }

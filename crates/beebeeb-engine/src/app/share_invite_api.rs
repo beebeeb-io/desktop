@@ -249,7 +249,7 @@ impl<C: CredentialStores> Engine<C> {
                 _ => None,
             };
             let leave_out = match &links {
-                Some(links) if !crate::app::shares_api::shared_with_somebody(&sent, links, item, &*run.key) => {
+                Some(links) if !crate::app::shares_api::shared_with_somebody(&sent, links, item, &run.key) => {
                     Some(item)
                 }
                 _ => None,
