@@ -36,7 +36,7 @@ use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 
 use crate::engine_bridge::{KnownFolderName, known_shared_folder_name};
-use crate::state_db::FileStatus;
+use crate::state_db::{FileStatus, StateDb};
 use crate::{auth_transport, owner_keys};
 
 const INCOMING: &str = "/api/v1/shares/invites/incoming";
@@ -44,6 +44,10 @@ const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
 /// Most keys one publish call carries (the server's `MAX_FOLDER_KEYS_PER_CALL`).
 const KEYS_PER_CALL: usize = 1_000;
+/// Most publish calls one [`Engine::share_these`] makes in all, the halvings after a 400 included.
+const MAX_KEY_CALLS: usize = 40;
+/// Most steps the walk from an item up to its shared folder takes.
+const WAY_UP_STEPS: usize = 256;
 const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
 const SHARED_FOLDERS: &str = "/api/v1/shared-folders";
 
@@ -491,11 +495,6 @@ impl<C: CredentialStores> Engine<C> {
         if !self.acct.session_unchanged_since(session) || !self.session_is_still(session, &key) {
             return Err(ShareRefused::NotSignedIn);
         }
-        let (people, name) = folder_people(&sent, root_id, &master.to_bytes());
-        let by_link = folder_has_link(&mine, &links, root_id);
-        if people != shown.people || name != shown.folder_name || by_link != shown.by_link {
-            return Err(ShareRefused::Changed);
-        }
         // Every id is one the question listed as sharable, and its key is provable here now.
         let mut wanted = Vec::new();
         for id in item_ids {
@@ -507,9 +506,56 @@ impl<C: CredentialStores> Engine<C> {
             }
             wanted.push((id.clone(), item.is_folder));
         }
+        // A folder left out of the question takes everything in it along.
+        for folder in &shown.items {
+            if !folder.is_folder || folder.can_share.is_err() || item_ids.iter().any(|id| id == &folder.id) {
+                continue;
+            }
+            let below = format!("{}/", folder.rel_path);
+            if wanted.iter().any(|(id, _)| {
+                shown
+                    .items
+                    .iter()
+                    .any(|item| &item.id == id && item.rel_path.starts_with(&below))
+            }) {
+                return Err(ShareRefused::Changed);
+            }
+        }
         let state = self.local_state_for_changes().map_err(share_refusal)?;
         let prepared = state
             .with(|db| -> Result<SealedKeys, ShareRefused> {
+                // The question is asked again of the local state and the server's lists: the people, what they may
+                // do, the link, the folder's name and every item's place and kind.
+                let Some(fresh) = only_yours_for(db, &sent, &mine, &links, &master, root_id)
+                    .map_err(|_| ShareRefused::Refused)?
+                else {
+                    return Err(ShareRefused::Changed);
+                };
+                let same_people = fresh.people.len() == shown.people.len()
+                    && shown.people.iter().all(|shown_person| {
+                        fresh
+                            .people
+                            .iter()
+                            .any(|p| p.name_or_email == shown_person.name_or_email && p.may == shown_person.may)
+                    });
+                if !same_people || fresh.by_link != shown.by_link || fresh.folder_name != shown.folder_name {
+                    return Err(ShareRefused::Changed);
+                }
+                for (id, _) in &wanted {
+                    let Some(shown_item) = shown.items.iter().find(|item| &item.id == id) else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    let Some(fresh_item) = fresh.items.iter().find(|item| &item.id == id) else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    if fresh_item.name != shown_item.name
+                        || fresh_item.rel_path != shown_item.rel_path
+                        || fresh_item.is_folder != shown_item.is_folder
+                        || fresh_item.can_share.is_err()
+                    {
+                        return Err(ShareRefused::Changed);
+                    }
+                }
                 let folder_key = owner_keys::normalize_wrap(&custody["owner_wrapped_folder_key"])
                     .ok()
                     .flatten()
@@ -542,15 +588,23 @@ impl<C: CredentialStores> Engine<C> {
                 Ok((sealed, pending))
             })
             .map_err(share_refusal)?;
-        let (mut sealed, mut pending) = prepared?;
+        let (sealed, mut pending) = prepared?;
         let mut shared = Vec::new();
         let mut incomplete = false;
-        while !sealed.is_empty() {
-            if !self.session_is_still(session, &key) {
+        // Batches on a stack, the first to send on top: a 400 with several items gives two halves to try again.
+        let mut stack: Vec<Vec<(String, String, String)>> = sealed
+            .chunks(KEYS_PER_CALL)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        stack.reverse();
+        let mut calls = 0usize;
+        while let Some(batch) = stack.pop() {
+            // At most this many calls in all; what is left stays in `pending` and is marked incomplete.
+            if calls >= MAX_KEY_CALLS || !self.session_is_still(session, &key) {
                 incomplete = true;
                 break;
             }
-            let batch: Vec<_> = sealed.drain(..sealed.len().min(KEYS_PER_CALL)).collect();
+            calls += 1;
             let body = json!({
                 "keys": batch.iter().map(|(id, wrap, _)| json!({ "file_id": id, "encrypted_file_key": wrap })).collect::<Vec<_>>(),
                 "format": "l7",
@@ -581,6 +635,16 @@ impl<C: CredentialStores> Engine<C> {
                         shared.push(id.clone());
                         pending.retain(|p| p != id);
                     }
+                }
+                Ok(resp) if resp.status == 400 && batch.len() > 1 => {
+                    // One item the server does not have at this place: try each half on its own.
+                    let mut batch = batch;
+                    let second = batch.split_off(batch.len() / 2);
+                    stack.push(second);
+                    stack.push(batch);
+                }
+                Ok(resp) if resp.status == 400 => {
+                    // A single item the server refuses: it stays owed (`pending`), the others go on.
                 }
                 Ok(resp) if resp.status == 401 => return Err(ShareRefused::SessionEnded),
                 Ok(_) => {
@@ -669,10 +733,46 @@ fn folder_has_link(mine: &Value, links: &Value, root: &str) -> bool {
     })
 }
 
+/// Where an item stands with the shared folder `root`: inside it, waiting on a folder that is still moving there, or
+/// elsewhere (outside it, gone, or in the Trash).
+enum WayUp {
+    Inside,
+    Waits,
+    Elsewhere,
+}
+
+/// Walks from `parent` up to `root` by the rows' parents, at most [`WAY_UP_STEPS`] steps. A folder on the way waits
+/// when it still uploads or has a change in the queue; the root's own changes do not count.
+fn way_up(db: &StateDb, parent: Option<String>, root: &str) -> rusqlite::Result<WayUp> {
+    let mut id = parent;
+    let mut waited = false;
+    for _ in 0..WAY_UP_STEPS {
+        let Some(current) = id else {
+            return Ok(WayUp::Elsewhere);
+        };
+        if current == root {
+            return Ok(if waited { WayUp::Waits } else { WayUp::Inside });
+        }
+        let Some(row) = db.get_file(&current)? else {
+            return Ok(WayUp::Elsewhere);
+        };
+        if row.status == FileStatus::Trashing {
+            return Ok(WayUp::Elsewhere);
+        }
+        if row.is_dir()
+            && (row.status == FileStatus::Uploading || db.has_queued_change(&current)?)
+        {
+            waited = true;
+        }
+        id = row.parent_id;
+    }
+    Ok(WayUp::Elsewhere)
+}
+
 /// One folder's question, from the local state and the server's lists; `None` when it is not a shared folder of the
 /// account's own (no people and no link) or its row is gone.
 fn only_yours_for(
-    db: &crate::state_db::StateDb,
+    db: &StateDb,
     sent: &Value,
     mine: &Value,
     links: &Value,
@@ -684,16 +784,15 @@ fn only_yours_for(
     if people.is_empty() && !by_link {
         return Ok(None);
     }
-    let root_row = db.get_file(root)?;
-    let root_path = root_row
-        .as_ref()
-        .map(|row| row.path.trim_matches('/').to_string())
-        .unwrap_or_default();
+    let Some(root_row) = db.get_file(root)?.filter(|r| r.status != FileStatus::Trashing) else {
+        return Ok(None);
+    };
+    let root_path = root_row.path.trim_matches('/').to_string();
+    if root_path.is_empty() {
+        return Ok(None);
+    }
     if folder_name == SHARED_ITEM
-        && let Some(name) = root_row
-            .as_ref()
-            .and_then(|row| row.path.trim_matches('/').rsplit('/').next())
-            .filter(|name| !name.is_empty())
+        && let Some(name) = root_path.rsplit('/').next().filter(|name| !name.is_empty())
     {
         folder_name = name.to_string();
     }
@@ -706,13 +805,12 @@ fn only_yours_for(
             continue;
         }
         let path = entry.path.trim_matches('/').to_string();
-        let inside = if root_path.is_empty() {
-            path.clone()
-        } else {
-            match path.strip_prefix(&root_path).and_then(|rest| rest.strip_prefix('/')) {
-                Some(rest) => rest.to_string(),
-                None => continue,
-            }
+        let Some(inside) = path
+            .strip_prefix(&root_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(str::to_string)
+        else {
+            continue;
         };
         let name = path.rsplit('/').next().unwrap_or("").to_string();
         if name.is_empty() {
@@ -732,16 +830,24 @@ fn only_yours_for(
             Err(WhyNot::AddedBySomebodyElse(
                 owner_keys::ADDED_BY_SOMEONE_ELSE.to_string(),
             ))
-        } else if entry.status == FileStatus::Uploading || db.has_queued_change(&owed.item)? {
-            Err(WhyNot::Uploading)
-        } else if owner_keys::publish::provable_key(db, master, &owed.item, kind, owed.made_here)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            Err(WhyNot::NameUnreadable)
         } else {
-            Ok(())
+            match way_up(db, entry.parent_id.clone(), root)? {
+                WayUp::Elsewhere => continue,
+                WayUp::Waits => Err(WhyNot::Uploading),
+                WayUp::Inside => {
+                    if entry.status == FileStatus::Uploading || db.has_queued_change(&owed.item)? {
+                        Err(WhyNot::Uploading)
+                    } else if owner_keys::publish::provable_key(db, master, &owed.item, kind, owed.made_here)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        Err(WhyNot::NameUnreadable)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
         };
         items.push(OnlyYoursItem {
             id: owed.item,
