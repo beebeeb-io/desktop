@@ -1099,31 +1099,36 @@ pub fn layers(s: &State, t: &Theme) -> Vec<El> {
 }
 
 /// One tickable row of the question: a checkbox with the item's name and its second line.
-fn only_row(i: usize, item: &OnlyYoursItem, sub: &str, checked: bool, t: &Theme) -> El {
+fn only_row(i: usize, item: &OnlyYoursItem, sub: &str, checked: bool, depth: usize, left_out: bool, t: &Theme) -> El {
     let id = item.id.clone();
     let mark = if checked { "\u{2611}" } else { "\u{2610}" };
-    let enabled = item.can_share.is_ok();
+    let shareable = item.can_share.is_ok();
+    let enabled = shareable && !left_out;
     let mut cell = col()
         .key(format!("only-{i}-text"))
         .w_full()
         .gap(space::S2)
-        .child(ui_kit::label(format!("only-{i}-title"), format!("{mark}  {}", item.name), type_::ITEM_TITLE, if enabled { t.text } else { t.text_tertiary }).truncate());
+        .child(ui_kit::label(format!("only-{i}-title"), format!("{mark}  {}", item.name), type_::ITEM_TITLE, if shareable { t.text } else { t.text_tertiary }).truncate());
     if !sub.is_empty() {
         cell = cell.child(ui_kit::label(format!("only-{i}-sub"), sub, type_::CAPTION, t.text_tertiary).wrap());
     }
-    let row = row()
+    let mut row = row()
         .key(format!("only-{i}"))
         .role("checkbox")
-        .label(format!("{}, {}", item.name, if enabled { if checked { "checked" } else { "not checked" } } else { "can't be shared" }))
+        .label(format!("{}, {}", item.name, if shareable { if checked { "checked" } else { "not checked" } } else { "can't be shared" }))
         .center_y()
         .w_full()
-        .px(space::S12)
+        .pl(space::S12 + depth as f32 * space::S24)
+        .pr(space::S12)
         .py(space::S8)
         .radius(crate::theme::tokens::radius::CONTROL)
         .hover(t.hover)
         .press(t.press)
         .focusable(enabled)
         .child(cell);
+    if left_out {
+        row = row.opacity(crate::ui::file_row::DIMMED);
+    }
     if enabled {
         row.on_press(move |s: &mut State| {
             if let Some(a) = s.frames.shared.fields.only_yours.current_mut() {
@@ -1217,7 +1222,15 @@ fn only_yours_card(s: &State, t: &Theme) -> El {
             }
             for (i, item) in a.shown.items.iter().enumerate() {
                 let sub = only_yours::item_sub(a, item);
-                rows.push(only_row(i, item, &sub, a.chosen.contains(&item.id), t));
+                rows.push(only_row(
+                    i,
+                    item,
+                    &sub,
+                    a.chosen.contains(&item.id),
+                    a.folders_above(item),
+                    a.left_out_above(item),
+                    t,
+                ));
             }
             body.push(kit::list(
                 5,

@@ -58,9 +58,15 @@ pub struct Ask {
     pub already: Option<(usize, usize)>,
 }
 
+/// Whether `item` lies inside `folder` in the shared folder's tree.
+fn inside(folder: &OnlyYoursItem, item: &OnlyYoursItem) -> bool {
+    folder.is_folder && item.rel_path.starts_with(&format!("{}/", folder.rel_path))
+}
+
 impl Ask {
-    /// The question about every shareable item ticked.
-    pub fn all_ticked(shown: OnlyYours) -> Self {
+    /// The question about every shareable item ticked, in path order.
+    pub fn all_ticked(mut shown: OnlyYours) -> Self {
+        shown.items.sort_by(|a, b| a.rel_path.split('/').cmp(b.rel_path.split('/')));
         let chosen = shown.items.iter().filter(|i| i.can_share.is_ok()).map(|i| i.id.clone()).collect();
         Ask {
             shown,
@@ -76,11 +82,22 @@ impl Ask {
     pub fn unable(&self) -> Vec<&OnlyYoursItem> {
         self.shown.items.iter().filter(|i| i.can_share.is_err()).collect()
     }
+    /// How many listed folders stand above `item` in the list.
+    pub fn folders_above(&self, item: &OnlyYoursItem) -> usize {
+        self.shown.items.iter().filter(|f| inside(f, item)).count()
+    }
+    /// Whether a listed, sharable folder above `item` is left out of `chosen`.
+    pub fn left_out_above(&self, item: &OnlyYoursItem) -> bool {
+        self.shown
+            .items
+            .iter()
+            .any(|f| inside(f, item) && f.can_share.is_ok() && !self.chosen.contains(&f.id))
+    }
     pub fn chosen_items(&self) -> Vec<&OnlyYoursItem> {
         self.shown
             .items
             .iter()
-            .filter(|i| i.can_share.is_ok() && self.chosen.contains(&i.id))
+            .filter(|i| i.can_share.is_ok() && self.chosen.contains(&i.id) && !self.left_out_above(i))
             .collect()
     }
     pub fn chosen_ids(&self) -> Vec<String> {
@@ -108,9 +125,38 @@ impl Ask {
         self.chosen_count() == 0
     }
     pub fn toggle(&mut self, id: &str) {
-        if self.shown.items.iter().any(|i| i.id == id && i.can_share.is_ok()) && !self.chosen.remove(id) {
-            self.chosen.insert(id.to_string());
+        let Some(item) = self.shown.items.iter().find(|i| i.id == id && i.can_share.is_ok()).cloned() else {
+            return;
+        };
+        if self.chosen.remove(id) {
+            if item.is_folder {
+                let inside_ids: Vec<String> = self
+                    .shown
+                    .items
+                    .iter()
+                    .filter(|i| inside(&item, i))
+                    .map(|i| i.id.clone())
+                    .collect();
+                for gone in inside_ids {
+                    self.chosen.remove(&gone);
+                }
+            }
+            return;
         }
+        if self.left_out_above(&item) {
+            return;
+        }
+        if item.is_folder {
+            let inside_ids: Vec<String> = self
+                .shown
+                .items
+                .iter()
+                .filter(|i| inside(&item, i) && i.can_share.is_ok())
+                .map(|i| i.id.clone())
+                .collect();
+            self.chosen.extend(inside_ids);
+        }
+        self.chosen.insert(id.to_string());
     }
     pub fn toggle_all(&mut self) {
         if self.all_chosen() {
