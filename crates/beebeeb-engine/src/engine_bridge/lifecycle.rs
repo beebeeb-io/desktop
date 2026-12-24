@@ -484,6 +484,10 @@ impl EngineBridge {
             },
         };
         let _keys_of_pass = self.keep_share_keys();
+        // Windows does this after its pull, with the rest of its repair.
+        if cfg!(any(target_os = "macos", test)) && !matches!(scope, StepScope::File(_)) {
+            self.send_on_in_restored_folders(now);
+        }
         // 0.9.4: since when this step lets changes that were never sent past a brake that is on.
         let mut asking_since: Option<std::time::Instant> = None;
         let clock = StepClock::new(now);
@@ -981,7 +985,7 @@ impl EngineBridge {
                 outcome.retried_op_ids.push(op.op_id);
             }
             // 0.9.3: its folder is in the Trash, so it was not sent: no attempt is of use until that changes. It
-            // stops as given up; `repair_ops_under_trashed` makes it due again.
+            // stops as given up; `repair_ops_under_trashed` makes it due again, on a Mac `send_on_in_restored_folders`.
             Err(error) if engine_cause::<FolderInTrash>(&error).is_some() => {
                 if !self.db.record_attempt_claimed(
                     &op.op_id,
@@ -1491,7 +1495,7 @@ impl EngineBridge {
         if claimed.origin == crate::state_db::OpOrigin::Backup {
             return self.upload_backup(claimed, post_complete_errors).await;
         }
-        if claimed.write.is_none() && self.stops_under_trashed(op)? {
+        if self.stops_under_trashed(claimed)? {
             return Err(anyhow::Error::new(FolderInTrash).into());
         }
         match op.kind {
