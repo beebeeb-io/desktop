@@ -43,7 +43,7 @@ use beebeeb_engine::app::{CredentialStores, Engine};
 use super::{Answer, EngineSignInSource, WAITS, Wait, lock, log};
 use crate::frames::signin::source::{DeviceRequest, DeviceStatus, SignInEvent, SignInProblem};
 
-/// This PC's name on the screen when the machine has none (the first frame then carries no name either).
+/// This device's name on the screen when the machine has none (the first frame then carries no name either).
 const THIS_COMPUTER: &str = "This computer";
 
 /// The request that runs, if any: shared with its thread, which clears it when it ends (only while it is its own).
@@ -160,9 +160,10 @@ fn run_request<C: CredentialStores>(
     engine.wake_host();
 }
 
-/// This PC's name as the other device sees it: the name the engine's first frame sends.
-fn asking_as() -> String {
-    device_request_name().unwrap_or_else(|| THIS_COMPUTER.to_string())
+/// This device's name as the other device sees it: the name the engine's first frame sends. Creating an account
+/// suggests the same one.
+pub(super) fn asking_as() -> String {
+    device_request_name(crate::shell::identity::engine_identity()).unwrap_or_else(|| THIS_COMPUTER.to_string())
 }
 
 /// An engine event as the screen reads it. The code comes with the QR code of the address (never of the code).
