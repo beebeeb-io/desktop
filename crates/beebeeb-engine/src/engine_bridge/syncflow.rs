@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// How many times one pass of `process_due_operations` may list its due work. Spec D7 (tasks 1888, 2226): on Windows
-/// and Linux a change in a folder made here is not due until that folder's create landed, so a pass that lands a
-/// folder create lists again for what the landing made due; a new tree up to this many levels deep goes up in one
-/// pass. macOS has no gate and lists once, as before.
-#[cfg(target_os = "macos")]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
-
-#[cfg(not(target_os = "macos"))]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
-
-/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
-/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
-pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
-
 pub fn sync_folder_content(
     db: &StateDb,
     file_id: &str,
@@ -1091,7 +1077,8 @@ async fn sync_tick_pull(
         });
     }
 
-    apply_ops_in_order(bridge, sync_root, cursor, &ops.ops, now_secs, &mut conflicts, &mut applied_item_ids).await?;
+    applied_item_ids
+        .extend(apply_ops_page(bridge, sync_root, &ops.ops, cursor, now_secs, false, &mut conflicts).await?);
     Ok(SyncTickOutcome {
         conflicts,
         applied_item_ids: dedupe(applied_item_ids),
@@ -1101,24 +1088,34 @@ async fn sync_tick_pull(
     })
 }
 
-/// Applies `ops`, which follow `cursor`, and stores the cursor they bring it to, which is returned: that of the last one,
-/// or the one before an op that failed and waits for its retry.
-async fn apply_ops_in_order(
+/// Apply a page of the change log in order, advancing the cursor to the last op that
+/// landed. Task 2272: an op that fails to apply holds the cursor just before
+/// it (the ops after it wait too, so order is kept) and is tried again after a
+/// back-off; one that keeps failing is parked with words and a re-snapshot
+/// brings its item level. It is never stepped over silently.
+///
+/// `beside` (the pull beside a queue step, `beside_pull.rs`): an op whose item still has something to send is left
+/// out, with every later op of that item; the cursor stays before the first of them, and what is applied past it is
+/// remembered, so no pull applies it a second time. Only the ids whose item changed are returned then.
+pub(super) async fn apply_ops_page(
     bridge: &EngineBridge,
     sync_root: &Path,
-    cursor: i64,
     ops: &[crate::api_client::SyncOp],
+    cursor: i64,
     now_secs: i64,
+    beside: bool,
     conflicts: &mut Vec<ConflictDetected>,
-    applied_item_ids: &mut Vec<String>,
-) -> Result<i64, EngineError> {
-    // Apply the delta ops in order, advancing the cursor to the last op that
-    // landed. Task 2272: an op that fails to apply holds the cursor just before
-    // it (the ops after it wait too, so order is kept) and is tried again after a
-    // back-off; one that keeps failing is parked with words and a re-snapshot
-    // brings its item level. It is never stepped over silently.
+) -> anyhow::Result<Vec<String>> {
+    let mut applied_item_ids: Vec<String> = Vec::new();
+    let mut left_out: HashSet<String> = HashSet::new();
     let mut max_seq = cursor;
     for original in ops {
+        if bridge.applied_ahead.holds(original.seq_id) {
+            if left_out.is_empty() {
+                max_seq = max_seq.max(original.seq_id);
+            }
+            continue;
+        }
         if let Some(retry_at) = op_retry_pending(sync_root, original.seq_id, now_secs) {
             tracing::info!(
                 seq_id = original.seq_id,
@@ -1127,17 +1124,37 @@ async fn apply_ops_in_order(
             );
             break;
         }
+        let item = original.payload["id"].as_str().unwrap_or_default().to_string();
+        if beside && (left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+            left_out.insert(item);
+            continue;
+        }
         let prepared = prepare_owned_sync_op(bridge, original).await?;
         bridge.owner_key_scope().check()?;
+        // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
+        if beside && bridge.waits_for_the_queue(original)? {
+            left_out.insert(item);
+            continue;
+        }
+        let done = |max_seq: &mut i64| {
+            if left_out.is_empty() {
+                *max_seq = (*max_seq).max(original.seq_id);
+            } else {
+                bridge.applied_ahead.add(original.seq_id);
+            }
+        };
         let Some(op) = prepared else {
-            max_seq = max_seq.max(original.seq_id);
+            done(&mut max_seq);
             continue;
         };
+        let before = if beside { bridge.item_as_listed(&item)? } else { None };
         match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
                 // A failed op applied nothing, so only a landed one contributes ids.
-                applied_item_ids.extend(applied);
-                max_seq = max_seq.max(original.seq_id);
+                if !beside || bridge.item_as_listed(&item)? != before {
+                    applied_item_ids.extend(applied);
+                }
+                done(&mut max_seq);
             }
             Err(e) => match note_op_apply_failure(sync_root, &op, &e, now_secs) {
                 OpFailure::Retry { attempts, retry_at } => {
@@ -1163,16 +1180,17 @@ async fn apply_ops_in_order(
                     // The snapshot is authoritative: it carries the item's state, so the
                     // change the op described still reaches this PC.
                     bridge.db().request_resnapshot()?;
-                    max_seq = max_seq.max(original.seq_id);
+                    done(&mut max_seq);
                 }
             },
         }
     }
     if max_seq > cursor {
         bridge.db().set_sync_cursor(max_seq)?;
+        bridge.applied_ahead.forget_through(max_seq);
         forget_op_failures_through(sync_root, max_seq);
     }
-    Ok(max_seq)
+    Ok(applied_item_ids)
 }
 
 /// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
@@ -1200,7 +1218,12 @@ async fn apply_ops_before_list(
         let Some(last) = ops.last().map(|op| op.seq_id) else {
             break;
         };
-        cursor = apply_ops_in_order(bridge, sync_root, cursor, &ops, now_secs, conflicts, &mut applied).await?;
+        applied.extend(
+            apply_ops_page(bridge, sync_root, &ops, cursor, now_secs, false, conflicts)
+                .await
+                .map_err(EngineError::from)?,
+        );
+        cursor = bridge.db().get_sync_cursor()?.unwrap_or(cursor);
         if cursor < last {
             return Err(anyhow::anyhow!("a change from before the list waits for its retry").into());
         }
@@ -1742,6 +1765,7 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    bridge.applied_ahead.forget_all();
     bridge.set_not_placed(under_unplaced);
     #[cfg(target_os = "windows")]
     if bridge.db().trash_list_owed()? {

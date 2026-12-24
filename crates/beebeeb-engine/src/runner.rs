@@ -695,13 +695,23 @@ async fn run(
     // tick, not after it: the sync changes only, the backup's uploads stay the tick's.
     let loop_state = Arc::new(LoopState::default());
     loop_state.set_reconciled(cfg!(target_os = "macos"));
+    // The other devices' changes keep coming in while a queue step sends, however long that takes.
+    let beside = BesidePull {
+        bridge: bridge.clone(),
+        sync_root: sync_root.clone(),
+        state: Arc::clone(&loop_state),
+        paused: Arc::clone(&sync_paused),
+        tracker: tracker.clone(),
+        #[cfg(target_os = "windows")]
+        kept: kept_refetch.clone(),
+    };
     let mid_tick_sender = tokio::spawn(send_nudges_mid_tick(
         Arc::clone(&send_phase),
         Arc::clone(&loop_state),
         Arc::clone(&sync_paused),
         {
-            let (bridge, sync_root, send_phase) = (bridge.clone(), sync_root.clone(), Arc::clone(&send_phase));
-            move || mid_tick_step(bridge.clone(), sync_root.clone(), Arc::clone(&send_phase))
+            let (beside, send_phase) = (beside.clone(), Arc::clone(&send_phase));
+            move || mid_tick_step(beside.clone(), Arc::clone(&send_phase))
         },
     ));
     // A forced abort of this task ends the sender too: it holds the bridge.
@@ -1138,16 +1148,15 @@ async fn run(
                         }
                         #[cfg(target_os = "macos")]
                         step_ended("finder items", 0);
-                        let completed_sync_work = queue_step(
+                        let step = queue_step(
                             &bridge,
                             &sync_root,
                             &db,
                             &mut owed_working_set_signal,
                             &tick.applied_item_ids,
                             &send_phase,
-                        )
-                        .await
-                            + kept_both;
+                        );
+                        let completed_sync_work = beside.beside(PullLock::Free, step).await + kept_both;
                         step_ended("queue", completed_sync_work as usize);
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
@@ -1175,7 +1184,8 @@ async fn run(
                         #[cfg(target_os = "windows")]
                         {
                             let work = TickWork {
-                                applied_items: tick.applied_item_ids.len(),
+                                applied_items: tick.applied_item_ids.len()
+                                    + loop_state.changed_beside.swap(0, Ordering::SeqCst),
                                 finished_ops: completed_sync_work as usize + followed,
                             };
                             let (mut gate, feed) = pass_gate.take().unwrap_or_default();
@@ -1358,7 +1368,8 @@ async fn run(
                     continue;
                 }
                 last_phase_run = Some(now);
-                queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase).await;
+                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                beside.beside(PullLock::Free, step).await;
             }
             // Task 2409: Try again made a failed change due; the queue step alone sends it now, as the phase's arm does,
             // at most once a second and never while paused. A nudge inside that second is asked again once the second
@@ -1385,7 +1396,8 @@ async fn run(
                     continue;
                 }
                 last_nudge_run = Some(now);
-                queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase).await;
+                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                beside.beside(PullLock::Free, step).await;
                 // A press that changed what is kept: Finder is asked for the downloads now, not at the next tick.
                 #[cfg(target_os = "macos")]
                 if crate::engine_bridge::press_waits() && !send_phase.is_armed() {
@@ -1577,8 +1589,12 @@ async fn queue_step(
 /// w36: the queue step a nudge gets while the loop is inside a tick ([`send_nudges_mid_tick`]): the due sync changes,
 /// never the backup's uploads (a long backup queue must not stand before a save; the tick sends those). On a Mac the
 /// items it changed are owed to the tick's one working-set signal; elsewhere that signal is a no-op.
-async fn mid_tick_step(bridge: Arc<EngineBridge>, sync_root: PathBuf, send_phase: Arc<SendPhaseLink>) {
-    match bridge.process_due_changes(&sync_root, now_secs()).await {
+///
+/// While the tick's own step runs, this one only asks it to look at the queue again. Else it sends for as long as that
+/// takes, with the pull lock held, so the pulls beside it are its own.
+async fn mid_tick_step(beside: BesidePull, send_phase: Arc<SendPhaseLink>) {
+    let step = beside.bridge.process_due_changes(&beside.sync_root, now_secs());
+    match beside.beside(PullLock::Held, step).await {
         Ok(outcome) => {
             if send_phase.is_armed() {
                 send_phase.note(&outcome);
@@ -1658,6 +1674,9 @@ pub use telemetry::hostname_or_unknown;
 pub(crate) use telemetry::is_session_refusal;
 pub(crate) use telemetry::token_fingerprint;
 use telemetry::*;
+
+mod beside_pull;
+use beside_pull::{BesidePull, PullLock};
 
 mod lifecycle;
 pub(crate) use lifecycle::with_startup_guard;

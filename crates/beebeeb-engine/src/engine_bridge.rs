@@ -117,6 +117,8 @@ pub struct EngineBridge {
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The changes of the log applied past the cursor on disk (`beside_pull.rs`).
+    applied_ahead: beside_pull::AppliedAhead,
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
@@ -187,6 +189,9 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+mod beside_pull; // The change log read while a long queue step sends.
+pub use beside_pull::OpsPage;
+mod send_lanes; // Several queued changes at once: which may start beside which.
 // 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
 mod release_refused;
 mod refused_deletes;
@@ -315,6 +320,9 @@ mod tests {
 
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
+    mod beside_pull;
+    mod fixture_lanes;
+    mod send_lanes; // Several changes at once, and the rules that hold while they go.
     mod conflicts;
     mod finder_move;
     mod finder_queue;
