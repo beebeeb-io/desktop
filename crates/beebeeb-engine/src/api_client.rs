@@ -83,6 +83,7 @@ pub use digests::DigestsAnswer;
 mod files;
 mod search;
 mod shares;
+pub use shares::FolderKeysError;
 mod tracking;
 pub use tracking::{MyActivity, MyActivityEvent};
 mod two_factor;

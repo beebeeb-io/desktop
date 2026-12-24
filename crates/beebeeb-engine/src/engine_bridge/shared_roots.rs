@@ -127,6 +127,7 @@ pub(super) struct ShareFolderKey {
     pub(super) invite_id: String,
     pub(super) root_id: String,
     pub(super) folder_key: Zeroizing<[u8; 32]>,
+    pub(super) custody: bool,
 }
 
 /// A queue pass runs ([`KeysOfPass`]). After the last one nothing is kept.
@@ -291,6 +292,12 @@ impl EngineBridge {
         kept.folder_keys.insert(share_id.to_string(), (Instant::now(), key.clone()));
     }
 
+    /// Drops what was kept for the share `share_id`, so the next [`Self::key_of_share`] reads its custody row again.
+    pub(super) fn forget_share_folder_key(&self, share_id: &str) {
+        let mut kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.folder_keys.remove(share_id);
+    }
+
     /// The shared folder's key for the share `share_id`, as a new item in it is sealed and its wrap is made — from the
     /// invites and the folder's custody row, not the list of keys of what is in it. Kept [`KEYS_KEPT_FOR`]. The folder
     /// must be a folder share: a direct file share has no new items in it.
@@ -329,7 +336,7 @@ impl EngineBridge {
             encrypted_folder_key,
         )?;
         scope.check()?;
-        match self.api.get_shared_folder(&root.file_id).await {
+        let custody = match self.api.get_shared_folder(&root.file_id).await {
             Ok(row) => {
                 if !(row["folder_id"].as_str() == Some(&root.file_id)
                     && row["key_version"].as_u64().is_some_and(|v| v > 0))
@@ -358,19 +365,22 @@ impl EngineBridge {
                     return Err(anyhow::anyhow!("custody and invite keys differ").into());
                 }
                 scope.remember_custody(&root.file_id)?;
+                true
             }
             Err(error) if crate::owner_keys::custody_absent(&error) => {
                 if self.db.has_seen_folder_custody(&root.file_id)? {
                     return Err(anyhow::anyhow!("This folder's keys are unavailable").into());
                 }
+                false
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         scope.check()?;
         let key = Arc::new(ShareFolderKey {
             invite_id: root.invite_id,
             root_id: root.file_id,
             folder_key,
+            custody,
         });
         self.keep_share_folder_key(share_id, &key);
         Ok(key)

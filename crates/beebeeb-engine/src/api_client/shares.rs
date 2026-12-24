@@ -222,14 +222,22 @@ impl ApiClient {
     /// somebody else shared, as `(file_id, encrypted_file_key)` pairs. At most [`MAX_FOLDER_KEYS_ADDED`] a call.
     /// Returns how many keys the server wrote; one that already held the same key counts as skipped.
     ///
-    /// The write declares `"l7"`, the format of a custody folder's wraps. The server accepts it on a legacy folder
-    /// too (those wraps are legacy there), and refuses a legacy write on a custody folder with `409 upgrade_required`.
-    pub async fn add_folder_keys(&self, invite_id: &str, keys: &[(String, String)]) -> Result<usize, FolderKeysError> {
+    /// `l7` is `true` for a folder under custody: the body then declares `"format": "l7"`, the format of its wraps.
+    /// A legacy folder's wraps are not l7; the server refuses a legacy write on a custody folder with
+    /// `409 upgrade_required`, and accepts an l7 wrap in a legacy folder, where it opens for nobody.
+    pub async fn add_folder_keys(
+        &self,
+        invite_id: &str,
+        keys: &[(String, String)],
+        l7: bool,
+    ) -> Result<usize, FolderKeysError> {
         if keys.len() > MAX_FOLDER_KEYS_ADDED {
-            return Err(FolderKeysError::Other);
+            return Err(FolderKeysError::Other(anyhow::anyhow!(
+                "more than {MAX_FOLDER_KEYS_ADDED} folder keys in one write"
+            )));
         }
         let url = self.folder_keys_url(InviteId::new(invite_id));
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "keys": keys
                 .iter()
                 .map(|(file_id, encrypted_file_key)| serde_json::json!({
@@ -237,28 +245,41 @@ impl ApiClient {
                     "encrypted_file_key": encrypted_file_key,
                 }))
                 .collect::<Vec<_>>(),
-            "format": "l7",
         });
+        if l7 {
+            body["format"] = serde_json::Value::String("l7".to_string());
+        }
         let response = self
             .send_paced(&self.client, || self.client.post(&url).json(&body))
             .await
-            .map_err(|_| FolderKeysError::Other)?;
+            .map_err(|error| FolderKeysError::Other(error.into()))?;
         match response.status().as_u16() {
             200..=299 => {
-                let answer: serde_json::Value = response.json().await.map_err(|_| FolderKeysError::Other)?;
+                let answer: serde_json::Value = response
+                    .json()
+                    .await
+                    .map_err(|error| FolderKeysError::Other(error.into()))?;
                 Ok(answer["count"].as_u64().unwrap_or(0) as usize)
             }
             409 => {
+                let status_error = response.error_for_status_ref().err();
                 let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
                 match body["error"].as_str() {
                     Some("share_busy") => Err(FolderKeysError::Busy),
                     Some("upgrade_required") => Err(FolderKeysError::UpgradeRequired),
-                    _ => Err(FolderKeysError::Other),
+                    _ => Err(FolderKeysError::Other(
+                        status_error
+                            .map(anyhow::Error::new)
+                            .unwrap_or_else(|| anyhow::anyhow!("the folder keys were not written")),
+                    )),
                 }
             }
             400 => Err(FolderKeysError::NotInFolder),
             404 => Err(FolderKeysError::NoInvite),
-            _ => Err(FolderKeysError::Other),
+            _ => Err(match typed_refusal_response(response).await.err() {
+                Some(cause) => FolderKeysError::Other(cause),
+                None => FolderKeysError::Other(anyhow::anyhow!("the folder keys were not written")),
+            }),
         }
     }
 
@@ -276,7 +297,7 @@ impl ApiClient {
 pub const MAX_FOLDER_KEYS_ADDED: usize = 1000;
 
 /// Why [`ApiClient::add_folder_keys`] did not write the keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum FolderKeysError {
     /// `409 share_busy`: another sharing change of the folder runs. Asking again helps.
     Busy,
@@ -287,22 +308,32 @@ pub enum FolderKeysError {
     /// `404`: no such invite this account is part of.
     NoInvite,
     /// Anything else: the request failed, or the server answered with another refusal.
-    Other,
+    Other(anyhow::Error),
 }
 
 impl std::fmt::Display for FolderKeysError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "another sharing change of this folder runs",
-            Self::UpgradeRequired => "the owner must upgrade this folder before its keys can be shared here",
-            Self::NotInFolder => "an item is not in this shared folder, or the invite is not a folder share",
-            Self::NoInvite => "this share invite was not found",
-            Self::Other => "the folder keys were not written",
-        })
+        match self {
+            Self::Busy => f.write_str("another sharing change of this folder runs"),
+            Self::UpgradeRequired => f.write_str("the owner must upgrade this folder before its keys can be shared here"),
+            Self::NotInFolder => f.write_str("an item is not in this shared folder, or the invite is not a folder share"),
+            Self::NoInvite => f.write_str("this share invite was not found"),
+            Self::Other(cause) => std::fmt::Display::fmt(cause, f),
+        }
     }
 }
 
-impl std::error::Error for FolderKeysError {}
+impl std::error::Error for FolderKeysError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(cause) => {
+                let inner: &(dyn std::error::Error + 'static) = cause.as_ref();
+                Some(inner)
+            }
+            _ => None,
+        }
+    }
+}
 
 /// How far a wall clock may drift from the monotonic clock over one request before the request counts as having
 /// seen a clock step (NTP slews at most 0.5 ms a second; a step is seconds).
