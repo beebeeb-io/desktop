@@ -188,7 +188,7 @@ pub fn panel(items: &[&DriveItem], t: &Theme) -> El {
     let names = items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ");
     let on_pc = items
         .iter()
-        .filter(|i| matches!(i.pc_status.as_deref(), Some("on_this_pc" | "available_offline")))
+        .filter(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
         .count();
     let _ = meta_row;
     pane(t)

@@ -97,7 +97,7 @@ impl State {
 
 /// "Yes", "No": is there a copy on this PC?
 fn on_this_pc(item: &DriveItem) -> &'static str {
-    match item.pc_status.as_deref() {
+    match item.place() {
         Some("on_this_pc" | "available_offline") => "Yes",
         _ => "No",
     }

@@ -29,6 +29,16 @@ impl StateDb {
         stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))?.collect()
     }
 
+    /// [`Self::newer_not_opened`] for the children of `parent_id` (root when `None`).
+    pub fn newer_not_opened_ids_in_folder(&self, parent_id: Option<&str>) -> Result<HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT f.file_id FROM files AS f WHERE f.parent_id IS ?1 AND {}",
+            super::name_unreadable::NEWER_NOT_OPENED_SQL
+        ))?;
+        stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))?.collect()
+    }
+
     /// [`Self::sync_folder_upload_queued_ids`] for the children of `parent_id` (root when `None`).
     pub fn sync_folder_upload_queued_ids_in_folder(&self, parent_id: Option<&str>) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");

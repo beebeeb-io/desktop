@@ -12,7 +12,7 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
         item.size.map(format_size).unwrap_or_default()
     };
     let kept = item.is_kept();
-    let place = match item.pc_status.as_deref() {
+    let place = match item.place() {
         Some("online_only") => "Online only now",
         Some("on_this_pc") => "Downloaded",
         Some("available_offline") => concat!("Kept on ", beebeeb_engine::device_word!()),

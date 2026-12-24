@@ -251,7 +251,9 @@ pub fn row_name(item: &DriveItem, date: &str, size: &str) -> String {
         (1, _) => "shared with 1 person".to_string(),
         (n, _) => format!("shared with {n} people"),
     });
-    if let Some(words) = name_shared(item.pc_status.as_deref()) {
+    if let Some(words) = newer_not_opened(item.pc_status.as_deref()) {
+        parts.push(words.trim_end_matches('.').to_string());
+    } else if let Some(words) = name_shared(item.pc_status.as_deref()) {
         parts.push(words.to_lowercase());
     } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {
         parts.push(
@@ -424,21 +426,12 @@ fn file_row_full(
                             .w(COL_PC_W)
                             .h(14.0),
                     );
+            } else if let Some(words) = newer_not_opened(item.pc_status.as_deref()) {
+                pc = pc.child(notice_glyph(format!("{k}-pc"), "newer-not-opened", words, t));
             } else if let Some(words) = name_shared(item.pc_status.as_deref()) {
                 // Its place on this PC is another item's: its presses on disk are refused. The neutral glyph of the
                 // column, never Amber.
-                pc = pc.child(
-                    kit::state_glyph(
-                        format!("{k}-pc"),
-                        &crate::theme::icons_files::ALERT,
-                        None,
-                        "name-shared",
-                        15.0,
-                        t.text_tertiary,
-                    )
-                    .role("image")
-                    .label(words),
-                );
+                pc = pc.child(notice_glyph(format!("{k}-pc"), "name-shared", words, t));
             } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {
                 pc = pc.child(pc_glyph(format!("{k}-pc"), state, surface, t));
             }
@@ -528,6 +521,22 @@ fn file_row_full(
         t,
     )
     .focusable(false)
+}
+
+/// What a file somebody else shares says while its copy on this PC is older than a version in Beebeeb that this account
+/// can't open: in the PC column, the details and Shared. `None`: any other file.
+pub(crate) fn newer_not_opened(pc_status: Option<&str>) -> Option<&'static str> {
+    use crate::source_engine::{NEWER_NOT_OPENED, NEWER_NOT_OPENED_KEPT};
+    matches!(pc_status, Some(NEWER_NOT_OPENED | NEWER_NOT_OPENED_KEPT)).then_some(NEWER_WORDS)
+}
+
+pub(crate) const NEWER_WORDS: &str = "A newer version is in Beebeeb that this account can't open.";
+
+/// The PC column's glyph for a row that has something to say instead of where it is.
+pub(crate) fn notice_glyph(key: String, state: &'static str, words: &'static str, t: &Theme) -> El {
+    kit::state_glyph(key, &crate::theme::icons_files::ALERT, None, state, 15.0, t.text_tertiary)
+        .role("image")
+        .label(words)
 }
 
 /// What the PC column says of a row whose place on this PC is another item's (`case_place`, the engine's mark): its

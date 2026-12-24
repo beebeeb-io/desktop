@@ -490,7 +490,7 @@ pub trait FilesSource: Send + 'static {
     /// Is this file kept on this PC AND are its bytes here, now? Open With hands only such a copy to another app. The
     /// engine answers from its own facts; the default, for a source with no engine, is the row's mark.
     fn kept_here(&self, item: &DriveItem) -> bool {
-        item.pc_status.as_deref() == Some("available_offline")
+        item.place() == Some("available_offline")
     }
     /// A session ended (a lock, a sign-out, another account): what it asked to start and has not begun goes.
     fn forget_starts(&mut self) {}
@@ -1139,7 +1139,7 @@ impl FilesSource for FilesFixture {
     }
 
     fn kept_here(&self, item: &DriveItem) -> bool {
-        !self.not_here.contains(&item.id) && item.pc_status.as_deref() == Some("available_offline")
+        !self.not_here.contains(&item.id) && item.place() == Some("available_offline")
     }
 
     fn forget_starts(&mut self) {

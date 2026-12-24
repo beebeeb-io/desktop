@@ -456,6 +456,7 @@ fn from(id: &str, name: &str, kind: Kind, date: &str, size: &str, who: (&str, &s
             hue: who.2,
         },
         pc: Some(pc),
+        newer_not_opened: false,
         bytes: None,
         at: None,
     }
@@ -551,6 +552,7 @@ impl BoardShared {
                         hue: 'd',
                     },
                     pc: Some(PcState::OnlineOnly),
+                    newer_not_opened: false,
                     bytes: None,
                     at: None,
                 },

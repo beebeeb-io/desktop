@@ -185,6 +185,7 @@ fn row(id: &str, name: &str, kind: Kind, date: &str, size: &str, from: &str) -> 
         size: size.into(),
         extra: Extra::Words(format!("From {from}")),
         pc: None,
+        newer_not_opened: false,
         bytes: None,
         at: None,
     }

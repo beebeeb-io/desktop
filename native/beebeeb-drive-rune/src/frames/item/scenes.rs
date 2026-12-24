@@ -47,6 +47,7 @@ fn trash_with_text(s: &mut State) {
             size: "4 KB".into(),
             extra: Extra::Words("From Documents".into()),
             pc: None,
+            newer_not_opened: false,
             bytes: None,
             at: None,
         },

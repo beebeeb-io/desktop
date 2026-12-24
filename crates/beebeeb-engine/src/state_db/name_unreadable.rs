@@ -9,7 +9,38 @@
 
 use super::*;
 
+/// `sync_state`: this and the id of a file somebody else shared. The value is the number of the newest version the server
+/// named that no key here opens. It goes with the row (`new_in_share::create_trigger`) and with the account.
+pub(super) const NEWER_NOT_OPENED_KEY: &str = "newer_not_opened:";
+
+/// A `files` row `f` whose file has a newer version in Beebeeb than the row's, which this account cannot open. The note
+/// alone does not say so: the row can have taken that version since, or a later one that opens.
+pub(super) const NEWER_NOT_OPENED_SQL: &str = "COALESCE(f.name_unreadable, 0) <> 0 AND f.namespace = 'shared_with_me'
+     AND f.item_kind = 'file' AND f.current_version > 0
+     AND EXISTS (SELECT 1 FROM sync_state AS newer WHERE newer.key = 'newer_not_opened:' || f.file_id
+                    AND CAST(newer.value AS INTEGER) > f.current_version)";
+
 impl StateDb {
+    /// The server named `version` of the shared file `file_id`, and no key here opens it.
+    pub(crate) fn note_newer_not_opened(&self, file_id: &str, version: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value IS NOT excluded.value",
+        )?
+        .execute(params![NEWER_NOT_OPENED_KEY, file_id, version.to_string()])?;
+        Ok(())
+    }
+
+    /// Whether Beebeeb has a newer version of the shared file `file_id` that this account cannot open.
+    pub fn newer_not_opened(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM files AS f WHERE f.file_id = ?1 AND {NEWER_NOT_OPENED_SQL})"
+        ))?
+        .query_row(params![file_id], |row| row.get(0))
+    }
+
     /// Mark or clear `file_id`'s unreadable name. Returns whether the stored mark changed (an unknown id, or a
     /// mark that already says so, changes nothing).
     pub fn set_name_unreadable(&self, file_id: &str, unreadable: bool) -> Result<bool> {

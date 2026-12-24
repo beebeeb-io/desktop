@@ -61,6 +61,8 @@ pub struct Row {
     pub size: String,
     pub extra: Extra,
     pub pc: Option<PcState>,
+    /// The copy on this PC is older than a version in Beebeeb that this account can't open.
+    pub newer_not_opened: bool,
     /// The size in bytes, as the source knows it (a folder: `None`): what Sort by size orders by, never the drawn words.
     pub bytes: Option<u64>,
     /// The time the date column shows, Unix seconds, as the source knows it: what Sort by date orders by.
@@ -208,7 +210,10 @@ pub fn table_row(i: usize, r: &Row, selected: bool, c: &Columns, t: &Theme) -> E
             ),
     };
     let mut pc = el().key("pc-cell").w(c.pc_w).center();
-    if let Some(state) = r.pc {
+    if r.newer_not_opened {
+        let words = crate::frames::files::list::NEWER_WORDS;
+        pc = pc.child(crate::frames::files::list::notice_glyph(format!("{k}-pc"), "newer-not-opened", words, t));
+    } else if let Some(state) = r.pc {
         pc = pc.child(pc_glyph(format!("{k}-pc"), state, t.bg, t));
     }
     row()

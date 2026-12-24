@@ -124,7 +124,7 @@ pub enum PcState {
 impl PcState {
     /// From the data contract's `pc_status`.
     pub fn of(status: Option<&str>) -> Option<PcState> {
-        match status {
+        match crate::source::place_of_mark(status) {
             Some("online_only") => Some(PcState::OnlineOnly),
             Some("on_this_pc") => Some(PcState::Downloaded),
             Some("available_offline") => Some(PcState::AvailableOffline),

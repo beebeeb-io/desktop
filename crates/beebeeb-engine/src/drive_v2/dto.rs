@@ -25,6 +25,10 @@ pub enum LocalState {
     NameSharedButCase,
     /// This system allows no file with its name (`case_place::Clash::NotAllowed`): its presses on disk are refused.
     NameNotAllowed,
+    /// 0.9.5: downloaded, and Beebeeb has a newer version of it that this account can't open (a file somebody else shares).
+    NewerNotOpened,
+    /// The same of a kept file.
+    NewerNotOpenedKept,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

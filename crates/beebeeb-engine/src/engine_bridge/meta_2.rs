@@ -460,6 +460,9 @@ pub(super) fn apply_shared_metadata_file_row(
         contract.last_sync_at = now;
     })?;
     record_name_readability(db, file_id, unreadable, false, &entry.path)?;
+    if let Some(version) = version.filter(|version| kept.is_some() && *version > held_version) {
+        db.note_newer_not_opened(file_id, version)?;
+    }
     new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
     row_and_contract.finish()?;
     Ok(Some(entry))

@@ -98,7 +98,7 @@ pub fn status_words(s: &State) -> Option<String> {
         s.listing
             .items
             .iter()
-            .filter(|i| i.pc_status.as_deref() == Some(status))
+            .filter(|i| i.place() == Some(status))
             .count()
     };
     Some(format!(

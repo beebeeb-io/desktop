@@ -85,6 +85,36 @@ impl<C: CredentialStores> Engine<C> {
             Err(_) => Err(SharedKeepRefused::NotSignedIn),
         }
     }
+
+    /// Which of `item_ids` (as [`Self::shared_kept_of_for`]) Beebeeb has a newer version of that this account can't open,
+    /// while an older one is on this PC. The same session checks; it changes nothing.
+    pub fn shared_newer_not_opened_for(
+        &self,
+        session: SessionGeneration,
+        item_ids: &[String],
+    ) -> Result<HashSet<String>, SharedKeepRefused> {
+        let state = self.local_state_for_changes().map_err(|_| SharedKeepRefused::NotKept)?;
+        if !self.acct.session_unchanged_since(session) || state.session() != session {
+            return Err(SharedKeepRefused::NotSignedIn);
+        }
+        state
+            .with(|db| shared_newer_not_opened_in(db, item_ids))
+            .map_err(|_| SharedKeepRefused::NotSignedIn)?
+            .map_err(|_| SharedKeepRefused::NotKept)
+    }
+}
+
+/// The ids among `item_ids` with a copy here ([`StateDb::newer_not_opened`]), an alias followed to the row it became.
+fn shared_newer_not_opened_in(db: &StateDb, item_ids: &[String]) -> rusqlite::Result<HashSet<String>> {
+    let mut newer = HashSet::new();
+    for id in item_ids {
+        let row = db.resolve_alias(id)?.unwrap_or_else(|| id.clone());
+        let copy_here = db.get_file(&row)?.is_some_and(|file| file.status == crate::state_db::FileStatus::Local);
+        if copy_here && db.newer_not_opened(&row)? {
+            newer.insert(id.clone());
+        }
+    }
+    Ok(newer)
 }
 
 /// The ids among `item_ids` whose row is a shared-with-me row AND kept (the rule of `kept_rows`), in one

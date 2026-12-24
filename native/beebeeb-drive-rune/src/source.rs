@@ -27,13 +27,19 @@ pub struct DriveItem {
     /// Letter-circle badges in the Shared column.
     pub shared_badges: Vec<SharedBadge>,
     /// "on_this_pc", "online_only", "available_offline", "keeping" (kept, its bytes not here yet); "name_shared" and "name_shared_but_case" when its place on
-    /// this PC is another item's (`source_engine::NAME_SHARED*`).
+    /// this PC is another item's (`source_engine::NAME_SHARED*`); "newer_not_opened" and "newer_not_opened_kept" for a copy that is older than a version this
+    /// account can't open: read where such a file is through [`DriveItem::place`].
     pub pc_status: Option<String>,
     /// Protected folder (e.g. Backups): shows lock icon, can't be trashed.
     pub is_protected: bool,
 }
 
 impl DriveItem {
+    /// Where its bytes are, by its mark ([`place_of_mark`]).
+    pub fn place(&self) -> Option<&str> {
+        place_of_mark(self.pc_status.as_deref())
+    }
+
     /// Is it kept on this PC (Available offline is on), with its bytes here or still to come?
     pub fn is_kept(&self) -> bool {
         is_kept_mark(self.pc_status.as_deref())
@@ -47,7 +53,17 @@ impl DriveItem {
 
 /// The marks (`pc_status`) of an item that is kept.
 pub fn is_kept_mark(mark: Option<&str>) -> bool {
-    matches!(mark, Some("available_offline" | "keeping"))
+    matches!(place_of_mark(mark), Some("available_offline" | "keeping"))
+}
+
+/// The mark (`pc_status`) as where the bytes are: a copy that is older than a version this account can't open is on this
+/// PC as any other.
+pub fn place_of_mark(mark: Option<&str>) -> Option<&str> {
+    match mark {
+        Some(crate::source_engine::NEWER_NOT_OPENED) => Some("on_this_pc"),
+        Some(crate::source_engine::NEWER_NOT_OPENED_KEPT) => Some("available_offline"),
+        mark => mark,
+    }
 }
 
 #[derive(Debug, Clone)]

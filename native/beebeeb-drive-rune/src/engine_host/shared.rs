@@ -147,8 +147,9 @@ pub(crate) struct Held {
 }
 
 enum Answer {
-    /// The read's number, the overview, and which of its with-me rows the engine says are kept on this PC.
-    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>),
+    /// The read's number, the overview, and which of its with-me rows the engine says are kept on this PC,
+    /// and which have a newer version that this account can't open.
+    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>, HashSet<String>),
     /// The change for this id, the session it was sent for, and what Beebeeb said.
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
@@ -205,7 +206,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let overview = engine.shares_overview();
                 // Which with-me rows are kept comes from the engine's own state, on this same worker.
-                let kept = match &overview {
+                let (kept, newer) = match &overview {
                     Ok(overview) => {
                         let ids: Vec<String> = overview
                             .incoming
@@ -213,18 +214,23 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             .filter(|item| !item.waiting)
                             .map(|item| item.item_id.clone())
                             .collect();
-                        engine.shared_kept_of_for(overview.session, &ids).unwrap_or_else(|_| {
+                        let kept = engine.shared_kept_of_for(overview.session, &ids).unwrap_or_else(|_| {
                             log("shared: whether shared files are kept could not be read");
                             HashSet::new()
-                        })
+                        });
+                        let newer = engine.shared_newer_not_opened_for(overview.session, &ids).unwrap_or_else(|_| {
+                            log("shared: whether shared files are kept could not be read");
+                            HashSet::new()
+                        });
+                        (kept, newer)
                     }
-                    Err(_) => HashSet::new(),
+                    Err(_) => Default::default(),
                 };
-                (overview, kept)
+                (overview, kept, newer)
             }))
-            .unwrap_or((Err(AccountCallError::Offline), HashSet::new()));
-            let (read, kept) = read;
-            let _ = answers.send(Answer::Read(number, read, kept));
+            .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), HashSet::new()));
+            let (read, kept, newer) = read;
+            let _ = answers.send(Answer::Read(number, read, kept, newer));
             engine.wake_host();
         });
         match started {
@@ -275,7 +281,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.rev += 1;
         let now = self.engine.session_turn();
         match answer {
-            Answer::Read(number, result, kept) => {
+            Answer::Read(number, result, kept, newer) => {
                 if self.reading == Some(number) {
                     self.reading = None;
                 }
@@ -290,6 +296,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     Ok(overview) => {
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
+                        for row in &mut held.with_me {
+                            row.newer_not_opened = newer.contains(&row.id);
+                        }
                         self.held = Some(held);
                         self.unmade = false;
                         self.loaded = Loaded::Ready;
@@ -764,6 +773,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
             },
             // Whether it is on this PC is not known here: no claim.
             pc: None,
+            newer_not_opened: false,
             bytes: (!item.is_folder).then(|| item.size_bytes.max(0) as u64),
             at: seconds_of(&item.shared_at),
             name: item.name,

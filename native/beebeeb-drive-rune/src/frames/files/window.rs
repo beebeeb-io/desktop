@@ -35,7 +35,7 @@ pub fn pc_summary(s: &State) -> String {
         s.listing
             .items
             .iter()
-            .filter(|i| i.pc_status.as_deref() == Some(status))
+            .filter(|i| i.place() == Some(status))
             .count()
     };
     let grouped = |n: usize| super::protected::grouped(i64::try_from(n).unwrap_or(i64::MAX));

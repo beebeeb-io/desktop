@@ -158,12 +158,29 @@ pub fn with_queue(mut local: Option<LocalState>, upload_queued: bool) -> Option<
     local
 }
 
+/// The copy on this device is older than the version in Beebeeb, which this account can't open: it never looks up to date.
+fn with_newer(local: Option<LocalState>, newer: bool) -> Option<LocalState> {
+    match local {
+        Some(LocalState::Downloaded) if newer => Some(LocalState::NewerNotOpened),
+        Some(LocalState::AvailableOffline) if newer => Some(LocalState::NewerNotOpenedKept),
+        local => local,
+    }
+}
+
+/// [`with_newer`] for one file's item, asked of the state database.
+pub fn mark_newer_not_opened(db: &StateDb, item: &mut DriveItem) {
+    if !item.is_folder && matches!(item.local, Some(LocalState::Downloaded | LocalState::AvailableOffline)) {
+        item.local = with_newer(item.local.take(), db.newer_not_opened(&item.id).unwrap_or(false));
+    }
+}
+
 fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     // dc-136b: the honest state of a row whose newest server name did not decrypt.
     item.name_unreadable = db.name_unreadable(&entry.file_id).unwrap_or(false).then_some(true);
     if !entry.is_dir() && entry.status == FileStatus::Local {
         let queued = db.sync_folder_upload_queued(&entry.file_id).unwrap_or(false);
         item.local = with_queue(item.local.take(), queued);
+        mark_newer_not_opened(db, item);
     }
     kept_folder_mark(db, entry, item);
 }
@@ -190,11 +207,12 @@ fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     }
 }
 
-/// `queued_local` for a whole listing: the two marks are read once for the folder (`unreadable_name_ids_in_folder`,
-/// `sync_folder_upload_queued_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
+/// `queued_local` for a whole listing: the marks are read once for the folder (`unreadable_name_ids_in_folder`,
+/// `sync_folder_upload_queued_ids_in_folder`, `newer_not_opened_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
 struct RowMarks {
     unreadable: std::collections::HashSet<String>,
     queued: std::collections::HashSet<String>,
+    newer: std::collections::HashSet<String>,
 }
 
 impl RowMarks {
@@ -202,6 +220,7 @@ impl RowMarks {
         Self {
             unreadable: db.unreadable_name_ids_in_folder(parent_id).unwrap_or_default(),
             queued: db.sync_folder_upload_queued_ids_in_folder(parent_id).unwrap_or_default(),
+            newer: db.newer_not_opened_ids_in_folder(parent_id).unwrap_or_default(),
         }
     }
 
@@ -209,6 +228,7 @@ impl RowMarks {
         item.name_unreadable = self.unreadable.contains(&entry.file_id).then_some(true);
         if !entry.is_dir() && entry.status == FileStatus::Local {
             item.local = with_queue(item.local.take(), self.queued.contains(&entry.file_id));
+            item.local = with_newer(item.local.take(), self.newer.contains(&entry.file_id));
         }
     }
 }

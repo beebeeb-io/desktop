@@ -56,7 +56,7 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
         return el().key("detail-pane-empty").w(PANE_W_EMPTY).h_full();
     };
     // Free up space, under the Available offline card: where the item has a copy on this PC.
-    let on_this_pc = matches!(item.pc_status.as_deref(), Some("on_this_pc" | "available_offline"));
+    let on_this_pc = matches!(item.place(), Some("on_this_pc" | "available_offline"));
     let kind_line = if d.size.is_empty() {
         d.kind.clone()
     } else {
@@ -128,6 +128,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
             })
     });
 
+    let newer = super::list::newer_not_opened(item.pc_status.as_deref())
+        .map(|words| kit::label("detail-newer", words, type_::CAPTION, t.text_secondary).wrap().w_full());
+
     let pin_row = pin.map(|pinned| {
         let words = if pinned { "Unpin from sidebar" } else { "Pin to sidebar" };
         action_button("pin", words, &icons::PIN, t).on_press_tx(|s: &mut State, tx: &mut Tx| s.toggle_pin(tx))
@@ -146,6 +149,7 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                 ),
         )
         .child(encrypted_badge(t))
+        .children(newer)
         .child(facts)
         .child(offline)
         .children(free_up)

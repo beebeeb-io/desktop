@@ -991,13 +991,16 @@ impl EngineBridge {
                 tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
                 continue;
             }
-            if !opens {
-                continue;
-            }
             let served = &file["download_version"];
             let Some(version) = served["version_number"].as_i64().filter(|version| *version > 0) else {
                 continue;
             };
+            if !opens {
+                if let Err(error) = self.db.note_newer_not_opened(&file_id, version) {
+                    tracing::warn!(%file_id, %error, "the version of a shared file could not be written");
+                }
+                continue;
+            }
             let object_version_id = served["object_version_id"].as_str();
             let size = file["size_bytes"].as_i64();
             if let Err(error) = self.db.shared_version_told(&file_id, version, object_version_id, size) {
