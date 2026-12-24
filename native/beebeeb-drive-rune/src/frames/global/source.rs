@@ -137,6 +137,9 @@ pub struct GlobalStatus {
     /// An update is downloaded and waits for a restart: its version. The window draws nothing
     /// for it (the board puts it in the b's flyout, DW-1210); the shell reads it from here.
     pub update_ready: Option<String>,
+    /// Files wait in a folder the person shares until they answer who may open them (DW-0533): the banner's sentence.
+    /// The window fills it in (`State::banner`); a source leaves it out.
+    pub not_shared: Option<String>,
     /// The app lock is on. The lock screen is the sign-in group's (DW-0009); a banner never
     /// shows over it.
     pub locked: bool,

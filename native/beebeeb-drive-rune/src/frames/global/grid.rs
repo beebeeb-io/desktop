@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use rune::{El, Key, KeyEvent, PointerPress, Tx, col, row};
 
 use crate::State;
+use crate::frames::shared::dialogs::only_yours::MARK as ONLY_YOU;
 use crate::source::DriveItem;
 use crate::theme::tokens::Theme;
 use crate::theme::file_icons::icon_for_item;
@@ -255,7 +256,11 @@ fn line(s: &State, i: usize, t: &Theme) -> El {
     let tiles: Vec<El> = (from..to.max(from))
         .filter_map(|n| s.listing.items.get(n).map(|item| (n, item)))
         .map(|(n, item)| {
-            let sub = sub_of(item);
+            let sub = match (sub_of(item), s.frames.shared.is_only_yours(&item.id)) {
+                (sub, false) => sub,
+                (sub, true) if sub.is_empty() => ONLY_YOU.to_string(),
+                (sub, true) => format!("{sub} \u{00B7} {ONLY_YOU}"),
+            };
             let asks = pictured(item) && line_near;
             if asks {
                 g.asked.lock().unwrap().insert(item.id.clone());

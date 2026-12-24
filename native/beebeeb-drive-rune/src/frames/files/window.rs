@@ -410,7 +410,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         facts.kept_offline = true;
                     }
                 }
-                (item, facts)
+                let note = s.frames.shared.only_yours_note(&item.id);
+                if let Some(shared) = note.as_ref().and_then(|note| note.shared.clone()) {
+                    facts.shared = shared;
+                }
+                (item, facts, note)
             });
             let details_pane = if s.selects_several() {
                 let items: Vec<_> = s

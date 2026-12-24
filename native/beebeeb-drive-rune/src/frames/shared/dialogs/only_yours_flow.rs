@@ -62,6 +62,20 @@ fn batch_waits(added: &[i64], now: i64) -> Option<i64> {
     (left > 0).then_some(left)
 }
 
+/// What the details of an item in a shared folder say of who can open it.
+pub struct Note {
+    pub line: String,
+    /// The button's words and the folder its question is about; `None`: it can't be shared now.
+    pub share: Option<(String, String)>,
+    /// Beside "Shared" in the details; `None`: what stands there is right.
+    pub shared: Option<String>,
+}
+
+/// Nobody but the person has it: not what somebody else added.
+fn only_the_persons(item: &OnlyYoursItem) -> bool {
+    !matches!(item.can_share, Err(WhyNot::AddedBySomebodyElse(_)))
+}
+
 impl SharedUi {
     /// The person asked for the question (a click on the notification, "Review…").
     pub fn review_only_yours(&mut self) {
@@ -88,6 +102,69 @@ impl SharedUi {
             .map(|folder| (folder.folder_name.clone(), folder.items.iter().filter(|item| askable(item)).count()))
             .filter(|(_, items)| *items > 0)
             .collect()
+    }
+
+    /// The line in the window about files that wait for an answer (DW-0533); `None`: nothing waits.
+    pub fn only_yours_line(&self) -> Option<String> {
+        let waiting = self.only_yours_waiting();
+        let count = waiting.iter().map(|(_, items)| items).sum();
+        // Somebody may have opened a moved item where it was before: "Only you" is not said then.
+        let moved = self
+            .source
+            .only_yours()
+            .iter()
+            .flat_map(|folder| &folder.items)
+            .any(|item| askable(item) && item.moved);
+        match waiting.as_slice() {
+            [] => None,
+            [(folder, _)] => Some(only_yours::waiting_line(count, Some(folder), 1, moved)),
+            folders => Some(only_yours::waiting_line(count, None, folders.len(), moved)),
+        }
+    }
+
+    /// The item with its shared folder, while its members cannot open it.
+    fn only_yours_item(&self, id: &str) -> Option<(&OnlyYours, &OnlyYoursItem)> {
+        self.source
+            .only_yours()
+            .iter()
+            .find_map(|folder| folder.items.iter().find(|item| item.id == id).map(|item| (folder, item)))
+    }
+
+    /// Whether the row of this item in Files says "Only you", also after "Not now". Only the rows in view ask, and it
+    /// allocates nothing.
+    pub fn is_only_yours(&self, id: &str) -> bool {
+        self.only_yours_item(id)
+            .is_some_and(|(_, item)| only_the_persons(item) && !self.snapshot().people.iter().any(|share| share.id == id))
+    }
+
+    /// What the details of this item say; `None`: its folder's members can open it, or it is in no shared folder.
+    pub fn only_yours_note(&self, id: &str) -> Option<Note> {
+        let (folder, item) = self.only_yours_item(id)?;
+        // Shared by itself with somebody already: "Only you" would not be true.
+        let others = self.snapshot().people.iter().find(|share| share.id == id).map(|share| share.names.clone());
+        let line = match &item.can_share {
+            Ok(()) if item.moved || others.is_some() => {
+                format!("The people in {} can't open this until you share it.", folder.folder_name)
+            }
+            Ok(()) => "Only you can open this until you share it.".to_string(),
+            Err(WhyNot::Uploading) if others.is_none() => {
+                "Only you can open this. You can share it when it is uploaded.".to_string()
+            }
+            Err(why) => only_yours::why_not(why),
+        };
+        let share = item
+            .can_share
+            .is_ok()
+            .then(|| (only_yours::share_with_words(folder.people.len(), folder.by_link), folder.root_id.clone()));
+        let shared = others.or_else(|| only_the_persons(item).then(|| only_yours::MARK.to_string()));
+        Some(Note { line, share, shared })
+    }
+
+    /// "3 files not shared yet" on the folder's row in Shared (DW-0525b): everything its window People lists under
+    /// "Only you can open".
+    pub fn only_yours_pill(&self, root_id: &str) -> Option<String> {
+        let folder = self.source.only_yours().iter().find(|folder| folder.root_id == root_id)?;
+        (!folder.items.is_empty()).then(|| only_yours::not_shared_yet(&folder.items))
     }
 
     /// Opens the question, one folder after the other. `false`: there is nothing to ask.

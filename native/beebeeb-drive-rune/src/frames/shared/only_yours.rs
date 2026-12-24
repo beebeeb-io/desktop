@@ -593,6 +593,38 @@ pub fn people_share_words(rows: usize, single_folder: bool) -> String {
     }
 }
 
+/// The mark on a row in Files, and "Shared" in the details.
+pub const MARK: &str = "Only you";
+
+/// "3 new files in Lisbon trip aren't shared yet. Only you can open them." `folder`: its name when it is one folder.
+pub fn waiting_line(files: usize, folder: Option<&str>, folders: usize, moved: bool) -> String {
+    let place = folder.map_or_else(|| format!("{} folders you share", count(folders)), str::to_string);
+    let (what, are, them) = match files {
+        1 => ("1 new file".to_string(), "isn't", "it"),
+        n => (format!("{} new files", count(n)), "aren't", "them"),
+    };
+    let who = match (moved, folder) {
+        (false, _) => format!("Only you can open {them}."),
+        (true, Some(folder)) => format!("The people in {folder} can't open {them} yet."),
+        (true, None) => format!("The people in them can't open {them} yet."),
+    };
+    format!("{what} in {place} {are} shared yet. {who}")
+}
+
+/// "3 files not shared yet", "1 folder and 4 files not shared yet".
+pub fn not_shared_yet(items: &[OnlyYoursItem]) -> String {
+    format!("{} not shared yet", what_words(&items.iter().collect::<Vec<_>>()))
+}
+
+/// The button in the details: "Share with 2 people\u{2026}", "Share with 12 people and a link\u{2026}".
+pub fn share_with_words(people: usize, by_link: bool) -> String {
+    match (people, by_link) {
+        (0, true) => "Share with anyone with the link\u{2026}".into(),
+        (0, false) => "Share\u{2026}".into(),
+        _ => format!("Share with {}\u{2026}", people_count(people, by_link)),
+    }
+}
+
 // ---- scenes (the board's samples; nothing here reads a key or a server) ----
 
 #[allow(dead_code)]
@@ -876,6 +908,7 @@ fn tray_scene(s: &mut State, folders: &[(&str, u32)]) {
     use crate::shell::tray::{EngineState, NotShared, TrayInputs};
     let mut inputs = TrayInputs {
         signed_in: true,
+        explorer_ready: true,
         engine: EngineState::Idle,
         files_remaining: Some(0),
         not_shared: folders
@@ -883,7 +916,6 @@ fn tray_scene(s: &mut State, folders: &[(&str, u32)]) {
             .map(|(folder, files)| NotShared {
                 folder: (*folder).to_string(),
                 files: *files,
-                somebody_else: false,
             })
             .collect(),
         ..TrayInputs::default()

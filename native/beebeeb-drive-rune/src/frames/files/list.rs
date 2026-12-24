@@ -10,11 +10,12 @@
 use std::borrow::Cow;
 
 use super::SortBy;
+use crate::frames::shared::dialogs::only_yours::MARK as ONLY_YOU;
 use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{type_, Theme};
-use crate::ui::file_list::{file_tile, format_date, pc_glyph, shared_cell, Fit, PcState, ROW_H};
+use crate::ui::file_list::{file_tile, format_date, pc_glyph, shared_cell, Fit, PcState, COL_SHARED_W, ROW_H};
 use crate::ui::file_row::{self, RowLook};
 use crate::ui::kit;
 use crate::State;
@@ -122,7 +123,10 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                                     let k = format!("row-{shown}");
                                     let tile = super::long_list::picture_tile(s, &k, item, &t);
                                     let lit = s.is_selected(i) || dropping;
-                                    file_row_full(shown, item, lit, date, field, tile, uploading, downloading, fit, &t)
+                                    let only_you = s.frames.shared.is_only_yours(&item.id);
+                                    file_row_full(
+                                        shown, item, lit, date, field, tile, uploading, downloading, only_you, fit, &t,
+                                    )
                                 }
                             };
                             if dropping {
@@ -315,7 +319,7 @@ pub fn file_row(
     uploading: Option<super::uploads::UploadState>,
     t: &Theme,
 ) -> El {
-    file_row_full(i, item, selected, date, renaming, None, uploading, None, Fit::ALL, t)
+    file_row_full(i, item, selected, date, renaming, None, uploading, None, false, Fit::ALL, t)
 }
 
 /// [`file_row`], with the tile to draw in place of the kind's own (a fixture's picture).
@@ -329,7 +333,19 @@ pub fn file_row_with(
     tile: Option<El>,
     t: &Theme,
 ) -> El {
-    file_row_full(i, item, selected, date, renaming, tile, None, None, Fit::ALL, t)
+    file_row_full(i, item, selected, date, renaming, tile, None, None, false, Fit::ALL, t)
+}
+
+/// "Only you" in the Shared column (DW-0524): in a shared folder, and its members cannot open it.
+fn only_you_cell(k: &str, t: &Theme) -> El {
+    rune::row()
+        .key("shared-cell")
+        .w(COL_SHARED_W)
+        .min_w(0.0)
+        .center_y()
+        .gap(scale::space::S4)
+        .child(kit::glyph(format!("{k}-only-icon"), &crate::theme::icons_files::ONE_PERSON, 12.0, t.text_secondary))
+        .child(kit::label(format!("{k}-only"), ONLY_YOU, type_::STATUS_STRONG.lh(14.0), t.text_secondary))
 }
 
 /// The row with everything it can show: `tile` in place of the kind's own, and `uploading`,
@@ -344,6 +360,7 @@ fn file_row_full(
     tile: Option<El>,
     uploading: Option<super::uploads::UploadState>,
     downloading: Option<super::keeping::Download>,
+    only_you: bool,
     fit: Fit,
     t: &Theme,
 ) -> El {
@@ -505,7 +522,7 @@ fn file_row_full(
         }
     }
     if fit.shared {
-        cells.push(shared_cell(&k, item, meta, surface, t));
+        cells.push(if only_you { only_you_cell(&k, t) } else { shared_cell(&k, item, meta, surface, t) });
     }
     if fit.pc {
         cells.push(pc);
@@ -516,10 +533,14 @@ fn file_row_full(
         ..RowLook::default()
     };
     let shown = if marks_has_field { "" } else { item.name.as_str() };
+    let mut name = row_name(item, &date, &size_text);
+    if only_you {
+        name.push_str(", only you can open it");
+    }
     // The list's one Tab stop is the table (`rows`): a row takes no focus of its own.
     file_row::row_with(
         &k,
-        &row_name(item, &date, &size_text),
+        &name,
         tile,
         shown,
         marks,

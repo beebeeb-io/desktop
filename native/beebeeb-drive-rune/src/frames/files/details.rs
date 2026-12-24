@@ -4,12 +4,14 @@
 
 use super::source::Details;
 use super::Intent;
+use crate::frames::shared::dialogs::only_yours_flow::Note;
 use crate::source::DriveItem;
-use crate::theme::icons;
+use crate::theme::{icons, icons_files};
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
 use crate::ui::detail_pane::{action_button, encrypted_badge, meta_row, page_preview, pane, preview};
-use crate::ui::{file_list, kit};
+use crate::ui::button::{self, ButtonKeys, ButtonState, Size, Variant};
+use crate::ui::{banner, file_list, kit};
 use crate::State;
 use rune::{col, el, row, El, Span, Tx};
 
@@ -45,12 +47,49 @@ fn offline_card(key: &str, title: &str, sub: &str, on: bool, t: &Theme) -> El {
         )
 }
 
+/// Who can open this item of a shared folder, and the button that opens its folder's question (DW-0524, DW-0535b).
+/// Keys: `only-note`, `only-note-icon`, `only-note-line`, `only-share-box`, `only-share-btn`.
+fn only_yours_note(note: Note, t: &Theme) -> El {
+    let (wash, ink) = banner::tone(banner::Tone::Neutral, t);
+    let mut words = col()
+        .key("only-note-text")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(scale::space::S8)
+        .items_start()
+        .child(kit::label("only-note-line", note.line, banner::TEXT, t.text_secondary).wrap());
+    if let Some((label, root)) = note.share {
+        let keys = ButtonKeys {
+            root: "only-share-box".into(),
+            icon: "only-share-icon".into(),
+            label: "only-share-btn".into(),
+        };
+        words = words.child(banner::pressable(
+            button::button(keys, &label, None, Variant::Secondary, Size::Sm, ButtonState::Enabled, t),
+            move |s: &mut State, _: &mut Tx| {
+                s.frames.shared.open_only_yours_of(&root);
+            },
+        ));
+    }
+    row()
+        .key("only-note")
+        .w_full()
+        .px(scale::space::S12)
+        .py(scale::space::S9)
+        .gap(scale::space::S10)
+        .items_start()
+        .radius(radius::LG)
+        .fill(wash)
+        .child(kit::glyph("only-note-icon", &icons_files::ONE_PERSON, 16.0, ink))
+        .child(words)
+}
+
 /// The width of `ui::detail_pane`'s pane, kept free while nothing is selected.
 const PANE_W_EMPTY: f32 = 284.0;
 
 /// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar.
-pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &Theme) -> El {
-    let Some((item, d)) = item else {
+pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Option<bool>, t: &Theme) -> El {
+    let Some((item, d, note)) = item else {
         // Its place stays, bare: the list must not shrink under the pointer when a click selects a row, or
         // the second click of a double-click lands on the pane that just opened and the row never opens.
         return el().key("detail-pane-empty").w(PANE_W_EMPTY).h_full();
@@ -144,6 +183,7 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                 ),
         )
         .child(encrypted_badge(t))
+        .children(note.map(|note| only_yours_note(note, t)))
         .child(facts)
         .child(offline)
         .children(free_up)
