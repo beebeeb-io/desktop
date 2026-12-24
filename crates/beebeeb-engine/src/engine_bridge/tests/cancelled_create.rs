@@ -11,9 +11,9 @@ fn queued(bridge: &EngineBridge, id: &str) -> Vec<PendingOperation> {
     bridge.db.list_operations_for_file(id).unwrap()
 }
 
-/// The delete of `id`, just queued.
+/// The delete of `id`, for good, just queued.
 fn deleted(bridge: &EngineBridge, id: &str) -> PendingOperation {
-    bridge.queue_finder_delete(id, None).unwrap();
+    bridge.queue_finder_delete_for_good(id, None).unwrap();
     let trash = queued(bridge, id).pop().expect("the delete is queued");
     assert_eq!(trash.kind, OperationKind::TrashFile);
     trash
@@ -58,6 +58,32 @@ async fn a_new_file_there_is_no_room_for_stays_deleted() {
         bridge.process_due_operations(&sync_root, now_secs() + 100_000).await.unwrap();
         assert_eq!(server.finish().inits.len(), inits, "{at:?}: it is not sent again");
     }
+}
+
+/// A Mac: moved to the Trash the refused file keeps its only copy, however often the system asks. It can be put back, and it
+/// goes once the person deletes it for good from there.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_refused_new_file_in_the_trash_keeps_its_bytes_until_it_is_deleted_for_good() {
+    let (dir, sync_root, server, bridge) = rule3_setup([205u8; 32]);
+    let id = fp_create(&bridge, dir.path(), "new.txt", b"new").outcome_file_id();
+    refuse(&server, Refused::Init, &id, ("413 Payload Too Large", json!({ "error": "quota_exceeded" })));
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    let staged = queued(&bridge, &id).remove(0).payload_path.unwrap();
+    for _ in 0..2 {
+        bridge.queue_finder_delete(&id, None).unwrap();
+        bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+        assert_eq!(queued(&bridge, &id).len(), 2, "the upload and one delete");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new");
+    }
+    assert!(bridge.db.undo_unsent_trash(&id, &HashSet::new()).unwrap(), "it can be put back");
+    assert_ne!(bridge.db.get_file(&id).unwrap().unwrap().status, FileStatus::Trashing);
+    bridge.queue_finder_delete(&id, None).unwrap();
+    bridge.queue_finder_delete_for_good(&id, None).unwrap();
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    assert!(queued(&bridge, &id).is_empty() && bridge.db.get_file(&id).unwrap().is_none());
+    assert!(!Path::new(&staged).exists());
+    drop(server.finish());
 }
 
 /// The account has the file already, only its landing here is still to come: the delete waits and is sent after it.

@@ -169,6 +169,26 @@ pub(super) fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Resu
     Ok(true)
 }
 
+/// The folder `file_id` is live again, and something in it stays in the Trash. That is an item at the top of the Trash now,
+/// no longer in the folder: a change-log row each, or Finder keeps the ones it knew and shows them in the live folder.
+pub(super) fn log_what_stays_in_trash_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let stay: Vec<String> = conn
+        .prepare_cached(
+            "WITH RECURSIVE live(id) AS (
+                 SELECT file_id FROM files WHERE file_id = ?1 AND status != 'trashing'
+                 UNION
+                 SELECT f.file_id FROM live CROSS JOIN files f ON f.parent_id = live.id WHERE f.status != 'trashing'
+             )
+             SELECT f.file_id FROM live CROSS JOIN files f ON f.parent_id = live.id WHERE f.status = 'trashing'",
+        )?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    for id in stay {
+        record_file_change_conn(&conn, &id, FpChangeKind::Modified, None)?;
+    }
+    Ok(())
+}
+
 /// 0.9.4: the folder `file_id` did not go to the Trash after all: it and what went with it are live again, but for what
 /// has a trash of its own waiting.
 pub(super) fn untrash_folder_conn(conn: &Connection, file_id: &str) -> Result<()> {

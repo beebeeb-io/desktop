@@ -29,16 +29,34 @@ fn folders_of_send_conn(
 }
 
 /// Make a change due now, as Try again does (`retry_unsent_change`): never one that is held, parked, being sent, or
-/// that the checks before a send refuse. `true`: it is due.
+/// that the checks before a send refuse. `true`: it is due. A save from Finder on an older version is asked all the same: it
+/// names that version, so the server refuses it and the person gets the choice between the two. A create names none.
 fn rearm_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
-    if presend_block_conn(conn, op_id)?.is_some() {
-        return Ok(false);
+    match presend_block_conn(conn, op_id)? {
+        None => {}
+        Some(crate::held_queue::PresendBlock::Superseded) if is_finder_save_conn(conn, op_id)? => {}
+        Some(_) => return Ok(false),
     }
     Ok(conn.execute(
         "UPDATE operation_queue SET attempts = 0, next_retry_at = ?2, last_error = NULL, updated_at = ?2
          WHERE op_id = ?1 AND paused_reason IS NULL AND last_error_class IS NULL AND claim_id IS NULL",
         params![op_id, now],
     )? == 1)
+}
+
+/// Whether `op_id` is a save made in Finder of a file the account has, with its staged copy and the version it was made on.
+fn is_finder_save_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    let staged: Option<String> = conn
+        .prepare_cached(
+            "SELECT payload_path FROM operation_queue
+              WHERE op_id = ?1 AND kind = 'upload_version' AND write_id IS NOT NULL AND base_version IS NOT NULL
+                AND payload_path IS NOT NULL
+                AND CASE WHEN json_valid(metadata_json)
+                    THEN json_extract(metadata_json, '$.operation') END IS NOT 'create_file'",
+        )?
+        .query_row(params![op_id], |row| row.get(0))
+        .optional()?;
+    Ok(staged.is_some_and(|path| std::path::Path::new(&path).exists()))
 }
 
 impl StateDb {
@@ -130,7 +148,8 @@ impl StateDb {
 
     /// The changes that stopped because their folder was in the Trash, and whose folder is live again: due now. How it
     /// was restored does not matter. A new file's row that came out of the Trash with the folder is an upload again, and
-    /// so is the row of any file changed in Finder, which was shown as not sent.
+    /// so is the row of any file changed in Finder, which was shown as not sent. On a Mac also the create of an item that has
+    /// a delete of its own in the queue: that waits for the create, and the item stays in the Trash meanwhile.
     pub fn rearm_ops_of_restored_folders(&self, now: i64) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -146,9 +165,15 @@ impl StateDb {
                  FROM operation_queue
                  WHERE {SENT_INTO_A_FOLDER_SQL} AND last_error = '{STOPPED_PARENT_TRASHED}' AND attempts >= max_attempts
                    AND NOT EXISTS (SELECT 1 FROM files f
-                                   WHERE f.file_id = operation_queue.file_id AND f.status = 'trashing')"
+                                   WHERE f.file_id = operation_queue.file_id AND f.status = 'trashing'
+                                     AND NOT (?1 AND (operation_queue.kind = 'create_folder'
+                                                      OR CASE WHEN json_valid(operation_queue.metadata_json)
+                                                         THEN json_extract(operation_queue.metadata_json, '$.operation')
+                                                         END IS 'create_file')
+                                              AND EXISTS (SELECT 1 FROM operation_queue t
+                                                          WHERE t.file_id = f.file_id AND t.kind = 'trash_file')))"
             ))?
-            .query_map([], |row| {
+            .query_map(params![cfg!(target_os = "macos")], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,

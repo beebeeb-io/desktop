@@ -583,6 +583,7 @@ fn a_finder_save_on_its_way_holds_the_update_back() {
         max_attempts: 25,
         paused: false,
         completed: false,
+        waits_for_folder: false,
     };
     let none = HashSet::new();
     assert!(finder_save_waits(std::slice::from_ref(&save), &none));

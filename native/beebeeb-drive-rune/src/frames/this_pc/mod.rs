@@ -268,7 +268,9 @@ impl Ui {
     }
 
     /// The filter Sync history opens on: Problems (DW-0428) when that is asked and there is a problem to list, else All.
+    /// Without an earlier search, which could hide it.
     pub fn start_on(&mut self, problems: bool) {
+        self.search.clear();
         self.filter = if problems && self.problem_count() > 0 {
             Filter::Problems
         } else {

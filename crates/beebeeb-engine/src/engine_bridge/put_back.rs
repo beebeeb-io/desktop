@@ -13,18 +13,20 @@ use crate::state_db::PutBack;
 pub(super) enum OutOfTrash {
     /// The item is live again, at the place it had.
     Back,
-    /// The folder it goes to takes no items: nothing was written, it is still in the Trash.
+    /// The folder it goes to takes no items, or it is in a folder that is in the Trash: nothing was written, it is still in
+    /// the Trash.
     Stays,
 }
 
 impl EngineBridge {
     /// `row` is in the Trash and `target` moves it out. Everything the move needs is looked at first, so a refused one
-    /// leaves the item in the Trash. [`ItemInTrash`]: it went there with its folder and comes back with that, or it is in
-    /// somebody else's Trash.
+    /// leaves the item in the Trash. [`ItemInTrash`]: it is in somebody else's Trash.
     pub(super) fn take_out_of_trash(&self, target: &FinderWriteTarget, row: &FileEntry) -> anyhow::Result<OutOfTrash> {
         let file_id = row.file_id.as_str();
+        // It comes back with its folder. Finder can still show it by itself, deleted before the folder was: the answer says
+        // where it is, so it goes back there. A refusal would leave it in the new folder, on this Mac only.
         if self.is_in_trash(row.parent_id.as_deref())? {
-            return Err(anyhow::Error::new(ItemInTrash));
+            return Ok(OutOfTrash::Stays);
         }
         let contract = self.ensure_item_allows_shared_write(file_id, "move")?;
         self.refuse_protected_drive_change(file_id, target, contract.as_ref())?;

@@ -5,7 +5,9 @@
 //! folder deleted from here (`trash_undo_folders`); for any other the account's own list says it, after the restore
 //! ([`StateDb::mark_still_trashed`]).
 
-use super::removals::{Inside, flip_out_of_trash_conn, mark_trashing_conn, pruned_row_conn, subtree_conn};
+use super::removals::{
+    Inside, flip_out_of_trash_conn, log_what_stays_in_trash_conn, mark_trashing_conn, pruned_row_conn, subtree_conn,
+};
 use super::*;
 use std::collections::HashSet;
 
@@ -65,12 +67,13 @@ fn leave_trash_conn(conn: &Connection, file_id: &str, known: &str) -> Result<Vec
     if flip_out_of_trash_conn(conn, &root)? {
         left.push(root);
     }
+    log_what_stays_in_trash_conn(conn, file_id)?;
     Ok(left)
 }
 
-/// Whether `op` waits for a restore: one of its own item queued before it, or one of a folder its item is in or goes into.
-/// The account still has the item in its Trash until then and refuses the change. A restore that is given up is not
-/// waited for.
+/// Whether `op` waits for a restore: one of its own item queued before it, or one of a folder its item is in, goes into, or
+/// was moved out of by a change that is not sent yet. The account still has the item in its Trash until then and refuses the
+/// change (a restore it takes, but puts the item at the top level). A restore that is given up is not waited for.
 pub(super) fn waits_for_a_restore_conn(conn: &Connection, op: &PendingOperation) -> Result<bool> {
     let waits = matches!(
         op.kind,
@@ -80,6 +83,7 @@ pub(super) fn waits_for_a_restore_conn(conn: &Connection, op: &PendingOperation)
             | OperationKind::UploadVersion
             | OperationKind::CreateFolder
             | OperationKind::TrashFile
+            | OperationKind::RestoreFile
     );
     if !waits {
         return Ok(false);
@@ -104,7 +108,19 @@ pub(super) fn waits_for_a_restore_conn(conn: &Connection, op: &PendingOperation)
             .flatten(),
         None => None,
     };
-    for folder in [folder.as_deref(), op.parent_id.as_deref()].into_iter().flatten() {
+    // Of every change of the file: a later save must not pass the move that waits.
+    let left: Vec<String> = conn
+        .prepare_cached(
+            "SELECT DISTINCT gone FROM (
+                 SELECT CASE WHEN json_valid(metadata_json)
+                             THEN json_extract(metadata_json, '$.vacated_parent_id') END AS gone
+                   FROM operation_queue WHERE file_id = ?1 AND attempts < max_attempts)
+              WHERE gone IS NOT NULL AND gone != ''",
+        )?
+        .query_map(params![op.file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    let near = [folder.as_deref(), op.parent_id.as_deref()].into_iter().flatten();
+    for folder in near.chain(left.iter().map(String::as_str)) {
         if super::trash_fold::is_asked_conn(conn, folder, OperationKind::RestoreFile, true)? {
             return Ok(true);
         }

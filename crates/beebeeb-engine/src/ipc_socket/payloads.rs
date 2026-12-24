@@ -143,6 +143,15 @@ fn file_entry_payload_from_read(
             payload.capabilities |= CAP_REPARENT;
         }
     }
+    // What the account never had can be deleted for good from here: nothing but this Mac has it, and an item there is no
+    // room for would otherwise stay in the Trash.
+    if entry.status == crate::state_db::FileStatus::Trashing
+        && entry.remote_updated_at <= 0
+        && matches!(&read, Ok(Some(p)) if p.contract.namespace == crate::state_db::Namespace::MyFiles
+            && p.contract.current_version <= 0)
+    {
+        payload.capabilities |= CAP_DELETE;
+    }
     // A row outside every Backups tree is never protected: skip the per-row read of the roots.
     if known_tree.is_none_or(|tree| tree.below_root(&entry.path).is_some()) {
         crate::backup_protect::with_own_backups(|own| apply_protection(db, own, entry, &mut payload));

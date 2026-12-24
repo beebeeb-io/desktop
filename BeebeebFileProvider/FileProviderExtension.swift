@@ -445,12 +445,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private func queueServerTrash(
         identifier: NSFileProviderItemIdentifier,
         baseVersion: NSFileProviderItemVersion,
+        forGood: Bool,
         completionHandler: @escaping (Error?) -> Void
     ) {
         do {
             _ = try ipc.queueDeleteItem(
                 itemIdentifier: identifier,
-                baseVersionIdentifier: Self.versionIdentifier(baseVersion)
+                baseVersionIdentifier: Self.versionIdentifier(baseVersion),
+                forGood: forGood
             )
             completionHandler(nil)
             signalErrorResolvedIfPending()
@@ -640,7 +642,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             {
                 queueServerTrash(
                     identifier: item.itemIdentifier,
-                    baseVersion: version
+                    baseVersion: version,
+                    forGood: false
                 ) { error in
                     if let error {
                         completionHandler(nil, [], false, error)
@@ -725,6 +728,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             queueServerTrash(
                 identifier: identifier,
                 baseVersion: version,
+                forGood: true,
                 completionHandler: completionHandler
             )
             progress.completedUnitCount = 1

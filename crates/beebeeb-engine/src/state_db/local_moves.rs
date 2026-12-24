@@ -294,6 +294,23 @@ impl StateDb {
             |r| r.get::<_, bool>(0),
         )
     }
+
+    /// [`Self::has_queued_create_for`], but only a create that is still tried: not one that stopped, is given up or is not
+    /// allowed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn has_tried_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE (kind IN ('create_folder', 'upload_file')
+                      OR (kind = 'upload_version' AND CASE WHEN json_valid(metadata_json)
+                              THEN json_extract(metadata_json, '$.operation') END = 'create_file'))
+                 AND attempts < max_attempts AND COALESCE(paused_reason, '') != 'permission'
+                 AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
+            params![file_id, parent_id],
+            |r| r.get::<_, bool>(0),
+        )
+    }
 }
 
 impl StateDb {

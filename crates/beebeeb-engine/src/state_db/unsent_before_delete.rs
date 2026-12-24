@@ -99,6 +99,12 @@ impl StateDb {
         has_uploads_conn(&self.0.lock().expect("state_db mutex poisoned"))
     }
 
+    /// Whether an item is in the Trash here.
+    pub fn has_trashed_rows(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE status = 'trashing')", [], |row| row.get(0))
+    }
+
     pub fn unsent_keeping(&self) -> Result<UnsentKeeping> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let stored: Option<String> = conn

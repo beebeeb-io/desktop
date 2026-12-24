@@ -65,3 +65,59 @@ async fn a_save_stops_in_a_trashed_folder_but_not_when_it_brings_its_file_there(
         drop(server.finish());
     }
 }
+
+/// The folder is deleted for good: what stopped for it goes up at the top level, live here as in the account.
+#[tokio::test]
+async fn a_new_file_goes_up_once_its_trashed_folder_is_deleted_for_good() {
+    let (dir, sync_root, server, bridge) = rule3_setup([208u8; 32]);
+    seed_folder_row(&bridge, OLD, "Reports");
+    let id = fp_create_in(&bridge, dir.path(), OLD, "a.txt", b"one").outcome_file_id();
+    bridge.db.mark_subtree_trashing(OLD).unwrap();
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    bridge.db.delete_file_subtree(OLD).unwrap();
+    let row = bridge.db.get_file(&id).unwrap().unwrap();
+    assert_eq!((row.path.as_str(), row.parent_id, row.status), ("a.txt", None, FileStatus::Uploading));
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(bridge.db.list_operations_for_file(&id).unwrap().is_empty(), "it was sent");
+    assert_eq!(server.finish().inits.len(), 1);
+}
+
+/// A new folder that stopped for its trashed folder is no dead row for a list that comes right after the restore.
+#[test]
+fn a_new_folder_that_waited_for_its_folder_survives_the_next_list() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([209u8; 32]);
+    seed_folder_row(&bridge, OLD, "Reports");
+    seed_folder_row(&bridge, SUB, "Reports/Q1");
+    let mut below = bridge.db.get_file(SUB).unwrap().unwrap();
+    below.parent_id = Some(OLD.into());
+    below.remote_updated_at = 0;
+    bridge.db.upsert_file(&below).unwrap();
+    let create = PendingOperation {
+        op_id: "create-of-sub".into(),
+        kind: OperationKind::CreateFolder,
+        file_id: Some(SUB.into()),
+        parent_id: Some(OLD.into()),
+        target_path: None,
+        metadata_json: None,
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    bridge.db.enqueue_operation(&create).unwrap();
+    bridge
+        .db
+        .record_operation_attempt(&create.op_id, 25, 0, Some(crate::state_db::STOPPED_PARENT_TRASHED))
+        .unwrap();
+    let listed = HashSet::from([OLD.to_string()]);
+    crate::drive_v2::model::drop_absent_rows(&bridge.db, &listed, now_secs() + 1).unwrap();
+    assert!(bridge.db.get_file(SUB).unwrap().is_some());
+    assert_eq!(bridge.db.list_operations_for_file(SUB).unwrap().len(), 1);
+    drop(server.finish());
+}

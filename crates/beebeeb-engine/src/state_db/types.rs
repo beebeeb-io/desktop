@@ -918,6 +918,8 @@ pub struct WaitingRow {
     pub paused: bool,
     /// `upload_resume.completed_version` is set: the server has these bytes (§8 item 3).
     pub completed: bool,
+    /// It stopped because its folder was in the Trash, and goes on once that is live again: the account refused nothing.
+    pub waits_for_folder: bool,
 }
 
 /// Spec 2026-10-10 §5.2 step 8: what the purge guard read. `unkept`: waiting changes the keep step did not keep or

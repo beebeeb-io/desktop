@@ -142,3 +142,31 @@ fn what_the_account_still_has_in_its_trash_goes_back_there() {
     assert!(!in_trash(&bridge, OTHER), "not in the folder");
     drop(server.finish());
 }
+
+/// A file moved out of a folder that was put back: the account has it in its Trash until the folder is restored.
+#[test]
+fn a_move_out_of_a_folder_that_was_put_back_waits_for_that_folder() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([187u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    deleted_and_sent(&bridge, DOCS);
+    put(&bridge, DOCS, "Docs", None, FinderWriteItemKind::Folder);
+    put(&bridge, FILE, "notes.txt", Some(OTHER), FinderWriteItemKind::File);
+    let moved = ops(&bridge, FILE).remove(0);
+    assert!(waits(&bridge, &moved.op_id));
+    bridge.db.remove_operation(&ops(&bridge, DOCS)[0].op_id).unwrap();
+    assert!(!waits(&bridge, &moved.op_id));
+    drop(server.finish());
+}
+
+/// A stop while the delete was being sent: the account may have it, so putting the file back asks for its restore.
+#[test]
+fn a_delete_that_was_being_sent_at_a_stop_is_restored_in_the_account() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([188u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    bridge.queue_finder_delete(FILE, None).unwrap();
+    assert!(!waits(&bridge, &ops(&bridge, FILE)[0].op_id));
+    bridge.db.engine_start_repair().unwrap();
+    put(&bridge, FILE, "notes.txt", Some(DOCS), FinderWriteItemKind::File);
+    assert_eq!(kinds(&bridge, FILE), [OperationKind::RestoreFile]);
+    drop(server.finish());
+}

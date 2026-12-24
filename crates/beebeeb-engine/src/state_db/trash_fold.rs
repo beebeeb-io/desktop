@@ -523,6 +523,32 @@ fn goes_with_its_folder_conn(tx: &Connection, file_id: &str) -> Result<()> {
 const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission', 'quota') OR q.attempts >= q.max_attempts
       OR COALESCE(q.last_error, '') IN ('quota_exceeded', 'account_refused', 'item_key_not_here'))";
 
+/// The key in a queued trash's metadata that says the person deleted the item for good, not to the system's Trash.
+pub(crate) const FOR_GOOD_KEY: &str = "for_good";
+
+/// Whether dropping the item `item` with what is in it loses bytes the person can still put back: a Mac's Trash shows the
+/// item, but its only copy is the staged one here, so that goes only once the person deleted it for good. Elsewhere the
+/// system's own Trash has the bytes.
+fn is_last_copy_in_trash_conn(conn: &Connection, item: &str) -> Result<bool> {
+    if !cfg!(target_os = "macos") {
+        return Ok(false);
+    }
+    conn.prepare_cached(&format!(
+        "WITH RECURSIVE inside(file_id) AS (
+             SELECT ?1
+             UNION
+             SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+         )
+         SELECT NOT EXISTS (SELECT 1 FROM operation_queue t
+                             WHERE t.file_id = ?1 AND t.kind = 'trash_file'
+                               AND CASE WHEN json_valid(t.metadata_json)
+                                   THEN json_extract(t.metadata_json, '$.{FOR_GOOD_KEY}') END = 1)
+            AND EXISTS (SELECT 1 FROM inside CROSS JOIN operation_queue q ON q.file_id = inside.file_id
+                         WHERE q.kind IN ('upload_version', 'upload_file') AND q.payload_path IS NOT NULL)"
+    ))?
+    .query_row(params![item], |row| row.get(0))
+}
+
 /// The trash `op` waits for the create of an item the server never had, and that create is not on its way: both go, with
 /// the item's row, and nothing is sent. Returns the staged copies released, to unlink after the commit. `None`: not so,
 /// nothing is written; the trash waits.
@@ -534,6 +560,7 @@ const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission
 /// - A folder: only one whose create was refused, or waits for a folder that is not made yet (so it was never sent). One
 ///   whose answer was lost may be on the server and is waited for. And only when all that is in it is new and in the
 ///   Trash too, with nothing else queued into it: a file moved out keeps the folder its create names.
+/// - On a Mac never with the last copy of a file that the person can still put back ([`is_last_copy_in_trash_conn`]).
 pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Result<Option<Vec<String>>> {
     let Some(item) = op.file_id.as_deref().filter(|_| op.kind == OperationKind::TrashFile) else {
         return Ok(None);
@@ -553,7 +580,7 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
         params![item],
         |row| row.get(0),
     )?;
-    if !new_here {
+    if !new_here || is_last_copy_in_trash_conn(tx, item)? {
         return Ok(None);
     }
     let refused_create = REFUSED_CREATE_SQL.replace("q.", "c.");
@@ -745,9 +772,37 @@ impl StateDb {
         for row in &rows {
             take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
         }
+        super::removals::log_what_stays_in_trash_conn(&tx, file_id)?;
         ask_again_conn(&tx, &restores)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The person deletes the item `file_id`, which is in the Trash, for good (a Mac). Whether a delete that says so is still
+    /// to be queued: for an item the server never had, whose own delete is not in the queue. One that is gets the mark, and
+    /// is due. For an item the server has nothing is written: that is in the account's Trash.
+    pub fn unsent_trash_is_for_good(&self, file_id: &str, now: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let never_sent: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND namespace = 'my_files'
+                              AND current_version <= 0 AND remote_updated_at <= 0)",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        if !never_sent {
+            return Ok(false);
+        }
+        let marked = conn.execute(
+            &format!(
+                "UPDATE operation_queue
+                    SET metadata_json = json_set(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{{}}' END,
+                                                 '$.{FOR_GOOD_KEY}', json('true')),
+                        next_retry_at = MIN(next_retry_at, ?2)
+                  WHERE file_id = ?1 AND kind = 'trash_file'"
+            ),
+            params![file_id, now],
+        )?;
+        Ok(marked == 0)
     }
 
     /// The server refused the trash `op`, sent under `claim_id`, for good: it leaves the queue, and the item is live again,

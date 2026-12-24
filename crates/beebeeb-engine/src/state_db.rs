@@ -654,6 +654,7 @@ mod trash_fold;
 mod put_back;
 #[cfg(target_os = "macos")]
 pub(crate) use put_back::{ASK_WHAT_STAYS_KEY, ids_of_listed};
+pub(crate) use trash_fold::FOR_GOOD_KEY;
 pub use put_back::PutBack;
 // 0.9.4: the deletes that were not done, listed for the person.
 mod refused_deletes;

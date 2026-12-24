@@ -497,8 +497,11 @@ pub fn drop_absent_rows_with(
         if seen.contains(&file_id) {
             continue;
         }
-        if ops.iter().any(|op| op.paused || op.attempts < op.max_attempts) {
-            continue; // still in flight: the snapshot cannot contradict it
+        if ops
+            .iter()
+            .any(|op| op.paused || op.attempts < op.max_attempts || op.waits_for_folder)
+        {
+            continue; // still in flight, or it goes on now that its folder is live: the snapshot cannot contradict it
         }
         let Some(entry) = db.get_file(&file_id)? else {
             continue;

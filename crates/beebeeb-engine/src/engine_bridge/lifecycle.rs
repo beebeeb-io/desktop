@@ -1190,7 +1190,7 @@ impl EngineBridge {
                             && matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
                             && !refused_rename
                             && (finder_write_failure_is_transient(class, &error)
-                                || (self.create_not_landed(&op) && !self.holds_back_a_later_change(&op)?))
+                                || (self.waits_for_a_create(&op) && !self.holds_back_a_later_change(&op)?))
                         {
                             AttemptCount::UpToTheBackoffCap
                         } else {
@@ -1319,6 +1319,19 @@ impl EngineBridge {
             .unwrap_or(false)
             // A file made in the sync folder is queued as an upload that says so.
             || self.db.has_unsent_create(file_id).unwrap_or(true)
+    }
+
+    /// Whether `op`, a rename or move, is asked again however often it is refused, as its item or the folder it goes into is
+    /// not made yet. On a Mac not for a create that stopped or was given up: nothing else ends the move there, and until it
+    /// is put back the file is shown where the account does not have it, with later saves stopped behind it.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn waits_for_a_create(&self, op: &PendingOperation) -> bool {
+        if !cfg!(target_os = "macos") {
+            return self.create_not_landed(op);
+        }
+        op.file_id
+            .as_deref()
+            .is_some_and(|file_id| self.db.has_tried_create_for(file_id, op.parent_id.as_deref()).unwrap_or(true))
     }
 
     /// Whether the item of `op`, a move into a folder that is not made yet, was deleted or moved on after it. A Mac sends
