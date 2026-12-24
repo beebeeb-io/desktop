@@ -133,7 +133,7 @@ pub fn status(viewing: &Viewing) -> String {
 /// player's; this is the board's drawing of them, working: play and pause, the time, the track.
 fn player(ui: &Ui, viewing: &Viewing, seconds: u32, t: &Theme) -> El {
     let white = Color::WHITE;
-    let playing = ui.viewer.as_ref().is_some_and(|v| v.playing);
+    let playing = !ui.source.answers_later() && ui.viewer.as_ref().is_some_and(|v| v.playing);
     let played = viewing.played_ms as f32 / (seconds.max(1) as f32 * 1000.0);
     let _ = t;
     // A length this PC cannot say is not written as 0:00 over a real video.
