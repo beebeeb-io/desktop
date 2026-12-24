@@ -166,7 +166,7 @@ impl<C: CredentialStores> Engine<C> {
         // "Not now" (or left out). Any answer that does not prove nobody is there counts as shared.
         let read_shared = |path: &str| -> Option<Value> {
             match self.link_send(&run, get(path)) {
-                Ok(resp) if resp.status == 501 => Some(Value::Null),
+                Ok(resp) if resp.status == 501 && path == FOLDER_LINKS => Some(Value::Null),
                 Ok(resp) if resp.ok() && resp.body.is_object() => Some(resp.body),
                 _ => None,
             }
@@ -175,7 +175,15 @@ impl<C: CredentialStores> Engine<C> {
             (Some(sent), Some(links)) => crate::app::shares_api::shared_with_somebody(&sent, &links, id, run.key()),
             _ => true,
         };
-        let leave_out = !shared_before;
+        // What a first share hands out: noted here, and with no change in the queue any more.
+        let noted = if shared_before {
+            Vec::new()
+        } else {
+            state
+                .with(|db| db.owed_share_keys(id))
+                .map_err(state_refusal)?
+                .map_err(|_| FolderLinkError::Refused)?
+        };
 
         let input = FolderLinkInput {
             folder_id: id,
@@ -211,7 +219,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             // A folder that is shared already leaves out the items answered "Not now" (or left out), read at this
             // moment: nothing that was answered that way goes to this link.
-            if leave_out {
+            if shared_before {
                 let owed = state
                     .with(|db| db.owed_share_key_ids(id))
                     .map_err(state_refusal)?
@@ -221,8 +229,9 @@ impl<C: CredentialStores> Engine<C> {
             let resp = self.link_send(&run, request)?;
             step = flow.on_response(resp).map_err(flow_refusal)?;
         };
-        if leave_out {
-            let forgotten = state.with(|db| db.forget_all_owed_share_keys(id));
+        if !noted.is_empty() {
+            let ids = noted.iter().map(|owed| owed.item.as_str());
+            let forgotten = state.with(|db| db.forget_owed_share_keys(id, ids));
             if !matches!(forgotten, Ok(Ok(()))) {
                 tracing::warn!("share link: the noted keys could not be forgotten");
             }

@@ -1097,11 +1097,13 @@ impl EngineBridge {
         // Nothing of a new item in somebody else's folder is sent, nor asked.
         self.wait_for_new_in_share(op)?;
         // A new folder in somebody else's folder under a foreign-class id: its own create in the share may be there
-        // already (its answer lost), and its move to an own folder is its own op.
-        if matches!(
+        // already (its answer lost), and its move to an own folder is its own op. The server is asked at every try: a
+        // key write that was held leaves the attempts at 0.
+        let foreign = matches!(
             beebeeb_core::item_id::item_class(file_id),
             Ok(beebeeb_core::item_id::ItemClass::Foreign)
-        ) && matches!(
+        );
+        if foreign && matches!(
             self.db.place_of_new(op.parent_id.as_deref())?,
             crate::state_db::PlaceOfNew::OwnDrive
         ) {
@@ -1111,7 +1113,7 @@ impl EngineBridge {
                 Err(error) => Err(error.into()),
             };
         }
-        if op.attempts == 0 {
+        if op.attempts == 0 && !foreign {
             return Ok(false);
         }
         match self.api.get_file(file_id).await {

@@ -248,11 +248,18 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(resp)) if resp.ok() && resp.body.is_object() => Some(resp.body),
                 _ => None,
             };
-            let leave_out = match &links {
-                Some(links) if !crate::app::shares_api::shared_with_somebody(&sent, links, item, &run.key) => {
-                    Some(item)
-                }
-                _ => None,
+            let shared_before = links
+                .as_ref()
+                .is_none_or(|links| crate::app::shares_api::shared_with_somebody(&sent, links, item, &run.key));
+            let leave_out = shared_before.then_some(item);
+            // What this first share hands out: noted here, and with no change in the queue any more.
+            let noted = if shared_before {
+                Vec::new()
+            } else {
+                state
+                    .with(|db| db.owed_share_keys(item))
+                    .map_err(state_refusal)?
+                    .map_err(|_| InviteRefused::Failed)?
             };
             let input = FolderInviteInput {
                 folder_id: item,
@@ -266,8 +273,9 @@ impl<C: CredentialStores> Engine<C> {
             drop(master);
             let (flow, first) = started.map_err(flow_refusal)?;
             let (outcome, approval_sent) = self.drive_folder(&run, &state, revision, flow, first, leave_out)?;
-            if leave_out.is_some() {
-                let forgotten = state.with(|db| db.forget_all_owed_share_keys(item));
+            if !noted.is_empty() {
+                let ids = noted.iter().map(|owed| owed.item.as_str());
+                let forgotten = state.with(|db| db.forget_owed_share_keys(item, ids));
                 if !matches!(forgotten, Ok(Ok(()))) {
                     tracing::warn!("share invite: the noted keys could not be forgotten");
                 }

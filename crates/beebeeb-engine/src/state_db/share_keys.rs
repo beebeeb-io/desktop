@@ -18,8 +18,22 @@ pub struct OwedShareKey {
     pub item: String,
     /// Made on this device, so its key is the one of its id also before the server's list named it here.
     pub made_here: bool,
-    /// When it was first tried without an answer, in seconds.
-    pub first_try: Option<i64>,
+    /// When it came into the folder, in seconds. `None`: noted by a version that did not write it down.
+    pub noted_at: Option<i64>,
+    /// The person answered "Not now" to it, or left it out.
+    pub not_now: bool,
+}
+
+/// A row of (item, value, answered "Not now") as an [`OwedShareKey`].
+fn owed_of(row: &rusqlite::Row<'_>) -> Result<OwedShareKey> {
+    let value: String = row.get(1)?;
+    let (how, noted_at) = value.split_once(':').unwrap_or(("m", ""));
+    Ok(OwedShareKey {
+        item: row.get(0)?,
+        made_here: how == "c",
+        noted_at: noted_at.parse().ok(),
+        not_now: row.get(2)?,
+    })
 }
 
 fn owed_key(root: &str, item: &str) -> String {
@@ -35,8 +49,9 @@ fn not_now_prefix(root: &str) -> String {
 }
 
 impl StateDb {
-    /// The members of `root` are owed the key of `item`. One that is owed already stays as it is. A "Not now" answer on
-    /// `item` is forgotten, since it is in this folder again and has to be asked about. Nothing is written when the
+    /// The members of `root` are owed the key of `item`, noted now. One that is owed already keeps its first time. A
+    /// "Not now" answer on `item` is forgotten and its time is now again, since it is in this folder again and has to be
+    /// asked about. Nothing is written when the
     /// account changed since `revision` ([`StateDb::account_revision`]).
     pub fn owe_share_key(&self, root: &str, item: &str, made_here: bool, revision: u64) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -44,10 +59,16 @@ impl StateDb {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = conn.transaction()?;
-        tx.prepare_cached("DELETE FROM sync_state WHERE key = ?1")?
-            .execute([not_now_key(root, item)])?;
-        tx.prepare_cached("INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING")?
-            .execute(params![owed_key(root, item), if made_here { "c:" } else { "m:" }])?;
+        let answered = tx
+            .prepare_cached("DELETE FROM sync_state WHERE key = ?1")?
+            .execute([not_now_key(root, item)])?
+            > 0;
+        let now = chrono::Utc::now().timestamp();
+        tx.prepare_cached(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2 || ?3)
+             ON CONFLICT(key) DO UPDATE SET value = substr(sync_state.value, 1, 2) || ?3 WHERE ?4",
+        )?
+        .execute(params![owed_key(root, item), if made_here { "c:" } else { "m:" }, now, answered])?;
         tx.commit()
     }
 
@@ -59,34 +80,35 @@ impl StateDb {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = conn.transaction()?;
-        tx.prepare_cached(
-            "WITH RECURSIVE sub(file_id) AS (
-                 SELECT file_id FROM files WHERE parent_id = ?2
-                 UNION
-                 SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
-             )
-             DELETE FROM sync_state WHERE key IN (SELECT ?1 || file_id FROM sub)",
-        )?
-        .execute(params![not_now_prefix(root), folder])?;
-        let count = {
-            let mut insert = tx.prepare_cached(
+        let count = tx
+            .prepare_cached(
                 "WITH RECURSIVE sub(file_id) AS (
-                     SELECT file_id FROM files WHERE parent_id = ?4
+                     SELECT file_id FROM files WHERE parent_id = ?1
                      UNION
                      SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
                  )
                  INSERT INTO sync_state (key, value)
-                 SELECT ?3 || file_id, 'm:' FROM sub WHERE length(file_id) = 36 LIMIT ?5
-                 ON CONFLICT(key) DO NOTHING",
-            )?;
-            insert.execute(params![
-                not_now_prefix(root),
+                 SELECT ?2 || file_id, 'm:' || ?3 FROM sub WHERE length(file_id) = 36 LIMIT ?4
+                 ON CONFLICT(key) DO UPDATE SET value = substr(sync_state.value, 1, 2) || ?3
+                  WHERE EXISTS (SELECT 1 FROM sync_state n WHERE n.key = ?5 || substr(excluded.key, ?6))",
+            )?
+            .execute(params![
                 folder,
                 owed_key(root, ""),
-                folder,
-                MOST_AT_ONCE
-            ])?
-        };
+                chrono::Utc::now().timestamp(),
+                MOST_AT_ONCE,
+                not_now_prefix(root),
+                owed_key(root, "").len() as i64 + 1
+            ])?;
+        tx.prepare_cached(
+            "WITH RECURSIVE sub(file_id) AS (
+                 SELECT file_id FROM files WHERE parent_id = ?1
+                 UNION
+                 SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
+             )
+             DELETE FROM sync_state WHERE key IN (SELECT ?2 || file_id FROM sub)",
+        )?
+        .execute(params![folder, not_now_prefix(root)])?;
         tx.commit()?;
         Ok(count)
     }
@@ -119,64 +141,43 @@ impl StateDb {
         let to = format!("{OWED}{root};");
         let index = from.len() as i64 + 1;
         conn.prepare_cached(
-            "SELECT substr(s.key, ?4), s.value FROM sync_state s
+            "SELECT substr(s.key, ?4), s.value, EXISTS(SELECT 1 FROM sync_state n WHERE n.key = ?5 || substr(s.key, ?4))
+               FROM sync_state s
               WHERE s.key >= ?1 AND s.key < ?2
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = substr(s.key, ?4))
               ORDER BY s.key LIMIT ?3",
         )?
-        .query_map(params![from, to, MOST_AT_ONCE, index], |row| {
-            let value: String = row.get(1)?;
-            let (how, first_try) = value.split_once(':').unwrap_or(("m", ""));
-            Ok(OwedShareKey {
-                item: row.get(0)?,
-                made_here: how == "c",
-                first_try: first_try.parse().ok(),
-            })
-        })?
+        .query_map(params![from, to, MOST_AT_ONCE, index, not_now_prefix(root)], owed_of)?
         .collect::<Result<Vec<_>>>()
     }
 
     /// The ids of every item `root` is owed the key of, whether it is answered "Not now" (or left out) or still in the
-    /// queue: what a later invitation or new link must leave out of `folder_keys`.
+    /// queue: what a later invitation or new link must leave out of `folder_keys`. All of them, without a limit.
     pub fn owed_share_key_ids(&self, root: &str) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let from = owed_key(root, "");
         let to = format!("{OWED}{root};");
         let index = from.len() as i64 + 1;
-        conn.prepare_cached(
-            "SELECT substr(s.key, ?4) FROM sync_state s
-              WHERE s.key >= ?1 AND s.key < ?2
-              ORDER BY s.key LIMIT ?3",
-        )?
-        .query_map(params![from, to, MOST_AT_ONCE, index], |row| row.get(0))?
-        .collect::<Result<HashSet<_>>>()
+        conn.prepare_cached("SELECT substr(s.key, ?3) FROM sync_state s WHERE s.key >= ?1 AND s.key < ?2")?
+            .query_map(params![from, to, index], |row| row.get(0))?
+            .collect::<Result<HashSet<_>>>()
     }
 
-    /// Every item `root` is owed the key of, those in the queue included, that the person has not answered "Not now"
-    /// to: what the window lists. An item that is in the queue is listed, with why it cannot be shared yet.
+    /// Every item `root` is owed the key of, those in the queue and those answered "Not now" included
+    /// ([`OwedShareKey::not_now`]): what the question and the window People list.
     pub fn owed_share_keys_to_ask(&self, root: &str) -> Result<Vec<OwedShareKey>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let from = owed_key(root, "");
         let to = format!("{OWED}{root};");
         let index = from.len() as i64 + 1;
         conn.prepare_cached(
-            "SELECT substr(s.key, ?2), s.value FROM sync_state s
+            "SELECT substr(s.key, ?2), s.value,
+                    EXISTS(SELECT 1 FROM sync_state n WHERE n.key = ?5 || substr(s.key, ?2))
+               FROM sync_state s
               WHERE s.key >= ?1 AND s.key < ?3
-                AND NOT EXISTS (SELECT 1 FROM sync_state n WHERE n.key = ?5 || substr(s.key, ?2))
               ORDER BY s.key LIMIT ?4",
         )?
-        .query_map(
-            params![from, index, to, MOST_AT_ONCE, not_now_prefix(root)],
-            |row| {
-                let value: String = row.get(1)?;
-                let (how, first_try) = value.split_once(':').unwrap_or(("m", ""));
-                Ok(OwedShareKey {
-                    item: row.get(0)?,
-                    made_here: how == "c",
-                    first_try: first_try.parse().ok(),
-                })
-            },
-        )?
+        .query_map(params![from, index, to, MOST_AT_ONCE, not_now_prefix(root)], owed_of)?
         .collect::<Result<Vec<_>>>()
     }
 
@@ -202,17 +203,6 @@ impl StateDb {
         Ok(count)
     }
 
-    /// The person answered "Not now" to `root`'s question: every item it would ask about now is not asked about again;
-    /// items added later still are.
-    pub fn waive_all_owed_share_keys(&self, root: &str, now: i64) -> Result<usize> {
-        let items: Vec<String> = self
-            .owed_share_keys_to_ask(root)?
-            .into_iter()
-            .map(|owed| owed.item)
-            .collect();
-        self.waive_owed_share_keys(root, items.iter().map(String::as_str), now)
-    }
-
     /// These are stored, or never will be; their "Not now" answer goes with them.
     pub fn forget_owed_share_keys<'a>(&self, root: &str, items: impl IntoIterator<Item = &'a str>) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -222,40 +212,6 @@ impl StateDb {
             for item in items {
                 stmt.execute([owed_key(root, item)])?;
                 stmt.execute([not_now_key(root, item)])?;
-            }
-        }
-        tx.commit()
-    }
-
-    /// Nothing is owed to `root` any more.
-    pub fn forget_all_owed_share_keys(&self, root: &str) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
-            "DELETE FROM sync_state WHERE (key >= ?1 AND key < ?2) OR (key >= ?3 AND key < ?4)",
-            params![
-                owed_key(root, ""),
-                format!("{OWED}{root};"),
-                not_now_key(root, ""),
-                format!("{NOT_NOW}{root};")
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// These were tried at `now` and wait on: the first try is written down once.
-    pub fn note_owed_share_keys_tried<'a>(
-        &self,
-        root: &str,
-        items: impl IntoIterator<Item = &'a str>,
-        now: i64,
-    ) -> Result<()> {
-        let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
-        {
-            let mut stmt =
-                tx.prepare_cached("UPDATE sync_state SET value = value || ?2 WHERE key = ?1 AND value IN ('c:', 'm:')")?;
-            for item in items {
-                stmt.execute(params![owed_key(root, item), now.to_string()])?;
             }
         }
         tx.commit()
