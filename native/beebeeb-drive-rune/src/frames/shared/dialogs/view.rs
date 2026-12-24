@@ -2,6 +2,7 @@
 //! Mac sheet (`WinDialog`, the main action first) and of each Mac alert (`WinAlert`).
 
 use super::kit::{self, Field, Foot};
+use super::only_yours;
 use super::request_menus::Setting;
 use super::{Dialog, EMAIL_INPUT, NOTE_INPUT, PASSWORD_INPUT, SafetyNumber, TITLE_INPUT, ask, close, dismiss};
 use crate::State;
@@ -10,12 +11,18 @@ use crate::frames::shared::parts::controls::{ButtonKind, ButtonSize, button_keye
 use crate::frames::shared::source::{Access, Member, PeopleShare, SafetyAsk, SafetyState};
 use crate::theme::icons;
 use crate::theme::icons_settings as ic;
+use crate::theme::scale::space;
 use crate::theme::tokens::{Theme, type_};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 use crate::ui::settings_list::{self, Item, Role, Trailing};
 use crate::ui::settings_notice::{Tone, tile_sized};
 use crate::ui::{dialog, kit as ui_kit};
+use beebeeb_engine::app::shares_api::{OnlyYours, OnlyYoursItem};
 use rune::{El, Icon, Span, Tx, col, el, rich, row};
+
+/// The key of the Share button on the question before sharing (Enter on it presses it; Enter
+/// anywhere else in the dialog is "Not now").
+pub(super) const ONLY_SHARE_KEY: &str = "only-share";
 
 /// The two accesses, as the switches show them.
 const ACCESS: [Access; 2] = [Access::View, Access::Edit];
@@ -193,29 +200,169 @@ fn new_request_menu(s: &State, t: &Theme) -> Option<El> {
     )
 }
 
-/// People with access (DW-0511): everyone who can open what is shared here, the owner first.
+/// One person's row in People (DW-0511): their avatar and name, and their email as the second
+/// line (with "Invited, waiting" behind it when they are invited). The owner has no choice;
+/// anyone else has the access dropdown on their own row (DW-0525).
+fn people_row(n: usize, m: usize, member: &Member, open: bool, t: &Theme) -> El {
+    let is_owner = member.you || member.access.is_none();
+    let access = member.access.unwrap_or(Access::View);
+    let email_line = if member.invited {
+        format!("{} \u{00B7} {}", member.email, only_yours::INVITED)
+    } else {
+        member.email.clone()
+    };
+    let role_words = if is_owner {
+        "You \u{00B7} Owner".to_string()
+    } else if member.invited {
+        format!("{} \u{00B7} {}", access.words(), only_yours::INVITED)
+    } else {
+        access.words().to_string()
+    };
+    let sub_words = if is_owner {
+        format!("{role_words} \u{00B7} {email_line}")
+    } else {
+        email_line.clone()
+    };
+    let name_and = format!("{}, {role_words}", member.name);
+    let id = member.id.clone();
+    let cell = col()
+        .key(format!("item-{n}-{m}-text"))
+        .grow(1.0)
+        .gap(space::S2)
+        .child(ui_kit::label(format!("item-{n}-{m}-title"), &member.name, type_::ITEM_TITLE, t.text).truncate())
+        .child(ui_kit::label(format!("item-{n}-{m}-sub"), &sub_words, type_::CAPTION, t.text_tertiary).truncate());
+    let row = row()
+        .key(format!("item-{n}-{m}"))
+        .role(if is_owner { "listitem" } else { "combobox" })
+        .label(name_and.clone())
+        .center_y()
+        .w_full()
+        .gap(space::S10)
+        .px(space::S12)
+        .py(space::S8)
+        .radius(crate::theme::tokens::radius::CONTROL)
+        .hover(t.hover)
+        .press(t.press)
+        .child(kit::avatar(&format!("item-{n}-{m}-person"), &member.initials, member.hue, t))
+        .child(cell);
+    if is_owner {
+        row
+    } else {
+        let show = if open { Some(id.clone()) } else { None };
+        row.child(ui_kit::label(
+            format!("item-{n}-{m}-pop"),
+            access.words(),
+            type_::CAPTION,
+            t.text_secondary,
+        ))
+        .child(ui_kit::label(
+            format!("item-{n}-{m}-caret"),
+            "\u{25BE}",
+            type_::CAPTION,
+            t.text_tertiary,
+        ))
+        .child(el().key(format!("item-{n}-{m}-menu-at")).size(1.0, 1.0))
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            let ui = &mut s.frames.shared;
+            let same = show.is_some() && ui.fields.access_menu.as_deref() == Some(id.as_str());
+            ui.fields.access_menu = if same { None } else { Some(id.clone()) };
+        })
+    }
+}
+
+/// People with access (DW-0511): everyone who can open what is shared here, the owner first;
+/// the files only you can open yet (DW-0525); and the way to invite someone.
 fn people(s: &State, share: &PeopleShare, t: &Theme) -> El {
     let ui = &s.frames.shared;
     let n = ui.lists_behind();
     let members = ui.source.members(&share.id);
+    let open = ui.fields.access_menu.clone();
     let items = members
         .iter()
         .enumerate()
-        .map(|(m, member)| {
-            let link = member.access.is_some();
-            let row = kit::person(n, m, member, link, t);
-            if link {
-                let (share, person) = (share.id.clone(), member.id.clone());
-                row.on_press(move |s: &mut State| s.frames.shared.show_person(&share, &person))
-            } else {
-                row
-            }
-        })
+        .map(|(m, member)| people_row(n, m, member, open.as_deref() == Some(member.id.as_str()), t))
         .collect();
-    let body = vec![
+    let mut body = vec![
         kit::list(n, "People", None, kit::rows(n, "People", items), None, t),
         cap("Everyone listed can open what's shared here.", t),
     ];
+    if let Some(files) = ui.fields.only_yours.people_files_of(&share.id) {
+        let rows: Vec<El> = files
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, (name, detail))| {
+                col()
+                    .key(format!("only-file-{i}"))
+                    .role("listitem")
+                    .label(format!("{name}, {detail}"))
+                    .w_full()
+                    .gap(space::S2)
+                    .px(space::S12)
+                    .py(space::S8)
+                    .child(ui_kit::label(format!("only-file-{i}-title"), name, type_::ITEM_TITLE, t.text).truncate())
+                    .child(ui_kit::label(
+                        format!("only-file-{i}-sub"),
+                        detail,
+                        type_::CAPTION,
+                        t.text_tertiary,
+                    )
+                    .truncate())
+            })
+            .collect();
+        let rows_n = files.rows.len();
+        let rows_plain: Vec<(String, String)> = files.rows.clone();
+        let share_id = share.id.clone();
+        let folder_name = share.name.clone();
+        let people: Vec<beebeeb_engine::app::shares_api::Person> = members
+            .iter()
+            .filter_map(|m| {
+                m.access.map(|may| beebeeb_engine::app::shares_api::Person {
+                    name_or_email: if m.name.is_empty() { m.email.clone() } else { m.name.clone() },
+                    may: match may {
+                        Access::View => beebeeb_engine::app::shares_api::Access::View,
+                        Access::Edit => beebeeb_engine::app::shares_api::Access::Edit,
+                    },
+                })
+            })
+            .collect();
+        let words = only_yours::people_share_words(rows_n, false);
+        let list = kit::list(
+            n + 1,
+            "Only you can open",
+            Some("Only you can open"),
+            kit::rows(n + 1, "Only you can open", rows),
+            None,
+            t,
+        );
+        let open_btn = button_md(&words, ButtonKind::Outline, None, t).on_press(move |s: &mut State| {
+            let items: Vec<OnlyYoursItem> = rows_plain
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| OnlyYoursItem {
+                    id: format!("{}-f{i}", share_id),
+                    name: name.clone(),
+                    rel_path: String::new(),
+                    is_folder: false,
+                    can_share: Ok(()),
+                })
+                .collect();
+            let shown = OnlyYours {
+                root_id: share_id.clone(),
+                folder_name: folder_name.clone(),
+                people: people.clone(),
+                by_link: false,
+                items,
+            };
+            let ui = &mut s.frames.shared;
+            ui.fields.access_menu = None;
+            ui.fields.only_yours = only_yours::Held::single(shown);
+            ui.dialog = Some(Dialog::OnlyYours);
+        });
+        body.push(list);
+        body.push(open_btn);
+    }
     let invite = share.id.clone();
     let foot = leading(vec![
         button_md("Done", ButtonKind::Outline, None, t)
@@ -224,7 +371,62 @@ fn people(s: &State, share: &PeopleShare, t: &Theme) -> El {
         button_md("Invite someone\u{2026}", ButtonKind::Outline, Some(&icons::PLUS), t)
             .on_press(move |s: &mut State| s.frames.shared.start_invite(&invite)),
     ]);
-    standard("People", 440.0, "People", Some(&share_line(share)), body, foot, t)
+    standard("People", 440.0, only_yours::WHO, Some(&share_line(share)), body, foot, t)
+}
+
+/// People's access dropdown (DW-0525c): Can view, Can edit, Safety number and Remove access.
+/// `None` when no row's dropdown is open.
+fn access_menu(s: &State, share: &PeopleShare, t: &Theme) -> Option<El> {
+    let ui = &s.frames.shared;
+    let open = ui.fields.access_menu.as_deref()?;
+    let members = ui.source.members(&share.id);
+    let m = members
+        .iter()
+        .position(|member| member.id == open && member.access.is_some())?;
+    let member = &members[m];
+    let n = ui.lists_behind();
+    let access = member.access.unwrap_or(Access::View);
+    let (share_id, person_id) = (share.id.clone(), member.id.clone());
+    let mut items = Vec::new();
+    for (i, choice) in ACCESS.iter().enumerate() {
+        let (s_id, p_id) = (share_id.clone(), person_id.clone());
+        items.push(
+            crate::ui::settings_controls::menu_item(0, i, choice.words(), *choice == access, false, t)
+                .on_press(move |s: &mut State| {
+                    s.frames.shared.fields.access_menu = None;
+                    s.frames.shared.set_access(&s_id, &p_id, ACCESS[i]);
+                }),
+        );
+    }
+    let (s_id, p_id) = (share_id.clone(), person_id.clone());
+    items.push(
+        crate::ui::settings_controls::menu_item(0, 2, "Safety number\u{2026}", false, false, t)
+            .on_press(move |s: &mut State| {
+                s.frames.shared.fields.access_menu = None;
+                s.frames.shared.show_person(&s_id, &p_id);
+            }),
+    );
+    let (s_id, p_id) = (share_id.clone(), person_id.clone());
+    items.push(
+        crate::ui::settings_controls::menu_item(0, 3, "Remove access\u{2026}", false, false, t)
+            .on_press(move |s: &mut State| {
+                s.frames.shared.fields.access_menu = None;
+                s.frames.shared.open_dialog(Dialog::RemoveAccess {
+                    share: s_id.clone(),
+                    person: p_id.clone(),
+                });
+            }),
+    );
+    Some(
+        crate::ui::settings_controls::menu(0, "Access", 180.0, items, t)
+            .anchored(
+                format!("item-{n}-{m}-menu-at"),
+                rune::Side::Bottom,
+                rune::Align::Start,
+                0.0,
+            )
+            .modal(true, |s: &mut State| s.frames.shared.fields.access_menu = None),
+    )
 }
 
 /// A person's access (DW-0512): their email, Can view or Can edit, and their safety number.
@@ -261,19 +463,11 @@ fn person(s: &State, share: &PeopleShare, member: &Member, t: &Theme) -> El {
         &Item::new(None, "Email").trailing(Trailing::Value(member.email.clone())),
         t,
     );
-    let access = member.access.unwrap_or(Access::View);
-    let tabs = access_tabs(access);
-    let switch = kit::seg(1, "Access", &tabs, t, |i, tab| {
-        let (share, person) = (share_id.clone(), person_id.clone());
-        tab.on_press(move |s: &mut State| {
-            s.frames.shared.set_access(&share, &person, ACCESS[i]);
-        })
-    });
     let compared = if member.compared { "Compared" } else { "Not compared" };
     let safety = {
         let person = person_id.clone();
         settings_list::item(
-            n + 2,
+            n + 1,
             0,
             &Item::new(Some(&ic::SHIELD), "Safety number")
                 .trailing(Trailing::Value(compared.to_string()))
@@ -290,17 +484,9 @@ fn person(s: &State, share: &PeopleShare, member: &Member, t: &Theme) -> El {
         kit::list(n, "Email", None, kit::rows(n, "Email", vec![email]), None, t),
         kit::list(
             n + 1,
-            "Access",
-            Some("Access"),
-            el().key("access-box").w_full().px(crate::theme::scale::space::S12).py(crate::theme::scale::space::S8).child(switch),
-            None,
-            t,
-        ),
-        kit::list(
-            n + 2,
             "Identity",
             Some("Identity"),
-            kit::rows(n + 2, "Identity", vec![safety]),
+            kit::rows(n + 1, "Identity", vec![safety]),
             Some(&format!(
                 "Optional. Comparing proves your files go to the real {}.",
                 member.first_name()
@@ -642,18 +828,9 @@ fn send_invite(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Left and Right on a switch: the other access of a person (at once). A new invitation's switch has one choice.
-pub(super) fn step_access(s: &mut State, right: bool, tx: &mut Tx) {
-    let to = if right { Access::Edit } else { Access::View };
-    match s.frames.shared.dialog.clone() {
-        Some(Dialog::Person { share, person }) => {
-            s.frames.shared.set_access(&share, &person, to);
-        }
-        // A new invitation has one access (Can view): nothing to step to there.
-        _ => return,
-    }
-    tx.focus(kit::tab_key(1, to.words()), true);
-}
+/// Left and Right on a switch: a new invitation's switch has one choice; a person's access is
+/// chosen in the dropdown on their row in People (DW-0525), so nothing steps here.
+pub(super) fn step_access(_s: &mut State, _right: bool, _tx: &mut Tx) {}
 
 /// A changed key (DW-0515), over People: nothing new goes to them until the person chooses.
 /// Both choices are the engine's (it holds the keys): recorded, the alert stays.
@@ -863,6 +1040,9 @@ pub fn layers(s: &State, t: &Theme) -> Vec<El> {
                 t,
             );
             let mut out = vec![people];
+            if let Some(menu) = access_menu(s, &share, t) {
+                out.push(menu);
+            }
             if let Some(member) = changed {
                 out.push(self::key_changed(s, &share.id, &member, t));
             }
@@ -906,6 +1086,242 @@ pub fn layers(s: &State, t: &Theme) -> Vec<El> {
         }
         Dialog::ConfirmLeave { .. } | Dialog::ConfirmStop { .. } | Dialog::ConfirmClose { .. } => {
             vec![super::confirm::alert(dialog, t)]
+        }
+        Dialog::OnlyYours => vec![kit::layer(
+            "only-yours",
+            only_yours_card(s, t),
+            super::on_key,
+            dismiss,
+            false,
+            t,
+        )],
+    }
+}
+
+/// One tickable row of the question: a checkbox with the item's name and its second line.
+fn only_row(i: usize, item: &OnlyYoursItem, sub: &str, checked: bool, t: &Theme) -> El {
+    let id = item.id.clone();
+    let mark = if checked { "\u{2611}" } else { "\u{2610}" };
+    let enabled = item.can_share.is_ok();
+    let mut cell = col()
+        .key(format!("only-{i}-text"))
+        .w_full()
+        .gap(space::S2)
+        .child(ui_kit::label(format!("only-{i}-title"), format!("{mark}  {}", item.name), type_::ITEM_TITLE, if enabled { t.text } else { t.text_tertiary }).truncate());
+    if !sub.is_empty() {
+        cell = cell.child(ui_kit::label(format!("only-{i}-sub"), sub, type_::CAPTION, t.text_tertiary).wrap());
+    }
+    let row = row()
+        .key(format!("only-{i}"))
+        .role("checkbox")
+        .label(format!("{}, {}", item.name, if enabled { if checked { "checked" } else { "not checked" } } else { "can't be shared" }))
+        .center_y()
+        .w_full()
+        .px(space::S12)
+        .py(space::S8)
+        .radius(crate::theme::tokens::radius::CONTROL)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(enabled)
+        .child(cell);
+    if enabled {
+        row.on_press(move |s: &mut State| {
+            if let Some(a) = s.frames.shared.fields.only_yours.current_mut() {
+                a.toggle(&id);
+            }
+        })
+    } else {
+        row
+    }
+}
+
+/// The question before sharing, the sending, the unanswered state, and what came back.
+fn only_yours_card(s: &State, t: &Theme) -> El {
+    let held = &s.frames.shared.fields.only_yours;
+    let root = held
+        .current()
+        .map(|a| a.shown.root_id.clone())
+        .or_else(|| held.asks.last().map(|a| a.shown.root_id.clone()))
+        .unwrap_or_default();
+    match &held.screen {
+        only_yours::Screen::Busy => {
+            let (done, all) = held.progress.unwrap_or((0, held.current().map(|a| a.chosen_count()).unwrap_or(0)));
+            let title = "Sharing\u{2026}";
+            let body = vec![
+                sub("only-busy-line", &format!("Sharing {done} of {all} files\u{2026}"), t),
+                cap("You can close this window; sharing goes on.", t),
+            ];
+            let foot = row().center_y().child(spacer());
+            standard("Only you can open", 480.0, title, None, body, foot, t)
+        }
+        only_yours::Screen::Unanswered => {
+            let body = vec![
+                sub("only-unanswered-title", only_yours::UNANSWERED_TITLE, t),
+                cap(only_yours::UNANSWERED_BODY, t),
+            ];
+            let foot = trailing(vec![button_md(only_yours::CLOSE, ButtonKind::Outline, None, t)
+                .default_button()
+                .on_press(close)]);
+            standard("Only you can open", 480.0, only_yours::UNANSWERED_TITLE, None, body, foot, t)
+        }
+        only_yours::Screen::Done(line) => {
+            let body = vec![sub("only-done-line", line, t)];
+            let foot = trailing(vec![button_md(only_yours::CLOSE, ButtonKind::Outline, None, t)
+                .default_button()
+                .on_press(close)]);
+            standard("Only you can open", 480.0, "Shared", None, body, foot, t)
+        }
+        only_yours::Screen::Ask => {
+            let Some(a) = held.current() else {
+                let foot = trailing(vec![button_md(only_yours::CLOSE, ButtonKind::Outline, None, t)
+                    .default_button()
+                    .on_press(close)]);
+                return standard("Only you can open", 480.0, only_yours::WHO, None, vec![], foot, t);
+            };
+            let mut body = Vec::new();
+            if let Some(banner) = &held.banner {
+                let rest = a.chosen_count();
+                let (b_title, b_body) = only_yours::banner_words(banner, a.shown.by_link, &a.shown.folder_name, rest);
+                body.push(ui_kit::label("only-banner", &b_title, kit::NOTE, t.red).wrap());
+                if !b_body.is_empty() {
+                    body.push(ui_kit::label("only-banner-sub", &b_body, kit::NOTE, t.text_tertiary).wrap());
+                }
+            }
+            let mut rows = Vec::new();
+            if let Some(all_row) = only_yours::all_row(a) {
+                let all_id = all_row.clone();
+                rows.push(
+                    row()
+                        .key("only-all")
+                        .role("checkbox")
+                        .label(format!("{all_id}, {}", if a.all_chosen() { "checked" } else { "not checked" }))
+                        .center_y()
+                        .w_full()
+                        .px(space::S12)
+                        .py(space::S8)
+                        .hover(t.hover)
+                        .press(t.press)
+                        .focusable(true)
+                        .child(ui_kit::label(
+                            "only-all-title",
+                            format!("{}  {all_id}", if a.all_chosen() { "\u{2611}" } else { "\u{2610}" }),
+                            type_::ITEM_TITLE,
+                            t.text,
+                        ))
+                        .on_press(|s: &mut State| {
+                            if let Some(a) = s.frames.shared.fields.only_yours.current_mut() {
+                                a.toggle_all();
+                            }
+                        }),
+                );
+            }
+            for (i, item) in a.shown.items.iter().enumerate() {
+                let sub = only_yours::item_sub(a, item);
+                rows.push(only_row(i, item, &sub, a.chosen.contains(&item.id), t));
+            }
+            body.push(kit::list(
+                5,
+                "Only you can open",
+                Some(only_yours::heading(a)),
+                kit::rows(5, "Only you can open", rows),
+                only_yours::total(a).as_deref(),
+                t,
+            ));
+            body.push(cap(&only_yours::caption(a), t));
+            // Who gets access: plain text, one line per person (the link, when there is one).
+            let mut who = Vec::new();
+            for (i, p) in a.shown.people.iter().enumerate() {
+                let changed = held.changed_people.iter().any(|n| n == &p.name_or_email);
+                let added = held.new_people.iter().any(|n| n == &p.name_or_email);
+                let mark = if added { " (New)" } else if changed { " (Changed)" } else { "" };
+                who.push(
+                    row()
+                        .key(format!("only-person-{i}"))
+                        .role("listitem")
+                        .label(format!("{}, {}{mark}", p.name_or_email, only_yours::access_words(p.may)))
+                        .center_y()
+                        .w_full()
+                        .justify_between()
+                        .px(space::S12)
+                        .py(space::S8)
+                        .child(ui_kit::label(
+                            format!("only-person-{i}-name"),
+                            format!("{}{mark}", p.name_or_email),
+                            type_::ITEM_TITLE,
+                            t.text,
+                        ))
+                        .child(ui_kit::label(
+                            format!("only-person-{i}-may"),
+                            only_yours::access_words(p.may),
+                            type_::CAPTION,
+                            t.text_secondary,
+                        )),
+                );
+            }
+            if a.shown.by_link {
+                who.push(
+                    col()
+                        .key("only-link")
+                        .role("listitem")
+                        .label(only_yours::LINK_TITLE)
+                        .w_full()
+                        .gap(space::S2)
+                        .px(space::S12)
+                        .py(space::S8)
+                        .child(ui_kit::label("only-link-title", only_yours::LINK_TITLE, type_::ITEM_TITLE, t.text))
+                        .child(ui_kit::label("only-link-sub", only_yours::LINK_SUB, type_::CAPTION, t.text_tertiary).wrap()),
+                );
+            }
+            body.push(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(ui_kit::label("only-who", only_yours::WHO, type_::ITEM_TITLE, t.text))
+                    .child(ui_kit::label(
+                        "only-who-count",
+                        only_yours::people_count(a.shown.people.len(), a.shown.by_link),
+                        type_::CAPTION,
+                        t.text_tertiary,
+                    )),
+            );
+            body.push(kit::list(6, "Who gets access", None, kit::rows(6, "Who gets access", who), None, t));
+            if let Some(already) = a.already {
+                body.push(sub("only-part", &only_yours::part_line(already.0, already.1), t));
+            }
+            let _can_share = !a.none_chosen();
+            let words = only_yours::share_words(a);
+            let share_root = root.clone();
+            let share = button_keyed(
+                ONLY_SHARE_KEY.to_string(),
+                &words,
+                ButtonKind::Amber,
+                ButtonSize::Medium,
+                None,
+                t,
+            )
+            .on_press(move |s: &mut State| {
+                let ui = &mut s.frames.shared;
+                let held = &mut ui.fields.only_yours;
+                if held.busy {
+                    return;
+                }
+                let chosen = held.current().map(|a| a.chosen_count()).unwrap_or(0);
+                if chosen == 0 {
+                    return;
+                }
+                held.banner = None;
+                held.screen = only_yours::Screen::Busy;
+                held.busy = true;
+                held.progress = Some((0, chosen));
+                s.frames.intents.push(Intent::Do("share-these", share_root.clone()));
+            });
+            let not_now = button_md(only_yours::NOT_NOW, ButtonKind::Ghost, None, t).on_press(|s: &mut State| {
+                super::only_yours_not_now(s);
+            });
+            let foot = leading(vec![not_now, share]);
+            let title = only_yours::title(a);
+            let line = only_yours::why(held, a);
+            standard("Only you can open", 520.0, &title, Some(&line), body, foot, t)
         }
     }
 }

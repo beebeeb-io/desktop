@@ -97,23 +97,28 @@ fn each_dialog_and_its_controls_are_named_as_the_board_names_them() {
         role_and_name(&rt, "item-2-0"),
         named("listitem", "Anna Visser, You \u{00B7} Owner")
     );
-    assert_eq!(role_and_name(&rt, "item-2-1"), named("link", "Jonas Meier, Can edit"));
+    assert_eq!(role_and_name(&rt, "item-2-1"), named("combobox", "Jonas Meier, Can edit"));
     assert_eq!(
         role_and_name(&rt, "item-2-2"),
-        named("link", "Mia de Vries, Can view \u{00B7} Invited, waiting")
+        named("combobox", "Mia de Vries, Can view \u{00B7} Invited, waiting")
     );
     assert_eq!(
         role_and_name(&rt, "btn-invite-someone"),
         named("button", "Invite someone\u{2026}")
     );
+    // The second line is the email, with "Invited, waiting" behind it when they are invited.
+    assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
+    assert_eq!(
+        text(&rt, "item-2-2-sub").as_deref(),
+        Some("mia@northwind.studio \u{00B7} Invited, waiting")
+    );
 
-    // A person: the way back, the switch, the safety number's row.
+    // A person: the way back and the safety number's row; their access is chosen in People.
     let rt = runtime(scenes::dw_0512);
     assert_eq!(role_and_name(&rt, "dlg-back"), named("button", "Back to People"));
-    assert_eq!(role_and_name(&rt, "seg-1"), named("tablist", "Access"));
-    assert_eq!(role_and_name(&rt, "seg-1-can-edit"), named("tab", "Can edit"));
+    assert!(rt.find("seg-1").is_none(), "the access choice stands in People only");
     assert_eq!(
-        role_and_name(&rt, "item-4-0"),
+        role_and_name(&rt, "item-3-0"),
         named("link", "Safety number, Not compared")
     );
 
@@ -181,29 +186,54 @@ fn people_opens_from_a_share_and_closes_back_to_it() {
 
 #[test]
 fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
-    // From People by the keyboard: Tab to Jonas, Enter.
+    // From People by the keyboard: Tab to Jonas's row, Enter opens the dropdown on it.
     let mut rt = runtime(scenes::dw_0511);
     press(&mut rt, Key::Tab);
     assert_eq!(focused(&rt).as_deref(), Some("item-2-1"));
     press(&mut rt, Key::Enter);
+    assert_eq!(dialog(&rt), Some(people()), "the dropdown is a menu, not another dialog");
+    assert!(rt.find("menu-0").is_some(), "the dropdown is open");
+    assert_eq!(jonas_access(&rt), Some(Access::Edit));
+
+    click(&mut rt, "menu-0-item-0");
+    assert_eq!(jonas_access(&rt), Some(Access::View));
+    assert!(rt.find("menu-0").is_none());
+    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can view"));
+    // Jonass row still says who they are; the access dropdown says what they may do.
+    assert_eq!(
+        role_and_name(&rt, "item-2-1"),
+        named("combobox", "Jonas Meier, Can view")
+    );
+    // Open it again with the pointer: Can edit is in it, and goes back.
+    click(&mut rt, "item-2-1");
+    assert!(rt.find("menu-0").is_some());
+    click(&mut rt, "menu-0-item-1");
+    assert_eq!(jonas_access(&rt), Some(Access::Edit));
+    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can edit"));
+    // The owner has no access to change: their row opens no dropdown.
+    click(&mut rt, "item-2-0");
+    assert!(rt.find("menu-0").is_none());
+    // Safety number… opens the person's page (DW-0512).
+    click(&mut rt, "item-2-1");
+    click(&mut rt, "menu-0-item-2");
     assert_eq!(dialog(&rt), Some(person()));
     assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Jonas Meier"));
-
-    click(&mut rt, "seg-1-can-view");
-    assert_eq!(jonas_access(&rt), Some(Access::View));
-    // Right and Left move the switch, and focus with it.
-    press(&mut rt, Key::Right);
-    assert_eq!(jonas_access(&rt), Some(Access::Edit));
-    assert_eq!(focused(&rt).as_deref(), Some("seg-1-can-edit"));
-    press(&mut rt, Key::Left);
-    assert_eq!(jonas_access(&rt), Some(Access::View));
-    // Back: People says what changed.
     click(&mut rt, "dlg-back");
     assert_eq!(dialog(&rt), Some(people()));
-    assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("Can view"));
-    // The owner has no access to change: their row opens nothing.
-    rt.state.frames.shared.show_person(LISBON, "m-anna");
+    // Remove access… opens its question (DW-0512b).
+    click(&mut rt, "item-2-1");
+    click(&mut rt, "menu-0-item-3");
+    assert_eq!(
+        dialog(&rt),
+        Some(Dialog::RemoveAccess {
+            share: LISBON.into(),
+            person: JONAS.into(),
+        })
+    );
+    // Esc: back to People, with the access kept.
+    press(&mut rt, Key::Escape);
     assert_eq!(dialog(&rt), Some(people()));
+    assert_eq!(jonas_access(&rt), Some(Access::Edit));
 }
 
 #[test]
@@ -292,7 +322,7 @@ fn an_invite_adds_the_address_as_invited_and_refuses_someone_already_there() {
     assert_eq!(text(&rt, "item-2-3-title").as_deref(), Some("lea@northwind.studio"));
     assert_eq!(
         text(&rt, "item-2-3-sub").as_deref(),
-        Some("Can view \u{00B7} Invited, waiting")
+        Some("lea@northwind.studio \u{00B7} Invited, waiting")
     );
     assert_eq!(
         rt.state.frames.shared.source.people_shares()[0].names,
@@ -476,7 +506,7 @@ fn what_needs_the_engine_is_asked_for_and_the_dialog_stays_as_it_is() {
 
     // A person's safety number is shown by the security-reviewed wiring, never made up here.
     let mut rt = runtime(scenes::dw_0512);
-    click(&mut rt, "item-4-0");
+    click(&mut rt, "item-3-0");
     assert_eq!(rt.state.frames.intents, vec![Intent::About("DW-0513", JONAS.into())]);
     assert_eq!(dialog(&rt), Some(person()));
 
@@ -1075,4 +1105,183 @@ mod link_cards {
         assert_eq!(dialog(&rt), None);
         assert_eq!(*sent.borrow(), [(link, None)]);
     }
+}
+
+// ---- The question before sharing (DW-0520..DW-0536) ----
+
+/// The scene's root folder of the question open on the screen.
+fn only_root(rt: &Runtime<State>) -> String {
+    rt.state
+        .frames
+        .shared
+        .fields
+        .only_yours
+        .current()
+        .map(|a| a.shown.root_id.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn every_question_scene_draws_its_dialog_and_its_controls_are_named() {
+    for (id, scene) in super::only_yours::FRAMES {
+        let rt = runtime(*scene);
+        assert!(rt.find("dialog-only-yours").is_some(), "{id}");
+        assert_eq!(dialog(&rt), Some(Dialog::OnlyYours), "{id}");
+    }
+    // DW-0520: one file; the Share button is keyed, Not now beside it.
+    let rt = runtime(super::only_yours::dw_0520);
+    assert_eq!(role_and_name(&rt, "only-0"), named("checkbox", "Day 3 plan.pdf, checked"));
+    assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share file"));
+    assert_eq!(role_and_name(&rt, "btn-not-now"), named("button", "Not now"));
+    assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Share this file?"));
+    assert_eq!(text(&rt, "only-person-0-name").as_deref(), Some("Jonas Meier"));
+    assert_eq!(text(&rt, "only-person-0-may").as_deref(), Some("Can edit"));
+    assert_eq!(text(&rt, "only-who").as_deref(), Some("Who gets access"));
+    // DW-0521: the All row is there and three of five are chosen; ticking a row moves the total.
+    let mut rt = runtime(super::only_yours::dw_0521);
+    assert_eq!(role_and_name(&rt, "only-all"), named("checkbox", "All 5 files, not checked"));
+    assert_eq!(role_and_name(&rt, "only-3"), named("checkbox", "Tickets.pdf, not checked"));
+    click(&mut rt, "only-3");
+    assert_eq!(role_and_name(&rt, "only-3"), named("checkbox", "Tickets.pdf, checked"));
+    assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share 4 files"));
+    // DW-0535: a file still uploading cannot be ticked and says why on its row.
+    let rt = runtime(super::only_yours::dw_0535);
+    assert_eq!(
+        role_and_name(&rt, "only-2"),
+        named("checkbox", "Boarding pass.pdf, can't be shared")
+    );
+    assert_eq!(
+        text(&rt, "only-2-sub").as_deref(),
+        Some(super::only_yours::UPLOADING)
+    );
+    assert!(!info(&rt, "only-2").focusable);
+}
+
+#[test]
+fn the_question_takes_enter_and_escape_as_not_now_and_share_sends_the_choice() {
+    // One folder: Enter is Not now: the engine is told and the dialog closes.
+    let mut rt = runtime(super::only_yours::dw_0520);
+    assert_eq!(only_root(&rt), LISBON);
+    press(&mut rt, Key::Enter);
+    assert_eq!(dialog(&rt), None);
+    assert_eq!(
+        rt.state.frames.intents,
+        vec![Intent::Do("only-yours-not-now", LISBON.into())]
+    );
+    // Escape does the same.
+    let mut rt = runtime(super::only_yours::dw_0520);
+    rt.state.frames.intents.clear();
+    press(&mut rt, Key::Escape);
+    assert_eq!(dialog(&rt), None);
+    assert_eq!(
+        rt.state.frames.intents,
+        vec![Intent::Do("only-yours-not-now", LISBON.into())]
+    );
+    // Two folders (DW-0534): Not now moves to the second; only the last tells the engine and closes.
+    let mut rt = runtime(super::only_yours::dw_0534);
+    press(&mut rt, Key::Escape);
+    assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
+    assert!(rt.state.frames.intents.is_empty());
+    assert_eq!(only_root(&rt), "p-porto");
+    assert_eq!(
+        text(&rt, "dlg-title").as_deref(),
+        Some("Share this file?")
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(dialog(&rt), None);
+    assert_eq!(
+        rt.state.frames.intents,
+        vec![Intent::Do("only-yours-not-now", "p-porto".into())]
+    );
+    // Share: the sending screen first, and one intent to share.
+    let mut rt = runtime(super::only_yours::dw_0520);
+    click(&mut rt, "only-share");
+    assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
+    assert!(
+        rt.state.frames.shared.fields.only_yours.busy
+            && matches!(rt.state.frames.shared.fields.only_yours.screen, super::only_yours::Screen::Busy)
+    );
+    assert_eq!(
+        rt.state.frames.intents,
+        vec![Intent::Do("share-these", LISBON.into())]
+    );
+    // While it is out, Enter is swallowed: no Not now goes out behind it.
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.frames.intents,
+        vec![Intent::Do("share-these", LISBON.into())]
+    );
+    // The answer says what was shared; Close ends it.
+    rt.state.frames.shared.only_yours_answered(
+        LISBON,
+        Ok(beebeeb_engine::app::shares_api::Shared {
+            shared: vec!["f3".into()],
+            not_shared: vec![],
+            incomplete: false,
+        }),
+    );
+    settle(&mut rt);
+    assert_eq!(text(&rt, "only-done-line").as_deref(), Some("1 file shared with Jonas Meier and Mia de Vries"));
+    click(&mut rt, "btn-close");
+    assert_eq!(dialog(&rt), None);
+}
+
+#[test]
+fn nothing_chosen_sends_nothing_and_a_refusal_says_why_on_the_question() {
+    let mut rt = runtime(super::only_yours::dw_0535b);
+    assert_eq!(
+        role_and_name(&rt, "only-share"),
+        named("button", "Share")
+    );
+    click(&mut rt, "only-share");
+    assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
+    assert!(rt.state.frames.intents.is_empty(), "nothing to share");
+    assert!(!rt.state.frames.shared.fields.only_yours.busy);
+
+    // An answer that could not share: the question stays and its banner says why.
+    let mut rt = runtime(super::only_yours::dw_0520);
+    click(&mut rt, "only-share");
+    rt.state.frames.shared.only_yours_answered(
+        LISBON,
+        Err(beebeeb_engine::app::shares_api::ShareRefused::Offline),
+    );
+    settle(&mut rt);
+    assert!(matches!(dialog(&rt), Some(Dialog::OnlyYours)));
+    assert_eq!(
+        text(&rt, "only-banner").as_deref(),
+        Some(super::only_yours::FAIL_OFFLINE)
+    );
+    assert!(!rt.state.frames.shared.fields.only_yours.busy);
+}
+
+#[test]
+fn people_shows_the_files_only_you_can_open_and_its_button_opens_the_question() {
+    let rt = runtime(super::only_yours::dw_0525);
+    // The heading is the board's "Who gets access"; the email stands as the second line.
+    assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Who gets access"));
+    assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
+    assert_eq!(text(&rt, "only-file-2-title").as_deref(), Some("Day 3 plan.pdf"));
+    let mut found = false;
+    for e in rt.elements() {
+        if e.role == "button" && e.label.as_deref() == Some("Share these 3 files\u{2026}") {
+            found = true;
+        }
+    }
+    assert!(found, "the button under the list says how many files");
+    // Its press opens the question before sharing with those files.
+    let mut rt = runtime(super::only_yours::dw_0525);
+    let key = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "button" && e.label.as_deref() == Some("Share these 3 files\u{2026}"))
+        .and_then(|e| e.key)
+        .expect("a key on the button");
+    click(&mut rt, &key);
+    assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
+    assert!(rt.find("dialog-only-yours").is_some());
+    assert_eq!(
+        rt.state.frames.shared.fields.only_yours.current().unwrap().shown.items.len(),
+        3
+    );
+    assert_eq!(only_root(&rt), LISBON);
 }

@@ -92,6 +92,8 @@ pub mod hello;
 pub mod item_preview;
 // The player's bytes: the engine's range reader for the session of the press (`media`).
 pub mod media;
+// Files only you can open in a shared folder: the one notice per batch (DW-0531) and its click.
+pub mod notifications;
 // An Office document's confined renderer: one helper per document, every answer checked (`office_host`).
 pub mod office_host;
 #[cfg(test)]

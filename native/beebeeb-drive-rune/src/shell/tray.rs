@@ -54,6 +54,62 @@ pub struct TrayInputs {
     /// How often Beebeeb answered the engine's own calls (`SyncView::server_answers`): a new one is when what did not
     /// load is asked again (`shell::ask_again`). Nothing the b or the flyout shows.
     pub server_answers: u64,
+    /// Files in shared folders that only you can open yet (DW-0532), by folder: `(folder name, files)`.
+    /// The b keeps its normal look; the flyout says so and Review... opens the question.
+    pub not_shared: Vec<NotShared>,
+}
+
+/// Files in one shared folder that only you can open yet (DW-0532).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotShared {
+    pub folder: String,
+    pub files: u32,
+}
+
+/// The flyout's line about files only you can open yet (DW-0532): its title, its line and its button.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharePrompt {
+    pub title: String,
+    pub line: String,
+    pub button: &'static str,
+}
+
+/// Files only you can open yet in a shared folder, when nothing more pressing is on (DW-1201's
+/// order: locked, signed out, paused, stopped, syncing and storage full come first). The b's
+/// icon, label and tooltip do not change: only the flyout shows this.
+#[allow(dead_code)]
+pub fn share_prompt(inputs: &TrayInputs) -> Option<SharePrompt> {
+    if !inputs.signed_in
+        || inputs.session_expired
+        || inputs.locked
+        || inputs.paused
+        || inputs.storage_full
+        || inputs.update_available
+        || inputs.conflicts > 0
+        || inputs.engine != EngineState::Idle
+        || inputs.files_remaining.unwrap_or(0) > 0
+        || inputs.not_shared.is_empty()
+    {
+        return None;
+    }
+    let files: u32 = inputs.not_shared.iter().map(|f| f.files).sum();
+    if files == 0 {
+        return None;
+    }
+    let title = format!("{files} {} not shared yet", if files == 1 { "file" } else { "files" });
+    let line = match inputs.not_shared.as_slice() {
+        [one] => format!("In {}. Only you can open them.", one.folder),
+        many => format!(
+            "In {} folders you share. Only you can open them.",
+            many.len()
+        ),
+    };
+    Some(SharePrompt {
+        title,
+        line,
+        button: "Review\u{2026}",
+    })
 }
 
 /// What the windows read again when the engine's word goes from one [`TrayInputs`] to the next.
@@ -459,6 +515,7 @@ mod tests {
             last_check: Some(1_000),
             changes: Some(3),
             server_answers: 7,
+            not_shared: Vec::new(),
         };
         let label = |inputs: &TrayInputs| tray_model(inputs).label;
         assert_eq!(label(&inputs), "Locked");
@@ -598,5 +655,38 @@ mod tests {
         }
         assert_eq!(MenuAction::from_id("delete-everything"), None);
         assert_eq!(MenuAction::from_id(""), None);
+    }
+
+    #[test]
+    fn the_flyout_tells_of_files_only_you_can_open_when_nothing_more_pressing_is_on() {
+        let mut inputs = signed_in();
+        assert_eq!(share_prompt(&inputs), None, "nothing waits");
+        inputs.not_shared = vec![NotShared {
+            folder: "Lisbon trip".into(),
+            files: 3,
+        }];
+        let prompt = share_prompt(&inputs).expect("files not shared yet");
+        assert_eq!(prompt.title, "3 files not shared yet");
+        assert_eq!(prompt.line, "In Lisbon trip. Only you can open them.");
+        assert_eq!(prompt.button, "Review\u{2026}");
+        // A more pressing state wins: the b does not change, but the flyout says that instead.
+        for stop in [
+            |i: &mut TrayInputs| i.locked = true,
+            |i: &mut TrayInputs| i.paused = true,
+            |i: &mut TrayInputs| i.engine = EngineState::Syncing,
+            |i: &mut TrayInputs| i.files_remaining = Some(1),
+        ] {
+            let mut busy = inputs.clone();
+            stop(&mut busy);
+            assert_eq!(share_prompt(&busy), None);
+        }
+        // Two folders: one line, their number.
+        inputs.not_shared.push(NotShared {
+            folder: "Invoices".into(),
+            files: 1,
+        });
+        let prompt = share_prompt(&inputs).expect("files not shared yet");
+        assert_eq!(prompt.title, "4 files not shared yet");
+        assert_eq!(prompt.line, "In 2 folders you share. Only you can open them.");
     }
 }
