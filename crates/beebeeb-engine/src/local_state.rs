@@ -33,6 +33,24 @@ pub(crate) fn state_db_for_config_unbound(
         .map_err(|e| format!("open state.db: {e}"))
 }
 
+/// Whether `state.db` in `state_dir` still has the form an older version gave it. Reads only.
+pub fn state_db_has_an_older_form(state_dir: &std::path::Path) -> bool {
+    crate::state_db::StateDb::has_an_older_form(&crate::state_paths::state_db_path_from_state_dir(state_dir))
+}
+
+/// Give `state.db` in `state_dir` today's form and close it again. Minutes on a large library with a slow disk, so a
+/// host calls it on a worker with a window open. One transaction: ended half way, the old form is what is left.
+///
+/// False when the disk has no room for it: trying again at once would take as long and end the same. Any other failure
+/// is only logged: the start opens the database itself and says what is wrong.
+pub fn give_state_db_todays_form(state_dir: &std::path::Path) -> bool {
+    let Err(error) = crate::state_db::StateDb::open(crate::state_paths::state_db_path_from_state_dir(state_dir)) else {
+        return true;
+    };
+    tracing::warn!("state.db could not be opened");
+    crate::engine_bridge::error_category(&error) != "database_full"
+}
+
 /// What became of the state database at a sign-out or sign-in (backlog 1857).
 #[derive(Debug, PartialEq, Eq)]
 pub enum StateDbCheck {

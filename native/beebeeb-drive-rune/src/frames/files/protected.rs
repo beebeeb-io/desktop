@@ -86,6 +86,10 @@ pub const REBUILT_WORDS: &str = concat!(
     ". Nothing was lost; your files are on the server."
 );
 
+/// What the window says once to a person whose 0.8.x became this app, in the same banner (`Ui::rebuilt`).
+pub const NEW_APP_WORDS: &str = "This is the new Beebeeb for Windows. Your files, your Beebeeb folder and your settings \
+                                 are where they were. Nothing was moved.";
+
 fn dismiss_rebuilt(s: &mut State, _: &mut Tx) {
     s.actions.protected.rebuilt = None;
 }
@@ -368,6 +372,15 @@ pub fn poll(s: &mut State) -> bool {
     // The engine says a rebuilt local list once; kept here until the user dismisses it.
     if s.actions.protected.rebuilt.is_none() && s.actions.source.take_rebuilt_notice().is_some() {
         s.actions.protected.rebuilt = Some(REBUILT_WORDS.to_string());
+        return true;
+    }
+    if s.actions.protected.rebuilt.is_none()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        // Polls run for a hidden window too, and the note is read once.
+        && s.shell.main_is_shown()
+        && s.actions.source.take_new_app_notice()
+    {
+        s.actions.protected.rebuilt = Some(NEW_APP_WORDS.to_string());
         return true;
     }
     // The source is told which folder is shown, once per folder and per session, before anything else: every way a

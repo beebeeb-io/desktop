@@ -557,6 +557,10 @@ pub trait FilesSource: Send + 'static {
     fn take_rebuilt_notice(&mut self) -> Option<String> {
         None
     }
+    /// Whether this start is the first after 0.8.x was updated to this app: true once.
+    fn take_new_app_notice(&mut self) -> bool {
+        false
+    }
     /// The note over a folder a service manages (DW-0424).
     fn folder_notice(&self, _folder: Option<&str>) -> Option<super::protected::FolderNotice> {
         None

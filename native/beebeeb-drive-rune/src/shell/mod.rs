@@ -204,11 +204,24 @@ const CONTROL_ACK_WAIT: Duration = Duration::from_secs(3);
 /// not answering. Longer than [`CONTROL_ACK_WAIT`], so a "busy" arrives as such.
 const CONTROL_SEND_WAIT: Duration = Duration::from_secs(5);
 
+/// Whom the control channel hands a request to: the window thread, or, before the first window is made, the list it
+/// takes over then (`run`).
+#[derive(Default)]
+struct ControlTarget {
+    main: Option<rune::AppHandle<State>>,
+    waiting: Vec<control::Request>,
+}
+
+/// The most requests that wait for the window: a person who keeps clicking asks the same thing.
+const CONTROL_WAITING_MOST: usize = 8;
+
 /// The control channel's handler: hands the request to the window thread and waits for it to
-/// be taken, so the caller's acknowledgement means "the app has it", not "a pipe exists".
+/// be taken, so the caller's acknowledgement means "the app has it", not "a pipe exists". A start that has no window
+/// yet keeps the request for it and says so the same way: it is starting, not hanging.
 fn control_handler(
-    target: Arc<Mutex<Option<rune::AppHandle<State>>>>,
+    target: Arc<Mutex<ControlTarget>>,
     own_origin: String,
+    platform: Arc<dyn Platform>,
 ) -> platform::ControlHandler {
     Arc::new(move |request| {
         // A launch that named another server than this instance runs on: nothing is shown (bug 9: the same one is).
@@ -217,9 +230,22 @@ fn control_handler(
             control::Request::ShowOn(_) => return Reply::OtherServer,
             other => other,
         };
-        let main = target.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        // Not up yet (the first moments of a start).
-        let Some(main) = main else { return Reply::Busy };
+        let main = {
+            let mut target = target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &target.main {
+                Some(main) => main.clone(),
+                None => {
+                    // An installer asks once to quit, then only waits for the process to end: always kept.
+                    let room = target.waiting.len() < CONTROL_WAITING_MOST || request == control::Request::QuitForUpdate;
+                    if room && !target.waiting.contains(&request) {
+                        target.waiting.push(request);
+                    }
+                    drop(target);
+                    platform.show_preparing();
+                    return Reply::Ok;
+                }
+            }
+        };
         let (done, taken) = mpsc::channel();
         main.update(move |s: &mut State, tx| {
             host::on_control(s, request, tx);
@@ -283,11 +309,12 @@ pub fn run() {
     #[cfg(feature = "feedback")]
     crate::feedback::paths::set_flag_dir(launch.feedback_dir.clone());
 
-    let control_target = Arc::new(Mutex::new(None));
+    let control_target = Arc::new(Mutex::new(ControlTarget::default()));
     let (claim, _control_server) = if launch.tooling {
         (Claim::First, None)
     } else {
-        match platform.serve_control(identity, control_handler(control_target.clone(), api_base.origin().to_owned())) {
+        let handler = control_handler(control_target.clone(), api_base.origin().to_owned(), platform.clone());
+        match platform.serve_control(identity, handler) {
             Ok(server) => (Claim::First, Some(server)),
             Err(ServeError::AlreadyRunning) => (Claim::Running, None),
             Err(ServeError::NotBuilt(what)) => {
@@ -588,8 +615,23 @@ pub fn run() {
                 host::show_refused_update(s);
             }
         });
-        // From here a later launch's request reaches the window thread.
-        *control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());
+        // The window thread takes over a later launch's requests itself, once the first window is made: until then they
+        // wait in the list and are answered at once, however long that takes. The ones that waited go first. Queued from
+        // inside an update: Rune runs what is queued here before it makes the window, and what that queues after it.
+        let handle = main.clone();
+        main.update(move |_, _| {
+            let main = handle.clone();
+            handle.update(move |s, tx| {
+                let waiting = {
+                    let mut target = control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    target.main = Some(main);
+                    std::mem::take(&mut target.waiting)
+                };
+                for request in waiting {
+                    host::on_control(s, request, tx);
+                }
+            });
+        });
     }
 
     rune::run_windows(move |displays| {
@@ -716,6 +758,8 @@ fn engine_not_opened(
                 identity.product_name()
             );
             host::log(&message);
+            // Ended on purpose: the next start does not say that Beebeeb closed unexpectedly.
+            crate::log_file::crash::clean_end();
             platform.show_start_refusal(identity.product_name(), &message);
             1
         }

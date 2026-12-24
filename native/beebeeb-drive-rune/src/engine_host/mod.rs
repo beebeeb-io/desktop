@@ -92,6 +92,7 @@ pub mod hello;
 pub mod item_preview;
 // The player's bytes: the engine's range reader for the session of the press (`media`).
 pub mod media;
+mod new_app_note;
 // An Office document's confined renderer: one helper per document, every answer checked (`office_host`).
 pub mod office_host;
 #[cfg(test)]
@@ -1748,6 +1749,10 @@ impl<C: CredentialStores> EngineFilesSource<C> {
 impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     fn take_rebuilt_notice(&mut self) -> Option<String> {
         self.engine.take_local_list_rebuilt_notice().map(str::to_string)
+    }
+
+    fn take_new_app_notice(&mut self) -> bool {
+        new_app_note::take(crate::shell::identity::engine_identity())
     }
 
     /// Files kept on this PC, once read (`files_facts`); the other two counts are not known here (0: no badge).
