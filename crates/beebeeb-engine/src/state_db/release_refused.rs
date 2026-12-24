@@ -213,6 +213,15 @@ impl StateDb {
             }
             if *opens {
                 released += usize::from(send_again_conn(&tx, op_id, now)?);
+                // A backup's upload is in the queue again: listed as not backed up, and not counted as waiting too.
+                tx.execute(
+                    "UPDATE backup_failures SET queued = 1 WHERE (account_owner, category, key) IN (
+                         SELECT json_extract(metadata_json, '$.backup.account_owner'), backup_source_key,
+                                json_extract(metadata_json, '$.backup.key')
+                         FROM operation_queue
+                         WHERE op_id = ?1 AND origin = 'backup' AND paused_reason IS NULL AND json_valid(metadata_json))",
+                    params![op_id],
+                )?;
                 tx.execute(
                     "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.sent_again', json('true'))
                      WHERE op_id = ?1 AND kind = 'upload_version' AND json_valid(metadata_json)",
