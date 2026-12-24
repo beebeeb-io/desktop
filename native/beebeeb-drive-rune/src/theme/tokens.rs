@@ -268,7 +268,7 @@ pub fn base(dark: bool) -> Theme {
             oklch(0.20, 0.012, 72.0),
             oklch(0.24, 0.014, 74.0),
         );
-        let ink = oklch(0.92, 0.006, 85.0);
+        let ink = oklch(0.965, 0.004, 85.0);
         Theme {
             dark,
             bg: paper2,
@@ -284,7 +284,7 @@ pub fn base(dark: bool) -> Theme {
             paper3,
             white,
             text: ink,
-            text_secondary: oklch(0.78, 0.008, 82.0),
+            text_secondary: oklch(0.76, 0.006, 80.0),
             text_tertiary: oklch(0.62, 0.008, 80.0),
             text_quaternary: oklch(0.48, 0.008, 78.0),
             separator: ink.alpha(0.12),
@@ -302,7 +302,7 @@ pub fn base(dark: bool) -> Theme {
             accent_bg: oklch(0.24, 0.06, 82.0),
             accent_wash: amber().alpha(0.18),
             accent_text_on: oklch(0.22, 0.01, 70.0),
-            icon: oklch(0.78, 0.008, 82.0),
+            icon: oklch(0.76, 0.006, 80.0),
             icon_secondary: oklch(0.62, 0.008, 80.0),
             shadow: black.alpha(0.30),
             shadow_raised: black.alpha(0.12),
