@@ -73,7 +73,7 @@ impl Entry {
             Some(id) => db.get_file(id)?.is_none_or(|row| row.is_dir()),
             None => true,
         };
-        let save = op.backup_source_key.is_none()
+        let save = !is_backup_op(&op)
             && is_upload(&op)
             && op
                 .metadata_json
@@ -92,7 +92,7 @@ impl Entry {
     }
 
     fn is_backup(&self) -> bool {
-        self.op.backup_source_key.is_some()
+        is_backup_op(&self.op)
     }
 
     /// Whether it moves more than one small file's bytes: the staged copy's size (a backup's: its own file's), or the
@@ -126,6 +126,12 @@ impl Entry {
 
 fn is_upload(op: &PendingOperation) -> bool {
     matches!(op.kind, OperationKind::UploadFile | OperationKind::UploadVersion)
+}
+
+/// A change the backup queued itself (`StateDb::enqueue_backup_upload`): it names no target path. The folder's key alone
+/// does not say so: a person's change under `Backups/<this device>/<folder>` gets that key from its target path.
+pub(super) fn is_backup_op(op: &PendingOperation) -> bool {
+    op.backup_source_key.is_some() && op.target_path.is_none()
 }
 
 /// What stands before the change being looked at: everything in flight, and everything passed over in this look.
@@ -252,6 +258,8 @@ impl SendQueue {
 
     /// Changes queued since the list was read: behind what waits.
     pub(super) fn append(&mut self, db: &StateDb, new: Vec<PendingOperation>) -> Result<(), EngineError> {
+        // A folder may have moved since the list was read: what comes in now is looked up where it is now.
+        self.chains.clear();
         for op in new {
             if self.holds(&op.op_id) {
                 continue;
@@ -461,8 +469,9 @@ fn is_nested(path: &str) -> bool {
     path.trim_matches('/').contains('/')
 }
 
-/// The database files with a whole queue step running, and whether another step was asked for meanwhile.
-static STEPS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+/// The database files with a whole queue step running: whether another step was asked for meanwhile, and whether one of
+/// those also sends the backup's uploads.
+static STEPS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, bool)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// One whole queue step at a time for each database. A second one (a nudge while the tick's step sends) does not send
@@ -474,27 +483,41 @@ pub(super) struct StepTurn {
 }
 
 impl StepTurn {
-    /// `None`: a step is running, and it was asked to look again.
-    pub(super) fn take(key: String) -> Option<Self> {
+    /// `None`: a step is running, and it was asked to look again. `backups`: this step sends the backup's uploads too.
+    pub(super) fn take(key: String, backups: bool) -> Option<Self> {
         let mut steps = STEPS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(asked) = steps.get_mut(&key) {
+        if let Some((asked, wants_backups)) = steps.get_mut(&key) {
             *asked = true;
+            *wants_backups |= backups;
             return None;
         }
-        steps.insert(key.clone(), false);
+        steps.insert(key.clone(), (false, false));
         Some(Self { key, held: true })
     }
 
     /// Whether a step was asked for since the last look.
     pub(super) fn asked_again(&self) -> bool {
         let mut steps = STEPS.lock().unwrap_or_else(|p| p.into_inner());
-        steps.get_mut(&self.key).is_some_and(std::mem::take)
+        steps
+            .get_mut(&self.key)
+            .is_some_and(|(asked, _)| std::mem::take(asked))
+    }
+
+    /// Whether a step that also sends the backup's uploads was turned away since this was last asked.
+    pub(super) fn backups_asked(&self) -> bool {
+        let mut steps = STEPS.lock().unwrap_or_else(|p| p.into_inner());
+        steps
+            .get_mut(&self.key)
+            .is_some_and(|(_, wants_backups)| std::mem::take(wants_backups))
     }
 
     /// End the step, unless one was asked for since the last look (`false`): no ask is lost between the two.
     pub(super) fn end(&mut self) -> bool {
         let mut steps = STEPS.lock().unwrap_or_else(|p| p.into_inner());
-        if steps.get_mut(&self.key).is_some_and(std::mem::take) {
+        if steps
+            .get_mut(&self.key)
+            .is_some_and(|(asked, _)| std::mem::take(asked))
+        {
             return false;
         }
         steps.remove(&self.key);
