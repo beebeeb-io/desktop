@@ -1,7 +1,7 @@
 //! `lifecycle` — the `EngineBridge` impl for construction, accessors, the pass loop and its operation dispatch, split out of `engine_bridge.rs`.
 
 use super::*;
-use super::send_lanes::{SendQueue, Start, StepTurn};
+use super::send_lanes::{SendQueue, Start, StepTurn, is_backup_op};
 
 impl EngineBridge {
     /// Build a bridge with its own private, never-flipped stop flag. Correct
@@ -50,6 +50,7 @@ impl EngineBridge {
             gone_from_old_place: Default::default(),
             left_behind: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
+            paused: Arc::new(AtomicBool::new(false)),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
             applied_ahead: Default::default(),
@@ -180,12 +181,21 @@ impl EngineBridge {
         self
     }
 
+    /// Share the runner's pause: what is in flight finishes, and nothing more is started while it is set.
+    pub fn with_pause(mut self, paused: Arc<AtomicBool>) -> Self {
+        self.paused = paused;
+        self
+    }
+
     /// Review P2 (task 1888): a release asked for a pass that no committed pass has served yet. A released change may
     /// be a ghost folder's create the pass has not seen; sent now, it would make a folder the server already has a
     /// second time (anti-goal 1). The next successful tick runs the pass.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    ///
+    /// While one is owed only a save of a file the server has is started. Never on a Mac: its queue does not wait for
+    /// the pass.
     fn a_pass_is_owed(&self) -> bool {
-        self.resume.pass_wanted.load(Ordering::SeqCst) > self.resume.pass_served.load(Ordering::SeqCst)
+        cfg!(not(target_os = "macos"))
+            && self.resume.pass_wanted.load(Ordering::SeqCst) > self.resume.pass_served.load(Ordering::SeqCst)
     }
 
     /// The transfer board: the first listing (syncflow), tests, and a Windows range session's Activity row (LD-0105 W2).
@@ -392,6 +402,19 @@ impl EngineBridge {
     fn list_due(&self, scope: StepScope<'_>, at: i64) -> anyhow::Result<Vec<PendingOperation>> {
         let mut due = self.db.list_due_operations(at)?;
         due.retain(|op| scope.takes(op));
+        // A Mac's list has no parent gate (`DUE_PARENT_GATE_SQL`), and the folder's create is not in the list of one
+        // file: a change in a folder that is not made yet, and every later change of that file, is left to the runner's
+        // step, which makes the folder first.
+        if cfg!(target_os = "macos") && matches!(scope, StepScope::File(_)) {
+            for at in 0..due.len() {
+                if let Some(folder) = due[at].parent_id.as_deref()
+                    && self.db.has_queued_create_for(folder, None)?
+                {
+                    due.truncate(at);
+                    break;
+                }
+            }
+        }
         Ok(due)
     }
 
@@ -444,7 +467,7 @@ impl EngineBridge {
         &self,
         sync_root: &Path,
         now: i64,
-        scope: StepScope<'_>,
+        mut scope: StepScope<'_>,
     ) -> anyhow::Result<TransferLoopOutcome> {
         use futures_util::StreamExt;
         let mut outcome = TransferLoopOutcome::default();
@@ -454,7 +477,7 @@ impl EngineBridge {
         }
         let mut turn = match scope {
             StepScope::File(_) => None,
-            StepScope::Everything | StepScope::Changes => match StepTurn::take(self.queue_key()) {
+            StepScope::Everything | StepScope::Changes => match StepTurn::take(self.queue_key(), matches!(scope, StepScope::Everything)) {
                 Some(turn) => Some(turn),
                 None => return Ok(outcome),
             },
@@ -478,14 +501,22 @@ impl EngineBridge {
         let mut lanes = futures_util::stream::FuturesUnordered::new();
         // Something landed or was asked for that can make more due: list again when nothing listed can start.
         let mut list_again = false;
-        // Ops that moved under their attempt: this step does not take them a second time.
-        let mut moved: HashSet<String> = HashSet::new();
-        // Nothing more is started: the account was refused for a while, or the queue could not be written.
-        let mut closed = false;
+        // Ops that moved under their attempt, and when: this step leaves them alone for a while.
+        let mut moved: HashMap<String, tokio::time::Instant> = HashMap::new();
+        // Nothing more is started until then: the account was refused for a while, or the queue could not be read or
+        // written. A step that a large file keeps open for hours goes on after it, as the next tick would.
+        let mut closed_until: Option<tokio::time::Instant> = None;
         let mut failed: Option<anyhow::Error> = None;
         let mut stopping_since: Option<tokio::time::Instant> = None;
         loop {
-            while !closed && !self.is_stopping() {
+            if !lanes.is_empty() && closed_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                closed_until = None;
+                list_again = true;
+                if let Some(error) = failed.take() {
+                    tracing::warn!(%error, "a queue step could not read or write the queue; it goes on");
+                }
+            }
+            while closed_until.is_none() && !self.is_stopping() && !self.paused.load(Ordering::Relaxed) {
                 let started = queue.start_next(&self.db, self.a_pass_is_owed(), &mut |op| {
                     self.start_op(op, sync_root, &clock, &mut outcome, &mut asking_since)
                 });
@@ -493,12 +524,15 @@ impl EngineBridge {
                     Ok(Some(job)) => lanes.push(self.send_one(job, sync_root, &clock)),
                     Ok(None) => break,
                     Err(error) => {
-                        closed = true;
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
                         failed.get_or_insert(error);
                     }
                 }
             }
-            let may_list = !closed && !self.is_stopping() && !self.a_pass_is_owed();
+            let may_list = closed_until.is_none()
+                && !self.is_stopping()
+                && !self.a_pass_is_owed()
+                && !self.paused.load(Ordering::Relaxed);
             let mut look = false;
             if lanes.is_empty() {
                 if !may_list {
@@ -517,16 +551,18 @@ impl EngineBridge {
                     Some(sent) = lanes.next() => {
                         let SentOp { op_id, outcome: one, settled } = sent;
                         queue.finished(&op_id);
-                        closed |= one.refused_for_now;
+                        if one.refused_for_now {
+                            closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        }
                         outcome.absorb(one);
                         match settled {
                             Ok(Settled::FolderLanded | Settled::UploadLanded) => list_again = true,
                             Ok(Settled::Recorded) => {}
                             Ok(Settled::Moved) => {
-                                moved.insert(op_id);
+                                moved.insert(op_id, tokio::time::Instant::now());
                             }
                             Err(error) => {
-                                closed = true;
+                                closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
                                 failed.get_or_insert(error);
                             }
                         }
@@ -549,30 +585,70 @@ impl EngineBridge {
                 list_again |= turn.as_ref().is_some_and(StepTurn::asked_again);
                 if turn.is_some() {
                     // What was queued since: read from the newest row back to one this step knows.
-                    let mut new = self.db.operations_queued_since(&known)?;
-                    known.extend(new.iter().map(|op| op.op_id.clone()));
-                    new.retain(|op| {
-                        scope.takes(op) && op.next_retry_at <= clock.present() && op.attempts < op.max_attempts
-                    });
-                    queue.append(&self.db, new)?;
+                    let read = self
+                        .db
+                        .operations_queued_since(&known)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|mut new| {
+                            known.extend(new.iter().map(|op| op.op_id.clone()));
+                            new.retain(|op| {
+                                scope.takes(op) && op.next_retry_at <= clock.present() && op.attempts < op.max_attempts
+                            });
+                            // A trash goes after the changes queued before it. This step may have dropped one of those
+                            // as not due yet, and only the whole list has it in front of the trash.
+                            if new.iter().any(|op| op.kind == OperationKind::TrashFile) {
+                                new.retain(|op| op.kind != OperationKind::TrashFile);
+                                list_again = true;
+                            }
+                            Ok(queue.append(&self.db, new)?)
+                        });
+                    // What is in flight is still answered and recorded; nothing more is started for a while.
+                    if let Err(error) = read {
+                        closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                        failed.get_or_insert(error);
+                        continue;
+                    }
                 }
                 // A change that failed in this step waits out its backoff; a step that a large file keeps open for
                 // hours takes it again when it is due.
                 list_again |= queue.has_room() && listed_at.elapsed() >= LIST_AGAIN_FOR_RETRIES;
+            }
+            // The tick's own step was turned away by this one: the backup's uploads it would have sent are this step's
+            // now.
+            if turn.as_ref().is_some_and(StepTurn::backups_asked) {
+                scope = StepScope::Everything;
+                list_again = true;
             }
             // A list of a long queue is not free: at most a twentieth of the step's time goes to reading it.
             let spaced = listed_at.elapsed() >= LOOK_EVERY.max(list_cost * 20);
             if may_list && list_again && (lanes.is_empty() || (spaced && queue.has_room())) {
                 list_again = false;
                 listed_at = tokio::time::Instant::now();
-                let mut due = self.list_due(scope, clock.present())?;
-                due.retain(|op| !moved.contains(&op.op_id));
-                queue.replace(&self.db, due)?;
+                let read = self.list_due(scope, clock.present()).and_then(|mut due| {
+                    due.retain(|op| moved.get(&op.op_id).is_none_or(|at| at.elapsed() >= LIST_AGAIN_FOR_RETRIES));
+                    Ok(queue.replace(&self.db, due)?)
+                });
+                if let Err(error) = read {
+                    closed_until = Some(tokio::time::Instant::now() + LIST_AGAIN_FOR_RETRIES);
+                    failed.get_or_insert(error);
+                }
                 list_cost = listed_at.elapsed();
             }
         }
         match failed {
-            Some(error) => Err(error),
+            Some(error)
+                if outcome.completed_op_ids.is_empty()
+                    && outcome.retried_op_ids.is_empty()
+                    && outcome.paused_op_ids.is_empty()
+                    && outcome.invalidated_item_ids.is_empty() =>
+            {
+                Err(error)
+            }
+            // What did land, park or pause is told all the same; the rest is asked again by the next step.
+            Some(error) => {
+                tracing::warn!(%error, "operation queue processing failed");
+                Ok(outcome)
+            }
             None => Ok(outcome),
         }
     }
@@ -1600,7 +1676,8 @@ pub(super) struct InFlight {
 impl InFlight {
     fn begin(key: String) -> Option<Self> {
         let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
-        in_flight.insert(key.clone()).then_some(Self { key })
+        // Built only when the key was free: a guard that is dropped takes the key away, and locks this again.
+        in_flight.insert(key.clone()).then(|| Self { key })
     }
 }
 
@@ -1623,7 +1700,7 @@ const STOP_GRACE: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy)]
 enum StepScope<'a> {
     Everything,
-    /// All but the backup's uploads (every backup op carries its folder's key).
+    /// All but the backup's own uploads.
     Changes,
     File(&'a str),
 }
@@ -1632,7 +1709,7 @@ impl StepScope<'_> {
     fn takes(self, op: &PendingOperation) -> bool {
         match self {
             StepScope::Everything => true,
-            StepScope::Changes => op.backup_source_key.is_none(),
+            StepScope::Changes => !is_backup_op(op),
             StepScope::File(file_id) => op.file_id.as_deref() == Some(file_id),
         }
     }

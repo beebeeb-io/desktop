@@ -421,7 +421,8 @@ async fn run(
     let bridge = Arc::new(
         EngineBridge::new_with_stop_flag(identity, db.clone(), api.clone(), stopping)
             .with_transfers(transfers.clone())
-            .with_resume(resume.clone()),
+            .with_resume(resume.clone())
+            .with_pause(sync_paused.clone()),
     );
     // 0.9.4: what an older version stopped for good is sent again, once, and before the first tick's reconcile pass.
     {
