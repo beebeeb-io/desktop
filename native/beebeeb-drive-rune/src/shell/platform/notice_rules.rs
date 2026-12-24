@@ -10,6 +10,9 @@
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::Notice;
 
+#[cfg(target_os = "macos")]
+use crate::shell::app::{Route, Section};
+
 /// The alert a notice belongs to: one row (or group) of DW-0750.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -83,6 +86,63 @@ pub(crate) fn kind_of(notice: &Notice) -> Kind {
         Notice::DeleteRefused { shared: true } => Kind::SomebodyElses,
         Notice::MovedOwnerOnly => Kind::MovedOwnerOnly,
         Notice::NotSharedYet => Kind::NotSharedYet,
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Kind {
+    /// The name the kind goes along as in a notification's `userInfo`, and that a click reads back. Only this
+    /// string goes along: no file name, no item id, no path (the notification centre keeps it).
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Kind::Security => "security",
+            Kind::SignInRequest => "sign-in-request",
+            Kind::SyncFinished => "sync-finished",
+            Kind::NeedsDecision => "needs-decision",
+            Kind::LocalSpace => "local-space",
+            Kind::BackupAttention => "backup-attention",
+            Kind::ServiceFolder => "service-folder",
+            Kind::DeleteRefused => "delete-refused",
+            Kind::SomebodyElses => "somebody-elses",
+            Kind::MovedOwnerOnly => "moved-owner-only",
+            Kind::NotSharedYet => "not-shared-yet",
+        }
+    }
+
+    /// The kind [`Kind::key`] names; `None` for anything else (a notice of another version, or not ours).
+    pub(crate) fn from_key(key: &str) -> Option<Kind> {
+        Some(match key {
+            "security" => Kind::Security,
+            "sign-in-request" => Kind::SignInRequest,
+            "sync-finished" => Kind::SyncFinished,
+            "needs-decision" => Kind::NeedsDecision,
+            "local-space" => Kind::LocalSpace,
+            "backup-attention" => Kind::BackupAttention,
+            "service-folder" => Kind::ServiceFolder,
+            "delete-refused" => Kind::DeleteRefused,
+            "somebody-elses" => Kind::SomebodyElses,
+            "moved-owner-only" => Kind::MovedOwnerOnly,
+            "not-shared-yet" => Kind::NotSharedYet,
+            _ => return None,
+        })
+    }
+
+    /// Where a click on a notification of this kind goes. A conflict (`NeedsDecision`) and a problem (a
+    /// refused folder or delete, or a backup that needs attention) open Activity: Sync history and its
+    /// problems. What only the person can open yet is in Shared (a click on [`Kind::NotSharedYet`] opens its question there,
+    /// `engine_host::notifications::clicked`). Everything else opens Home: Files.
+    pub(crate) fn route(self) -> Route {
+        match self {
+            Kind::NeedsDecision
+            | Kind::BackupAttention
+            | Kind::ServiceFolder
+            | Kind::DeleteRefused
+            | Kind::SomebodyElses => Route::section(Section::SyncHistory),
+            Kind::MovedOwnerOnly | Kind::NotSharedYet => Route::section(Section::Shared),
+            Kind::Security | Kind::SignInRequest | Kind::SyncFinished | Kind::LocalSpace => {
+                Route::section(Section::Files)
+            }
+        }
     }
 }
 

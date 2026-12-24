@@ -19,7 +19,7 @@ fn folder_of(path: &str) -> &str {
 }
 
 /// Whether `folder` or a folder above it is in the Trash here. The top level (`None`) never is.
-fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+pub(super) fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
     conn.query_row(
         "WITH RECURSIVE up(id) AS (
              SELECT ?1
@@ -32,7 +32,7 @@ fn in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
 }
 
 /// Whether the folder an unsent move put its item in is in the Trash here, or is not in the list any more.
-fn gone_or_in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
+pub(super) fn gone_or_in_trash_conn(conn: &Connection, folder: Option<&str>) -> Result<bool> {
     let known: bool = conn.query_row(
         "SELECT ?1 IS NULL OR EXISTS(SELECT 1 FROM files WHERE file_id = ?1)",
         params![folder],
@@ -289,6 +289,23 @@ impl StateDb {
                WHERE (kind IN ('create_folder', 'upload_file')
                       OR (kind = 'upload_version' AND CASE WHEN json_valid(metadata_json)
                               THEN json_extract(metadata_json, '$.operation') END = 'create_file'))
+                 AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
+            params![file_id, parent_id],
+            |r| r.get::<_, bool>(0),
+        )
+    }
+
+    /// [`Self::has_queued_create_for`], but only a create that is still tried: not one that stopped, is given up or is not
+    /// allowed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn has_tried_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE (kind IN ('create_folder', 'upload_file')
+                      OR (kind = 'upload_version' AND CASE WHEN json_valid(metadata_json)
+                              THEN json_extract(metadata_json, '$.operation') END = 'create_file'))
+                 AND attempts < max_attempts AND COALESCE(paused_reason, '') != 'permission'
                  AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
             params![file_id, parent_id],
             |r| r.get::<_, bool>(0),

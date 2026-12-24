@@ -21,7 +21,8 @@ pub(super) fn waiting_rows_conn(conn: &Connection) -> Result<Vec<WaitingRow>> {
         "SELECT q.op_id, q.kind, q.file_id, f.path, q.payload_path, q.write_origin, q.rowid,
                 q.attempts, q.max_attempts, q.paused_reason IS NOT NULL,
                 EXISTS(SELECT 1 FROM upload_resume r
-                       WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL)
+                       WHERE r.op_id = q.op_id AND r.completed_version IS NOT NULL),
+                q.last_error IS 'parent_trashed'
          FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
          WHERE q.kind NOT IN ('hydrate_file', 'pin_tree')
            -- LD-0113 (spec §6.1 point 4): the keep step and the purge guard skip backup ops. There is nothing
@@ -43,6 +44,7 @@ pub(super) fn waiting_rows_conn(conn: &Connection) -> Result<Vec<WaitingRow>> {
             max_attempts: row.get(8)?,
             paused: row.get(9)?,
             completed: row.get(10)?,
+            waits_for_folder: row.get(11)?,
         })
     })?;
     mapped.collect()

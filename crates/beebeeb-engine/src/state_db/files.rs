@@ -139,6 +139,23 @@ fn waiting_renames_follow_conn(
     Ok(())
 }
 
+/// The row `file_id` was just made live again: its change says it left the Trash (the system's Trash container is the
+/// folder it was shown in), so Finder takes it out of there whatever folder it goes to. Not for what is in a folder that is
+/// in the Trash itself (a folder's rows leave after what is in it): that is shown in its folder all along.
+pub(super) fn record_out_of_trash_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let in_a_trashed_folder: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
+                            WHERE f.file_id = ?1 AND p.status = 'trashing')",
+        )?
+        .query_row(params![file_id], |row| row.get(0))?;
+    if in_a_trashed_folder {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)
+    } else {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Reparented, Some(FP_LOG_TRASH.to_string()))
+    }
+}
+
 impl StateDb {
     /// dc-163: open a write batch on this thread: the rows written on it commit together, every
     /// `every` rows (see [`super::WriteBatch`]). Other threads wait while a batch is open, so keep

@@ -6,6 +6,7 @@ use crate::State;
 use crate::theme::icons;
 use crate::theme::tokens::Theme;
 use crate::ui::kit;
+use crate::ui::menu::keys_here;
 use rune::{Align, Color, El, Key, KeyEvent, Side, TextStyle, Tx, col, el, row};
 
 /// `.wn-mi .lb`.
@@ -17,7 +18,7 @@ const KEYS: TextStyle = crate::theme::scale::text::NOTE;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trail {
     None,
-    /// The keys that do the same ("Alt+Enter").
+    /// The keys that do the same ("Alt+Enter"), as the board writes them; drawn through [`keys_here`].
     Keys(&'static str),
     /// It opens a further menu.
     More,
@@ -161,7 +162,7 @@ pub fn size(entries: &[Entry], min_w: f32) -> (f32, f32) {
         .map(|e| {
             let trail = match e.trail {
                 Trail::None => 0.0,
-                Trail::Keys(keys) => 10.0 + 24.0 + rune::text::advance(keys, KEYS),
+                Trail::Keys(keys) => 10.0 + 24.0 + rune::text::advance(keys_here(keys), KEYS),
                 Trail::More => 10.0 + 24.0 + 11.0,
             };
             8.0 + 14.0 + 10.0 + rune::text::advance(e.words, WORDS) + trail + 12.0
@@ -262,6 +263,7 @@ pub fn menu(
         match e.trail {
             Trail::None => {}
             Trail::Keys(keys) => {
+                let keys = keys_here(keys);
                 item = item
                     .shortcut_hint(keys)
                     .child(kit::label(format!("{k}-sc"), keys, KEYS, t.text_tertiary).pl(24.0));

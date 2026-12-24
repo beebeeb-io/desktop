@@ -30,9 +30,6 @@ use crate::frames::signin::create_source::{
 };
 use crate::frames::signin::source::SignInEvent;
 
-/// The longest name a device may have (the screen's own rule, `DEVICE_NAME_MAX`).
-const DEVICE_NAME_FALLBACK: &str = "This computer";
-
 fn event(event: SignUpEvent) -> SignInEvent {
     SignInEvent::SignUp(event)
 }
@@ -104,18 +101,10 @@ fn hint_words(hint: SignupHint) -> Option<String> {
     }
 }
 
-/// The computer's name as the system has it (Windows: `COMPUTERNAME`), at most the screen's 40 characters.
+/// The computer's name as signing in with another device gives it, at most the screen's 40 characters
+/// (`DEVICE_NAME_MAX`).
 fn computer_name() -> String {
-    let named = ["COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .map(|name| name.trim().to_string())
-        .find(|name| !name.is_empty());
-    named
-        .unwrap_or_else(|| DEVICE_NAME_FALLBACK.to_string())
-        .chars()
-        .take(40)
-        .collect()
+    super::signin_device::asking_as().chars().take(40).collect()
 }
 
 impl<C: CredentialStores> EngineSignInSource<C> {

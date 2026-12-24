@@ -95,6 +95,10 @@ pub enum IpcRequest {
     QueueFinderDelete {
         file_id: String,
         base_version_identifier: Option<String>,
+        /// The item was in the Trash and is deleted for good, not moved to the Trash.
+        /// Absent from an older extension: then it may still be put back.
+        #[serde(default)]
+        for_good: bool,
     },
     /// Task 1699: fetch the server's encrypted thumbnail variant for one
     /// file, decrypt it, and stage the plaintext at `dest_path` (bounded to

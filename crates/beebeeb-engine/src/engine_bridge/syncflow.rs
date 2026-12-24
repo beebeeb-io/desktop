@@ -1221,8 +1221,8 @@ pub(super) async fn apply_ops_page(
 }
 
 /// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
-/// them and says nothing of an item in the Trash, so while a file here waits to be sent they are applied first: a delete
-/// for good keeps the files in its folder that were never sent. A change that cannot be read or applied now fails the
+/// them and says nothing of an item in the Trash, so while a file here waits to be sent, or (a Mac) something is in the
+/// Trash, they are applied first: a delete for good keeps the files in its folder that were never sent. A change that cannot be read or applied now fails the
 /// list; until the next one the tick pulls the changes as always.
 async fn apply_ops_before_list(
     bridge: &EngineBridge,
@@ -1235,7 +1235,10 @@ async fn apply_ops_before_list(
     let Some(mut cursor) = bridge.db().get_sync_cursor()? else {
         return Ok(applied);
     };
-    if cursor >= through || !bridge.db().has_unsent_uploads()? {
+    // A Mac keeps what is in the Trash as rows, and a list leaves those alone: a restore it moves the cursor past would
+    // never come here.
+    let owed = bridge.db().has_unsent_uploads()? || (cfg!(target_os = "macos") && bridge.db().has_trashed_rows()?);
+    if cursor >= through || !owed {
         return Ok(applied);
     }
     // The server answers in pages.

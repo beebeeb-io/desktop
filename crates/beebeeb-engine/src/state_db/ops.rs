@@ -485,6 +485,10 @@ impl StateDb {
         else {
             return Ok(ClaimOutcome::Gone);
         };
+        // A Mac: an item put back from the Trash is changed in the account only once it is restored there.
+        if cfg!(target_os = "macos") && super::put_back::waits_for_a_restore_conn(&tx, &op)? {
+            return Ok(ClaimOutcome::Wait);
+        }
         if is_content_kind(&op.kind) {
             // Uploads of one file wait for its earlier uploads that can still run. A
             // restore waits only for Finder writes (an upload with a write id), and only
@@ -538,8 +542,20 @@ impl StateDb {
         // reaches its new folder last.
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
         // delete may be what makes room. Nor does the rename or move itself wait behind an edit like that.
+        // On a Mac a new file moved out of a folder that went to the Trash before it was sent: its first upload stopped with
+        // that folder, and goes to the new one instead.
+        let create_stopped: bool = cfg!(target_os = "macos")
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operation_queue
+                    WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')
+                      AND attempts >= max_attempts AND last_error = ?2
+                      AND CASE WHEN json_valid(metadata_json)
+                          THEN json_extract(metadata_json, '$.operation') END = 'create_file')",
+                params![op.file_id, STOPPED_PARENT_TRASHED],
+                |row| row.get(0),
+            )?;
         let ahead = if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
-            match past_refused_save_conn(&tx, &op, false)? {
+            match past_refused_save_conn(&tx, &op, create_stopped)? {
                 PastSave::Waits => false,
                 PastSave::GoesAhead => true,
                 PastSave::Changed => {

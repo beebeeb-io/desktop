@@ -859,13 +859,30 @@ impl EngineBridge {
             file_id,
             base_version_identifier,
             crate::backup_protect::DriveGuard::Check,
+            false,
+        )
+    }
+
+    /// [`Self::queue_finder_delete`] of an item that is deleted for good in Finder, out of the Trash. Only then does a file the account never had go with its last copy (`drop_never_sent_conn`).
+    pub fn queue_finder_delete_for_good(
+        &self,
+        file_id: &str,
+        base_version_identifier: Option<String>,
+    ) -> anyhow::Result<FinderWriteOutcome> {
+        self.queue_finder_delete_guarded(
+            file_id,
+            base_version_identifier,
+            crate::backup_protect::DriveGuard::Check,
+            true,
         )
     }
 
     /// [`Self::queue_finder_delete`] for the Windows watcher, which applied the drive rule itself. It queues the trash
     /// and marks the row, with everything in it, in one transaction: the watcher marks nothing itself.
     pub(crate) fn queue_finder_delete_decided(&self, file_id: &str) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_delete_guarded(file_id, None, crate::backup_protect::DriveGuard::Decided)
+        // The watcher saw it leave the disk: no Trash of the system's holds it for this account.
+        let for_good = cfg!(target_os = "macos");
+        self.queue_finder_delete_guarded(file_id, None, crate::backup_protect::DriveGuard::Decided, for_good)
     }
 
     fn queue_finder_delete_guarded(
@@ -873,6 +890,7 @@ impl EngineBridge {
         file_id: &str,
         base_version_identifier: Option<String>,
         guard: crate::backup_protect::DriveGuard,
+        for_good: bool,
     ) -> anyhow::Result<FinderWriteOutcome> {
         // see `queue_finder_create`'s identical guard.
         if self.is_stopping() {
@@ -891,7 +909,7 @@ impl EngineBridge {
                 .map(|held| held.token());
             if held.is_some() && held == base_version_identifier {
                 log_alias_resolved("delete", file_id, &server_id);
-                return self.queue_finder_delete_guarded(&server_id, base_version_identifier, guard);
+                return self.queue_finder_delete_guarded(&server_id, base_version_identifier, guard, for_good);
             }
             log_alias_delete_kept(file_id, &server_id);
             return Ok(FinderWriteOutcome::Ignored {
@@ -925,10 +943,30 @@ impl EngineBridge {
         {
             return Err(anyhow::Error::new(crate::backup_protect::DriveChangeRefused { message }));
         }
+        // Deleted for good with its folder: a file the account never had gets a delete that says so too. Else it goes up at
+        // the top level once the account lets go of the folder.
+        if for_good && cfg!(target_os = "macos") {
+            for inside in self.db.never_sent_inside(file_id)? {
+                self.queue_finder_delete_guarded(&inside, None, guard, true)?;
+            }
+        }
+        // A Mac: it is in the Trash already (the system asks again when an answer was lost, or the Trash is emptied). The
+        // first delete stays the only one: it alone knows what was in the Trash in a folder before it.
+        if cfg!(target_os = "macos")
+            && matches!(self.db.get_file(file_id)?, Some(row) if row.status == FileStatus::Trashing)
+            && !(for_good && self.db.unsent_trash_is_for_good(file_id, now_secs())?)
+        {
+            return Ok(FinderWriteOutcome::Ignored {
+                message: "the item is in the Trash already".to_string(),
+            });
+        }
         let mut payload = serde_json::json!({
             "operation": Op::Trash.as_str(),
             "base_version_identifier": base_version_identifier,
         });
+        if for_good {
+            payload[crate::state_db::FOR_GOOD_KEY] = serde_json::Value::Bool(true);
+        }
         apply_shared_context(&mut payload, item_contract.as_ref());
         // The row is `Trashing` in the transaction that queues the trash (audit L4), so
         // the change feed immediately presents the item under the trash

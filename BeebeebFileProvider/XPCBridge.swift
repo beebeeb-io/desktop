@@ -534,10 +534,13 @@ final class XPCBridge {
 
     func queueDeleteItem(
         itemIdentifier: NSFileProviderItemIdentifier,
-        baseVersionIdentifier: String?
+        baseVersionIdentifier: String?,
+        forGood: Bool
     ) throws -> WriteQueueResult {
         var payload: [String: Any] = [
             "file_id": itemIdentifier.rawValue,
+            // Only then may the app let go of a file the account never had: in the Trash it can still be put back.
+            "for_good": forGood,
         ]
         if let baseVersionIdentifier {
             payload["base_version_identifier"] = baseVersionIdentifier

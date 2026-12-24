@@ -693,7 +693,7 @@ pub(crate) fn review_shares(s: &mut State) {
     s.shell.open_main();
 }
 
-/// [`request`] for a `beebeeb://` link (`link`): held under the wake cover the same way, but kept across a lock of the
+/// [`request`] for a `beebeeb://` link or a clicked notification (`link`): held under the wake cover the same way, but kept across a lock of the
 /// same account (`intents::after_the_cover`: a link only opens a view).
 fn request_as(s: &mut State, intent: Intent, link: bool) -> Outcome {
     if under_the_wake_cover(s) {
@@ -741,6 +741,24 @@ thread_local! {
     /// closed vault that may follow it ends them. Set at the edge, read by the polls of the lock (the window's loop runs
     /// on one thread).
     static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// macOS: the places clicked notifications ask for (`macos_notify::click`), on the window's own turn: [`request_as`] brings
+/// the window forward, shows the place, and holds it under the wake cover and across a lock, as for a link: a section
+/// names nothing of the account. Sync history opens on its problems, without an earlier search.
+#[cfg(target_os = "macos")]
+pub(crate) fn follow_notification_clicks(s: &mut State) {
+    while let Some(route) = super::platform::macos_notify::take_route() {
+        let section = route.section;
+        if section == Section::SyncHistory {
+            s.this_pc.start_on(true);
+        }
+        request_as(s, Intent::Go(route), true);
+        // Only what was moved into a shared folder leads there: its question opens as soon as it may.
+        if section == Section::Shared {
+            s.frames.shared.review_only_yours();
+        }
+    }
 }
 
 /// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front

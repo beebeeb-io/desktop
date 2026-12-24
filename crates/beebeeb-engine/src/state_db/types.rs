@@ -252,6 +252,10 @@ impl FpChangeKind {
 /// both). A plain `None` still means "no parent known": a new row is logged before its parent is written.
 pub const FP_LOG_TOP: &str = "NSFileProviderRootContainerItemIdentifier";
 
+/// How the change log names the Trash as the folder an item left: the File Provider's own name for its Trash container,
+/// which is always held too.
+pub(super) const FP_LOG_TRASH: &str = "NSFileProviderTrashContainerItemIdentifier";
+
 /// One change-log row returned by [`StateDb::list_file_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
@@ -914,6 +918,8 @@ pub struct WaitingRow {
     pub paused: bool,
     /// `upload_resume.completed_version` is set: the server has these bytes (§8 item 3).
     pub completed: bool,
+    /// It stopped because its folder was in the Trash, and goes on once that is live again: the account refused nothing.
+    pub waits_for_folder: bool,
 }
 
 /// Spec 2026-10-10 §5.2 step 8: what the purge guard read. `unkept`: waiting changes the keep step did not keep or

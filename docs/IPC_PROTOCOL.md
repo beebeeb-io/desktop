@@ -1113,6 +1113,12 @@ parks the row `Trashing` right after queueing the op — so the item leaves
 "Beebeeb" and appears in the trash view immediately, matching what the system
 just did in its own replica. Creating inside the trash container is refused.
 
+`QueueFinderDelete` carries `for_good` (0.9.5; absent means `false`): `true` only for a `deleteItem` whose base version
+says that the system knew the item as in the Trash (the Trash is emptied). A move to the Trash, and a `deleteItem` of a
+live item, put it in the Trash first. A file the account never had keeps its staged copy
+while it is in the Trash and can be put back; only a delete with `for_good` lets it go. Such an item is the only one in the
+Trash with the right to be deleted. A second delete of an item that is in the Trash already is answered `Ignored`.
+
 ### Server-side trash (ruling step 3)
 
 A remote `file_trash` op (another device trashed the item) flips the mirror

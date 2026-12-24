@@ -437,6 +437,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         )
     }
 
+    /// Whether the system knew the item as one in the Trash when it asked for its delete: the metadata version it hands
+    /// back ends in the status (`ipc_socket/payloads.rs`), before the marks for a kept and a movable item. Finder also
+    /// calls `deleteItem` for a live item, which goes to the Trash first, as one the account has. A repeated call after a
+    /// lost answer still names the live version.
+    static func wasInTrash(_ version: NSFileProviderItemVersion) -> Bool {
+        var known = (String(data: version.metadataVersion, encoding: .utf8) ?? "").split(separator: ":").map(String.init)
+        while let last = known.last, last == "movable" || last == "kept" {
+            known.removeLast()
+        }
+        return known.last == "trashing"
+    }
+
     /// The server trash / permanent-delete path for one item. The DAEMON
     /// decides the outcome: an unknown item is an idempotent `Ignored`
     /// (ruling: "unknown items report success"), a known item queues the
@@ -445,12 +457,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private func queueServerTrash(
         identifier: NSFileProviderItemIdentifier,
         baseVersion: NSFileProviderItemVersion,
+        forGood: Bool,
         completionHandler: @escaping (Error?) -> Void
     ) {
         do {
             _ = try ipc.queueDeleteItem(
                 itemIdentifier: identifier,
-                baseVersionIdentifier: Self.versionIdentifier(baseVersion)
+                baseVersionIdentifier: Self.versionIdentifier(baseVersion),
+                forGood: forGood
             )
             completionHandler(nil)
             signalErrorResolvedIfPending()
@@ -640,7 +654,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             {
                 queueServerTrash(
                     identifier: item.itemIdentifier,
-                    baseVersion: version
+                    baseVersion: version,
+                    forGood: false
                 ) { error in
                     if let error {
                         completionHandler(nil, [], false, error)
@@ -725,6 +740,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             queueServerTrash(
                 identifier: identifier,
                 baseVersion: version,
+                forGood: Self.wasInTrash(version),
                 completionHandler: completionHandler
             )
             progress.completedUnitCount = 1

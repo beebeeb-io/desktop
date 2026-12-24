@@ -2,11 +2,13 @@
 //! transaction that queues the change for the server, so the reply names the place Finder already shows.
 //!
 //! Owns: which rename or move is queued, which changes nothing, and which cannot be (the reply then names the item's
-//! real place, and the system puts it back there); and what a save that also moves its file does when the folder takes
-//! no items, or the server refuses that move.
+//! real place, and the system puts it back there); that a move out of the Trash takes the item out first
+//! (`put_back.rs`); and what a save that also moves its file does when the folder takes no items, or the server refuses
+//! that move.
 //! Must not: queue contents (`finder_edit.rs`), or touch anything on disk.
 //! Tests: engine_bridge/tests/finder_move.rs
 
+use super::put_back::OutOfTrash;
 use super::*;
 
 /// One rename or move at a time: a file's new path is built from its folder's row, which another one may be moving.
@@ -44,14 +46,22 @@ impl EngineBridge {
             .file_id
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Finder modify callback did not include a file id"))?;
-        let Some(row) = self.db.get_file(&file_id)? else {
-            return Err(anyhow::Error::new(UnknownItem {
-                requested_id: present_as.unwrap_or(file_id),
-            }));
+        let unknown = |file_id: &str| {
+            anyhow::Error::new(UnknownItem {
+                requested_id: present_as.clone().unwrap_or_else(|| file_id.to_string()),
+            })
         };
-        let in_trash = |id: &str| crate::state_db::is_file_provider_trash(id);
-        if row.status == FileStatus::Trashing || target.parent_id.as_deref().is_some_and(in_trash) {
+        let mut row = self.db.get_file(&file_id)?.ok_or_else(|| unknown(&file_id))?;
+        if target.parent_id.as_deref().is_some_and(crate::state_db::is_file_provider_trash) {
             return Err(anyhow::Error::new(ItemInTrash));
+        }
+        if row.status == FileStatus::Trashing {
+            match self.take_out_of_trash(&target, &row)? {
+                OutOfTrash::Back => row = self.db.get_file(&file_id)?.ok_or_else(|| unknown(&file_id))?,
+                OutOfTrash::Stays => {
+                    return Ok(placed(where_it_is(file_id, "the folder takes no items; not moved")));
+                }
+            }
         }
         let leaf = row.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
         let same_name = target.filename == leaf;
@@ -152,7 +162,7 @@ impl EngineBridge {
     }
 
     /// Whether the folder `parent_id`, or one above it, is in the Trash or on its way there.
-    fn is_in_trash(&self, parent_id: Option<&str>) -> anyhow::Result<bool> {
+    pub(super) fn is_in_trash(&self, parent_id: Option<&str>) -> anyhow::Result<bool> {
         let mut above = parent_id.map(str::to_string);
         for _ in 0..MOST_LEVELS {
             let Some(folder) = above.map(|id| self.db.get_file(&id)).transpose()?.flatten() else {
@@ -169,7 +179,7 @@ impl EngineBridge {
     /// The path of the folder `parent_id` (`""`: the top level) when `file_id` can move into it. `None`: it has no row,
     /// is a file, is in the Trash itself or through a folder above it, or is `file_id` or inside it (the server's side
     /// can have moved the folder there meanwhile).
-    fn folder_to_move_into(&self, file_id: &str, parent_id: Option<&str>) -> anyhow::Result<Option<String>> {
+    pub(super) fn folder_to_move_into(&self, file_id: &str, parent_id: Option<&str>) -> anyhow::Result<Option<String>> {
         let Some(parent_id) = parent_id else {
             return Ok(Some(String::new()));
         };

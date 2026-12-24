@@ -965,15 +965,21 @@ impl StateDb {
             params![FINDER_ACCEPTS_CLOSED_KEY],
         )?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // 0.9.4: the request of a trash that was being sent may have reached the server, its answer never written: it
-        // counts as tried, so an undo does not take it for one that was never sent (`trash_fold.rs`).
-        if !cfg!(target_os = "macos") {
-            tx.execute(
-                "UPDATE operation_queue SET attempts = MAX(attempts, 1), last_error = NULLIF(last_error, ?1)
-                  WHERE claim_id IS NOT NULL AND kind = 'trash_file'",
-                params![NO_CONNECTION],
-            )?;
-        }
+        // 0.9.4 (0.9.5: on a Mac too): the request of a trash that was being sent may have reached the server, its answer
+        // never written: it counts as tried, so an undo does not take it for one that was never sent (`trash_fold.rs`).
+        tx.execute(
+            "UPDATE operation_queue SET attempts = MAX(attempts, 1), last_error = NULLIF(last_error, ?1)
+              WHERE claim_id IS NOT NULL AND kind = 'trash_file'",
+            params![NO_CONNECTION],
+        )?;
+        // 0.9.5: nor is a create that was being sent refused any more, whatever the try before it was told: the server may
+        // have the item by now, so a delete of it waits until the create was asked again (`drop_never_sent_conn`).
+        tx.execute(
+            "UPDATE operation_queue SET last_error = NULL, last_error_class = NULL
+              WHERE claim_id IS NOT NULL AND kind IN ('upload_version', 'upload_file', 'create_folder')
+                AND last_error IN ('quota_exceeded', 'account_refused')",
+            [],
+        )?;
         let claims_cleared = tx.execute(
             "UPDATE operation_queue SET claim_id = NULL, claimed_at = NULL WHERE claim_id IS NOT NULL",
             [],

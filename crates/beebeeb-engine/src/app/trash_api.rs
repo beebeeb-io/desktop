@@ -257,7 +257,7 @@ impl<C: CredentialStores> Engine<C> {
             // re-snapshot below.
             #[cfg(target_os = "macos")]
             {
-                self.mark_restored_locally(&kept_id);
+                self.mark_restored_locally(session, &kept_id);
                 put_back.push(kept_id);
             }
             // 0.9.3 (Windows): the same, in the list and in Explorer.
@@ -525,12 +525,39 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Fix-all 2, item 12 (a Mac): after the server accepted a restore, the item (and a folder's subtree) is out of the
     /// trash view in this account's local state at once, as the server's `file_restore` op does it when the row is held
-    /// `Trashing`: the window shows it back and the working-set log has the change. Best effort: no local state, no
-    /// row: nothing (the re-snapshot a restore asks for settles it).
+    /// `Trashing`: the window shows it back and the working-set log has the change. 0.9.5: only what the server restored;
+    /// what was deleted on its own in a folder stays in the Trash. Best effort: no local state, no row: nothing (the
+    /// re-snapshot a restore asks for settles it).
     #[cfg(target_os = "macos")]
-    fn mark_restored_locally(&self, id: &str) {
+    fn mark_restored_locally(&self, session: SessionGeneration, id: &str) {
+        let still_trashed = self.still_trashed(session, id);
         if let Ok(state) = self.local_state_for_changes() {
-            let _ = state.with(|db| db.untrash_subtree(id));
+            let _ = state.with(|db| db.untrash_what_came_back(id, &still_trashed));
+        }
+    }
+
+    /// What the account's Trash lists after `id` was restored, when `id` is a folder of which it is not known here what
+    /// in it was deleted on its own; else nothing. Best effort: a list that cannot be read is an empty one.
+    #[cfg(target_os = "macos")]
+    fn still_trashed(&self, session: SessionGeneration, id: &str) -> std::collections::HashSet<String> {
+        let asks = self
+            .local_state()
+            .and_then(|state| {
+                state.with(|db| {
+                    matches!(db.get_file(id), Ok(Some(row)) if row.is_dir())
+                        && matches!(db.has_trash_undo(id), Ok(false))
+                })
+            })
+            .unwrap_or(false);
+        if !asks {
+            return std::collections::HashSet::new();
+        }
+        match self.account_call_for(session, |api| async move { api.list_trashed_files_all().await }) {
+            Ok(listed) => crate::state_db::ids_of_listed(&listed),
+            Err(_) => {
+                tracing::warn!("what stays in the Trash of a restored folder could not be read");
+                std::collections::HashSet::new()
+            }
         }
     }
 
