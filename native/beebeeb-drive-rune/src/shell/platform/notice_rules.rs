@@ -42,6 +42,9 @@ pub(crate) enum Kind {
     /// What the person moved into a shared folder is theirs alone to open. As [`Kind::ServiceFolder`]: they did it a
     /// moment ago, so only "Allow notifications" decides.
     MovedOwnerOnly,
+    /// DW-0531: files only the person can open yet wait in a folder they share. Under the switch of "Files need a
+    /// decision". A click opens the question (`engine_host::notifications::clicked`).
+    NotSharedYet,
 }
 
 /// This PC's notification switches ([`DesktopConfig`]'s `notify_*`), the ones a toast honours.
@@ -79,6 +82,7 @@ pub(crate) fn kind_of(notice: &Notice) -> Kind {
         Notice::DeleteRefused { shared: false } => Kind::DeleteRefused,
         Notice::DeleteRefused { shared: true } => Kind::SomebodyElses,
         Notice::MovedOwnerOnly => Kind::MovedOwnerOnly,
+        Notice::NotSharedYet => Kind::NotSharedYet,
     }
 }
 
@@ -90,7 +94,7 @@ pub(crate) fn wanted(kind: Kind, switches: &Switches) -> bool {
         Kind::Security | Kind::SignInRequest => true,
         _ if !switches.allow => false,
         Kind::SyncFinished => switches.sync_finished,
-        Kind::NeedsDecision => switches.needs_decision,
+        Kind::NeedsDecision | Kind::NotSharedYet => switches.needs_decision,
         Kind::LocalSpace => switches.local_space,
         Kind::BackupAttention => switches.backup_attention,
         Kind::ServiceFolder | Kind::DeleteRefused | Kind::SomebodyElses | Kind::MovedOwnerOnly => true,
@@ -148,6 +152,10 @@ pub(crate) fn words(kind: Kind) -> Words {
         Kind::MovedOwnerOnly => Words {
             title: "Moved to a shared folder",
             body: beebeeb_engine::owner_keys::OWNER_ONLY_NOTICE,
+        },
+        Kind::NotSharedYet => Words {
+            title: crate::engine_host::notifications::TITLE,
+            body: crate::engine_host::notifications::BODY,
         },
     }
 }

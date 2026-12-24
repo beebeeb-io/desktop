@@ -534,7 +534,10 @@ async fn a14b_owner_write_into_a_shared_folder_stays_owner_only() {
     else {
         panic!("a queued folder create")
     };
-    assert_eq!(message, crate::owner_keys::OWNER_ONLY_NOTICE);
+    assert_eq!(
+        message, "queued for encrypted sync",
+        "a create in a shared folder whose key is noted for the members says plain queued"
+    );
     for id in [&plain, &shared] {
         let record = bridge.db().get_owned_key_record(id).unwrap();
         assert!(
@@ -651,9 +654,8 @@ fn review_p2_5_only_a_create_shows_the_owner_only_notice() {
         panic!("a queued create")
     };
     assert_eq!(
-        message,
-        crate::owner_keys::OWNER_ONLY_NOTICE,
-        "a self-minted create in a shared folder still says it stays owner-only"
+        message, "queued for encrypted sync",
+        "a self-minted create in a shared folder whose key is noted for the members says plain queued"
     );
 }
 

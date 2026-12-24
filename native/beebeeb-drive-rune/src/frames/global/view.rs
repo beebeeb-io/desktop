@@ -2,8 +2,9 @@
 
 use rune::{El, el};
 
-use super::{BannerKind, Ui, act_banner, close_preview, dismiss_banner, retry_preview, sentence_of, source};
+use super::{BannerKind, act_banner, close_preview, dismiss_banner, retry_preview, sentence_of, source};
 use crate::State;
+use crate::theme::icons;
 use crate::theme::tokens::Theme;
 use crate::ui::banner::{self, Banner, Run, Tone};
 use crate::ui::{blocked_preview, global_icons, load_strip, status_offline};
@@ -18,6 +19,7 @@ fn banner_el(kind: BannerKind, status: &source::GlobalStatus, t: &Theme) -> El {
         BannerKind::FinderOff => (Tone::Warn, &global_icons::ALERT),
         BannerKind::StorageAlmostFull => (Tone::Warn, &global_icons::STORAGE),
         BannerKind::Offline => (Tone::Neutral, &global_icons::OFFLINE),
+        BannerKind::NotShared => (Tone::Neutral, &icons::SHARED),
         BannerKind::Update => (Tone::Neutral, &crate::frames::tray::icons::DOWNLOAD),
     };
     // The update's button and cross follow where it stands.
@@ -90,22 +92,26 @@ pub fn banner_under_toolbar(s: &State, t: &Theme) -> Option<El> {
     if s.sidebar_section == SidebarSection::Trash && s.frames.trash.source.emptying().is_some() {
         return None;
     }
-    let (kind, status) = s.global.banner()?;
+    let (kind, status) = s.banner()?;
     Some(banner_el(kind, &status, t))
 }
 
 /// What sits between the toolbar and the list of Files: the one banner, or the loading strip
 /// when nothing else is to be said.
 pub fn under_toolbar(s: &State, t: &Theme) -> Option<El> {
-    let ui: &Ui = &s.global;
-    if let Some((kind, status)) = ui.banner() {
-        return Some(banner_el(kind, &status, t));
+    let shown = s.banner();
+    // Files not shared yet is the lowest line of all: the first load goes before it.
+    if let Some((kind, status)) = shown.as_ref().filter(|(kind, _)| *kind != BannerKind::NotShared) {
+        return Some(banner_el(*kind, status, t));
     }
-    let status = ui.source.status();
+    let status = s.global.source.status();
     if status.locked {
         return None;
     }
-    status.loading.as_ref().map(|loading| strip_el(loading, t))
+    match &status.loading {
+        Some(loading) => Some(strip_el(loading, t)),
+        None => shown.map(|(kind, status)| banner_el(kind, &status, t)),
+    }
 }
 
 /// What sits over the window's body (the sidebar and the content area, under the caption): the

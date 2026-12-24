@@ -114,6 +114,7 @@ fn status_icon(status: &Status) -> &'static Icon {
         Status::NoPlan { .. } | Status::NotSyncing => &icons::INFO,
         Status::AddingToExplorer | Status::ExplorerFailed { .. } => &icons::EXPLORER,
         Status::SignedOut | Status::NeedsRecoveryPhrase => &icons::KEY,
+        Status::NotShared(_) => &icons::FROM_PEOPLE,
     }
 }
 

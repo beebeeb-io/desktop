@@ -1,5 +1,6 @@
 //! What Shared shows and what it can do: a small trait with the board's samples as its fixture.
 
+use beebeeb_engine::app::shares_api::{OnlyYours, ShareRefused, Shared};
 use super::parts::table::{Extra, Kind, Row, Thumb};
 use crate::ui::file_list::PcState;
 use zeroize::Zeroizing;
@@ -390,6 +391,44 @@ pub trait SharedSource {
     fn target_of(&self, _id: &str) -> Option<RowTarget> {
         None
     }
+    /// The shared folders with items only the person can open yet, as last read for this session.
+    fn only_yours(&self) -> &[OnlyYours] {
+        &[]
+    }
+    /// The same of one folder: what the window People lists.
+    fn only_yours_of(&self, root_id: &str) -> Option<OnlyYours> {
+        self.only_yours().iter().find(|folder| folder.root_id == root_id).cloned()
+    }
+    /// Read [`Self::only_yours`] again; one that is out already is followed by another. `false`: nothing to read with.
+    fn only_yours_read(&mut self) -> bool {
+        false
+    }
+    /// How many of those reads ended, good or failed; 0: none yet. One that was out when another was asked for is not
+    /// counted: the next number is always a read begun after the last ask.
+    fn only_yours_rev(&self) -> u64 {
+        0
+    }
+    /// A read is on its way.
+    fn only_yours_reading(&self) -> bool {
+        false
+    }
+    /// The last read failed: the list is the one before it.
+    fn only_yours_failed(&self) -> bool {
+        false
+    }
+    /// Share exactly these items of the folder `root_id`, as the question showed it (`shown`). Answered through
+    /// [`Self::take_shared_answer`]. `false`: nothing was started.
+    fn share_these(&mut self, _root_id: &str, _item_ids: &[String], _shown: &OnlyYours) -> bool {
+        false
+    }
+    /// "Not now" to these items of the folder `root_id`.
+    fn only_yours_not_now(&mut self, _root_id: &str, _item_ids: &[String]) -> bool {
+        false
+    }
+    /// The answer to the last [`Self::share_these`], with its folder and [`Self::only_yours_rev`] when it came in.
+    fn take_shared_answer(&mut self) -> Option<(String, Result<Shared, ShareRefused>, u64)> {
+        None
+    }
     /// The people of a share with people, the owner first (DW-0511). Empty: no such share.
     fn members(&self, share: &str) -> Vec<Member>;
     /// What one person may do with a share, changed at once (DW-0512). `false`: no such
@@ -457,6 +496,8 @@ pub struct BoardShared {
     requests: Vec<Request>,
     /// The answers to invitations sent, in order (the board answers at once).
     invite_answers: std::collections::VecDeque<(String, InviteResult)>,
+    /// Files only the person can open yet, for the scenes of the window People.
+    only_yours: Vec<OnlyYours>,
     /// A test's stand-in for an engine that works safety numbers out (never made by a build).
     #[cfg(test)]
     pub(crate) safety: Option<std::collections::HashMap<(String, String), SafetyState>>,
@@ -480,7 +521,23 @@ fn from(id: &str, name: &str, kind: Kind, date: &str, size: &str, who: (&str, &s
     }
 }
 
+/// What the question before sharing asked the sample for: (what, folder, items).
+#[cfg(test)]
+type Asked = Vec<(&'static str, String, Vec<String>)>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ONLY_YOURS_ASKED: std::cell::RefCell<Asked> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl BoardShared {
+    /// The sample, with these files only the person can open yet.
+    pub fn with_only_yours(only_yours: Vec<OnlyYours>) -> Self {
+        BoardShared {
+            only_yours,
+            ..Self::new()
+        }
+    }
+
     /// A test's link to another kind of item (the board's links are all to files).
     #[cfg(test)]
     pub(crate) fn set_link_kind(&mut self, id: &str, kind: Kind) {
@@ -560,6 +617,7 @@ impl BoardShared {
             state,
         };
         BoardShared {
+            only_yours: Vec::new(),
             invitations: vec![Invitation {
                 id: "inv-autumn-shoot".into(),
                 name: "Autumn shoot".into(),
@@ -793,6 +851,19 @@ fn initial_of(email: &str) -> String {
 }
 
 impl SharedSource for BoardShared {
+    fn only_yours(&self) -> &[OnlyYours] {
+        &self.only_yours
+    }
+    fn share_these(&mut self, _root_id: &str, _item_ids: &[String], _shown: &OnlyYours) -> bool {
+        #[cfg(test)]
+        ONLY_YOURS_ASKED.with_borrow_mut(|asked| asked.push(("share", _root_id.to_string(), _item_ids.to_vec())));
+        true
+    }
+    fn only_yours_not_now(&mut self, _root_id: &str, _item_ids: &[String]) -> bool {
+        #[cfg(test)]
+        ONLY_YOURS_ASKED.with_borrow_mut(|asked| asked.push(("not now", _root_id.to_string(), _item_ids.to_vec())));
+        true
+    }
     fn invitations(&self) -> Vec<Invitation> {
         self.invitations.clone()
     }

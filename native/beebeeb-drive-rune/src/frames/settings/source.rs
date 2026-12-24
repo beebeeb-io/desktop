@@ -705,7 +705,7 @@ fn board_notifications() -> Notifications {
             (
                 concat!("Sync on ", beebeeb_engine::device_word!()).into(),
                 vec![
-                    alert("Files need a decision", "When a file changed in two places", true),
+                    alert("Files need a decision", crate::engine_host::notifications::SETTING_WORDS, true),
                     alert(
                         "Sync finished",
                         concat!(

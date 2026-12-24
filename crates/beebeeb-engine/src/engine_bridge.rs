@@ -86,6 +86,8 @@ pub struct EngineBridge {
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
+    /// Which own folders are shared, for the notes of new and moved items.
+    pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::publish::MemberKeyPasses>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

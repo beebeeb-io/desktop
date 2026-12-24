@@ -73,6 +73,8 @@ pub struct SharedUi {
     seen: Option<(crate::shell::app::GateState, Option<String>)>,
     /// Whether the Shared section was open at the last poll.
     was_open: bool,
+    /// The question about files only the person can open yet, beside its dialog (`dialogs::only_yours_flow`).
+    pub(crate) waiting: dialogs::only_yours_flow::Waiting,
     /// A sync check finished and the lists are to be read again: waits while a menu or a dialog is open.
     pub(crate) reread_due: bool,
     /// The With me list's order and what the toolbar's search filters it by (`actions_sort`).
@@ -96,6 +98,10 @@ pub struct Snap {
 /// them. The source decides whether a list nobody looked at is read now or at its next opening.
 pub fn after_a_check(s: &mut State) {
     s.frames.shared.reread_due = true;
+    // What came into a shared folder, whether the Shared section was looked at or not.
+    if s.shell.app.gate() == crate::shell::app::GateState::Ready {
+        s.frames.shared.source.only_yours_read();
+    }
     reread_if_free(s);
 }
 
@@ -135,7 +141,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             // The section must re-open on the next poll, so a new read starts for the new account.
             ui.was_open = false;
             ui.reread_due = false;
+            if ui.seen.as_ref().is_some_and(|(_, account)| *account != gate.1) {
+                ui.forget_only_yours();
+            }
             changed = true;
+        }
+        if gate.0 == crate::shell::app::GateState::Ready {
+            ui.source.only_yours_read();
         }
         ui.seen = Some(gate);
     }
@@ -180,6 +192,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             ui.menu = None;
         }
     }
+    changed |= dialogs::only_yours_flow::poll(s, tx);
     changed | pumped.changed
 }
 
@@ -296,6 +309,7 @@ impl Default for SharedUi {
             notice: None,
             seen: None,
             was_open: false,
+            waiting: Default::default(),
             reread_due: false,
             sort: actions_sort::SectionSort::default(),
             snap: Mutex::new(None),
@@ -849,6 +863,18 @@ fn by_me(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
             let mut trailing = vec![avatars];
             if p.pending {
                 trailing.push(pill(&k, "Pending", Tone::Neutral, true, t));
+            }
+            if let Some(words) = ui.only_yours_pill(&p.id) {
+                // The way to what only the person can open: People, as a click on the people.
+                trailing.push(
+                    pill(&format!("{k}-only"), &words, Tone::Neutral, false, t)
+                        .role("button")
+                        .label(format!("{words}. People with access to {}", p.name))
+                        .focusable(true)
+                        .tab_index(-1)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(open_people(m)),
+                );
             }
             list::item(
                 0,

@@ -47,13 +47,15 @@ pub enum BannerKind {
     FinderOff,
     StorageAlmostFull,
     Offline,
+    /// New files in a folder the person shares are not shared yet (DW-0533): "the lowest of the board's lines".
+    NotShared,
     /// M11: a newer version is on offer (`shell::update_notice`). No frame draws this line in the window: DW-0781's
     /// words in the one banner, last, since nothing is wrong with the files.
     Update,
 }
 
 impl BannerKind {
-    pub const ORDER: [BannerKind; 9] = [
+    pub const ORDER: [BannerKind; 10] = [
         BannerKind::SignedOut,
         BannerKind::ListFailed,
         BannerKind::StorageFull,
@@ -62,6 +64,7 @@ impl BannerKind {
         BannerKind::FinderOff,
         BannerKind::StorageAlmostFull,
         BannerKind::Offline,
+        BannerKind::NotShared,
         BannerKind::Update,
     ];
 
@@ -73,7 +76,12 @@ impl BannerKind {
             BannerKind::SyncProblem => Some("DW-0428"),
             BannerKind::BackupProblem => Some("DW-0741"),
             // System Settings is not a frame of this app: its button asks the shell for it (`banner_action`).
-            BannerKind::Offline | BannerKind::ListFailed | BannerKind::FinderOff | BannerKind::Update => None,
+            // The question about files not shared yet opens over the view that shows.
+            BannerKind::Offline
+            | BannerKind::ListFailed
+            | BannerKind::FinderOff
+            | BannerKind::NotShared
+            | BannerKind::Update => None,
         }
     }
 
@@ -85,6 +93,7 @@ impl BannerKind {
             BannerKind::SyncProblem | BannerKind::BackupProblem => Some("View"),
             BannerKind::ListFailed => Some("Try again"),
             BannerKind::FinderOff => Some(finder_off::BUTTON),
+            BannerKind::NotShared => Some("Review\u{2026}"),
             BannerKind::Offline => None,
             // Its word depends on where the update stands (`UpdateNotice::button`).
             BannerKind::Update => None,
@@ -92,7 +101,7 @@ impl BannerKind {
     }
 
     /// May the person dismiss it? Not what stops the app (signed out, full), and not offline,
-    /// which "goes away by itself when the connection returns".
+    /// which "goes away by itself when the connection returns". Files not shared yet: "Not now" in the question is that.
     pub fn dismissible(self) -> bool {
         matches!(
             self,
@@ -172,6 +181,7 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
             ],
             None => vec![words("You're offline. Changes upload when you're back.")],
         },
+        BannerKind::NotShared => vec![words(status.not_shared.as_deref().unwrap_or_default())],
     }
 }
 
@@ -254,6 +264,7 @@ impl Ui {
             BannerKind::FinderOff => status.finder_off,
             BannerKind::StorageAlmostFull => matches!(level, StorageLevel::AlmostFull(_)),
             BannerKind::Offline => status.offline.is_some(),
+            BannerKind::NotShared => status.not_shared.is_some(),
             // Never in the place of the first load's strip.
             BannerKind::Update => status.update.is_some() && status.loading.is_none(),
         }
@@ -294,10 +305,14 @@ impl Ui {
         self.dismissed.set(dismissed);
     }
 
+    /// The first of the source's own banners that holds and was not dismissed; the window's is [`State::banner`].
+    pub fn banner(&self) -> Option<(BannerKind, GlobalStatus)> {
+        self.banner_of(self.source.status())
+    }
+
     /// The one banner to show: the first in the board's order that holds and was not dismissed.
     /// None while the app is locked (the lock screen is another frame).
-    pub fn banner(&self) -> Option<(BannerKind, GlobalStatus)> {
-        let mut status = self.source.status();
+    fn banner_of(&self, mut status: GlobalStatus) -> Option<(BannerKind, GlobalStatus)> {
         status.update = self.update.clone().or(status.update);
         self.settle(&status);
         if status.locked {
@@ -357,6 +372,13 @@ impl Ui {
 }
 
 impl State {
+    /// The one banner of the window: what the source says, and last what waits for an answer about sharing.
+    pub fn banner(&self) -> Option<(BannerKind, GlobalStatus)> {
+        let mut status = self.global.source.status();
+        status.not_shared = self.frames.shared.only_yours_line();
+        self.global.banner_of(status)
+    }
+
     /// The banner's button: "Opens where it is solved". The shell's route machine takes the
     /// places it has (Settings' Storage and Backups, Sync history); every one is kept as an intent.
     pub fn banner_action(&mut self) -> bool {
@@ -369,6 +391,11 @@ impl State {
         // Beebeeb turned off in Finder: System Settings, where the switch is (the Settings page's own button).
         if matches!(self.global.banner(), Some((BannerKind::FinderOff, _))) {
             finder_off::open_system_settings(self);
+            return true;
+        }
+        // Files not shared yet: the question about them opens with the window's next poll.
+        if matches!(self.banner(), Some((BannerKind::NotShared, _))) {
+            self.frames.shared.review_only_yours();
             return true;
         }
         if matches!(self.global.banner(), Some((BannerKind::Update, _))) {
@@ -441,8 +468,11 @@ pub fn preview_needs_connection(s: &mut State) -> bool {
     true
 }
 
-fn act_banner(s: &mut State, _: &mut Tx) {
-    s.banner_action();
+fn act_banner(s: &mut State, tx: &mut Tx) {
+    if s.banner_action() {
+        // What the button asked for is done by the poll: now, not at the next tick.
+        tx.wake_after(std::time::Duration::ZERO);
+    }
 }
 
 fn dismiss_banner(s: &mut State, tx: &mut Tx) {

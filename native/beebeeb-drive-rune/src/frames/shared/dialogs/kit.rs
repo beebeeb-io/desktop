@@ -408,6 +408,7 @@ pub fn avatar(key: &str, initials: &str, hue: char, t: &Theme) -> El {
 
 /// A person's row (`.kit-item`): their avatar, name and what they may do; a chevron when the
 /// row opens their access (`link`). Keys: `item-<n>-<m>`, `-person`, `-title`, `-sub`, `-chev`.
+#[allow(dead_code)]
 pub fn person(n: usize, m: usize, member: &Member, link: bool, t: &Theme) -> El {
     let k = format!("item-{n}-{m}");
     let line = member.line();

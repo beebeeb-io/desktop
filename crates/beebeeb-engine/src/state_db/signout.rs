@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// The `sync_state` purge of a sign-out and of an account's rows: every row but the device's custody memory (L7d)
-/// and B05e's share rows (`share_marks::SHARE_TRUST_ROWS`; lead ruling 2026-11-09), and each account's first-time
+/// The `sync_state` purge of a sign-out and of an account's rows: every row but the device's custody memory (L7d),
+/// the notes of what a shared folder's members are owed (`share_keys::SHARE_KEY_NOTES`, ids only), B05e's share rows
+/// (`share_marks::SHARE_TRUST_ROWS`; lead ruling 2026-11-09), and each account's first-time
 /// guide mark (`guide_mark`; owner ruling 2026-11-13: done once per account, also after a sign-out). A reset of
 /// local data removes the share rows and the guide marks first ([`StateDb::forget_share_trust_rows`]).
 fn sign_out_sync_state_purge() -> String {

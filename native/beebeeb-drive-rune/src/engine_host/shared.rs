@@ -50,7 +50,8 @@ use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::share_invite_api::{InviteAnswer, InviteRefused};
 use beebeeb_engine::app::shares_api::{
-    ENCRYPTED_ITEM, OneLink, OPENING_SHARED_FOLDER, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
+    ENCRYPTED_ITEM, OPENING_SHARED_FOLDER, OneLink, OnlyYours, ShareChange, ShareChangeError, ShareMember, ShareRefused,
+    ShareRoutes, Shared, SharesOverview,
 };
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::drive_v2::model::mime_for_name;
@@ -133,6 +134,20 @@ pub struct EngineSharedSource<C: CredentialStores> {
     shared_requests: shared_requests::RequestCalls,
     /// `shared_safety.rs`: the safety numbers, marks and "Share anyway" of People.
     safety: shared_safety::SafetyCalls,
+    /// Files only you can open yet, as last read for this session; `reading`: a read is out, with its session.
+    only_yours: Vec<OnlyYours>,
+    only_yours_reading: Option<SessionGeneration>,
+    /// Asked for again while a read was out: that one does not count, and another follows.
+    only_yours_again: bool,
+    /// How many reads ended, and whether the last one failed.
+    only_yours_rev: u64,
+    only_yours_failed: bool,
+    /// It failed for want of a connection: asked again once Beebeeb was reached.
+    only_yours_unreached: bool,
+    /// The folder whose files are being shared: one at a time.
+    sharing: Option<(String, SessionGeneration)>,
+    /// What the last share said, for the view, with `only_yours_rev` when it came in.
+    shared_answer: Option<(String, Result<Shared, ShareRefused>, u64)>,
 }
 
 /// The lists as the view draws them.
@@ -172,6 +187,12 @@ enum Answer {
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
     Invited(String, Stamp, InviteAnswer),
+    /// Files only you can open yet, for the session they were read under.
+    OnlyYours(SessionGeneration, Result<Vec<OnlyYours>, AccountCallError>),
+    /// Share these items in this folder: the session, and what the engine said.
+    Shared(String, SessionGeneration, Result<Shared, ShareRefused>),
+    /// "Not now" was written down, or not.
+    Waived(SessionGeneration, Result<(), ShareRefused>),
 }
 
 impl<C: CredentialStores> EngineSharedSource<C> {
@@ -201,6 +222,34 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             shared_links: Default::default(),
             shared_requests: Default::default(),
             safety: Default::default(),
+            only_yours: Vec::new(),
+            only_yours_reading: None,
+            only_yours_again: false,
+            only_yours_rev: 0,
+            only_yours_failed: false,
+            only_yours_unreached: false,
+            sharing: None,
+            shared_answer: None,
+        }
+    }
+
+    /// Starts the read of the folders whose files only the person can open yet. One that cannot start ends as a failed
+    /// one, so nothing waits for it.
+    fn only_yours_start(&mut self) {
+        let session = self.engine.session_turn();
+        let (engine, answers) = (self.engine.clone(), self.answers.clone());
+        let started = std::thread::Builder::new().name("shared-only-yours".into()).spawn(move || {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.files_only_yours(session)))
+                .unwrap_or(Err(AccountCallError::Offline));
+            let _ = answers.send(Answer::OnlyYours(session, read));
+            engine.wake_host();
+        });
+        self.dirty = true;
+        self.only_yours_reading = started.is_ok().then_some(session);
+        if started.is_err() {
+            log("shared: could not start a thread for the files only you can open");
+            self.only_yours_failed = true;
+            self.only_yours_rev += 1;
         }
     }
 
@@ -427,6 +476,71 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 self.invite_answers.push_back((share, result));
             }
+            Answer::OnlyYours(session, result) => {
+                // Not the read that is out: `forget` took its place already.
+                if self.only_yours_reading != Some(session) {
+                    return true;
+                }
+                self.only_yours_reading = None;
+                // The session was written again meanwhile, for the same person: what came is dropped, and read again.
+                if session != now {
+                    self.only_yours_again = false;
+                    self.only_yours_read();
+                    return true;
+                }
+                self.only_yours_failed = result.is_err();
+                self.only_yours_unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
+                // One that began before it was asked for again does not count.
+                if std::mem::take(&mut self.only_yours_again) {
+                    self.only_yours_start();
+                } else {
+                    self.only_yours_rev += 1;
+                }
+                match result {
+                    Ok(folders) => self.only_yours = folders,
+                    Err(kind) => {
+                        if kind != AccountCallError::NotSignedIn {
+                            log(format!("shared: the files only you can open did not load ({kind})"));
+                        }
+                    }
+                }
+            }
+            Answer::Shared(root, session, done) => {
+                // Forgotten with its session. A session that was only written again is still the same person's: the
+                // question waits for this answer.
+                if self.sharing.as_ref() != Some(&(root.clone(), session)) {
+                    return true;
+                }
+                self.sharing = None;
+                match &done {
+                    Ok(shared) => {
+                        // The shared ones leave the list of what only you can open; what could
+                        // not be shared stays.
+                        if let Some(folder) = self.only_yours.iter_mut().find(|f| f.root_id == root) {
+                            let shared: HashSet<&String> = shared.shared.iter().collect();
+                            folder.items.retain(|item| !shared.contains(&item.id));
+                            if folder.items.is_empty() {
+                                self.only_yours.retain(|f| f.root_id != root);
+                            }
+                        }
+                        self.dirty = true;
+                    }
+                    Err(kind) => log(format!("shared: sharing did not end well ({kind:?})")),
+                }
+                self.shared_answer = Some((root, done, self.only_yours_rev));
+                // A send whose answer is not "ok" may have changed nothing: the list of what
+                // only you can open is read again, so what is shown is Beebeeb's.
+                self.only_yours_read();
+            }
+            Answer::Waived(session, done) => {
+                if session != now {
+                    return true;
+                }
+                if let Err(kind) = done {
+                    log(format!("shared: not now was not recorded ({kind:?})"));
+                }
+                self.only_yours_read();
+            }
         }
         true
     }
@@ -444,7 +558,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         }
     }
 
-    /// The member `person` of `share` in the current lists, when it is a person and not the owner.
+        /// The member `person` of `share` in the current lists, when it is a person and not the owner.
     fn person_at(&self, share: &str, person: &str) -> Option<SessionGeneration> {
         let held = self.current()?;
         held.members
@@ -701,6 +815,96 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.invite_answers.pop_front()
     }
 
+    fn only_yours(&self) -> &[OnlyYours] {
+        &self.only_yours
+    }
+
+    fn only_yours_read(&mut self) -> bool {
+        if !self.engine.has_session() {
+            return false;
+        }
+        if self.only_yours_reading.is_some() {
+            self.only_yours_again = true;
+        } else {
+            self.only_yours_start();
+        }
+        true
+    }
+
+    fn only_yours_rev(&self) -> u64 {
+        self.only_yours_rev
+    }
+
+    fn only_yours_reading(&self) -> bool {
+        self.only_yours_reading.is_some()
+    }
+
+    fn only_yours_failed(&self) -> bool {
+        self.only_yours_failed
+    }
+
+    /// One folder at a time.
+    fn share_these(&mut self, root_id: &str, item_ids: &[String], shown: &OnlyYours) -> bool {
+        if self.sharing.is_some() {
+            return false;
+        }
+        let session = self.engine.session_turn();
+        let (engine, answers) = (self.engine.clone(), self.answers.clone());
+        let (root, items, shown) = (root_id.to_string(), item_ids.to_vec(), shown.clone());
+        let started = std::thread::Builder::new().name("shared-share-these".into()).spawn(move || {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.share_these(session, &root, &items, &shown)
+            }))
+            // Something broke halfway: what went is not known here.
+            .unwrap_or_else(|_| {
+                Ok(Shared {
+                    shared: Vec::new(),
+                    not_shared: Vec::new(),
+                    unknown: items,
+                    incomplete: true,
+                    dropped: true,
+                })
+            });
+            let _ = answers.send(Answer::Shared(root, session, done));
+            engine.wake_host();
+        });
+        if started.is_err() {
+            log("shared: could not start a thread for sharing");
+            return false;
+        }
+        self.sharing = Some((root_id.to_string(), session));
+        self.dirty = true;
+        true
+    }
+
+    fn only_yours_not_now(&mut self, root_id: &str, item_ids: &[String]) -> bool {
+        let session = self.engine.session_turn();
+        let (engine, answers) = (self.engine.clone(), self.answers.clone());
+        let (root, items) = (root_id.to_string(), item_ids.to_vec());
+        let started = std::thread::Builder::new().name("shared-not-now".into()).spawn(move || {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.not_now(session, &root, &items)))
+                .unwrap_or(Err(ShareRefused::Refused));
+            let _ = answers.send(Answer::Waived(session, done));
+            engine.wake_host();
+        });
+        if started.is_err() {
+            log("shared: could not start a thread for not now");
+            return false;
+        }
+        // The list here says so at once; the read after the answer says what was written down.
+        if let Some(folder) = self.only_yours.iter_mut().find(|folder| folder.root_id == root_id) {
+            for item in folder.items.iter_mut().filter(|item| item_ids.contains(&item.id)) {
+                item.not_now = true;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn take_shared_answer(&mut self) -> Option<(String, Result<Shared, ShareRefused>, u64)> {
+        self.shared_answer.take()
+    }
+
     /// The account's top-level folders from this PC's copy of the list, by name (a read on the window's thread, as
     /// Files' own listing is); none when the list cannot be read yet.
     fn folders(&self) -> Vec<(String, String)> {
@@ -744,6 +948,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             return;
         }
         self.asked = true;
+        self.only_yours_read();
         let fresh = self.current().is_some() && self.read_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
         if !fresh {
             self.read();
@@ -751,7 +956,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 
     fn unreached(&self) -> bool {
-        self.unreached && self.asked && self.reading.is_none()
+        (self.unreached && self.asked && self.reading.is_none()) || (self.only_yours_unreached && self.only_yours_reading.is_none())
     }
 
     /// A finished check: lists someone looked at in this session are read again; otherwise the next opening reads.
@@ -779,11 +984,14 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         }
         changed |= self.shared_safety_pump();
         let notice = self.notice.take();
+        let shared_answered = self.shared_answer.is_some();
         Pumped {
-            changed: changed || notice.is_some() || !self.invite_answers.is_empty(),
+            changed: changed || notice.is_some() || !self.invite_answers.is_empty() || shared_answered,
             busy: self.reading.is_some()
                 || !self.changing.is_empty()
                 || !self.inviting.is_empty()
+                || self.only_yours_reading.is_some()
+                || self.sharing.is_some()
                 || self.shared_safety_busy(),
             notice,
         }
@@ -800,6 +1008,14 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.changing.clear();
         self.inviting.clear();
         self.invite_answers.clear();
+        self.only_yours.clear();
+        self.only_yours_reading = None;
+        self.only_yours_again = false;
+        self.only_yours_rev = 0;
+        self.only_yours_failed = false;
+        self.only_yours_unreached = false;
+        self.sharing = None;
+        self.shared_answer = None;
         self.unmade = None;
         self.read_at = None;
         self.notice = None;

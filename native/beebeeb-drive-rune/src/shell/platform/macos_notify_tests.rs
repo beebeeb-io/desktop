@@ -50,7 +50,7 @@ impl Center for Spy {
         self.log.lock().unwrap().prompts += 1;
         done(self.grants);
     }
-    fn post(&self, words: &Words) -> bool {
+    fn post(&self, _: Kind, words: &Words) -> bool {
         self.log
             .lock()
             .unwrap()

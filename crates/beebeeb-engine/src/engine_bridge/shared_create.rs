@@ -1,10 +1,14 @@
-//! A new file or folder in a folder somebody else shared with this account: nothing of it is sent. Its create waits, listed
-//! as not sent, with its bytes; what is in a new folder waits for that folder.
+//! A new file or folder in a folder somebody else shared with this account: it is sent under a foreign-class id, sealed
+//! with this member's key, and its key is written into the share right before it is complete (a folder: after the folder
+//! exists). What is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item waits, and whether what replaces a deleted or renamed item does. Must not: send anything or decide to retry (the queue does). Where an item
-//! is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests: `app/viewer_shared_tests.rs`.
+//! Owns: whether the create of a new item is sent yet (a folder an older version queued under an own-class id is held),
+//! the member's key write, and whether what replaces a deleted or renamed item does. Must not: decide to retry (the queue
+//! does). Where an item is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests:
+//! `app/viewer_shared_tests.rs`.
 
 use super::*;
+use crate::api_client::FolderKeysError;
 use crate::state_db::PlaceOfNew;
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 use upload_v2::item_key_not_here;
@@ -37,6 +41,18 @@ impl std::fmt::Display for SavedUnderOtherCapitals {
 
 impl std::error::Error for SavedUnderOtherCapitals {}
 
+/// The server's answer to a key write: another sharing change of this folder runs. Asking again helps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyWriteBusy;
+
+impl std::fmt::Display for KeyWriteBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another sharing change of this folder runs")
+    }
+}
+
+impl std::error::Error for KeyWriteBusy {}
+
 /// Whether the entry at `place` in the sync folder is that of another item than `file_id`, a new one whose create is in
 /// the queue ([`StateDb::new_item_waits_at`]). Windows reads names whatever their case, so the new item can be there
 /// under other capitals than `place` has. One with the path of the row whose entry is at `place` has its own elsewhere.
@@ -66,6 +82,18 @@ pub(crate) fn new_item_waits_on_disk_at(
 }
 
 impl EngineBridge {
+    /// The id of a new item at `parent_id`: a foreign-class id when it is in a folder somebody else shared (its wrap
+    /// under the folder's key derives from it there, and the owner's clients derive nothing of it), an owner-class id
+    /// everywhere else, as before.
+    pub(super) fn new_item_id_in(&self, parent_id: Option<&str>) -> Result<String, EngineError> {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api().master_key());
+        let id = match self.db.place_of_new(parent_id)? {
+            PlaceOfNew::Share(_) => beebeeb_core::item_id::NewItemId::foreign(&master)?,
+            PlaceOfNew::OwnDrive | PlaceOfNew::Unknown => beebeeb_core::item_id::NewItemId::owner(&master)?,
+        };
+        Ok(id.as_str().to_string())
+    }
+
     /// The share `parent_id` is in, when it is a folder somebody else shared or one inside it.
     pub(super) fn share_around(&self, parent_id: Option<&str>) -> Result<Option<FileContractState>, EngineError> {
         Ok(match self.db.place_of_new(parent_id)? {
@@ -184,27 +212,147 @@ impl EngineBridge {
         Ok(true)
     }
 
-    /// Ends the attempt of `op`, the create of a new item, when the item is in somebody else's folder: by the folder the
-    /// create names, and by the one the item was moved to since. Read from the rows here alone, no request. One queued for
-    /// a share whose folders are not here (any more) is not an own item: it waits as well.
+    /// Checks the create of a new item before it is sent: follows its row when the row was moved since the create was
+    /// queued (`QueueStateMoved`; the create goes where the row is now), and holds a folder an older version queued in
+    /// somebody else's folder under an own-class id as one whose key is not here. A create queued for a share whose
+    /// folders are not here (any more) is not an own item and waits for its item's key as before. Read from the rows here
+    /// alone, no request.
     pub(super) fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
-        let queued_for_a_share = match self.db.place_of_new(op.parent_id.as_deref())? {
+        let queued_place = self.db.place_of_new(op.parent_id.as_deref())?;
+        let queued_for_a_share = match &queued_place {
             PlaceOfNew::Share(_) => true,
             PlaceOfNew::Unknown => super::parent_trashed::is_shared(op),
             PlaceOfNew::OwnDrive => false,
         };
+        let queued_in_own_drive = queued_place == PlaceOfNew::OwnDrive;
         let row = op.file_id.as_deref().map(|id| self.db.get_file(id)).transpose()?.flatten();
-        let is_in = row.map(|row| self.db.place_of_new(row.parent_id.as_deref())).transpose()?;
-        if !queued_for_a_share && !matches!(is_in, Some(PlaceOfNew::Share(_))) {
-            return Ok(());
-        }
-        if is_in == Some(PlaceOfNew::OwnDrive)
+        let row_parent_id = row.as_ref().and_then(|row| row.parent_id.as_deref());
+        let is_in = row.as_ref().map(|row| self.db.place_of_new(row.parent_id.as_deref())).transpose()?;
+        let row_is_in_a_share = matches!(&is_in, Some(PlaceOfNew::Share(_)));
+        let row_is_in_own_drive = matches!(&is_in, Some(PlaceOfNew::OwnDrive));
+        if row_is_in_own_drive
             && let Some(file_id) = op.file_id.as_deref()
             && self.db.new_item_follows_its_row(file_id, now_secs())?
         {
             // Due again, for its new folder.
             return Err(anyhow::Error::new(QueueStateMoved).into());
         }
-        Err(item_key_not_here())
+        if row_is_in_a_share
+            && row_parent_id != op.parent_id.as_deref()
+            && let Some(file_id) = op.file_id.as_deref()
+        {
+            if self.db.new_item_follows_its_row(file_id, now_secs())? {
+                // Due again, for the folder its row is in now.
+                return Err(anyhow::Error::new(QueueStateMoved).into());
+            }
+            if queued_in_own_drive {
+                // The create goes to the own folder as an own item; its queued move gets the server's answer.
+                return Ok(());
+            }
+        }
+        if row_is_in_own_drive {
+            // Its row is in a folder of this account now: the create goes there as an own item, and a foreign-class id
+            // is re-issued as an owner-class one when it is sent.
+            return Ok(());
+        }
+        if !queued_for_a_share && !row_is_in_a_share {
+            return Ok(());
+        }
+        if queued_for_a_share && !row_is_in_a_share {
+            // Queued for a share whose folders are not here (any more): not an own item.
+            return Err(item_key_not_here());
+        }
+        if op.kind == OperationKind::CreateFolder
+            && let Some(file_id) = op.file_id.as_deref()
+            && !matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
+        {
+            return Err(item_key_not_here());
+        }
+        Ok(())
+    }
+
+    /// Writes the key of a new item `item_id` (1 file, 2 folder) into the share `share_id`, wrapped under the shared
+    /// folder's key as the member's L7 frame, or sealed as the legacy raw form when the folder is shared without custody.
+    /// Repeated calls are fine: the server keeps the first wrap it holds. `Busy`: another sharing change of this folder
+    /// runs, retried as every other busy answer. A folder upgraded since its key was kept (`UpgradeRequired` while it was
+    /// legacy) is read again once; otherwise UpgradeRequired, NotInFolder and NoInvite hold the item as one whose key is
+    /// not here.
+    pub(super) async fn write_item_key_in_share(
+        &self,
+        share_id: &str,
+        item_id: &str,
+        kind: u8,
+        item_key: &beebeeb_core::kdf::FileKey,
+    ) -> Result<(), EngineError> {
+        let mut share = self.key_of_share(share_id).await?;
+        let mut retried = false;
+        use base64::Engine as _;
+        loop {
+            let custody = share.custody;
+            let folder_key = beebeeb_core::kdf::FileKey::from_bytes(*share.folder_key);
+            let frame = if custody {
+                beebeeb_sync::key_resolution::wrap_child_key(&folder_key, &share.root_id, item_id, kind, item_key)?
+            } else {
+                beebeeb_core::encrypt::encrypt_chunk_raw(&folder_key, item_key.as_bytes())?
+            };
+            let encrypted = base64::engine::general_purpose::STANDARD.encode(frame);
+            match self
+                .api
+                .add_folder_keys(&share.invite_id, &[(item_id.to_string(), encrypted)], custody)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(FolderKeysError::Busy) => return Err(anyhow::Error::new(KeyWriteBusy).into()),
+                Err(FolderKeysError::Other(cause)) => return Err(cause.into()),
+                Err(FolderKeysError::UpgradeRequired) if !custody && !retried => {
+                    // The owner upgraded the folder since its key was kept: read its custody row and build the frame again.
+                    self.forget_share_folder_key(share_id);
+                    share = self.key_of_share(share_id).await?;
+                    retried = true;
+                }
+                Err(FolderKeysError::UpgradeRequired)
+                | Err(FolderKeysError::NotInFolder)
+                | Err(FolderKeysError::NoInvite) => return Err(item_key_not_here()),
+            }
+        }
+    }
+
+    /// Writes down the new item `item_id` as an item of the share `parent_id` is in, after it was made or landed: its
+    /// row counts as shared before the op leaves the queue, so a delete or rename right after it is declared. Nothing is
+    /// written in an own folder, or when the row is not here.
+    pub(super) fn mark_new_in_share(&self, item_id: &str, parent_id: Option<&str>) -> Result<(), EngineError> {
+        let Some(share) = self.share_around(parent_id)? else {
+            return Ok(());
+        };
+        let Some(mut entry) = self.db.get_file(item_id)? else {
+            return Ok(());
+        };
+        entry.remote_updated_at = now_secs();
+        self.db.upsert_shared_file_row(&entry, |c| {
+            c.namespace = Namespace::SharedWithMe;
+            c.shared_root_id = share.shared_root_id.clone();
+            c.share_id = share.share_id.clone();
+            c.owner_email = share.owner_email.clone();
+            c.permission_bits = share.permission_bits;
+            c.last_sync_at = now_secs();
+        })?;
+        Ok(())
+    }
+
+    /// The key of the new folder `op` made in somebody else's folder, written into the share after the folder exists and
+    /// before the op leaves the queue. In an own folder nothing is written. A folder queued for a share whose folders
+    /// are not here waits as any item whose key is not here.
+    pub(super) async fn write_new_folder_key(&self, op: &PendingOperation) -> Result<(), EngineError> {
+        let Some(folder_id) = op.file_id.as_deref() else {
+            return Ok(());
+        };
+        let contract = match self.share_around(op.parent_id.as_deref())? {
+            Some(contract) => contract,
+            None if super::parent_trashed::is_shared(op) => return Err(item_key_not_here()),
+            None => return Ok(()),
+        };
+        let share_id = contract.share_id.as_deref().ok_or_else(item_key_not_here)?;
+        let (key, _) = upload_v2::new_item_material_any(&self.db, self.api.master_key(), folder_id)?;
+        self.write_item_key_in_share(share_id, folder_id, 2, &key).await
     }
 }

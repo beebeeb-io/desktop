@@ -25,7 +25,7 @@ use super::view_state::{ViewState, try_again, view_state};
 pub const ROW_H: f32 = file_row::ROW_H;
 const COL_DATE_W: f32 = 132.0;
 const COL_SIZE_W: f32 = 84.0;
-const COL_SHARED_W: f32 = 92.0;
+pub const COL_SHARED_W: f32 = 92.0;
 const COL_PC_W: f32 = 34.0;
 
 /// The list's columns, in order.

@@ -123,6 +123,9 @@ pub struct GlobalStatus {
     /// Settings (`finder_off`). Never while Finder is still being set up or not known, never on another system
     /// (`engine_host::finder_prompt::turned_off`).
     pub finder_off: bool,
+    /// Files wait in a folder the person shares until they answer who may open them (DW-0533): the banner's sentence.
+    /// The window fills it in (`State::banner`); a source leaves it out.
+    pub not_shared: Option<String>,
     /// The update on offer (`shell::update_notice`). No source of the engine knows it: [`super::Ui`] puts it here
     /// for its own banner.
     pub update: Option<UpdateNotice>,

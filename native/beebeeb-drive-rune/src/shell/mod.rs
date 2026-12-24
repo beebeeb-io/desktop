@@ -554,6 +554,9 @@ pub fn run() {
         .map(|(opened, live)| (opened.engine.clone(), live.clone()));
     // From here on the engine's reports wake the window (`host::poll` reads what changed).
     *wake_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());
+    // A click on the notification about files not shared yet opens this window on the question.
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::engine_host::notifications::clicks_go_to(main.clone());
     // macOS: the Finder reconciler's slow read of the switch (while Beebeeb is turned off in System Settings, so the
     // Files window's prompt goes by itself) runs while the main window is on screen. It asks the window itself.
     if cfg!(target_os = "macos") {
@@ -693,6 +696,7 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
         .on_focus(|s: &mut State, focused, _| {
             crate::frames::signin::on_window_focus(s, focused);
             crate::frames::files::pins::on_focus(s, focused);
+            s.frames.shared.waiting.front = focused;
             on_focus_activates(focused, crate::engine_host::finder_setup::on_app_activated);
         })
         .on_ime(on_ime)

@@ -208,7 +208,7 @@ const GROUPS: [Group; 2] = [
         &[
             (
                 "Files need a decision",
-                "When a file changed in two places",
+                crate::engine_host::notifications::SETTING_WORDS,
                 Stored::Pc(PcSwitch::NeedsDecision),
             ),
             (

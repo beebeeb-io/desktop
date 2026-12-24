@@ -21,24 +21,39 @@
 //!
 //! Must not: log a name, an email, an id or anything the server sends.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use base64::Engine as _;
 use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method};
-use beebeeb_core::kdf::MasterKey;
+use beebeeb_core::item_id::{ItemClass, item_class};
+use beebeeb_core::kdf::{FileKey, MasterKey};
+use beebeeb_core::owned_keys::ItemKind as KeyKind;
 use beebeeb_core::share_flow::{self, access, request::FILE_REQUESTS_PATH};
+use beebeeb_sync::key_resolution as keys;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::settings_api::AccountCallError;
-use super::{CredentialStores, Engine};
+use super::owned_state::OwnedState;
+use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
-use crate::state_db::ItemKind;
+use crate::state_db::{FileStatus, ItemKind, StateDb};
 use crate::{auth_transport, owner_keys};
 
 pub(super) const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
+/// Most keys one publish call carries (the server's `MAX_FOLDER_KEYS_PER_CALL`).
+const KEYS_PER_CALL: usize = 1_000;
+/// Most publish calls one [`Engine::share_these`] makes in all, the halvings after a 400 included.
+const MAX_KEY_CALLS: usize = 40;
+/// How often a batch is sent again after `409 share_busy`, and how long is waited before each.
+const BUSY_TRIES: usize = 3;
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+/// Most steps the walk from an item up to its shared folder takes.
+const WAY_UP_STEPS: usize = 256;
+const SHARED_FOLDERS: &str = "/api/v1/shared-folders";
 /// The links made for a folder itself (the web app's), all of the account's: `mine` lists them as revoked.
 const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
 
@@ -268,6 +283,111 @@ impl std::fmt::Display for ShareChangeError {
     }
 }
 
+/// What a person or a link may do with a shared folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    View,
+    Edit,
+}
+
+/// Why one of the person's new items in a shared folder cannot be shared now. Fixed words only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhyNot {
+    /// Still uploading. You can share it when that is done.
+    Uploading,
+    /// Added by somebody else (the words [`owner_keys::ADDED_BY_SOMEONE_ELSE`]). Only they can share it.
+    AddedBySomebodyElse(String),
+    /// Sent to the account through a file request. It can't be shared here.
+    FileRequest,
+    /// Beebeeb can't read this file's name, so it can't be shared here.
+    NameUnreadable,
+}
+
+/// One person a shared folder is shared with. `name_or_email`: the address as the server wrote it. `waiting`: invited,
+/// and not in yet; it says nothing about what is shared, so no comparison looks at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name_or_email: String,
+    pub may: Access,
+    pub waiting: bool,
+}
+
+/// One of the person's new items in a shared folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlyYoursItem {
+    pub id: String,
+    pub name: String,
+    /// The item's path inside the shared folder, `""` when it is the folder itself.
+    pub rel_path: String,
+    pub is_folder: bool,
+    /// `Ok(())`: it can be shared now. `Err(why)`: it is listed and shown why not.
+    pub can_share: Result<(), WhyNot>,
+    /// The person answered "Not now" to it, or left it out: only the window People lists it.
+    pub not_now: bool,
+    /// It was moved in, not made there.
+    pub moved: bool,
+    pub size_bytes: i64,
+    /// When it came in, in seconds. `None`: not known.
+    pub added_at: Option<i64>,
+}
+
+/// A shared folder with items of the person's own in it that its members cannot open yet: one question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlyYours {
+    pub root_id: String,
+    pub folder_name: String,
+    pub people: Vec<Person>,
+    /// A live link of the folder allows anyone with the link.
+    pub by_link: bool,
+    pub items: Vec<OnlyYoursItem>,
+}
+
+/// What sharing did. `shared`: the item ids whose key is stored for the folder's members now. `not_shared`: the ones
+/// still owed (left for a later call). `unknown`: sent, and neither an answer nor a later read said whether they are
+/// stored. `incomplete`: a call failed or the session ended partway, so `shared` is only what is sure and the others
+/// wait. `dropped`: the connection broke, or Beebeeb did not answer, during this call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub shared: Vec<String>,
+    pub not_shared: Vec<String>,
+    pub unknown: Vec<String>,
+    pub incomplete: bool,
+    pub dropped: bool,
+}
+
+/// Why sharing did nothing. Fixed words only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRefused {
+    /// No session in memory, or not the session the question was read for. Nothing was sent.
+    NotSignedIn,
+    Offline,
+    /// Beebeeb no longer accepts this session (401).
+    SessionEnded,
+    /// The people, what they may do, the link, the folder or one of the files changed since the question was shown.
+    /// Nothing was sent.
+    Changed,
+    /// Beebeeb refused or failed; the keys still owed.
+    Refused,
+}
+
+impl ShareRefused {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::NotSignedIn => "not signed in",
+            Self::Offline => "offline",
+            Self::SessionEnded => "the session ended",
+            Self::Changed => "changed",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+impl std::fmt::Display for ShareRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.words())
+    }
+}
+
 /// The token, the vault key, the email and the generation of the session in memory, copied out under one lock.
 type SessionParts = (
     Zeroizing<String>,
@@ -318,7 +438,9 @@ impl<C: CredentialStores> Engine<C> {
             for path in [INCOMING, SENT, MINE, FILE_REQUESTS_PATH] {
                 bodies.push(fetch(base, &client, &token, path).await?);
             }
-            bodies.push(fetch_folder_links(base, &client, &token).await?);
+            // A server without folder links has none to list.
+            let folder_links = fetch_folder_links(base, &client, &token).await?;
+            bodies.push(folder_links.unwrap_or_else(|| json!({})));
             Ok::<_, AccountCallError>(bodies)
         });
         let bodies = read?;
@@ -440,6 +562,742 @@ impl<C: CredentialStores> Engine<C> {
         }
         Ok(())
     }
+
+    /// The shared folders with new items of the person's own in them whose key its members are still owed: one
+    /// question per folder. Reads the server's sent list and the account's links, and the local state for the noted
+    /// items. No session, or a session that changed while the call ran: [`AccountCallError::NotSignedIn`].
+    pub fn files_only_yours(&self, session: SessionGeneration) -> Result<Vec<OnlyYours>, AccountCallError> {
+        let (token, key, _, now) = self.share_session().ok_or(AccountCallError::NotSignedIn)?;
+        if now != session || !self.session_is_still(session, &key) {
+            return Err(AccountCallError::NotSignedIn);
+        }
+        let state = self.local_state().map_err(account_refusal)?;
+        let mut roots: Vec<String> = state
+            .with(|db| db.roots_owed_share_keys())
+            .map_err(|_| AccountCallError::Unreadable)?
+            .map_err(|_| AccountCallError::Unreadable)?;
+        roots.sort();
+        roots.dedup();
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = auth_transport::client_for(&self.config.api_base).map_err(|_| AccountCallError::Offline)?;
+        let base = self.config.api_base.trim_end_matches('/');
+        let (sent, mine, links) = self.runtime.block_on(async {
+            Ok::<_, AccountCallError>((
+                fetch(base, &client, &token, SENT).await?,
+                fetch(base, &client, &token, MINE).await?,
+                fetch_folder_links(base, &client, &token).await?,
+            ))
+        })?;
+        // Keys of a shared folder cannot be stored for this account yet: there is nothing to ask.
+        let Some(links) = links else {
+            return Ok(Vec::new());
+        };
+        if !self.acct.session_unchanged_since(session) || !self.session_is_still(session, &key) {
+            return Err(AccountCallError::NotSignedIn);
+        }
+        let master = MasterKey::from_bytes(*key);
+        let mut folders = state
+            .with(|db| {
+                let mut out = Vec::new();
+                for root in &roots {
+                    if let Some(folder) = only_yours_for(db, &sent, &mine, &links, &master, root)?
+                        && !folder.items.is_empty()
+                    {
+                        out.push(folder);
+                    }
+                }
+                Ok::<_, rusqlite::Error>(out)
+            })
+            .map_err(|_| AccountCallError::Unreadable)?
+            .map_err(|_| AccountCallError::Unreadable)?;
+        // What the members can open already (shared on the web, or by another computer) is not asked about, and forgotten
+        // here. A read that fails keeps the items.
+        for folder in &mut folders {
+            let ids: Vec<String> = folder.items.iter().map(|item| item.id.clone()).collect();
+            let wanted: HashSet<String> = ids.iter().cloned().collect();
+            let read = self.runtime.block_on(async {
+                let custody = fetch(base, &client, &token, &format!("{SHARED_FOLDERS}/{}", folder.root_id)).await?;
+                let wraps = stored_wraps(base, &client, &token, &folder.root_id, &wanted).await?;
+                Ok::<_, AccountCallError>((custody, wraps))
+            });
+            if !self.session_is_still(session, &key) {
+                return Err(AccountCallError::NotSignedIn);
+            }
+            let (custody, wraps) = match read {
+                Ok(read) => read,
+                // Nothing is said about files whose state could not be asked: the next read does it.
+                Err(
+                    error @ (AccountCallError::Offline | AccountCallError::Unavailable | AccountCallError::SessionEnded),
+                ) => return Err(error),
+                Err(_) => continue,
+            };
+            let Some(folder_key) = custody_key(&custody, &master, &folder.root_id) else {
+                continue;
+            };
+            let there = self.forget_stored(&folder.root_id, &folder_key, &master, &wraps, &ids);
+            folder.items.retain(|item| !there.contains(&item.id));
+        }
+        folders.retain(|folder| !folder.items.is_empty());
+        if !self.session_is_still(session, &key) {
+            return Err(AccountCallError::NotSignedIn);
+        }
+        Ok(folders)
+    }
+
+    /// Those of `ids` whose stored wrap in `wraps` opens to the item's own key: the members of `root` can open them. They
+    /// are owed no more, and written down so.
+    fn forget_stored(
+        &self,
+        root: &str,
+        folder_key: &FileKey,
+        master: &MasterKey,
+        wraps: &HashMap<String, Vec<u8>>,
+        ids: &[String],
+    ) -> HashSet<String> {
+        let Ok(state) = self.local_state_for_changes() else {
+            return HashSet::new();
+        };
+        let read = state.with(|db| -> rusqlite::Result<HashSet<String>> {
+            let made_here: HashMap<String, bool> = db
+                .owed_share_keys_to_ask(root)?
+                .into_iter()
+                .map(|owed| (owed.item, owed.made_here))
+                .collect();
+            let mut there = HashSet::new();
+            for id in ids {
+                let (Some(wrap), Some(entry)) = (wraps.get(id), db.get_file(id)?) else {
+                    continue;
+                };
+                let kind = if entry.is_dir() { KeyKind::Folder } else { KeyKind::File };
+                let made = made_here.get(id).copied().unwrap_or(false);
+                if owner_keys::publish::provable_key(db, master, id, kind, made)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|item_key| {
+                        keys::child_wrap_matches(folder_key, root, id, kind.as_u8(), wrap, &item_key)
+                    })
+                {
+                    there.insert(id.clone());
+                }
+            }
+            // They are stored, also when the note cannot be taken off now: the next read tries again.
+            if db.forget_owed_share_keys(root, there.iter().map(String::as_str)).is_err() {
+                tracing::warn!("member keys: the noted items could not be forgotten");
+            }
+            Ok(there)
+        });
+        match read {
+            Ok(Ok(there)) => there,
+            _ => HashSet::new(),
+        }
+    }
+
+    /// WRITES on the server: stores the keys of exactly the items `shown` lists for the folder `shown.root_id`, in
+    /// batches. Refused before anything is sent when the people, what they may do, the link or the files are no longer
+    /// those of `shown` ([`ShareRefused::Changed`]), and when `session` is no longer the session in memory.
+    pub fn share_these(
+        &self,
+        session: SessionGeneration,
+        root_id: &str,
+        item_ids: &[String],
+        shown: &OnlyYours,
+    ) -> Result<Shared, ShareRefused> {
+        let (token, key, _, now) = self.share_session().ok_or(ShareRefused::NotSignedIn)?;
+        if now != session || !self.session_is_still(session, &key) || root_id != shown.root_id {
+            return Err(ShareRefused::NotSignedIn);
+        }
+        let master = MasterKey::from_bytes(*key);
+        let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareRefused::Offline)?;
+        let base = self.config.api_base.trim_end_matches('/');
+        // The question is asked of the server again: the people, what they may do, the link and the folder's name.
+        let fresh = self.runtime.block_on(async {
+            Ok::<_, AccountCallError>((
+                fetch(base, &client, &token, SENT).await?,
+                fetch(base, &client, &token, MINE).await?,
+                fetch_folder_links(base, &client, &token).await?,
+                fetch(base, &client, &token, &format!("{SHARED_FOLDERS}/{root_id}")).await?,
+            ))
+        });
+        let (sent, mine, links, custody) = fresh.map_err(read_refusal)?;
+        let links = links.ok_or(ShareRefused::Refused)?;
+        if !self.acct.session_unchanged_since(session) || !self.session_is_still(session, &key) {
+            return Err(ShareRefused::NotSignedIn);
+        }
+        // Every id is one the question listed as sharable, and its key is provable here now.
+        let mut wanted = Vec::new();
+        for id in item_ids {
+            let Some(item) = shown.items.iter().find(|item| &item.id == id) else {
+                return Err(ShareRefused::Changed);
+            };
+            if item.can_share.is_err() || wanted.iter().any(|(known, _)| known == id) {
+                return Err(ShareRefused::Changed);
+            }
+            wanted.push((id.clone(), item.is_folder));
+        }
+        // A folder left out of the question takes everything in it along.
+        for folder in &shown.items {
+            if !folder.is_folder || folder.can_share.is_err() || item_ids.iter().any(|id| id == &folder.id) {
+                continue;
+            }
+            let below = format!("{}/", folder.rel_path);
+            if wanted.iter().any(|(id, _)| {
+                shown
+                    .items
+                    .iter()
+                    .any(|item| &item.id == id && item.rel_path.starts_with(&below))
+            }) {
+                return Err(ShareRefused::Changed);
+            }
+        }
+        let state = self.local_state_for_changes().map_err(share_refusal)?;
+        let prepared = state
+            .with(|db| -> Result<SealedKeys, ShareRefused> {
+                // The question is asked again of the local state and the server's lists: the people, what they may
+                // do, the link, the folder's name and every item's place and kind.
+                let Some(fresh) = only_yours_for(db, &sent, &mine, &links, &master, root_id)
+                    .map_err(|_| ShareRefused::Refused)?
+                else {
+                    return Err(ShareRefused::Changed);
+                };
+                // The same guard on what is here now: a folder that can be shared by now and was not chosen.
+                for folder in &fresh.items {
+                    if !folder.is_folder || folder.can_share.is_err() || wanted.iter().any(|(id, _)| id == &folder.id) {
+                        continue;
+                    }
+                    let below = format!("{}/", folder.rel_path);
+                    if fresh
+                        .items
+                        .iter()
+                        .any(|item| item.rel_path.starts_with(&below) && wanted.iter().any(|(id, _)| id == &item.id))
+                    {
+                        return Err(ShareRefused::Changed);
+                    }
+                }
+                let same_people = fresh.people.len() == shown.people.len()
+                    && shown.people.iter().all(|shown_person| {
+                        fresh
+                            .people
+                            .iter()
+                            .any(|p| p.name_or_email == shown_person.name_or_email && p.may == shown_person.may)
+                    });
+                if !same_people || fresh.by_link != shown.by_link || fresh.folder_name != shown.folder_name {
+                    return Err(ShareRefused::Changed);
+                }
+                for (id, _) in &wanted {
+                    let Some(shown_item) = shown.items.iter().find(|item| &item.id == id) else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    let Some(fresh_item) = fresh.items.iter().find(|item| &item.id == id) else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    if fresh_item.name != shown_item.name
+                        || fresh_item.rel_path != shown_item.rel_path
+                        || fresh_item.is_folder != shown_item.is_folder
+                        || fresh_item.can_share.is_err()
+                    {
+                        return Err(ShareRefused::Changed);
+                    }
+                }
+                let folder_key = custody_key(&custody, &master, root_id).ok_or(ShareRefused::Refused)?;
+                // What is owed right now, by item id: an item no longer owed is not sent.
+                let owed = db.owed_share_keys_to_ask(root_id).map_err(|_| ShareRefused::Refused)?;
+                let mut sealed = Vec::new();
+                let mut pending = Vec::new();
+                for (id, is_folder) in &wanted {
+                    let Some(entry) = db.get_file(id).map_err(|_| ShareRefused::Refused)? else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    if entry.status == FileStatus::Trashing || (*is_folder) != entry.is_dir() {
+                        return Err(ShareRefused::Changed);
+                    }
+                    let kind = if entry.is_dir() { KeyKind::Folder } else { KeyKind::File };
+                    let made_here = owed.iter().find(|o| &o.item == id).is_some_and(|o| o.made_here);
+                    let Some(item_key) = owner_keys::publish::provable_key(db, &master, id, kind, made_here)
+                        .ok()
+                        .flatten()
+                    else {
+                        return Err(ShareRefused::Changed);
+                    };
+                    let wrapped = keys::wrap_child_key(&folder_key, root_id, id, kind.as_u8(), &item_key)
+                        .map_err(|_| ShareRefused::Changed)?;
+                    sealed.push((id.clone(), base64::engine::general_purpose::STANDARD.encode(wrapped)));
+                    pending.push(id.clone());
+                }
+                Ok((sealed, pending, folder_key))
+            })
+            .map_err(share_refusal)?;
+        let (sealed, mut pending, folder_key) = prepared?;
+        let mut shared: Vec<String> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        let mut incomplete = false;
+        let mut dropped = false;
+        let mut busy = 0usize;
+        // Batches on a stack, the first to send on top: a 400 with several items gives two halves to try again.
+        let mut stack: Vec<Vec<(String, String)>> = sealed
+            .chunks(KEYS_PER_CALL)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        stack.reverse();
+        let mut calls = 0usize;
+        while let Some(batch) = stack.pop() {
+            // At most this many calls in all; what is left stays in `pending` and is marked incomplete.
+            if calls >= MAX_KEY_CALLS || !self.session_is_still(session, &key) {
+                incomplete = true;
+                break;
+            }
+            calls += 1;
+            let body = json!({
+                "keys": batch.iter().map(|(id, wrap)| json!({ "file_id": id, "encrypted_file_key": wrap })).collect::<Vec<_>>(),
+                "format": "l7",
+            });
+            let path = format!("{SHARED_FOLDERS}/{root_id}/keys");
+            let answer = self.runtime.block_on(auth_transport::send_to(
+                base,
+                &client,
+                Some(&token),
+                HttpRequest::session_post(path, body),
+            ));
+            match answer {
+                // The keys it wrote and the ones it had already (skipped) are stored alike.
+                Ok(resp) if (200..=299).contains(&resp.status) => {
+                    busy = 0;
+                    let stored: HashSet<&str> = batch.iter().map(|(id, _)| id.as_str()).collect();
+                    pending.retain(|id| !stored.contains(id.as_str()));
+                    shared.extend(batch.iter().map(|(id, _)| id.clone()));
+                    // Only the note here: one that stays is read off the server's list at the next question.
+                    let forgotten = self.local_state_for_changes().ok().and_then(|state| {
+                        state
+                            .with(|db| db.forget_owed_share_keys(root_id, stored.iter().copied()))
+                            .ok()
+                            .and_then(Result::ok)
+                    });
+                    if forgotten.is_none() {
+                        tracing::warn!("member keys: the noted items could not be forgotten");
+                    }
+                }
+                // Another change of the sharing runs: the same batch again, a few times.
+                Ok(resp)
+                    if resp.status == 409
+                        && busy < BUSY_TRIES
+                        && resp.body.get("error").and_then(Value::as_str) == Some("share_busy") =>
+                {
+                    busy += 1;
+                    std::thread::sleep(BUSY_WAIT);
+                    stack.push(batch);
+                }
+                Ok(resp) if resp.status == 400 && batch.len() > 1 => {
+                    // One item the server does not have at this place: try each half on its own.
+                    let mut batch = batch;
+                    let second = batch.split_off(batch.len() / 2);
+                    stack.push(second);
+                    stack.push(batch);
+                }
+                Ok(resp) if resp.status == 400 => {
+                    // A single item the server refuses: it stays owed (`pending`), the others go on.
+                }
+                // Refused: nothing of this batch is stored.
+                Ok(resp) if resp.status < 500 || resp.status == 501 => {
+                    if shared.is_empty() {
+                        return Err(if resp.status == 401 {
+                            ShareRefused::SessionEnded
+                        } else {
+                            ShareRefused::Refused
+                        });
+                    }
+                    incomplete = true;
+                    break;
+                }
+                // No answer, or a server error: the keys may be stored. The list below says it.
+                _ => {
+                    let sent: HashSet<&str> = batch.iter().map(|(id, _)| id.as_str()).collect();
+                    pending.retain(|id| !sent.contains(id.as_str()));
+                    unknown.extend(batch.iter().map(|(id, _)| id.clone()));
+                    incomplete = true;
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+        if !unknown.is_empty() && self.session_is_still(session, &key) {
+            let wanted: HashSet<String> = unknown.iter().cloned().collect();
+            let read = self
+                .runtime
+                .block_on(stored_wraps(base, &client, &token, root_id, &wanted));
+            if let Ok(wraps) = read
+                && self.session_is_still(session, &key)
+            {
+                let there = self.forget_stored(root_id, &folder_key, &master, &wraps, &unknown);
+                for id in unknown.drain(..) {
+                    if there.contains(&id) {
+                        shared.push(id);
+                    } else {
+                        pending.push(id);
+                    }
+                }
+            }
+        }
+        if pending.is_empty() && unknown.is_empty() {
+            incomplete = false;
+            // What was shown and left out is answered too: not asked about again. What still uploads was no choice.
+            let left_out: Vec<&str> = shown
+                .items
+                .iter()
+                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !item_ids.contains(&item.id))
+                .map(|item| item.id.as_str())
+                .collect();
+            if !left_out.is_empty()
+                && self.session_is_still(session, &key)
+                && self.waive(root_id, left_out.into_iter()).is_err()
+            {
+                tracing::warn!("member keys: the noted items could not be read");
+            }
+        }
+        Ok(Shared {
+            shared,
+            not_shared: pending,
+            unknown,
+            incomplete,
+            dropped,
+        })
+    }
+
+    /// Writes down that these items of `root` are not asked about again.
+    fn waive<'a>(&self, root: &str, items: impl Iterator<Item = &'a str>) -> Result<(), ShareRefused> {
+        let state = self.local_state_for_changes().map_err(share_refusal)?;
+        let at = chrono::Utc::now().timestamp();
+        state
+            .with(|db| db.waive_owed_share_keys(root, items, at))
+            .map_err(share_refusal)?
+            .map_err(|_| ShareRefused::Refused)?;
+        Ok(())
+    }
+
+    /// The person answered "Not now" to these items of `root_id`, the ones the question showed: they are not asked about
+    /// again; every other item still is. A write in the local state: nothing is sent.
+    pub fn not_now(&self, session: SessionGeneration, root_id: &str, item_ids: &[String]) -> Result<(), ShareRefused> {
+        let (_, key, _, now) = self.share_session().ok_or(ShareRefused::NotSignedIn)?;
+        if now != session || !self.session_is_still(session, &key) {
+            return Err(ShareRefused::NotSignedIn);
+        }
+        self.waive(root_id, item_ids.iter().map(String::as_str))
+    }
+}
+
+impl<C: CredentialStores> Engine<C> {
+    /// A later invitation or link of the folder `root`, which is shared already: only the folder's own key and those it
+    /// holds already stay in the `folder_keys` of `req`, read off the server at this moment. What is left out is noted
+    /// (`revision`: the account's, when the share began), so that the question asks about it: a file added elsewhere, or
+    /// one this computer has no note of, is never handed out along the way. A list that cannot be read stops the
+    /// request. A folder without a custody record (no `format`) has no question; there only the noted ones stay out.
+    pub(crate) fn keep_what_is_stored(
+        &self,
+        session: SessionGeneration,
+        state: &OwnedState<'_>,
+        revision: u64,
+        root: &str,
+        req: &mut HttpRequest,
+    ) -> Result<(), ShareRefused> {
+        let ids = folder_key_ids(req);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let owed = state
+            .with(|db| db.owed_share_key_ids(root))
+            .map_err(share_refusal)?
+            .map_err(|_| ShareRefused::Refused)?;
+        let l7 = req.body.as_ref().is_some_and(|body| text(body, "format") == Some("l7"));
+        if !l7 {
+            leave_out(req, |id| owed.contains(id));
+            return Ok(());
+        }
+        let (token, key, _, now) = self.share_session().ok_or(ShareRefused::NotSignedIn)?;
+        if now != session || !self.session_is_still(session, &key) {
+            return Err(ShareRefused::NotSignedIn);
+        }
+        let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareRefused::Offline)?;
+        let base = self.config.api_base.trim_end_matches('/');
+        let stored = self
+            .runtime
+            .block_on(stored_wraps(base, &client, &token, root, &ids))
+            .map_err(read_refusal)?;
+        let new: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != root && !stored.contains_key(*id))
+            .collect();
+        state
+            .with(|db| {
+                let mut noted = Vec::new();
+                for id in new.iter().copied().filter(|id| !owed.contains(*id)) {
+                    // Another person's item is theirs to share, and one from a file request cannot be shared here.
+                    if matches!(item_class(id), Ok(ItemClass::Owner))
+                        && !db.get_owned_key_record(id)?.is_some_and(|record| record.request_row)
+                    {
+                        noted.push(id);
+                    }
+                }
+                db.owe_left_out_share_keys(root, noted, revision)
+            })
+            .map_err(share_refusal)?
+            .map_err(|_| ShareRefused::Refused)?;
+        let new: HashSet<&str> = new.into_iter().collect();
+        leave_out(req, |id| new.contains(id));
+        Ok(())
+    }
+}
+
+/// The items' wrapped keys, ready to send: (item id, wrapped key), the item ids still owed, and the folder's key.
+type SealedKeys = (Vec<(String, String)>, Vec<String>, FileKey);
+
+/// The people a folder is shared with, as the sent list names them, in a fixed order (email, then access).
+fn folder_people(sent: &Value, root: &str, master_key: &[u8; 32]) -> (Vec<Person>, String) {
+    let mut people: Vec<Person> = Vec::new();
+    let mut name: Option<String> = None;
+    for invite in list(sent, "invites") {
+        if text(invite, "file_id") != Some(root) || !flag(invite, "is_folder_share") {
+            continue;
+        }
+        if !matches!(text(invite, "status"), Some("invited" | "claimed" | "approved")) {
+            continue;
+        }
+        let Some(email) = text(invite, "recipient_email") else {
+            continue;
+        };
+        let person = Person {
+            name_or_email: email.to_string(),
+            may: if text(invite, "permission").unwrap_or("read") == "read" {
+                Access::View
+            } else {
+                Access::Edit
+            },
+            waiting: text(invite, "status") != Some("approved"),
+        };
+        match people
+            .iter_mut()
+            .find(|p| p.name_or_email == person.name_or_email && p.may == person.may)
+        {
+            Some(known) => known.waiting &= person.waiting,
+            None => people.push(person),
+        }
+        if name.is_none() {
+            name = text(invite, "file_name_encrypted")
+                .and_then(|n| owner_keys::display_name(&json!({ "name_encrypted": n }), root, master_key))
+                .filter(|n| owner_keys::safe_display_name(n));
+        }
+    }
+    people.sort_by(|a, b| {
+        a.name_or_email
+            .cmp(&b.name_or_email)
+            .then_with(|| (a.may == Access::Edit).cmp(&(b.may == Access::Edit)))
+    });
+    (people, name.unwrap_or_else(|| SHARED_ITEM.to_string()))
+}
+
+/// Whether a live link of `root` allows anyone with the link: by the account's link list or the folder's links.
+fn folder_has_link(mine: &Value, links: &Value, root: &str) -> bool {
+    let live = |row: &Value| text(row, "file_id").or_else(|| text(row, "folder_id")) == Some(root)
+        && !flag(row, "revoked");
+    list(mine, "shares").any(live) || list(links, "links").any(|l| {
+        text(l, "file_id").or_else(|| text(l, "folder_id")) == Some(root)
+            && text(l, "revoked_at").is_none()
+    })
+}
+
+/// The items whose keys `req` hands out, by its `folder_keys`.
+pub(crate) fn folder_key_ids(req: &HttpRequest) -> HashSet<String> {
+    req.body
+        .iter()
+        .flat_map(|body| list(body, "folder_keys"))
+        .filter_map(|key| text(key, "file_id").map(str::to_string))
+        .collect()
+}
+
+/// Leaves the keys of the items `out` names out of the `folder_keys` of `req`: a later invitation or new link must not
+/// hand them to anybody. `rewrap` is never touched.
+fn leave_out(req: &mut HttpRequest, out: impl Fn(&str) -> bool) {
+    if let Some(keys) = req
+        .body
+        .as_mut()
+        .and_then(|b| b.get_mut("folder_keys"))
+        .and_then(Value::as_array_mut)
+    {
+        keys.retain(|k| !k["file_id"].as_str().is_some_and(&out))
+    }
+}
+
+/// Whether a folder is shared with somebody already: a person in its sent list or a live link of it.
+pub(crate) fn shared_with_somebody(sent: &Value, links: &Value, root: &str, key: &[u8; 32]) -> bool {
+    !folder_people(sent, root, key).0.is_empty() || folder_has_link(&Value::Null, links, root)
+}
+
+/// Where an item stands with the shared folder `root`: inside it, waiting on a folder that is still moving there, or
+/// elsewhere (outside it, gone, or in the Trash).
+enum WayUp {
+    Inside,
+    Waits,
+    Elsewhere,
+}
+
+/// Walks from `parent` up to `root` by the rows' parents, at most [`WAY_UP_STEPS`] steps. A folder on the way waits
+/// when it still uploads or has a change in the queue; the root's own changes do not count.
+fn way_up(db: &StateDb, parent: Option<String>, root: &str) -> rusqlite::Result<WayUp> {
+    let mut id = parent;
+    let mut waited = false;
+    for _ in 0..WAY_UP_STEPS {
+        let Some(current) = id else {
+            return Ok(WayUp::Elsewhere);
+        };
+        if current == root {
+            return Ok(if waited { WayUp::Waits } else { WayUp::Inside });
+        }
+        let Some(row) = db.get_file(&current)? else {
+            return Ok(WayUp::Elsewhere);
+        };
+        if row.status == FileStatus::Trashing {
+            return Ok(WayUp::Elsewhere);
+        }
+        if row.is_dir()
+            && (row.status == FileStatus::Uploading || db.has_queued_change(&current)?)
+        {
+            waited = true;
+        }
+        id = row.parent_id;
+    }
+    Ok(WayUp::Elsewhere)
+}
+
+/// One folder's question, from the local state and the server's lists; `None` when it is not a shared folder of the
+/// account's own (no people and no link) or its row is gone.
+fn only_yours_for(
+    db: &StateDb,
+    sent: &Value,
+    mine: &Value,
+    links: &Value,
+    master: &MasterKey,
+    root: &str,
+) -> rusqlite::Result<Option<OnlyYours>> {
+    let (people, mut folder_name) = folder_people(sent, root, &master.to_bytes());
+    let by_link = folder_has_link(mine, links, root);
+    if people.is_empty() && !by_link {
+        return Ok(None);
+    }
+    let Some(root_row) = db.get_file(root)?.filter(|r| r.status != FileStatus::Trashing) else {
+        return Ok(None);
+    };
+    let root_path = root_row.path.trim_matches('/').to_string();
+    if root_path.is_empty() {
+        return Ok(None);
+    }
+    if folder_name == SHARED_ITEM
+        && let Some(name) = root_path.rsplit('/').next().filter(|name| !name.is_empty())
+    {
+        folder_name = name.to_string();
+    }
+    let mut items = Vec::new();
+    for owed in db.owed_share_keys_to_ask(root)? {
+        let Some(entry) = db.get_file(&owed.item)? else {
+            continue;
+        };
+        if entry.status == FileStatus::Trashing {
+            continue;
+        }
+        let path = entry.path.trim_matches('/').to_string();
+        let Some(inside) = path
+            .strip_prefix(&root_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let name = path.rsplit('/').next().unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let is_folder = entry.is_dir();
+        let kind = if is_folder { KeyKind::Folder } else { KeyKind::File };
+        let record = db.get_owned_key_record(&owed.item)?;
+        let owner = matches!(item_class(&owed.item), Ok(ItemClass::Owner));
+        let can_share = if record.as_ref().is_some_and(|r| r.request_row) {
+            Err(WhyNot::FileRequest)
+        } else if (!owner && !db.create_is_queued(&owed.item)?)
+            || record
+                .as_ref()
+                .is_some_and(|r| r.member_added || r.foreign_added)
+        {
+            Err(WhyNot::AddedBySomebodyElse(
+                owner_keys::ADDED_BY_SOMEONE_ELSE.to_string(),
+            ))
+        } else {
+            match way_up(db, entry.parent_id.clone(), root)? {
+                WayUp::Elsewhere => continue,
+                WayUp::Waits => Err(WhyNot::Uploading),
+                WayUp::Inside => {
+                    if entry.status == FileStatus::Uploading || db.has_queued_change(&owed.item)? {
+                        Err(WhyNot::Uploading)
+                    } else if owner_keys::publish::provable_key(db, master, &owed.item, kind, owed.made_here)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        Err(WhyNot::NameUnreadable)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        items.push(OnlyYoursItem {
+            id: owed.item,
+            name,
+            rel_path: inside,
+            is_folder,
+            can_share,
+            not_now: owed.not_now,
+            moved: !owed.made_here,
+            size_bytes: entry.size_bytes,
+            added_at: owed.noted_at,
+        });
+    }
+    // A folder that was answered "Not now" is asked about again with what came into it later: without its key the
+    // members would see a folder without a name.
+    let asked: Vec<String> = items
+        .iter()
+        .filter(|item| !item.not_now && item.can_share.is_ok())
+        .map(|item| item.rel_path.clone())
+        .collect();
+    for folder in items.iter_mut().filter(|item| item.is_folder && item.not_now) {
+        let below = format!("{}/", folder.rel_path);
+        if asked.iter().any(|path| path.starts_with(&below)) {
+            folder.not_now = false;
+        }
+    }
+    Ok(Some(OnlyYours {
+        root_id: root.to_string(),
+        folder_name,
+        people,
+        by_link,
+        items,
+    }))
+}
+
+fn account_refusal(refusal: LocalStateRefused) -> AccountCallError {
+    match refusal {
+        LocalStateRefused::SessionEnded => AccountCallError::SessionEnded,
+        LocalStateRefused::Unreadable => AccountCallError::Unreadable,
+        LocalStateRefused::NothingSynced => AccountCallError::Offline,
+        _ => AccountCallError::NotSignedIn,
+    }
+}
+
+fn share_refusal(refusal: LocalStateRefused) -> ShareRefused {
+    match refusal {
+        LocalStateRefused::SessionEnded => ShareRefused::SessionEnded,
+        LocalStateRefused::NothingSynced => ShareRefused::Offline,
+        LocalStateRefused::Unreadable => ShareRefused::Refused,
+        _ => ShareRefused::NotSignedIn,
+    }
 }
 
 /// A `PATCH` that names no item: a server without the route says 405, or the bare 404 of a path it does not know. One
@@ -558,8 +1416,72 @@ fn request(method: Method, path: String) -> HttpRequest {
     req
 }
 
-/// The account's live links to folders. A server without them (501: not for this account, 404: no such route) has none.
-async fn fetch_folder_links(base: &str, client: &reqwest::Client, token: &str) -> Result<Value, AccountCallError> {
+/// The folder's own key, from its custody record.
+fn custody_key(custody: &Value, master: &MasterKey, root: &str) -> Option<FileKey> {
+    owner_keys::normalize_wrap(&custody["owner_wrapped_folder_key"])
+        .ok()
+        .flatten()
+        .and_then(|wrap| keys::unwrap_folder_custody(master, root, &wrap).ok())
+}
+
+/// The wrapped keys the folder `root` holds of the items in `wanted`, page by page, until all of those were met.
+async fn stored_wraps(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    root: &str,
+    wanted: &HashSet<String>,
+) -> Result<HashMap<String, Vec<u8>>, AccountCallError> {
+    let mut found = HashMap::new();
+    let mut met: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut path = format!("{SHARED_FOLDERS}/{root}/keys?limit={KEYS_PER_CALL}");
+    loop {
+        let body = fetch(base, client, token, &path).await?;
+        for row in list(&body, "keys") {
+            let Some(id) = text(row, "file_id").filter(|id| wanted.contains(*id)) else {
+                continue;
+            };
+            met.insert(id.to_string());
+            if let Ok(Some(wrap)) = owner_keys::normalize_wrap(&row["encrypted_file_key"]) {
+                found.insert(id.to_string(), wrap);
+            }
+        }
+        let Some(next) = text(&body, "next_cursor") else {
+            return Ok(found);
+        };
+        if met.len() == wanted.len() {
+            return Ok(found);
+        }
+        if cursor.as_deref() == Some(next) {
+            return Err(AccountCallError::Unreadable);
+        }
+        // The server writes a cursor in the URL-safe alphabet; anything else is not one of its own.
+        if !next.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(AccountCallError::Unreadable);
+        }
+        path = format!("{SHARED_FOLDERS}/{root}/keys?limit={KEYS_PER_CALL}&cursor={next}");
+        cursor = Some(next.to_string());
+    }
+}
+
+/// What a failed read says about sharing.
+fn read_refusal(error: AccountCallError) -> ShareRefused {
+    match error {
+        AccountCallError::NotSignedIn => ShareRefused::NotSignedIn,
+        AccountCallError::SessionEnded => ShareRefused::SessionEnded,
+        AccountCallError::Offline | AccountCallError::Unavailable => ShareRefused::Offline,
+        _ => ShareRefused::Refused,
+    }
+}
+
+/// The account's live links to folders; `None` from a server without them (501: not for this account, 404: no such
+/// route).
+async fn fetch_folder_links(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Option<Value>, AccountCallError> {
     fetch_or_none(base, client, token, FOLDER_LINKS, &[404, 501]).await
 }
 
@@ -569,25 +1491,28 @@ pub(super) async fn fetch(
     token: &str,
     path: &str,
 ) -> Result<Value, AccountCallError> {
-    fetch_or_none(base, client, token, path, &[]).await
+    fetch_or_none(base, client, token, path, &[])
+        .await?
+        .ok_or(AccountCallError::ServerError)
 }
 
-/// A listing; a status of `none` answers an empty one.
+/// A listing; `None` for a status of `none`.
 async fn fetch_or_none(
     base: &str,
     client: &reqwest::Client,
     token: &str,
     path: &str,
     none: &[u16],
-) -> Result<Value, AccountCallError> {
+) -> Result<Option<Value>, AccountCallError> {
     let resp = auth_transport::send_to(base, client, Some(token), request(Method::Get, path.to_string()))
         .await
         .map_err(|_| AccountCallError::Offline)?;
     match resp.status {
-        200..=299 if resp.body.is_object() => Ok(resp.body),
+        200..=299 if resp.body.is_object() => Ok(Some(resp.body)),
         200..=299 => Err(AccountCallError::Unreadable),
         401 => Err(AccountCallError::SessionEnded),
-        status if none.contains(&status) => Ok(json!({})),
+        status if none.contains(&status) => Ok(None),
+        502..=504 | 429 => Err(AccountCallError::Unavailable),
         _ => Err(AccountCallError::ServerError),
     }
 }

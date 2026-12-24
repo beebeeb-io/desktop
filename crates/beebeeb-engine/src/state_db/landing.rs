@@ -740,6 +740,7 @@ impl StateDb {
             }
             super::place_writes::move_place_write_conn(&tx, local.as_str(), server.as_str())?;
             super::moved_places::move_place_id_conn(&tx, local.as_str(), server.as_str())?;
+            super::share_keys::move_share_key_notes_conn(&tx, local.as_str(), server.as_str())?;
             delete_file_conn(&tx, local.as_str())?;
         }
         // §9.1–§9.2: read after the rekey loop, which can park a successor.

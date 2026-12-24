@@ -19,11 +19,17 @@ pub fn plan(
     let row_of: HashMap<&str, &Row> = rows.iter().map(|r| (r.file_id.as_str(), r)).collect();
 
     // D1: a create the server already holds under this very id. Any other create_folder of a folder row names a ghost.
+    // A foreign-class folder row in somebody else's folder is not dropped as landed: its key may still be owed to the
+    // share, and its op writes it and removes itself.
     let mut landed = Vec::new();
     let mut create_of: HashMap<&str, &Op> = HashMap::new();
     for op in ops.iter().filter(|op| op.kind == "create_folder") {
         match op.file_id.as_deref().and_then(|id| row_of.get(id)) {
-            Some(row) if row.server_known => landed.push(op.op_id.as_str()),
+            Some(row) if row.server_known
+                && !matches!(beebeeb_core::item_id::item_class(&row.file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign)) =>
+            {
+                landed.push(op.op_id.as_str())
+            }
             Some(row) if row.is_folder => {
                 create_of.entry(row.file_id.as_str()).or_insert(op);
             }

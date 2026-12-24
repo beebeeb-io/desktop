@@ -19,6 +19,12 @@ macro_rules! line24 {
 /// A menu's tick, and the "done" toast's.
 pub static CHECK: Icon = line24!("check", r#"<path d="M20 6L9 17l-5-5"></path>"#);
 
+/// One person, "Only you" (DW-0524): the first half of the board's `users`.
+pub static ONE_PERSON: Icon = line24!(
+    "one-person",
+    r#"<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"></path>"#
+);
+
 /// The way out of a panel (the preview's, DW-0408): the board's `x`.
 pub static CLOSE: Icon = line24!("close", r#"<path d="M18 6L6 18M6 6l12 12"></path>"#);
 

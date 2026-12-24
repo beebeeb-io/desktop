@@ -11,6 +11,9 @@
 //! what they chose. When they said no, [`allowed`] is `false`: Settings says so and offers "Open System Settings",
 //! and a notice posts nothing.
 //!
+//! A click on the notification about files not shared yet opens their question: the centre's delegate ([`take_clicks`],
+//! set before the app's loop runs) hands it to `engine_host::notifications::clicked`. Any other kind only opens the app.
+//!
 //! The seam is [`Center`]: the real one is `UNUserNotificationCenter` (needs a signed app bundle; in a unit test
 //! binary there is none and it would abort), a test puts a spy in its place.
 
@@ -20,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::Notice;
 
-use super::notice_rules::{Switches, Words, to_show};
+use super::notice_rules::{Kind, Switches, Words, kind_of, to_show};
 
 /// What macOS says of this app's notifications.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +74,8 @@ pub(crate) trait Center: Send + Sync {
     fn read_status(&self, done: Box<dyn FnOnce(Auth) + Send>);
     /// Asks for permission (a prompt only the first time), then calls `done` with the answer.
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>);
-    /// Posts one banner. `false`: macOS could not take it.
-    fn post(&self, words: &Words) -> bool;
+    /// Posts one banner of this kind. `false`: macOS could not take it.
+    fn post(&self, kind: Kind, words: &Words) -> bool;
 }
 
 /// What the last answer of macOS was, for [`SystemCenter::status`].
@@ -127,7 +130,7 @@ impl Center for Inert {
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>) {
         done(true);
     }
-    fn post(&self, _: &Words) -> bool {
+    fn post(&self, _: Kind, _: &Words) -> bool {
         false
     }
 }
@@ -159,13 +162,20 @@ pub(crate) fn show(notice: &Notice) {
     show_with(the_center(), &switches, notice);
 }
 
+/// Clicks on Beebeeb's notifications come to this app's delegate from here on. A test build has no centre.
+pub(crate) fn take_clicks() {
+    #[cfg(not(test))]
+    real::take_clicks();
+}
+
 /// [`show`] on a given centre and switches.
 pub(crate) fn show_with(center: Arc<dyn Center>, switches: &Switches, notice: &Notice) {
     let Some(words) = to_show(notice, switches) else {
         return;
     };
+    let kind = kind_of(notice);
     let post = move |center: &Arc<dyn Center>| {
-        if !center.post(&words) {
+        if !center.post(kind, &words) {
             tracing::warn!("notification not shown");
         }
     };
@@ -192,13 +202,67 @@ struct SystemCenter;
 
 #[cfg_attr(test, allow(dead_code))] // a test never calls the real centre: no bundle
 mod real {
-    use block2::RcBlock;
+    use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
+    use objc2::{AllocAnyThread, class, define_class, msg_send};
     use objc2_foundation::NSString;
 
-    use super::{Auth, Words};
+    use super::{Auth, Kind, Words};
+
+    /// The identifier of the notification about files not shared yet: the next one takes its place.
+    const NOT_SHARED_YET: &str = "not-shared-yet";
+
+    /// Whether a `UNNotification` is the one about files not shared yet.
+    fn is_not_shared_yet(notification: &AnyObject) -> bool {
+        // SAFETY: plain reads of a UNNotification's request and of its identifier.
+        let id: Option<Retained<NSString>> = unsafe {
+            let request: Option<Retained<AnyObject>> = msg_send![notification, request];
+            request.and_then(|request| msg_send![&*request, identifier])
+        };
+        id.is_some_and(|id| id.to_string() == NOT_SHARED_YET)
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and this class has no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "BeebeebNotificationClicks"]
+        struct Clicks;
+
+        /// `UNUserNotificationCenterDelegate`'s two methods. macOS calls them on a thread of its choice.
+        impl Clicks {
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn clicked(&self, _center: &AnyObject, response: &AnyObject, done: &DynBlock<dyn Fn()>) {
+                // SAFETY: a plain read of the UNNotificationResponse macOS lends for this call.
+                let notification: Option<Retained<AnyObject>> = unsafe { msg_send![response, notification] };
+                if notification.is_some_and(|notification| is_not_shared_yet(&notification)) {
+                    crate::engine_host::notifications::clicked();
+                }
+                done.call(());
+            }
+
+            /// While Beebeeb is the app in front macOS shows none, unless asked: the one about files not shared yet is
+            /// shown then too (something else is open over the window, so the question could not be).
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(&self, _center: &AnyObject, notification: &AnyObject, done: &DynBlock<dyn Fn(usize)>) {
+                // List (8) and banner (16).
+                done.call((if is_not_shared_yet(notification) { 8 | 16 } else { 0 },));
+            }
+        }
+    );
+
+    /// Makes a [`Clicks`] the centre's delegate.
+    pub(super) fn take_clicks() {
+        let Some(center) = center() else { return };
+        let this = Clicks::alloc().set_ivars(());
+        // SAFETY: NSObject's designated initialiser, then a setter that takes an object with the delegate's methods.
+        unsafe {
+            let clicks: Retained<Clicks> = msg_send![super(this), init];
+            let _: () = msg_send![&*center, setDelegate: &*clicks];
+            // The centre does not retain it: it lives as long as the app.
+            std::mem::forget(clicks);
+        }
+    }
 
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
@@ -256,7 +320,7 @@ mod real {
             unsafe { msg_send![&*center, requestAuthorizationWithOptions: options, completionHandler: &*handler] };
     }
 
-    pub(super) fn post(words: &Words) -> bool {
+    pub(super) fn post(kind: Kind, words: &Words) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let Some(center) = center() else { return false };
@@ -267,7 +331,10 @@ mod real {
             let (title, body) = (NSString::from_str(words.title), NSString::from_str(words.body));
             let _: () = msg_send![&*content, setTitle: &*title];
             let _: () = msg_send![&*content, setBody: &*body];
-            let id = NSString::from_str(&format!("notice-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            let id = match kind {
+                Kind::NotSharedYet => NSString::from_str(NOT_SHARED_YET),
+                _ => NSString::from_str(&format!("notice-{}", NEXT.fetch_add(1, Ordering::Relaxed))),
+            };
             let none: *const AnyObject = std::ptr::null();
             let request: Option<Retained<AnyObject>> = msg_send![
                 class!(UNNotificationRequest),
@@ -294,8 +361,8 @@ impl Center for SystemCenter {
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>) {
         real::authorize(done);
     }
-    fn post(&self, words: &Words) -> bool {
-        real::post(words)
+    fn post(&self, kind: Kind, words: &Words) -> bool {
+        real::post(kind, words)
     }
 }
 

@@ -62,16 +62,20 @@ struct QueuedCreate {
     parent_id: Option<String>,
     metadata: serde_json::Value,
     waits: bool,
+    untried: bool,
 }
 
-/// The row of `file_id` was moved. When it is a new item whose create waits because of a shared folder, the create goes to
-/// the folder the row is in now and is due at once; an upload session opened for the old folder is not continued. The
-/// moves of it into a shared folder that wait too would be refused: what they say of the name stays, as a rename.
+/// The row of `file_id` was moved. When it is a new item whose create waits because of a shared folder, or a new item
+/// never tried yet that is moved into one, the create goes to the folder the row is in now and is due at once; an upload
+/// session opened for the old folder is not continued. The moves of it into a shared folder that wait too would be
+/// refused: what they say of the name stays, as a rename.
 /// `false`: it is no such item, or it is where its create says and does not wait there; nothing is written.
 pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, now: i64) -> Result<bool> {
     let create = conn
         .prepare_cached(&format!(
-            "SELECT o.op_id, NULLIF(o.parent_id, ''), o.metadata_json, o.last_error IS '{WAITS_FOR_ITEM_KEY}'
+            "SELECT o.op_id, NULLIF(o.parent_id, ''), o.metadata_json, o.last_error IS '{WAITS_FOR_ITEM_KEY}',
+                    o.attempts = 0 AND o.claim_id IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = o.op_id)
              FROM operation_queue o
              WHERE o.file_id = ?1 AND {CREATE_OP_SQL} AND o.origin != 'backup'
                AND NOT EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = o.op_id AND r.completed_version IS NOT NULL)
@@ -86,10 +90,11 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_else(|| serde_json::json!({})),
                 waits: row.get(3)?,
+                untried: row.get(4)?,
             })
         })
         .optional()?;
-    let Some(QueuedCreate { op_id, parent_id: queued_for, mut metadata, waits }) = create else {
+    let Some(QueuedCreate { op_id, parent_id: queued_for, mut metadata, waits, untried }) = create else {
         return Ok(false);
     };
     let row: Option<(Option<String>, String, bool)> = conn
@@ -114,7 +119,8 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
         PlaceOfNew::Unknown => ["shared_root_id", "share_id"].iter().any(|field| metadata[*field].is_string()),
         PlaceOfNew::OwnDrive => false,
     };
-    if !waits && !from_a_share {
+    let into_a_share = matches!(place_of_new_conn(conn, parent_id.as_deref())?, PlaceOfNew::Share(_));
+    if !waits && !from_a_share && !(untried && into_a_share) {
         return Ok(false);
     }
     const OF_THE_SHARE: [&str; 3] = ["shared_root_id", "share_id", "permission_bits"];
@@ -158,9 +164,11 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
         )?
         .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_>>()?;
-    // The last one says where the item is.
-    for (move_id, into, has_name) in moves.iter().take(moves.len().saturating_sub(1)) {
-        if !matches!(place_of_new_conn(conn, into.as_deref())?, PlaceOfNew::Share(_)) {
+    // The last one says where the item is, except when it comes from the own drive into a share: no move of it ran.
+    let take_all = !from_a_share && into_a_share;
+    let taken = if take_all { moves.len() } else { moves.len().saturating_sub(1) };
+    for (move_id, into, has_name) in moves.iter().take(taken) {
+        if !take_all && !matches!(place_of_new_conn(conn, into.as_deref())?, PlaceOfNew::Share(_)) {
             continue;
         }
         if *has_name {
@@ -505,8 +513,29 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
     Ok(())
 }
 
+/// The marker in `sync_state` that the once-at-first-start pass for new items in somebody else's folder ran.
+const NEW_IN_SHARE_SENDING_KEY: &str = "new_in_share_sending";
+
 /// The places a file left go with its row, and so do the moves its trash ended and what is known of its content.
+/// Once at the first start of a version that sends new items into somebody else's folder: what 0.9.4 held with
+/// `last_error` item_key_not_here is due again now, instead of resting its day.
 pub(super) fn create_trigger(conn: &Connection) -> Result<()> {
+    let first_start = conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+        params![NEW_IN_SHARE_SENDING_KEY],
+    )?;
+    if first_start > 0 {
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue
+                    SET attempts = 0, next_retry_at = 0, updated_at = ?1
+                  WHERE last_error = '{WAITS_FOR_ITEM_KEY}'
+                    AND kind IN ('upload_version', 'upload_file', 'create_folder')
+                    AND origin != 'backup'"
+            ),
+            params![now_secs()],
+        )?;
+    }
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS places_left_follow_delete AFTER DELETE ON files
          BEGIN

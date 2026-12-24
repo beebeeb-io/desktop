@@ -19,7 +19,7 @@ use super::flyout_window::FlyoutState;
 use super::instance::{self, Forwarded};
 use super::platform::{self, Platform, PlatformError, TrayEvent, TrayHandler, TrayIcon};
 use super::surfaces::WindowKind;
-use super::tray::{EngineState, LeftClick, MenuAction, ReadAgain, TrayInputs, TrayModel, tray_model};
+use super::tray::{EngineState, LeftClick, MenuAction, NotShared, ReadAgain, TrayInputs, TrayModel, tray_model};
 use super::tray_tip_window::{self, TipState};
 use super::window_state::{self, Observed, SavedWindows};
 use super::{registry, surfaces};
@@ -71,6 +71,9 @@ pub struct Shell {
     tray: Option<Box<dyn TrayIcon>>,
     tray_model: TrayModel,
     tray_inputs: TrayInputs,
+    /// Files in shared folders only the person can open yet, as the last poll's window state had them: the one part of
+    /// `tray_inputs` the engine does not say ([`Shell::refresh`] puts it in).
+    not_shared: Vec<NotShared>,
     wiring: Wiring,
     /// The sidebar's own selection as the shell last saw it (see [`poll`]).
     sidebar_seen: SidebarSection,
@@ -186,6 +189,7 @@ impl Shell {
             tray: None,
             tray_model,
             tray_inputs,
+            not_shared: Vec::new(),
             wiring,
             sidebar_seen: SidebarSection::Files,
             window_kind,
@@ -312,7 +316,11 @@ impl Shell {
 
     pub fn refresh(&mut self) -> bool {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
-        let inputs = self.actions.tray_inputs();
+        let mut inputs = self.actions.tray_inputs();
+        // Folder names: nothing of them while the app is locked or signed out.
+        if inputs.signed_in && !inputs.locked {
+            inputs.not_shared.clone_from(&self.not_shared);
+        }
         // Taken by itself: an answer alone moves nothing the b or the flyout shows.
         let answers = inputs.server_answers;
         self.reached |= std::mem::replace(&mut self.tray_inputs.server_answers, answers) != answers;
@@ -484,7 +492,8 @@ impl Shell {
 
     fn read_flyout(&mut self) {
         if let Some(flyout) = &self.wiring.flyout {
-            flyout.update(|s, _| s.refresh());
+            let not_shared = self.tray_inputs.not_shared.clone();
+            flyout.update(move |s, _| s.refresh_with(not_shared));
             self.flyout_behind = false;
             #[cfg(test)]
             {
@@ -675,6 +684,15 @@ pub(crate) fn show_refused_update(s: &mut State) {
     dispatch(s, Event::Request(Intent::Settings(SettingsPane::General)));
 }
 
+/// The person asked for the question about files not shared yet (a click on its notification, "Review…" by the clock):
+/// the window comes to the front, as a click on the b brings it, and the question opens as soon as it may
+/// (`SharedUi::review_only_yours`): after unlocking, and not under the wake cover.
+pub(crate) fn review_shares(s: &mut State) {
+    s.shell.away.cover_a_gap_not_yet_found();
+    s.frames.shared.review_only_yours();
+    s.shell.open_main();
+}
+
 /// [`request`] for a `beebeeb://` link (`link`): held under the wake cover the same way, but kept across a lock of the
 /// same account (`intents::after_the_cover`: a link only opens a view).
 fn request_as(s: &mut State, intent: Intent, link: bool) -> Outcome {
@@ -761,6 +779,12 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::frames::trash::poll(s, tx);
     // Shared: the same rule (`frames::shared::poll`).
     changed |= crate::frames::shared::poll(s, tx);
+    // Files only the person can open yet that the window could not ask about: one notification per batch.
+    if s.frames.shared.take_only_yours_notice() {
+        crate::engine_host::notifications::show(&beebeeb_engine::host::Notice::NotSharedYet);
+    }
+    // And the line by the clock (`Shell::refresh`, below).
+    s.shell.not_shared = s.frames.shared.only_yours_by_the_clock();
     // Photos: the same rule (`frames::photos::poll`); the library is read when the section opens.
     changed |= crate::frames::photos::poll(s, tx);
     // Search: a gate or account change drops its names; opening it and a new query ask the source; answers come in.
@@ -1446,6 +1470,13 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             keys(s, ev, tx);
         }
         return true;
+    }
+    // The question before sharing stands over every section: no key reaches what is behind it.
+    if s.frames.shared.dialog == Some(crate::frames::shared::dialogs::Dialog::OnlyYours)
+        && s.shell.app.dialog().is_none()
+        && s.viewer.leave.is_none()
+    {
+        return crate::frames::shared::dialogs::on_section_key(s, ev, tx);
     }
     let plain_alt = ev.mods.alt && !ev.mods.cmd && !ev.mods.shift;
     let plain_cmd = !ev.mods.alt && !ev.mods.shift;

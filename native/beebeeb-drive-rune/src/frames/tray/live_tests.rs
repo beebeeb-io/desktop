@@ -40,6 +40,7 @@ fn ready() -> Facts {
         local: Some(Local::default()),
         storage: None,
         unreadable: false,
+        not_shared: None,
         update: None,
     }
 }
