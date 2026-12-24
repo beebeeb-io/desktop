@@ -478,7 +478,7 @@ impl BoardDrive {
             insights: Insights::Ready(Box::new(InsightsData {
                 used: "240 GB".into(),
                 total: "1 TB".into(),
-                plan: "Drive plan · 1 TB".into(),
+                plan: "Beebeeb plan · 1 TB".into(),
                 share: 0.24,
                 used_says: "24% used".into(),
                 free_says: "784 GB free".into(),

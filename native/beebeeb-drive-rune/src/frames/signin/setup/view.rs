@@ -355,7 +355,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         .child(au::heading(
             "Back up your folders",
             Some(concat!(
-                "Your folders are encrypted on ",
+                "The files in them are encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload. They stay where they are."
             )),

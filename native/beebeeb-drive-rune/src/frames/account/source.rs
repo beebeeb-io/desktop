@@ -81,7 +81,7 @@ impl ProductState {
 /// Drive's own part of the Account page (the board's `accountExtra` slot): the plan, read only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// "Drive plan · 1 TB".
+    /// "Beebeeb plan · 1 TB".
     pub title: String,
     /// "240 GB": a machine's value, in mono.
     pub used: String,

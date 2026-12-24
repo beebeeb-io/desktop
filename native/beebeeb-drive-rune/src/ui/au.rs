@@ -140,9 +140,9 @@ impl Keys {
 /// The three plain facts of the brand panel. Copy says Europe, never a provider or a city.
 pub const FACTS: [&str; 3] = [
     concat!(
-        "Encrypted on ",
+        "Files are encrypted on ",
         beebeeb_engine::device_word!(),
-        " before anything syncs. Beebeeb can't read it."
+        " before they sync. We can't open them."
     ),
     "One Beebeeb account for Drive and Pass.",
     "Stored in Europe.",

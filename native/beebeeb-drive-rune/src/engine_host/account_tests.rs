@@ -531,7 +531,7 @@ fn account_draws_who_is_signed_in_and_the_plan() {
     assert_eq!(
         source.plan(),
         Some(Plan {
-            title: "Drive plan \u{b7} 1 TB".into(),
+            title: "Beebeeb plan \u{b7} 1 TB".into(),
             used: "240 GB".into(),
             rest: "used \u{b7} renews 14 Mar 2099".into(),
         })

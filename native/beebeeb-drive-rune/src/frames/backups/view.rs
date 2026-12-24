@@ -1034,7 +1034,7 @@ pub(super) const STOP_PASSWORD_KEY: &str = "stop-password";
 /// PASSWORD first, as "Delete this backup?" does. Only where the source proves it (`BackupsSource::trash_needs_password`).
 fn stop_folder_password(ui: &BackupsUi, folder: &Folder, t: &Theme) -> El {
     let rest = concat!(
-        " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. Nothing on ",
+        " will be moved to Trash. It leaves every device and is deleted for good after 30 days. Nothing on ",
         beebeeb_engine::device_word!(),
         " is touched."
     );
@@ -1076,11 +1076,11 @@ fn delete_device(ui: &BackupsUi, device: &Device, t: &Theme) -> El {
     let (what, rest) = match device.backed {
         Backed::Unreadable => (
             "This device's backup".to_string(),
-            " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. ",
+            " will be moved to Trash. It leaves every device and is deleted for good after 30 days. ",
         ),
         backed => (
             backed_words(backed),
-            " will be moved to Trash. They leave every device and are deleted for good when Trash empties. ",
+            " will be moved to Trash. They leave every device and are deleted for good after 30 days. ",
         ),
     };
     let rest = format!("{rest}{}", backs_up_again(device));

@@ -81,7 +81,7 @@ pub fn panel_with(file: &OpenFile, offline_known: bool, reduced_quality: bool, t
                 .child(kit::label("detail-name", file.name.clone(), type_::HEAD, t.text).truncate())
                 .child(kind),
         )
-        .child(detail_pane::encrypted_badge(t))
+        .child(detail_pane::encrypted_badge(detail_pane::encrypted_words(&file.name, false), t))
         .child(kit::label(
             "detail-note",
             DECRYPTED_HERE,

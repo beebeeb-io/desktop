@@ -141,7 +141,7 @@ pub fn cannot_recover(k: &mut Keys, t: &Theme) -> El {
     );
     let why = paragraph(
         k,
-        "Your files are encrypted before they reach us. Even with a court order we could not hand over your data in readable form.",
+        "Your files are encrypted before they reach us. Even with a court order we could not hand over your files in readable form.",
         t,
     );
     let head = kit::label(k.next("note"), "What we can still do", type_::HEAD, t.text)

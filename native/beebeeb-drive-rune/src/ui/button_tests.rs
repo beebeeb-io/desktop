@@ -111,7 +111,8 @@ fn each_variant_and_size_has_its_height_radius_fill_ink_keys_and_role() {
             let what = format!("{variant:?} {size:?}");
             let b = info(&rt, "b");
             assert_eq!(b.rect[3], h, "{what}: height");
-            assert_eq!(b.radius, 6.0, "{what}: radius");
+            let radius = if variant == Variant::Primary { 10.0 } else { 6.0 };
+            assert_eq!(b.radius, radius, "{what}: radius");
             assert!(close(b.fill, fill), "{what}: fill {:?}, want {fill:?}", b.fill);
             assert_eq!(b.role, "button", "{what}: role");
             assert_eq!(b.label.as_deref(), Some("Add files"), "{what}: label");

@@ -475,7 +475,7 @@ fn the_open_photo_actions() {
 fn share_says_which_way_keeps_the_encryption_and_asks_for_it() {
     let mut rt = runtime("DW-0607");
     let harbour = id(board::HARBOUR);
-    assert!(text(&rt, "ph-dlg-note").starts_with("Copy link keeps it encrypted. Send a copy decrypts it"));
+    assert!(text(&rt, "ph-dlg-note").starts_with("Copy link keeps the file encrypted. Send a copy decrypts it"));
     click(&mut rt, "ph-item-0-2-switch");
     assert_eq!(text(&rt, "ph-item-0-0-pop-label"), "Can download", "a link has no Can edit");
     // Password on and none typed: no link, the dialog stays and says so.

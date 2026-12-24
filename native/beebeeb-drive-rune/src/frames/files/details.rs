@@ -8,7 +8,7 @@ use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
-use crate::ui::detail_pane::{action_button, encrypted_badge, meta_row, page_preview, pane, preview};
+use crate::ui::detail_pane::{action_button, encrypted_badge, encrypted_words, meta_row, page_preview, pane, preview};
 use crate::ui::{file_list, kit};
 use crate::State;
 use rune::{col, el, row, El, Span, Tx};
@@ -145,7 +145,7 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                         .mt(2.0),
                 ),
         )
-        .child(encrypted_badge(t))
+        .child(encrypted_badge(encrypted_words(&item.name, item.is_folder), t))
         .child(facts)
         .child(offline)
         .children(free_up)

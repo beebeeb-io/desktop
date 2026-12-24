@@ -501,7 +501,7 @@ fn share(ui: &Ui, draft: &ShareDraft, t: &Theme) -> (f32, Vec<El>, Foot) {
     }
     body.push(
         note(
-            "Copy link keeps it encrypted. Send a copy decrypts it, so it leaves Beebeeb's protection.",
+            "Copy link keeps the file encrypted. Send a copy decrypts it, so it leaves Beebeeb's protection.",
             t,
         ),
     );
