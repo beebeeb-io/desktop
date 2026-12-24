@@ -395,6 +395,10 @@ impl Shell {
                 self.capture_exclusion_retries = 0;
             }
             Err(error) => {
+                // No window yet (a start in the notification area): not a failed try, it is asked again at every poll.
+                if handle.is_none() && self.wiring.main.is_some() {
+                    return;
+                }
                 self.capture_exclusion_retries += 1;
                 if self.capture_exclusion_retries == 1 {
                     log(format!("capture exclusion could not be set ({error})"));
