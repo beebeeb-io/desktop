@@ -571,7 +571,7 @@ impl<C: CredentialStores> Engine<C> {
                 let _ = std::fs::remove_dir_all(&kept_in);
                 DiscardRefused::KeepFailed
             })?;
-            self.record_kept(Some(&kept_in), None)?;
+            self.record_kept(Some(&kept_in), None, &previous)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
             let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 return Err(DiscardRefused::Changed);
@@ -674,7 +674,7 @@ impl<C: CredentialStores> Engine<C> {
                 unreadable = Some(nothing.unreadable).filter(|files| !files.names.is_empty());
                 DiscardRefused::KeepFailed
             })?;
-            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept)) {
+            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept), &previous) {
                 self.take_kept_record_back(keeping.kept.folder.as_deref());
                 keeping.undo();
                 return Err(why);
@@ -853,16 +853,22 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.
-    /// `kept`: what the window still has to tell of it, in the same write.
-    fn record_kept(&self, kept_in: Option<&Path>, kept: Option<&KeptFromLostFolder>) -> Result<(), DiscardRefused> {
+    /// `kept`: what the window still has to tell of it, in the same write. `whose`: the account whose unsent files it
+    /// holds; one PC has one settings file, so the folder is tagged with it (`note_kept_unsent`).
+    fn record_kept(
+        &self,
+        kept_in: Option<&Path>,
+        kept: Option<&KeptFromLostFolder>,
+        whose: &Identity,
+    ) -> Result<(), DiscardRefused> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| DiscardRefused::KeepFailed)?;
         let folder = kept_in.map(|folder| folder.to_string_lossy().into_owned());
         let untold = kept.map(KeptFromLostFolder::to_note);
         DesktopConfig::update_at_durable_with(
             &path,
             |config| {
-                if folder.is_some() {
-                    config.kept_unsent_folder = folder;
+                if let Some(folder) = folder {
+                    config.note_kept_unsent(Some(whose), folder);
                 }
                 if untold.is_some() {
                     config.kept_unsent_untold = untold;
@@ -880,9 +886,14 @@ impl<C: CredentialStores> Engine<C> {
         let undone = undone.map(|folder| folder.to_string_lossy().into_owned());
         let taken = DesktopConfig::update_for(self.identity, |config| {
             let mut changed = config.kept_unsent_untold.take().is_some();
-            if undone.is_some() && config.kept_unsent_folder == undone {
-                config.kept_unsent_folder = None;
-                changed = true;
+            if let Some(undone) = undone.as_deref() {
+                let before = config.kept_unsent_of.len();
+                config.kept_unsent_of.retain(|_, folder| folder != undone);
+                changed |= config.kept_unsent_of.len() != before;
+                if config.kept_unsent_folder.as_deref() == Some(undone) {
+                    config.kept_unsent_folder = None;
+                    changed = true;
+                }
             }
             (changed, ())
         });
