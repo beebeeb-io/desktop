@@ -141,6 +141,9 @@ pub enum End {
     FieldNarrow(El),
     /// Asks for a code: one box per digit.
     Code(El),
+    /// A button of the page's own, the only part of the row that takes the press: for an answer that a press beside it
+    /// must not give.
+    OwnButton(El),
     /// Only tells you something.
     Value(String),
     /// The ⋯ menu (a passkey's rename and remove).
@@ -498,6 +501,7 @@ fn end_of(key: &str, end: End, tone: Tone, t: &Theme) -> (El, Option<&'static st
         }
         End::Field(field) => (el().key(end_key).w(grid::FIELD_W).child(field), None),
         End::FieldNarrow(field) => (el().key(end_key).w(grid::FIELD_W_NARROW).child(field), None),
+        End::OwnButton(button) => (hrow().key(end_key).child(button), None),
         End::Code(boxes) => (hrow().key(end_key).child(boxes), None),
         End::Value(v) => (
             hrow()

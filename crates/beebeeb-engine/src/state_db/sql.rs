@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 37] = [
+pub(super) const ACCOUNT_TABLES: [&str; 38] = [
     // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
     // and the delete of every `files` row has no name left to look for.
     "search_names",
@@ -58,6 +58,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 37] = [
     "backup_digest_cache",
     // LD-133: each backup's last scan (counts and a time): the account's.
     "backup_scan_stats",
+    // Which files could not be backed up, and why (paths inside a backed-up folder): the account's.
+    "backup_failures",
     // LD-142: "Back this up anyway" folders (source and relative path): the account's.
     "backup_skip_overrides",
     // win-04: what each write became, the save whose bytes a sync-folder copy holds, and copies the engine placed

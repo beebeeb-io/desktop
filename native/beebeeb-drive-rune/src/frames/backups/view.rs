@@ -8,7 +8,9 @@
 
 use rune::{col, el, row, Cx, El};
 
-use super::source::{Backed, BackupsSource, Device, DeviceKind, FileKind, Folder, NotBackedUp, Part, Status};
+use super::source::{
+    Backed, BackupsSource, Device, DeviceKind, FileKind, Folder, MovedFolder, NotBackedUp, Part, Status,
+};
 use super::{mail_view, BackupsUi, Dialog, Page};
 use crate::frames::settings;
 use crate::shell::{placeholder, registry};
@@ -43,7 +45,7 @@ fn offline() -> bool {
 }
 
 /// `1820` as "1,820".
-pub(super) fn thousands(n: impl Into<u64>) -> String {
+pub(crate) fn thousands(n: impl Into<u64>) -> String {
     let digits = n.into().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -316,6 +318,107 @@ fn folder_row(folder: &Folder, t: &Theme) -> El {
     }
 }
 
+/// Where a folder is that was not moved, as a person would say it.
+const OLD_PLACE: &str = "its old place";
+
+/// Which of its two places a moved folder is backed up from: one row for each, and what is so until then. Only the
+/// button is the answer, not the row. Asked again, the answer that stands can be kept.
+fn moved_question(folder: &MovedFolder, t: &Theme) -> El {
+    let slug = shell::slug(&folder.id);
+    let choice = |now: bool, title: String, words: String| {
+        let key = format!("row-backups-moved-{slug}-{}", if now { "now" } else { "default" });
+        let button = format!("{key}-choose");
+        let id = folder.id.clone();
+        let end = if folder.asked {
+            End::Value("Saving\u{2026}".into())
+        } else if folder.answer == Some(now) {
+            End::OwnButton(
+                page_button(&button, "Keep this one", false, t)
+                    .on_press(|s: &mut State| s.backups.ask_moved_again(None)),
+            )
+        } else {
+            End::OwnButton(
+                page_button(&button, "Back up this one", false, t)
+                    .on_press(move |s: &mut State| s.backups.choose_moved(&id, now)),
+            )
+        };
+        grid_row(&key, Row::new(&ic::FOLDER, title, end).description(words), t)
+    };
+    let until = if folder.answer.is_none() {
+        "It isn't backed up until you choose. "
+    } else {
+        ""
+    };
+    let (moved, note) = if folder.by_onedrive {
+        (
+            format!("{} in OneDrive", folder.name),
+            format!(
+                "OneDrive has moved your {} folder. {until}Beebeeb only reads it: files that are only online in OneDrive stay there and aren't backed up.",
+                folder.name
+            ),
+        )
+    } else {
+        (
+            format!("{} where it is now", folder.name),
+            format!(
+                "Your {} folder has moved. {until}Beebeeb only reads it.",
+                folder.name
+            ),
+        )
+    };
+    group(
+        &format!("group-backups-moved-{slug}"),
+        Some(&format!("Which {} folder do you want to back up?", folder.name)),
+        vec![
+            choice(true, moved, format!("Where your files are \u{00B7} {}", folder.now)),
+            choice(false, format!("{} in {OLD_PLACE}", folder.name), folder.default.clone()),
+        ],
+        Some(&note),
+        t,
+    )
+}
+
+/// A moved folder whose answer is given: which one is backed up, and a way to change that.
+fn moved_row(folder: &MovedFolder, now: bool, t: &Theme) -> El {
+    let (from, path) = match (now, folder.by_onedrive) {
+        (true, true) => ("OneDrive", &folder.now),
+        (true, false) => ("where it is now", &folder.now),
+        (false, _) => (OLD_PLACE, &folder.default),
+    };
+    let end = if folder.asked {
+        End::Value("Saving\u{2026}".into())
+    } else {
+        End::Button {
+            label: "Change".into(),
+            asks: true,
+        }
+    };
+    let row = grid_row(
+        &format!("row-backups-moved-{}", shell::slug(&folder.id)),
+        Row::new(&ic::FOLDER, folder.name.clone(), end)
+            .description(format!("Backed up from {from} \u{00B7} {path}")),
+        t,
+    );
+    if folder.asked {
+        return row;
+    }
+    let id = folder.id.clone();
+    row.on_press(move |s: &mut State| s.backups.ask_moved_again(Some(&id)))
+}
+
+/// What the source refused to do a moment ago.
+fn said_notice((words, sub): (&str, &str), t: &Theme) -> El {
+    notice(
+        "notice-backups-said",
+        Notice {
+            tone: NoticeTone::Error,
+            text: format!("{words} {sub}"),
+            action: None,
+        },
+        t,
+    )
+}
+
 fn device_row(device: &Device, t: &Theme) -> El {
     let when = match (&device.last_backup, device.signed_in) {
         (_, Some(false)) => "Not signed in".to_string(),
@@ -354,7 +457,12 @@ const DESCRIPTION: &str = concat!(
 
 /// The page's header and body. `said`: what the source refused to do a moment ago (a folder that did not switch, a
 /// delete that was not done), above the first card.
-fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) -> (Header<'static>, Vec<El>) {
+fn section(
+    ui: &BackupsUi,
+    source: &dyn BackupsSource,
+    said: Option<(&str, &str)>,
+    t: &Theme,
+) -> (Header<'static>, Vec<El>) {
     let header = Header::new("Backups").description(DESCRIPTION);
     // Nothing is drawn as read before the engine answered: the loading state, then the answer or why there is none.
     if source.loading() {
@@ -363,17 +471,7 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
     let refusal = source.refusal();
     let folders = source.folders();
     let mut body: Vec<El> = Vec::new();
-    if let Some((words, sub)) = said {
-        body.push(notice(
-            "notice-backups-said",
-            Notice {
-                tone: NoticeTone::Error,
-                text: format!("{words} {sub}"),
-                action: None,
-            },
-            t,
-        ));
-    }
+    body.extend(said.map(|said| said_notice(said, t)));
     let failed_read = refusal.is_some() && folders.is_empty();
     if failed_read {
         let retry = try_again_button("backups-failed-retry", t).on_press(|s: &mut State| s.backups.read_again());
@@ -387,7 +485,7 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
             },
             t,
         ));
-    } else if offline() {
+    } else if offline() || source.offline() {
         let retry = try_again_button("backups-offline-retry", t).on_press(|s: &mut State| s.backups.read_again());
         body.push(summary(
             "summary-backups-offline",
@@ -418,7 +516,7 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
     }
 
     let failures = if source.wired(Part::NotBackedUp) && !failed_read {
-        source.not_backed_up().iter().filter(|f| !f.excluded).count()
+        source.not_backed_up_count()
     } else {
         0
     };
@@ -426,14 +524,18 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
         let title = if failures == 1 {
             "Couldn't back up 1 item".to_string()
         } else {
-            format!("Couldn't back up {} items", thousands(failures as u32))
+            format!("Couldn't back up {} items", thousands(failures))
         };
         body.push(group(
             "group-backups-failed",
             None,
             vec![grid_row(
                 "row-backups-failed",
-                Row::new(&ic::WARN_CIRCLE, title, End::Arrow(None)).description("Everything else is backed up"),
+                Row::new(&ic::WARN_CIRCLE, title, End::Arrow(None)).description(if source.all_else_backed_up() {
+                    "Everything else is backed up"
+                } else {
+                    "See which, and why"
+                }),
                 t,
             )
             .on_press(|s: &mut State| s.backups.show(Page::Failures))],
@@ -441,6 +543,10 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
             t,
         ));
     }
+
+    // The frames have no such question (0.8 asked it): the page's own rows, above the folders.
+    let moved = if failed_read { Vec::new() } else { source.moved_folders() };
+    body.extend(moved.iter().filter(|folder| folder.answer.is_none()).map(|folder| moved_question(folder, t)));
 
     if !failed_read {
         let this = beebeeb_engine::device_word_cap!();
@@ -482,6 +588,17 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
                 t,
             ));
         }
+        // The moved folders the person answered for: which one is backed up stays in sight and can be changed.
+        let answered: Vec<El> = moved
+            .iter()
+            .filter(|folder| !ui.asks_again(&folder.id))
+            .filter_map(|folder| Some(moved_row(folder, folder.answer?, t)))
+            .collect();
+        if !answered.is_empty() {
+            body.push(group("group-backups-moved", Some("Moved folders"), answered, None, t));
+        }
+        let again = moved.iter().filter(|folder| folder.answer.is_some() && ui.asks_again(&folder.id));
+        body.extend(again.map(|folder| moved_question(folder, t)));
         // "Add a folder" is drawn only where a source adds one (the engine's settings hold the six known folders only).
         if source.wired(Part::AddFolder) {
             // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
@@ -736,14 +853,31 @@ fn device_page<'a>(device: &'a Device, links: bool, t: &Theme) -> (Header<'a>, V
 }
 
 /// DW-0741: what could not back up, and what never does.
-fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec<El>) {
+fn failures_page(
+    source: &dyn BackupsSource,
+    said: Option<(&str, &str)>,
+    t: &Theme,
+) -> (Header<'static>, Vec<El>) {
     let all = source.not_backed_up();
     let failed: Vec<&NotBackedUp> = all.iter().filter(|f| !f.excluded).collect();
     let excluded: Vec<&NotBackedUp> = all.iter().filter(|f| f.excluded).collect();
-    let header = Header::new("Couldn't back up")
-        .description("Beebeeb stopped trying these after several tries. Everything else is backed up.")
-        .back(UP);
+    let mut header = Header::new("Couldn't back up").back(UP);
+    if !all.is_empty() {
+        header = header.description(source.not_backed_up_words());
+    }
     let mut body: Vec<El> = Vec::new();
+    body.extend(said.map(|said| said_notice(said, t)));
+    if all.is_empty() {
+        body.push(notice(
+            "notice-backups-trying",
+            Notice {
+                tone: NoticeTone::Grey,
+                text: "Nothing is listed now. What still can't be backed up comes back here.".into(),
+                action: None,
+            },
+            t,
+        ));
+    }
     if !failed.is_empty() {
         let rows: Vec<El> = failed
             .iter()
@@ -766,7 +900,10 @@ fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec
                 .on_press(move |s: &mut State| s.backups.retry(&id))
             })
             .collect();
-        body.push(group("group-backups-failures", None, rows, None, t));
+        // The first ones by folder; the rest is counted, and Try all again is for all of them.
+        let more = source.not_backed_up_count().saturating_sub(failed.len() as u64);
+        let more = (more > 0).then(|| format!("And {} more.", thousands(more)));
+        body.push(group("group-backups-failures", None, rows, more.as_deref(), t));
         body.push(buttons_under(
             "backups-try-all-row",
             page_button("backups-try-all", "Try all again", false, t).on_press(|s: &mut State| s.backups.retry_all()),
@@ -806,6 +943,7 @@ fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec
 fn file_glyph(kind: FileKind) -> &'static rune::Icon {
     match kind {
         FileKind::Image | FileKind::Video => &ic::IMAGE,
+        FileKind::Folder => &ic::FOLDER,
         _ => &ic::DOCUMENT,
     }
 }
@@ -988,7 +1126,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let device = |id: &str| devices.iter().find(|d| d.id == id);
     // Mail Backup's page, while a source answers for it; the section otherwise.
     let mail = if ui.page == Page::Mail { source.mail() } else { None };
-    let said = if ui.page == Page::Section { ui.notice() } else { None };
+    let said = if matches!(ui.page, Page::Section | Page::Failures) { ui.notice() } else { None };
     let mut mail_lists = 0;
     let mut buttons = 0;
     let pane_el = match (&ui.page, &mail) {
@@ -1002,10 +1140,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             let (header, body) = match &ui.page {
                 Page::Device(id) => match device(id) {
                     Some(d) => device_page(d, source.wired(Part::OpenDevice), &t),
-                    None => section(source, said, &t),
+                    None => section(ui, source, said, &t),
                 },
-                Page::Failures => failures_page(source, &t),
-                _ => section(source, said, &t),
+                Page::Failures => failures_page(source, said, &t),
+                _ => section(ui, source, said, &t),
             };
             page(header, body, &t)
         }

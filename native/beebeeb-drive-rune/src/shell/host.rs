@@ -154,6 +154,16 @@ impl Shell {
         self.wiring.main.as_ref().is_none_or(AppHandle::is_visible)
     }
 
+    /// The main window is on screen, not closed to the notification area and not minimized. Without a window (tests,
+    /// tooling): yes.
+    pub fn main_is_visible(&self) -> bool {
+        let minimized = || {
+            let placement = unpoisoned(&self.wiring.window).as_ref().and_then(WindowHandle::placement);
+            placement.is_some_and(|placement| placement.minimized)
+        };
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible) && !minimized()
+    }
+
     pub fn new(actions: Arc<dyn ShellActions>, platform: Arc<dyn Platform>, wiring: Wiring) -> Shell {
         let app = AppMachine::for_session(actions.session());
         let window_kind = surfaces::kind_for(&app.screen());

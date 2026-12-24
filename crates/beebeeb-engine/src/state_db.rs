@@ -707,6 +707,9 @@ pub(crate) mod folder_digests;
 pub(crate) mod backup_digest_cache;
 // LD-133: each backup folder's last completed scan, kept across restarts.
 mod backup_scan_stats;
+// What waits and what could not be backed up, for the Backups page.
+mod backup_failures;
+pub use backup_failures::{BackupDropNote, BackupFailure, BackupPassEnd, BackupUploadCounts};
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;

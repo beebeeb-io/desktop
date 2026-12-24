@@ -55,7 +55,8 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::setup_api::{LostFolderRefused, SetupRefused};
 use beebeeb_engine::app::{CredentialStores, Engine, SyncStart, SyncStartRefused};
-use beebeeb_engine::config::DesktopConfig;
+use beebeeb_engine::app::backups_api::MovedQuestion;
+use beebeeb_engine::config::{DesktopConfig, KnownFolderSource};
 use beebeeb_engine::signin::gate::GateState;
 use beebeeb_engine::sync_folder_rule::SyncFolderRefused;
 use beebeeb_engine::sync_view::{Explorer as EngineExplorer, Start, SyncView};
@@ -64,7 +65,7 @@ use super::log;
 use crate::frames::account::source::Password;
 use crate::frames::signin::setup::Step;
 use crate::frames::signin::setup::source::{
-    Explorer, Folder, FolderAsk, LockAfter, Outcome, PasskeyAnswer, PreviewFormat, PreviewSize, Sample, SetupSource,
+    Explorer, Folder, FolderAsk, LockAfter, Moved, Outcome, PasskeyAnswer, PreviewFormat, PreviewSize, Sample, SetupSource,
     Switch,
 };
 use crate::shell::platform::Platform;
@@ -347,6 +348,16 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn switch_backup_on(&self, _key: &str) -> bool {
         false
     }
+    /// Which folder a moved known folder is backed up from, for `session` (`Engine::choose_backup_source_for`). BLOCKS.
+    /// `false`: it was not kept, and the folder is then not switched on.
+    fn choose_backup_source(&self, _session: SessionGeneration, _key: &str, _choice: KnownFolderSource) -> bool {
+        false
+    }
+    /// The known folder `key` was moved and nobody said which one to back up, so it is not backed up though it is on.
+    /// BLOCKS.
+    fn backup_waits_for_an_answer(&self, _key: &str) -> bool {
+        false
+    }
     /// Whether this engine reads step 3's folders at all (the real one does; a fake that does not asks nothing).
     fn reads_backup_choices(&self) -> bool {
         false
@@ -445,6 +456,8 @@ pub struct BackupChoice {
     pub name: String,
     pub on: bool,
     pub items: Option<u64>,
+    /// It was moved: its two places, and which one the person said to back up, if they did.
+    pub moved: Option<MovedQuestion>,
 }
 
 /// The folders step 3 starts switched on (the board: Desktop, Documents, Pictures).
@@ -509,6 +522,7 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
                         name: row.name.to_string(),
                         on: row.on || BACKUP_DEFAULT_ON.contains(&row.key.as_str()),
                         items: row.items,
+                        moved: row.moved,
                     })
                     .collect()
             })
@@ -516,6 +530,12 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn switch_backup_on(&self, key: &str) -> bool {
         self.set_backup_folder(key, true).is_ok()
+    }
+    fn choose_backup_source(&self, session: SessionGeneration, key: &str, choice: KnownFolderSource) -> bool {
+        self.choose_backup_source_for(session, key, choice).is_ok()
+    }
+    fn backup_waits_for_an_answer(&self, key: &str) -> bool {
+        Engine::backup_waits_for_an_answer(self, key)
     }
     fn reads_backup_choices(&self) -> bool {
         true
@@ -687,6 +707,8 @@ pub struct EngineSetupSource<E: SetupEngine> {
     outcomes: Vec<Outcome>,
     /// The folders step 3 offers (empty until the read answered, and when it could not read them).
     backups: Vec<BackupChoice>,
+    /// Which folder to back up, for the moved ones the person answered for (by key).
+    moved_answers: std::collections::BTreeMap<String, KnownFolderSource>,
     /// A read of them arrived and has not been handed to the window yet.
     backups_fresh: bool,
     /// The read of them is on its worker and has not answered: the step is a loading state, not an absence.
@@ -752,6 +774,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
             spawned: 0,
             outcomes: Vec::new(),
             backups: Vec::new(),
+            moved_answers: Default::default(),
             backups_fresh: false,
             backups_reading: false,
             backups_failed: false,
@@ -892,6 +915,10 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
 
     /// Try again on step 3: the folders are read again.
     fn retry_backups(&mut self) {
+        self.read_backups();
+    }
+
+    fn backups_shown(&mut self) {
         self.read_backups();
     }
 
@@ -1145,6 +1172,12 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                     crate::source::count_items(i64::try_from(n).unwrap_or(i64::MAX))
                 }),
                 on: choice.on,
+                moved: choice.moved.as_ref().map(|moved| Moved {
+                    by_onedrive: moved.by_onedrive,
+                    now: moved.now.clone(),
+                    default: moved.default.clone(),
+                    choice: moved.answer.map(|answer| answer == KnownFolderSource::OneDrive),
+                }),
             })
             .collect()
     }
@@ -1153,15 +1186,31 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
         std::mem::take(&mut self.backups_fresh).then(|| self.folders())
     }
 
+    fn answer_moved(&mut self, folder: &str, where_it_is_now: bool) {
+        let choice = if where_it_is_now {
+            KnownFolderSource::OneDrive
+        } else {
+            KnownFolderSource::Default
+        };
+        if let Some(asked) = self.backups.iter().find(|choice| choice.name == folder) {
+            self.moved_answers.insert(asked.key.clone(), choice);
+        }
+    }
+
     /// "Turn on backup" (step 3): each chosen folder is switched on through the engine, on a worker, for this
     /// first run's session. The answer says whether every one was; a folder that did not switch is said in "You're
     /// set up" ("Couldn't change backup"), never drawn as on.
     fn start_backup(&mut self, folders: &[String]) {
-        let keys: Vec<String> = self
+        let keys: Vec<(String, Option<KnownFolderSource>)> = self
             .backups
             .iter()
             .filter(|choice| folders.contains(&choice.name))
-            .map(|choice| choice.key.clone())
+            .map(|choice| {
+                // An answer that stands already is not given again: that would start its backup over.
+                let stands = choice.moved.as_ref().and_then(|moved| moved.answer);
+                let answer = self.moved_answers.get(&choice.key).copied().filter(|answer| Some(*answer) != stands);
+                (choice.key.clone(), answer)
+            })
             .collect();
         let not_done = Outcome {
             switch: Switch::Backup,
@@ -1170,8 +1219,17 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
         };
         self.ask(
             "first-run-backup",
-            move |engine, _| {
-                let all = !keys.is_empty() && keys.iter().all(|key| engine.switch_backup_on(key));
+            move |engine, session| {
+                // The answer first: a moved folder is switched on only once it is known which one to back up.
+                let start = |(key, answer): &(String, Option<KnownFolderSource>)| {
+                    answer.is_none_or(|choice| engine.choose_backup_source(session, key, choice))
+                        && engine.switch_backup_on(key)
+                        // OneDrive moved it a moment ago: it is on and not backed up, so it is not said to be.
+                        && !engine.backup_waits_for_an_answer(key)
+                };
+                // Every folder is tried: one that fails does not keep the others off.
+                let started = keys.iter().filter(|folder| start(folder)).count();
+                let all = !keys.is_empty() && started == keys.len();
                 if !all {
                     log("first run: a backup folder was not switched on");
                 }

@@ -708,6 +708,7 @@ impl StateDb {
         super::backup_digest_cache::create_table(conn)?;
         super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;
+        super::backup_failures::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;
         // M13: the hash a staged copy was given while it was made. NULL on a copy an older version staged.
         ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;

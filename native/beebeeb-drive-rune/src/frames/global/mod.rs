@@ -102,6 +102,11 @@ fn items(n: u32) -> String {
     }
 }
 
+/// What the backup banner is about: items that failed, and moved folders that wait for an answer.
+fn backup_trouble(status: &GlobalStatus) -> u32 {
+    status.backup_problems.saturating_add(status.backup_unanswered)
+}
+
 /// The sentence of a banner, in the board's words.
 pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
     let words = |s: &str| Run::Words(s.to_string());
@@ -125,6 +130,11 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
             "{} can't sync. Everything else is up to date.",
             items(status.sync_problems)
         ))],
+        BannerKind::BackupProblem if status.backup_problems == 0 => vec![words(if status.backup_unanswered == 1 {
+            "A folder you back up has moved and isn't backed up until you choose which one."
+        } else {
+            "Some folders you back up have moved and aren't backed up until you choose which ones."
+        })],
         BannerKind::BackupProblem => vec![Run::Words(format!(
             "{} couldn't back up. Everything else is backed up.",
             items(status.backup_problems)
@@ -220,7 +230,7 @@ impl Ui {
             BannerKind::ListFailed => status.list_failed,
             BannerKind::StorageFull => level == StorageLevel::Full,
             BannerKind::SyncProblem => status.sync_problems > 0,
-            BannerKind::BackupProblem => status.backup_problems > 0,
+            BannerKind::BackupProblem => backup_trouble(status) > 0,
             BannerKind::FinderOff => status.finder_off,
             BannerKind::StorageAlmostFull => matches!(level, StorageLevel::AlmostFull(_)),
             BannerKind::Offline => status.offline.is_some(),
@@ -231,7 +241,7 @@ impl Ui {
         let dismissed = self.dismissed.get();
         match kind {
             BannerKind::SyncProblem => status.sync_problems <= dismissed.sync_at,
-            BannerKind::BackupProblem => status.backup_problems <= dismissed.backup_at,
+            BannerKind::BackupProblem => backup_trouble(status) <= dismissed.backup_at,
             BannerKind::StorageAlmostFull => match status.storage.map(source::Storage::level) {
                 Some(StorageLevel::AlmostFull(step)) => step <= dismissed.storage_at,
                 _ => false,
@@ -246,7 +256,7 @@ impl Ui {
         if status.sync_problems == 0 {
             dismissed.sync_at = 0;
         }
-        if status.backup_problems == 0 {
+        if backup_trouble(status) == 0 {
             dismissed.backup_at = 0;
         }
         if !matches!(
@@ -280,7 +290,7 @@ impl Ui {
         let mut dismissed = self.dismissed.get();
         match kind {
             BannerKind::SyncProblem => dismissed.sync_at = status.sync_problems,
-            BannerKind::BackupProblem => dismissed.backup_at = status.backup_problems,
+            BannerKind::BackupProblem => dismissed.backup_at = backup_trouble(&status),
             BannerKind::StorageAlmostFull => {
                 if let Some(StorageLevel::AlmostFull(step)) = status.storage.map(source::Storage::level) {
                     dismissed.storage_at = step;
