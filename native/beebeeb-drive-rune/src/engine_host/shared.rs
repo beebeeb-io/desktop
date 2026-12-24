@@ -126,9 +126,9 @@ pub struct EngineSharedSource<C: CredentialStores> {
     shared_requests: shared_requests::RequestCalls,
     /// `shared_safety.rs`: the safety numbers, marks and "Share anyway" of People.
     safety: shared_safety::SafetyCalls,
-    /// Files only you can open yet, as last read for this session; `reading`: a read is out.
+    /// Files only you can open yet, as last read for this session; `reading`: a read is out, with its session.
     only_yours: Vec<OnlyYours>,
-    only_yours_reading: bool,
+    only_yours_reading: Option<SessionGeneration>,
     /// Asked for again while a read was out: that one does not count, and another follows.
     only_yours_again: bool,
     /// How many reads ended, and whether the last one failed.
@@ -137,7 +137,7 @@ pub struct EngineSharedSource<C: CredentialStores> {
     /// It failed for want of a connection: asked again once Beebeeb was reached.
     only_yours_unreached: bool,
     /// The folder whose files are being shared: one at a time.
-    sharing: Option<String>,
+    sharing: Option<(String, SessionGeneration)>,
     /// What the last share said, for the view, with `only_yours_rev` when it came in.
     shared_answer: Option<(String, Result<Shared, ShareRefused>, u64)>,
 }
@@ -204,7 +204,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             shared_requests: Default::default(),
             safety: Default::default(),
             only_yours: Vec::new(),
-            only_yours_reading: false,
+            only_yours_reading: None,
             only_yours_again: false,
             only_yours_rev: 0,
             only_yours_failed: false,
@@ -226,7 +226,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             engine.wake_host();
         });
         self.dirty = true;
-        self.only_yours_reading = started.is_ok();
+        self.only_yours_reading = started.is_ok().then_some(session);
         if started.is_err() {
             log("shared: could not start a thread for the files only you can open");
             self.only_yours_failed = true;
@@ -423,11 +423,17 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 self.invite_answers.push_back((share, result));
             }
             Answer::OnlyYours(session, result) => {
-                // Of a session that is gone: `forget` took its place already.
-                if session != now {
+                // Not the read that is out: `forget` took its place already.
+                if self.only_yours_reading != Some(session) {
                     return;
                 }
-                self.only_yours_reading = false;
+                self.only_yours_reading = None;
+                // The session was written again meanwhile, for the same person: what came is dropped, and read again.
+                if session != now {
+                    self.only_yours_again = false;
+                    self.only_yours_read();
+                    return;
+                }
                 self.only_yours_failed = result.is_err();
                 self.only_yours_unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 // One that began before it was asked for again does not count.
@@ -446,12 +452,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
             }
             Answer::Shared(root, session, done) => {
-                if session != now {
+                // Forgotten with its session. A session that was only written again is still the same person's: the
+                // question waits for this answer.
+                if self.sharing.as_ref() != Some(&(root.clone(), session)) {
                     return;
                 }
-                if self.sharing.as_deref() == Some(root.as_str()) {
-                    self.sharing = None;
-                }
+                self.sharing = None;
                 match &done {
                     Ok(shared) => {
                         // The shared ones leave the list of what only you can open; what could
@@ -734,7 +740,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         if !self.engine.has_session() {
             return false;
         }
-        if self.only_yours_reading {
+        if self.only_yours_reading.is_some() {
             self.only_yours_again = true;
         } else {
             self.only_yours_start();
@@ -747,7 +753,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 
     fn only_yours_reading(&self) -> bool {
-        self.only_yours_reading
+        self.only_yours_reading.is_some()
     }
 
     fn only_yours_failed(&self) -> bool {
@@ -783,7 +789,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             log("shared: could not start a thread for sharing");
             return false;
         }
-        self.sharing = Some(root_id.to_string());
+        self.sharing = Some((root_id.to_string(), session));
         self.dirty = true;
         true
     }
@@ -867,7 +873,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 
     fn unreached(&self) -> bool {
-        (self.unreached && self.asked && self.reading.is_none()) || (self.only_yours_unreached && !self.only_yours_reading)
+        (self.unreached && self.asked && self.reading.is_none()) || (self.only_yours_unreached && self.only_yours_reading.is_none())
     }
 
     /// A finished check: lists someone looked at in this session are read again; otherwise the next opening reads.
@@ -902,7 +908,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             busy: self.reading.is_some()
                 || !self.changing.is_empty()
                 || !self.inviting.is_empty()
-                || self.only_yours_reading
+                || self.only_yours_reading.is_some()
                 || self.sharing.is_some()
                 || self.shared_safety_busy(),
             notice,
@@ -920,7 +926,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.inviting.clear();
         self.invite_answers.clear();
         self.only_yours.clear();
-        self.only_yours_reading = false;
+        self.only_yours_reading = None;
         self.only_yours_again = false;
         self.only_yours_rev = 0;
         self.only_yours_failed = false;

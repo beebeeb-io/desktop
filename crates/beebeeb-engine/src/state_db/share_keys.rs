@@ -10,6 +10,8 @@ const OWED: &str = "shared_key_owed:";
 const OWED_END: &str = "shared_key_owed;";
 /// One row per item the person answered "Not now" to (or left out): the folder's question does not name it again.
 const NOT_NOW: &str = "shared_key_not_now:";
+/// The end of the range of keys that begin with [`NOT_NOW`].
+const NOT_NOW_END: &str = "shared_key_not_now;";
 /// The notes as `LIKE` patterns: kept with the share rows (`share_marks::keep_share_trust_rows_sql`).
 pub(super) const SHARE_KEY_NOTES: [&str; 2] = ["shared_key_owed:%", "shared_key_not_now:%"];
 /// At most this many items of one shared folder are read or added at once.
@@ -49,6 +51,23 @@ fn not_now_key(root: &str, item: &str) -> String {
 
 fn not_now_prefix(root: &str) -> String {
     format!("{NOT_NOW}{root}:")
+}
+
+/// A landing swapped `provisional` for `server`: what the members of a shared folder are owed of the item, and a "Not
+/// now" to it, follow. The item was made on this device, so its key is the one of its new id.
+pub(super) fn move_share_key_notes_conn(conn: &Connection, provisional: &str, server: &str) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE OR REPLACE sync_state
+            SET key = substr(key, 1, length(key) - length(?1)) || ?2, value = 'c:' || substr(value, 3)
+          WHERE key >= ?3 AND key < ?4 AND substr(key, -length(?1) - 1) = ':' || ?1",
+    )?
+    .execute(params![provisional, server, OWED, OWED_END])?;
+    conn.prepare_cached(
+        "UPDATE OR REPLACE sync_state SET key = substr(key, 1, length(key) - length(?1)) || ?2
+          WHERE key >= ?3 AND key < ?4 AND substr(key, -length(?1) - 1) = ':' || ?1",
+    )?
+    .execute(params![provisional, server, NOT_NOW, NOT_NOW_END])?;
+    Ok(())
 }
 
 impl StateDb {

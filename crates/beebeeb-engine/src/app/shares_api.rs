@@ -1087,7 +1087,7 @@ fn only_yours_for(
         let owner = matches!(item_class(&owed.item), Ok(ItemClass::Owner));
         let can_share = if record.as_ref().is_some_and(|r| r.request_row) {
             Err(WhyNot::FileRequest)
-        } else if !owner
+        } else if (!owner && !db.create_is_queued(&owed.item)?)
             || record
                 .as_ref()
                 .is_some_and(|r| r.member_added || r.foreign_added)

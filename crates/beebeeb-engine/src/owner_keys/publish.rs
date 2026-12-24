@@ -107,14 +107,16 @@ impl EngineBridge {
 
     /// The person changes `item`, noted before the change is queued so that no crash between the two loses it: its key,
     /// and of a folder that came from outside those of all in it, are owed to the folders of `to`. An item with another
-    /// person's id has no own note, what is in it does; a note of a change that was refused after all names an item
+    /// person's id has no own note, what is in it does; one that was never sent has, since it is sent as an own item and
+    /// the note follows its new id. A note of a change that was refused after all names an item
     /// outside the folder and asks nothing. Never fails the change. Returns whether the item's key is owed. Only noted: the
     /// window sends (`crate::app::shares_api::share_these`), never this.
     pub(crate) fn owe_member_keys(&self, to: &ForMembers, item: &str, added: Added<'_>) -> bool {
         if to.is_empty() {
             return false;
         }
-        let own = matches!(class_of(item), Ok(ItemClass::Owner)) && !self.is_request_row(item);
+        let own = (matches!(class_of(item), Ok(ItemClass::Owner)) || self.db().create_is_queued(item).unwrap_or(false))
+            && !self.is_request_row(item);
         let made = matches!(added, Added::Made);
         let mut owed = false;
         for root in &to.roots {
