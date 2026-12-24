@@ -1145,10 +1145,10 @@ fn only_yours_card(s: &State, t: &Theme) -> El {
         .unwrap_or_default();
     match &held.screen {
         only_yours::Screen::Busy => {
-            let (done, all) = held.progress.unwrap_or((0, held.current().map(|a| a.chosen_count()).unwrap_or(0)));
+            let (_, all) = held.progress.unwrap_or((0, held.current().map(|a| a.chosen_count()).unwrap_or(0)));
             let title = "Sharing\u{2026}";
             let body = vec![
-                sub("only-busy-line", &format!("Sharing {done} of {all} files\u{2026}"), t),
+                sub("only-busy-line", &format!("Sharing {all} files\u{2026}"), t),
                 cap("You can close this window; sharing goes on.", t),
             ];
             let foot = row().center_y().child(spacer());
@@ -1288,13 +1288,13 @@ fn only_yours_card(s: &State, t: &Theme) -> El {
             if let Some(already) = a.already {
                 body.push(sub("only-part", &only_yours::part_line(already.0, already.1), t));
             }
-            let _can_share = !a.none_chosen();
+            let can_share = !a.none_chosen();
             let words = only_yours::share_words(a);
             let share_root = root.clone();
             let share = button_keyed(
                 ONLY_SHARE_KEY.to_string(),
                 &words,
-                ButtonKind::Amber,
+                if can_share { ButtonKind::Amber } else { ButtonKind::GhostOff },
                 ButtonSize::Medium,
                 None,
                 t,

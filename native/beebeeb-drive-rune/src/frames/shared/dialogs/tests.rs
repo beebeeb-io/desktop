@@ -1124,6 +1124,10 @@ fn only_root(rt: &Runtime<State>) -> String {
 #[test]
 fn every_question_scene_draws_its_dialog_and_its_controls_are_named() {
     for (id, scene) in super::only_yours::FRAMES {
+        // The People sheet and the flyout by the clock are not the question's dialog.
+        if id.contains("0525") || id.contains("0532") {
+            continue;
+        }
         let rt = runtime(*scene);
         assert!(rt.find("dialog-only-yours").is_some(), "{id}");
         assert_eq!(dialog(&rt), Some(Dialog::OnlyYours), "{id}");

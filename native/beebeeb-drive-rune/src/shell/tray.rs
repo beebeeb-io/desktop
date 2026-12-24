@@ -64,6 +64,9 @@ pub struct TrayInputs {
 pub struct NotShared {
     pub folder: String,
     pub files: u32,
+    /// One of these files can already be opened by somebody else (INDEX.md, DW-0532): the line
+    /// in place of "Only you can open them." is "The people in <folder> can't open them yet.".
+    pub somebody_else: bool,
 }
 
 /// The flyout's line about files only you can open yet (DW-0532): its title, its line and its button.
@@ -98,8 +101,14 @@ pub fn share_prompt(inputs: &TrayInputs) -> Option<SharePrompt> {
         return None;
     }
     let title = format!("{files} {} not shared yet", if files == 1 { "file" } else { "files" });
+    let somebody_else = inputs.not_shared.iter().any(|f| f.somebody_else);
     let line = match inputs.not_shared.as_slice() {
+        [one] if somebody_else => format!("In {}. The people in {} can't open them yet.", one.folder, one.folder),
         [one] => format!("In {}. Only you can open them.", one.folder),
+        many if somebody_else => format!(
+            "In {} folders you share. The people in them can't open them yet.",
+            many.len()
+        ),
         many => format!(
             "In {} folders you share. Only you can open them.",
             many.len()
@@ -664,6 +673,7 @@ mod tests {
         inputs.not_shared = vec![NotShared {
             folder: "Lisbon trip".into(),
             files: 3,
+            somebody_else: false,
         }];
         let prompt = share_prompt(&inputs).expect("files not shared yet");
         assert_eq!(prompt.title, "3 files not shared yet");
@@ -684,9 +694,21 @@ mod tests {
         inputs.not_shared.push(NotShared {
             folder: "Invoices".into(),
             files: 1,
+            somebody_else: false,
         });
         let prompt = share_prompt(&inputs).expect("files not shared yet");
         assert_eq!(prompt.title, "4 files not shared yet");
         assert_eq!(prompt.line, "In 2 folders you share. Only you can open them.");
+        // One that somebody else can open already: the people who are there can't open it yet.
+        inputs.not_shared = vec![NotShared {
+            folder: "Lisbon trip".into(),
+            files: 3,
+            somebody_else: true,
+        }];
+        let prompt = share_prompt(&inputs).expect("files not shared yet");
+        assert_eq!(
+            prompt.line,
+            "In Lisbon trip. The people in Lisbon trip can't open them yet."
+        );
     }
 }

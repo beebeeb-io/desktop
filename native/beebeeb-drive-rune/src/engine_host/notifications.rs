@@ -11,11 +11,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The notification's title.
-pub const TITLE: &str = "Files only you can open";
+pub const TITLE: &str = "You added something to a folder you share";
 /// Its line: no folder name, no file name, no person.
-pub const BODY: &str = "You added files to a folder you share. The others can't open them yet.";
+pub const BODY: &str = "The others can't open it yet. Open Beebeeb if you want to share it.";
 /// Settings' line for this kind of notification.
-pub const SETTING_WORDS: &str = "When files in a folder you share are not shared yet";
+pub const SETTING_WORDS: &str = "When a file changed in two places, or isn't shared yet";
 
 /// Whether a click on the notification asked for the question to open.
 static CLICKED: AtomicBool = AtomicBool::new(false);

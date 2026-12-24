@@ -769,6 +769,37 @@ pub fn dw_0536b(s: &mut State) {
     crate::frames::shared::scenes::dw_0502(s);
 }
 
+/// DW-0532: the flyout by the clock with the question waiting (DW-0532b: two shared folders).
+fn tray_scene(s: &mut State, folders: &[(&str, u32)]) {
+    use crate::shell::tray::{EngineState, NotShared, TrayInputs};
+    let mut inputs = TrayInputs {
+        signed_in: true,
+        engine: EngineState::Idle,
+        files_remaining: Some(0),
+        not_shared: folders
+            .iter()
+            .map(|(folder, files)| NotShared {
+                folder: (*folder).to_string(),
+                files: *files,
+                somebody_else: false,
+            })
+            .collect(),
+        ..TrayInputs::default()
+    };
+    inputs.conflicts = 0;
+    s.tray = Some(crate::frames::tray::Ui::following(&inputs));
+}
+
+/// DW-0532: one shared folder with three files only you can open yet.
+pub fn dw_0532(s: &mut State) {
+    tray_scene(s, &[("Lisbon trip", 3)]);
+}
+
+/// DW-0532b: two shared folders, four files in all.
+pub fn dw_0532b(s: &mut State) {
+    tray_scene(s, &[("Lisbon trip", 3), ("Invoices 2026", 1)]);
+}
+
 /// The scenes by frame id.
 pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0520", dw_0520),
@@ -782,6 +813,13 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0525", dw_0525),
     ("DW-0525b", dw_0525b),
     ("DW-0525c", dw_0525c),
+    ("DM-0525", dw_0525),
+    ("DM-0525b", dw_0525b),
+    ("DM-0525c", dw_0525c),
+    ("DW-0532", dw_0532),
+    ("DW-0532b", dw_0532b),
+    ("DM-0532", dw_0532),
+    ("DM-0532b", dw_0532b),
     ("DW-0527", dw_0527),
     ("DW-0528", dw_0528),
     ("DW-0529", dw_0529),
@@ -815,3 +853,4 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
 pub fn tab_of(s: &State) -> Tab {
     s.frames.shared.tab
 }
+
