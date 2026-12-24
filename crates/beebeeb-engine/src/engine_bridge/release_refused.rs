@@ -75,6 +75,7 @@ impl EngineBridge {
         &self,
         op: &PendingOperation,
         metadata: &serde_json::Value,
+        shared: Option<&super::upload_v2::SharedMaterial>,
     ) -> Result<bool, EngineError> {
         if metadata["too_old_rename"] != serde_json::Value::Bool(true) {
             return Ok(false);
@@ -84,17 +85,25 @@ impl EngineBridge {
         else {
             return Ok(true);
         };
-        let row = self.api.get_file(file_id).await?;
-        let (key, _, _) = owned_material(&self.db, self.api.master_key(), file_id)?;
-        let name = row["name_encrypted"]
-            .as_str()
-            .and_then(|sealed| beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).ok())
-            .map(|opened| opened.name);
-        let named = name.is_some_and(|name| name == leaf(from) || name == leaf(to));
-        let parent = row["parent_id"].as_str();
+        // An item from a share has its key, name and folder from the share, never a key of this account.
+        let (named, parent) = match shared {
+            Some(item) => (item.is_called(leaf(from)) || item.is_called(leaf(to)), item.parent_id.clone()),
+            None => {
+                let row = self.api.get_file(file_id).await?;
+                let (key, _, _) = owned_material(&self.db, self.api.master_key(), file_id)?;
+                let name = row["name_encrypted"]
+                    .as_str()
+                    .and_then(|sealed| beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).ok())
+                    .map(|opened| opened.name);
+                (
+                    name.is_some_and(|name| name == leaf(from) || name == leaf(to)),
+                    row["parent_id"].as_str().map(str::to_string),
+                )
+            }
+        };
         let placed = op.kind != OperationKind::MoveFile
-            || parent == metadata["vacated_parent_id"].as_str()
-            || parent == op.parent_id.as_deref();
+            || parent.as_deref() == metadata["vacated_parent_id"].as_str()
+            || parent.as_deref() == op.parent_id.as_deref();
         Ok(!(named && placed))
     }
 

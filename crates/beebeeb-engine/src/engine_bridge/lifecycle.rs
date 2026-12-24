@@ -1232,7 +1232,7 @@ impl EngineBridge {
                     return Ok(OpDone::Remove { release: None });
                 }
                 // A rename the server refused only because the app was too old: the account's newer name or place stands.
-                if self.changed_elsewhere(op, &metadata).await? {
+                if self.changed_elsewhere(op, &metadata, shared.as_ref()).await? {
                     return Err(anyhow::Error::new(super::release_refused::ChangedElsewhere).into());
                 }
                 // An item of somebody else's share is its owner's to adopt: whether it may move is the server's answer.
