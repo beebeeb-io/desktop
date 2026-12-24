@@ -21,6 +21,8 @@
 //!
 //! Must not: log a name, an email, an id or anything the server sends.
 
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use beebeeb_core::auth_flow::{HttpRequest, Method};
 use beebeeb_core::item_id::{ItemClass, item_class};
@@ -731,6 +733,24 @@ fn folder_has_link(mine: &Value, links: &Value, root: &str) -> bool {
         text(l, "file_id").or_else(|| text(l, "folder_id")) == Some(root)
             && text(l, "revoked_at").is_none()
     })
+}
+
+/// Leaves the keys of the items in `owed` out of the `folder_keys` of `req`: they were answered "Not now" (or left
+/// out), so a later invitation or new link must not hand them to anybody. `rewrap` is never touched.
+pub(crate) fn leave_out_owed(req: &mut HttpRequest, owed: &HashSet<String>) {
+    if let Some(keys) = req
+        .body
+        .as_mut()
+        .and_then(|b| b.get_mut("folder_keys"))
+        .and_then(Value::as_array_mut)
+    {
+        keys.retain(|k| !k["file_id"].as_str().is_some_and(|id| owed.contains(id)))
+    }
+}
+
+/// Whether a folder is shared with somebody already: a person in its sent list or a live link of it.
+pub(crate) fn shared_with_somebody(sent: &Value, links: &Value, root: &str, key: &[u8; 32]) -> bool {
+    !folder_people(sent, root, key).0.is_empty() || folder_has_link(&Value::Null, links, root)
 }
 
 /// Where an item stands with the shared folder `root`: inside it, waiting on a folder that is still moving there, or

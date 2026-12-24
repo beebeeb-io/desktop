@@ -65,6 +65,7 @@ use crate::state_db::{FileStatus, MarkKind, Namespace, StateDb, normalized_email
 use crate::{auth_transport, hexfmt, owner_keys};
 
 const SENT: &str = "/api/v1/shares/invites/sent";
+const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
 const ME: &str = "/api/v1/auth/me";
 const FLAGS: &str = "/api/v1/feature-flags/evaluate";
 const SHARED_FOLDERS_FLAG: &str = "shared_folders_v1";
@@ -240,6 +241,19 @@ impl<C: CredentialStores> Engine<C> {
                 .with(|db| db.custody_seen_ids())
                 .map_err(state_refusal)?
                 .map_err(|_| InviteRefused::Failed)?;
+            // A folder shared with nobody yet shares everything; one shared already leaves out what was answered
+            // "Not now" (or left out). Any answer that does not prove nobody is there counts as shared.
+            let links = match self.invite_send(&run, get(FOLDER_LINKS)) {
+                Ok(Ok(resp)) if resp.status == 501 => Some(Value::Null),
+                Ok(Ok(resp)) if resp.ok() && resp.body.is_object() => Some(resp.body),
+                _ => None,
+            };
+            let leave_out = match &links {
+                Some(links) if !crate::app::shares_api::shared_with_somebody(&sent, links, item, &*run.key) => {
+                    Some(item)
+                }
+                _ => None,
+            };
             let input = FolderInviteInput {
                 folder_id: item,
                 email,
@@ -251,7 +265,14 @@ impl<C: CredentialStores> Engine<C> {
             let started = FolderShare::invite(input, &master);
             drop(master);
             let (flow, first) = started.map_err(flow_refusal)?;
-            self.drive_folder(&run, &state, revision, flow, first)?
+            let (outcome, approval_sent) = self.drive_folder(&run, &state, revision, flow, first, leave_out)?;
+            if leave_out.is_some() {
+                let forgotten = state.with(|db| db.forget_all_owed_share_keys(item));
+                if !matches!(forgotten, Ok(Ok(()))) {
+                    tracing::warn!("share invite: the noted keys could not be forgotten");
+                }
+            }
+            (outcome, approval_sent)
         } else {
             let master = MasterKey::from_bytes(*run.key);
             let file_key = state
@@ -390,13 +411,14 @@ impl<C: CredentialStores> Engine<C> {
         revision: u64,
         mut flow: FolderShare,
         first: FolderStep,
+        leave_out: Option<&str>,
     ) -> Result<(InviteOutcome, bool), InviteRefused> {
         let mut step = first;
         // The status of the last answer: only a 4xx proves the approval was refused (see `approval_may_have_landed`).
         let mut status = 0;
         loop {
             let FolderSend {
-                request,
+                mut request,
                 mark_custody_seen,
             } = match step {
                 FolderStep::Send(send) => send,
@@ -413,6 +435,15 @@ impl<C: CredentialStores> Engine<C> {
                     .with(|db| remember_custody(db, &folder, revision))
                     .map_err(state_refusal)?
                     .map_err(|_| InviteRefused::Failed)?;
+            }
+            // A folder that is shared already leaves out the items answered "Not now" (or left out), read at this
+            // moment: nothing that was answered that way goes to the new person or to those already there.
+            if let Some(root) = leave_out {
+                let owed = state
+                    .with(|db| db.owed_share_key_ids(root))
+                    .map_err(state_refusal)?
+                    .map_err(|_| InviteRefused::Failed)?;
+                crate::app::shares_api::leave_out_owed(&mut request, &owed);
             }
             let resp = match self.invite_send(run, request) {
                 Ok(Ok(resp)) => resp,
