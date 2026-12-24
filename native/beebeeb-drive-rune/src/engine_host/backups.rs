@@ -831,14 +831,14 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                         }
                     }
                     if let Some(key) = chose {
-                        self.choosing.remove(&key);
+                        pumped.changed |= self.choosing.remove(&key);
                     }
                     let mine = self.seen.0 && whose.is_some() && whose == self.seen.1;
                     if !mine {
                         continue;
                     }
                     self.read_at = Some(Instant::now());
-                    self.took_uploads(uploads);
+                    pumped.changed |= self.took_uploads(uploads);
                     match read {
                         Ok(overview) => {
                             pumped.changed |= self.held.as_ref() != Some(&overview) || self.refused.is_some();
