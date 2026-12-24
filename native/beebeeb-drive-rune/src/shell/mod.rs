@@ -650,6 +650,7 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
         .on_focus(|s: &mut State, focused, _| {
             crate::frames::signin::on_window_focus(s, focused);
             crate::frames::files::pins::on_focus(s, focused);
+            s.frames.shared.waiting.front = focused;
             on_focus_activates(focused, crate::engine_host::finder_setup::on_app_activated);
         })
         .on_ime(on_ime)

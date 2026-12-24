@@ -228,6 +228,7 @@ fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
         Some(Dialog::RemoveAccess {
             share: LISBON.into(),
             person: JONAS.into(),
+            from_people: true,
         })
     );
     // Esc: back to People, with the access kept.
@@ -245,6 +246,7 @@ fn remove_access_asks_first_and_only_its_red_answer_removes() {
         Some(Dialog::RemoveAccess {
             share: LISBON.into(),
             person: JONAS.into(),
+            from_people: false,
         })
     );
     // Enter on the way out: back to Jonas, who keeps his access.
@@ -1134,112 +1136,141 @@ fn every_question_scene_draws_its_dialog_and_its_controls_are_named() {
     }
     // DW-0520: one file; the Share button is keyed, Not now beside it.
     let rt = runtime(super::only_yours::dw_0520);
-    assert_eq!(role_and_name(&rt, "only-0"), named("checkbox", "Day 3 plan.pdf, checked"));
+    assert_eq!(role_and_name(&rt, "only-f3"), named("checkbox", "Day 3 plan.pdf, checked"));
     assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share file"));
     assert_eq!(role_and_name(&rt, "btn-not-now"), named("button", "Not now"));
     assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Share this file?"));
     assert_eq!(text(&rt, "only-person-0-name").as_deref(), Some("Jonas Meier"));
     assert_eq!(text(&rt, "only-person-0-may").as_deref(), Some("Can edit"));
     assert_eq!(text(&rt, "only-who").as_deref(), Some("Who gets access"));
-    // DW-0521: the All row is there and three of five are chosen; ticking a row moves the total.
-    let mut rt = runtime(super::only_yours::dw_0521);
+    // DW-0521b: the All row is there and three of five are chosen; ticking a row moves the total.
+    let mut rt = runtime(super::only_yours::dw_0521b);
     assert_eq!(role_and_name(&rt, "only-all"), named("checkbox", "All 5 files, not checked"));
-    assert_eq!(role_and_name(&rt, "only-3"), named("checkbox", "Tickets.pdf, not checked"));
-    click(&mut rt, "only-3");
-    assert_eq!(role_and_name(&rt, "only-3"), named("checkbox", "Tickets.pdf, checked"));
+    assert_eq!(role_and_name(&rt, "only-f4"), named("checkbox", "Tickets.pdf, not checked"));
+    click(&mut rt, "only-f4");
+    assert_eq!(role_and_name(&rt, "only-f4"), named("checkbox", "Tickets.pdf, checked"));
     assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share 4 files"));
     // DW-0535: a file still uploading cannot be ticked and says why on its row.
     let rt = runtime(super::only_yours::dw_0535);
     assert_eq!(
-        role_and_name(&rt, "only-2"),
+        role_and_name(&rt, "only-f3"),
         named("checkbox", "Boarding pass.pdf, can't be shared")
     );
-    assert_eq!(
-        text(&rt, "only-2-sub").as_deref(),
-        Some(super::only_yours::UPLOADING)
-    );
-    assert!(!info(&rt, "only-2").focusable);
+    assert_eq!(text(&rt, "only-f3-sub").as_deref(), Some(super::only_yours::UPLOADING));
+    assert!(!info(&rt, "only-f3").focusable);
+}
+
+/// What the question asked the sample source for since the last call.
+fn asked() -> Vec<(&'static str, String, Vec<String>)> {
+    crate::frames::shared::source::ONLY_YOURS_ASKED.with_borrow_mut(std::mem::take)
+}
+
+fn ids(of: &[&str]) -> Vec<String> {
+    of.iter().map(|id| id.to_string()).collect()
 }
 
 #[test]
 fn the_question_takes_enter_and_escape_as_not_now_and_share_sends_the_choice() {
-    // One folder: Enter is Not now: the engine is told and the dialog closes.
+    asked();
+    // One folder: Enter is Not now, for the files that show, and the dialog closes.
     let mut rt = runtime(super::only_yours::dw_0520);
     assert_eq!(only_root(&rt), LISBON);
     press(&mut rt, Key::Enter);
     assert_eq!(dialog(&rt), None);
-    assert_eq!(
-        rt.state.frames.intents,
-        vec![Intent::Do("only-yours-not-now", LISBON.into())]
-    );
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f3"]))]);
     // Escape does the same.
     let mut rt = runtime(super::only_yours::dw_0520);
-    rt.state.frames.intents.clear();
     press(&mut rt, Key::Escape);
     assert_eq!(dialog(&rt), None);
-    assert_eq!(
-        rt.state.frames.intents,
-        vec![Intent::Do("only-yours-not-now", LISBON.into())]
-    );
-    // Two folders (DW-0534): Not now moves to the second; only the last tells the engine and closes.
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f3"]))]);
+    // A file that still uploads was no choice.
+    let mut rt = runtime(super::only_yours::dw_0535);
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2", "f4"]))]);
+    // Two folders (DW-0534): every folder is written down, one after the other.
     let mut rt = runtime(super::only_yours::dw_0534);
     press(&mut rt, Key::Escape);
     assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
-    assert!(rt.state.frames.intents.is_empty());
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2", "f3", "f4", "f5"]))]);
     assert_eq!(only_root(&rt), "p-porto");
-    assert_eq!(
-        text(&rt, "dlg-title").as_deref(),
-        Some("Share this file?")
-    );
+    assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Share this file?"));
     press(&mut rt, Key::Enter);
     assert_eq!(dialog(&rt), None);
-    assert_eq!(
-        rt.state.frames.intents,
-        vec![Intent::Do("only-yours-not-now", "p-porto".into())]
-    );
-    // Share: the sending screen first, and one intent to share.
+    assert_eq!(asked(), [("not now", "p-porto".to_string(), ids(&["g1"]))]);
+    // Share: exactly the choice, once.
     let mut rt = runtime(super::only_yours::dw_0520);
     click(&mut rt, "only-share");
     assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
-    assert!(
-        rt.state.frames.shared.fields.only_yours.busy
-            && matches!(rt.state.frames.shared.fields.only_yours.screen, super::only_yours::Screen::Busy)
-    );
-    assert_eq!(
-        rt.state.frames.intents,
-        vec![Intent::Do("share-these", LISBON.into())]
-    );
+    assert!(rt.state.frames.shared.fields.only_yours.busy);
+    assert_eq!(asked(), [("share", LISBON.to_string(), ids(&["f3"]))]);
     // While it is out, Enter is swallowed: no Not now goes out behind it.
     press(&mut rt, Key::Enter);
-    assert_eq!(
-        rt.state.frames.intents,
-        vec![Intent::Do("share-these", LISBON.into())]
-    );
-    // The answer says what was shared; Close ends it.
-    rt.state.frames.shared.only_yours_answered(
+    assert!(asked().is_empty());
+    // The answer says what was shared, and the question closes.
+    let line = rt.state.frames.shared.only_yours_answered(
         LISBON,
         Ok(beebeeb_engine::app::shares_api::Shared {
-            shared: vec!["f3".into()],
+            shared: ids(&["f3"]),
             not_shared: vec![],
+            unknown: vec![],
             incomplete: false,
+            dropped: false,
         }),
+        1,
     );
-    settle(&mut rt);
-    assert_eq!(text(&rt, "only-done-line").as_deref(), Some("1 file shared with Jonas Meier and Mia de Vries"));
-    click(&mut rt, "btn-close");
+    assert_eq!(line.as_deref(), Some("1 file shared with Jonas Meier and Mia de Vries"));
     assert_eq!(dialog(&rt), None);
 }
 
 #[test]
+fn a_folder_that_is_left_out_takes_what_is_in_it_along() {
+    asked();
+    let mut rt = runtime(super::only_yours::dw_0522);
+    click(&mut rt, "only-d2");
+    click(&mut rt, "only-share");
+    assert_eq!(asked(), [("share", LISBON.to_string(), ids(&["f4", "d1", "f1"]))]);
+}
+
+#[test]
+fn a_share_that_went_in_part_or_without_an_answer_is_never_told_as_shared() {
+    use beebeeb_engine::app::shares_api::Shared;
+    let answer = |shared: &[&str], not_shared: &[&str], unknown: &[&str]| Shared {
+        shared: ids(shared),
+        not_shared: ids(not_shared),
+        unknown: ids(unknown),
+        incomplete: true,
+        dropped: false,
+    };
+    let mut rt = runtime(super::only_yours::dw_0521);
+    click(&mut rt, "only-share");
+    let ui = &mut rt.state.frames.shared;
+    assert_eq!(ui.only_yours_answered(LISBON, Ok(answer(&["f1", "f2", "f3"], &["f4", "f5"], &[])), 1), None);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "only-banner").as_deref(), Some("3 of 5 files shared"));
+    assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share 2 files"));
+    assert!(rt.find("only-f1").is_none());
+
+    let mut rt = runtime(super::only_yours::dw_0520);
+    click(&mut rt, "only-share");
+    let ui = &mut rt.state.frames.shared;
+    assert_eq!(ui.only_yours_answered(LISBON, Ok(answer(&[], &[], &["f3"])), 1), None);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "dlg-title").as_deref(), Some(super::only_yours::UNANSWERED_TITLE));
+    // Enter closes it, and is no Not now.
+    asked();
+    press(&mut rt, Key::Enter);
+    assert_eq!(dialog(&rt), None);
+    assert!(asked().is_empty());
+}
+
+#[test]
 fn nothing_chosen_sends_nothing_and_a_refusal_says_why_on_the_question() {
+    asked();
     let mut rt = runtime(super::only_yours::dw_0535b);
-    assert_eq!(
-        role_and_name(&rt, "only-share"),
-        named("button", "Share")
-    );
+    assert_eq!(role_and_name(&rt, "only-share"), named("button", "Share"));
     click(&mut rt, "only-share");
     assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
-    assert!(rt.state.frames.intents.is_empty(), "nothing to share");
+    assert!(asked().is_empty(), "nothing to share");
     assert!(!rt.state.frames.shared.fields.only_yours.busy);
 
     // An answer that could not share: the question stays and its banner says why.
@@ -1248,44 +1279,27 @@ fn nothing_chosen_sends_nothing_and_a_refusal_says_why_on_the_question() {
     rt.state.frames.shared.only_yours_answered(
         LISBON,
         Err(beebeeb_engine::app::shares_api::ShareRefused::Offline),
+        1,
     );
     settle(&mut rt);
     assert!(matches!(dialog(&rt), Some(Dialog::OnlyYours)));
-    assert_eq!(
-        text(&rt, "only-banner").as_deref(),
-        Some(super::only_yours::FAIL_OFFLINE)
-    );
+    assert_eq!(text(&rt, "only-banner").as_deref(), Some(super::only_yours::FAIL_OFFLINE));
+    assert_eq!(role_and_name(&rt, "only-share"), named("button", "Try again"));
     assert!(!rt.state.frames.shared.fields.only_yours.busy);
 }
 
 #[test]
 fn people_shows_the_files_only_you_can_open_and_its_button_opens_the_question() {
-    let rt = runtime(super::only_yours::dw_0525);
-    // The heading is the board's "Who gets access"; the email stands as the second line.
-    assert_eq!(text(&rt, "dlg-title").as_deref(), Some("Who gets access"));
-    assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
-    assert_eq!(text(&rt, "only-file-2-title").as_deref(), Some("Day 3 plan.pdf"));
-    let mut found = false;
-    for e in rt.elements() {
-        if e.role == "button" && e.label.as_deref() == Some("Share these 3 files\u{2026}") {
-            found = true;
-        }
-    }
-    assert!(found, "the button under the list says how many files");
-    // Its press opens the question before sharing with those files.
     let mut rt = runtime(super::only_yours::dw_0525);
-    let key = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.role == "button" && e.label.as_deref() == Some("Share these 3 files\u{2026}"))
-        .and_then(|e| e.key)
-        .expect("a key on the button");
-    click(&mut rt, &key);
+    assert_eq!(text(&rt, "dlg-title").as_deref(), Some("People"));
+    assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
+    assert_eq!(text(&rt, "only-file-f3-title").as_deref(), Some("Day 3 plan.pdf"));
+    assert_eq!(role_and_name(&rt, "only-open"), named("button", "Share these 3 files\u{2026}"));
+    // Its press opens the question with those files, by their own ids.
+    click(&mut rt, "only-open");
     assert_eq!(dialog(&rt), Some(Dialog::OnlyYours));
     assert!(rt.find("dialog-only-yours").is_some());
-    assert_eq!(
-        rt.state.frames.shared.fields.only_yours.current().unwrap().shown.items.len(),
-        3
-    );
+    let shown = &rt.state.frames.shared.fields.only_yours.current().unwrap().shown;
+    assert_eq!(shown.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["f1", "f2", "f3"]);
     assert_eq!(only_root(&rt), LISBON);
 }

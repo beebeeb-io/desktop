@@ -73,6 +73,8 @@ pub struct SharedUi {
     seen: Option<(crate::shell::app::GateState, Option<String>)>,
     /// Whether the Shared section was open at the last poll.
     was_open: bool,
+    /// The question about files only the person can open yet, beside its dialog (`dialogs::only_yours_flow`).
+    pub(crate) waiting: dialogs::only_yours_flow::Waiting,
     /// A sync check finished and the lists are to be read again: waits while a menu or a dialog is open.
     pub(crate) reread_due: bool,
     /// The With me list's order and what the toolbar's search filters it by (`actions_sort`).
@@ -96,6 +98,10 @@ pub struct Snap {
 /// them. The source decides whether a list nobody looked at is read now or at its next opening.
 pub fn after_a_check(s: &mut State) {
     s.frames.shared.reread_due = true;
+    // What came into a shared folder, whether the Shared section was looked at or not.
+    if s.shell.app.gate() == crate::shell::app::GateState::Ready {
+        s.frames.shared.source.only_yours_read();
+    }
     reread_if_free(s);
 }
 
@@ -135,7 +141,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             // The section must re-open on the next poll, so a new read starts for the new account.
             ui.was_open = false;
             ui.reread_due = false;
+            if ui.seen.as_ref().is_some_and(|(_, account)| *account != gate.1) {
+                ui.forget_only_yours();
+            }
             changed = true;
+        }
+        if gate.0 == crate::shell::app::GateState::Ready {
+            ui.source.only_yours_read();
         }
         ui.seen = Some(gate);
     }
@@ -178,6 +190,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             ui.menu = None;
         }
     }
+    changed |= dialogs::only_yours_flow::poll(s, tx);
     changed | pumped.changed
 }
 
@@ -293,6 +306,7 @@ impl Default for SharedUi {
             notice: None,
             seen: None,
             was_open: false,
+            waiting: Default::default(),
             reread_due: false,
             sort: actions_sort::SectionSort::default(),
             snap: Mutex::new(None),

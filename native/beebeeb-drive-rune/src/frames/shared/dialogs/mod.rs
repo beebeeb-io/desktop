@@ -25,6 +25,8 @@ mod item_view;
 mod kit;
 #[path = "../only_yours.rs"]
 pub mod only_yours;
+pub(crate) mod only_yours_flow;
+mod only_yours_view;
 mod link_change;
 pub mod request_menus;
 #[cfg(test)]
@@ -33,6 +35,7 @@ mod safety_tests;
 mod tests;
 mod view;
 
+pub(crate) use only_yours_view::over as only_yours_over;
 pub use view::layers;
 
 use super::Tab;
@@ -71,8 +74,8 @@ pub enum Dialog {
     People { share: String, key_changed: Option<String> },
     /// One person's access and identity (DW-0512).
     Person { share: String, person: String },
-    /// "Remove <name>'s access?" (DW-0512b).
-    RemoveAccess { share: String, person: String },
+    /// "Remove <name>'s access?" (DW-0512b). `from_people`: opened from the list in People, and Cancel goes back there.
+    RemoveAccess { share: String, person: String, from_people: bool },
     /// The safety number to compare (DW-0513).
     SafetyNumber {
         share: String,
@@ -306,12 +309,10 @@ impl super::SharedUi {
             None => false,
             // Its row may be gone (Trash's poll closes it then): nothing here knows Trash's list.
             Some(Dialog::NewRequest | Dialog::EmptyTrash | Dialog::DeleteForever(_)) => true,
-            // Files only you can open yet: drawn while there is a question (or its Send, or its answer).
+            // Files only you can open yet: drawn while there is a question.
             Some(Dialog::OnlyYours) => {
                 let held = &self.fields.only_yours;
-                !held.asks.is_empty()
-                    || held.busy
-                    || matches!(held.screen, only_yours::Screen::Unanswered | only_yours::Screen::Done(_))
+                held.current().is_some()
             }
             // Its row is in another section's list: `frames::item::poll` closes it when the row goes, and
             // `section_keys` when it is not drawn.
@@ -329,7 +330,7 @@ impl super::SharedUi {
             Some(Dialog::Invite { share, .. }) => self.share(share).is_some() || self.fields.unlisted.is_some(),
             Some(
                 Dialog::Person { share, person }
-                | Dialog::RemoveAccess { share, person }
+                | Dialog::RemoveAccess { share, person, .. }
                 | Dialog::SafetyNumber { share, person, .. }
                 | Dialog::Stopped { share, person, .. },
             ) => person_of(share, person),
@@ -349,12 +350,6 @@ impl super::SharedUi {
 
     /// Escape: back the way the dialog came, as its Cancel does; out of the first dialog.
     pub fn escape_dialog(&mut self) {
-        if matches!(self.dialog, Some(Dialog::OnlyYours)) {
-            if only_yours_step(&mut self.dialog, &mut self.fields.only_yours) {
-                self.close_dialog();
-            }
-            return;
-        }
         let back = match self.dialog.take() {
             Some(Dialog::People {
                 share,
@@ -363,7 +358,15 @@ impl super::SharedUi {
                 share,
                 key_changed: None,
             }),
-            Some(Dialog::RemoveAccess { share, person })
+            Some(Dialog::RemoveAccess {
+                share,
+                from_people: true,
+                ..
+            }) => Some(Dialog::People {
+                share,
+                key_changed: None,
+            }),
+            Some(Dialog::RemoveAccess { share, person, .. })
             | Some(Dialog::SafetyNumber { share, person, .. })
             | Some(Dialog::Stopped { share, person, .. }) => Some(Dialog::Person { share, person }),
             // Back to People, when the share has a list of people to go back to.
@@ -517,6 +520,8 @@ pub(crate) fn dismiss(s: &mut State, tx: &mut Tx) {
         Some(Dialog::Details { .. } | Dialog::Preview { .. })
     ) {
         item_view::close(s, tx);
+    } else if matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) {
+        only_yours_flow::enter(s, tx);
     } else {
         s.frames.shared.escape_dialog();
     }
@@ -532,85 +537,6 @@ pub(crate) fn ask(s: &mut State, intent: Intent) {
     s.frames.intents.push(intent);
 }
 
-/// "Not now" on the question before sharing: the next folder, or the engine told this folder is
-/// not shared now, and the dialog closes. While its Send is out the keys do nothing.
-pub(crate) fn only_yours_not_now(s: &mut State) {
-    let last = {
-        let ui = &mut s.frames.shared;
-        ui.fields.access_menu = None;
-        if !matches!(ui.dialog, Some(Dialog::OnlyYours)) {
-            return;
-        }
-        let held = &mut ui.fields.only_yours;
-        if held.busy {
-            return;
-        }
-        let root = held
-            .current()
-            .map(|a| a.shown.root_id.clone())
-            .unwrap_or_default();
-        if held.not_now() {
-            Some(root)
-        } else {
-            None
-        }
-    };
-    if let Some(root) = last {
-        if !root.is_empty() {
-            ask(s, Intent::Do("only-yours-not-now", root));
-        }
-        s.frames.shared.close_dialog();
-    }
-}
-
-/// Escape on the question: the same as Not now for the dialog alone; `true`: the last one.
-fn only_yours_step(dialog: &mut Option<Dialog>, held: &mut only_yours::Held) -> bool {
-    if held.busy {
-        return false;
-    }
-    if held.not_now() {
-        *dialog = None;
-        true
-    } else {
-        false
-    }
-}
-
-impl super::SharedUi {
-    /// The engine's answer to a Send on the question before sharing: the line it shows or the
-    /// banner with its words. The dialog stays open for a failure (with Try again) and closes
-    /// on the next poll once a Send succeeded (its `Done` line is the shell's to show).
-    pub fn only_yours_answered(
-        &mut self,
-        _root: &str,
-        result: Result<beebeeb_engine::app::shares_api::Shared, beebeeb_engine::app::shares_api::ShareRefused>,
-    ) {
-        use beebeeb_engine::app::shares_api::ShareRefused;
-        let held = &mut self.fields.only_yours;
-        held.busy = false;
-        held.progress = None;
-        let Some(a) = held.current_mut() else {
-            return;
-        };
-        match result {
-            Ok(shared) => {
-                let people = a.shown.people.clone();
-                let by_link = a.shown.by_link;
-                let n = shared.shared.len();
-                held.screen = only_yours::Screen::Done(only_yours::shared_line(n, &people, by_link));
-            }
-            Err(why) => {
-                held.banner = Some(match why {
-                    ShareRefused::Offline => only_yours::Banner::Offline,
-                    ShareRefused::Changed | ShareRefused::Refused => only_yours::Banner::FilesChanged,
-                    ShareRefused::NotSignedIn | ShareRefused::SessionEnded => only_yours::Banner::Failed,
-                });
-                held.screen = only_yours::Screen::Ask;
-            }
-        }
-    }
-}
-
 /// The dialog's keys, heard on its layer while focus is inside it (a text field's are the
 /// field's own). Tab, Esc, Enter and Space are Rune's (move focus, dismiss, press). Left and
 /// Right move a switch. Every other key stops here: the
@@ -619,11 +545,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = frames::plain(ev);
     match &ev.key {
         Key::Tab | Key::Escape => return false,
-        // Enter is "Not now" on the question before sharing; on its Share button it presses it.
+        // Enter is "Not now" on the question before sharing, whatever has the keyboard: Share goes by a click or Space.
         Key::Enter if plain && matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) => {
-            if tx.focused() != Some(view::ONLY_SHARE_KEY) {
-                only_yours_not_now(s);
-            }
+            only_yours_flow::enter(s, tx);
             return true;
         }
         Key::Enter if plain => return false,
@@ -648,7 +572,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn sync(s: &mut State) {
     let routed = section_shown(s);
     let ui = &mut s.frames.shared;
-    if ui.dialog.as_ref().is_some_and(|d| Some(d.section()) != routed) {
+    // The question before sharing stands over every section.
+    if ui.dialog.as_ref().is_some_and(|d| *d != Dialog::OnlyYours && Some(d.section()) != routed) {
         ui.close_dialog();
     }
 }
@@ -696,9 +621,7 @@ pub fn on_section_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Tab => false,
         // Enter that pressed nothing on the question before sharing is "Not now".
         Key::Enter if frames::plain(ev) && matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) => {
-            if tx.focused() != Some(view::ONLY_SHARE_KEY) {
-                only_yours_not_now(s);
-            }
+            only_yours_flow::enter(s, tx);
             true
         }
         // Space opened an item's Preview from the row; Space closes it again, wherever focus is.

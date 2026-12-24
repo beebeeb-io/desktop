@@ -1386,6 +1386,13 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // The question before sharing stands over every section: no key reaches what is behind it.
+    if s.frames.shared.dialog == Some(crate::frames::shared::dialogs::Dialog::OnlyYours)
+        && s.shell.app.dialog().is_none()
+        && s.viewer.leave.is_none()
+    {
+        return crate::frames::shared::dialogs::on_section_key(s, ev, tx);
+    }
     let plain_alt = ev.mods.alt && !ev.mods.cmd && !ev.mods.shift;
     let plain_cmd = !ev.mods.alt && !ev.mods.shift;
     // "/" is a shifted key on many layouts (Shift+7 on German): Shift is part of typing it.

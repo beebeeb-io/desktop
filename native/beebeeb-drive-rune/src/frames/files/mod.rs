@@ -191,6 +191,9 @@ pub enum Toast {
     /// "Unsaved changes to 2 files were kept on this PC.": the office editor's notice after unlock, for that many
     /// files (`frames::office::edit::recovery`).
     KeptEdits(u16),
+    /// What the question before sharing ended in ("5 files shared with ...", "Not shared. ..."): its line is
+    /// `SharedUi::waiting`.
+    OnlyYours,
 }
 
 impl Toast {
@@ -199,6 +202,7 @@ impl Toast {
         std::time::Duration::from_secs(match self {
             Toast::Trashed => 6,
             Toast::Failed(..) | Toast::ReadOneAtATime | Toast::UploadCancelled | Toast::KeptEdits(_) => 8,
+            Toast::OnlyYours => 6,
             _ => 3,
         })
     }

@@ -218,6 +218,8 @@ fn toast_of(kind: Toast, again: bool, can_undo: bool, t: &Theme) -> El {
         Toast::Keeping => plain(concat!("Keeping on ", beebeeb_engine::device_word!()), Lead::None),
         Toast::UploadCancelled => plain("Upload cancelled. The copy is in the Recycle Bin.", Lead::None),
         Toast::LinkCopied => plain("Link copied", Lead::Check),
+        // Never asked for here: its line is drawn over every section.
+        Toast::OnlyYours => el(),
         Toast::ReadOneAtATime => plain(Toast::READ_ONE_AT_A_TIME, Lead::Warn),
         Toast::Downloading(size) => plain(&crate::frames::open_file::downloading_words(size), Lead::None),
         Toast::KeptEdits(count) => plain(
@@ -478,7 +480,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .focusable(true)
                 .on_press(|s: &mut State| s.status_pressed())
         });
-    if let Some(kind) = s.live_toast() {
+    // The line of the question before sharing stands over every section (`shared::dialogs::only_yours_over`).
+    if let Some(kind) = s.live_toast().filter(|kind| *kind != Toast::OnlyYours) {
         let again = matches!(kind, Toast::Failed(action, why) if s.offers_try_again(action, why));
         main = main.child(toast::layer(toast_of(kind, again, !s.actions.trash.for_good, &t)));
     }
