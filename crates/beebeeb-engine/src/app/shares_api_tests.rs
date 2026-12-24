@@ -156,7 +156,7 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
     assert_eq!(overview.session, engine.session_turn());
     assert_eq!(overview.owner_email.as_deref(), Some(fake.account.email.as_str()));
 
-    // Incoming: the invitation waits, the approved one is shared with the account, the claimed one (accepted, no sealed key yet) is shown as still opening. A
+    // Incoming: the invitation waits, the approved one is shared with the account, the claimed one (accepted, no sealed key yet) says so. A
     // name that is not an envelope, or does not open, is the fixed words.
     let incoming: Vec<_> = overview
         .incoming
@@ -166,9 +166,9 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
     assert_eq!(
         incoming,
         [
-            (INV_IN, OPENING_SHARED_FOLDER, true, true),
+            (INV_IN, SHARED_FOLDER, true, true),
             (INV_MINE, ENCRYPTED_ITEM, false, false),
-            (INV_CLAIMED, OPENING_SHARED_FOLDER, false, true)
+            (INV_CLAIMED, FOLDER_NOT_APPROVED, false, true)
         ]
     );
     assert_eq!(overview.incoming[0].from_email, "sender@example.eu");
@@ -209,7 +209,8 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
         .collect();
     assert_eq!(
         links,
-        [(TRIP, "Invented trip", true, true), (THEIRS, "Linked only.txt", false, false)]
+        // The item's second link never ends and asks for no password: neither does the row say so.
+        [(TRIP, "Invented trip", false, false), (THEIRS, "Linked only.txt", false, false)]
     );
 
     assert_eq!(overview.requests.len(), 2);
@@ -401,7 +402,7 @@ fn ending_a_share_is_the_requests_core_builds_one_per_item_and_an_unlisted_one_i
     let ids: Vec<_> = overview
         .links
         .iter()
-        .map(|l| (l.share_id.as_str(), l.share_ids.len()))
+        .map(|l| (l.share_id.as_str(), l.links.len()))
         .collect();
     assert_eq!(ids, [(INV_OVER, 2), (INV_A, 1)]);
 }
@@ -475,12 +476,15 @@ fn a_request_expiry_and_leaving_are_sent_as_the_server_takes_them() {
 }
 
 #[test]
-fn leaving_an_invite_that_is_already_gone_is_done_and_a_closed_request_keeps_its_expiry() {
+fn leaving_an_invite_beebeeb_does_not_know_is_not_done_and_a_closed_request_keeps_its_expiry() {
     let fake = fake("leave-gone", false);
     let engine = engine(&fake, true);
     let session = engine.session_turn();
     fake.status.store(404, Ordering::SeqCst);
-    assert_eq!(engine.share_change(session, &ShareChange::Leave { invite_id: INV_MINE.into() }), Ok(()));
+    assert_eq!(
+        engine.share_change(session, &ShareChange::Leave { invite_id: INV_MINE.into() }),
+        Err(ShareChangeError::NotFound)
+    );
     assert_eq!(
         engine.share_change(session, &ShareChange::RequestExpiry { request_id: INV_A.into(), expires_in_secs: Some(5) }),
         Err(ShareChangeError::NotFound)

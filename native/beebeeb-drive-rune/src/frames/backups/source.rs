@@ -121,6 +121,25 @@ pub struct Device {
     pub deletable: bool,
 }
 
+/// A folder that was moved on this computer (OneDrive does that), and which one is backed up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedFolder {
+    pub id: String,
+    /// "Documents".
+    pub name: String,
+    /// OneDrive moved it; else the person or a policy did.
+    pub by_onedrive: bool,
+    /// Where it is now, with its files.
+    pub now: String,
+    /// Where Windows keeps it by default.
+    pub default: String,
+    /// The answer: `true` the one where it is now, `false` the one in its default place. `None`: not given yet, and it is
+    /// not backed up until then.
+    pub answer: Option<bool>,
+    /// An answer is on its way: it is not asked again.
+    pub asked: bool,
+}
+
 /// An item Beebeeb stopped trying, or one it never backs up (DW-0741). Never a raw error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotBackedUp {
@@ -141,6 +160,8 @@ pub enum FileKind {
     Document,
     Sheet,
     Image,
+    /// A whole folder that could not be backed up.
+    Folder,
 }
 
 /// One part of the section a source may or may not answer for (an engine-backed source binds part of it).
@@ -231,6 +252,10 @@ pub trait BackupsSource {
     fn devices_note(&self) -> Option<&'static str> {
         None
     }
+    /// Beebeeb cannot be reached, so nothing is backed up until the connection is back.
+    fn offline(&self) -> bool {
+        false
+    }
     /// The "Other devices" list could not be read: the section draws the failed state with Try again
     /// ([`BackupsSource::read_again`]) in the list's place, or Try again under an older list.
     fn devices_failed(&self) -> bool {
@@ -245,6 +270,26 @@ pub trait BackupsSource {
     fn folders(&self) -> Vec<Folder>;
     fn devices(&self) -> Vec<Device>;
     fn not_backed_up(&self) -> Vec<NotBackedUp>;
+    /// How many could not be backed up in all, exclusions apart (a source may name only the first of them).
+    fn not_backed_up_count(&self) -> u64 {
+        self.not_backed_up().iter().filter(|f| !f.excluded).count() as u64
+    }
+    /// Beside what [`BackupsSource::not_backed_up`] lists, everything is backed up.
+    fn all_else_backed_up(&self) -> bool {
+        true
+    }
+    /// The line under "Couldn't back up" (DW-0741's by default).
+    fn not_backed_up_words(&self) -> &'static str {
+        "Beebeeb stopped trying these after several tries. Everything else is backed up."
+    }
+    /// The folders that were moved and are switched on. One with no answer yet is not backed up until then.
+    fn moved_folders(&self) -> Vec<MovedFolder> {
+        Vec::new()
+    }
+    /// The answer: back up the folder where it is now, or the one in its default place.
+    fn choose_moved(&mut self, _id: &str, _where_it_is_now: bool) {}
+    /// The section is drawn: called on every poll while it is open.
+    fn shown(&mut self) {}
     fn mail_backup_on(&self) -> bool;
     /// `true` where the section lists Mail Backup. `false` (the default): no mail engine runs in this build, so
     /// the "Beebeeb services" list is not drawn at all (the page's code stays).

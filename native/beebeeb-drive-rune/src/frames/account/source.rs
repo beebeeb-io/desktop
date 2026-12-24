@@ -81,7 +81,7 @@ impl ProductState {
 /// Drive's own part of the Account page (the board's `accountExtra` slot): the plan, read only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// "Drive plan · 1 TB".
+    /// "Beebeeb plan · 1 TB".
     pub title: String,
     /// "240 GB": a machine's value, in mono.
     pub used: String,
@@ -709,6 +709,11 @@ pub trait AccountSource {
     fn products(&self) -> Vec<(ProductKind, ProductState)>;
     /// Engine: the plan summary (`GET /api/v1/billing/plan`); `None` hides the card.
     fn plan(&self) -> Option<Plan>;
+    /// Engine: the profile's `frozen_at` (`GET /api/v1/auth/me`): Beebeeb refuses this account's uploads, sharing and
+    /// permanent deletes. `false` until an answer said so.
+    fn frozen(&self) -> bool {
+        false
+    }
     /// What the Security page draws. This body knows nothing, so a source that forgets it draws no score, no
     /// mark and no control: a source says here what it really read (the board's fixture knows every part). The
     /// engine's source says what Beebeeb answered to `GET /api/v1/account/security-score` and

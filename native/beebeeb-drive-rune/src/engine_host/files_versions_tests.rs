@@ -292,6 +292,25 @@ fn the_versions_are_read_when_asked_and_listed_current_first() {
     assert_eq!(lists(&world), 1);
 }
 
+/// win/094: the dialog says "Loading" until it is drawn again, and an idle window draws only when it is told: what a
+/// read answers is told once, and so is a restore that was made (it says nothing else).
+#[test]
+fn an_answer_about_versions_arrives_once() {
+    let (_world, mut source) = first_signed_in("arrives");
+    source.changes();
+    source.arrived();
+    read_now(&mut source, &notes());
+    assert!(source.arrived(), "the list landed");
+    source.changes();
+    assert!(!source.arrived(), "told once");
+
+    let ended = watch_next_call(&mut source);
+    assert_eq!(source.restore_version(&notes(), "ver-a"), Ok(()));
+    ended.recv_timeout(WAIT).expect("the call ended");
+    source.changes();
+    assert!(source.arrived(), "another version is the current one");
+}
+
 #[test]
 fn a_list_of_an_earlier_account_is_dropped() {
     let (world, mut source) = first_signed_in("dropped");

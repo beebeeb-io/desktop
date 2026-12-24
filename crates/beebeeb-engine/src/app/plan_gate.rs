@@ -20,6 +20,8 @@ pub(super) struct PlanKnown {
     unreached: Option<SessionGeneration>,
     /// The last answer the server gave for a session: whether it has no active plan.
     answer: Option<(SessionGeneration, bool)>,
+    /// The session whose first ask is still out: `SyncView::plan_pending`.
+    waiting: Option<SessionGeneration>,
 }
 
 impl<C: CredentialStores> Engine<C> {
@@ -27,6 +29,12 @@ impl<C: CredentialStores> Engine<C> {
         let now = self.acct.session_generation();
         let known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
         matches!(known.answer, Some((generation, none)) if generation == now && none)
+    }
+
+    /// Whether the first answer about the plan of the session `now` is still out. Asked inside the view's write, as
+    /// the ask's end takes the view after it let go of this: an end never lands between the two.
+    pub(super) fn plan_waits(&self, now: SessionGeneration) -> bool {
+        self.plan.lock().unwrap_or_else(|p| p.into_inner()).waiting == Some(now)
     }
 
     /// Ask the server for the plan of the unlocked session. `again` false (the end of each transition, so the start
@@ -76,36 +84,41 @@ impl<C: CredentialStores> Engine<C> {
         };
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
         let (plan, acct, view, host) = (self.plan.clone(), self.acct.clone(), self.view.clone(), self.host.clone());
+        plan.lock().unwrap_or_else(|p| p.into_inner()).waiting = Some(session);
         self.runtime.spawn(async move {
             // No answer in time changes nothing: the gate never blocks without one.
             let answered = match tokio::time::timeout(PLAN_TIMEOUT, api.subscription()).await {
                 Ok(answered) => answered.map_err(|error| kind_of(&error)),
                 Err(_) => Err(AccountCallError::Offline),
             };
-            let subscription = match answered {
-                Ok(subscription) => subscription,
-                Err(kind) => {
-                    let mut known = plan.lock().unwrap_or_else(|p| p.into_inner());
-                    // A late failure of an earlier session says nothing about this one's question.
-                    if kind.asks_again() && acct.session_generation() == session {
-                        known.unreached = Some(session);
-                    }
-                    return;
-                }
-            };
-            let none = none_of(&subscription);
             let mut known = plan.lock().unwrap_or_else(|p| p.into_inner());
             // The answer of an earlier session is not this one's.
+            if known.waiting == Some(session) {
+                known.waiting = None;
+            }
             if acct.session_generation() != session {
                 return;
             }
-            known.answer = Some((session, none));
-            known.unreached = None;
+            let none = match answered {
+                Ok(subscription) => Some(none_of(&subscription)),
+                Err(kind) => {
+                    // A late failure of an earlier session says nothing about this one's question.
+                    if kind.asks_again() {
+                        known.unreached = Some(session);
+                    }
+                    None
+                }
+            };
+            if let Some(none) = none {
+                known.answer = Some((session, none));
+                known.unreached = None;
+            }
             drop(known);
             // The gate was Ready when the transition published; a no-plan answer blocks Files now.
             let mut changed = false;
             view.write(|v| {
-                if none && v.gate == GateState::Ready {
+                changed = std::mem::take(&mut v.plan_pending);
+                if none == Some(true) && v.gate == GateState::Ready {
                     v.gate = GateState::NoPlan;
                     changed = true;
                 }

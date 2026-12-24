@@ -36,6 +36,11 @@ pub trait ThumbSource: Send + 'static {
     }
     /// The tile of this item scrolled far out of view: what is held of it may go, so the tiles in view can be fetched.
     fn release(&self, _id: &str) {}
+    /// A check changed something: the pictures that were not there are asked for again at the next draw. `true`: there
+    /// were some, so a draw is owed.
+    fn ask_again(&self) -> bool {
+        false
+    }
 }
 
 /// Nothing is connected that hands over thumbnails: every picture stays a plain tile.

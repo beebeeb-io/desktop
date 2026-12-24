@@ -24,6 +24,7 @@ mod window_tests;
 use rune::Tx;
 
 use crate::State;
+use crate::shell::update_notice::UpdateNotice;
 use crate::ui::banner::Run;
 use crate::ui::gate::Scene;
 pub use grid::grid_body;
@@ -48,10 +49,13 @@ pub enum BannerKind {
     Offline,
     /// New files in a folder the person shares are not shared yet (DW-0533): "the lowest of the board's lines".
     NotShared,
+    /// M11: a newer version is on offer (`shell::update_notice`). No frame draws this line in the window: DW-0781's
+    /// words in the one banner, last, since nothing is wrong with the files.
+    Update,
 }
 
 impl BannerKind {
-    pub const ORDER: [BannerKind; 9] = [
+    pub const ORDER: [BannerKind; 10] = [
         BannerKind::SignedOut,
         BannerKind::ListFailed,
         BannerKind::StorageFull,
@@ -61,6 +65,7 @@ impl BannerKind {
         BannerKind::StorageAlmostFull,
         BannerKind::Offline,
         BannerKind::NotShared,
+        BannerKind::Update,
     ];
 
     /// The frame its button opens ("Opens where it is solved").
@@ -72,7 +77,11 @@ impl BannerKind {
             BannerKind::BackupProblem => Some("DW-0741"),
             // System Settings is not a frame of this app: its button asks the shell for it (`banner_action`).
             // The question about files not shared yet opens over the view that shows.
-            BannerKind::Offline | BannerKind::ListFailed | BannerKind::FinderOff | BannerKind::NotShared => None,
+            BannerKind::Offline
+            | BannerKind::ListFailed
+            | BannerKind::FinderOff
+            | BannerKind::NotShared
+            | BannerKind::Update => None,
         }
     }
 
@@ -86,6 +95,8 @@ impl BannerKind {
             BannerKind::FinderOff => Some(finder_off::BUTTON),
             BannerKind::NotShared => Some("Review\u{2026}"),
             BannerKind::Offline => None,
+            // Its word depends on where the update stands (`UpdateNotice::button`).
+            BannerKind::Update => None,
         }
     }
 
@@ -94,7 +105,7 @@ impl BannerKind {
     pub fn dismissible(self) -> bool {
         matches!(
             self,
-            BannerKind::SyncProblem | BannerKind::BackupProblem | BannerKind::StorageAlmostFull
+            BannerKind::SyncProblem | BannerKind::BackupProblem | BannerKind::StorageAlmostFull | BannerKind::Update
         )
     }
 }
@@ -105,6 +116,11 @@ fn items(n: u32) -> String {
     } else {
         format!("{n} items")
     }
+}
+
+/// What the backup banner is about: items that failed, and moved folders that wait for an answer.
+fn backup_trouble(status: &GlobalStatus) -> u32 {
+    status.backup_problems.saturating_add(status.backup_unanswered)
 }
 
 /// The sentence of a banner, in the board's words.
@@ -130,6 +146,11 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
             "{} can't sync. Everything else is up to date.",
             items(status.sync_problems)
         ))],
+        BannerKind::BackupProblem if status.backup_problems == 0 => vec![words(if status.backup_unanswered == 1 {
+            "A folder you back up has moved and isn't backed up until you choose which one."
+        } else {
+            "Some folders you back up have moved and aren't backed up until you choose which ones."
+        })],
         BannerKind::BackupProblem => vec![Run::Words(format!(
             "{} couldn't back up. Everything else is backed up.",
             items(status.backup_problems)
@@ -149,6 +170,9 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
                 words(" used."),
             ]
         }
+        BannerKind::Update => vec![Run::Words(
+            status.update.as_ref().map(|update| update.sentence()).unwrap_or_default(),
+        )],
         BannerKind::Offline => match &status.offline {
             Some(listed) => vec![
                 Run::Words(format!("You're offline. This list is from {} at ", listed.day)),
@@ -184,6 +208,13 @@ struct Dismissed {
 /// What the global elements keep.
 pub struct Ui {
     pub source: Box<dyn GlobalSource>,
+    /// The update on offer, as the window's poll last read it (`shell::update_notice::follow`): the banner's, and
+    /// the sign-in window's.
+    pub update: Option<UpdateNotice>,
+    /// The version whose line was dismissed: it stays dismissed until another is offered.
+    update_dismissed: Option<String>,
+    /// What a press that did not go through said when its line was dismissed: other words, or a new press, show again.
+    failure_dismissed: Option<String>,
     dismissed: std::cell::Cell<Dismissed>,
     /// The file a preview could not open without a connection (DW-0121): its id and its name.
     pub blocked_preview: Option<(String, String)>,
@@ -209,6 +240,9 @@ impl Ui {
     pub fn new(source: Box<dyn GlobalSource>) -> Self {
         Ui {
             source,
+            update: None,
+            update_dismissed: None,
+            failure_dismissed: None,
             dismissed: std::cell::Cell::new(Dismissed::default()),
             blocked_preview: None,
             intents: Vec::new(),
@@ -226,11 +260,13 @@ impl Ui {
             BannerKind::ListFailed => status.list_failed,
             BannerKind::StorageFull => level == StorageLevel::Full,
             BannerKind::SyncProblem => status.sync_problems > 0,
-            BannerKind::BackupProblem => status.backup_problems > 0,
+            BannerKind::BackupProblem => backup_trouble(status) > 0,
             BannerKind::FinderOff => status.finder_off,
             BannerKind::StorageAlmostFull => matches!(level, StorageLevel::AlmostFull(_)),
             BannerKind::Offline => status.offline.is_some(),
             BannerKind::NotShared => status.not_shared.is_some(),
+            // Never in the place of the first load's strip.
+            BannerKind::Update => status.update.is_some() && status.loading.is_none(),
         }
     }
 
@@ -238,11 +274,15 @@ impl Ui {
         let dismissed = self.dismissed.get();
         match kind {
             BannerKind::SyncProblem => status.sync_problems <= dismissed.sync_at,
-            BannerKind::BackupProblem => status.backup_problems <= dismissed.backup_at,
+            BannerKind::BackupProblem => backup_trouble(status) <= dismissed.backup_at,
             BannerKind::StorageAlmostFull => match status.storage.map(source::Storage::level) {
                 Some(StorageLevel::AlmostFull(step)) => step <= dismissed.storage_at,
                 _ => false,
             },
+            BannerKind::Update => status.update.as_ref().is_some_and(|update| {
+                self.update_dismissed.as_deref() == Some(update.version.as_str())
+                    && (update.quiet() || (self.failure_dismissed.is_some() && self.failure_dismissed == update.says))
+            }),
             _ => false,
         }
     }
@@ -253,7 +293,7 @@ impl Ui {
         if status.sync_problems == 0 {
             dismissed.sync_at = 0;
         }
-        if status.backup_problems == 0 {
+        if backup_trouble(status) == 0 {
             dismissed.backup_at = 0;
         }
         if !matches!(
@@ -272,7 +312,8 @@ impl Ui {
 
     /// The one banner to show: the first in the board's order that holds and was not dismissed.
     /// None while the app is locked (the lock screen is another frame).
-    fn banner_of(&self, status: GlobalStatus) -> Option<(BannerKind, GlobalStatus)> {
+    fn banner_of(&self, mut status: GlobalStatus) -> Option<(BannerKind, GlobalStatus)> {
+        status.update = self.update.clone().or(status.update);
         self.settle(&status);
         if status.locked {
             return None;
@@ -291,16 +332,29 @@ impl Ui {
         let mut dismissed = self.dismissed.get();
         match kind {
             BannerKind::SyncProblem => dismissed.sync_at = status.sync_problems,
-            BannerKind::BackupProblem => dismissed.backup_at = status.backup_problems,
+            BannerKind::BackupProblem => dismissed.backup_at = backup_trouble(&status),
             BannerKind::StorageAlmostFull => {
                 if let Some(StorageLevel::AlmostFull(step)) = status.storage.map(source::Storage::level) {
                     dismissed.storage_at = step;
                 }
             }
+            BannerKind::Update => match status.update {
+                Some(update) if update.dismissible() => {
+                    let quiet = update.quiet();
+                    self.failure_dismissed = update.says.filter(|_| !quiet);
+                    self.update_dismissed = Some(update.version);
+                }
+                _ => return false,
+            },
             _ => return false,
         }
         self.dismissed.set(dismissed);
         true
+    }
+
+    /// A press on the update's button, anywhere: what it ends on is said, also in words dismissed before.
+    pub(crate) fn update_pressed(&mut self) {
+        self.failure_dismissed = None;
     }
 
     fn ask(&mut self, intent: Intent) {
@@ -328,7 +382,7 @@ impl State {
     /// The banner's button: "Opens where it is solved". The shell's route machine takes the
     /// places it has (Settings' Storage and Backups, Sync history); every one is kept as an intent.
     pub fn banner_action(&mut self) -> bool {
-        use crate::shell::app::{Event, Route, Section, SettingsPane};
+        use crate::shell::app::{Event, SettingsPane};
         // w31: Try again on a file list that could not be loaded: the engine gets it now.
         if matches!(self.global.banner(), Some((BannerKind::ListFailed, _))) {
             self.global.source.retry_list();
@@ -344,6 +398,10 @@ impl State {
             self.frames.shared.review_only_yours();
             return true;
         }
+        if matches!(self.global.banner(), Some((BannerKind::Update, _))) {
+            crate::shell::host::install_update(self);
+            return true;
+        }
         let Some(frame) = self.global.banner().and_then(|(kind, _)| kind.solved_at()) else {
             return false;
         };
@@ -356,7 +414,10 @@ impl State {
         let event = match frame {
             "DW-0712" => Some(Event::OpenSettings(SettingsPane::Storage)),
             "DW-0741" => Some(Event::OpenSettings(SettingsPane::Backups)),
-            "DW-0428" => Some(Event::Navigate(Route::section(Section::SyncHistory))),
+            "DW-0428" => {
+                crate::frames::this_pc::open_history(self, true);
+                None
+            }
             _ => None,
         };
         if let Some(event) = event {

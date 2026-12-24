@@ -130,6 +130,8 @@ pub struct Shell {
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
     /// the list landed: the windows read again at once, not at the end of the (long) tick that brought it.
     first_list_awaited: bool,
+    /// This PC's date at the last poll: "Today" on a row is yesterday's once it moves ([`a_new_day`]).
+    day: Option<chrono::NaiveDate>,
     /// A finished check whose read of the folder shown waits for what is open over the rows to close
     /// (`State::reread_waits`).
     files_reread_due: bool,
@@ -147,6 +149,22 @@ impl Shell {
     /// The engine's sync is running (or finishing a check): the lock screen's line says so.
     pub fn sync_runs(&self) -> bool {
         self.tray_inputs.engine != EngineState::NotRunning
+    }
+
+    /// The main window is on screen, not closed to the b (a minimized or covered one counts as shown). Without a
+    /// window (tests, tooling): yes.
+    pub(crate) fn main_is_shown(&self) -> bool {
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible)
+    }
+
+    /// The main window is on screen, not closed to the notification area and not minimized. Without a window (tests,
+    /// tooling): yes.
+    pub fn main_is_visible(&self) -> bool {
+        let minimized = || {
+            let placement = unpoisoned(&self.wiring.window).as_ref().and_then(WindowHandle::placement);
+            placement.is_some_and(|placement| placement.minimized)
+        };
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible) && !minimized()
     }
 
     pub fn new(actions: Arc<dyn ShellActions>, platform: Arc<dyn Platform>, wiring: Wiring) -> Shell {
@@ -198,6 +216,7 @@ impl Shell {
             reached: false,
             asked_again: None,
             first_list_awaited: false,
+            day: None,
             files_reread_due: false,
             away: super::away::AwayLock::default(),
             flyout_covered: None,
@@ -272,6 +291,11 @@ impl Shell {
     /// prompt is owned by that window (`engine_host::hello`).
     pub(crate) fn main_window_slot(&self) -> Arc<Mutex<Option<WindowHandle>>> {
         self.wiring.window.clone()
+    }
+
+    /// The update on offer changed (`update_notice::follow`): the next [`Shell::refresh`] shows it.
+    pub(crate) fn set_update(&self, update: Option<super::update_notice::UpdateNotice>) {
+        self.actions.set_update(update);
     }
 
     /// Asks the engine to start syncing; refused while another agent holds the profile.
@@ -379,6 +403,10 @@ impl Shell {
                 self.capture_exclusion_retries = 0;
             }
             Err(error) => {
+                // No window yet (a start in the notification area): not a failed try, it is asked again at every poll.
+                if handle.is_none() && self.wiring.main.is_some() {
+                    return;
+                }
                 self.capture_exclusion_retries += 1;
                 if self.capture_exclusion_retries == 1 {
                     log(format!("capture exclusion could not be set ({error})"));
@@ -687,6 +715,7 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     poll_packet_text(s, tx);
     let mut changed = poll_screen(s, _seconds, tx);
     changed |= poll_capture(s, tx);
+    changed |= a_new_day(s, chrono::Local::now().date_naive());
     // Last, so a clear that `media::stop_all` posted above (a lock, a sign-out) reaches Windows in this same poll.
     // The poll also runs for a hidden window whenever it is woken (rune's `poll_hidden`), so the tray case is covered.
     (s.shell.media_pump)();
@@ -696,6 +725,15 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     follow_menu(s);
     super::frame_stats::note(&s.shell, changed);
     changed
+}
+
+/// The date moved since the last poll: the words made from it while drawing ("Today, 14:02") are old, and a window that
+/// draws nothing while idle would keep them. One draw a day; the engine's own rings bring the poll that finds it. The
+/// lists whose date words are made when they are read (Photos, Shared, Trash) are read again, as after a check.
+fn a_new_day(s: &mut State, today: chrono::NaiveDate) -> bool {
+    let moved = s.shell.day.replace(today).is_some_and(|day| day != today);
+    s.shell.check_finished |= moved;
+    moved
 }
 
 thread_local! {
@@ -733,6 +771,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::frames::settings::poll(s, tx);
+    changed |= super::update_notice::follow(s);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
@@ -780,7 +819,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         // gate that was moved by a refresh outside this poll (the b's menu) still gets, or loses, its first run,
         // and its start (the same condition `on_gate_change` uses).
         let another_account = first_run_of.is_some_and(|before| before.as_deref() != s.shell.app.account());
-        if another_account || s.setup.is_some() != first_run_shows {
+        let waits = s.setup.is_none() && s.shell.actions.plan_pending();
+        if another_account || s.setup.is_some() != (first_run_shows && !waits) {
             start_first_run(s);
             let gate = s.shell.app.gate();
             if gate == super::app::GateState::FirstRun || gate == super::app::GateState::Ready {
@@ -809,6 +849,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
     if crate::engine_host::macos_downloaded::finder_state::take_changed() {
         s.shell.check_finished = true;
+        // What reads Finder's state while drawing (the page of a file of another folder) is no part of those lists.
+        changed = true;
     }
     // Photos reads its library again once a check finished (`frames::photos::after_a_check`).
     if s.shell.check_finished {
@@ -1132,6 +1174,18 @@ fn print_phrase(s: &mut State) {
     }
 }
 
+/// The update button outside Settings (the Files window's line, the sign-in window, the flyout): what Settings'
+/// button does, with its question about an open document's unsaved changes.
+pub(crate) fn install_update(s: &mut State) {
+    let press = match s.global.update.as_ref().map(|update| update.stage) {
+        Some(super::update_notice::Stage::Working) | None => return,
+        Some(super::update_notice::Stage::DownloadPage) => crate::frames::settings::source::Press::DownloadPage,
+        Some(_) => crate::frames::settings::source::Press::Restart,
+    };
+    crate::frames::settings::press_update_asking(s, press);
+    super::update_notice::follow(s);
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -1219,8 +1273,10 @@ fn start_first_run(s: &mut State) {
     let Some(make) = &s.setup_source else {
         return;
     };
-    s.setup =
-        (s.shell.app.gate() == super::app::GateState::FirstRun).then(|| crate::frames::signin::setup::Ui::new(make()));
+    // The server may still say that there is no plan, which would take the first run away again: it waits for that
+    // answer ("Checking your plan…", `setup::frame`).
+    let due = s.shell.app.gate() == super::app::GateState::FirstRun && !s.shell.actions.plan_pending();
+    s.setup = due.then(|| crate::frames::signin::setup::Ui::new(make()));
 }
 
 /// The refusal modal (the owner's ruling Q3 on the sync-start contract): it opens once per refused start attempt,
@@ -1291,7 +1347,7 @@ pub fn reopen_sync_refusal(s: &mut State) {
 /// the selection, the focused row, the sort and the rows in view stay with their items; an item that left goes from
 /// the selection. While something is open over the rows (a name typed in a row, a menu, a drag, a dialog) the read
 /// waits, and runs on the first poll after it closed. Nothing is read while the session gate is closed: a gate that
-/// opens reads the root itself ([`on_gate_change`]). `true`: it was read.
+/// opens reads the root itself ([`on_gate_change`]). `true`: it was read here, and the window changed.
 fn read_again_after_a_check(s: &mut State, tx: &mut Tx) -> bool {
     s.shell.files_reread_due |= std::mem::take(&mut s.shell.check_finished);
     if !s.shell.files_reread_due {
@@ -1316,18 +1372,20 @@ fn read_again_after_a_check(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let (read, error) = super::state::load(s.source.as_ref(), folder.as_deref());
-    let scroll = s.take_reread(read, error);
+    let (moved, scroll) = s.take_reread(read, error);
     scroll_files_to(s, tx, scroll);
-    true
+    moved
 }
 
 /// Only while the Files list shows: the lists of other sections use the same key.
 fn scroll_files_to(s: &State, tx: &mut Tx, scroll: Option<f32>) {
-    let files_shown =
-        matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files);
-    if let Some(y) = scroll.filter(|_| files_shown) {
+    if let Some(y) = scroll.filter(|_| files_shown(s)) {
         tx.scroll_to_y("rows", y);
     }
+}
+
+fn files_shown(s: &State) -> bool {
+    matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files)
 }
 
 /// The answer of a folder read made on the worker (task 050), taken on the first poll after it came. Taken only while
@@ -1363,8 +1421,11 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
                 s.shell.files_reread_due = true;
                 return false;
             }
-            let scroll = s.take_reread(read, error);
+            let (moved, scroll) = s.take_reread(read, error);
             scroll_files_to(s, tx, scroll);
+            // The same rows in a grid: a thumbnail that came after its row is asked for again.
+            let pictures = files_shown(s) && crate::frames::global::grid::on(s) && s.global.grid.thumbs.ask_again();
+            return moved || pictures;
         }
         ReadFor::Open => {
             let scroll = s.take_opened(read, error);

@@ -635,8 +635,8 @@ fn code_page(a: &Approve, inert: bool, t: &Theme) -> El {
         go_on = go_on.default_button().on_press(super::act(look_up));
     }
     grid::page(
-        grid::Header::new("Approve a sign-in")
-            .description("Type the code the other device is showing. Only approve a request you started yourself.")
+        grid::Header::new("Sign in a new device")
+            .description("Type the code the new device is showing. Only approve a device of your own.")
             .back(grid::Back {
                 label: "Security",
                 go: |s: &mut State| {

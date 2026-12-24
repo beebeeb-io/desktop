@@ -6,6 +6,7 @@
 //!   old mirror.
 //! - `change_check`: a file changed with its size and date kept (Windows); `content_seen`: what it compares with.
 //! - `device`: this device for core's identity rule (its name from today's source, its machine-derived id).
+//! - `failures`: why a file could not be backed up, in words.
 //! - `sources`: what a backup may read from (never the sync root) and what its walk leaves out.
 //! - `kfm`: a known folder OneDrive's Known Folder Move has moved, asked about once (Amendment 9).
 //! - `layout`: where the backup lives on the server: the Backups root (found, claimed or created, legacy duplicates
@@ -16,6 +17,7 @@ pub mod change_check;
 pub mod content_seen;
 pub mod device;
 pub mod digest_cache;
+pub mod failures;
 pub mod host;
 pub mod kfm;
 pub mod layout;
@@ -28,6 +30,22 @@ pub mod tree_cache;
 
 use crate::backup_protect::{OwnBackupFolder, OwnBackups};
 use crate::state_db::StateDb;
+
+/// How many moved folders waited for the person's answer at the last read of the settings: the runner's, and the one
+/// after a switch or an answer (a paused runner reads nothing).
+static UNANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The switched-on folders that are not backed up until the person says which one to read (a folder can be moved months
+/// after it was switched on, so the window says it outside the Backups page too). Never waits. Counts only while sync
+/// runs.
+pub fn unanswered_folders() -> u32 {
+    UNANSWERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sync stopped: the next runner's first read says it again.
+fn nothing_unanswered() {
+    UNANSWERED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// What this device backs up now, for the drive protection: the device folder's name as the resolved layout has it
 /// (core's `find_device_folder`, e.g. `TestPC (a3f2)` after a name collision), never re-derived from the
@@ -54,7 +72,9 @@ pub(crate) fn sources_for_database(
     let owner = db.owner().ok().flatten();
     let keys = cfg.backup_keys_for(owner.as_ref());
     let answers = cfg.backup_sources_chosen_for(owner.as_ref());
-    let mut on = sources::backup_sources_with(questions, &keys, &answers, paths).sources;
+    let read = sources::backup_sources_with(questions, &keys, &answers, paths);
+    UNANSWERED.store(read.waiting, std::sync::atomic::Ordering::Relaxed);
+    let mut on = read.sources;
     on.extend(sources::chosen_sources(
         &crate::app::bindings::backup_folders::runner_chosen(db, cfg),
         &keys,

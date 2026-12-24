@@ -15,7 +15,7 @@ use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{type_, Theme};
-use crate::ui::file_list::{file_tile, format_date, pc_glyph, shared_cell, Fit, PcState, COL_SHARED_W, ROW_H};
+use crate::ui::file_list::{date_cell, file_tile, pc_glyph, shared_cell, Fit, PcState, COL_SHARED_W, ROW_H};
 use crate::ui::file_row::{self, RowLook};
 use crate::ui::kit;
 use crate::State;
@@ -29,7 +29,7 @@ const COL_GAP: f32 = 12.0;
 /// The rows, virtualised. Keys as `ui::file_list`: `rows`, `file-list`, `row-<i>` and its parts.
 pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx).sharing_known(s.source.knows_shares());
     if s.skeleton() {
         let columns = super::protected::columns_of(s).unwrap_or_else(|| fit.columns());
         return skeleton_rows(&columns, s.skeleton_known(), t);
@@ -249,12 +249,13 @@ pub fn row_name(item: &DriveItem, date: &str, size: &str) -> String {
     if !size.is_empty() {
         parts.push(size.to_string());
     }
-    parts.push(match (item.shared_badges.len(), item.shared_type.as_deref()) {
-        (0, Some("Link")) => "shared by link".to_string(),
-        (0, _) => "not shared".to_string(),
-        (1, _) => "shared with 1 person".to_string(),
-        (n, _) => format!("shared with {n} people"),
-    });
+    // Only a share that is known: "not shared" is never said of a row that does not know it.
+    match (item.shared_badges.len(), item.shared_type.as_deref()) {
+        (0, Some("Link")) => parts.push("shared by link".to_string()),
+        (0, _) => {}
+        (1, _) => parts.push("shared with 1 person".to_string()),
+        (n, _) => parts.push(format!("shared with {n} people")),
+    }
     if let Some(words) = name_shared(item.pc_status.as_deref()) {
         parts.push(words.to_lowercase());
     } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {
@@ -365,7 +366,7 @@ fn file_row_full(
     t: &Theme,
 ) -> El {
     let k = format!("row-{i}");
-    let date = date.unwrap_or_else(|| format_date(&item.modified_at));
+    let date = date.unwrap_or_else(|| date_cell(&item.modified_at));
     let meta = if selected { t.text_secondary } else { t.text_tertiary };
     let surface = t.bg;
 

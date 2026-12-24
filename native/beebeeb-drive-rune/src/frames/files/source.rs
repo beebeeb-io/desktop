@@ -366,6 +366,11 @@ pub trait FilesSource: Send + 'static {
     fn open_in_file_explorer(&mut self, folder: Option<&str>) -> Result<(), ActionError>;
     /// What accepted actions changed since the last call, oldest first.
     fn changes(&mut self) -> Vec<Change>;
+    /// Did something the sidebar or the rows draw come in since this was last asked? A source that answers later
+    /// says so once per arrival: the window draws only when it is told something changed. Default: never.
+    fn arrived(&mut self) -> bool {
+        false
+    }
     /// Does this source answer `keep_offline`, `free_up_space`, `trash`, `restore`, `copy_link` and `share_link`
     /// LATER (`Ok` is "accepted"; what happened arrives through [`FilesSource::changes`])? Then the window draws
     /// nothing of the change before that, and asks `changes` every frame. Default: answered in the call.
@@ -556,6 +561,10 @@ pub trait FilesSource: Send + 'static {
     /// (144b); `None` every call after, and for a source with no engine.
     fn take_rebuilt_notice(&mut self) -> Option<String> {
         None
+    }
+    /// Whether this start is the first after 0.8.x was updated to this app: true once.
+    fn take_new_app_notice(&mut self) -> bool {
+        false
     }
     /// The note over a folder a service manages (DW-0424).
     fn folder_notice(&self, _folder: Option<&str>) -> Option<super::protected::FolderNotice> {

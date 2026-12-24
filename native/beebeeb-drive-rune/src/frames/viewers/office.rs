@@ -16,7 +16,7 @@
 use std::fmt;
 
 use rune::tok::Family;
-use rune::{col, el, rich, row, text_input, Color, Cx, El, Icon, Span, TextStyle};
+use rune::{col, el, rich, row, Color, Cx, El, Icon, Span, TextStyle};
 use zeroize::Zeroize;
 
 use super::office_icons as oi;
@@ -427,6 +427,10 @@ pub(crate) fn tabs_row(ui: &Ui, unsaved: bool, t: &Theme) -> El {
         .into_iter()
         .enumerate()
     {
+        // A text document's editor has nothing under Layout (nothing answers "Page layout"): no empty tab.
+        if tab == Tab::Layout && ui.office.edit.as_ref().is_some_and(|e| e.kind == beebeeb_office_protocol::office::EditKind::Docx) {
+            continue;
+        }
         let on = ui.office.tab == tab;
         let mut cell = el()
             .key(format!("rib-tab-{i}-cell"))
@@ -1023,7 +1027,7 @@ fn thousands(n: u32) -> String {
 }
 
 /// The window's toolbar with the document's path where a folder's title is (`ui::toolbar::bar`).
-pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
+pub(crate) fn toolbar(_s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
     let file = &ui.file;
     let mut crumbs = row()
         .key("crumbs")
@@ -1095,20 +1099,19 @@ pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
             t.text_tertiary,
         ));
     const SEARCH_PLACEHOLDER: &str = "Search names";
+    // An open document has no list to search: the field is drawn off, and its keys stay for the bar.
     let search = tb::search_box(
         "search-input",
         SEARCH_PLACEHOLDER,
-        text_input(&s.search, type_::SEARCH)
+        row()
             .key("search-input")
-            .label("Search names")
-            .shortcut_hint(crate::frames::files::key_label("F"))
-            .single_line()
-            .color(t.text)
-            .placeholder(SEARCH_PLACEHOLDER, t.text_tertiary)
-            .on_edit(|s: &mut State| &mut s.search)
-            .grow(1.0),
+            .a11y_hidden()
+            .grow(1.0)
+            .center_y()
+            .child(rune::text(SEARCH_PLACEHOLDER).font(type_::SEARCH).color(t.text_tertiary)),
         t,
-    );
+    )
+    .opacity(0.5);
     let bar = tb::bar(
         Bar {
             name: file.name.clone(),

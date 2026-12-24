@@ -74,6 +74,8 @@ windows = { version = "0.58", features = [
     # OpenProcess / GetExitCodeProcess for the .beebeeb-sync.lock liveness
     # probe (lockfile.rs) — the Windows equivalent of libc::kill(pid, 0).
     "Win32_System_Threading",
+    # Which Beebeeb programs run, for a lock file that does not parse (lockfile.rs).
+    "Win32_System_Diagnostics_ToolHelp",
     # `OVERLAPPED` lives in `Win32::System::IO`. In windows 0.58 the
     # `CfConvertToPlaceholder` and `CfDehydratePlaceholder` bindings are
     # themselves `#[cfg(feature = "Win32_System_IO")]`-gated because their

@@ -172,6 +172,11 @@ impl DriveSource for EngineSource {
         })
     }
 
+    /// See [`item`]: this PC's copy of the list holds nothing about sharing.
+    fn knows_shares(&self) -> bool {
+        false
+    }
+
     /// Used and total bytes are the account's, from the server. A state.db does not hold them.
     fn storage(&self) -> Option<StorageSummary> {
         None

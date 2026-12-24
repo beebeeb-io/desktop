@@ -11,7 +11,7 @@
 use rune::Color;
 
 /// A file or folder in a listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriveItem {
     pub id: String,
     pub parent_id: Option<String>,
@@ -50,21 +50,21 @@ pub fn is_kept_mark(mark: Option<&str>) -> bool {
     matches!(mark, Some("available_offline" | "keeping"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SharedBadge {
     pub initials: String,
     pub color: Color,
 }
 
 /// A breadcrumb segment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Crumb {
     pub id: Option<String>,
     pub name: String,
 }
 
 /// A folder listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub folder: Crumb,
     pub path: Vec<Crumb>,
@@ -109,6 +109,10 @@ pub trait DriveSource: Send + 'static {
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError>;
     /// `None`: this source cannot know the account's used and total bytes (they are the server's).
     fn storage(&self) -> Option<StorageSummary>;
+    /// Whether a row says who its item is shared with. `false`: the list has no Shared column.
+    fn knows_shares(&self) -> bool {
+        true
+    }
 }
 
 /// "1 item", "48 items": a folder's count, in one place.

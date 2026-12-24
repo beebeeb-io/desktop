@@ -36,7 +36,9 @@
 //!   - Any other: nothing of the account stays drawn, the toast says so, and
 //!     [`NotificationsPart::recent_state`] / [`NotificationsPart::alerts_state`] say failed (both panes offer "Try
 //!     again"): the page never says "No notifications" for a list that was not read.
-//! - What Windows allows for this app is not read here: `allowed_in_windows` is always `true` (see the PR record).
+//! - What Windows allows for this app (`ToastNotifier.Setting`, [`allowed_in_os`]) is read when a pane of this part
+//!   opens, and again while it shows at most every [`OS_FRESH_FOR`] (the person comes back from Windows Settings).
+//!   Not known reads as allowed.
 //!
 //! When it reads: when Notifications or Recent notifications opens and what it holds is missing or older than
 //! [`FRESH_FOR`]. Never from a draw call: every accessor only reads what is here.
@@ -78,6 +80,9 @@ mod tests;
 
 /// What this part holds is not read again, when its pane opens, for this long.
 pub const FRESH_FOR: Duration = Duration::from_secs(30);
+
+/// How old Windows' answer about this app's notifications may be while a pane shows.
+const OS_FRESH_FOR: Duration = Duration::from_secs(2);
 
 /// What the toasts say: the frame's words (it draws each as what it is).
 pub use crate::frames::settings::notifications::{
@@ -174,14 +179,16 @@ enum Stored {
     Pc(PcSwitch),
 }
 
-/// The groups as the board draws them (DW-0750): a title, and each row's words and store.
-const GROUPS: [Group; 3] = [
+/// The groups of DW-0750: a title, and each row's words and store. Only rows something sends: the board also draws
+/// "Sync stopped", "Backup finished" and "Backup needs attention", and no notice of the engine raises any of the
+/// three, so they are not drawn. Their values stay in the settings file as they are.
+const GROUPS: [Group; 2] = [
     (
         "Your account",
         &[
             (
-                "Shared with you",
-                "When someone shares a file with you",
+                "Share links",
+                "When you share a file by link",
                 Stored::Account(AccountSwitch::Shared),
             ),
             (
@@ -200,11 +207,6 @@ const GROUPS: [Group; 3] = [
         concat!("Sync on ", beebeeb_engine::device_word!()),
         &[
             (
-                "Sync stopped",
-                "When files couldn't upload",
-                Stored::Pc(PcSwitch::SyncStopped),
-            ),
-            (
                 "Files need a decision",
                 crate::engine_host::notifications::SETTING_WORDS,
                 Stored::Pc(PcSwitch::NeedsDecision),
@@ -218,21 +220,6 @@ const GROUPS: [Group; 3] = [
                 concat!("Space on ", beebeeb_engine::device_word!()),
                 "When downloaded files near their limit",
                 Stored::Pc(PcSwitch::LocalSpace),
-            ),
-        ],
-    ),
-    (
-        concat!("Backups on ", beebeeb_engine::device_word!()),
-        &[
-            (
-                "Backup finished",
-                "When a backup completes",
-                Stored::Pc(PcSwitch::BackupFinished),
-            ),
-            (
-                "Backup needs attention",
-                "Such as a folder that can't be read",
-                Stored::Pc(PcSwitch::BackupAttention),
             ),
         ],
     ),
@@ -386,6 +373,10 @@ pub(super) struct NotificationsPart<C: CredentialStores> {
     pc_saving: [usize; 7],
     /// The one writer of this PC's switches (started on the first change).
     pc_writer: Option<mpsc::Sender<(PcSwitch, bool)>>,
+    /// How the OS is asked whether this app may notify, what it last answered (Windows), and when.
+    os_reads: fn() -> bool,
+    os_allowed: bool,
+    os_read_at: Option<Instant>,
     switches: Option<Held<NotificationPreferenceValues>>,
     recent: Option<Held<Vec<Listed>>>,
     /// Notifications shown as new that the page has been left on, for the current session (a read that began
@@ -475,6 +466,9 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
             pc_saved: pc,
             pc_saving: [0; 7],
             pc_writer: None,
+            os_reads: allowed_in_os,
+            os_allowed: true,
+            os_read_at: None,
             switches: None,
             recent: None,
             seen: HashSet::new(),
@@ -1026,6 +1020,7 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
         if !self.showing {
             return;
         }
+        self.dirty |= self.read_os();
         let held = self.current(&self.switches).is_some() && self.current(&self.recent).is_some();
         let fresh = held && self.read_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
         if !fresh {
@@ -1050,6 +1045,9 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
         #[cfg(target_os = "macos")]
         {
             changed |= crate::shell::platform::macos_notify::take_changed();
+        }
+        if self.showing && self.os_read_at.is_none_or(|at| at.elapsed() >= OS_FRESH_FOR) {
+            changed |= self.read_os();
         }
         let mut toast = self.toast_next.take();
         let stale = |held: Option<(SessionGeneration, &Option<String>)>| {
@@ -1088,6 +1086,13 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
         (changed, toast, busy)
     }
 
+    /// Ask the OS whether this app may notify. `true`: the answer moved.
+    fn read_os(&mut self) -> bool {
+        let allowed = (self.os_reads)();
+        self.os_read_at = Some(Instant::now());
+        std::mem::replace(&mut self.os_allowed, allowed) != allowed
+    }
+
     pub(super) fn recent_alerts(&self) -> Vec<(String, Vec<RecentAlert>)> {
         let now = Local::now();
         let mut days: Vec<(String, Vec<RecentAlert>)> = Vec::new();
@@ -1114,8 +1119,8 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
 
     pub(super) fn notifications(&self) -> Notifications {
         Notifications {
-            // Windows: not read, see the module's doc. A Mac: what macOS says of this app's notifications.
-            allowed_in_windows: allowed_in_os(),
+            // Windows: as last read, see the module's doc. A Mac: what macOS says of this app's notifications now.
+            allowed_in_windows: if cfg!(target_os = "macos") { allowed_in_os() } else { self.os_allowed },
             allow: self.pc[PcSwitch::Allow.slot()],
             new_recent: self.shown().iter().filter(|(_, new)| *new).count(),
             groups: self
@@ -1218,13 +1223,17 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
 /// A group's name and its rows `(key, label, stored)`.
 type Group = (&'static str, &'static [(&'static str, &'static str, Stored)]);
 
-/// Whether the OS lets this app notify: a Mac says so (the person may have refused); Windows is not read here.
+/// Whether the OS lets this app notify (the person may have turned it off there).
 fn allowed_in_os() -> bool {
     #[cfg(target_os = "macos")]
     {
         crate::shell::platform::macos_notify::allowed()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::shell::platform::windows_toast::allowed()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         true
     }

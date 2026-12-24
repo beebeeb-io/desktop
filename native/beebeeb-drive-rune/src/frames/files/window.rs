@@ -296,13 +296,13 @@ fn empty_folder(root: bool, t: &Theme) -> El {
         // The board's two sentences: a new account's Files (DW-0114), an empty folder (DW-1106).
         if root {
             concat!(
-                "Add files or photos. They're encrypted on ",
+                "Add files. They're encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload."
             )
         } else {
             concat!(
-                "Add files or photos, and they're encrypted on ",
+                "Add files, and they're encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload."
             )
@@ -377,7 +377,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .child(
                     super::protected::column_headers(s, &t)
-                        .unwrap_or_else(|| list::column_headers(s.actions.sort, file_list::Fit::of_list(cx), &t)),
+                        .unwrap_or_else(|| {
+                            let fit = file_list::Fit::of_list(cx).sharing_known(s.source.knows_shares());
+                            list::column_headers(s.actions.sort, fit, &t)
+                        }),
                 )
                 // A folder that could not be read says so. It never draws as an empty folder.
                 .child(match s.list_error {

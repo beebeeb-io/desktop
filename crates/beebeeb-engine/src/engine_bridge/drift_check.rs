@@ -472,7 +472,14 @@ async fn check(
         if report.changed > 0 {
             tokio::time::sleep(PACE).await;
         }
-        let verdict = compare_folder(bridge, &frame.folder.id, &count).await?;
+        let verdict = match compare_folder(bridge, &frame.folder.id, &count).await {
+            Ok(verdict) => verdict,
+            // What was checked before it is still stored below, so the next window goes on from there.
+            Err(error) => {
+                failure = Some(WalkError::Failed(error));
+                break;
+            }
+        };
         report.changed += 1;
         visited.insert(frame.folder.id.clone());
         match verdict {

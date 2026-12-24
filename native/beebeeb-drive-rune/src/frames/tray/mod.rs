@@ -17,7 +17,7 @@
 //! in the frame gate's scenes and in a run without an engine the board's fixture.
 
 mod commands;
-mod icons;
+pub(crate) mod icons;
 pub mod live;
 #[cfg(test)]
 mod live_tests;
@@ -48,6 +48,8 @@ pub enum Intent {
     OpenInFileExplorer,
     /// "Settings": the window in settings mode, on General (DW-0701).
     OpenSettings,
+    /// The update's button: Settings' press, made in the window's state (`shell::host::install_update`).
+    InstallUpdate,
     /// "View full history", and "Show" with `problems`: Sync history (DW-1301; its Problems
     /// filter, DW-0428).
     OpenSyncHistory {
@@ -178,6 +180,7 @@ impl Ui {
         let Some((action, _)) = self.snapshot.button else {
             return;
         };
+        let offered = matches!(self.snapshot.status, Status::UpdateAvailable(..));
         self.source.act(action);
         self.intents.extend(match action {
             Action::Pause => vec![Intent::PauseSync],
@@ -189,8 +192,14 @@ impl Ui {
             // The plans page opens in the browser, the installer takes over: the flyout is
             // in the way of neither, so it closes.
             Action::AddStorage | Action::ChoosePlan => vec![Intent::Close],
-            // The updater is in Settings: the window opens there.
-            Action::RestartToUpdate => vec![Intent::OpenSettings, Intent::Close],
+            // The offer on screen: Settings' press. The flyout stays and says each step.
+            Action::RestartToUpdate | Action::RetryUpdate | Action::DownloadPage if offered => {
+                vec![Intent::InstallUpdate]
+            }
+            // Too old to connect (DW-1214): the updater is in Settings, the window opens there.
+            Action::RestartToUpdate | Action::RetryUpdate | Action::DownloadPage => {
+                vec![Intent::OpenSettings, Intent::Close]
+            }
             // The source reads again (`TraySource::act`); the flyout stays and shows the answer.
             Action::SyncAnyway | Action::TryAgain | Action::RetryExplorer => Vec::new(),
         });
@@ -336,7 +345,14 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
         match intent {
             Intent::OpenBeebeeb | Intent::OpenWindow => go(s, Go::Go(Route::section(Section::Files))),
             Intent::OpenSettings => go(s, Go::Settings(SettingsPane::General)),
-            Intent::OpenSyncHistory { .. } => go(s, Go::Go(Route::section(Section::SyncHistory))),
+            Intent::OpenSyncHistory { problems } => {
+                if let Some(main) = &s.main {
+                    main.update(move |state: &mut State, _| {
+                        state.this_pc.start_on(problems);
+                        host::request(state, Go::Go(Route::section(Section::SyncHistory)));
+                    });
+                }
+            }
             Intent::OpenTrash => go(s, Go::Go(Route::section(Section::Trash))),
             Intent::ReviewConflict => go(s, Go::ReviewConflict { file: None }),
             Intent::ReviewShares => {
@@ -365,6 +381,13 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
                     });
                 }
                 s.refresh();
+            }
+            Intent::InstallUpdate => {
+                if let Some(main) = &s.main {
+                    main.update(|state: &mut State, _| {
+                        host::install_update(state);
+                    });
+                }
             }
             Intent::Close => tx.close_window(),
         }
@@ -507,7 +530,7 @@ pub(crate) fn frame_for(shell: &TrayInputs) -> &'static str {
         "DW-1207"
     } else if shell.conflicts > 0 {
         "DW-1205"
-    } else if shell.update_available {
+    } else if shell.update.is_some() {
         "DW-1210"
     } else if shell.engine == EngineState::Syncing || shell.files_remaining.unwrap_or(0) > 0 {
         "DW-1203"

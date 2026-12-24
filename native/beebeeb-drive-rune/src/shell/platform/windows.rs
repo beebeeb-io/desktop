@@ -300,6 +300,14 @@ impl Platform for WindowsPlatform {
         };
     }
 
+    fn while_preparing(&self, title: &str, words: [&str; 2], work: Box<dyn FnOnce() + Send>) {
+        super::windows_preparing::run(title, words, work);
+    }
+
+    fn show_preparing(&self) {
+        super::windows_preparing::bring_forward();
+    }
+
     fn serve_control(
         &self,
         identity: AppIdentity,
@@ -330,6 +338,14 @@ impl Platform for WindowsPlatform {
 
     fn set_capture_exclusion(&self, window: Option<&rune::WindowHandle>, exclude: bool) -> Result<(), PlatformError> {
         let Some(window) = window else {
+            // The flyout can show before the main window was ever made.
+            if EXCLUDED.swap(exclude, std::sync::atomic::Ordering::SeqCst) != exclude {
+                let flyout = FLYOUT_HWND.load(std::sync::atomic::Ordering::SeqCst);
+                if flyout != 0 {
+                    // SAFETY: the flyout's own window, stored when it was adopted; the call reads the u32 and returns.
+                    unsafe { SetWindowDisplayAffinity(flyout as HWND, affinity_of(exclude)) };
+                }
+            }
             return Err(PlatformError::Os("no window handle yet".into()));
         };
         let hwnd = window.with_raw_handle(|handle| match handle.as_raw() {

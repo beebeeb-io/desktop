@@ -103,9 +103,9 @@ fn email(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         .child(au::heading(
             "Create your Beebeeb account",
             Some(concat!(
-                "Start with your email. Everything you store is encrypted on ",
+                "Start with your email. Your files are encrypted on ",
                 beebeeb_engine::device_word!(),
-                " before it leaves it, so we can't read any of it. The same account works in Drive and Pass."
+                " before they leave it, so we can't open them. The same account works in Drive and Pass."
             )),
             false,
             t,
@@ -243,7 +243,7 @@ fn terms(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 k,
                 &crate::theme::icons::DOC_GENERIC,
                 "Terms of Service",
-                "Opens beebeeb.io/legal/terms",
+                "Opens beebeeb.io/terms",
                 &icons::CHEVRON,
                 t,
             ),
@@ -255,7 +255,7 @@ fn terms(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 k,
                 &icons::SHIELD,
                 "Privacy Policy",
-                "Opens beebeeb.io/legal/privacy",
+                "Opens beebeeb.io/privacy",
                 &icons::CHEVRON,
                 t,
             ),
@@ -287,7 +287,7 @@ fn terms(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 ck::checkbox(
                     k,
                     understood,
-                    "I understand that Beebeeb cannot recover my account if I lose both my password and my master key.",
+                    "I understand that Beebeeb can't recover my account if I forget my password and lose my master key.",
                     true,
                     t,
                 )

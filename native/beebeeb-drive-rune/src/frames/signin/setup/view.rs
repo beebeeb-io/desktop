@@ -289,20 +289,50 @@ fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 // ---------------------------------------------------------------------------
 
 fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
+    // The frame has no question about a moved folder. It is asked in the folder's own row, while that folder is on:
+    // the window has no room for more rows.
+    let asks = |folder: &super::source::Folder| folder.on && folder.moved.is_some();
     let rows: Vec<El> = ui
         .folders
         .iter()
         .enumerate()
         .map(|(i, folder)| {
+            let moved = folder.moved.as_ref().filter(|_| folder.on);
+            let summary = match moved {
+                Some(moved) => match moved.choice {
+                    Some(true) => moved.now.as_str(),
+                    Some(false) => moved.default.as_str(),
+                    None => "Which one?",
+                },
+                None => folder.summary.as_str(),
+            };
             setup::item(
                 k,
                 Some(&icons::FOLDER),
                 &folder.name,
-                Some(&folder.summary),
+                Some(summary),
                 |key| {
-                    vec![switch(key, &folder.name, folder.on, t, move |ui: &mut Ui| {
+                    let mut end = Vec::new();
+                    if let Some(moved) = moved {
+                        end.push(setup::segmented(
+                            &format!("{key}-seg"),
+                            &format!("Which {} folder to back up", folder.name),
+                            &[if moved.by_onedrive { "In OneDrive" } else { "Moved" }, "Old place"],
+                            match moved.choice {
+                                Some(true) => 0,
+                                Some(false) => 1,
+                                None => usize::MAX,
+                            },
+                            SegSize::Sm,
+                            None,
+                            t,
+                            |j, tab| tab.on_press_tx(act(move |ui: &mut Ui| ui.answer_moved(i, j == 0))),
+                        ));
+                    }
+                    end.push(switch(key, &folder.name, folder.on, t, move |ui: &mut Ui| {
                         ui.toggle_folder(i)
-                    })]
+                    }));
+                    end
                 },
                 None,
                 i > 0,
@@ -310,12 +340,22 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             )
         })
         .collect();
-    let any = ui.folders.iter().any(|f| f.on);
+    let foot = if ui.folders.iter().any(asks) {
+        let onedrive = ui.folders.iter().filter(|f| asks(f)).all(|f| f.moved.as_ref().is_some_and(|m| m.by_onedrive));
+        if onedrive {
+            "OneDrive has moved some of these. Back up the one in OneDrive, where your files are now, or the old place, often empty."
+        } else {
+            "Some of these have moved. Back up the one where your files are now, or the old place, often empty."
+        }
+    } else {
+        "Change these any time in Settings \u{203a} Backups, and add other folders there."
+    };
+    let ready = ui.folders.iter().any(|f| f.on) && !ui.folders.iter().any(|f| f.waits_for_an_answer());
     setup::column()
         .child(au::heading(
             "Back up your folders",
             Some(concat!(
-                "Your folders are encrypted on ",
+                "The files in them are encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload. They stay where they are."
             )),
@@ -325,7 +365,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         .child(setup::list(
             k,
             rows,
-            Some("Change these any time in Settings \u{203a} Backups, and add other folders there."),
+            Some(foot),
             t,
         ))
         .child(
@@ -333,7 +373,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 .child(primary(
                     k,
                     "Turn on backup",
-                    if any {
+                    if ready {
                         ButtonState::Enabled
                     } else {
                         ButtonState::Disabled
@@ -842,6 +882,15 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+/// How many folders are backing up now ("3 folders on", "1 folder on").
+fn folders_on(n: usize) -> String {
+    if n == 1 {
+        "1 folder on".to_string()
+    } else {
+        format!("{n} folders on")
+    }
+}
+
 fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let r = &ui.results;
     let explorer = match &ui.explorer {
@@ -853,6 +902,9 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let backup = match ui.answered(Switch::Backup) {
         Some(Answered::Waiting) => "Saving\u{2026}".to_string(),
         Some(Answered::Unknown | Answered::NotChanged) => "Not changed".to_string(),
+        // Folders were switched on: say how many are on now ("3 folders on").
+        Some(Answered::On) if r.backup.is_empty() => "Needs a choice".to_string(),
+        Some(Answered::On) => folders_on(r.backup.len()),
         _ if r.backup.is_empty() => "Off".to_string(),
         _ => r.backup.join(", "),
     };
@@ -862,7 +914,7 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         Some(Answered::NotAsked) => "Not set here",
         Some(Answered::Waiting) => "Saving\u{2026}",
         Some(Answered::Unknown) => "Not changed",
-        Some(Answered::NotChanged) | None => on_off(on),
+        Some(Answered::NotChanged) | Some(Answered::On) | None => on_off(on),
     };
     // The passkey's answer may still be out (step 1 was left while Windows' dialog or Beebeeb was answering): no value
     // is claimed before it.
@@ -881,7 +933,7 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 Some(Answered::NotAsked) => "Not set here".into(),
                 Some(Answered::Waiting) => "Saving\u{2026}".into(),
                 Some(Answered::Unknown | Answered::NotChanged) => "Not changed".into(),
-                None => ui.preview_name(),
+                Some(Answered::On) | None => ui.preview_name(),
             },
             Setting::Previews,
         ),
@@ -975,6 +1027,24 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                     "Couldn't change {}. You can set it in Settings.",
                     not_changed.join(" and ")
                 ),
+            )
+        }))
+        .children((!ui.backup_waiting.is_empty()).then(|| {
+            let names = ui.backup_waiting.join(" and ");
+            let verb = if ui.backup_waiting.len() == 1 { "needs" } else { "need" };
+            note(
+                "backup-waiting",
+                k,
+                format!(
+                    "{names} {verb} a choice of which folder to back up. You can set it in Settings."
+                ),
+            )
+        }))
+        .children((!ui.backup_failed.is_empty() && ui.answered(Switch::Backup) == Some(Answered::On)).then(|| {
+            note(
+                "backup-failed",
+                k,
+                format!("Couldn't turn on backup for {}. You can set it in Settings.", ui.backup_failed.join(" and ")),
             )
         }))
         .children((!lock_kept.is_empty()).then(|| {

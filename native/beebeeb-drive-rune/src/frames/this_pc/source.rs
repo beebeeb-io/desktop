@@ -190,6 +190,15 @@ impl Change {
         self.exits().contains(&Exit::TryAgain)
     }
 
+    /// [`Self::can_retry`], for "Try all again": not a rename that would go over a newer name, which has its own button.
+    pub fn can_retry_with_all(&self) -> bool {
+        let over_a_newer_name = matches!(
+            &self.what,
+            What::Failed { reason: Reason::Said(words), .. } if *words == beebeeb_engine::drive_v2::status::RENAMED_ELSEWHERE
+        );
+        self.can_retry() && !over_a_newer_name
+    }
+
     /// The ways out of a problem, as the engine listed them (task 2530); none for any other change.
     pub fn exits(&self) -> &[Exit] {
         match &self.what {
@@ -288,6 +297,8 @@ pub struct Pumped {
     pub changed: bool,
     /// An answer is still out: look again soon.
     pub busy: bool,
+    /// Nothing is out, but the source reads again after this long: look again then.
+    pub later: Option<std::time::Duration>,
     /// A change the person asked for was refused: the window says so (a fixed sentence).
     pub refusal: Option<&'static str>,
     /// Task 2530: a way out the person picked was taken: the window says what it did (a fixed sentence).
@@ -301,6 +312,9 @@ pub trait ThisPcSource {
     fn pump(&mut self) -> Pumped {
         Pumped::default()
     }
+    /// Whether one of the two sections is on screen, said at every poll before [`Self::pump`]: a source that follows
+    /// a running copy on a timer does so only then.
+    fn on_screen(&mut self, _shown: bool) {}
     /// One of the two sections opened (`frames::this_pc::poll` saw the route arrive): a source that reads late reads
     /// again when what it holds is old.
     fn opened(&mut self) {}

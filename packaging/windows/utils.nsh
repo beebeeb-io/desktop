@@ -102,10 +102,7 @@
     ${IfNot} ${Silent}
       MessageBox MB_OK|MB_ICONEXCLAMATION "$(needsBridgeFirst)"
     ${EndIf}
-    ${If} $UpdateMode = 1
-    ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
-    ${EndIf}
+    Call StartOldApp
     SetErrorLevel 3
     Quit
   ${EndIf}

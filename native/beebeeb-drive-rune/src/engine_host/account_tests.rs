@@ -531,7 +531,7 @@ fn account_draws_who_is_signed_in_and_the_plan() {
     assert_eq!(
         source.plan(),
         Some(Plan {
-            title: "Drive plan \u{b7} 1 TB".into(),
+            title: "Beebeeb plan \u{b7} 1 TB".into(),
             used: "240 GB".into(),
             rest: "used \u{b7} renews 14 Mar 2099".into(),
         })
@@ -1127,10 +1127,10 @@ fn the_plan_says_how_its_period_ends_and_never_renews_for_a_plan_that_does_not()
         "used \u{b7} renews 14 Mar 2027",
         "still ahead"
     );
-    // The size is the storage figure's own formatter: it truncates, so the same bytes read the same everywhere.
+    // The size is the storage figure's own formatter: the same bytes read the same on the Storage page.
     let (card, _) = plan_of(&plan_with("active", DAY, Some(false)), now).expect("a plan with a size");
-    assert_eq!(card.used, "239 GB");
-    assert_eq!(card.used, crate::frames::global::source::size_words(239_960_000_000));
+    assert_eq!(card.used, "240 GB");
+    assert_eq!(card.used, crate::engine_host::drive_settings::size_words(239_960_000_000));
 }
 
 /// Nothing personal reaches a log through `{:?}`.

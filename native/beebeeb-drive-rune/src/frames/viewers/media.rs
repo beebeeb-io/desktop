@@ -5,7 +5,7 @@
 use rune::{Key, KeyEvent, TextEdit};
 
 use super::source::{Body, Entry, Match, OpenFile};
-use super::{Intent, Ui};
+use super::Ui;
 use crate::State;
 use crate::media::player::PlayerHandle;
 use crate::ui::list_keys::{ListAction, ListCursor, ListKeys, on_list_key};
@@ -554,10 +554,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent) -> bool {
         }
         (Body::Pdf(_), Key::PageUp) if plain => {
             ui.go_page(ui.media.page.saturating_sub(1));
-            true
-        }
-        (Body::Table(_), Key::Command('e')) if !m.alt && !m.shift => {
-            ui.intent(Intent::EditInSheets);
             true
         }
         (Body::Table(_), Key::Up | Key::Down | Key::Left | Key::Right) if plain => {

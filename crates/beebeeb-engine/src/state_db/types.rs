@@ -272,6 +272,11 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// 0.9.4: the `last_error` of a rename or move an older version could not send, of an item that was renamed or moved
+/// elsewhere since: it was not sent, and the account keeps the newer name or place. Also of one that is given up and no
+/// longer says where the item is on this PC.
+pub const STOPPED_RENAMED_ELSEWHERE: &str = "renamed_elsewhere";
+
 /// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
 /// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
 pub const WAITS_FOR_SPACE: &str = "quota_exceeded";
@@ -319,6 +324,15 @@ impl PrunedRow {
     pub fn entry_path(&self) -> &str {
         self.disk.as_deref().unwrap_or(&self.path)
     }
+}
+
+/// `remote_updated_at` of a row the account has while its time is not known (an older version could not read it): above
+/// 0, which means that the account does not have the row, and below every real time.
+pub const SERVER_TIME_UNKNOWN: i64 = 1;
+
+/// Whether `secs` is a real date: not 0 and not [`SERVER_TIME_UNKNOWN`], which are never shown as 1 January 1970.
+pub fn date_is_known(secs: i64) -> bool {
+    secs > SERVER_TIME_UNKNOWN
 }
 
 /// One row in the `files` table.

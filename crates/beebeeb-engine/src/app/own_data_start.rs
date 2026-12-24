@@ -827,6 +827,14 @@ impl<C: CredentialStores> Engine<C> {
         self.kept_folder_to_show_in(turn, &sync_root)
     }
 
+    /// Dismiss of the line that names [`Self::kept_folder_to_show_for`]'s folder: it is not named again.
+    pub fn forget_kept_folder_for(&self, turn: SessionGeneration) -> Result<(), String> {
+        self.decision_state(turn)?
+            .with(|db| db.forget_last_kept_dir())
+            .map_err(|_| FOUND_WHILE_PAUSED_NOT_YOURS.to_string())?
+            .map_err(|_| KEPT_FOLDER_GONE.to_string())
+    }
+
     /// The signed-in account's own local data, for a decision the card read in `turn`: refused when nobody is signed
     /// in, the local data's owner is not this session's account, or the session moved since `turn`.
     fn decision_state(&self, turn: SessionGeneration) -> Result<OwnedState<'_>, String> {

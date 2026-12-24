@@ -13,6 +13,7 @@ use crate::theme::tokens::{self, type_, Theme};
 use crate::ui::au::{self, type_au, ButtonKind, ButtonSize, ButtonState, FieldSpec, FieldState, Keys, Tone};
 use crate::ui::kit;
 use crate::State;
+use crate::shell::update_notice::UpdateNotice;
 
 const PRODUCT: &str = "Drive";
 const ONE_ACCOUNT: &str = "One Beebeeb account for Drive and Pass.";
@@ -38,7 +39,7 @@ const DELETED: &str = "This account has been deleted. We can't recover it.";
 const LOCK_NOTE: &str =
     "Five wrong tries lock an account for 30\u{a0}s to 15\u{a0}min. We email its owner an unlock link.";
 
-pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
+pub fn view(ui: &Ui, name: &str, update: Option<&UpdateNotice>, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(crate::theme::dark(cx));
     // On Windows, Enter presses the focused button or link (and Space does too).
     cx.web_focus();
@@ -64,6 +65,17 @@ pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
         Screen::PasswordChanged => view_recover::password_changed(&mut k, &t),
         Screen::Create(step) => super::view_create::view(ui, *step, &mut k, &t),
     };
+    // M11: signed out, or with a closed vault, this window is all there is. Only on the screens where nothing is under
+    // way, so a restart breaks off no sign-in. No frame draws it: the kit's banner and button under the column.
+    let closed_vault = ui.screen == Screen::UnlockVault && ui.lock_level() == Some(super::lock::Level::Vault);
+    let resting = (closed_vault || matches!(ui.screen, Screen::Welcome | Screen::SignIn | Screen::ContinueAs(_)))
+        && !ui.busy
+        && !ui.unlocking()
+        && !ui.passkey_waiting();
+    let column = match update.filter(|_| resting) {
+        Some(update) => column.child(update_block(update, &mut k, &t)),
+        None => column,
+    };
     au::page(
         name,
         PRODUCT,
@@ -75,6 +87,26 @@ pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
     .on_key(super::on_key)
 }
 
+/// The update on offer: its title and line, and Settings' button.
+fn update_block(update: &UpdateNotice, k: &mut Keys, t: &Theme) -> El {
+    let mut c = col().key("au-update").w_full().gap(space::S6).child(au::banner(
+        k,
+        Tone::Neutral,
+        &crate::frames::tray::icons::DOWNLOAD,
+        Some(&update.title()),
+        Some(&update.line()),
+        false,
+        t,
+    ));
+    if let Some(word) = update.button() {
+        c = c.child(
+            au::button(k, word, None, ButtonKind::Outline, ButtonSize::Md, ButtonState::Enabled, t)
+                .on_press_tx(|s: &mut State, _: &mut rune::Tx| crate::shell::host::install_update(s)),
+        );
+    }
+    c
+}
+
 /// The window with nothing in its column: the state was dropped (signed in) and the shell has
 /// not left this group yet.
 pub fn closed(name: &str, cx: &mut Cx<State>) -> El {
@@ -84,6 +116,22 @@ pub fn closed(name: &str, cx: &mut Cx<State>) -> El {
         PRODUCT,
         [&icons::LOCK, &icons::PEOPLE, &icons::GLOBE],
         au::column(),
+        &t,
+        cx,
+    )
+}
+
+/// First-run setup waits for the server's word about the plan (`EngineActions::plan_pending`). No frame draws the
+/// wait: the shared loading strip in this window's column.
+pub fn checking_plan(name: &str, cx: &mut Cx<State>) -> El {
+    use crate::ui::view_state::{ViewState, view_state};
+    let t = tokens::theme(crate::theme::dark(cx));
+    let words = "Checking your plan\u{2026}";
+    au::page(
+        name,
+        PRODUCT,
+        [&icons::LOCK, &icons::PEOPLE, &icons::GLOBE],
+        au::column().child(view_state(ViewState::Loading { words }, &t)),
         &t,
         cx,
     )
@@ -540,13 +588,9 @@ fn clock(seconds: u32) -> String {
 fn device(ui: &Ui, expired: bool, k: &mut Keys, t: &Theme) -> El {
     let mut c = au::column().child(back(t)).child(au::heading(
         "Sign in with another device",
-        Some(
-            if cfg!(target_os = "macos") {
-                "On a phone or computer where you're signed in to any Beebeeb app, open Account, then Approve a sign-in. Scan this code with its camera, then type the code below."
-            } else {
-                "On a phone or PC where you're signed in to any Beebeeb app, open Account, then Approve a sign-in. Scan this code with its camera, then type the code below."
-            },
-        ),
+        // The code is answered by Drive's own page (Settings, Security) and by the web page the QR code opens. Pass's
+        // "Sign in a new device" takes another kind of code.
+        Some("On a computer where you're signed in to Drive, open Settings, then Security, then Sign in a new device, and type the code below. Or scan this with your phone and type the code in its browser."),
         false,
         t,
     ));

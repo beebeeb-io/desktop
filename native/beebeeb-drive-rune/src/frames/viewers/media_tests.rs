@@ -582,10 +582,10 @@ fn a_table_selects_a_cell_moves_it_and_sorts_by_a_column() {
     click(&mut rt, "csv-th-1");
     assert_eq!(words(&rt, "csv-0-1"), "Harbourlight");
     assert_eq!(words(&rt, "csv-7-1"), "Studio");
-    // Edit opens it in Sheets: the button and Ctrl+E.
-    click(&mut rt, "tb-btn-0");
+    // Editing it in Sheets is not built: no Edit button, and Ctrl+E asks nothing.
+    assert!(!has(&rt, "tb-btn-0"));
     ctrl(&mut rt, Key::Command('e'));
-    assert_eq!(intents(&mut rt), [Intent::EditInSheets, Intent::EditInSheets]);
+    assert!(intents(&mut rt).is_empty());
     assert!(viewer(&rt).editor.is_none(), "a table is not edited as text");
 }
 
@@ -662,18 +662,6 @@ fn open_in_another_app_says_not_built_yet_until_something_takes_it() {
     let (mut rt, _) = recording(board::ZIP);
     click(&mut rt, "tb-btn-0");
     assert_eq!(words(&rt, "toast-text"), "Not built yet: Open in another app");
-}
-
-#[test]
-fn edit_in_sheets_says_not_built_yet_until_something_takes_it() {
-    crate::shell::intents::poll_drains_for_this_test();
-    let (mut rt, _) = recording(board::CSV);
-    ctrl(&mut rt, Key::Command('e'));
-    assert_eq!(words(&rt, "toast-text"), "Not built yet: Edit in Sheets");
-    press(&mut rt, Key::Down);
-    assert!(!has(&rt, "toast-text"));
-    click(&mut rt, "tb-btn-0");
-    assert_eq!(words(&rt, "toast-text"), "Not built yet: Edit in Sheets");
 }
 
 fn settle(rt: &mut Runtime<State>) {

@@ -62,6 +62,31 @@ impl StateDb {
         }
         Ok(Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0)))
     }
+    /// Whether the database at `path` has the form an older version gave it: a column or an index of today's schema is
+    /// missing, so the next [`StateDb::open`] writes them, which takes a while on a large library. Reads only. No
+    /// database, or one that cannot be read, answers no: the open itself says what is wrong with it.
+    pub(crate) fn has_an_older_form(path: &Path) -> bool {
+        fn form(conn: &Connection) -> Result<std::collections::BTreeSet<String>> {
+            conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+                 UNION SELECT m.name || '.' || c.name FROM sqlite_master m, pragma_table_info(m.name) c
+                 WHERE m.type = 'table'",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+        }
+        let missing = || -> Result<bool> {
+            let conn = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let today = Connection::open_in_memory()?;
+            Self::migrate_schema(&today)?;
+            Ok(!form(&today)?.is_subset(&form(&conn)?))
+        };
+        path.is_file() && missing().unwrap_or(false)
+    }
     /// Open an existing state database for reading only: no table is created or migrated, no row is written and
     /// the journal mode is left as it is, so a viewer can look at a database the engine owns. (SQLite itself may
     /// create the `-shm` side file of a WAL database; the database file is not written.)
@@ -517,6 +542,12 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // 0.9.4: its `renamed_elsewhere` group, the same way.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_renamed_elsewhere
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE last_error = '{STOPPED_RENAMED_ELSEWHERE}';"
+        ))?;
         // 0.9.4: `queue_hold_summary`'s groups of changes the account cannot take now read this alone, as the one above.
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS idx_operation_queue_account_refused
@@ -683,6 +714,7 @@ impl StateDb {
         super::backup_digest_cache::create_table(conn)?;
         super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;
+        super::backup_failures::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;
         // M13: the hash a staged copy was given while it was made. NULL on a copy an older version staged.
         ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;

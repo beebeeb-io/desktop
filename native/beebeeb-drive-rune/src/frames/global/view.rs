@@ -20,18 +20,25 @@ fn banner_el(kind: BannerKind, status: &source::GlobalStatus, t: &Theme) -> El {
         BannerKind::StorageAlmostFull => (Tone::Warn, &global_icons::STORAGE),
         BannerKind::Offline => (Tone::Neutral, &global_icons::OFFLINE),
         BannerKind::NotShared => (Tone::Neutral, &icons::SHARED),
+        BannerKind::Update => (Tone::Neutral, &crate::frames::tray::icons::DOWNLOAD),
     };
+    // The update's button and cross follow where it stands.
+    let update = status.update.as_ref().filter(|_| kind == BannerKind::Update);
+    let word = update.map_or(kind.action(), |update| update.button());
+    let dismissible = kind.dismissible() && update.is_none_or(|update| update.dismissible());
     let runs = sentence_of(kind, status);
     let b = Banner {
         tone,
         icon,
         runs: &runs,
-        action: kind.action().map(|word| (word, act_banner as banner::Handler)),
-        dismiss: kind.dismissible().then_some(dismiss_banner as banner::Handler),
+        action: word.map(|word| (word, act_banner as banner::Handler)),
+        dismiss: dismissible.then_some(dismiss_banner as banner::Handler),
     };
     match kind {
         // What is wrong, what it means and the steps: paragraphs that wrap, never one cut line.
         BannerKind::FinderOff => banner::banner_paragraphs(&b, t),
+        // The updater's reasons are whole sentences: they wrap.
+        BannerKind::Update if update.is_some_and(|update| !update.quiet()) => banner::banner_paragraphs(&b, t),
         _ => banner::banner(&b, t),
     }
 }

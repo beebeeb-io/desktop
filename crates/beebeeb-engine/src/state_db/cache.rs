@@ -57,7 +57,7 @@ impl StateDb {
     ///
     /// The engine's connection is shared by the sync tick, the transfers and the Cloud Files callbacks too, so the pages
     /// their queries read stay cached as well: this connection's cache can grow to the whole limit (the DB plus an
-    /// eighth, at most 128 MiB) and stays there. That is the memory bound D2 accepts.
+    /// eighth, at most 32 MiB) and stays there. That is the memory bound D2 accepts.
     pub fn fit_page_cache(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
@@ -255,11 +255,15 @@ impl StateDb {
     /// unpinned figure ([`Self::cache_bytes_by_effective_pin`]) counts is at most `max_unpinned_cache_bytes`:
     /// `(file_id, path, size_bytes)`, as [`Self::unpinned_local_files_for_dehydration`] gives them. Reads only:
     /// Free up space's own guards decide each file and record what it freed. A file opened at or after
-    /// `opened_before` is left out: a fetch may still be writing its bytes.
+    /// `opened_before` is left out: a fetch may still be writing its bytes. So is one in `left` (it could not be made
+    /// online only a moment ago): its bytes still count, so younger files are picked in its place, unless such files are
+    /// over the limit by themselves: no other file that goes would bring it under, so none does. `false` in `left`: it
+    /// has nothing on disk, so its bytes do not count.
     pub fn unpinned_local_files_over_limit(
         &self,
         max_unpinned_cache_bytes: i64,
         opened_before: i64,
+        left: &std::collections::HashMap<String, bool>,
     ) -> Result<Vec<(String, String, i64)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut total: i64 = conn.query_row(
@@ -269,6 +273,23 @@ impl StateDb {
         )?;
         let max = max_unpinned_cache_bytes.max(0);
         if total <= max {
+            return Ok(Vec::new());
+        }
+        let mut staying: i64 = 0;
+        {
+            let mut counted = conn.prepare_cached(&format!(
+                "SELECT cache_bytes FROM files WHERE file_id = ?1 AND {DOWNLOADED_FILE} AND NOT ({PINNED_SQL})"
+            ))?;
+            for (file_id, on_disk) in left {
+                let bytes: i64 = counted.query_row(params![file_id], |row| row.get(0)).optional()?.unwrap_or(0);
+                if *on_disk {
+                    staying = staying.saturating_add(bytes);
+                } else {
+                    total = total.saturating_sub(bytes);
+                }
+            }
+        }
+        if staying > max {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(&format!(
@@ -290,6 +311,9 @@ impl StateDb {
                 break;
             }
             let (file_id, path, size_bytes, cache_bytes) = row?;
+            if left.contains_key(&file_id) {
+                continue;
+            }
             total = total.saturating_sub(cache_bytes);
             picked.push((file_id, path, size_bytes));
         }

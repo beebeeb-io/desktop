@@ -542,7 +542,7 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
         let mut rt = window_on(signed_in(&server), SettingsPane::Account);
         wait_for(&mut rt, "the account", account_loaded);
         assert!(
-            text(&rt, "summary-account-plan-title").contains("Drive plan"),
+            text(&rt, "summary-account-plan-title").contains("Beebeeb plan"),
             "{mock:?}: the card is drawn"
         );
         for words in ["renews", "Renews", "2099"] {

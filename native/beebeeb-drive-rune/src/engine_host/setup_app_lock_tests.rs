@@ -36,19 +36,11 @@ impl Prompts {
 }
 
 fn app_lock(done: bool, now: Option<bool>) -> Vec<Outcome> {
-    vec![Outcome {
-        switch: Switch::AppLock,
-        done,
-        now,
-    }]
+    vec![Outcome::switched(Switch::AppLock, done, now)]
 }
 
 fn lock_after(done: bool) -> Outcome {
-    Outcome {
-        switch: Switch::LockAfter,
-        done,
-        now: None,
-    }
+    Outcome::switched(Switch::LockAfter, done, None)
 }
 
 /// The outcomes in a fixed order (two workers answer in either order).

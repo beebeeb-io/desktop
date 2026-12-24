@@ -9,8 +9,8 @@ use crate::source::DriveItem;
 use crate::theme::{icons, icons_files};
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
-use crate::ui::detail_pane::{action_button, encrypted_badge, meta_row, page_preview, pane, preview};
 use crate::ui::button::{self, ButtonKeys, ButtonState, Size, Variant};
+use crate::ui::detail_pane::{action_button, encrypted_badge, encrypted_words, meta_row, page_preview, pane, preview};
 use crate::ui::{banner, file_list, kit};
 use crate::State;
 use rune::{col, el, row, El, Span, Tx};
@@ -130,7 +130,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
     if let Some(v) = &d.versions {
         facts = facts.child(meta_row("detail-version-history", "Version history", v, true, t));
     }
-    facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    if !d.shared.is_empty() {
+        facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    }
 
     let offline = offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t);
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no
@@ -182,7 +184,7 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
                         .mt(2.0),
                 ),
         )
-        .child(encrypted_badge(t))
+        .child(encrypted_badge(encrypted_words(&item.name, item.is_folder), t))
         .children(note.map(|note| only_yours_note(note, t)))
         .child(facts)
         .child(offline)
@@ -196,9 +198,10 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
                     action_button("share", "Share\u{2026}", &icons::SHARE, t)
                         .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.ask_share(tx)),
                 )
-                .child(
+                // A folder has no versions.
+                .children((!item.is_folder).then(|| {
                     action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
-                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413"))),
-                ),
+                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413")))
+                })),
         )
 }

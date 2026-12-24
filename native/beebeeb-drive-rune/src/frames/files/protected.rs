@@ -26,7 +26,7 @@ use crate::theme::tokens::{type_, Theme};
 use crate::ui::backups_kit::{self, Md, TileTone};
 use crate::ui::banner::{self, Banner, Run, Tone};
 use crate::ui::button::{self, ButtonState, Size, Variant};
-use crate::ui::file_list::{format_date, pc_glyph, PcState};
+use crate::ui::file_list::{date_cell, pc_glyph, PcState};
 use crate::ui::file_row::{self, Column, RowLook, Width};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::view_state::{self, ViewState};
@@ -86,6 +86,10 @@ pub const REBUILT_WORDS: &str = concat!(
     ". Nothing was lost; your files are on the server."
 );
 
+/// What the window says once to a person whose 0.8.x became this app, in the same banner (`Ui::rebuilt`).
+pub const NEW_APP_WORDS: &str = "This is the new Beebeeb for Windows. Your files, your Beebeeb folder and your settings \
+                                 are where they were. Nothing was moved.";
+
 fn dismiss_rebuilt(s: &mut State, _: &mut Tx) {
     s.actions.protected.rebuilt = None;
 }
@@ -124,7 +128,9 @@ pub struct Ui {
     /// The window's `session_no` and the folder the source was last told is shown ([`FilesSource::folder_shown`]).
     told: Option<(u64, Option<String>)>,
     /// When the source was last told.
-    told_at: Option<std::time::Instant>,
+    pub(super) told_at: Option<std::time::Instant>,
+    /// [`State::places_wait`] at the last poll: its end is a change of its own (a read that failed says nothing).
+    waited: bool,
     /// The "local file list was rebuilt" words, taken from the source once and shown until Dismiss (the engine says
     /// it once per move, so it is gone after a restart too).
     pub rebuilt: Option<String>,
@@ -370,6 +376,15 @@ pub fn poll(s: &mut State) -> bool {
         s.actions.protected.rebuilt = Some(REBUILT_WORDS.to_string());
         return true;
     }
+    if s.actions.protected.rebuilt.is_none()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        // Polls run for a hidden window too, and the note is read once.
+        && s.shell.main_is_shown()
+        && s.actions.source.take_new_app_notice()
+    {
+        s.actions.protected.rebuilt = Some(NEW_APP_WORDS.to_string());
+        return true;
+    }
     // The source is told which folder is shown, once per folder and per session, before anything else: every way a
     // folder comes to be shown (a click, Back, a breadcrumb, the sidebar, a reset) ends here.
     s.tell_folder_shown();
@@ -377,7 +392,9 @@ pub fn poll(s: &mut State) -> bool {
     let late = s.late_changes();
     // A preview that is still being read (a source that answers it later).
     let previewing = super::preview::poll(s);
-    if super::session::poll(s) || late || previewing {
+    let waits = s.places_wait();
+    let wait_ended = std::mem::replace(&mut s.actions.protected.waited, waits) && !waits;
+    if super::session::poll(s) || late || previewing || wait_ended {
         return true;
     }
     let Some(root) = s.actions.source.backups_root() else {
@@ -543,7 +560,7 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
     } else {
         ("Date changed", "Shared", COL_SHARED_W)
     };
-    let columns = [
+    let mut columns = vec![
         Column::new("name", "Name", Width::Flex(1.0)),
         Column::new("date", date, Width::Fixed(COL_DATE_W)),
         Column::new("size", "Size", Width::Fixed(COL_SIZE_W)).align(Align::End),
@@ -556,7 +573,11 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
             .align(Align::Center)
             .spoken(concat!("On ", beebeeb_engine::device_word!())),
     ];
-    Some(columns.to_vec())
+    // As in Files (`Fit::sharing_known`): no Shared column where the source knows nothing about sharing.
+    if !root && !s.source.knows_shares() {
+        columns.retain(|column| column.key != "shared");
+    }
+    Some(columns)
 }
 
 /// One row of a protected folder (`.mk-row`): a device, a service's folder, or what is in one.
@@ -569,7 +590,7 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     let entry = s.actions.source.backup_entry(item);
     let selected = s.is_selected(i);
     let k = format!("row-{i}");
-    let date = format_date(&item.modified_at);
+    let date = date_cell(&item.modified_at);
     let meta = if selected { t.text_secondary } else { t.text_tertiary };
 
     let tile = file_row::tile_frame(&k)
@@ -631,28 +652,30 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     }
     let last = if root {
         let cell = row().key("status-cell").w(COL_STATUS_W).min_w(0.0).center_y();
-        match status {
+        Some(match status {
             Some(words) => cell.child(kit::label(format!("{k}-dash"), words, STATUS, meta).truncate()),
             None => cell,
-        }
+        })
     } else {
-        row()
-            .key("shared-cell")
-            .w(COL_SHARED_W)
-            .min_w(0.0)
-            .center_y()
-            .child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta))
+        s.source.knows_shares().then(|| {
+            row()
+                .key("shared-cell")
+                .w(COL_SHARED_W)
+                .min_w(0.0)
+                .center_y()
+                .child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta))
+        })
     };
-    let cells = vec![
+    let mut cells = vec![
         kit::label(format!("{k}-date"), date, type_::META_MONO, meta)
             .w(COL_DATE_W)
             .truncate(),
         kit::label(format!("{k}-size"), size, type_::META_MONO, meta)
             .w(COL_SIZE_W)
             .align(Align::End),
-        last,
-        pc,
     ];
+    cells.extend(last);
+    cells.push(pc);
     let look = RowLook {
         selected,
         ..RowLook::default()

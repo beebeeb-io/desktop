@@ -692,6 +692,31 @@ impl EngineBridge {
         decrypt_shared_name_with_key(&self.name_of_shared_file(root)?.key, root.file_name_encrypted.as_deref()?)
     }
 
+    /// The name of an approved incoming folder, from its row of the incoming list: the folder's key is in
+    /// `encrypted_folder_key`, and it opens the key the name is sealed with. The same steps as
+    /// [`Self::refresh_shared_roots`]; asks Beebeeb twice. [`KnownFolderName::Unreadable`]: Beebeeb answered and it did
+    /// not open; [`KnownFolderName::NotRead`]: not an approved folder, or its keys could not be fetched now.
+    pub(crate) async fn incoming_folder_name(&self, invite: &serde_json::Value) -> KnownFolderName {
+        let Some(root) = shared_root_from_invite(invite).filter(|root| root.is_folder && !root.claimed) else {
+            return KnownFolderName::NotRead;
+        };
+        let (folder_key, folder_keys) = match self.shared_folder_material(&root).await {
+            Ok(material) => material,
+            Err(error) => {
+                let not_fetched = anyhow::Error::from(error).chain().any(|cause| {
+                    cause.is::<crate::api_client::DesktopApiError>()
+                        || cause.is::<reqwest::Error>()
+                        || cause.is::<rusqlite::Error>()
+                });
+                return if not_fetched { KnownFolderName::NotRead } else { KnownFolderName::Unreadable };
+            }
+        };
+        self.decrypted_folder_root_name(&root, &folder_key, &folder_keys)
+            .as_deref()
+            .and_then(safe_shared_leaf_name)
+            .map_or(KnownFolderName::Unreadable, KnownFolderName::Named)
+    }
+
     /// For the tests of another crate: whether [`Self::shared_folder_material`] opens the folder. That function stays
     /// private (it returns the folder key); this one returns nothing but the refusal.
     #[cfg(any(test, feature = "test-support"))]

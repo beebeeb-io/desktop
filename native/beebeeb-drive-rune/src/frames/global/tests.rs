@@ -499,3 +499,62 @@ fn every_built_frame_draws_in_both_themes() {
     }
     assert_eq!(FRAMES.len(), 10);
 }
+
+/// M11: the window's one line for an offered update: last of the banners, dismissed per version, a failed
+/// press dismissed per press and never while one is worked on, gone with the offer, and never in the place of the first load.
+#[test]
+fn an_offered_update_is_one_banner_that_stays_dismissed_for_its_version() {
+    use crate::shell::update_notice::{Stage, UpdateNotice};
+    let status = Arc::new(std::sync::Mutex::new(GlobalStatus::default()));
+    let mut ui = Ui::new(Box::new(Counting { status: status.clone() }));
+    let kind = |ui: &Ui| ui.banner().map(|(kind, _)| kind);
+    assert_eq!(kind(&ui), None);
+    ui.update = Some(UpdateNotice::sample());
+    assert_eq!(kind(&ui), Some(BannerKind::Update));
+    let (_, shown) = ui.banner().expect("the line");
+    assert_eq!(sentence(&sentence_of(BannerKind::Update, &shown)), "Version 0.9.2 is available.");
+    status.lock().unwrap().sync_problems = 1;
+    assert_eq!(kind(&ui), Some(BannerKind::SyncProblem), "what is wrong with the files comes first");
+    status.lock().unwrap().sync_problems = 0;
+    *status.lock().unwrap() = board::loading();
+    assert_eq!(kind(&ui), None, "the first load keeps its strip");
+    *status.lock().unwrap() = GlobalStatus::default();
+    assert!(ui.dismiss());
+    assert_eq!(kind(&ui), None);
+    ui.update = Some(UpdateNotice {
+        stage: Stage::Failed,
+        says: Some("Nothing was installed.".into()),
+        ..UpdateNotice::sample()
+    });
+    assert_eq!(kind(&ui), Some(BannerKind::Update), "a press that failed is said");
+    assert!(ui.dismiss());
+    assert_eq!(kind(&ui), None, "and can be closed");
+    ui.update_pressed();
+    assert_eq!(kind(&ui), Some(BannerKind::Update), "the next press says it again");
+    ui.update = Some(UpdateNotice {
+        stage: Stage::Working,
+        ..UpdateNotice::sample()
+    });
+    assert!(!ui.dismiss(), "not while a press is worked on");
+    ui.update = Some(UpdateNotice {
+        version: "0.9.3".into(),
+        ..UpdateNotice::sample()
+    });
+    assert_eq!(kind(&ui), Some(BannerKind::Update), "another version");
+    ui.update = None;
+    assert_eq!(kind(&ui), None);
+}
+
+/// The line is drawn with Settings' button, and the sentence fits.
+#[test]
+fn the_update_line_is_drawn_with_its_button() {
+    use crate::shell::update_notice::UpdateNotice;
+    let mut state = init();
+    state.global.update = Some(UpdateNotice::sample());
+    let rt = runtime_of(state);
+    assert_eq!(
+        info(&rt, "banner-action-label").text.as_deref(),
+        UpdateNotice::sample().button()
+    );
+    assert!(find(&rt, "banner-dismiss").is_some());
+}

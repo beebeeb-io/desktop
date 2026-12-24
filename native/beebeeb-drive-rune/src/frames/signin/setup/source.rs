@@ -128,13 +128,26 @@ pub enum PasskeyAnswer {
 }
 
 /// How a change asked through the source ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub switch: Switch,
     /// The change was made.
     pub done: bool,
     /// What the switch is now, when that is known (after a change that failed it may not be).
     pub now: Option<bool>,
+    /// Step 3: the names of the folders that really started (switched on and backing up).
+    pub started: Vec<String>,
+    /// Step 3: the folders that were switched on but moved, and which folder to back up is not chosen yet.
+    pub waiting: Vec<String>,
+    /// Step 3: the folders that could not be switched on.
+    pub failed: Vec<String>,
+}
+
+impl Outcome {
+    /// An answer for a switch other than step 3's folders, which has no folders to report.
+    pub const fn switched(switch: Switch, done: bool, now: Option<bool>) -> Self {
+        Self { switch, done, now, started: Vec::new(), waiting: Vec::new(), failed: Vec::new() }
+    }
 }
 
 /// One folder the Windows app can back up (DW-0203), in the app's own order.
@@ -145,6 +158,27 @@ pub struct Folder {
     pub summary: String,
     /// On by default (Desktop, Documents, Pictures).
     pub on: bool,
+    /// It was moved (OneDrive does that), and which of the two to back up.
+    pub moved: Option<Moved>,
+}
+
+/// The question about a moved folder, and the answer given on this step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// OneDrive moved it; else the person or a policy did.
+    pub by_onedrive: bool,
+    /// Where it is now, and where it was before.
+    pub now: String,
+    pub default: String,
+    /// `true`: the folder where it is now, with its files. `false`: the one in its default place. `None`: not answered.
+    pub choice: Option<bool>,
+}
+
+impl Folder {
+    /// Switched on, and which folder to back up is not said yet: backing it up waits for the answer.
+    pub fn waits_for_an_answer(&self) -> bool {
+        self.on && self.moved.as_ref().is_some_and(|moved| moved.choice.is_none())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +325,8 @@ pub trait SetupSource {
     }
     /// Try again after a failed read of step 3's folders.
     fn retry_backups(&mut self) {}
+    /// Step 3 is shown now: its folders are read again (OneDrive can have moved one since setup opened).
+    fn backups_shown(&mut self) {}
     /// Try again after a failed read of step 4's preview setting.
     fn retry_previews(&mut self) {}
     /// Whether the first run still has to ask for the sync folder, and what it suggests.
@@ -378,6 +414,8 @@ pub trait SetupSource {
     }
     /// "Continue" on step 2. Engine: `app_lock::set(on, after)`.
     fn set_app_lock(&mut self, on: bool, after: LockAfter);
+    /// Which of its two places the moved folder of this name is backed up from; said before [`Self::start_backup`].
+    fn answer_moved(&mut self, _folder: &str, _where_it_is_now: bool) {}
     /// "Turn on backup". Engine: `backup::start(folders)`: the first backup runs in the background.
     fn start_backup(&mut self, folders: &[String]);
     /// "Continue" on step 4, and "Done" in the compare view. Engine: `previews::set(size, format)`.
@@ -514,6 +552,7 @@ impl SetupSource for FixtureSetupSource {
             name: name.into(),
             summary: summary.into(),
             on,
+            moved: None,
         })
         .collect()
     }

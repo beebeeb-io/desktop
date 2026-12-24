@@ -1,0 +1,199 @@
+//! The pull beside a queue step. A step runs for as long as there is something to send, hours for a large upload, and
+//! the loop's own pull waits for it: until the step ends, this asks for the other devices' changes every
+//! [`PULL_EVERY`] and applies them.
+//!
+//! It is polled with the step, on the runner's own task: it ends with it, and holds nothing after it.
+
+use super::*;
+use std::future::Future;
+
+/// How often the change log is asked for beside a step: with the request and the apply, a change is here well within
+/// half a minute.
+pub(super) const PULL_EVERY: Duration = Duration::from_secs(10);
+/// Windows: how long at least between two placeholder passes beside a step. They list every folder of the sync folder,
+/// so they also never take more than a tenth of the time ([`next_places_at`]).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const PLACES_EVERY: Duration = Duration::from_secs(60);
+
+/// Who holds the lock of the pulls ([`LoopState::pull`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PullLock {
+    /// The step's caller already does (the step beside a running tick).
+    Held,
+    /// Nobody: it is taken for each apply, and an apply that finds it taken is left to the next one.
+    Free,
+}
+
+/// What a pull beside a step works with.
+#[derive(Clone)]
+pub(super) struct BesidePull {
+    pub(super) bridge: Arc<EngineBridge>,
+    pub(super) sync_root: PathBuf,
+    pub(super) state: Arc<LoopState>,
+    pub(super) paused: Arc<AtomicBool>,
+    pub(super) tracker: Arc<StatusTracker>,
+    #[cfg(target_os = "windows")]
+    pub(super) kept: Arc<crate::engine_bridge::KeptRefetch>,
+}
+
+impl BesidePull {
+    /// Run `step` to its end, with a pull every [`PULL_EVERY`] beside it. How many items those pulls changed is kept for
+    /// the tick ([`LoopState::changed_beside`]).
+    pub(super) async fn beside<T>(&self, lock: PullLock, step: impl Future<Output = T>) -> T {
+        self.beside_every(PULL_EVERY, lock, step).await
+    }
+
+    pub(super) async fn beside_every<T>(
+        &self,
+        every: Duration,
+        lock: PullLock,
+        step: impl Future<Output = T>,
+    ) -> T {
+        let (over, ended) = tokio::sync::watch::channel(false);
+        let step = async {
+            let out = step.await;
+            let _ = over.send(true);
+            out
+        };
+        tokio::join!(step, self.pulls(every, lock, ended)).0
+    }
+
+    async fn pulls(&self, every: Duration, lock: PullLock, mut ended: tokio::sync::watch::Receiver<bool>) {
+        #[cfg(target_os = "windows")]
+        let mut places = Places::default();
+        loop {
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(|over| *over) => break,
+                () = tokio::time::sleep(every) => {}
+            }
+            if self.bridge.is_stopping() {
+                break;
+            }
+            if self.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            // Only the request is given up when the step ends (the tick that follows asks again), never an apply: that
+            // one is short, and it is dropped by a stop alone.
+            let asked = tokio::select! {
+                biased;
+                _ = ended.wait_for(|over| *over) => break,
+                () = self.stopping() => break,
+                asked = self.bridge.ask_ops_beside() => asked,
+            };
+            let ids = match asked {
+                Ok(None) => Vec::new(),
+                Ok(Some(page)) => {
+                    let _turn = match lock {
+                        PullLock::Held => None,
+                        PullLock::Free => match self.state.pull.try_lock() {
+                            Ok(turn) => Some(turn),
+                            Err(_) => continue,
+                        },
+                    };
+                    tokio::select! {
+                        biased;
+                        () = self.stopping() => break,
+                        applied = self.bridge.apply_ops_beside(&self.sync_root, &page) => match applied {
+                            Ok(ids) => ids,
+                            Err(error) => {
+                                tracing::warn!(%error, "the pull beside a queue step did not complete; the next one retries");
+                                continue;
+                            }
+                        },
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the pull beside a queue step got no answer; the next one retries");
+                    continue;
+                }
+            };
+            if !ids.is_empty() {
+                self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
+                tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
+                self.tracker.note_change();
+                if signal_file_provider_working_set(self.bridge.db(), "remote_changes_applied", &ids) {
+                    #[cfg(target_os = "macos")]
+                    owe_working_set_signal(&ids);
+                }
+                self.stale_copies().await;
+            }
+            #[cfg(target_os = "windows")]
+            places.after_a_pull(&self.sync_root, !ids.is_empty()).await;
+        }
+    }
+
+    async fn stopping(&self) {
+        while !self.bridge.is_stopping() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Task 2523 (F1), as the tick runs it: another device's version reaches the copy on this PC. On Linux it queues
+    /// downloads, which the running step takes up.
+    async fn stale_copies(&self) {
+        // Windows: freeing work, so it waits for the start-up guard's pass (spec U4).
+        #[cfg(target_os = "windows")]
+        if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+            return;
+        }
+        let (bridge, root) = (self.bridge.clone(), self.sync_root.clone());
+        match tokio::task::spawn_blocking(move || bridge.refresh_stale_copies(&root)).await {
+            #[cfg(target_os = "windows")]
+            Ok(Ok(pass)) if !pass.refetch.is_empty() => crate::engine_bridge::spawn_kept_batch(
+                self.bridge.clone(),
+                self.sync_root.clone(),
+                self.kept.clone(),
+                pass.refetch,
+                self.paused.clone(),
+            ),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "stale copies: the pass did not complete; next tick retries"),
+            Err(error) => tracing::warn!(%error, "stale copies: the pass panicked; next tick retries"),
+        }
+    }
+}
+
+/// When the next placeholder pass beside a step may run, after one that took `took` ended at `now`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn next_places_at(now: std::time::Instant, took: Duration) -> std::time::Instant {
+    now + PLACES_EVERY.max(took.saturating_mul(10))
+}
+
+/// Windows: the placeholders of what the pulls beside a step brought.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct Places {
+    owed: bool,
+    not_before: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "windows")]
+impl Places {
+    async fn after_a_pull(&mut self, sync_root: &Path, changed: bool) {
+        self.owed |= changed;
+        let began = std::time::Instant::now();
+        if !self.owed || self.not_before.is_some_and(|at| began < at) {
+            return;
+        }
+        self.owed = false;
+        let root = sync_root.to_path_buf();
+        if let Err(error) = tokio::task::spawn_blocking(move || crate::windows_cf::placeholder_passes(&root)).await {
+            tracing::warn!(%error, "placeholder pass panicked; next tick retries");
+        }
+        self.not_before = Some(next_places_at(std::time::Instant::now(), began.elapsed()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On an account whose folders take half a minute to list, the pass runs once in five minutes, not back to back.
+    #[test]
+    fn the_placeholder_pass_beside_a_step_takes_at_most_a_tenth_of_the_time() {
+        let now = std::time::Instant::now();
+        assert_eq!(next_places_at(now, Duration::from_millis(5)), now + PLACES_EVERY);
+        assert_eq!(next_places_at(now, Duration::from_secs(30)), now + Duration::from_secs(300));
+    }
+}
