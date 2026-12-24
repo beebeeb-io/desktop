@@ -31,8 +31,8 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
 
 /// The trash `op` was queued in this transaction. When it is a folder's, the trashes of what is in it leave the queue:
 /// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the
-/// restores that wait. Found by `parent_id`,
-/// never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
+/// restores that wait: `op` keeps those in mind, for when it is taken back itself ([`ask_again_conn`]). Found by
+/// `parent_id`, never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
 /// move to another folder was not sent (its own trash may have ended that move), because the server still has it where it
 /// was, outside this folder perhaps. And
 /// a trash whose item has another operation on its way: that one's landing asks for it. Windows only: elsewhere the
@@ -44,10 +44,15 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
     let Some(folder_id) = op.file_id.as_deref() else {
         return Ok(0);
     };
-    tx.execute(
+    let mut restores = HashSet::new();
+    let own = tx.execute(
         "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
         params![folder_id],
     )?;
+    if own != 0 {
+        restores.insert(folder_id.to_string());
+        note_restores_conn(tx, &op.op_id, &restores)?;
+    }
     // What an earlier trash of it ended is over, unless that one is still in the queue.
     tx.execute(
         "DELETE FROM sync_state WHERE key = ?1 || ?2
@@ -72,8 +77,8 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                      OR CASE WHEN json_valid(m.metadata_json)
                          THEN json_extract(m.metadata_json, '$.parent_changed') END = 1))";
     // `CROSS JOIN` and `+` fix the plan: by `parent_id`, never all rows of the account once per item in the folder.
-    tx.execute(
-        &format!(
+    let dropped: Vec<(String, String, String)> = tx
+        .prepare(&format!(
             "WITH RECURSIVE inside(file_id) AS (
                  SELECT f.file_id FROM files f
                   WHERE f.parent_id = ?1 AND +f.namespace = ?3 AND NOT {MOVE_UNSENT}
@@ -87,10 +92,92 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND file_id IN (SELECT file_id FROM inside)
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                  WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)
-                AND NOT EXISTS (SELECT 1 FROM sync_state WHERE key = ?4 || operation_queue.file_id)"
-        ),
-        params![folder_id, op.op_id, kind, super::new_in_share::ENDED_MOVES_KEY],
-    )
+                AND NOT EXISTS (SELECT 1 FROM sync_state WHERE key = ?4 || operation_queue.file_id)
+              RETURNING kind, file_id, {RESTORES_SQL}"
+        ))?
+        .query_map(params![folder_id, op.op_id, kind, super::new_in_share::ENDED_MOVES_KEY], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<_>>()?;
+    let known = restores.len();
+    for (kind, file_id, kept) in &dropped {
+        restores.extend(ids_of(kept));
+        if kind == OperationKind::RestoreFile.as_str() {
+            restores.insert(file_id.clone());
+        }
+    }
+    if restores.len() != known {
+        note_restores_conn(tx, &op.op_id, &restores)?;
+    }
+    Ok(dropped.len())
+}
+
+/// The items a queued trash took a waiting restore from, a JSON list of ids.
+const RESTORES_SQL: &str = "COALESCE(CASE WHEN json_valid(metadata_json)
+                                      THEN json_extract(metadata_json, '$.restores') END, '[]')";
+
+fn ids_of(list: &str) -> Vec<String> {
+    serde_json::from_str(list).unwrap_or_default()
+}
+
+fn note_restores_conn(tx: &Connection, op_id: &str, restores: &HashSet<String>) -> Result<()> {
+    tx.execute(
+        "UPDATE operation_queue SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.restores', json(?2))
+          WHERE op_id = ?1",
+        params![op_id, serde_json::json!(restores).to_string()],
+    )?;
+    Ok(())
+}
+
+/// What the waiting trash of `file_id` took a restore from ([`drop_trashes_inside_conn`]).
+fn restores_of_trash_conn(tx: &Connection, file_id: &str) -> Result<Vec<String>> {
+    let lists: Vec<String> = tx
+        .prepare_cached(&format!(
+            "SELECT {RESTORES_SQL} FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'"
+        ))?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    Ok(lists.iter().flat_map(|list| ids_of(list)).collect())
+}
+
+/// A trash was taken back that had dropped the restores of `items`. The account still has those in its Trash, from the
+/// delete before, and they are live here: it is asked for them again, or they would leave this PC with its next list.
+fn ask_again_conn(tx: &Connection, items: &[String]) -> Result<()> {
+    for file_id in items {
+        let owed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND status != 'trashing')
+                AND NOT EXISTS(SELECT 1 FROM operation_queue
+                                WHERE file_id = ?1 AND kind IN ('restore_file', 'trash_file'))",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        if !owed {
+            continue;
+        }
+        let now = now_secs();
+        insert_operation_conn(
+            tx,
+            &PendingOperation {
+                op_id: uuid::Uuid::new_v4().to_string(),
+                kind: OperationKind::RestoreFile,
+                file_id: Some(file_id.clone()),
+                parent_id: None,
+                target_path: None,
+                metadata_json: Some(serde_json::json!({ "operation": "restore_file" }).to_string()),
+                payload_path: None,
+                base_version: None,
+                base_object_version_id: None,
+                attempts: 0,
+                max_attempts: 25,
+                next_retry_at: now,
+                last_error: None,
+                backup_source_key: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The create `c` of a file, in the queue, that no attempt has sent: its folder is not made yet, or it is in a folder
@@ -387,6 +474,7 @@ pub(super) fn end_trash_conn(
         params![op_id],
         |row| row.get(0),
     )?;
+    let restores = restores_of_trash_conn(tx, file_id)?;
     tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
     let goes_with_its_folder: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
@@ -403,6 +491,7 @@ pub(super) fn end_trash_conn(
     for row in rows_of_trash_conn(tx, file_id, &before)? {
         take_back_conn(tx, &row, false, false)?;
     }
+    ask_again_conn(tx, &restores)?;
     if let Some(end) = listed {
         super::refused_deletes::note_refused_delete_conn(tx, file_id, end)?;
     }
@@ -639,6 +728,7 @@ impl StateDb {
         let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
             return Ok(false);
         };
+        let restores = restores_of_trash_conn(&tx, file_id)?;
         // The trash that may have been sent becomes the restore, due at once.
         tx.execute(
             "UPDATE operation_queue
@@ -655,6 +745,7 @@ impl StateDb {
         for row in &rows {
             take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
         }
+        ask_again_conn(&tx, &restores)?;
         tx.commit()?;
         Ok(true)
     }
@@ -701,6 +792,7 @@ impl StateDb {
         let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
             return Ok(false);
         };
+        let restores = restores_of_trash_conn(&tx, file_id)?;
         let taken = tx.execute(
             "DELETE FROM operation_queue
               WHERE file_id = ?1 AND kind = 'trash_file' AND (attempts = 0 OR last_error = ?2) AND claim_id IS NULL",
@@ -712,6 +804,7 @@ impl StateDb {
         for row in &rows {
             take_back_conn(&tx, row, here.contains(&row.file_id), stays.contains(&row.file_id))?;
         }
+        ask_again_conn(&tx, &restores)?;
         tx.commit()?;
         Ok(true)
     }

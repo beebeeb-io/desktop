@@ -788,3 +788,26 @@ async fn a_delete_the_journal_names_trashes_nothing_that_is_not_certain() {
         .collect();
     assert_eq!(trashed, std::collections::BTreeSet::from([id(0), id(5)]), "{:?}", f.ops());
 }
+
+/// 0.9.5: a folder is put back after its delete reached the account, deleted again and put back again before anything
+/// was sent: the account still has it in the Trash from the first delete, so it is asked for the folder all the same.
+#[tokio::test]
+async fn a_folder_put_back_twice_is_still_asked_for() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/a.txt", b"hello");
+    let reports = f.root.join("Reports");
+    f.deleted(&reports, None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&reports, OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    assert_eq!(f.ops()[0].kind, OperationKind::RestoreFile);
+    f.deleted(&reports, None).await;
+    assert!(f.ops().iter().all(|op| op.kind == OperationKind::TrashFile), "{:?}", f.ops());
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::RestoreFile, Some(OLD)));
+}

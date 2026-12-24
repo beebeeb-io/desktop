@@ -2084,10 +2084,16 @@ pub(super) fn apply_sync_op(
                 // item is hidden locally — that part of 0802 stands), and
                 // report the ids so the working-set signal fires.
                 let _landing = trash_landing();
-                let marked = bridge.db().mark_subtree_trashing(id)?;
-                remove_pruned_placeholders(bridge.db(), sync_root, &marked);
+                let put_back = bridge.db().put_back_here()?;
+                let mut marked = bridge.db().mark_subtree_trashing(id)?;
                 applied.push(id.to_string());
                 applied.extend(marked.iter().map(|row| row.file_id.clone()));
+                // Put back here, and the account refused to restore it: what is on this PC can be the last copy.
+                for row in &mut marked {
+                    row.was_trashing = put_back.contains(&row.file_id);
+                }
+                let marked = leave_what_was_put_back(bridge.db(), sync_root, marked);
+                remove_pruned_placeholders(bridge.db(), sync_root, &marked);
             }
             None => {
                 let orphans = bridge.db().delete_orphaned_children_of_absent_folder(id)?;

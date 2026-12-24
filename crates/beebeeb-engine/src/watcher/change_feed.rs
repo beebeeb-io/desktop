@@ -325,6 +325,9 @@ mod usn {
         deleted: BTreeSet<u64>,
         /// The files that were renamed to a place that cannot be opened.
         unplaced_files: BTreeSet<u64>,
+        /// Whether the place a file was renamed from last is in the sync folder: one that was moved out of it and is thrown
+        /// away later was not deleted here.
+        left_from_here: HashMap<u64, bool>,
     }
 
     impl UsnFeed {
@@ -394,6 +397,7 @@ mod usn {
                     unplaced: HashMap::new(),
                     deleted: BTreeSet::new(),
                     unplaced_files: BTreeSet::new(),
+                    left_from_here: HashMap::new(),
                 };
                 let mut buf = vec![0u8; BUF];
                 if feed.read(&mut buf).is_some() {
@@ -454,6 +458,7 @@ mod usn {
             self.forget_places();
             self.deleted.clear();
             self.unplaced_files.clear();
+            self.left_from_here.clear();
             self.lose_folders();
         }
 
@@ -531,11 +536,22 @@ mod usn {
                 if !self.unplaced_files.remove(&file) && self.parent_path(parent).is_none() {
                     return;
                 }
+            } else if reason & USN_REASON_RENAME_OLD_NAME != 0 {
+                let here = self.parent_path(parent).is_some();
+                if self.left_from_here.len() >= MAX_DELETED {
+                    self.left_from_here.clear();
+                }
+                self.left_from_here.insert(file, here);
+                return;
             } else if reason & USN_REASON_RENAME_NEW_NAME != 0 {
                 self.unplaced_files.remove(&file);
                 if self.parent_path(parent).is_some() {
                     // Put back, or only renamed.
                     self.deleted.remove(&file);
+                    return;
+                }
+                // Kept after this: the record comes again when the file is closed. Without one nothing is sent.
+                if self.left_from_here.get(&file) != Some(&true) {
                     return;
                 }
                 match self.is_in_the_bin(parent) {
