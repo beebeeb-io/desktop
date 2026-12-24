@@ -109,6 +109,10 @@ pub trait DriveSource: Send + 'static {
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError>;
     /// `None`: this source cannot know the account's used and total bytes (they are the server's).
     fn storage(&self) -> Option<StorageSummary>;
+    /// Whether a row says who its item is shared with. `false`: the list has no Shared column.
+    fn knows_shares(&self) -> bool {
+        true
+    }
 }
 
 /// "1 item", "48 items": a folder's count, in one place.

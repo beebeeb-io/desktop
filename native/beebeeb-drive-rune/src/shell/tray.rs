@@ -5,6 +5,7 @@
 //! says what 0.8.x said for the same state. The menu is the board's (DW-1231), not 0.8.x's.
 
 use super::identity::AppIdentity;
+use super::update_notice::UpdateNotice;
 
 /// What the sync engine last said, as far as the b needs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,7 +38,8 @@ pub struct TrayInputs {
     pub paused: bool,
     /// Beebeeb is in File Explorer (the sync root is registered).
     pub explorer_ready: bool,
-    pub update_available: bool,
+    /// The update on offer (`shell::update_notice`).
+    pub update: Option<UpdateNotice>,
     /// The account's storage is full (DW-1209, "Your storage is full"). It can hold while the
     /// engine is offline or stopped, and wins over both (DW-1201's order).
     pub storage_full: bool,
@@ -235,13 +237,24 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         (I::Stopped, "Stopped", "stopped")
     } else if inputs.conflicts > 0 {
         (I::NeedsDecision, "Needs a decision", "needs a decision")
-    } else if inputs.update_available {
+    } else if inputs.update.is_some() {
         (I::UpToDate, "Update available", "update available")
     } else if inputs.engine == EngineState::Syncing || inputs.files_remaining.unwrap_or(0) > 0 {
         (I::Syncing, "Syncing", "syncing")
     } else {
         // Only `Idle` is left: the engine's last check reached Beebeeb and left nothing to do.
         (I::UpToDate, "Up to date", "up to date")
+    };
+    let left_click = if inputs.signed_in || inputs.session_expired {
+        LeftClick::ToggleFlyout
+    } else {
+        LeftClick::OpenSignIn
+    };
+    // Signed out, a click opens the sign-in window, which says it too.
+    let state = if left_click == LeftClick::OpenSignIn && inputs.update.is_some() {
+        "signed out, update available"
+    } else {
+        state
     };
     let name = identity.product_name();
     let tooltip = format!("{name}: {state}");
@@ -267,11 +280,6 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         // Quit lives only here, and always works.
         item(MenuAction::Quit, format!("Quit {name}"), true),
     ];
-    let left_click = if inputs.signed_in || inputs.session_expired {
-        LeftClick::ToggleFlyout
-    } else {
-        LeftClick::OpenSignIn
-    };
     TrayModel {
         icon,
         label,
@@ -379,7 +387,7 @@ mod tests {
                 "Beebeeb: needs a decision",
             ),
             (
-                with(|i| i.update_available = true),
+                with(|i| i.update = Some(UpdateNotice::sample())),
                 TrayIconState::UpToDate,
                 "Update available",
                 "Beebeeb: update available",
@@ -450,7 +458,7 @@ mod tests {
             locked: true,
             paused: true,
             explorer_ready: true,
-            update_available: true,
+            update: Some(UpdateNotice::sample()),
             storage_full: true,
             conflicts: 4,
             engine: EngineState::Offline,
@@ -500,7 +508,7 @@ mod tests {
         assert_eq!(label(&inputs), "Needs a decision");
         inputs.conflicts = 0;
         assert_eq!(label(&inputs), "Update available");
-        inputs.update_available = false;
+        inputs.update = None;
         assert_eq!(label(&inputs), "Syncing");
         inputs.engine = EngineState::Idle;
         inputs.files_remaining = None;

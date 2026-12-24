@@ -697,7 +697,7 @@ fn board_notifications() -> Notifications {
             (
                 "Your account".into(),
                 vec![
-                    alert("Shared with you", "When someone shares a file with you", true),
+                    alert("Share links", "When you share a file by link", true),
                     alert("File updates", "When a file changes on another device", false),
                     alert("Storage warnings", "When you're close to your limit", true),
                 ],
@@ -705,7 +705,6 @@ fn board_notifications() -> Notifications {
             (
                 concat!("Sync on ", beebeeb_engine::device_word!()).into(),
                 vec![
-                    alert("Sync stopped", "When files couldn't upload", true),
                     alert("Files need a decision", "When a file changed in two places", true),
                     alert(
                         "Sync finished",
@@ -721,13 +720,6 @@ fn board_notifications() -> Notifications {
                         "When downloaded files near their limit",
                         true,
                     ),
-                ],
-            ),
-            (
-                concat!("Backups on ", beebeeb_engine::device_word!()).into(),
-                vec![
-                    alert("Backup finished", "When a backup completes", false),
-                    alert("Backup needs attention", "Such as a folder that can't be read", true),
                 ],
             ),
         ],

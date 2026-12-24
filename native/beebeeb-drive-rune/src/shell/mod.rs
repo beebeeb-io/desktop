@@ -69,6 +69,7 @@ pub mod storage_view;
 pub mod surfaces;
 pub mod tray;
 pub mod tray_tip_window;
+pub mod update_notice;
 // Rendered by `platform/windows.rs`; tested (and looked at) on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod tray_icon;
@@ -753,14 +754,18 @@ fn engine_not_opened(
         OpenError::OtherServer(other) => refuse_start(platform, launch, identity, &other.to_string()),
         OpenError::CredentialsWithoutData(alone) => refuse_start(platform, launch, identity, &alone.to_string()),
         OpenError::Failed(error) => {
+            // The technical reason is for the log; the box says what the person can do.
+            let name = identity.product_name();
+            host::log(format!("{name} could not open its data on this computer. {error}"));
             let message = format!(
-                "{} could not open its data on this computer. {error}",
-                identity.product_name()
+                "{name} couldn\u{2019}t start on {device}. Restart {device} and open {name} again. If it still \
+                 doesn\u{2019}t start, email support@beebeeb.io.",
+                device = beebeeb_engine::device_word!()
             );
             host::log(&message);
             // Ended on purpose: the next start does not say that Beebeeb closed unexpectedly.
             crate::log_file::crash::clean_end();
-            platform.show_start_refusal(identity.product_name(), &message);
+            platform.show_start_refusal(name, &message);
             1
         }
     }

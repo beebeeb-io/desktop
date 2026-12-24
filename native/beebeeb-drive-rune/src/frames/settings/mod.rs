@@ -772,6 +772,7 @@ pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
     }
     if press != source::Press::Wait {
         end_consent(s);
+        s.global.update_pressed();
     }
     // Nothing typed is offered for dropping for an update that would be refused anyway.
     if press != source::Press::Wait && holds(s) && s.settings.source.update_refused_before_asking() {

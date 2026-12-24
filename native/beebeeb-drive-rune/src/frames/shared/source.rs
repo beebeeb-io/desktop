@@ -481,6 +481,14 @@ fn from(id: &str, name: &str, kind: Kind, date: &str, size: &str, who: (&str, &s
 }
 
 impl BoardShared {
+    /// A test's link to another kind of item (the board's links are all to files).
+    #[cfg(test)]
+    pub(crate) fn set_link_kind(&mut self, id: &str, kind: Kind) {
+        for link in self.links.iter_mut().filter(|l| l.id == id) {
+            link.kind = kind;
+        }
+    }
+
     /// Share with someone by their email address (DW-0514); they show as invited until they
     /// accept. `false`: no such share, or they are on it already. The board's own: the engine path is
     /// `start_invite`.

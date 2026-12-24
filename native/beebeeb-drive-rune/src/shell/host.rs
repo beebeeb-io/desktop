@@ -289,6 +289,11 @@ impl Shell {
         self.wiring.window.clone()
     }
 
+    /// The update on offer changed (`update_notice::follow`): the next [`Shell::refresh`] shows it.
+    pub(crate) fn set_update(&self, update: Option<super::update_notice::UpdateNotice>) {
+        self.actions.set_update(update);
+    }
+
     /// Asks the engine to start syncing; refused while another agent holds the profile.
     pub fn start_sync(&self) {
         if let Err(error) = self.actions.start_sync() {
@@ -744,6 +749,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::frames::settings::poll(s, tx);
+    changed |= super::update_notice::follow(s);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
@@ -785,7 +791,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         // gate that was moved by a refresh outside this poll (the b's menu) still gets, or loses, its first run,
         // and its start (the same condition `on_gate_change` uses).
         let another_account = first_run_of.is_some_and(|before| before.as_deref() != s.shell.app.account());
-        if another_account || s.setup.is_some() != first_run_shows {
+        let waits = s.setup.is_none() && s.shell.actions.plan_pending();
+        if another_account || s.setup.is_some() != (first_run_shows && !waits) {
             start_first_run(s);
             let gate = s.shell.app.gate();
             if gate == super::app::GateState::FirstRun || gate == super::app::GateState::Ready {
@@ -1139,6 +1146,18 @@ fn print_phrase(s: &mut State) {
     }
 }
 
+/// The update button outside Settings (the Files window's line, the sign-in window, the flyout): what Settings'
+/// button does, with its question about an open document's unsaved changes.
+pub(crate) fn install_update(s: &mut State) {
+    let press = match s.global.update.as_ref().map(|update| update.stage) {
+        Some(super::update_notice::Stage::Working) | None => return,
+        Some(super::update_notice::Stage::DownloadPage) => crate::frames::settings::source::Press::DownloadPage,
+        Some(_) => crate::frames::settings::source::Press::Restart,
+    };
+    crate::frames::settings::press_update_asking(s, press);
+    super::update_notice::follow(s);
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -1226,8 +1245,10 @@ fn start_first_run(s: &mut State) {
     let Some(make) = &s.setup_source else {
         return;
     };
-    s.setup =
-        (s.shell.app.gate() == super::app::GateState::FirstRun).then(|| crate::frames::signin::setup::Ui::new(make()));
+    // The server may still say that there is no plan, which would take the first run away again: it waits for that
+    // answer ("Checking your plan…", `setup::frame`).
+    let due = s.shell.app.gate() == super::app::GateState::FirstRun && !s.shell.actions.plan_pending();
+    s.setup = due.then(|| crate::frames::signin::setup::Ui::new(make()));
 }
 
 /// The refusal modal (the owner's ruling Q3 on the sync-start contract): it opens once per refused start attempt,

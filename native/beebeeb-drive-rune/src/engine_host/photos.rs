@@ -2442,6 +2442,13 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             .then(|| held.clone())
     }
 
+    fn can_play_video(&self, id: PhotoId) -> bool {
+        playback_here()
+            && crate::media::shell_player().is_some()
+            && self.engine.has_session()
+            && self.file_of(id).is_some_and(|file| file.video)
+    }
+
     fn play_video(&mut self, id: PhotoId) -> Option<crate::media::player::PlayerHandle> {
         let player = crate::media::shell_player()?;
         self.play_with(

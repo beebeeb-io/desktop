@@ -136,6 +136,8 @@ fn player(ui: &Ui, viewing: &Viewing, seconds: u32, t: &Theme) -> El {
     let playing = ui.viewer.as_ref().is_some_and(|v| v.playing);
     let played = viewing.played_ms as f32 / (seconds.max(1) as f32 * 1000.0);
     let _ = t;
+    // A length this PC cannot say is not written as 0:00 over a real video.
+    let timed = seconds > 0 || !ui.source.answers_later();
     row()
         .key("ph-player")
         .pin(Some(24.0), None, Some(24.0), Some(20.0))
@@ -159,12 +161,9 @@ fn player(ui: &Ui, viewing: &Viewing, seconds: u32, t: &Theme) -> El {
             .focusable(true)
             .on_press(|s: &mut State| s.photos.play_pause()),
         )
-        .child(kit::label(
-            "ph-player-text-0",
-            length(viewing.played_ms / 1000),
-            style::CAP_MONO,
-            white,
-        ))
+        .children(timed.then(|| {
+            kit::label("ph-player-text-0", length(viewing.played_ms / 1000), style::CAP_MONO, white)
+        }))
         .child(
             el().key("ph-player-track")
                 .role("progressbar")
@@ -182,18 +181,21 @@ fn player(ui: &Ui, viewing: &Viewing, seconds: u32, t: &Theme) -> El {
                         .fill(white),
                 ),
         )
-        .child(kit::label("ph-player-text-1", length(seconds), style::CAP_MONO, white))
-        // The board's own note on this bar: the system player draws the real controls on Windows.
-        .child(kit::label(
-            "ph-player-text-2",
-            if cfg!(target_os = "macos") {
-                "macOS draws the player controls"
-            } else {
-                "Windows draws the player controls"
-            },
-            style::CAP,
-            white.alpha(0.7),
-        ))
+        .children(timed.then(|| kit::label("ph-player-text-1", length(seconds), style::CAP_MONO, white)))
+        // The board's own note on its drawing of this bar (DW-0611: the system player's controls, drawn for
+        // reference). Never said over a real video, whose controls Beebeeb draws.
+        .children((!ui.source.answers_later()).then(|| {
+            kit::label(
+                "ph-player-text-2",
+                if cfg!(target_os = "macos") {
+                    "macOS draws the player controls"
+                } else {
+                    "Windows draws the player controls"
+                },
+                style::CAP,
+                white.alpha(0.7),
+            )
+        }))
 }
 
 /// The player's handle when the stage shows the video the window holds: `held` is the item this window started and
@@ -383,10 +385,10 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
     if let Some(handle) = live {
         photo = live_stage(photo, &handle, ui.playing_file.as_deref(), t);
     } else if let Kind::Video(seconds) = shown.kind
-        && !ui.source.answers_later()
+        && (!ui.source.answers_later() || ui.source.can_play_video(shown.id))
     {
-        // The player's controls of the board's fixture, which answers in the call. On the engine's source with no
-        // player the stored picture of a video shows, and the status line says why.
+        // The bar before the video plays: its button is Space's press. Where the video cannot be played here the
+        // stored picture shows alone, and the status line says why.
         photo = photo.child(player(ui, shown, seconds, t));
     }
     // The older-preview notice (DW-0608's pill) has a band of its own above the strip, so the picture ends above it.

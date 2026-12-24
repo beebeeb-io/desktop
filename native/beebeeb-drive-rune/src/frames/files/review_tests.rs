@@ -544,7 +544,7 @@ fn the_list_is_a_table_whose_rows_say_everything_and_it_is_one_tab_stop() {
     );
     assert_eq!(
         info(&rt, "row-0").label.as_deref(),
-        Some("Backups, protected, changed Today, 07:02, 4 devices, not shared, online only")
+        Some("Backups, protected, changed Today, 07:02, 4 devices, online only")
     );
     assert!(info(&rt, "row-7").label.unwrap().contains("shared by link"));
 

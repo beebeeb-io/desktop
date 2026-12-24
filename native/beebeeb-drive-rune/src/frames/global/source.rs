@@ -5,6 +5,8 @@
 //! is ready, the app lock. The shell asks for it; the window draws at most one banner from it
 //! (`super::banner_for`), in the board's order.
 
+use crate::shell::update_notice::UpdateNotice;
+
 /// When the list on this PC was last brought up to date: "today at 09:12".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedAt {
@@ -136,9 +138,9 @@ pub struct GlobalStatus {
     /// Settings (`finder_off`). Never while Finder is still being set up or not known, never on another system
     /// (`engine_host::finder_prompt::turned_off`).
     pub finder_off: bool,
-    /// An update is downloaded and waits for a restart: its version. The window draws nothing
-    /// for it (the board puts it in the b's flyout, DW-1210); the shell reads it from here.
-    pub update_ready: Option<String>,
+    /// The update on offer (`shell::update_notice`). No source of the engine knows it: [`super::Ui`] puts it here
+    /// for its own banner.
+    pub update: Option<UpdateNotice>,
     /// The app lock is on. The lock screen is the sign-in group's (DW-0009); a banner never
     /// shows over it.
     pub locked: bool,

@@ -27,7 +27,8 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
     let shared = if item.shared_type.is_some() {
         "Anyone with the link".to_string()
     } else if item.shared_badges.is_empty() {
-        "Only you".to_string()
+        // Not known here: the panel then has no Shared row, never "Only you".
+        String::new()
     } else {
         item.shared_badges
             .iter()

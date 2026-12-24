@@ -258,6 +258,17 @@ impl Ui {
         self.create.reset();
     }
 
+    /// The session "Your account is ready" is about signed out: back to Sign in. `true`: that screen was up.
+    pub(super) fn leave_ready(&mut self) -> bool {
+        if !self.at(Step::Ready) {
+            return false;
+        }
+        self.leave_create();
+        self.screen = Screen::SignIn;
+        self.focus = Some(EMAIL_KEY);
+        true
+    }
+
     /// The window closed on the terms or on the master key (not while "Continue" is recording it): the words and the
     /// key were made at the code and may never have been shown, so the attempt ends here, wiped, and sign-up starts
     /// again at the email when the window comes back. Other steps keep their screens (see `wipe.rs`).

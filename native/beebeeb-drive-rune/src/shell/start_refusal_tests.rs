@@ -106,8 +106,8 @@ fn refuse_start_shows_the_box_at_login() {
     }
 }
 
-/// A handle that could not be opened for any other reason is said in the box as before, even at login, and ends the
-/// start with 1.
+/// A handle that could not be opened for any other reason is said in the box in plain words, with what to do, even
+/// at login, and ends the start with 1. The technical reason goes to the log, not into the box.
 #[test]
 fn a_failed_open_is_said_in_the_box_as_before_and_ends_with_1() {
     for args in [&[][..], &["--autostart"][..]] {
@@ -123,7 +123,11 @@ fn a_failed_open_is_said_in_the_box_as_before_and_ends_with_1() {
             shown,
             [(
                 name.to_owned(),
-                format!("{name} could not open its data on this computer. The folder for app data could not be found.")
+                format!(
+                    "{name} couldn\u{2019}t start on {device}. Restart {device} and open {name} again. If it still \
+                     doesn\u{2019}t start, email support@beebeeb.io.",
+                    device = beebeeb_engine::device_word!()
+                )
             )]
         );
     }

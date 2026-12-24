@@ -57,6 +57,10 @@ pub struct Left {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncView {
     pub gate: GateState,
+    /// The server's first answer about this session's plan is still out: the gate reads `Ready` and may become
+    /// `NoPlan` when it lands. A window holds first-run setup back while this is set; it ends with the answer, the
+    /// error or the ask's time limit (`app::plan_gate`).
+    pub plan_pending: bool,
     pub start: Start,
     /// Which start `start` is about: one more for every start that refused or made an engine, so a window says a
     /// refusal once per attempt.
@@ -87,6 +91,7 @@ impl Default for SyncView {
     fn default() -> Self {
         SyncView {
             gate: GateState::SignedOut,
+            plan_pending: false,
             start: Start::NotAsked,
             attempt: 0,
             explorer: Explorer::Unknown,

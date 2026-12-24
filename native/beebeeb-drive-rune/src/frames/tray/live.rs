@@ -22,6 +22,7 @@ use chrono::{DateTime, Datelike, Local as LocalTime, TimeZone, Weekday};
 
 use super::source::{Action, Change, Changes, Hidden, MAX_ROWS, Origin, Snapshot, Status, Tile, What};
 use crate::frames::global::source::size_words;
+use crate::shell::update_notice::UpdateNotice;
 
 /// The session gate, as the engine says it (`signin::gate::GateState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +144,8 @@ pub struct Facts {
     /// The state database exists and could not be read (not "nothing has synced yet"): the list says so
     /// and offers Try again, never an empty list.
     pub unreadable: bool,
+    /// The update on offer (`shell::update_notice`).
+    pub update: Option<UpdateNotice>,
 }
 
 /// "Open in Finder" is on when the shell says Beebeeb is in the file manager or the macOS Finder setup is `Ready`
@@ -224,6 +227,10 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
     if local.conflicts > 0 {
         return Status::NeedsDecision { files: local.conflicts };
     }
+    // DW-1201: "needs a decision and update available over any of the quieter states".
+    if let Some(update) = &facts.update {
+        return Status::UpdateAvailable(update.clone());
+    }
     // DW-1208: "At 90% of the plan, warn once, plainly".
     if let Some((used, quota)) = facts.storage
         && quota > 0
@@ -278,6 +285,8 @@ fn offered(action: Action, gate: Gate) -> bool {
         | Action::AddStorage
         | Action::ChoosePlan
         | Action::RestartToUpdate
+        | Action::RetryUpdate
+        | Action::DownloadPage
         | Action::SyncAnyway => true,
         Action::SignIn => gate == Gate::SignedOut,
         Action::Unlock => gate == Gate::Locked,

@@ -894,6 +894,7 @@ pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
     let name = s.identity.product_name();
     match &s.setup {
         Some(ui) => view(ui, name, cx),
+        None if s.shell.actions.plan_pending() => crate::frames::signin::view::checking_plan(name, cx),
         None => crate::shell::placeholder::window(s, cx, crate::shell::registry::FrameGroup::FirstRun),
     }
 }

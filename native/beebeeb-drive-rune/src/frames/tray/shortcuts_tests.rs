@@ -84,13 +84,13 @@ fn the_three_contents_hold_the_boards_lists_and_counts() {
     assert_eq!(capitals(APP), ["BEEBEEB", "FILE", "EDIT"]);
     assert_eq!(capitals(WINDOW), ["VIEW", "GO", "WINDOW", "HELP"]);
     assert_eq!(capitals(EDITOR), ["EDIT", "VIEW", "FORMAT", "INSERT"]);
-    assert_eq!(APP.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [8, 22, 7]);
+    assert_eq!(APP.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [8, 22, 3]);
     assert_eq!(
         WINDOW.iter().map(|l| l.commands.len()).collect::<Vec<_>>(),
-        [8, 10, 4, 6]
+        [6, 10, 4, 4]
     );
-    assert_eq!(EDITOR.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [5, 6, 16, 6]);
-    assert_eq!((count(APP), count(WINDOW), count(EDITOR)), (37, 28, 33));
+    assert_eq!(EDITOR.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [5, 5, 16, 6]);
+    assert_eq!((count(APP), count(WINDOW), count(EDITOR)), (33, 24, 32));
     // No command without its key or its home, and no Ctrl+Alt key (AltGr types characters).
     for (name, home) in [APP, WINDOW, EDITOR]
         .iter()
@@ -364,4 +364,25 @@ fn the_go_list_names_the_keys_the_view_menu_has_on_a_mac() {
     assert_eq!(said("Back"), "\u{2318}[");
     assert_eq!(said("Forward"), "\u{2318}]");
     assert_eq!(said("Enclosing folder"), "\u{2318}\u{2191}");
+}
+
+/// A key in the list does something: the ones no handler takes are not listed.
+#[test]
+fn no_command_is_listed_with_a_key_that_does_nothing() {
+    let keys = |lists: &[List]| -> Vec<(&str, &str)> { lists.iter().flat_map(|l| l.commands.iter().copied()).collect() };
+    let dead = ["F1", "F11", "Ctrl+Shift+B"];
+    for (name, home) in keys(APP).into_iter().chain(keys(WINDOW)).chain(keys(EDITOR)) {
+        assert!(!dead.contains(&home) && !home.starts_with("F1:"), "{name}: {home}");
+    }
+    // Files take no Cut, Copy, Paste or Redo.
+    for (name, home) in keys(APP) {
+        assert!(!["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+Y"].contains(&home), "{name}: {home}");
+    }
+    // Only the Mac's own menu closes a window with its W.
+    let closes = keys(APP).iter().any(|(_, home)| *home == "Ctrl+W");
+    assert_eq!(closes, cfg!(target_os = "macos"));
+    // The editor takes no align chords: its ribbon aligns.
+    for (name, home) in keys(EDITOR) {
+        assert!(!["Ctrl+L", "Ctrl+E", "Ctrl+R", "Ctrl+J"].contains(&home), "{name}: {home}");
+    }
 }

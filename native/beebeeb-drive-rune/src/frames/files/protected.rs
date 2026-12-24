@@ -560,7 +560,7 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
     } else {
         ("Date changed", "Shared", COL_SHARED_W)
     };
-    let columns = [
+    let mut columns = vec![
         Column::new("name", "Name", Width::Flex(1.0)),
         Column::new("date", date, Width::Fixed(COL_DATE_W)),
         Column::new("size", "Size", Width::Fixed(COL_SIZE_W)).align(Align::End),
@@ -573,7 +573,11 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
             .align(Align::Center)
             .spoken(concat!("On ", beebeeb_engine::device_word!())),
     ];
-    Some(columns.to_vec())
+    // As in Files (`Fit::sharing_known`): no Shared column where the source knows nothing about sharing.
+    if !root && !s.source.knows_shares() {
+        columns.retain(|column| column.key != "shared");
+    }
+    Some(columns)
 }
 
 /// One row of a protected folder (`.mk-row`): a device, a service's folder, or what is in one.
@@ -648,28 +652,30 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     }
     let last = if root {
         let cell = row().key("status-cell").w(COL_STATUS_W).min_w(0.0).center_y();
-        match status {
+        Some(match status {
             Some(words) => cell.child(kit::label(format!("{k}-dash"), words, STATUS, meta).truncate()),
             None => cell,
-        }
+        })
     } else {
-        row()
-            .key("shared-cell")
-            .w(COL_SHARED_W)
-            .min_w(0.0)
-            .center_y()
-            .child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta))
+        s.source.knows_shares().then(|| {
+            row()
+                .key("shared-cell")
+                .w(COL_SHARED_W)
+                .min_w(0.0)
+                .center_y()
+                .child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta))
+        })
     };
-    let cells = vec![
+    let mut cells = vec![
         kit::label(format!("{k}-date"), date, type_::META_MONO, meta)
             .w(COL_DATE_W)
             .truncate(),
         kit::label(format!("{k}-size"), size, type_::META_MONO, meta)
             .w(COL_SIZE_W)
             .align(Align::End),
-        last,
-        pc,
     ];
+    cells.extend(last);
+    cells.push(pc);
     let look = RowLook {
         selected,
         ..RowLook::default()

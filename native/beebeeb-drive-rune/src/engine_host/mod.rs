@@ -893,6 +893,19 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         Session::of(gate, account)
     }
 
+    fn plan_pending(&self) -> bool {
+        self.engine.view().plan_pending
+    }
+
+    /// On a worker: the ask waits for the server.
+    fn check_plan_again(&self) {
+        let engine = self.engine.clone();
+        on_worker("plan-check", move || {
+            engine.recheck_gate();
+            engine.wake_host();
+        });
+    }
+
     /// The b's inputs: the session from the handle, the engine's state from its last report while it runs
     /// ([`fold`]; the flyout reads the same report). Not running is the b's "not syncing"; running, before a
     /// finished check, its "checking": "up to date" only after the engine reported a finished check.
@@ -1224,6 +1237,11 @@ fn source_error(refused: LocalStateRefused) -> SourceError {
 }
 
 impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
+    /// This PC's copy of the list holds nothing about sharing (`source_engine::item`).
+    fn knows_shares(&self) -> bool {
+        false
+    }
+
     /// The whole folder, name ascending, with its crumbs from the root. Before the first sync there is no local
     /// state: that, a folder that is gone and a database that cannot be read are errors, never an empty folder.
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
