@@ -150,7 +150,7 @@ pub trait SearchHost: Send + Sync + 'static {
     /// were not.
     fn clear_recent_searches(&self, turn: Self::Turn) -> Result<(), ()>;
     /// How the account shares its items, by item id ("Anyone with the link"): a network read, so a worker calls it.
-    /// Empty when it cannot be read: a line is then left unsaid, never "Only you".
+    /// Empty when it cannot be read: the details then have no Shared row.
     fn shared_words(&self) -> std::collections::HashMap<String, String> {
         std::collections::HashMap::new()
     }

@@ -24,10 +24,9 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
         (false, true) => place.to_string(),
         (true, _) => size.clone(),
     };
+    // A row without a link or a badge does not say that the item is not shared: then it stays empty, and is not shown.
     let shared = if item.shared_type.is_some() {
         "Anyone with the link".to_string()
-    } else if item.shared_badges.is_empty() {
-        "Only you".to_string()
     } else {
         item.shared_badges
             .iter()

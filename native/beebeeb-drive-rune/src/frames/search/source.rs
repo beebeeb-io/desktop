@@ -176,7 +176,7 @@ fn facts(h: &Hit, kind: &str, offline_note: &str, kept: bool) -> Details {
         added: None,
         where_: h.place.clone(),
         versions: None,
-        shared: "Only you".into(),
+        shared: String::new(),
         offline_note: offline_note.into(),
         kept_offline: kept,
         picture: false,

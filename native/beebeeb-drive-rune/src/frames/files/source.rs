@@ -29,6 +29,7 @@ pub struct Details {
     pub added: Option<String>,
     pub where_: String,
     pub versions: Option<String>,
+    /// How it is shared: "Anyone with the link". Empty when that is not known: the panel then has no such row.
     pub shared: String,
     /// The Available offline card's second line: "Online only now · 1.2 MB".
     pub offline_note: String,

@@ -202,6 +202,12 @@ const NEW_IN_SHARE: &str = concat!(
     device_word!(),
     "."
 );
+/// The same for a new folder.
+const NEW_FOLDER_IN_SHARE: &str = concat!(
+    "This version can’t add files to a folder somebody else shared. The folder is only on ",
+    device_word!(),
+    "."
+);
 
 /// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
 pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
@@ -237,6 +243,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "permission" => NO_PERMISSION,
         "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" | "waiting_for_folder" if change.new_in_share && change.kind == "folder" => NEW_FOLDER_IN_SHARE,
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
