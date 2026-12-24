@@ -156,6 +156,7 @@ mod tuning;
 use tuning::*;
 
 mod missing_files;
+mod put_back;
 mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
@@ -771,6 +772,10 @@ pub(crate) fn handle_delete_with(
     if let Some(share) = &share {
         keep_a_share(bridge, sync_root, share);
     }
+    // 0.9.5: Ctrl+Z or a restore from the Recycle Bin was faster than this event.
+    if identity.is_some_and(|id| put_back::is_put_back(bridge, sync_root, path, id)) {
+        return;
+    }
     let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
         // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
@@ -1097,6 +1102,10 @@ fn event_row(
             None => {
                 if !fold_a_safe_save(bridge, sync_root, &row, true) && !a_save_is_at(sync_root, rel, &row) {
                     came_from_an_old_place(bridge, sync_root, &row)?;
+                    // 0.9.5: the entry named the item, so it is certain that it has none now.
+                    if !row.is_dir() && identity.is_some_and(|id| item_id_of(db, id).is_ok_and(|id| id == row.file_id)) {
+                        crate::state_db::note_entry_gone(&row.file_id);
+                    }
                 }
                 None
             }

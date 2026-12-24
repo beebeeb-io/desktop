@@ -498,6 +498,10 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
                 withhold(bridge, source, file_id);
                 return None;
             }
+            // 0.9.5: put back as an ordinary file, which names no item: settled now, while the event still does.
+            if !gone {
+                put_back::is_put_back(bridge, sync_root, &source, &file_id);
+            }
             gone.then_some(NotifyEvent::Delete {
                 path: source,
                 file_id: Some(file_id),

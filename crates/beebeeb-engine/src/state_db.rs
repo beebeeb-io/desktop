@@ -677,7 +677,7 @@ pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 mod moved_places;
 mod shared_container;
 pub use moved_places::{
-    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_places_freed,
+    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_entry_gone, note_places_freed,
     take_places_freed,
 };
 // dc-103c: placeholders holding ranges of a version the server moved past.

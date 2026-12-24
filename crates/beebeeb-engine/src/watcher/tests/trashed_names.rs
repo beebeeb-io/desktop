@@ -643,3 +643,74 @@ async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
     let ids: std::collections::BTreeSet<_> = queued.iter().filter_map(|op| op.file_id.clone()).collect();
     assert_eq!(ids.len(), 300);
 }
+
+/// What Windows tells of a Delete in Explorer: a move into the Recycle Bin of the drive.
+fn to_the_bin(path: &Path, id: &str) -> crate::watcher::driver::NotifyEvent {
+    crate::watcher::driver::NotifyEvent::Rename {
+        source: path.to_path_buf(),
+        target: PathBuf::from("$Recycle.Bin").join("S-1").join("$RABC.txt"),
+        file_id: Some(id.into()),
+        by_this_process: false,
+    }
+}
+
+/// 0.9.5: a file renamed elsewhere, deleted here at its old name and put back at once. The item gets its entry at the new
+/// name at the next tick, and the ordinary file Windows gave back is a new file at the old one. Both ways Windows tells
+/// of the delete, and the one that comes before the file is back.
+#[tokio::test]
+async fn a_file_put_back_while_it_was_renamed_elsewhere_is_a_new_file_beside_its_item() {
+    for told in ["delete", "move", "early"] {
+        let f = Fixture::new();
+        f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+        f.file(NEW, "b.txt", None, FileStatus::Local, 6);
+        f.agreed(NEW, &sha(b"second"));
+        assert_eq!(f.db.disk_path_of(NEW, "b.txt").unwrap(), "a.txt", "{told}: its entry is not moved yet");
+        let path = f.root.join("a.txt");
+        if told == "early" {
+            f.deleted(&path, Some(NEW)).await;
+            f.write("a.txt", b"second");
+            f.scan();
+        } else {
+            f.write("a.txt", b"second");
+            if told == "delete" {
+                f.deleted(&path, Some(NEW)).await;
+            } else {
+                assert!(crate::watcher::local_folders::as_delete(&f.bridge, &f.root, to_the_bin(&path, NEW)).is_none());
+            }
+        }
+
+        assert_eq!(f.status(NEW), FileStatus::CloudOnly, "{told}: the next placeholder pass makes it");
+        assert_eq!(f.path_of(NEW), "b.txt", "{told}");
+        assert!(f.db.moved_place(NEW).unwrap().is_none(), "{told}: nothing holds that up");
+        let sent = f.at("a.txt");
+        assert_eq!(sent.len(), 1, "{told}: the file is sent once: {:?}", f.ops());
+        assert_ne!(sent[0].file_id.as_deref(), Some(NEW), "{told}: as a new one");
+        assert_eq!(f.ops().len(), 1, "{told}: nothing is trashed");
+    }
+}
+
+/// Other bytes at the old place are a program's save: they stay the item's, and nothing is made beside it.
+#[tokio::test]
+async fn a_save_at_the_old_place_of_a_file_renamed_elsewhere_is_no_file_put_back() {
+    let f = Fixture::new();
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.file(NEW, "b.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    let path = f.write("a.txt", b"second, and more");
+    f.deleted(&path, Some(NEW)).await;
+    assert_eq!(f.status(NEW), FileStatus::Local);
+    assert!(f.db.moved_place(NEW).unwrap().is_some());
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// Until the first walk of a run ended only new items get an entry, and the ones whose own entry was deleted since.
+#[test]
+fn an_item_whose_entry_was_deleted_does_not_wait_for_the_first_walk() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::CloudOnly, 5);
+    f.file(NEW, "b.txt", None, FileStatus::CloudOnly, 6);
+    let gone = || std::collections::BTreeSet::from([NEW.to_string()]);
+    let only_it = std::collections::HashSet::from([NEW.to_string()]);
+    assert_eq!(f.db.placeable_with(Some(i64::MAX), gone()).unwrap(), only_it);
+    assert_eq!(f.db.placeable_with(None, gone()).unwrap(), only_it);
+}
