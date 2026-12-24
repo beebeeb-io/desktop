@@ -743,6 +743,16 @@ thread_local! {
     static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// macOS: the places clicked notifications ask for (`macos_notify::click`), on the window's own turn: [`request`] brings
+/// the window forward, shows the place, and holds it under the wake cover and behind a closed gate, as every ask from
+/// outside.
+#[cfg(target_os = "macos")]
+pub(crate) fn follow_notification_clicks(s: &mut State) {
+    while let Some(route) = super::platform::macos_notify::take_route() {
+        request(s, Intent::Go(route));
+    }
+}
+
 /// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
 /// (`history::nav`): the menu is told only when the answer changes.
 #[cfg(target_os = "macos")]

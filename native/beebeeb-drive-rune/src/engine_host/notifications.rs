@@ -46,3 +46,12 @@ pub(crate) fn clicked() {
         main.update(|s, _| crate::shell::host::review_shares(s));
     }
 }
+
+/// Another notification was clicked on a Mac: the window is woken and goes to its place.
+#[cfg(target_os = "macos")]
+pub(crate) fn follow_clicks() {
+    let main = MAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(main) = main {
+        main.update(|s, _| crate::shell::host::follow_notification_clicks(s));
+    }
+}

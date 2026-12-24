@@ -11,19 +11,27 @@
 //! what they chose. When they said no, [`allowed`] is `false`: Settings says so and offers "Open System Settings",
 //! and a notice posts nothing.
 //!
-//! A click on the notification about files not shared yet opens their question: the centre's delegate ([`take_clicks`],
-//! set before the app's loop runs) hands it to `engine_host::notifications::clicked`. Any other kind only opens the app.
-//!
 //! The seam is [`Center`]: the real one is `UNUserNotificationCenter` (needs a signed app bundle; in a unit test
 //! binary there is none and it would abort), a test puts a spy in its place.
+//!
+//! A click on a banner: the kind of the notice went along in `userInfo` ([`KIND_KEY`], a fixed name from
+//! [`Kind::key`], nothing a person named). The centre's one delegate ([`take_clicks`], set before the app's loop runs)
+//! reads it back. The one about files not shared yet opens its question (`engine_host::notifications::clicked`); of any
+//! other the place ([`Kind::route`]) waits in a queue, and the window is woken to empty it
+//! (`shell::host::follow_notification_clicks`), also when it was closed.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::Notice;
 
 use super::notice_rules::{Kind, Switches, Words, kind_of, to_show};
+use crate::shell::app::Route;
+
+/// The key in a notification's `userInfo` that carries the kind's name. Nothing else goes in `userInfo`.
+pub(crate) const KIND_KEY: &str = "kind";
 
 /// What macOS says of this app's notifications.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,8 +82,41 @@ pub(crate) trait Center: Send + Sync {
     fn read_status(&self, done: Box<dyn FnOnce(Auth) + Send>);
     /// Asks for permission (a prompt only the first time), then calls `done` with the answer.
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>);
-    /// Posts one banner of this kind. `false`: macOS could not take it.
+    /// Posts one banner of `kind`. `false`: macOS could not take it.
     fn post(&self, kind: Kind, words: &Words) -> bool;
+}
+
+/// The places clicked notifications ask for, waiting for the window's next turn ([`take_route`]). A click can
+/// come while no window is open: the route stays here until the window's poll takes it.
+static CLICKS: Mutex<VecDeque<Route>> = Mutex::new(VecDeque::new());
+
+/// A click on a notification of `kind` (from the delegate, or a test): its place waits for the window, which is woken
+/// for it. A closed window draws nothing by itself, so leaving the place in the queue alone would open nothing.
+pub(crate) fn click(kind: Kind) {
+    if kind == Kind::NotSharedYet {
+        crate::engine_host::notifications::clicked();
+        return;
+    }
+    CLICKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(kind.route());
+    crate::engine_host::notifications::follow_clicks();
+}
+
+/// A click read from `userInfo`'s [`KIND_KEY`]: only a kind this version knows opens anything.
+pub(crate) fn click_key(key: &str) {
+    if let Some(kind) = Kind::from_key(key) {
+        click(kind);
+    }
+}
+
+/// The next route a click asked for, or `None` when the queue is empty.
+pub(crate) fn take_route() -> Option<Route> {
+    CLICKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front()
 }
 
 /// What the last answer of macOS was, for [`SystemCenter::status`].
@@ -208,7 +249,7 @@ mod real {
     use objc2::{AllocAnyThread, class, define_class, msg_send};
     use objc2_foundation::NSString;
 
-    use super::{Auth, Kind, Words};
+    use super::{Auth, KIND_KEY, Kind, Words, click_key};
 
     /// The identifier of the notification about files not shared yet: the next one takes its place.
     const NOT_SHARED_YET: &str = "not-shared-yet";
@@ -223,6 +264,24 @@ mod real {
         id.is_some_and(|id| id.to_string() == NOT_SHARED_YET)
     }
 
+    /// The kind's name a `UNNotification` carries in its `userInfo` ([`post`]); `None` when it has none.
+    fn kind_key(notification: &AnyObject) -> Option<String> {
+        // SAFETY: plain reads of a UNNotification's request, content and dictionary; the value is checked to be a string.
+        unsafe {
+            let request: Option<Retained<AnyObject>> = msg_send![notification, request];
+            let content: Option<Retained<AnyObject>> = msg_send![&*request?, content];
+            let info: Option<Retained<AnyObject>> = msg_send![&*content?, userInfo];
+            let key = NSString::from_str(KIND_KEY);
+            let value: Option<Retained<AnyObject>> = msg_send![&*info?, objectForKey: &*key];
+            let value = value?;
+            let text: Bool = msg_send![&*value, isKindOfClass: class!(NSString)];
+            if !text.as_bool() {
+                return None;
+            }
+            Some((*Retained::as_ptr(&value).cast::<NSString>()).to_string())
+        }
+    }
+
     define_class!(
         // SAFETY: NSObject has no subclassing requirements, and this class has no `Drop`.
         #[unsafe(super(NSObject))]
@@ -235,8 +294,8 @@ mod real {
             fn clicked(&self, _center: &AnyObject, response: &AnyObject, done: &DynBlock<dyn Fn()>) {
                 // SAFETY: a plain read of the UNNotificationResponse macOS lends for this call.
                 let notification: Option<Retained<AnyObject>> = unsafe { msg_send![response, notification] };
-                if notification.is_some_and(|notification| is_not_shared_yet(&notification)) {
-                    crate::engine_host::notifications::clicked();
+                if let Some(key) = notification.and_then(|notification| kind_key(&notification)) {
+                    click_key(&key);
                 }
                 done.call(());
             }
@@ -331,6 +390,13 @@ mod real {
             let (title, body) = (NSString::from_str(words.title), NSString::from_str(words.body));
             let _: () = msg_send![&*content, setTitle: &*title];
             let _: () = msg_send![&*content, setBody: &*body];
+            // Only the kind's name goes along: what a click reads back. No file name, no id.
+            let key = NSString::from_str(KIND_KEY);
+            let value = NSString::from_str(kind.key());
+            let info: Option<Retained<AnyObject>> = msg_send![class!(NSMutableDictionary), dictionary];
+            let Some(info) = info else { return false };
+            let _: () = msg_send![&*info, setObject: &*value, forKey: &*key];
+            let _: () = msg_send![&*content, setUserInfo: &*info];
             let id = match kind {
                 Kind::NotSharedYet => NSString::from_str(NOT_SHARED_YET),
                 _ => NSString::from_str(&format!("notice-{}", NEXT.fetch_add(1, Ordering::Relaxed))),
