@@ -439,15 +439,18 @@ impl EngineBridge {
         metadata: &serde_json::Value,
         local_file_id: &str,
     ) -> Result<Option<SharedMaterial>, EngineError> {
-        let row = self.db.get_file(local_file_id)?;
-        let row_parent = row.as_ref().and_then(|row| row.parent_id.clone());
-        let (parent_id, folder) = match self.db.place_of_new(row_parent.as_deref())? {
-            PlaceOfNew::Share(folder) => (row_parent, Some(folder)),
-            _ => match self.db.place_of_new(op.parent_id.as_deref())? {
-                PlaceOfNew::Share(folder) => (op.parent_id.clone(), Some(folder)),
-                PlaceOfNew::Unknown if super::parent_trashed::is_shared(op) => return Err(item_key_not_here()),
-                _ => (None, None),
-            },
+        let (parent_id, folder) = match self.db.place_of_new(op.parent_id.as_deref())? {
+            PlaceOfNew::Share(folder) => (op.parent_id.clone(), Some(folder)),
+            PlaceOfNew::OwnDrive => (None, None),
+            PlaceOfNew::Unknown => {
+                let row = self.db.get_file(local_file_id)?;
+                let row_parent = row.as_ref().and_then(|row| row.parent_id.clone());
+                match self.db.place_of_new(row_parent.as_deref())? {
+                    PlaceOfNew::Share(folder) => (row_parent, Some(folder)),
+                    _ if super::parent_trashed::is_shared(op) => return Err(item_key_not_here()),
+                    _ => (None, None),
+                }
+            }
         };
         let Some(folder) = folder else {
             return Ok(None);

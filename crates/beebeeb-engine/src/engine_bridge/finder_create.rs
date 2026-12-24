@@ -38,8 +38,7 @@ impl EngineBridge {
                     file_id,
                     rel_path,
                 } = start;
-                let metadata =
-                    owned_metadata_for_name(&self.db, self.api.master_key(), &file_id, &target.filename, None)?;
+                let metadata = self.new_item_init_name(&file_id, &target.filename, None)?;
                 // Spec §7.2 (final review): an extension's create names its folder by parent
                 // only, so the row takes the full relative path under that parent, as every
                 // Finder writer does. A caller's own relative path (the watcher's) is kept.
@@ -201,8 +200,7 @@ impl EngineBridge {
             .content_type
             .as_deref()
             .or_else(|| beebeeb_core::media::guess_mime_type(&target.filename));
-        let name_encrypted =
-            owned_metadata_for_name(&self.db, self.api.master_key(), &file_id, &target.filename, mime)?;
+        let name_encrypted = self.new_item_init_name(&file_id, &target.filename, mime)?;
         let row = FileEntry {
             file_id: file_id.clone(),
             // FULL relative key (e.g. `docs/a.txt`), so a nested file's

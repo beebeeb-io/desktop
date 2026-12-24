@@ -36,10 +36,19 @@ impl EngineBridge {
         let shared = if is_create {
             // A new item in somebody else's folder is sent under a foreign-class id with this member's key, and its key is
             // written into the share right before it is complete. A move of its row since it was queued is followed first.
-            if self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none()) {
+            let completed = self
+                .db
+                .get_upload_resume(&op.op_id)?
+                .is_some_and(|session| session.completed_version.is_some());
+            if !completed {
                 self.wait_for_new_in_share(op)?;
             }
-            self.create_in_share_material(op, &metadata, local_file_id).await?
+            match self.create_in_share_material(op, &metadata, local_file_id).await {
+                Ok(material) => material,
+                // A finished upload whose share is gone here: its landing needs no share material.
+                Err(_) if completed => None,
+                Err(error) => return Err(error),
+            }
         } else {
             self.shared_material_of(op, local_file_id).await?
         };
@@ -229,7 +238,16 @@ impl EngineBridge {
                 && shared
                     .and_then(|item| item.new_item.as_ref().map(|new_item| new_item.id != previous.server_file_id))
                     .unwrap_or(false);
-            if previous.is_create && (!previous.self_minted || other_new_item_id) {
+            // A new item whose row was moved out of its share before it was sent is sent as an owner item; a session
+            // opened under the foreign-class id of its share material is not continued.
+            let foreign_own_item = previous.is_create
+                && shared.is_none()
+                && previous.completed_version.is_none()
+                && matches!(
+                    beebeeb_core::item_id::item_class(&previous.server_file_id),
+                    Ok(beebeeb_core::item_id::ItemClass::Foreign)
+                );
+            if previous.is_create && (!previous.self_minted || other_new_item_id || foreign_own_item) {
                 // SF-0001 (L13): an older version let the server mint a create's id.
                 // Such a session can never be ours again, whatever its payload: it
                 // is abandoned and this attempt starts a fresh, self-minted upload.
@@ -297,6 +315,18 @@ impl EngineBridge {
                 // canonical and mints a fresh one for a local-only id. A replace keeps the row's id.
                 let proposed_id = match shared.and_then(|item| item.new_item.as_ref()) {
                     Some(new_item) => new_item.id.clone(),
+                    None if is_create
+                        && matches!(
+                            beebeeb_core::item_id::item_class(local_file_id.as_str()),
+                            Ok(beebeeb_core::item_id::ItemClass::Foreign)
+                        ) =>
+                    {
+                        beebeeb_core::item_id::NewItemId::owner(&beebeeb_core::kdf::MasterKey::from_bytes(
+                            *self.api.master_key(),
+                        ))?
+                        .as_str()
+                        .to_string()
+                    }
                     None if is_create && !is_canonical_item_id(local_file_id.as_str()) => uuid::Uuid::new_v4().to_string(),
                     None => local_file_id.as_str().to_string(),
                 };
@@ -428,7 +458,14 @@ impl EngineBridge {
             Ok(completed) => Ok(completed),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
-                if resumed && matches!(error_http_status(&error), Some(404 | 410)) && !upload_file_changed(&error) {
+                // A new item in somebody else's folder whose session the server ended: the key write is refused without
+                // an HTTP status. A version that did commit still lands.
+                let key_refused = shared.is_some_and(|item| item.new_item.is_some())
+                    && engine_cause::<upload_v2::ItemKeyNotHere>(&error).is_some();
+                if resumed
+                    && (matches!(error_http_status(&error), Some(404 | 410)) || key_refused)
+                    && !upload_file_changed(&error)
+                {
                     match self
                         .api
                         .committed_upload(&session.server_file_id, &session.object_version_id)
@@ -525,6 +562,20 @@ impl EngineBridge {
                         "upload: the file was renamed while it was uploading — abandoning the session; the next attempt starts from the renamed row"
                     );
                     self.abandon_own_session(&session).await?;
+                    return Err(error.into());
+                }
+                // A new item in somebody else's folder whose session the server ended (the key write is refused without
+                // an HTTP status): abandoned here, and a resumed session is not a counted failure.
+                let key_refused = shared.is_some_and(|item| item.new_item.is_some())
+                    && engine_cause::<upload_v2::ItemKeyNotHere>(&error).is_some();
+                if key_refused {
+                    self.abandon_upload_session(&session).await?;
+                    if resumed {
+                        return Err(anyhow::Error::new(SessionAbandoned(anyhow::anyhow!(
+                            "the upload session of a new item in a shared folder ended"
+                        )))
+                        .into());
+                    }
                     return Err(error.into());
                 }
                 // The server ended a session it does not take for this item (`SharedWriteUnsupported`), too.
@@ -704,6 +755,11 @@ impl EngineBridge {
         };
         for (successor, reason) in &landed.parked_successors {
             log_parked(successor, Some(server_file_id.as_str()), *reason);
+        }
+        // A new item in somebody else's folder: after the row was re-keyed to the server id, it is written down as an
+        // item of the share (a delete or rename right after it was sent is not sent undeclared).
+        if shared.is_some_and(|item| item.new_item.is_some()) {
+            self.mark_new_in_share(server_file_id.as_str(), op.parent_id.as_deref())?;
         }
         // Drive-complete win-04 (Windows): the copy in the sync folder is settled with this landing, not at a later
         // tick. A new version of a file this PC already had: when its place holds the bytes that landed (it held

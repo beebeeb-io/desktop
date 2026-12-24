@@ -729,22 +729,6 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
-                // A folder an older version queued in somebody else's folder under an own-class id: held, not sent,
-                // until it is in an own folder again or a later version sends it under a foreign-class id.
-                Err(error) if !completed && engine_cause::<super::shared_create::OldFolderInShare>(&error).is_some() => {
-                    if !self.db.record_attempt_claimed(
-                        &op.op_id,
-                        &claimed.claim_id,
-                        0,
-                        now.saturating_add(super::shared_create::NEW_IN_SHARE_WAIT_SECS),
-                        None,
-                    )? {
-                        log_queue_state_moved(&op.op_id, "attempt");
-                        continue;
-                    }
-                    outcome.invalidated_item_ids.extend(op.file_id.clone());
-                    outcome.retried_op_ids.push(op.op_id);
-                }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
                     if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
                         log_queue_state_moved(&op.op_id, "protected");
@@ -1111,6 +1095,21 @@ impl EngineBridge {
         }
         // Nothing of a new item in somebody else's folder is sent, nor asked.
         self.wait_for_new_in_share(op)?;
+        // A new folder in somebody else's folder under a foreign-class id: its own create in the share may be there
+        // already (its answer lost), and its move to an own folder is its own op.
+        if matches!(
+            beebeeb_core::item_id::item_class(file_id),
+            Ok(beebeeb_core::item_id::ItemClass::Foreign)
+        ) && matches!(
+            self.db.place_of_new(op.parent_id.as_deref())?,
+            crate::state_db::PlaceOfNew::OwnDrive
+        ) {
+            return match self.api.get_file(file_id).await {
+                Ok(_) => Ok(true),
+                Err(error) if error_http_status(&error) == Some(404) => Err(upload_v2::item_key_not_here()),
+                Err(error) => Err(error.into()),
+            };
+        }
         if op.attempts == 0 {
             return Ok(false);
         }
@@ -1180,10 +1179,18 @@ impl EngineBridge {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("create folder operation missing encrypted name"))?;
                 if !self.folder_create_landed(op).await? {
+                    let whose = if self.share_around(op.parent_id.as_deref())?.is_some() {
+                        crate::api_client::SealedFor::ItsOwner
+                    } else {
+                        crate::api_client::SealedFor::ThisAccount
+                    };
                     self.api
-                        .create_folder(name, op.parent_id.as_deref(), op.file_id.as_deref())
+                        .create_folder_for(name, op.parent_id.as_deref(), op.file_id.as_deref(), whose)
                         .await?;
                 }
+                // A new folder in somebody else's folder: it counts as part of the share before its key goes in and
+                // before the op leaves the queue.
+                self.mark_new_in_share(op.file_id.as_deref().unwrap_or_default(), op.parent_id.as_deref())?;
                 // A new folder in somebody else's folder: its key goes into the share after the folder exists and
                 // before the op leaves the queue (repeated after a restart: the write is idempotent).
                 self.write_new_folder_key(op).await?;
@@ -1293,7 +1300,13 @@ impl EngineBridge {
                 // row directly — either path converges.
                 // Nothing is sealed for a trash. Somebody else's item is said to be that; the same goes for one queued as
                 // part of a share whose row is not here any more.
-                let whose = if is_shared_item(&self.db, file_id)? || super::parent_trashed::is_shared(op) {
+                let whose = if is_shared_item(&self.db, file_id)?
+                    || super::parent_trashed::is_shared(op)
+                    || (self
+                        .share_around(activity_entry.as_ref().and_then(|entry| entry.parent_id.as_deref()))?
+                        .is_some()
+                        && !self.db.create_is_queued(file_id)?)
+                {
                     crate::api_client::SealedFor::ItsOwner
                 } else {
                     crate::api_client::SealedFor::ThisAccount

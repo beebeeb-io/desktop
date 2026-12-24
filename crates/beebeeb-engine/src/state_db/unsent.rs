@@ -226,6 +226,25 @@ fn group_label(grp: &str) -> String {
     }
 }
 
+/// Whether `op_id` waits for its folder because a folder above it, found by walking the queued `create_folder`
+/// operations up from it, is held for its item's key: the only such wait that is new in a share.
+fn folder_waits_for_its_items_key_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.prepare_cached(&format!(
+        "WITH RECURSIVE above(folder) AS (
+             SELECT NULLIF(parent_id, '') FROM operation_queue WHERE op_id = ?1
+             UNION
+             SELECT NULLIF(o.parent_id, '')
+               FROM above
+               JOIN operation_queue AS o ON o.file_id = above.folder AND o.kind = 'create_folder'
+         )
+         SELECT EXISTS(SELECT 1 FROM above
+                         JOIN operation_queue AS o
+                           ON o.file_id = above.folder AND o.kind = 'create_folder'
+                        WHERE o.last_error = '{WAITS_FOR_ITEM_KEY}')"
+    ))?
+    .query_row(params![op_id], |row| row.get(0))
+}
+
 impl StateDb {
     /// Whether a new or changed file of the sync folder is still to send, or was sent and is held for review: the
     /// uninstaller's question (`windows_cf::registration_teardown::uploads`). Backups do not count, their files stay
@@ -306,7 +325,7 @@ impl StateDb {
         for item in items.iter_mut().filter(|item| matches!(item.kind, "new_file" | "folder") && !item.parked) {
             item.new_in_share = match (item.group.as_str(), item.file_id.as_deref()) {
                 ("waiting_for_key", _) => true,
-                ("waiting_for_folder", Some(file_id)) => super::new_in_share::is_new_in_share_conn(&tx, file_id)?,
+                ("waiting_for_folder", Some(_)) => folder_waits_for_its_items_key_conn(&tx, &item.id)?,
                 _ => false,
             };
             item.retryable &= !item.new_in_share;
