@@ -6,7 +6,7 @@ const dir = path.join(import.meta.dir, '..', '..', '.github', 'workflows')
 const text = fs.readFileSync(path.join(dir, 'release-native-macos.yml'), 'utf8')
 const windowsText = fs.readFileSync(path.join(dir, 'release-native-windows.yml'), 'utf8')
 const wf = (Bun as any).YAML.parse(text)
-const concurrencyGroup = (t: string) => /group:\s*(desktop-native-publish-manifest)\b/.exec(t)?.[1]
+const windowsWf = (Bun as any).YAML.parse(windowsText)
 
 type Step = { name?: string; run?: string; uses?: string; env?: Record<string, string> }
 const jobs = Object.values(wf.jobs) as { steps: Step[] }[]
@@ -36,7 +36,7 @@ describe('release-native-macos workflow', () => {
       expect(step.run ?? '').not.toContain('${{')
     }
     const signing = allSteps.filter((s) => s.env && Object.values(s.env).some((v) => v.includes('secrets.UPDATER_V2_PRIVATE_KEY')))
-    expect(signing.length).toBe(2)
+    expect(signing.length).toBe(3) // the tarball, the manifest, and the manifest again after a lost push
     for (const line of text.split('\n')) {
       if (line.includes('secrets.') && !line.includes('secrets.GITHUB_TOKEN')) {
         // every secret reference is an `NAME: ${{ secrets.X }}` env line or the releases checkout token
@@ -54,10 +54,10 @@ describe('release-native-macos workflow', () => {
     expect(text.indexOf('release-blockers-check.sh macos')).toBeLessThan(publishAt)
   })
 
-  test('shares the concurrency group with the Windows workflow, one at a time', () => {
-    expect(wf.jobs['publish-manifest'].concurrency.group).toBe('desktop-native-publish-manifest')
-    expect(wf.jobs['publish-manifest'].concurrency['cancel-in-progress']).toBe(false)
-    expect(concurrencyGroup(windowsText)).toBe('desktop-native-publish-manifest')
+  test('shares the per-channel concurrency group with the Windows workflow, one at a time', () => {
+    const group = { group: 'desktop-manifest-${{ inputs.channel }}', 'cancel-in-progress': false }
+    expect(wf.jobs['publish-manifest'].concurrency).toEqual(group)
+    expect(windowsWf.jobs['publish-manifest'].concurrency).toEqual(group)
   })
 
   test('verifies the tarball before the manifest is written and keeps existing entries', () => {

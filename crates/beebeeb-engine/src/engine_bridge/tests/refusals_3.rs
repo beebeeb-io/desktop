@@ -63,17 +63,15 @@ async fn an_earlier_builds_modify_without_a_base_parks_base_unknown_and_sends_no
 #[test]
 fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
     use crate::source_pin::macos_compiled;
-    const SHARED: [&str; 5] = [
+    const SHARED: [&str; 4] = [
         "queue_finder_create_from",
         "queue_finder_modify_from",
         "queue_finder_create",
         "queue_finder_modify",
-        // LD-0113: the Windows watcher's, which applied the drive rule itself.
-        "queue_finder_modify_decided",
     ];
     // (file, the call, the function it is in, lines between that function's start and the
     // call, why it queues no content on a Mac)
-    let allowed: [(&str, &str, &str, &[&str], &str); 8] = [
+    let allowed: [(&str, &str, &str, &[&str], &str); 7] = [
         (
             "engine_bridge/finder_create.rs",
             "self.queue_finder_create_from(target, None)",
@@ -115,14 +113,6 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             "pub fn dispatch_local_create_verdict(",
             &[],
             "the upload driver's edit of a synced file (task 1640), which a Mac never starts (asserted below)",
-        ),
-        (
-            "watcher.rs",
-            "None => bridge.queue_finder_modify_decided(modify),",
-            // LD-0113: `handle_rename` is `handle_rename_with(.., ProtectionCheck::Check)`.
-            "pub async fn handle_rename_with(",
-            &[],
-            "the upload driver, which a Mac never starts (asserted below)",
         ),
         (
             "engine_bridge/upload.rs",
@@ -193,7 +183,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             && !sources.iter().any(|(rel, _)| rel.contains("windows_cf/")),
         "the module filter sees what a Mac compiles"
     );
-    let mut matched = [0usize; 8];
+    let mut matched = [0usize; 7];
     for (rel, mac) in &sources {
         let lines: Vec<&str> = mac.lines().map(str::trim).collect();
         for (i, line) in lines.iter().enumerate() {

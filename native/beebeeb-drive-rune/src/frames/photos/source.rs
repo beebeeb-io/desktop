@@ -197,6 +197,12 @@ pub enum Left {
     Failed,
     /// A change of one of these is still on its way: nothing was sent a second time.
     InFlight,
+    /// It was not done, and asking again changes nothing.
+    ForGood,
+    /// Undo came too late: it is in the Trash of who shared it.
+    OwnersTrash,
+    /// Somebody else shared it: only they can move or delete it.
+    SomebodyElses,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was
@@ -323,11 +329,28 @@ pub trait PhotosSource {
     fn details(&self, id: PhotoId) -> Vec<Detail>;
     /// Whether the original is kept on this PC.
     fn kept_offline(&self, id: PhotoId) -> bool;
+    /// Of a kept original: are its bytes here? On a Mac Finder may still have to download it.
+    fn kept_is_here(&self, _id: PhotoId) -> bool {
+        true
+    }
     /// `Ok`: made (a fixture) or accepted ([`Self::answers_later`]). `Err`: nothing was asked.
     fn keep_offline(&mut self, id: PhotoId, keep: bool) -> Result<(), Left>;
+    /// Whether the account may delete the photo: not one somebody shared itself, nor one shared to be looked at only.
+    fn can_trash(&self, _id: PhotoId) -> bool {
+        true
+    }
+    /// Whether somebody shared the photo itself: only they can move or delete it.
+    fn shared_itself(&self, _id: PhotoId) -> bool {
+        false
+    }
     /// Moves items to Beebeeb's Trash; `restore` brings them back (Undo). `Ok` and `Err` as [`Self::keep_offline`].
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
     fn restore(&mut self, ids: &[PhotoId]) -> Result<(), Left>;
+    /// Can Undo bring back this photo, which was moved to Trash? `false`: it is somebody else's and already in its
+    /// owner's Trash.
+    fn can_restore(&self, _id: PhotoId) -> bool {
+        true
+    }
     /// Starts downloading the original of `id` into memory (one at a time; the earlier one stops). Progress and the
     /// end arrive through [`Self::pump`]. `false`: nothing is started (a fixture, a video, too large, locked).
     fn download_original(&mut self, _id: PhotoId) -> bool {

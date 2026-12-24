@@ -571,6 +571,10 @@ enum IPCWriteKey {
 /// dropped by a refactor, and BeebeebFileProviderTests pins that both shapes
 /// carry it.
 enum IPCWriteRequest {
+    /// `NSFileProviderItemFields.filename` and `.parentItemIdentifier`, as plain bits: this file is Foundation only.
+    private static let filenameField: UInt64 = 1 << 1
+    private static let parentField: UInt64 = 1 << 2
+
     /// `deletionConflicted`: the system recreates an item it could not delete because the
     /// person edited it (`NSFileProviderCreateItemDeletionConflicted`). The template's
     /// identifier and content version then let the app modify the item the delete was for
@@ -634,6 +638,10 @@ enum IPCWriteRequest {
             "parent_id": parentIdentifier,
             "filename": filename,
             "kind": kind,
+            // The template names the name and parent the system last knew, changed or not. What the person did not
+            // change is the app's to say: another device can have renamed or moved the item since.
+            "name_changed": changedFields & filenameField != 0,
+            "parent_changed": changedFields & parentField != 0,
         ]
         if let contentsPath = contentsPath {
             payload["contents_path"] = contentsPath

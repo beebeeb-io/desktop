@@ -262,6 +262,48 @@ fn answering(
     }
 }
 
+/// The engine's start for another account takes the previous one's location out ([`beebeeb_engine::file_provider_port`]):
+/// one read of the domain, and the removal that keeps unsynced files when it is registered. `Ok`: it is not registered.
+/// Blocks at most `limit`: the system's call itself can wait without end, so it runs on a thread of its own, which
+/// hands its end to `done` (the kept folder, and whether a location went) also when nobody waits any more.
+pub(crate) fn remove_location<B: FpBridge>(
+    bridge: Arc<B>,
+    gate_wait: Duration,
+    limit: Duration,
+    done: impl FnOnce(Option<String>, bool) + Send + 'static,
+) -> Result<(), FpError> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    let work = move || {
+        let _gate = Gate::enter_waiting(gate_wait)?;
+        if bridge.domain_state()? == DomainState::NotRegistered {
+            return Ok(());
+        }
+        const CONTEXT: &str = "another account's start";
+        match bridge.remove() {
+            Ok(removal) => {
+                done(removal.kept_location(CONTEXT), true);
+                Ok(())
+            }
+            Err(failure) => {
+                done(failure.kept_location(CONTEXT), false);
+                Err(FpError::app(
+                    app_code::UNEXPECTED_BRIDGE_RETURN,
+                    "the Finder location could not be removed",
+                ))
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .name("finder-location".into())
+        .spawn(move || {
+            let _ = answer.send(work());
+        })
+        .map_err(|_| FpError::app(app_code::UNEXPECTED_BRIDGE_RETURN, "bridge task failed"))?;
+    answered
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| Err(FpError::app(app_code::OP_TIMEOUT, "the removal did not finish in time")))
+}
+
 /// The engine's kept-folder data for the shell's.
 fn engine_kept(kept: KeptFolder) -> core::KeptFolder {
     match kept {

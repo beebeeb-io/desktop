@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use beebeeb_engine::app::{CredentialStores, Engine, SyncStartRefused};
+use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused, UnreadableFiles};
 use beebeeb_engine::engine_status::{EngineStatusView, State as Reported};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::sync_view::{Explorer, Start, SyncView};
@@ -30,25 +30,38 @@ pub struct StartWorker {
     busy: Arc<AtomicBool>,
     /// The name of the folder the last start asked for, never its path.
     folder: Arc<Mutex<Option<String>>>,
+    /// Run when a worker is done, after its flag is clear: the window looks again.
+    ended: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Clears the worker's flag however the worker ends (a panic included).
-struct Done(Arc<AtomicBool>);
+/// Clears the worker's flag however the worker ends (a panic included), then says that it is done.
+struct Done {
+    busy: Arc<AtomicBool>,
+    ended: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Drop for Done {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.busy.store(false, Ordering::SeqCst);
+        if let Some(ended) = &self.ended {
+            ended();
+        }
     }
 }
 
 impl StartWorker {
+    /// A worker that runs `ended` each time it is done.
+    pub fn telling(ended: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { ended: Some(Arc::new(ended)), ..Self::default() }
+    }
+
     /// Runs `start` on a `start-sync` thread, unless a start runs: `Ok(true)` when this call started one,
     /// `Ok(false)` when the running one answers it.
     pub fn ask(&self, start: impl FnOnce() + Send + 'static) -> Result<bool, std::io::Error> {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Ok(false);
         }
-        let done = Done(self.busy.clone());
+        let done = Done { busy: self.busy.clone(), ended: self.ended.clone() };
         std::thread::Builder::new()
             .name("start-sync".into())
             .spawn(move || {
@@ -56,6 +69,11 @@ impl StartWorker {
                 start();
             })
             .map(|_| true)
+    }
+
+    /// Whether a `start-sync` worker runs now.
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     /// The folder's name for the start worker to keep.
@@ -104,6 +122,8 @@ pub fn sync_word(view: &SyncView) -> Option<&'static str> {
         Start::Running => match view.reported {
             Some(Reported::Offline) => OFFLINE,
             Some(Reported::Syncing) => words::SYNCING,
+            // As This PC's line says it while its list of what did not sync has one.
+            Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SYNC_STOPPED,
             Some(Reported::Idle) if view.last_check_at.is_some() => words::UP_TO_DATE,
             Some(Reported::Error) => words::SYNC_STOPPED,
             _ => words::CHECKING,
@@ -132,22 +152,25 @@ pub fn tray_inputs_of(sync: &SyncView, status: &EngineStatusView) -> TrayInputs 
     let gate = sync.gate;
     let session_expired = gate != EngineGate::SignedOut && sync.session_ended;
     let running = sync.start == Start::Running;
+    let engine = match super::tray::engine_state(status) {
+        _ if !running => EngineState::NotRunning,
+        // The flyout's "Sync stopped": something of this PC is not in the account and not on its way.
+        EngineState::Idle if sync.not_synced > 0 => EngineState::Error,
+        engine => engine,
+    };
     TrayInputs {
         signed_in: gate != EngineGate::SignedOut && !session_expired,
         session_expired,
         locked: matches!(gate, EngineGate::Locked | EngineGate::ScreenLocked),
         paused: sync.paused,
         explorer_ready: running && sync.explorer == Explorer::Added,
-        engine: if running {
-            super::tray::engine_state(status)
-        } else {
-            EngineState::NotRunning
-        },
+        engine,
         files_remaining: status
             .files_remaining
             .filter(|_| running && !sync.paused && status.is_syncing()),
         last_check: status.last_tick_ok_at.filter(|_| running),
         changes: status.changes.filter(|_| running),
+        server_answers: sync.server_answers,
         ..TrayInputs::default()
     }
 }
@@ -161,6 +184,83 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
         attempt: view.attempt,
         kind: refused_of(kind),
         folder,
+        in_place: None,
+        unreadable: UnreadableFiles::default(),
+    })
+}
+
+/// The attempt number of the card that says what was kept from a lost folder: no start's.
+const KEPT_NOTICE: u64 = u64::MAX;
+
+/// M11: what `word` adds to the modal: the card that says what was kept (whatever the view says: the start that
+/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept. On a Mac also, when
+/// the question about another account's changes opens again, that they could not be kept, or which files can't be read.
+pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWord>) -> Option<SyncOff> {
+    match word {
+        Some(LostFolderWord::Kept(kept)) => Some(SyncOff {
+            attempt: KEPT_NOTICE,
+            kind: Refused::LostFolderKept {
+                files: kept.files,
+                others: kept.others,
+                sealed: kept.sealed,
+                damaged: kept.damaged,
+                in_place: kept.in_place,
+                of_another_account: kept.of_another_account,
+            },
+            // The dated folder is in a folder whose name a person can look for.
+            folder: kept
+                .folder
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            in_place: kept
+                .in_place_folder
+                .as_deref()
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            unreadable: UnreadableFiles::default(),
+        }),
+        Some(LostFolderWord::NotKept) => refusal.map(|off| match off.kind {
+            Refused::FolderMissing => SyncOff {
+                kind: Refused::LostFolderNotKept,
+                ..off
+            },
+            Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
+                kind: Refused::OtherAccountsChangesNotKept,
+                ..off
+            },
+            _ => off,
+        }),
+        Some(LostFolderWord::Unreadable(files)) => refusal.map(|off| match off.kind {
+            Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
+                kind: Refused::OtherAccountsFilesUnreadable,
+                unreadable: files,
+                ..off
+            },
+            _ => off,
+        }),
+        None => refusal,
+    }
+}
+
+/// The attempt number of the card about files macOS kept: no start's.
+const FINDER_KEPT_NOTICE: u64 = u64::MAX - 1;
+
+/// What `folder`, where macOS kept files when the Finder location went, adds to the modal: its card, unless a lost
+/// folder's or another account's changes are told first.
+pub fn with_finders_folder(off: Option<SyncOff>, folder: Option<String>) -> Option<SyncOff> {
+    let Some(folder) = folder.filter(|_| !off.as_ref().is_some_and(|off| off.kind.is_a_word())) else {
+        return off;
+    };
+    Some(SyncOff {
+        attempt: FINDER_KEPT_NOTICE,
+        kind: Refused::KeptByFinder,
+        folder: std::path::Path::new(&folder)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        in_place: None,
+        unreadable: UnreadableFiles::default(),
     })
 }
 
@@ -174,6 +274,7 @@ pub fn refused_of(kind: SyncStartRefused) -> Refused {
         SyncStartRefused::OtherAccountsData => Refused::OtherAccountsData,
         SyncStartRefused::UnsentFileOfAnotherAccount => Refused::UnsentFileOfAnotherAccount,
         SyncStartRefused::LeftoverFilesOfAnotherAccount => Refused::LeftoverFilesOfAnotherAccount,
+        SyncStartRefused::FilesFoundInFolder => Refused::FilesFoundInFolder,
         SyncStartRefused::IdentityUnknown => Refused::IdentityUnknown,
         SyncStartRefused::StopUnconfirmed => Refused::StopUnconfirmed,
         SyncStartRefused::StopFinishing => Refused::StopFinishing,
@@ -226,6 +327,20 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     /// Beebeeb (the Files window's banner, the Files list's error and Photos' empty state all come here).
     fn retry_list(&mut self) {
         self.engine.retry_first_list();
+    }
+
+    /// The plan question of this session (the No plan gate), on a worker.
+    fn ask_again(&mut self) -> bool {
+        if !self.engine.plan_unreached() {
+            return false;
+        }
+        let engine = self.engine.clone();
+        std::thread::Builder::new()
+            .name("plan-again".into())
+            .spawn(move || {
+                engine.ask_plan_again();
+            })
+            .is_ok()
     }
 }
 

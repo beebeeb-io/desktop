@@ -278,7 +278,7 @@ fn ld0105_u1_the_cloud_files_callback_runs_that_sequence() {
     let begin = at("let row = bridge.whole_fetch_row(&file_id, u64::try_from(file_size).unwrap_or(0));");
     let block = at("let buf = handle.block_on(async {");
     // LD-0092: the download is the lead's part of the one shared fetch per file; a joiner waits on it.
-    let download = at("let result = bridge.hydrate_file_to_memory_metered(&file_id, Some(&*meter)).await;");
+    let download = at("let result = bridge.hydrate_file_to_memory_after(&file_id, Some(&*meter), Some(&before_fill)).await;");
     let raced = at("result = fetch => result,");
     let follow = at("never = row.follow(&meter) => match never {}");
     let transfer = at("match transfer_ok {");

@@ -5,10 +5,12 @@
 //! (`share_list`, `share_people`, `share_accept`, `share_set_access`, `share_revoke` with a member); those commands
 //! are left as they were.
 //!
-//! From the SERVER only, for the session in memory: nothing is read from this computer's local state. A name is
-//! decrypted here, with the session's vault key: an incoming item's through core's member key flow
-//! (`share_flow::open_member_file_key`), one of the account's own through `owner_keys::display_name`. No crypto step
-//! is built here. A name that cannot be opened is fixed words, never a field the server sent.
+//! From the SERVER, for the session in memory. A name is decrypted here, with the session's vault key: an incoming
+//! file's through core's member key flow (`share_flow::open_member_file_key`), one of the account's own through
+//! `owner_keys::display_name`. An approved incoming FOLDER's key is a folder key, which opens the key its name is
+//! sealed with: the name is the one the sync side read (`engine_bridge::known_shared_folder_name`, the one thing read
+//! from this computer's local state). No crypto step is built here. A name that cannot be opened is fixed words, never
+//! a field the server sent.
 //!
 //! What is handed out ([`SharesOverview`]) carries ids, names, emails, choices and times only. The server's rows also
 //! hold link tokens, wrapped keys and sealed keys: none of them leaves this file, in an answer or in an error.
@@ -29,15 +31,17 @@ use zeroize::Zeroizing;
 use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
+use crate::engine_bridge::{KnownFolderName, known_shared_folder_name};
 use crate::{auth_transport, owner_keys};
 
 const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
 
-/// The name of an incoming item whose name cannot be opened (not sealed for this account yet, or a folder's).
+/// The name of an incoming item whose key is here and does not open its name.
 pub const ENCRYPTED_ITEM: &str = "Encrypted item";
-/// The name of an incoming folder whose key is not sealed for this account yet: neutral, never a misleading label.
+/// The name of an incoming folder whose key is not sealed for this account yet, or that the sync side has not read:
+/// neutral, never a misleading label.
 pub const OPENING_SHARED_FOLDER: &str = "Opening shared folder\u{2026}";
 /// The same for an incoming file.
 pub const OPENING_SHARED_ITEM: &str = "Opening shared item\u{2026}";
@@ -222,12 +226,14 @@ impl<C: CredentialStores> Engine<C> {
         }
         let master = MasterKey::from_bytes(*key);
         let by_me = sent_shares(&bodies[1], &key);
+        let mut incoming: Vec<_> = list(&bodies[0], "invites")
+            .filter_map(|i| incoming_share(i, &master))
+            .collect();
+        self.name_shared_folders(&mut incoming);
         let overview = SharesOverview {
             session,
             owner_email,
-            incoming: list(&bodies[0], "invites")
-                .filter_map(|i| incoming_share(i, &master))
-                .collect(),
+            incoming,
             links: owned_links(&bodies[2], &by_me, &key),
             by_me,
             requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
@@ -238,6 +244,27 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         Ok(overview)
+    }
+
+    /// The names of the folders among `incoming` that are shared with the account, as the sync side read them. One it
+    /// has not read yet, or every one while there is no local state to read, keeps its words.
+    fn name_shared_folders(&self, incoming: &mut [IncomingShare]) {
+        let mut folders = incoming.iter_mut().filter(|item| item.is_folder && !item.waiting).peekable();
+        if folders.peek().is_none() {
+            return;
+        }
+        let Ok(state) = self.local_state() else {
+            return;
+        };
+        let _ = state.with(|db| {
+            for folder in folders {
+                match known_shared_folder_name(db, &folder.item_id) {
+                    KnownFolderName::Named(name) => folder.name = name,
+                    KnownFolderName::Unreadable => folder.name = ENCRYPTED_ITEM.to_string(),
+                    KnownFolderName::NotRead => {}
+                }
+            }
+        });
     }
 
     /// WRITES on the server: one change, for the account of `session`. Refused before anything is sent when

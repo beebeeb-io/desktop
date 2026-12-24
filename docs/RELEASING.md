@@ -59,6 +59,10 @@ On macOS the in-app update cannot install: download the `.dmg` from this release
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets; <!-- 0.8.x only: --> for macOS, the `.dmg` from the same release.
 
+<!-- app-notes X.Y.Z
+- <what changes for a person, one line each>
+-->
+
 <!-- changelog
 title: Desktop X.Y.Z: <short tagline>
 date: YYYY-MM-DD
@@ -71,6 +75,21 @@ improved:
 - <user-visible improvement, one line each>
 -->
 ```
+
+### Short notes for the app (every native release)
+
+The app's release notes dialog does not show the release page. It shows the hidden `<!-- app-notes X.Y.Z` block,
+which both publishing workflows copy into the channel manifest (`scripts/native-channel-manifest.mjs`):
+
+- `<!-- app-notes X.Y.Z` and the closing `-->` each on a line of their own, one block per page.
+- At most 12 lines (empty ones count) and 1,200 characters. Changes only, one per line; do not wrap a line.
+- `**bold**`, `###` headings and list marks show as styles from 0.9.4 on. Links are not opened. Older installs show
+  every mark as typed and cannot scroll: while they are offered the notes, write plain lines, and short ones.
+- A missing, empty or longer block, or one marked with another version, is refused.
+- Publishing an existing release older than 0.9.4 (a withdrawal or a promotion) needs no block: the manifest
+  carries one fixed sentence.
+
+Check it before dispatching: `node scripts/native-channel-manifest.mjs --check-notes RELEASE_NOTES.md --version X.Y.Z`.
 
 ### Changelog step (every release)
 
@@ -115,7 +134,8 @@ tested in `tests/releaseChannelChecks.test.ts`):
 
   (`MACOS_NOT_IN_RELEASE_LINE` in `scripts/release-channel-checks.mjs`.) The 0.8.x `release.yml`
   workflow detects the binding `[macOS]` items automatically and passes `--no-macos` to the
-  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS).
+  validator; `release-native-windows.yml` does not (from 0.9.3 on a native release is for Windows and macOS, so its
+  notes carry the macOS line also while a `[macOS]` item holds the Mac build back).
   `scripts/test-release-blockers-check.sh` and `scripts/tests/releaseChannelChecks.test.ts`
   cover both branches. In both modes a sentence about updating or automatic delivery must name Windows and
   not macOS (LD-0077); only the macOS line and the not-in-this-release line are exempt.
@@ -446,9 +466,17 @@ The native Windows app has its own workflow, `.github/workflows/release-native-w
 merge, so that every 0.8.x install passes through it, is the maintainers' decision. Design and open decisions:
 `docs/superpowers/specs/2026-11-11-native-installer-updater.md`. **Status: the workflow has never run.**
 
-- Same inputs (`version`, `channel`, `publish_existing`); a version below 0.9.0 is refused. Same gates: authored
+- Same inputs (`version`, `channel`, `publish_existing`) and one more, `starts_on`; a version below 0.9.0 is refused. Same gates: authored
   `RELEASE_NOTES.md` (with the macOS install line: one set of notes for Windows and macOS), `RELEASE_BLOCKERS.md`, the
   branch-point check, the Authenticode gate (1 installer, no MSI), the updater-signature key guard.
+- `channel` is where the build is **published**; `starts_on` (default `stable`) is the channel a **new install** of it
+  follows. They differ on purpose: the same installer goes to alpha first and to stable later, and whoever downloads
+  it from the website must then follow stable. A build with `starts_on=alpha` keeps new installs on alpha for good:
+  only for a build that goes to testers by hand, and it can never go to stable. The release
+  carries the answer as `starts-on.txt`, and a publish to stable, a promotion too, refuses anything but `stable`. An
+  install that already has a channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one
+  channel for both, and nothing refuses a Mac build made for alpha on stable: a Mac build that goes to stable is made
+  with `stable`, or everyone who downloads it stays on alpha.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
   key**: the native line's own, password-protected v2 key (minisign `FED25848C41F2348`; public half committed as
@@ -462,6 +490,15 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 - Promoting a build to another channel and **withdrawing** one are both `publish_existing=true`: a withdrawal
   publishes a newer signed manifest that points at the version to go back to. Never delete a manifest to withdraw
   a build: the host can serve it again.
+  On stable the version to go back to must carry `starts-on.txt` with `stable`; 0.9.1 and 0.9.2 do not. So release one
+  build with `starts_on=stable` to alpha or beta before the first version that goes to stable: that one is the way back.
+  Without it, only a new, higher version replaces a bad stable one.
+- **The Mac entry.** A Windows publish keeps the channel's `darwin-aarch64` entry when it is of the same version. A
+  publish of **another** version, a withdrawal too, cannot: the updater refuses an entry whose file is of another
+  version. Macs on that channel then have no build until `release-native-macos.yml` is run for the version that is now
+  published. Run it straight after, and also for a withdrawal.
+- Windows and macOS publishes of one channel wait for each other. GitHub keeps one waiting run and cancels an older
+  waiting one: start the next only once the previous one runs, and start a cancelled one again.
 - A native release is published to the **v2** manifests only: `desktop/v2/{stable,beta,alpha}.json`, each with a
   detached signature `….json.sig` (the native updater refuses an unsigned manifest), and the installer under
   `desktop/artifacts/<version>/`. `scripts/publish-release-files.sh` puts the staged files where
@@ -475,7 +512,8 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   Documents, Pictures, Music, Videos and Downloads for every account on the PC, and it stays off after the next update:
   the folders are switched on again in Backups. The 0.9.3 notes say so under the known limitations: "If you go back to
   0.9.2, turn the backup of your folders on again in Backups, and once more after you update."
-- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
+- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`). Until then
+  the release is marked Pre-release (`channel` alpha or beta); `mark-latest` takes that mark off. Nobody sets either by hand.
 
 ## Style Notes
 

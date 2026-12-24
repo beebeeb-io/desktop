@@ -596,7 +596,9 @@ impl ViewerEngine for TestEngine {
             version: s.versions.get(file_id).copied().unwrap_or(3),
             kept: false,
             can_write: !s.read_only.iter().any(|id| id == file_id),
+            can_trash: true,
             own: s.own,
+            only_here: false,
         })
     }
 
@@ -641,6 +643,7 @@ impl ViewerEngine for TestEngine {
         Ok(NewCopy {
             id: "copy1".into(),
             name: concat!("Invented (", beebeeb_engine::device_word_cap!(), ", 09:41).docx").into(),
+            only_here: false,
         })
     }
 

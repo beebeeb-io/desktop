@@ -142,8 +142,22 @@ fn file_entry_payload_from_read(
     if known_tree.is_none_or(|tree| tree.below_root(&entry.path).is_some()) {
         crate::backup_protect::with_own_backups(|own| apply_protection(db, own, entry, &mut payload));
     }
+    // A row that shows an older name than the server's is not moved: what it is called is not known here.
+    if matches!(&read, Ok(Some(p)) if p.name_unreadable) {
+        payload.capabilities &= !CAP_REPARENT;
+    }
+    // An earlier version listed these items without the right to be moved. The suffix changes their metadata version
+    // once, so the system reads the item again; the content version is untouched, so nothing is downloaded.
+    if payload.capabilities & CAP_REPARENT != 0
+        && let Some(version) = payload.metadata_version.as_mut()
+    {
+        version.push_str(MOVABLE_VERSION_SUFFIX);
+    }
     payload
 }
+
+/// What the metadata version of an item the person may move ends in.
+pub(super) const MOVABLE_VERSION_SUFFIX: &str = ":movable";
 
 /// LD-0113 §6.3, Amendment 6 ("Protect the whole tree"): every item at or under the Backups root loses
 /// delete, trash, rename and move in Finder, and adding items (no New Folder, no drop into the tree),
@@ -208,12 +222,20 @@ pub(super) fn file_entry_payload(
             )
         {
             capabilities |= CAP_WRITE | CAP_RENAME | CAP_DELETE;
+            // A drag into another folder moves, as in any folder; without this bit Finder makes a copy. Files and
+            // folders, on this Mac or online only. Not while two versions wait for the person's choice (the choice
+            // acts on the item where it is), and not an item of someone else's share.
+            // `CAP_TRASH` stays off: putting an item back from Finder's Trash is not built yet.
+            if entry.status != crate::state_db::FileStatus::Conflict
+                && contract.namespace == crate::state_db::Namespace::MyFiles
+            {
+                capabilities |= CAP_REPARENT;
+            }
         }
     }
     // The contract branch zeroes `capabilities` above, so the folder
     // add-subitems grant is re-applied here, after the permission rebuild
-    // (task 1694). Task 1697: live items may also be reparented and trashed
-    // (drag-move / drag-to-Trash; trash semantics: task 1698 ruling).
+    // (task 1694).
     let capabilities = with_folder_add_subitems(kind, &entry.status, capabilities);
 
     // Task 1697: version split. contentVersion changes only when the content
@@ -224,13 +246,17 @@ pub(super) fn file_entry_payload(
     // content version back as the base of its next write.
     let content_version =
         crate::engine_bridge::item_content_version(contract.current_version, entry.content_hash.as_deref());
+    let pinned = matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned);
     let metadata_version = format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}{}",
         entry.modified_at,
         entry.size_bytes,
         parent_identifier,
         filename_from_path(&entry.path),
-        entry.status.as_str()
+        entry.status.as_str(),
+        // The system takes an item's new content policy only with a new version. An item that is not kept keeps the
+        // version it had.
+        if pinned { ":kept" } else { "" }
     );
 
     FileProviderItemPayload {
@@ -254,7 +280,7 @@ pub(super) fn file_entry_payload(
         child_item_count: None,
         content_version: Some(content_version),
         metadata_version: Some(metadata_version),
-        pinned: matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned),
+        pinned,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.
@@ -340,12 +366,10 @@ pub(super) fn capabilities_for_status(status: &crate::state_db::FileStatus) -> u
         | crate::state_db::FileStatus::Error
         | crate::state_db::FileStatus::Trashing => CAP_READ,
         crate::state_db::FileStatus::Conflict => CAP_READ | CAP_RENAME,
-        // Task 1697: live items may be reparented (drag-move) and trashed.
-        // Trash semantics: task 1698 ruling (the trash-container reparent maps
-        // to the server trash op); the capability only stops Finder from
-        // blocking the gesture outright.
+        // Live items may be reparented (drag-move). `CAP_TRASH` stays off: putting an item back from
+        // Finder's Trash is not built yet.
         crate::state_db::FileStatus::Local | crate::state_db::FileStatus::Uploading => {
-            CAP_READ | CAP_WRITE | CAP_RENAME | CAP_DELETE | CAP_REPARENT | CAP_TRASH
+            CAP_READ | CAP_WRITE | CAP_RENAME | CAP_DELETE | CAP_REPARENT
         }
     }
 }

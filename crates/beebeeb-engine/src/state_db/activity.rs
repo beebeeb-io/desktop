@@ -29,6 +29,31 @@ impl StateDb {
         tx.commit()?;
         Ok(())
     }
+
+    /// Whether a queued trash of `file_id` was accepted by the server at `since` (unix seconds) or later.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn trash_was_accepted_since(&self, file_id: &str, since: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_activity WHERE event_type = ?1 AND file_id = ?2 AND occurred_at >= ?3)",
+            params![LocalActivityKind::MovedToTrash.as_str(), file_id, since],
+            |row| row.get(0),
+        )
+    }
+
+    /// The items a delete made on this PC took out of the sync folder, as the activity log still knows them. The delete of
+    /// an item in the app is not in it. `.1`: the log holds all of them; a full one dropped the oldest.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn items_deleted_here(&self) -> Result<(HashSet<String>, bool)> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let events: i64 = conn.query_row("SELECT COUNT(*) FROM local_activity", [], |row| row.get(0))?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT file_id FROM local_activity WHERE event_type = ?1 AND file_id IS NOT NULL")?;
+        let items = stmt
+            .query_map(params![LocalActivityKind::MovedToTrash.as_str()], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        Ok((items, events < LOCAL_ACTIVITY_MAX_ROWS as i64))
+    }
     /// Return newest local activity events, capped by the caller's limit.
     pub fn list_recent_local_activity(&self, limit: usize) -> Result<Vec<LocalActivityEvent>> {
         if limit == 0 {
@@ -155,13 +180,53 @@ impl StateDb {
             |row| row.get(0),
         )
     }
+    /// The files with status `uploading` of which nothing is on its way: their upload waits for the item's key, or in a
+    /// folder that is not made ([`Self::transfer_backlog`] leaves them out as well). From the changes that rest, never
+    /// from the uploading files, which can be the whole account.
+    pub fn resting_uploads(&self) -> Result<HashSet<String>> {
+        #[cfg(target_os = "macos")]
+        let (with, in_a_held_folder) = ("", "");
+        #[cfg(not(target_os = "macos"))]
+        let (with, in_a_held_folder) = (
+            format!("WITH RECURSIVE {HELD_FOLDER_CTE}"),
+            "UNION SELECT q.file_id FROM held_folder CROSS JOIN operation_queue q ON q.parent_id = held_folder.file_id
+              WHERE q.kind IN ('upload_file', 'upload_version')",
+        );
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "{with} SELECT f.file_id FROM (
+                 SELECT q.file_id FROM operation_queue q
+                  WHERE q.last_error = '{WAITS_FOR_ITEM_KEY}' AND q.claim_id IS NULL
+                    AND q.kind IN ('upload_file', 'upload_version')
+                 {in_a_held_folder}
+             ) AS resting CROSS JOIN files f ON f.file_id = resting.file_id
+             WHERE +f.status = 'uploading'"
+        ))?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    /// How many changes wait for the key of their item: the group `waiting_for_key` of [`Self::unsent_changes`], which
+    /// [`Self::queue_hold_summary`] counts as waiting.
+    pub fn count_waiting_for_key(&self) -> Result<u32> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let count: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM operation_queue
+                  WHERE last_error = '{WAITS_FOR_ITEM_KEY}' AND claim_id IS NULL AND paused_reason IS NULL
+                    AND attempts < max_attempts AND {UNSENT_KINDS_SQL}"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
     /// What is waiting to transfer (see [`TransferBacklog`]). `now` is unix seconds: an upload whose
     /// retry time is still ahead of it is waiting out a backoff and does not count.
     pub fn transfer_backlog(&self, now: i64) -> Result<TransferBacklog> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // D7: an upload waiting for a held folder is not sent until the hold ends, so it is not transfer work; counted,
         // it would keep the engine "syncing" for as long as the hold lasts. One waiting for a folder still on its way
-        // is (`DUE_PARENT_GATE_SQL` holds it for that folder's landing only).
+        // is (`DUE_PARENT_GATE_SQL` holds it for that folder's landing only). Nor is a save made in the app of a file whose
+        // create is not sent.
         #[cfg(target_os = "macos")]
         let not_held = "";
         #[cfg(not(target_os = "macos"))]
@@ -176,6 +241,10 @@ impl StateDb {
                  WHERE q.kind IN ('upload_file', 'upload_version')
                    AND q.next_retry_at <= ?1
                    AND q.paused_reason IS NULL AND q.attempts < q.max_attempts
+                   AND (q.write_id IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM operation_queue o
+                                       WHERE o.file_id = q.file_id AND o.op_id != q.op_id
+                                         AND o.last_error = '{WAITS_FOR_ITEM_KEY}'))
                    {not_held}"
             ),
             params![now],
@@ -368,6 +437,36 @@ impl StateDb {
             (gave_up - count).max(0)
         } else {
             gave_up
+        };
+        // 0.9.4: a change the account cannot take now is tried again with a growing wait, and says why it waits. From
+        // `idx_operation_queue_account_refused` alone. One was sent, so its folder is there: never one of those above.
+        let waiting = if waiting > 0 {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT last_error, COUNT(*), MIN(created_at), MAX(created_at)
+                 FROM operation_queue
+                 WHERE {WAITS_FOR_THE_ACCOUNT_SQL} AND paused_reason IS NULL
+                   AND attempts < max_attempts AND {UNSENT_KINDS_SQL}
+                 GROUP BY last_error"
+            ))?;
+            let groups = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            let mut left = waiting;
+            for (word, count, oldest_at, newest_at) in groups {
+                let group = if word == WAITS_FOR_SPACE { "quota" } else { WAITS_FOR_ACCOUNT };
+                add(group.to_string(), count, oldest_at, newest_at);
+                left -= count;
+            }
+            left.max(0)
+        } else {
+            waiting
         };
         // Task 2270 (spec U1): uploads this PC could not mark as synced for a lasting reason, dated by when each was
         // held. Not a pause reason, and not an operation: the upload itself landed.

@@ -14,6 +14,7 @@ fn page(setup: FinderSetup, reason: Option<FinderFailureReason>) -> Page {
         view,
         sync_paused: false,
         kept: None,
+        unsent: None,
     }
 }
 
@@ -182,6 +183,34 @@ fn each_scene_draws_its_rows() {
         has(&runtime("A-sync-restart"), "dlg"),
         "the Restart question is a dialog"
     );
+}
+
+/// The folder with changes that were never sent has its own row beside the one of macOS, with the same two buttons.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_folder_of_unsent_changes_has_its_own_row() {
+    let mut state = init();
+    assert!(super::super::scene("A-finder-kept", &mut state));
+    state.settings.finder.page.as_mut().unwrap().unsent = Some("/Users/x/Changes not sent/today".into());
+    let env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(state, view, (958.0, 998.0), env);
+    rt.frame(0.0);
+    for key in ["notice-sync-kept", "notice-sync-unsent", "notice-sync-unsent-show", "notice-sync-unsent-dismiss"] {
+        assert!(has(&rt, key), "{key}");
+    }
+}
+
+#[test]
+fn dismissing_the_folder_of_unsent_changes_leaves_the_one_of_macos() {
+    let mut s = init();
+    s.settings.finder.page = None;
+    s.settings.finder.set_kept_for_test(Some("/k"));
+    s.settings.finder.set_unsent_for_test(Some("/u"));
+    press(&mut s, Press::UnsentDismiss);
+    assert_eq!((s.settings.finder.kept(), s.settings.finder.unsent()), (Some("/k"), None));
 }
 
 /// Repair… and Restart syncing… share `Dialog::Repair`; the page's own slot tells them apart.

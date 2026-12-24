@@ -1,5 +1,5 @@
 //! Settings' Open targets of Beebeeb in Finder (macOS, dm-18): `finder-show-app`, `finder-open`, `kept-folder-show`,
-//! `kept-folder-dismiss` and `login-items-and-extensions` (System Settings › General › Login Items & Extensions).
+//! `kept-folder-dismiss`, `unsent-folder-show` and `login-items-and-extensions` (System Settings › General › Login Items & Extensions).
 //!
 //! Must not: decide what the page shows (the reconciler does). Each target asks the OS for one thing; what the OS
 //! is asked is an [`Action`], so a test records it and no test opens a window, Finder or System Settings.
@@ -35,6 +35,10 @@ pub fn open_with(s: &mut State, target: &str, run: &mut dyn FnMut(&mut State, Ac
         "kept-folder-show" => match s.settings.finder.kept().map(str::to_owned) {
             Some(folder) => run(s, Action::ShowKept(folder)),
             None => log("settings: no kept folder to show"),
+        },
+        "unsent-folder-show" => match s.settings.finder.unsent().map(str::to_owned) {
+            Some(folder) => run(s, Action::ShowKept(folder)),
+            None => log("settings: no folder of unsent changes to show"),
         },
         // The row is already gone (`finder::press`); nothing is held that needs letting go.
         "kept-folder-dismiss" => {}
@@ -124,6 +128,12 @@ mod tests {
         );
         assert_eq!(run_target("kept-folder-show", None), (true, vec![]));
         assert_eq!(run_target("kept-folder-dismiss", Some("/k")), (true, vec![]));
+        assert_eq!(run_target("unsent-folder-show", Some("/k")), (true, vec![]), "a folder of its own");
+        let mut s = state::init();
+        s.settings.finder.set_unsent_for_test(Some("/Users/x/Unsent"));
+        let mut seen = Vec::new();
+        assert!(open_with(&mut s, "unsent-folder-show", &mut |_, a| seen.push(a)));
+        assert_eq!(seen, [Action::ShowKept("/Users/x/Unsent".into())]);
         assert_eq!(run_target("nothing", None), (false, vec![]));
     }
 

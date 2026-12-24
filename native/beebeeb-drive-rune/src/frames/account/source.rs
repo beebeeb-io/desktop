@@ -530,8 +530,9 @@ pub enum Deletion {
     None,
     /// The confirmation link was sent; nothing is deleted until it is used.
     LinkSent,
-    /// Scheduled: "8 November at 19:42", 72 hours after the link was used.
-    Scheduled { on: String },
+    /// Scheduled: "8 November at 19:42", 72 hours after the link was used. `store_renews`: a store still renews the
+    /// plan, and only the person can stop it there.
+    Scheduled { on: String, store_renews: bool },
 }
 
 /// Why a code was not taken. Nothing changed in any of these.
@@ -542,6 +543,9 @@ pub enum CodeRefused {
     /// The confirmation that should come with it was missing, used or for something else.
     NotConfirmed,
     Offline,
+    /// Only for the deletion: a store renews the plan, which only the person can stop, and the request did not say
+    /// they know. The code was not used.
+    StoreRenews,
 }
 
 /// A deletion that was not asked for: why, and the step-up's confirmation when it was not used up.
@@ -657,6 +661,11 @@ pub struct Pumped {
 }
 
 pub trait AccountSource {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     /// Where `pane` stands. Anything but `Ready`: the pane's own accessors are not asked; the view draws the
     /// state instead (`frames::account::state_pane`, or `unbuilt_pane` for `Unwired`).
     fn pane_state(&self, _pane: super::Pane) -> PaneState {
@@ -872,8 +881,14 @@ pub trait AccountSource {
     /// Engine: `POST /api/v1/account/deletion` with the step-up's token and the second factor
     /// (6 digits, or an 8-digit backup code): the server sends the confirmation link. Nothing
     /// is scheduled until that link is used. A wrong code hands the confirmation back, so the
-    /// person retypes the code and not the password.
-    fn request_deletion(&mut self, confirmation: StepUp, code: &str) -> Result<(), DeletionRefused>;
+    /// person retypes the code and not the password. `store_renewal_known`: the person was told that only they can
+    /// stop a plan a store renews, and goes on ([`CodeRefused::StoreRenews`] is what tells them).
+    fn request_deletion(
+        &mut self,
+        confirmation: StepUp,
+        code: &str,
+        store_renewal_known: bool,
+    ) -> Result<(), DeletionRefused>;
     /// Engine: the signed-in `POST /api/v1/auth/account/delete-cancel` with the step-up's token (DW-A81's Cancel
     /// deletion; the password is asked over the page: core and the server require the step-up, D-P40-11). Beebeeb
     /// cancels only a SCHEDULED deletion: `Ok` is how the deletion stands after it, as Beebeeb says. `Ok(None)`:

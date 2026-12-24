@@ -85,6 +85,12 @@ pub enum IpcRequest {
         /// Idempotency key (task 1684); see `QueueFinderCreate::request_id`.
         #[serde(default)]
         request_id: Option<String>,
+        /// Whether the person changed the name (`filename` is sent either way). Absent from an older extension.
+        #[serde(default)]
+        name_changed: Option<bool>,
+        /// Whether the person moved the item (`parent_id` is sent either way). Absent from an older extension.
+        #[serde(default)]
+        parent_changed: Option<bool>,
     },
     QueueFinderDelete {
         file_id: String,
@@ -245,7 +251,7 @@ pub struct FileProviderItemPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileProviderChangePayload {
     pub file_id: String,
-    /// created | modified | deleted | reparented
+    /// created | modified | deleted | reparented | kept
     pub kind: String,
     #[serde(default)]
     pub old_parent_id: Option<String>,

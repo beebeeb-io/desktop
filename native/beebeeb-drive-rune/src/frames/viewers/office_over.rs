@@ -15,7 +15,7 @@ use std::fmt;
 
 use beebeeb_office_protocol::office::EditOp;
 
-use rune::{Align, Color, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{Align, Color, Cx, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text_input};
 
 use crate::frames::office::edit::palette::{self, Run};
 use crate::frames::office::edit::save::{self, Seen, Sent};
@@ -32,7 +32,7 @@ use crate::State;
 use crate::theme::scale;
 use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::field::{self, Bare, caret_mark};
-use crate::ui::kit;
+use crate::ui::{banner, kit};
 use crate::ui::dialog::{self, Sub};
 use crate::ui::settings_dialog::{DIALOG_TITLE, Weight};
 
@@ -297,6 +297,14 @@ impl Ui {
                 }
                 true
             }
+            Seen::OnlyHere => {
+                self.office.save = None;
+                self.office.over = None;
+                if let Some(edit) = self.office.edit.as_mut() {
+                    save::only_here(edit, &sent);
+                }
+                true
+            }
             Seen::Failed => {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {
@@ -333,6 +341,7 @@ impl Ui {
         if let Some(unsent) = self.source.unsent_save(&self.file.id) {
             edit.queued = Some(self.file.version);
             edit.uploading = unsent.uploading;
+            edit.only_here = unsent.only_here;
         }
         self.office.edit = Some(edit);
         self.office.recovery = self.source.recovery(&self.file.id);
@@ -677,7 +686,7 @@ fn conflict(opened: u32, other: &Conflict, t: &Theme) -> El {
                 ),
         );
     let keep = |keep: Keep| {
-        move |s: &mut State| {
+        move |s: &mut State, _: &mut Tx| {
             if let Some(ui) = super::ui(s) {
                 ui.office_resolve(keep);
             }
@@ -692,24 +701,27 @@ fn conflict(opened: u32, other: &Conflict, t: &Theme) -> El {
             .key("dlg-stack")
             .w_full()
             .gap(scale::space::S8)
-            .child(wide("btn-0", "Save as a new version anyway".into(), Look::Primary).on_press(keep(Keep::Mine)))
-            .child(
+            .child(banner::pressable(
+                wide("btn-0", "Save as a new version anyway".into(), Look::Primary),
+                keep(Keep::Mine),
+            ))
+            .child(banner::pressable(
                 wide(
                     "btn-1",
                     "Keep both \u{2014} save mine as a separate file".into(),
                     Look::Outline,
-                )
-                .on_press(keep(Keep::Both)),
-            )
-            .child(
+                ),
+                keep(Keep::Both),
+            ))
+            .child(banner::pressable(
                 wide(
                     "btn-2",
                     format!("Discard my changes and reopen version {}", other.version),
                     Look::Danger,
-                )
-                .on_press(keep(Keep::Theirs)),
-            )
-            .child(wide("btn-3", "Cancel".into(), Look::Quiet).on_press(close));
+                ),
+                keep(Keep::Theirs),
+            ))
+            .child(banner::pressable(wide("btn-3", "Cancel".into(), Look::Quiet), |s: &mut State, _: &mut Tx| close(s)));
     dialogs::shell_closing(SAVED_FIRST, "alertdialog", 420.0, head, Vec::new(), foot, close, t)
 }
 
@@ -736,18 +748,23 @@ fn leave(name: &str, back: &str, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .gap(scale::space::S8)
-        .child(
-            crate::ui::settings_dialog::button(0, "Save", Weight::Primary, t).on_press(|s: &mut State| {
+        .child(banner::pressable(
+            crate::ui::settings_dialog::button(0, "Save", Weight::Primary, t),
+            |s: &mut State, _: &mut Tx| {
                 if let Some(ui) = super::ui(s) {
                     ui.office.over = None;
                     ui.office_save();
                 }
-            }),
-        )
-        .child(
-            crate::ui::settings_dialog::button_danger(1, "Discard changes", t).on_press(discard_changes),
-        )
-        .child(crate::ui::settings_dialog::button(2, "Keep editing", Weight::Quiet, t).on_press(close));
+            },
+        ))
+        .child(banner::pressable(
+            crate::ui::settings_dialog::button_danger(1, "Discard changes", t),
+            |s: &mut State, _: &mut Tx| discard_changes(s),
+        ))
+        .child(banner::pressable(
+            crate::ui::settings_dialog::button(2, "Keep editing", Weight::Quiet, t),
+            |s: &mut State, _: &mut Tx| close(s),
+        ));
     let words = format!("Your edits to {name} aren't saved. Save them as a new, encrypted version, or discard them.");
     insert_card(
         dialog::card(
@@ -966,8 +983,13 @@ fn licence(back: &str, t: &Theme) -> El {
 }
 
 /// What is open over the document, if anything.
-pub fn over(ui: &Ui, t: &Theme) -> Option<El> {
+pub fn over(ui: &Ui, cx: &mut Cx<State>, t: &Theme) -> Option<El> {
     let back = doc_key(&ui.file.name);
+    if matches!(ui.office.over, Some(Over::Conflict(_))) {
+        // This question opens by itself, while the person types: the keyboard is on no button, so the next Enter or
+        // Space of the document answers nothing (as the text editor's question, `Ui::ask`).
+        cx.web_focus();
+    }
     Some(match ui.office.over.as_ref()? {
         Over::Conflict(other) => conflict(ui.file.version, other, t),
         Over::Palette(p) => palette(ui, p, back, t),
@@ -1014,19 +1036,24 @@ pub fn no_editor(t: &Theme) -> El {
                 .gap(scale::space::S8)
                 .mt(8.0)
                 .child(
-                    button(keys("empty-add"), "Try again", None, Variant::Secondary, Size::Md, ButtonState::Enabled, t).on_press(|s: &mut State| {
-                        if let Some(ui) = super::ui(s) {
-                            ui.retry();
-                        }
-                    }),
+                    banner::pressable(
+                        button(keys("empty-add"), "Try again", None, Variant::Secondary, Size::Md, ButtonState::Enabled, t),
+                        |s: &mut State, _: &mut Tx| {
+                            if let Some(ui) = super::ui(s) {
+                                ui.retry();
+                            }
+                        },
+                    ),
                 )
                 .child(
-                    button(keys("empty-btn-1"), "Open in another app\u{2026}", None, Variant::Ghost, Size::Md, ButtonState::Enabled, t)
-                    .on_press(|s: &mut State| {
-                        if let Some(ui) = super::ui(s) {
-                            ui.intent(Intent::OpenInAnotherApp);
-                        }
-                    }),
+                    banner::pressable(
+                        button(keys("empty-btn-1"), "Open in another app\u{2026}", None, Variant::Ghost, Size::Md, ButtonState::Enabled, t),
+                        |s: &mut State, _: &mut Tx| {
+                            if let Some(ui) = super::ui(s) {
+                                ui.intent(Intent::OpenInAnotherApp);
+                            }
+                        },
+                    ),
                 ),
         );
     col()
@@ -1205,11 +1232,17 @@ fn insert_foot(ok: &'static str, on_ok: fn(&mut State), t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            crate::ui::settings_dialog::button(0, ok, Weight::Primary, t)
-                .default_button()
-                .on_press(on_ok),
+            banner::pressable(
+                crate::ui::settings_dialog::button(0, ok, Weight::Primary, t),
+                move |s: &mut State, _: &mut Tx| on_ok(s),
+            )
+            .default_button(),
         )
-        .child(crate::ui::settings_dialog::button(1, "Cancel", Weight::Quiet, t).on_press(close))
+        // Enter on the focused Cancel is Cancel's, never Insert's (the document's window has no web focus).
+        .child(banner::pressable(
+            crate::ui::settings_dialog::button(1, "Cancel", Weight::Quiet, t),
+            |s: &mut State, _: &mut Tx| close(s),
+        ))
 }
 
 /// DW-1550: Table... asks for its rows and columns.
@@ -1296,7 +1329,10 @@ fn image_dialog(back: &str, t: &Theme) -> El {
     let foot = row()
         .center_y()
         .justify_end()
-        .child(crate::ui::settings_dialog::button(0, "Cancel", Weight::Quiet, t).on_press(close));
+        .child(banner::pressable(
+            crate::ui::settings_dialog::button(0, "Cancel", Weight::Quiet, t),
+            |s: &mut State, _: &mut Tx| close(s),
+        ));
     insert_card(
         dialog::card(
             "Insert picture",
@@ -1462,6 +1498,7 @@ mod tests {
             body: ui.file.body.clone(),
             version,
             at: "09:41".into(),
+            only_here: false,
         }
     }
 

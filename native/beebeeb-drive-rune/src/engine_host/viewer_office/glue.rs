@@ -305,12 +305,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             OfficeKind::Doc | OfficeKind::Xls | OfficeKind::Ppt => None,
         }
         .filter(|edit| self.office.edit_on && self.office.edits.allows(*edit))
-        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too.
+        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too. One
+        // that this version does not send has none either.
         .filter(|_| {
             let made_here = self.office_made_here(&opening.file_id, opening.session);
             opening
                 .edit
-                .is_some_and(|facts| facts.can_write && (facts.version > 0 || made_here))
+                .is_some_and(|facts| facts.can_write && (facts.version > 0 || made_here || facts.only_here))
         });
         // The file a New document just made opens on the bytes it was made from, never on its copy on this PC.
         let made = self
@@ -434,6 +435,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let engine = &self.engine;
         let same_account = engine.account() == shown.account;
         if !(engine.has_session() && engine.session_turn() == shown.session && same_account) {
+            // A lock of the screen is sealing the unsaved work (bounded): the editor it comes from ends after that.
+            if same_account && engine.has_session() && crate::engine_host::office_host::screen_flush_running() {
+                return Some(None);
+            }
             // A lock, a sign-out, another account: everything of it goes NOW, on the window's side.
             shown.end(if same_account && engine.has_session() {
                 CloseWhy::Locked
@@ -585,7 +590,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// As [`Self::office_view`], to change it.
-    pub(super) fn office_view_mut(&mut self, file_id: &str) -> Option<&mut OfficeView> {
+    pub(in crate::engine_host::viewer) fn office_view_mut(&mut self, file_id: &str) -> Option<&mut OfficeView> {
         let current = self.engine.has_session()
             && self.office.shown.as_ref().is_some_and(|shown| {
                 self.engine.session_turn() == shown.session && self.engine.account() == shown.account

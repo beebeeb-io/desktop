@@ -91,6 +91,10 @@ impl<C: CredentialStores> Engine<C> {
 /// `sizes_and_kept` query. An alias is followed to the row it became before either check (as [`item_namespace`]
 /// does), and the id is returned as asked.
 fn shared_kept_in(db: &StateDb, item_ids: &[String]) -> Result<HashSet<String>, String> {
+    // A Mac keeps none of these (`kept_api::NOT_IN_FINDER`), whatever an earlier build recorded.
+    if crate::file_provider_port::local_copies_are_finders() {
+        return Ok(HashSet::new());
+    }
     let mut resolved: Vec<(&String, String)> = Vec::new();
     for id in item_ids {
         let landed_as = db

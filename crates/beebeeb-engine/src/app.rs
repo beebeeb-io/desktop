@@ -62,7 +62,17 @@ mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
+// The previous account's staged copies a switch cannot ask about.
+mod copies_set_apart;
+// The databases that were moved aside, once their content is not needed any more.
+mod moved_aside_settle;
 pub use account_switch::SwitchRefused;
+// S14: files found in the sync folder of an install that never had an account's list.
+mod found_files;
+pub(crate) use found_files::new_kept_folder;
+// M11: the changes a lost sync folder's database still had to send.
+mod lost_folder_keep;
+pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord, UnreadableFiles};
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;
@@ -170,6 +180,9 @@ pub enum SyncStartRefused {
     /// since they synced), which a switch never removes unasked. The person keeps them aside or discards them
     /// (`app::account_switch`); until then every sign-in of another account is refused here.
     LeftoverFilesOfAnotherAccount,
+    /// S14: this PC never had an account's list for the folder, and the folder already holds files: they are never
+    /// uploaded unasked. The person keeps them aside (`app::found_files`) or chooses another folder.
+    FilesFoundInFolder,
     /// Whose this PC's local data is, or whose the session is, could not be confirmed.
     IdentityUnknown,
     /// An earlier engine did not confirm it stopped: only a restart of the app helps.
@@ -193,6 +206,7 @@ impl SyncStartRefused {
             Self::OtherAccountsData => "other_accounts_data",
             Self::UnsentFileOfAnotherAccount => "unsent_file_of_another_account",
             Self::LeftoverFilesOfAnotherAccount => "leftover_files_of_another_account",
+            Self::FilesFoundInFolder => "files_found_in_folder",
             Self::IdentityUnknown => "identity_unknown",
             Self::StopUnconfirmed => "stop_unconfirmed",
             Self::StopFinishing => "stop_finishing",
@@ -244,6 +258,9 @@ impl std::fmt::Display for SyncStartRefused {
             Self::LeftoverFilesOfAnotherAccount => f.write_str(
                 "The account that was signed in before left files in the sync folder. Nothing was uploaded or deleted.",
             ),
+            Self::FilesFoundInFolder => {
+                f.write_str("The sync folder already has files in it. Nothing was uploaded or deleted.")
+            }
             Self::IdentityUnknown => f.write_str(account_binding::IDENTITY_UNKNOWN),
             Self::StopUnconfirmed => f.write_str(account_binding::ENGINE_STOP_UNCONFIRMED),
             Self::StopFinishing => f.write_str(account_binding::ENGINE_STOP_FINISHING),
@@ -302,6 +319,8 @@ pub struct Engine<C: CredentialStores> {
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
     trash_moves: AtomicU64,
+    /// The deletes of somebody else's items made through `trash_api`, for their Undo.
+    shared_trashes: trash_api::SharedTrashes,
     /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
     no_thumbnail: photos_api::NoThumbnailSeen,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
@@ -322,6 +341,8 @@ pub struct Engine<C: CredentialStores> {
     recent_searches_due: Mutex<std::collections::BTreeSet<String>>,
     /// Explorer's command: the binding a stop removes, and the folder an engine started in (`explorer_api`).
     explorer: Mutex<explorer_api::ExplorerSeat>,
+    /// M11: what became of the changes a lost sync folder's database held (`lost_folder_keep`), for the window.
+    lost_folder: Mutex<Option<LostFolderWord>>,
     /// Test builds only: where the account-bound handle reads (`Engine::use_local_state_for_test`).
     #[cfg(any(test, feature = "test-support"))]
     local_state_for_test: Mutex<Option<PathBuf>>,
@@ -422,6 +443,7 @@ impl<C: CredentialStores> Engine<C> {
             session_watch_started: AtomicBool::new(false),
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
+            shared_trashes: trash_api::SharedTrashes::default(),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
             mac_touch: std::sync::RwLock::new(None),
@@ -430,6 +452,7 @@ impl<C: CredentialStores> Engine<C> {
             session_user_id: Mutex::new(None),
             recent_searches_due: Mutex::default(),
             explorer: Mutex::new(explorer_api::ExplorerSeat::new(identity)),
+            lost_folder: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             local_state_for_test: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -444,6 +467,7 @@ impl<C: CredentialStores> Engine<C> {
         let mut view = self.view.read();
         view.paused = self.acct.sync_paused.load(Ordering::SeqCst);
         view.session_ended = self.acct.auth_health.is_expired();
+        view.server_answers = self.acct.auth_health.answers();
         view
     }
 
@@ -853,6 +877,8 @@ impl<C: CredentialStores> Engine<C> {
     /// no request. `Ok(NoSession)`: nothing on disk was touched. The view says where the start is
     /// ([`Engine::view`]).
     pub fn start_sync(&self, sync_root: PathBuf) -> Result<SyncStart, SyncStartRefused> {
+        // Before the first runner: another account's start takes the previous one's Finder location out (macOS).
+        crate::file_provider_port::install_from(&*self.host);
         self.start_on(sync_root, &OsSyncRoots::new(self.identity))
     }
 
@@ -951,18 +977,32 @@ impl<C: CredentialStores> Engine<C> {
             }
             // (7) The local data is bound to the session's account (another account's data refuses, nothing reset).
             let data = self.local_data_for_start(&sync_root, &identity)?;
+            // A switch that stopped halfway: its account's staged copies are where the rows name them again.
+            crate::left_in_place::settle(&data.db, crate::engine_bridge::finder_staging_candidates(self.identity));
             // An older version's folder backups get their owner before anything records a new one (S13).
             self.settle_older_backup_settings(&data, &identity)?;
+            // Staged copies that hold nothing of their own keep no other account out.
+            self.settle_unfinished_copies(&data.db);
+            let try_again = account_switch::discard_offered_on_this_os()
+                && !port.items_are_in_system_storage()
+                && self.set_copies_apart(&data.db, &identity, &sync_root);
             // Another account's data goes first.
-            let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
+            let owned = matches!(data.db.owner(), Ok(Some(_)));
+            let kept_out_by = self
+                .clear_the_previous_account(&data, &identity, &sync_root, port)
+                .or(try_again.then_some(SyncStartRefused::Other));
+            let thrown_away = owned && matches!(data.db.owner(), Ok(None));
+            // S14: files found in the folder of a new install are asked about before anything is recorded.
+            self.refuse_found_files(&data, &identity, &sync_root, port)?;
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {
                 let refused = match (kept_out_by, SyncStartRefused::of_binding(&error)) {
-                    (Some(its_files), SyncStartRefused::OtherAccountsData) => its_files,
+                    (Some(why), SyncStartRefused::OtherAccountsData) => why,
                     (_, other) => other,
                 };
                 self.proof_owed_on(refused, &sync_root)
             })?;
             crate::app::bindings::backup_folders::retag_at_start(self.identity, &identity); // P3-5: re-tag to the id.
+            self.settle_moved_aside(&data.db, &identity, &sync_root, thrown_away);
             self.settle_an_interrupted_keep(data, &sync_root, &slot);
             // (8) The folder exists.
             crate::config::ensure_directory(&sync_root).map_err(|_| SyncStartRefused::Other)?;
@@ -1011,6 +1051,25 @@ impl<C: CredentialStores> Engine<C> {
             ));
             Ok(SyncStart::Started)
         })
+    }
+
+    /// The staged copies in `db` that nothing names: those that hold nothing of their own go, the others stay as changes
+    /// that were never sent (`crate::staged_payload::unfinished`). A failure leaves them for the next start.
+    fn settle_unfinished_copies(&self, db: &crate::state_db::StateDb) {
+        let settled = crate::staged_payload::unfinished::settle(db, &|path| {
+            crate::is_disposable_cache_path(self.identity, path).then(|| std::fs::remove_file(path))
+        });
+        match settled {
+            Ok(settled) if settled == Default::default() => {}
+            Ok(settled) => tracing::info!(
+                removed = settled.gone,
+                stays = settled.stays,
+                kept = settled.kept,
+                reason = settled.failure,
+                "unfinished staged copies at the start"
+            ),
+            Err(_) => tracing::warn!("the unfinished staged copies could not be read"),
+        }
     }
 
     /// Pause sync (the engine keeps running and sends nothing). Written to `desktop.toml`, so a restart stays
@@ -1070,15 +1129,12 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// A quit cuts a running full list short, which is no failure of that list. Said before [`Self::stop_for_quit`],
-    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts. A Mac only, and
-    /// without the database's write lock, which a running list takes again after every batch.
+    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts. Without the
+    /// database's write lock, which a running list takes again after every batch.
     pub fn forget_running_list(&self) {
-        #[cfg(target_os = "macos")]
-        {
-            let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
-            if path.exists() && StateDb::note_quit(&path).is_err() {
-                tracing::warn!("quit: the quit could not be noted for the next start");
-            }
+        let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+        if path.exists() && StateDb::note_quit(&path).is_err() {
+            tracing::warn!("quit: the quit could not be noted for the next start");
         }
     }
 

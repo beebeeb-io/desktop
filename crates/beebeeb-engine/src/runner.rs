@@ -166,12 +166,13 @@ async fn retry_due(at: Option<tokio::time::Instant>) {
 /// [`TICK_INTERVAL`] running [`sync_tick`], exits when the cancel
 /// channel fires.
 /// One INFO line for a finished phase of engine start or the first tick: its name, the milliseconds it took and a row
-/// count. No name or path (spec §11).
-fn phase_timing(phase: &'static str, started: std::time::Instant, rows: usize) {
+/// count. No name or path (spec §11). `phase` is spelled in words the log file's word list has, with spaces: any other
+/// word is written there as `<…>`. The count is `row_count`: a bare number of six digits is not written.
+fn phase_timing(phase: &'static str, started: std::time::Instant, row_count: usize) {
     tracing::info!(
         phase,
         ms = started.elapsed().as_millis() as u64,
-        rows,
+        row_count,
         "engine phase timing"
     );
 }
@@ -289,16 +290,14 @@ async fn run(
             return;
         }
     };
-    phase_timing("state-open", open_started, 0);
+    phase_timing("state open", open_started, 0);
     // LD-0113 §6.3: what this device backs up now (the device folder from the state DB's resolved layout), before
     // the engine bridge is registered for the delete and rename callbacks to ask.
     crate::backup_protect::refresh_own_backups(identity, &db);
-    // No runner survives a restart: clear every queue claim. On macOS, also remove
-    // the staged copies the queue released and nothing references any more
-    // (spec §8.7 S3, S6).
+    // No runner survives a restart: clear every queue claim, and remove the staged
+    // copies the queue released and nothing references any more (spec §8.7 S3, S6).
     match db.engine_start_repair() {
         Ok(repair) => {
-            #[cfg(target_os = "macos")]
             crate::staged_payload::remove_released(&db, &repair.released_payloads);
             if repair.claims_cleared > 0 || !repair.released_payloads.is_empty() {
                 tracing::info!(
@@ -424,6 +423,43 @@ async fn run(
             .with_transfers(transfers.clone())
             .with_resume(resume.clone()),
     );
+    // 0.9.4: what an older version stopped for good is sent again, once, and before the first tick's reconcile pass.
+    {
+        let bridge = bridge.clone();
+        let release = move || bridge.release_what_an_older_version_stopped(now_secs());
+        match tokio::task::spawn_blocking(release).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(released))) => {
+                tracing::info!(released, "engine start: uploads an earlier build stopped are sent again");
+            }
+            Ok(Err(e)) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&e),
+                "engine start: uploads an earlier build stopped could not be released"
+            ),
+            Err(_) => tracing::warn!("engine start: uploads an earlier build stopped could not be released"),
+        }
+    }
+    // The changes of items from a share that the server refused an older version: once, too.
+    {
+        let (bridge, sync_root) = (bridge.clone(), sync_root.clone());
+        let release = move || bridge.release_refused_shared_changes(&sync_root, now_secs());
+        match tokio::task::spawn_blocking(release).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(done))) if done == crate::state_db::RefusedShared::default() => {}
+            Ok(Ok(Some(done))) => {
+                tracing::info!(
+                    released = done.released,
+                    taken_back = done.taken_back,
+                    "engine start: refused changes of shared items are sent again, old deletes of them are taken back"
+                );
+            }
+            Ok(Err(e)) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&e),
+                "engine start: refused changes of shared items could not be released"
+            ),
+            Err(_) => tracing::warn!("engine start: refused changes of shared items could not be released"),
+        }
+    }
     // What each request saw of the link (offline vs server did not answer).
     let link = api.link();
     send_phase.attach(link.clone());
@@ -451,7 +487,7 @@ async fn run(
     // teardown below (after the loop breaks) fires the cancel so the producer
     // stops — and drops its session token — on logout/lock/shutdown alongside
     // the rest of the engine.
-    phase_timing("account-binding", binding_started, 0);
+    phase_timing("account binding", binding_started, 0);
     let plan_started = std::time::Instant::now();
     let telemetry = Arc::new(Mutex::new(TelemetryState {
         engine_state: "running".to_string(),
@@ -479,7 +515,7 @@ async fn run(
             None => None,
         };
 
-    phase_timing("plan-ask", plan_started, usize::from(heartbeat.is_some()));
+    phase_timing("plan ask", plan_started, usize::from(heartbeat.is_some()));
     // Windows forced runner abort must also abort the separately spawned
     // heartbeat future; dropping a JoinHandle alone would detach its API owner.
     #[cfg(target_os = "windows")]
@@ -585,7 +621,7 @@ async fn run(
     #[cfg(target_os = "windows")]
     let _upload_watcher = crate::watcher::spawn(bridge.clone(), sync_root.clone());
 
-    phase_timing("driver-scaffold", scaffold_started, 0);
+    phase_timing("driver scaffold", scaffold_started, 0);
     emit_payload(&app, tracker.running());
 
     let mut tick = tokio::time::interval(TICK_INTERVAL);
@@ -627,7 +663,6 @@ async fn run(
     // does not wait on it before sending (the File Provider sends its own saves), so only the pass reads this.
     let mut reconciled_this_run = false;
     // S6: the kept files' step, for this engine run (one batch at a time, each failing file's backoff).
-    #[cfg(not(target_os = "macos"))]
     let kept_refetch = Arc::new(crate::engine_bridge::KeptRefetch::default());
     // RC2-6b: the placeholder passes' gate and its own change-journal feed (opened on the first tick, off the async
     // workers; a second reader beside the scan's, with its own position).
@@ -642,7 +677,6 @@ async fn run(
     crate::first_list_retry::fresh_start(&db, awaiting_first_list, now_secs());
     // 0.9.3: but a list the last run's process died in counts as a failed one (after the line above, which lifts waits):
     // the next waits 1 to 30 minutes, as after any other failure.
-    #[cfg(target_os = "macos")]
     match db.note_list_never_ended(now_secs()) {
         Ok(None) => {}
         Ok(Some(wait_secs)) => tracing::warn!(wait_secs, "engine start: the last list never ended; the next one waits"),
@@ -762,6 +796,22 @@ async fn run(
                         tracing::warn!(error = %e, "poison sweep panicked; continuing");
                     }
                 }
+                // A file whose bytes a fetch found to be of another version opens only once it is emptied: on every tick
+                // too (opening works while paused). Freeing work, so it waits for the start-up guard's pass.
+                #[cfg(target_os = "windows")]
+                let mut stale_refetch = Vec::new();
+                #[cfg(target_os = "windows")]
+                if crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+                    let marked_root = sync_root.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::windows_cf::stale_ranges::sweep_marked_now(&marked_root)
+                    })
+                    .await
+                    {
+                        Ok(kept) => stale_refetch = kept,
+                        Err(e) => tracing::warn!(error = %e, "stale ranges: the pass panicked; next tick retries"),
+                    }
+                }
 
                 // Skip all sync work while the user has paused sync.
                 // The loop keeps running so it can receive the cancel
@@ -788,6 +838,9 @@ async fn run(
                         && let Ok(check) = tokio::time::timeout(PAUSED_SESSION_CHECK_TIMEOUT, api.session_check()).await
                     {
                         auth_health.note_api_answer(check.as_ref().err());
+                        if check.is_ok() {
+                            app.wake();
+                        }
                     }
                     continue;
                 }
@@ -822,13 +875,13 @@ async fn run(
                                 .await;
                         }
                         if !first_tick_logged {
-                            phase_timing("backup-scheduler", scheduler_started, source_count);
+                            phase_timing("backup start", scheduler_started, source_count);
                         }
                     }
                     Err(error) => tracing::debug!(%error, "backup: config unreadable; no pass this tick"),
                 }
 
-                let syncing_before_tick = sync_in_flight_count(&db);
+                let syncing_before_tick = sync_in_flight_count(&db, resting_upload_count(&db));
                 let tick_started_at = now_secs();
 
                 // w36: from the pull to the end of the passes no mid-tick step sends (they read the rows a landing
@@ -867,7 +920,7 @@ async fn run(
                 }
                 if !first_tick_logged {
                     phase_timing(
-                        "first-pull",
+                        "first pull",
                         pull_started,
                         pulled.as_ref().map_or(0, |tick| tick.applied_item_ids.len()),
                     );
@@ -878,6 +931,9 @@ async fn run(
                 }
                 if awaiting_first_list {
                     awaiting_first_list = first_list_owed(&db);
+                    if !awaiting_first_list {
+                        crate::state_db::first_walk_can_begin();
+                    }
                     // dm-41 (macOS): the first full listing is in: one change per cloud-only file, then one signal,
                     // so Finder lists the whole remote tree with the cloud badge.
                     #[cfg(target_os = "macos")]
@@ -894,11 +950,37 @@ async fn run(
                     ));
                 }
                 match pulled {
-                    Ok(tick) => {
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                    Ok(mut tick) => {
                         // `Ok` is not proof the session works: a refused pull also returns `Ok` (task 2521). Only a
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
                         auth_health.note_tick(&tick);
+                        // The windows hear now that the server was reached (`SyncView::server_answers`), not after the
+                        // queue below, which can take hours.
+                        if tick.reached_server {
+                            app.wake();
+                        }
+                        // 0.9.4: entries of items renamed or moved elsewhere go to their rows' places, before anything
+                        // below looks for them there and before the placeholder pass makes entries. Every tick while
+                        // a line waits (the pass gate does not know about time); the table is empty nearly always.
+                        // Off the async workers, under the pull's lock.
+                        #[cfg(target_os = "windows")]
+                        let followed = {
+                            let ended = if db.any_moved_place().unwrap_or(true) {
+                                let follow_root = sync_root.clone();
+                                tokio::task::spawn_blocking(move || crate::windows_cf::follow_moved_places(&follow_root))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        tracing::warn!(error = %e, "items renamed elsewhere: the pass panicked; next tick retries");
+                                        0
+                                    })
+                            } else {
+                                0
+                            };
+                            // What was held back for these, or for the first walk of the sync folder, is placed now.
+                            ended + usize::from(crate::state_db::take_places_freed())
+                        };
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
                         // Conflict; we own the UI side: open a window
@@ -944,6 +1026,15 @@ async fn run(
                         if !first_tick_logged {
                             phase_timing("reconcile", reconcile_started, tick.applied_item_ids.len());
                         }
+                        // The first tick names each step from here to the placeholder passes, with the time since the one
+                        // before it.
+                        let mut step_started = std::time::Instant::now();
+                        let mut step_ended = |phase: &'static str, row_count: usize| {
+                            if !first_tick_logged {
+                                phase_timing(phase, step_started, row_count);
+                            }
+                            step_started = std::time::Instant::now();
+                        };
                         // Task 2523 (F1): another device's version reaches the copy on this PC. Only at a tick whose
                         // pull came back (the rows the pass reads are fresh), before the queue step (on Linux that
                         // step sends the re-downloads it queues). Off the async workers: it may hash files. Windows:
@@ -954,8 +1045,17 @@ async fn run(
                         // behind its version, and the system fetches Finder's copy again.
                         #[cfg(not(target_os = "windows"))]
                         let stale_copies_allowed = true;
-                        #[cfg(target_os = "windows")]
-                        let mut stale_refetch = Vec::new();
+                        // An edit made in the sync folder that the server refused is kept both first, so the pass below
+                        // brings its file to the current version in this tick.
+                        #[cfg(not(target_os = "macos"))]
+                        let kept_both = if tick.reached_server && stale_copies_allowed && !send_phase.is_armed() {
+                            bridge.keep_both_edits(&sync_root).await
+                        } else {
+                            0
+                        };
+                        #[cfg(target_os = "macos")]
+                        let kept_both = 0;
+                        step_ended("kept edits", kept_both as usize);
                         if tick.reached_server && stale_copies_allowed {
                             let (pass_bridge, pass_root) = (bridge.clone(), sync_root.clone());
                             match tokio::task::spawn_blocking(move || pass_bridge.refresh_stale_copies(&pass_root))
@@ -963,7 +1063,7 @@ async fn run(
                             {
                                 // A kept file it emptied joins the kept files' step below (one fetch at a time).
                                 #[cfg(target_os = "windows")]
-                                Ok(Ok(pass)) => stale_refetch = pass.refetch,
+                                Ok(Ok(pass)) => stale_refetch.extend(pass.refetch),
                                 #[cfg(not(target_os = "windows"))]
                                 Ok(Ok(_)) => {}
                                 Ok(Err(error)) => {
@@ -974,6 +1074,7 @@ async fn run(
                                 }
                             }
                         }
+                        step_ended("stale copies", 0);
                         // Drive-complete win-04: the place of a save made in the app that left the queue without
                         // landing (refused as stale and settled) goes back to its row's version. Every tick; a kept
                         // file among them joins the kept files' step below.
@@ -993,6 +1094,7 @@ async fn run(
                                     tracing::warn!(%error, "own save: the sweep panicked; next tick retries")
                                 }
                             }
+                            step_ended("own save", 0);
                         }
                         // S6: a kept file this PC does not hold is fetched again, at the speed limit; none is started
                         // while a sign-out's send phase is armed (a paused tick returned above). Windows: off the tick.
@@ -1006,7 +1108,16 @@ async fn run(
                         if tick.reached_server && !send_phase.is_armed() {
                             crate::engine_bridge::queue_kept_step(&bridge, &sync_root, &kept_refetch).await;
                         }
+                        #[cfg(target_os = "macos")]
+                        if tick.reached_server && !send_phase.is_armed() {
+                            crate::engine_bridge::spawn_finder_step(
+                                bridge.clone(),
+                                kept_refetch.clone(),
+                                sync_paused.clone(),
+                            );
+                        }
                         drop(pull_and_passes);
+                        step_ended("kept files", 0);
                         if tick.reached_server
                             && last_refused_look
                                 .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600))
@@ -1014,6 +1125,19 @@ async fn run(
                             last_refused_look = Some(std::time::Instant::now());
                             bridge.learn_refusing_versions().await;
                         }
+                        step_ended("refused files", 0);
+                        // Once per database, a batch a tick: Finder reads again which items may be moved. The ids
+                        // join the tick's one signal; nothing is asked of the server and nothing is downloaded.
+                        #[cfg(target_os = "macos")]
+                        match db.tell_movable_items(MOVABLE_ITEMS_PER_TICK) {
+                            Ok(told) => tick.applied_item_ids.extend(told),
+                            Err(error) => tracing::warn!(
+                                reason = crate::engine_bridge::error_category(&error),
+                                "the items that may be moved could not be told to Finder; next tick retries"
+                            ),
+                        }
+                        #[cfg(target_os = "macos")]
+                        step_ended("finder items", 0);
                         let completed_sync_work = queue_step(
                             &bridge,
                             &sync_root,
@@ -1022,7 +1146,9 @@ async fn run(
                             &tick.applied_item_ids,
                             &send_phase,
                         )
-                        .await;
+                        .await
+                            + kept_both;
+                        step_ended("queue", completed_sync_work as usize);
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
@@ -1032,7 +1158,12 @@ async fn run(
                             || !tick.conflicts.is_empty()
                             || tick.rebuilt_agreed > 0
                             || shared_roots_changed;
+                        #[cfg(target_os = "windows")]
+                        {
+                            tick_changed |= followed > 0;
+                        }
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
+                        step_ended("cache limit", 0);
 
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted
                         // (`refresh_placeholders`), and a native Explorer pin / "Free up space" (which never touches
@@ -1045,7 +1176,7 @@ async fn run(
                         {
                             let work = TickWork {
                                 applied_items: tick.applied_item_ids.len(),
-                                finished_ops: completed_sync_work as usize,
+                                finished_ops: completed_sync_work as usize + followed,
                             };
                             let (mut gate, feed) = pass_gate.take().unwrap_or_default();
                             let pass_root = sync_root.clone();
@@ -1107,8 +1238,9 @@ async fn run(
                             }
                         }
 
-                        let syncing_after_tick = sync_in_flight_count(&db);
-                        let unresolved_after_tick = unresolved_sync_issue_count(&db);
+                        let resting_after_tick = resting_upload_count(&db);
+                        let syncing_after_tick = sync_in_flight_count(&db, resting_after_tick);
+                        let unresolved_after_tick = unresolved_sync_issue_count(&db, resting_after_tick);
                         let should_notify_sync_complete = sync_complete_notifications.observe(
                             syncing_before_tick > 0 || completed_sync_work > 0,
                             syncing_after_tick,
@@ -1137,12 +1269,13 @@ async fn run(
                             set_telemetry_state(&telemetry, "idle");
                         }
                         // Windows breadcrumb flyout: in-flight counts ⇒ Syncing,
-                        // conflicts ⇒ Error, else In-Sync. Not paused, no engine
+                        // conflicts and changes at rest ⇒ Error, else In-Sync. Not paused, no engine
                         // error on a successful tick.
                         #[cfg(target_os = "windows")]
                         refresh_status_ui_snapshot(&db, RunMode::Running, false);
 
-                        match search_index.refresh(&db) {
+                        // A stop of the engine ends the walk between two pages: it runs on this task, with no await.
+                        match search_index.refresh_unless(&db, &|| bridge.is_stopping()) {
                             // RS-g: sync_if_due makes no request unless a bucket changed since it was pushed (or the
                             // server was not asked for hours), pauses after a failure and caps the requests per window.
                             // A pass that met the cap is not a failure: the budget said so once for the window, and the
@@ -1172,6 +1305,10 @@ async fn run(
 
                         if should_notify_sync_complete && let Err(e) = app.notify(Notice::SyncComplete) {
                             tracing::warn!(error = %e, "notify_sync_complete failed");
+                        }
+                        #[cfg(target_os = "macos")]
+                        if crate::owner_keys::take_owner_only_move() && let Err(e) = app.notify(Notice::MovedOwnerOnly) {
+                            tracing::warn!(error = %e, "the notice of a move into a shared folder failed");
                         }
                     }
                     Err(e) => {
@@ -1249,6 +1386,11 @@ async fn run(
                 }
                 last_nudge_run = Some(now);
                 queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase).await;
+                // A press that changed what is kept: Finder is asked for the downloads now, not at the next tick.
+                #[cfg(target_os = "macos")]
+                if crate::engine_bridge::press_waits() && !send_phase.is_armed() {
+                    crate::engine_bridge::spawn_finder_step(bridge.clone(), kept_refetch.clone(), sync_paused.clone());
+                }
             }
         }
     }
@@ -1341,6 +1483,10 @@ async fn run(
     }
     // _lock + bridge drop here; SQLite closes, lock file deleted.
 }
+
+/// The most items one tick tells Finder it may move (`StateDb::tell_movable_items`): 200,000 take 100 ticks.
+#[cfg(target_os = "macos")]
+const MOVABLE_ITEMS_PER_TICK: usize = 2000;
 
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1531,4 +1677,6 @@ pub use pass_gate::{PassGate, PassOutcome, RunWhy, TickWork};
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
 pub use working_set_signal::owe_working_set_signal;
+#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+pub(crate) use working_set_signal::OWED_SIGNAL_UNKNOWN_ID;
 use working_set_signal::*;

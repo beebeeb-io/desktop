@@ -159,7 +159,7 @@ pub struct TransferLoopOutcome {
     /// (thumbnail generation/upload). These never fail the op — the upload
     /// itself is committed — but they used to vanish into a
     /// `tracing::warn!` that no test subscriber captures, so a red CI run
-    /// said only "medium thumbnail upload with blurhash query" with no
+    /// said only "medium thumbnail upload" with no
     /// trail. Each entry is `"<op_id>: <error>"`.
     pub post_complete_errors: Vec<String>,
     /// Spec 2026-10-10 §6.4: an attempt failed at the link level (`offline`), the server refused the session
@@ -322,7 +322,7 @@ impl DueOperations {
     /// second after the one before it landed 33 s late). So: `now`, moved on by what the pass took, and one second
     /// more for the part of its second that `now` left out (never behind the present; a retry time may be met up to
     /// a second early).
-    fn present(&self, now: i64) -> i64 {
+    pub(super) fn present(&self, now: i64) -> i64 {
         let took = i64::try_from(self.began.elapsed().as_secs()).unwrap_or(i64::MAX);
         now.saturating_add(took).saturating_add(1)
     }
@@ -426,6 +426,8 @@ pub struct FetchedVersion {
 pub struct FetchedBytes {
     pub bytes: Zeroizing<Vec<u8>>,
     pub version: Option<FetchedVersion>,
+    /// The version the bytes are of, as the download's metadata named it.
+    pub served: ServedVersion,
     pub ticket: FetchTicket,
 }
 
@@ -673,6 +675,8 @@ pub struct LandRequest<'a> {
     pub mime_type: Option<String>,
     pub post_complete_errors: &'a mut Vec<String>,
     pub sync_root: &'a Path,
+    /// What the upload sealed with when the item is from a share.
+    pub(super) shared: Option<&'a SharedMaterial>,
 }
 
 /// One line per retried landing of an upload the server completed (spec §8.6 rule 6):
@@ -976,6 +980,9 @@ pub enum RemovedKind {
 )]
 pub(crate) fn engine_remove(path: &Path, kind: RemovedKind) -> std::io::Result<()> {
     crate::watcher::suppress_engine_delete(path);
+    if kind == RemovedKind::Dir {
+        crate::watcher::note_engine_removed_folder(path);
+    }
     let removed = match kind {
         RemovedKind::Dir => std::fs::remove_dir(path),
         RemovedKind::File => {
@@ -988,6 +995,7 @@ pub(crate) fn engine_remove(path: &Path, kind: RemovedKind) -> std::io::Result<(
     };
     if removed.is_err() {
         crate::watcher::cancel_engine_delete_suppression(path);
+        crate::watcher::forget_engine_removed_folder(path);
     }
     removed
 }
@@ -1051,8 +1059,14 @@ mod due_operations_tests {
         // Nothing landed: the pass does not list again.
         assert!(due.next(&db, now).unwrap().is_none());
         due.upload_landed();
-        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("second"));
-        assert!(due.next(&db, now).unwrap().is_none(), "a retry time that is ahead is not due");
+        assert_eq!(
+            due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(),
+            Some("second")
+        );
+        assert!(
+            due.next(&db, now).unwrap().is_none(),
+            "a retry time that is ahead is not due"
+        );
     }
 }
 
@@ -1073,13 +1087,17 @@ mod region_strict_tests {
     #[test]
     fn region_strict_ignores_other_errors_and_an_empty_country() {
         assert!(StorageCountryRefused::from_body(&serde_json::json!({"error":"stale_base"})).is_none());
-        let none = StorageCountryRefused::from_body(&serde_json::json!({"error":"region_unavailable_strict","country":" "}));
+        let none =
+            StorageCountryRefused::from_body(&serde_json::json!({"error":"region_unavailable_strict","country":" "}));
         assert_eq!(none, Some(StorageCountryRefused { country: None }));
     }
 
     #[test]
     fn region_strict_refusal_is_found_through_the_error_chain() {
-        let error = anyhow::Error::new(StorageCountryRefused { country: Some("Finland".into()) }).context("upload");
+        let error = anyhow::Error::new(StorageCountryRefused {
+            country: Some("Finland".into()),
+        })
+        .context("upload");
         assert!(crate::engine_bridge::engine_cause::<StorageCountryRefused>(&error).is_some());
     }
 }

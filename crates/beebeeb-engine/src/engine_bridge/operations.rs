@@ -64,7 +64,7 @@ impl EngineBridge {
         payload_path: Option<String>,
         base_version: Option<i64>,
         base_object_version_id: Option<String>,
-        folder: Option<crate::state_db::FinderFolderRow<'_>>,
+        row: crate::state_db::QueuedRow<'_>,
     ) -> Result<FinderWriteOutcome, EngineError> {
         // L15/A14b: a CREATE of this device's own item in a shared folder stays
         // owner-only. A version/rename/move of an existing item must not claim
@@ -72,7 +72,7 @@ impl EngineBridge {
         let owner_only = creates_an_item(&kind, &metadata)
             .then(|| self.owner_only_notice(file_id.as_deref(), parent_id.as_deref()))
             .flatten();
-        let op = self.finder_operation(
+        let mut op = self.finder_operation(
             kind.clone(),
             file_id.clone(),
             parent_id,
@@ -82,10 +82,18 @@ impl EngineBridge {
             base_version,
             base_object_version_id,
         )?;
+        // One that cannot be read waits as a shared one: the longer of the two. So does a new item made here in a shared
+        // folder, whose row is an own one (`release_held_trashes` tells them apart in the same way).
+        let shared = op.kind == OperationKind::TrashFile
+            && op
+                .file_id
+                .as_deref()
+                .is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(true) || self.is_in_a_share(id).unwrap_or(true));
+        self.trash_hold.hold(&mut op, shared);
         let op_id = op.op_id.clone();
         // Spec 2026-10-10 §5.2 step 6: the sign-out's fence is read in the transaction that queues the op, and a
-        // folder's row is written in it too.
-        match self.db.enqueue_finder_change(&op, folder)? {
+        // what the change does to its row is written in it too.
+        match self.db.enqueue_finder_change(&op, row)? {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed).into()),
             crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
                 op_id,

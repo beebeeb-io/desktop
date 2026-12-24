@@ -34,7 +34,7 @@
 ; here. The app unregisters THIS identity's sync folder from Cloud Files and Explorer (navigation-pane entry, status
 ; flyout and thumbnail handlers), then keeps downloaded files as plain files ("Keep downloaded files" ticked, the
 ; default, and always in a silent uninstall) or removes the folder (unticked). Engine:
-; windows_cf::registration_teardown. An update (/UPDATE) changes nothing here. A failure leaves the uninstall going.
+; windows_cf::registration_teardown. The four right-click entries in Explorer go too. An update (/UPDATE) changes nothing here. A failure leaves the uninstall going.
 ; RC2-7: with "delete … the saved sign-in" ticked, the same run also deletes the saved sign-in (session tokens, wrapped
 ; keys, account emails, parked sessions): every Credential Manager entry named "<credential service>/…" of THIS
 ; identity only (engine keychain::forget_sign_in; io.beebeeb.app never matches io.beebeeb.app.test, nor the reverse).
@@ -59,9 +59,13 @@
 ; Only THIS identity's: the test build never touches the real app's, nor the other way round.
 !if "${BUNDLEID}" == "io.beebeeb.app"
   !define BB_FOLDER "beebeeb"
+  !define BB_STATE_FOLDER "$LOCALAPPDATA\${BUNDLEID}"
 !else
   !define BB_FOLDER "beebeeb-test"
+  !define BB_STATE_FOLDER "$LOCALAPPDATA\${BUNDLEID}\${BB_FOLDER}" ; engine identity.rs, state_dir_in
 !endif
+!include "keep-copies.nsh"
+!insertmacro BB_DELETE_EXCEPT_COPIES "un."
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
@@ -69,17 +73,29 @@
     ${If} $DeleteAppDataCheckboxState = 1
       SetShellVarContext current
       ; settings (desktop.toml) and plaintext staging copies, under the data, cache and temp folders
-      RMDir /r "$APPDATA\${BB_FOLDER}"
+      Push "$APPDATA\${BB_FOLDER}"
+      Call un.BbDeleteExceptCopies
       RMDir /r "$LOCALAPPDATA\${BB_FOLDER}"
-      ; the real app's temp copies sit directly in %TEMP% and cannot be told apart from other programs' files: only the
-      ; test build has a folder of its own there
-      !if "${BB_FOLDER}" != "beebeeb"
+      ; files opened from the Files window that have no place in the Beebeeb folder: in %TEMP%\beebeeb-open, a name both
+      ; builds use, so only the real app's uninstall removes it. The real app's other temp copies sit directly in %TEMP%
+      ; and cannot be told apart from other programs' files; the test build has a folder of its own there
+      !if "${BB_FOLDER}" == "beebeeb"
+        RMDir /r "$TEMP\beebeeb-open"
+      !else
         RMDir /r "$TEMP\${BB_FOLDER}"
       !endif
       ; staging inside the install folder
       RMDir /r "$INSTDIR\finder-writes"
       RMDir "$INSTDIR"
       ; the saved sign-in went earlier, while the app was still here (BB_UNINSTALL_SYNC_FOLDER ... forget-sign-in)
+      ; copies of the person's own files stay (keep-copies.nsh): say where they are
+      StrCpy $R0 ""
+      !insertmacro BB_LIST_IF_THERE $R0 "$APPDATA\${BB_FOLDER}\${BB_COPIES_NOT_SENT}"
+      !insertmacro BB_LIST_IF_THERE $R0 "${BB_STATE_FOLDER}\${BB_COPIES_NOT_SENT}"
+      !insertmacro BB_LIST_IF_THERE $R0 "${BB_STATE_FOLDER}\${BB_COPIES_REPLACED}"
+      ${If} $R0 != ""
+        MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "$(uninstallKeepsCopies)$\n$R0" /SD IDOK
+      ${EndIf}
     ${Else}
       ; not ticked: say exactly what stays (silent uninstall shows nothing and never deletes data)
       MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "$(uninstallKeepsData)" /SD IDOK

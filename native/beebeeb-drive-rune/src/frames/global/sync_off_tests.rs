@@ -16,11 +16,80 @@ use crate::shell::{registry, state};
 const PRODUCT: &str = "Beebeeb Test";
 const FOLDER: &str = "Beebeeb Test";
 
+const MAC: bool = cfg!(target_os = "macos");
+
 fn off(attempt: u64, kind: Refused) -> SyncOff {
     SyncOff {
         attempt,
         kind,
         folder: Some(FOLDER.into()),
+        in_place: None,
+        unreadable: UnreadableFiles::default(),
+    }
+}
+
+/// The card about `n` files that can't be read.
+fn unreadable(attempt: u64, n: usize) -> SyncOff {
+    let mut off = off(attempt, Refused::OtherAccountsFilesUnreadable);
+    off.unreadable.names = (1..=n).map(|n| format!("Invented {n}.txt")).collect();
+    off.unreadable.other_files = true;
+    off
+}
+
+/// The files that can't be read are named, three at most; going on is a press of its own, and says what it costs. No name
+/// is in what a log could print.
+#[test]
+fn files_that_cannot_be_read_are_named_and_going_on_is_asked() {
+    let here = beebeeb_engine::device_word!();
+    let one = words(&unreadable(1, 1), PRODUCT);
+    assert_eq!(one.title, "1 file can\u{2019}t be read");
+    assert_eq!(
+        one.happened,
+        format!(
+            "The account that was signed in before on {here} has changes that were never sent. Beebeeb Test can\u{2019}t \
+             read \u{201c}Invented 1.txt\u{201d}. Nothing was copied, uploaded or deleted."
+        )
+    );
+    assert_eq!(
+        one.fix,
+        format!(
+            "If you go on, the other files are copied to a new folder in \u{201c}Changes not sent\u{201d} on {here}, and \
+             sync starts. The changes in \u{201c}Invented 1.txt\u{201d} may be lost. You can also close this and sign in \
+             to that account again first."
+        )
+    );
+    let mut alone = unreadable(1, 1);
+    alone.unreadable.other_files = false;
+    let alone = words(&alone, PRODUCT).fix;
+    assert!(alone.starts_with("If you go on, sync starts. The changes in"), "{alone}");
+    let many = words(&unreadable(1, 5), PRODUCT);
+    assert_eq!(many.title, "5 files can\u{2019}t be read");
+    let listed = "\u{201c}Invented 1.txt\u{201d}, \u{201c}Invented 2.txt\u{201d}, \u{201c}Invented 3.txt\u{201d} and 2 more";
+    assert!(many.happened.contains(listed) && many.fix.contains(listed), "{} {}", many.happened, many.fix);
+    assert!(words(&unreadable(1, 2), PRODUCT).fix.contains("1.txt\u{201d} and \u{201c}Invented 2"));
+    assert!(!format!("{:?}", unreadable(1, 2)).contains("Invented"));
+
+    let engine = Arc::new(FixtureEngine::ready());
+    let mut rt = runtime(engine.clone());
+    let asked = |engine: &FixtureEngine| engine.calls().iter().filter(|c| **c == FixtureCall::KeepTheRest).count();
+    engine.set_sync_refusal(Some(unreadable(1, 1)));
+    frames(&mut rt, 2);
+    assert!(open(&rt));
+    press(&mut rt, "Close");
+    assert_eq!(asked(&engine), 0, "Close goes on with nothing");
+    engine.set_sync_refusal(Some(unreadable(2, 1)));
+    frames(&mut rt, 2);
+    press(&mut rt, "Go on anyway");
+    assert!(!open(&rt), "the modal closed");
+    assert_eq!(asked(&engine), 1, "the engine was asked once");
+    for (attempt, key) in [(3, rune::Key::Enter), (4, rune::Key::Escape)] {
+        engine.set_sync_refusal(Some(unreadable(attempt, 1)));
+        frames(&mut rt, 2);
+        assert!(open(&rt));
+        rt.key(rune::KeyEvent { key, mods: Default::default() });
+        frames(&mut rt, 2);
+        assert!(!open(&rt), "{attempt}: it closed");
+        assert_eq!(asked(&engine), 1, "{attempt}: nothing went on");
     }
 }
 
@@ -38,7 +107,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
     sentences.dedup();
     assert_eq!(
         (titles.len(), sentences.len()),
-        (12, 12),
+        (18, 18),
         "one title and one sentence per kind"
     );
     for (kind, words) in Refused::ALL.iter().zip(&all) {
@@ -55,11 +124,17 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             "{kind:?}: Close is the way out"
         );
         let expected: &[Action] = match kind {
+            Refused::OtherAccountsData if MAC => &[Action::TryAgain, Action::Close],
             Refused::OtherAccountsData | Refused::IdentityUnknown => &[Action::Close],
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
+            Refused::OtherAccountsChangesNotKept => &[Action::KeepAside, Action::Close],
+            Refused::OtherAccountsFilesUnreadable => &[Action::KeepTheRest, Action::Close],
+            Refused::LeftoverFilesOfAnotherAccount if MAC => &[Action::KeepAside, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
-            Refused::FolderMissing => &[
+            Refused::FilesFoundInFolder => &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close],
+            Refused::LostFolderKept { .. } | Refused::KeptByFinder => &[Action::ShowKept, Action::Close],
+            Refused::FolderMissing | Refused::LostFolderNotKept => &[
                 Action::MakeNewFolder,
                 Action::ChooseAnotherFolder,
                 Action::TryAgain,
@@ -70,6 +145,16 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
         assert_eq!(words.actions, expected, "{kind:?}");
         let no_fix = words.fix.contains("no fix");
         assert_eq!(no_fix, words.actions == [Action::Close], "{kind:?}: {}", words.fix);
+        // A Mac is never called a PC. The three kinds left out are answers only Windows gives.
+        let of_windows = matches!(
+            kind,
+            Refused::RegistrationFailed { .. } | Refused::FolderOfAnotherProvider | Refused::FolderUnreadable
+        );
+        if MAC && !of_windows {
+            for text in [&words.title, &words.happened, &words.fix] {
+                assert!(!text.contains("PC") && !text.contains("Windows"), "{kind:?}: {text}");
+            }
+        }
     }
     // The folder by its name where the kind is about the folder; the code Windows gave.
     let another = words(&off(1, Refused::FolderOfAnotherProvider), PRODUCT);
@@ -199,8 +284,8 @@ fn the_refusal_modal_opens_once_per_refused_attempt() {
     assert_eq!(rt.state.shell.sync_off_opened(), 2);
 }
 
-/// "Try again" closes the modal and asks for exactly one start; "Close" asks for none; a kind with no fix has no
-/// "Try again" on its card.
+/// "Try again" closes the modal and asks for exactly one start; "Close" asks for none; a kind a new start does not
+/// help has no "Try again" on its card.
 #[test]
 fn the_modals_try_again_asks_for_one_start() {
     let engine = Arc::new(FixtureEngine::ready());
@@ -223,17 +308,63 @@ fn the_modals_try_again_asks_for_one_start() {
         .filter(|e| e.role == "button" && !e.inert)
         .filter_map(|e| e.label)
         .collect();
+    // A Mac can take the location in Finder along at the next try; a sync folder of another account stays in the way.
     assert!(
-        labels.iter().any(|l| l == "Close") && !labels.iter().any(|l| l == "Try again"),
+        labels.iter().any(|l| l == "Close")
+            && labels.iter().any(|l| l == "Try again") == cfg!(target_os = "macos"),
         "{labels:?}"
     );
     press(&mut rt, "Close");
     assert_eq!(starts(&engine), 1, "Close asks for nothing");
 }
 
+/// A Mac's question about another account's unsent changes: what becomes of them, and that some cannot be kept.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_offers_to_keep_the_other_accounts_unsent_changes_or_to_close() {
+    let w = words(&off(1, Refused::LeftoverFilesOfAnotherAccount), PRODUCT);
+    assert_eq!(w.actions, [Action::KeepAside, Action::Close]);
+    assert!(w.fix.contains("\u{201c}Changes not sent\u{201d}"), "{}", w.fix);
+    assert!(w.fix.contains("can\u{2019}t be kept"), "{}", w.fix);
+    assert!(!w.fix.contains("next to the sync folder"), "{}", w.fix);
+}
+
+/// What the card says of kept files that may be damaged: where they are and how to tell them, and the folder's button.
+#[test]
+fn files_that_may_be_damaged_are_named_apart() {
+    let kept = |files, damaged| {
+        let kind = Refused::LostFolderKept {
+            files,
+            others: 0,
+            sealed: 0,
+            damaged,
+            in_place: 0,
+            of_another_account: true,
+        };
+        words(&off(1, kind), PRODUCT)
+    };
+    let alone = kept(0, 1);
+    assert_eq!(alone.actions, [Action::ShowKept, Action::Close]);
+    assert!(alone.happened.contains("1 file may be damaged. It is in a new folder in"), "{}", alone.happened);
+    let more = kept(2, 3);
+    assert!(more.happened.contains("3 files may be damaged. They are in the same folder"), "{}", more.happened);
+    assert!(!kept(1, 0).happened.contains("damaged"));
+}
+
+/// The card says in which folder a file stays that could be neither read nor moved, also when nothing else was kept.
+#[test]
+fn a_file_that_stays_where_it_is_is_told_with_its_folder() {
+    let w = words(&kept_scene(0, 0, 1), PRODUCT);
+    assert!(w.happened.contains("1 file can\u{2019}t be read. It stays on"), "{}", w.happened);
+    assert!(w.happened.contains("in the folder \u{201c}finder-writes\u{201d}."), "{}", w.happened);
+    assert_eq!(w.actions, [Action::ShowKept, Action::Close]);
+    assert!(!words(&kept_scene(2, 1, 0), PRODUCT).happened.contains("stay"));
+}
+
 /// dc-RC-b, the red test (the Windows test machine, RC1: "no fix in this version", Close only): files the previous account left offer
 /// both answers, "Keep them aside" first, and never the sentence that there is no fix. "Keep them aside" asks the
 /// engine once and closes the modal; "Close" asks for nothing, so nothing moves without the person's choice.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn leftover_files_offer_keep_aside_and_discard_and_keep_aside_asks_the_engine_once() {
     let w = words(&off(1, Refused::LeftoverFilesOfAnotherAccount), PRODUCT);
@@ -274,6 +405,7 @@ fn leftover_files_offer_keep_aside_and_discard_and_keep_aside_asks_the_engine_on
 
 /// dc-175 (the Windows test machine): "Discard and switch" when the engine offers nothing to discard (the previous account left only
 /// empty folders) is a plain start that closes the modal, never a press that does nothing.
+#[cfg(not(target_os = "macos"))] // a Mac has no discard here
 #[test]
 fn discard_with_nothing_to_discard_starts_instead_of_doing_nothing() {
     let engine = Arc::new(FixtureEngine::ready());

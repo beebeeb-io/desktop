@@ -182,7 +182,7 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
 
     let requests = server.finish();
     // A new version of an existing file reads the row first: its record as the server holds it.
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 4);
     assert_eq!(
         (requests[0].method.as_str(), requests[0].path.as_str()),
         ("GET", "/api/v1/files/6d2d20bc-321b-533d-931c-778b0b34a9fc")
@@ -199,11 +199,10 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
         init_body.get("base_version_number").is_none(),
         "Keep Mine is an explicit conflict override, not a stale-base retry"
     );
-    assert_eq!(requests[1].method, "PATCH");
-    assert_eq!(requests[1].path, "/api/v1/files/6d2d20bc-321b-533d-931c-778b0b34a9fc");
-    assert_eq!(requests[2].method, "PUT");
-    assert_eq!(requests[2].path, "/api/v1/uploads/upload-session-1/chunks/0");
-    assert_ne!(requests[2].body, b"mine upload payload");
+    // No metadata update: Keep Mine decides the content, never where the file is.
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].path, "/api/v1/uploads/upload-session-1/chunks/0");
+    assert_ne!(requests[1].body, b"mine upload payload");
 
     let master_key = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
     let file_key = beebeeb_core::kdf::derive_file_key(&master_key, b"6d2d20bc-321b-533d-931c-778b0b34a9fc");
@@ -211,8 +210,8 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
         uploaded_plaintext(requests, &file_key, "6d2d20bc-321b-533d-931c-778b0b34a9fc"),
         b"mine upload payload"
     );
-    assert_eq!(requests[3].method, "POST");
-    assert_eq!(requests[3].path, "/api/v1/uploads/upload-session-1/complete");
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(requests[2].path, "/api/v1/uploads/upload-session-1/complete");
 }
 
 #[tokio::test]
@@ -388,11 +387,10 @@ async fn test_process_due_operations_uploads_encrypted_image_thumbnails_after_co
     let medium = requests
         .iter()
         .find(|r| {
-            r.method == "PUT"
-                && r.path
-                    .starts_with(&format!("/api/v1/files/{item_id}/thumbnail?blurhash="))
+            // The whole path: nothing readable about the picture goes with it.
+            r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail")
         })
-        .unwrap_or_else(|| panic!("medium thumbnail upload with blurhash query — recorded requests: {recorded:?}"));
+        .unwrap_or_else(|| panic!("medium thumbnail upload — recorded requests: {recorded:?}"));
     let large = requests
         .iter()
         .find(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail/large"))
@@ -500,9 +498,9 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
     let requests = server.finish();
     let item_id = init_item_id(&requests);
     assert!(
-        requests.iter().any(|r| r.method == "PUT"
-            && r.path
-                .starts_with(&format!("/api/v1/files/{item_id}/thumbnail?blurhash="))),
+        requests
+            .iter()
+            .any(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail")),
         "the medium thumbnail PUT must reach the server: {:?}",
         requests
             .iter()

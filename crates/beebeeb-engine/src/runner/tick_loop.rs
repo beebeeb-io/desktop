@@ -214,8 +214,12 @@ pub(super) async fn run_status_pulse(
 ) {
     let mut ticker = tokio::time::interval(STATUS_PULSE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut not_synced = NotSynced::default();
     loop {
         ticker.tick().await;
+        if let Some(payload) = not_synced.look(&app, &tracker, &db) {
+            emit_payload(&app, payload);
+        }
         let paused = sync_paused.load(Ordering::Relaxed) || crate::power::current().is_some();
         let payload = status_pulse_once(&tracker, &db, &transfers, paused);
         if let Some(payload) = payload {
@@ -226,6 +230,54 @@ pub(super) async fn run_status_pulse(
                 transfers.reset_batch();
             }
         }
+    }
+}
+
+/// How many pulses go by between two counts of what is not synced: a few reads of the queue, each time.
+const NOT_SYNCED_PULSES: u32 = 5;
+
+/// How long one refusal is not told again: a folder deleted in Explorer is refused item by item.
+const TOLD_AGAIN: Duration = Duration::from_secs(10);
+
+/// What the pulse says of the changes that are not synced: how many there are ([`crate::sync_view::SyncView`]), and a
+/// notice for a delete or move that was refused.
+#[derive(Default)]
+struct NotSynced {
+    pulses: u32,
+    counted: Option<u32>,
+    told: [Option<std::time::Instant>; 2],
+}
+
+impl NotSynced {
+    /// The report to send, when the count moved: the windows read their lists again then.
+    fn look(
+        &mut self,
+        app: &Host,
+        tracker: &StatusTracker,
+        db: &StateDb,
+    ) -> Option<crate::engine_status::StatusPayload> {
+        let (own, shared) = crate::engine_bridge::take_untold();
+        let lately = |told: &Option<std::time::Instant>| told.is_some_and(|told| told.elapsed() < TOLD_AGAIN);
+        // What was shared itself first: when it is deleted, what is in it is refused too, and one notice says it.
+        for (at, untold) in [(1, shared), (0, own)] {
+            if !untold || self.told[at..].iter().any(lately) {
+                continue;
+            }
+            self.told[at] = Some(std::time::Instant::now());
+            if let Err(error) = app.notify(crate::host::Notice::DeleteRefused { shared: at == 1 }) {
+                tracing::debug!(%error, "the notice of a refused delete could not be shown");
+            }
+        }
+        self.pulses = self.pulses.saturating_add(1);
+        if !own && !shared && self.counted.is_some() && self.pulses < NOT_SYNCED_PULSES {
+            return None;
+        }
+        self.pulses = 0;
+        let now = unsent_at_rest(db, resting_upload_count(db));
+        let before = self.counted.replace(now);
+        crate::sync_view::NOT_SYNCED.store(now, Ordering::Relaxed);
+        // The first count of a run is new only when there is something to say.
+        (before.unwrap_or(0) != now).then(|| tracker.note_change_now()).flatten()
     }
 }
 
@@ -259,7 +311,7 @@ pub(super) fn set_telemetry_state(telemetry: &Arc<Mutex<TelemetryState>>, state:
 
 /// Refresh the Windows Explorer breadcrumb status-flyout snapshot with the live
 /// sync state, derived from the SAME counts `sync_status` exposes (downloading +
-/// uploading ⇒ syncing; conflict rows ⇒ error). The COM `GetStatusUI` reads only
+/// uploading ⇒ syncing; conflict rows and changes that are not sent as things are now ⇒ error). The COM `GetStatusUI` reads only
 /// this cached snapshot (cheap atomics), so it never opens the DB or blocks the
 /// shell. Counting reuses the `db` the loop already holds, so this adds one
 /// indexed count query per tick. No-op on non-Windows.
@@ -267,18 +319,54 @@ pub(super) fn file_status_count(db: &StateDb, status: FileStatus) -> u32 {
     db.count_by_status(status).unwrap_or(0)
 }
 
-pub(super) fn sync_in_flight_count(db: &StateDb) -> u32 {
-    file_status_count(db, FileStatus::Downloading).saturating_add(file_status_count(db, FileStatus::Uploading))
+/// The uploads that rest ([`StateDb::resting_uploads`]). A failed read counts as none.
+pub(super) fn resting_upload_count(db: &StateDb) -> u32 {
+    db.resting_uploads().map_or(0, |resting| resting.len() as u32)
 }
 
-pub(super) fn unresolved_sync_issue_count(db: &StateDb) -> u32 {
-    file_status_count(db, FileStatus::Conflict).saturating_add(file_status_count(db, FileStatus::Error))
+/// Without the uploads that rest (`resting`): nothing of them is on its way.
+pub(super) fn sync_in_flight_count(db: &StateDb, resting: u32) -> u32 {
+    file_status_count(db, FileStatus::Downloading)
+        .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
+}
+
+/// What is not synced and not on its way either: the uploads that rest, the changes that wait for the key of their
+/// item, whose row can say `error` after a restart, and the changes that were refused, are held or were given up on. As in
+/// the tray, also what has nothing in the queue: held edits, items not renamed or moved here yet, and files no row can
+/// hold. A change can count more than once: only "more than 0" matters.
+fn unsent_at_rest(db: &StateDb, resting: u32) -> u32 {
+    let places = db.waiting_place_counts().unwrap_or_default().iter().map(|(_, count)| *count).sum::<u64>();
+    resting
+        .saturating_add(db.count_waiting_for_key().unwrap_or(0))
+        .saturating_add(stopped_change_count(db))
+        .saturating_add(u32::try_from(db.held_edit_count().unwrap_or(0).max(0)).unwrap_or(u32::MAX))
+        .saturating_add(u32::try_from(places).unwrap_or(u32::MAX))
+        .saturating_add(crate::engine_bridge::files_not_sent(1).len() as u32)
+        .saturating_add(db.refused_delete_count().unwrap_or(0))
+}
+
+/// The changes in the queue that are not sent as things are now. From the queue: a row that says `error` can be a
+/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. A failed read
+/// counts as none.
+fn stopped_change_count(db: &StateDb) -> u32 {
+    db.queue_hold_summary().map_or(0, |queue| {
+        let held = queue.held.iter().filter(|group| group.reason != "not_marked_synced").map(|group| group.count);
+        u32::try_from(held.sum::<i64>().saturating_add(queue.gave_up).max(0)).unwrap_or(u32::MAX)
+    })
+}
+
+pub(super) fn unresolved_sync_issue_count(db: &StateDb, resting: u32) -> u32 {
+    file_status_count(db, FileStatus::Conflict)
+        .saturating_add(file_status_count(db, FileStatus::Error))
+        .saturating_add(unsent_at_rest(db, resting))
 }
 
 #[cfg(target_os = "windows")]
 pub(super) fn refresh_status_ui_snapshot(db: &StateDb, mode: RunMode, engine_error: bool) {
-    let syncing = sync_in_flight_count(db);
-    let conflicts = file_status_count(db, FileStatus::Conflict);
+    let resting = resting_upload_count(db);
+    let syncing = sync_in_flight_count(db, resting);
+    // A file that is only on this PC and is not being sent needs attention too: never "Up to date".
+    let conflicts = file_status_count(db, FileStatus::Conflict).saturating_add(unsent_at_rest(db, resting));
     crate::windows_cf::status_ui::set_engine_state(mode.is_paused(), syncing, conflicts, engine_error);
 }
 

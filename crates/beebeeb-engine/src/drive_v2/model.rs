@@ -127,6 +127,14 @@ pub fn local_state(status: &FileStatus, is_folder: bool, pinned: bool) -> Option
     if is_folder {
         return pinned.then_some(LocalState::AvailableOffline);
     }
+    // On a Mac a kept file stays marked as kept from the press on, and says whether its bytes are here.
+    if pinned && crate::file_provider_port::local_copies_are_finders() {
+        return Some(match status {
+            FileStatus::Local | FileStatus::Uploading | FileStatus::Conflict => LocalState::AvailableOffline,
+            FileStatus::CloudOnly | FileStatus::Downloading | FileStatus::Error => LocalState::Keeping,
+            FileStatus::Trashing => LocalState::Failed,
+        });
+    }
     Some(match status {
         FileStatus::CloudOnly => LocalState::OnlineOnly,
         FileStatus::Local if pinned => LocalState::AvailableOffline,
@@ -139,7 +147,12 @@ pub fn local_state(status: &FileStatus, is_folder: bool, pinned: bool) -> Option
 /// A file whose upload is still queued (parked while sync is paused included) has not reached the server: it
 /// shows as waiting (`Syncing`), never as synced. Reads the queue, not the file status.
 pub fn with_queue(mut local: Option<LocalState>, upload_queued: bool) -> Option<LocalState> {
-    if upload_queued && matches!(local, Some(LocalState::Downloaded | LocalState::AvailableOffline)) {
+    let kept_in_finder =
+        local == Some(LocalState::AvailableOffline) && crate::file_provider_port::local_copies_are_finders();
+    if upload_queued
+        && matches!(local, Some(LocalState::Downloaded | LocalState::AvailableOffline))
+        && !kept_in_finder
+    {
         local = Some(LocalState::Syncing);
     }
     local
@@ -151,6 +164,29 @@ fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     if !entry.is_dir() && entry.status == FileStatus::Local {
         let queued = db.sync_folder_upload_queued(&entry.file_id).unwrap_or(false);
         item.local = with_queue(item.local.take(), queued);
+    }
+    kept_folder_mark(db, entry, item);
+}
+
+/// On a Mac a kept folder is available offline only once every file in it that is kept is here, by the answer its files'
+/// own rows get: Finder's. The engine's record stands only where nobody can ask Finder.
+fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
+    if !entry.is_dir()
+        || item.local != Some(LocalState::AvailableOffline)
+        || !crate::file_provider_port::local_copies_are_finders()
+    {
+        return;
+    }
+    let mut kept = db.kept_files_below(&entry.path).unwrap_or_default();
+    if kept.is_empty() {
+        return;
+    }
+    let backups = crate::backup_protect::BackupsTree::read(db);
+    kept.retain(|(_, path, _)| !backups.is_hidden(path));
+    let recorded = kept.iter().all(|(_, _, recorded)| *recorded);
+    let ids: Vec<String> = kept.into_iter().map(|(id, _, _)| id).collect();
+    if !crate::file_provider_port::copies_are_here(&ids).unwrap_or(recorded) {
+        item.local = Some(LocalState::Keeping);
     }
 }
 
@@ -217,7 +253,12 @@ pub fn item_from(entry: &FileEntry, contract: Option<&FileContractState>, child_
         modified_at: iso(entry.modified_at),
         mime,
         shared,
-        local: local_state(&entry.status, is_folder, is_pinned(contract)),
+        // What another person shares is not in Finder, so a Mac never says it is kept (`app::kept_api`).
+        local: local_state(
+            &entry.status,
+            is_folder,
+            is_pinned(contract) && !(shared_with_me && crate::file_provider_port::local_copies_are_finders()),
+        ),
         read_only,
         has_thumbnail: !is_folder && has_thumbnail(&name),
         name_unreadable: None,
@@ -400,6 +441,16 @@ pub fn drop_absent_rows(
     seen: &HashSet<String>,
     snapshot_fetched_at: i64,
 ) -> rusqlite::Result<Vec<state_db::PrunedRow>> {
+    drop_absent_rows_with(db, seen, snapshot_fetched_at, &mut |file_id| db.delete_file_subtree(file_id).map(Some))
+}
+
+/// [`drop_absent_rows`] with the delete of a row whose changes all failed: `None` leaves it for the next list.
+pub fn drop_absent_rows_with(
+    db: &StateDb,
+    seen: &HashSet<String>,
+    snapshot_fetched_at: i64,
+    delete: &mut dyn FnMut(&str) -> rusqlite::Result<Option<Vec<state_db::PrunedRow>>>,
+) -> rusqlite::Result<Vec<state_db::PrunedRow>> {
     let mut pruned = db.prune_absent(seen, snapshot_fetched_at)?;
     // `prune_absent` refuses an empty snapshot; never drop on one here either.
     if seen.is_empty() {
@@ -438,7 +489,7 @@ pub fn drop_absent_rows(
         {
             continue; // the trash view's content, not a dead row
         }
-        pruned.extend(db.delete_file_subtree(&file_id)?);
+        pruned.extend(delete(&file_id)?.unwrap_or_default());
     }
     Ok(pruned)
 }
@@ -562,6 +613,7 @@ pub fn children_of(
         let count = if entry.is_dir() { Some(*child_count) } else { None };
         let mut item = item_from(entry, Some(contract), count);
         marks.apply(entry, &mut item);
+        kept_folder_mark(db, entry, &mut item);
         item.backup = crate::backup_actions::BackupMark::at(backups.position(&entry.path));
         items.push(item);
     }
@@ -885,6 +937,7 @@ pub fn storage_split(db: &StateDb) -> Result<(i64, i64, i64), DriveError> {
 pub struct SyncCounts {
     pub on_device: u32,
     pub online_only: u32,
+    /// Without the uploads that rest ([`StateDb::resting_uploads`]).
     pub moving: u32,
     pub conflicts: u32,
     pub on_hold: u32,
@@ -895,7 +948,9 @@ pub fn sync_counts(db: &StateDb) -> SyncCounts {
     SyncCounts {
         on_device: count(FileStatus::Local),
         online_only: count(FileStatus::CloudOnly),
-        moving: count(FileStatus::Downloading) + count(FileStatus::Uploading),
+        moving: count(FileStatus::Downloading)
+            + count(FileStatus::Uploading)
+                .saturating_sub(db.resting_uploads().map_or(0, |resting| resting.len() as u32)),
         conflicts: count(FileStatus::Conflict),
         on_hold: db.count_operations_on_hold().unwrap_or(0),
     }

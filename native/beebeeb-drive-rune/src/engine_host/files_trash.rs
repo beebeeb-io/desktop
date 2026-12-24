@@ -1,7 +1,7 @@
 //! The Files window's Move to Trash and its Undo, on the real engine: [`TrashCalls`], the part of
 //! `EngineFilesSource` behind `trash` and `restore`.
 //!
-//! - Move to Trash: [`Engine::trash_items_for`], one item at a time. Undo: [`Engine::restore_items_for`]. Each is
+//! - Move to Trash: [`Engine::trash_items_for`], one item at a time. Undo: [`Engine::undo_trash_for`]. Each is
 //!   bound to the session AND the account of its press: both are read on the window's thread, at the press, before
 //!   anything else; the engine sends nothing unless the session in memory is still that one (asked under its
 //!   session-write lock, with the token copy).
@@ -26,9 +26,10 @@ use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
-use beebeeb_engine::app::trash_api::NotTrashed;
+use beebeeb_engine::app::trash_api::{NotPutBack, NotTrashed};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
+use beebeeb_engine::state_db::PlaceOfNew;
 
 use super::stamp::{Stamp, stamp};
 use super::{log, map_drive_err};
@@ -44,6 +45,8 @@ struct Answer {
     action: Action,
     pressed: Stamp,
     items: Vec<TrashOutcome>,
+    /// Of a move to Trash: the items Undo can bring back (`Engine::undo_reaches`).
+    can_return: HashSet<String>,
 }
 
 /// See the module's doc.
@@ -55,8 +58,8 @@ pub struct TrashCalls<C: CredentialStores> {
     seen: Option<Stamp>,
     /// The items a change is on its way for, each with the session of its press.
     in_flight: HashMap<String, SessionGeneration>,
-    /// What an Undo may ask for: the items this source moved to Trash in the session that is here and that the
-    /// window may still hold for Undo, and the stamp of those presses (one stamp: everything goes when it moves).
+    /// What an Undo may ask for: the items this source moved to Trash in the session that is here, that can be brought
+    /// back, and that the window may still hold for Undo, and the stamp of those presses (one stamp: everything goes when it moves).
     moved: Option<(Stamp, HashSet<String>)>,
     /// What Beebeeb answered and the window has not taken yet.
     changes: Vec<Change>,
@@ -126,6 +129,11 @@ impl<C: CredentialStores> TrashCalls<C> {
         Ok(())
     }
 
+    /// Whether Undo can bring this item back, which a change taken from here ([`Self::take`]) said is in Trash.
+    pub fn can_restore(&self, id: &str) -> bool {
+        self.moved.as_ref().is_some_and(|(_, held)| held.contains(id))
+    }
+
     fn start(&mut self, action: Action, pressed: Stamp, ids: Vec<String>) -> Result<(), ActionError> {
         if !self.engine.has_session() {
             return Err(ActionError::Unavailable);
@@ -154,10 +162,19 @@ impl<C: CredentialStores> TrashCalls<C> {
                         log("files: a move to or from Trash ended early");
                         asked.iter().map(|id| outcome(id, Some(ActionError::Failed))).collect()
                     });
+            let can_return = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                items
+                    .iter()
+                    .filter(|item| action == Action::Trash && item.left.is_none() && engine.undo_reaches(&item.id))
+                    .map(|item| item.id.clone())
+                    .collect()
+            }))
+            .unwrap_or_default();
             let _ = answers.send(Answer {
                 action,
                 pressed: stamped,
                 items,
+                can_return,
             });
             #[cfg(test)]
             if let Some((_, ended)) = &hooks {
@@ -193,7 +210,7 @@ impl<C: CredentialStores> TrashCalls<C> {
             let done = answer.items.iter().filter(|item| item.left.is_none());
             match answer.action {
                 Action::Trash => {
-                    let done: HashSet<String> = done.map(|item| item.id.clone()).collect();
+                    let done = answer.can_return;
                     // Added to what is held (the window adds them to its Undo too, beside rows of an earlier move);
                     // all of it is this session's, or `look` would have dropped it.
                     match &mut self.moved {
@@ -204,11 +221,11 @@ impl<C: CredentialStores> TrashCalls<C> {
                 }
                 _ => {
                     // Put back: no longer in Trash. Not put back: still in Trash, and the window holds it for Undo
-                    // again; so does this guard (it let go of it at the press, `restore`).
+                    // again; so does this guard (it let go of it at the press, `restore`). Not what Undo cannot reach.
                     let left: HashSet<String> = answer
                         .items
                         .iter()
-                        .filter(|item| item.left.is_some())
+                        .filter(|item| !matches!(item.left, None | Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
                         .map(|item| item.id.clone())
                         .collect();
                     match &mut self.moved {
@@ -254,7 +271,9 @@ fn run<C: CredentialStores>(
     ids: &[String],
 ) -> Vec<TrashOutcome> {
     let mut stopped: Option<ActionError> = None;
-    ids.iter()
+    let press_of_many = matches!(action, Action::Trash) && ids.len() > 1;
+    let outcomes: Vec<TrashOutcome> = ids
+        .iter()
         .map(|id| {
             if let Some(why) = stopped {
                 return outcome(id, Some(why));
@@ -264,13 +283,19 @@ fn run<C: CredentialStores>(
                     Some(why) => return outcome(id, Some(why)),
                     None => engine.trash_items_for(session, &[id.as_str()]),
                 },
-                _ => engine
-                    .restore_items_for(session, &[id.as_str()])
-                    .map_err(NotTrashed::Call),
+                _ => match engine.undo_trash_for(session, id) {
+                    Ok(()) => Ok(()),
+                    // Of this item alone: the ones after it are asked for.
+                    Err(NotPutBack::OwnersTrash) => return outcome(id, Some(ActionError::OwnersTrash)),
+                    Err(NotPutBack::ForGood) => return outcome(id, Some(ActionError::OutOfReach)),
+                    Err(NotPutBack::Call(kind)) => Err(NotTrashed::Call(kind)),
+                },
             };
             let left = result.err().map(|refused| {
                 let (why, stops) = match refused {
                     NotTrashed::Protected => (ActionError::Protected, false),
+                    NotTrashed::SomebodyElses => (ActionError::SomebodyElses, false),
+                    NotTrashed::Refused => (ActionError::OutOfReach, false),
                     NotTrashed::Call(AccountCallError::NotSignedIn) => (ActionError::Unavailable, true),
                     NotTrashed::Call(AccountCallError::Offline) => (ActionError::Offline, true),
                     NotTrashed::Call(AccountCallError::SessionEnded) => (ActionError::Failed, true),
@@ -281,9 +306,22 @@ fn run<C: CredentialStores>(
                 }
                 why
             });
+            // Undo is offered after the last item, so a delete that waits to be sent waits for that.
+            if press_of_many && left.is_none() {
+                engine.trashes_of_a_press_wait(session, &[id.as_str()], true);
+            }
             outcome(id, left)
         })
-        .collect()
+        .collect();
+    if press_of_many {
+        let gone: Vec<&str> = outcomes
+            .iter()
+            .filter(|item| item.left.is_none())
+            .map(|item| item.id.as_str())
+            .collect();
+        engine.trashes_of_a_press_wait(session, &gone, false);
+    }
+    outcomes
 }
 
 /// Does this PC's local state refuse a move to Trash of this item (it is still uploading, or protected)? A best-
@@ -293,6 +331,12 @@ fn refused_here<C: CredentialStores>(engine: &Engine<C>, id: &str) -> Option<Act
     state
         .with(|db| {
             let entry = file_ops::resolve(db, id).ok()?;
+            // A new item in a folder somebody else shared is not sent yet, and does not go up by itself.
+            if entry.remote_updated_at == 0
+                && matches!(db.place_of_new(entry.parent_id.as_deref()), Ok(PlaceOfNew::Share(_)))
+            {
+                return Some(ActionError::NotSent);
+            }
             file_ops::check_trashable(db, &entry).err().map(map_drive_err)
         })
         .ok()

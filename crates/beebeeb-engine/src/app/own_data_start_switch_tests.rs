@@ -586,3 +586,22 @@ fn a_cached_copy_that_cannot_be_deleted_keeps_the_owner_record() {
 
 #[path = "own_data_start_backup_owner_tests.rs"]
 mod backup_owner;
+
+/// The first account has an item in its Trash (its row says so, nothing is queued for it): the second account starts
+/// clean, as over any other synced row.
+#[test]
+fn an_item_in_the_first_accounts_trash_keeps_nobody_out() {
+    let pc = Pc::new();
+    a_signed_out(&pc, &owner());
+    rusqlite::Connection::open(pc.state_db())
+        .unwrap()
+        .execute("UPDATE files SET status = 'trashing' WHERE item_kind = 'file'", [])
+        .unwrap();
+    pc.sign_in(&other());
+    let port = SwitchPort::new(Removal::Works);
+
+    assert_eq!(start_with(&pc, &port), Err(SyncStartRefused::RegistrationFailed { code: Some(CODE) }));
+
+    assert_eq!(pc.db().owner().unwrap(), Some(other()), "B owns the local data now");
+    nothing_of_a_left(&pc);
+}

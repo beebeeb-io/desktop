@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { buildDarwinManifest, buildManifest, parseVersion, signedFileName, verifyMinisign } from '../native-channel-manifest.mjs'
+import { buildDarwinManifest, buildManifest, parseVersion, shortNotes, signedFileName, verifyMinisign } from '../native-channel-manifest.mjs'
 
 const FIXTURE = path.join(import.meta.dir, '..', '..', 'crates', 'beebeeb-updater', 'tests', 'fixtures', 'native-manifest-shape.json')
 const NAME = 'Beebeeb_0.9.0_x64-setup.exe'
@@ -29,6 +29,9 @@ function testKey() {
   return { pubkey, sigFor }
 }
 
+/** A release page whose app-notes block for `version` is `lines`. */
+const page = (version: string, lines: string) => `# Beebeeb Desktop ${version}\n\nThe long story.\n\n<!-- app-notes ${version}\n${lines}\n-->\n\n<!-- changelog\ntitle: x\n-->\n`
+
 const key = testKey()
 const INSTALLER = Buffer.alloc(9_000_001, 7)
 const honest = {
@@ -38,7 +41,7 @@ const honest = {
   installerBytes: INSTALLER,
   signature: key.sigFor(INSTALLER, NAME),
   pubkey: key.pubkey,
-  notes: '# Beebeeb Desktop 0.9.0 - native\n',
+  notes: page('0.9.0', '# Beebeeb Desktop 0.9.0 - native'),
   date: '2026-11-20T10:00:00Z',
 }
 
@@ -86,6 +89,38 @@ describe('native channel manifest', () => {
     expect(refusal({ signature: 'PGh0bWw+' })).toContain("signs 'null'")
     expect(refusal({ date: 'yesterday' })).toContain('must look like')
     expect(refusal({ notes: '# Beebeeb Desktop 0.8.9' })).toContain('do not name 0.9.0')
+    expect(refusal({ notes: '# Beebeeb Desktop 0.9.0' })).toContain("no '<!-- app-notes 0.9.0' block")
+  })
+
+  test('the manifest carries the marked block of the release page, not the page', () => {
+    expect(shortNotes(page('0.9.4', '- one\n- two'), '0.9.4')).toBe('- one\n- two\n')
+    // The body as GitHub hands it back, and the same text for both systems.
+    expect(shortNotes(page('0.9.4', '- one\n- two').replaceAll('\n', '\r\n'), '0.9.4', { existingRelease: true })).toBe('- one\n- two\n')
+    const refused = (text: string, version = '0.9.4', existingRelease = false) => () => shortNotes(text, version, { existingRelease })
+    expect(refused('# 0.9.4', '0.9.4', true)).toThrow('no')
+    expect(refused(page('0.9.3', '- one'))).toThrow('written for 0.9.3')
+    expect(refused(page('0.9.4', ''))).toThrow('empty')
+    expect(refused(page('0.9.4', Array(13).fill('- x').join('\n')))).toThrow('13 lines')
+    expect(shortNotes(page('0.9.4', Array(12).fill('- x').join('\n')), '0.9.4').split('\n').length).toBe(13)
+    expect(refused(page('0.9.4', 'x'.repeat(1201)))).toThrow('1201 characters')
+    expect(refused(page('0.9.4', 'x'.repeat(1200)))).not.toThrow()
+    expect(refused('<!-- app-notes 0.9.4\n- one\n\n<!-- changelog\ntitle: x\n-->\n')).toThrow('another comment mark')
+    expect(refused('<!-- app-notes 0.9.4\n- one\n')).toThrow('close with')
+    expect(refused(page('0.9.4', '- one') + page('0.9.4', '- two'))).toThrow('more than one')
+  })
+
+  test('only an existing release from before the block takes the fixed text', () => {
+    const old = '# Beebeeb Desktop 0.9.3'
+    expect(shortNotes(old, '0.9.3', { existingRelease: true })).toBe('Beebeeb 0.9.3. The release page on GitHub lists what changed in this version.\n')
+    expect(() => shortNotes(old, '0.9.3')).toThrow('no')
+    expect(() => shortNotes('# 0.9.4', '0.9.4', { existingRelease: true })).toThrow('no')
+    // A withdrawal on Windows (publish_existing) and the Mac publish after it give the same text.
+    const bare = { ...honest, notes: '# Beebeeb Desktop 0.9.0' }
+    const windows = buildManifest({ ...bare, allowLower: true })
+    const macName = 'Beebeeb_0.9.0_aarch64.app.tar.gz'
+    const mac = buildDarwinManifest({ ...bare, installerName: macName, signature: key.sigFor(INSTALLER, macName), existing: windows })
+    expect(mac.notes).toBe(windows.notes)
+    expect(() => buildManifest(bare)).toThrow('app-notes')
   })
 
   test('a Mac publish writes a darwin-aarch64 entry (url, signature, size) and the two platforms merge both ways', () => {
@@ -176,6 +211,35 @@ describe('the native line is signed by the v2 key only', () => {
     expect(verify({ pubkey: write('other.pub', testKey().pubkey) })).toBe(1)
     // A manifest signed by a test key is not signed by the committed v2 key.
     expect(verify({ pubkey: V2_PUB })).toBe(1)
+  })
+
+  // The Windows workflow passes both flags on every publish: the Mac entry stays, and only a withdrawal goes lower.
+  test('--existing and --allow-lower together', () => {
+    const out = path.join(tmp, 'out.json')
+    const publish = (existing: object, allowLower: 'true' | 'false') => {
+      fs.rmSync(out, { force: true })
+      const args = {
+        version: '0.9.0', channel: 'beta', 'allow-lower': allowLower,
+        installer: write(NAME, INSTALLER), sig: write(`${NAME}.sig`, honest.signature), notes: write('notes.md', page('0.9.0', '- notes')),
+        pubkey: write('both.pub', key.pubkey), existing: write('existing.json', JSON.stringify(existing)), out,
+      }
+      return run([script('native-channel-manifest.mjs'), ...Object.entries(args).flatMap(([k, v]) => [`--${k}`, v])]).exitCode
+    }
+    const written = () => JSON.parse(fs.readFileSync(out, 'utf8'))
+    const mac = { url: 'm', signature: 's', size: 1 }
+    const same = { product: 'desktop', channel: 'beta', version: '0.9.0', platforms: { 'darwin-aarch64': mac } }
+    for (const allow of ['true', 'false'] as const) {
+      expect(publish(same, allow)).toBe(0)
+      expect(written().platforms['darwin-aarch64']).toEqual(mac)
+      expect(Object.keys(written().platforms).length).toBe(3)
+    }
+    const higher = { ...same, version: '0.9.1' }
+    expect(publish(higher, 'false')).toBe(1)
+    expect(fs.existsSync(out)).toBe(false)
+    expect(publish(higher, 'true')).toBe(0)
+    expect(written().version).toBe('0.9.0')
+    // An entry of another version names another file: not carried over.
+    expect(Object.keys(written().platforms).sort()).toEqual(['windows-x86_64', 'windows-x86_64-nsis'])
   })
 
   test('the key guard, pointed at the v2 key, refuses a signature the 0.8.x key made', () => {

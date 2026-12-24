@@ -1,7 +1,7 @@
 //! Shared on the real engine: [`EngineSharedSource`], the `SharedSource` of the running app.
 //!
-//! Where each list comes from: the SERVER only, for the session in memory ([`Engine::shares_overview`], one call for
-//! all of them); nothing is read from this computer's local state. Names are decrypted in the engine.
+//! Where each list comes from: the SERVER, for the session in memory ([`Engine::shares_overview`], one call for all of
+//! them). Names are decrypted in the engine; that of a folder shared with the account is the one its sync side read.
 //! - `invitations`: incoming invites waiting for an answer. `with_me`: incoming invites the owner approved.
 //! - `people_shares` / `members`: the invites the account sent, by item; a person's id is the invite's id, the
 //!   owner's row is the session's own email. A person is named by their email address (Beebeeb has no other name).
@@ -98,6 +98,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     /// The read on its way, by number.
     reading: Option<u64>,
     reads: u64,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// A read was asked for while one was on its way: start it when that one lands.
     again: bool,
     /// The section was opened in this session: only then is a finished check followed by a read.
@@ -166,6 +168,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             read_at: None,
             reading: None,
             reads: 0,
+            unreached: false,
             again: false,
             asked: false,
             changing: HashSet::new(),
@@ -280,6 +283,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // Only an answer makes the lists fresh: after a failed read they are old, and the next opening reads
                 // again.
                 self.read_at = result.is_ok().then(Instant::now);
+                self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 match result {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
@@ -660,6 +664,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         if !fresh {
             self.read();
         }
+    }
+
+    fn unreached(&self) -> bool {
+        self.unreached && self.asked && self.reading.is_none()
     }
 
     /// A finished check: lists someone looked at in this session are read again; otherwise the next opening reads.

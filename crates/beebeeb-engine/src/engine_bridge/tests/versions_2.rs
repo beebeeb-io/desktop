@@ -80,6 +80,8 @@ pub(super) fn seed_row_in_folder(bridge: &EngineBridge, server: &VersionedServer
     let mut contract = bridge.db.get_file_contract_state(file_id).unwrap().unwrap();
     contract.parent_id = Some("14d2a297-b916-52d6-959d-7cc821b7a978".into());
     bridge.db.set_file_contract_state(&contract).unwrap();
+    // It was made there: only this seed wrote it at the top level first.
+    bridge.db.forget_moved_place(file_id).unwrap();
 }
 
 /// A File Provider save whose item the person also renamed and moved before the system

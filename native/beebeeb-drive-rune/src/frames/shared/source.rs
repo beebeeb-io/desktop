@@ -301,6 +301,11 @@ pub struct Pumped {
 }
 
 pub trait SharedSource {
+    /// The last read found no way to Beebeeb and none is out: `refresh` reads again once it was reached
+    /// (`shell::ask_again`). Only for lists someone looked at.
+    fn unreached(&self) -> bool {
+        false
+    }
     /// `false`: nothing answers yet (`Unwired`), and the view draws the shell's "not built yet"
     /// frame instead of a section of sample values.
     fn wired(&self) -> bool {

@@ -8,7 +8,8 @@
 //! When it reads: never from a draw. A draw only notes that the list is wanted; [`Pins::pump`] (the window's poll,
 //! through `FilesSource::changes`) starts the read on a worker: the first time it is wanted in a session, when the
 //! window got focus (`refresh`), when a write failed, and when the engine's sync word changes (a folder may have
-//! arrived). A read that fails keeps what is held. A pin or unpin shows at once and is written on a worker, in the
+//! arrived), or when Beebeeb was reached after a read that got no answer (`ask_again`). A read that fails keeps what is
+//! held. A pin or unpin shows at once and is written on a worker, in the
 //! order pressed; a read that lands while a write is out is dropped (it would show the list from before it).
 //!
 //! Whose: what is held carries the session AND the account it was read under; a look under another drops it, and an
@@ -28,7 +29,8 @@ use crate::source::DriveItem;
 type Pin = (String, Option<DriveItem>);
 
 enum Answer {
-    Read(Stamp, Option<Vec<Pin>>),
+    /// `Err(true)`: Beebeeb did not answer, so it is asked again once it was reached.
+    Read(Stamp, Result<Vec<Pin>, bool>),
     Wrote(Stamp, bool),
 }
 
@@ -43,6 +45,8 @@ pub struct Pins<C: CredentialStores> {
     reading: bool,
     /// What is held is older than something that happened: read again.
     old: bool,
+    /// The last read got no answer from Beebeeb ([`Pins::ask_again`]).
+    unreached: bool,
     /// Writes out and not answered.
     writing: usize,
     /// Writes go one at a time, in the order pressed.
@@ -63,6 +67,7 @@ impl<C: CredentialStores> Pins<C> {
             wanted: Cell::new(false),
             reading: false,
             old: true,
+            unreached: false,
             writing: 0,
             order: Arc::new(Mutex::new(())),
             word: None,
@@ -93,6 +98,18 @@ impl<C: CredentialStores> Pins<C> {
     /// Read again at the next poll.
     pub fn refresh(&mut self) {
         self.old = true;
+    }
+
+    /// Beebeeb was reached (`shell::ask_again`): a list that could not be read without it is read at the next poll.
+    /// `true`: it will be.
+    pub fn ask_again(&mut self) -> bool {
+        let due = self.unreached && !self.reading && self.seen.as_ref() == Some(&stamp(&self.engine));
+        if due {
+            self.unreached = false;
+            self.old = true;
+            self.wanted.set(true);
+        }
+        due
     }
 
     /// Pin or unpin `folder`: shown at once, written on a worker. Refused while the list was not read yet (a write
@@ -137,6 +154,7 @@ impl<C: CredentialStores> Pins<C> {
         self.seen = Some(now.clone());
         self.held = None;
         self.old = true;
+        self.unreached = false;
         self.reading = false;
         self.writing = 0;
     }
@@ -154,10 +172,11 @@ impl<C: CredentialStores> Pins<C> {
                         continue;
                     }
                     self.reading = false;
+                    self.unreached = matches!(read, Err(true));
                     if self.writing > 0 {
                         // From before the write that is out: asked again once it landed.
                         self.old = true;
-                    } else if let Some(read) = read {
+                    } else if let Ok(read) = read {
                         let same = self
                             .held
                             .as_ref()
@@ -194,9 +213,9 @@ impl<C: CredentialStores> Pins<C> {
         let (engine, answers) = (self.engine.clone(), self.answers.clone());
         let started = std::thread::Builder::new().name("files-pins".into()).spawn(move || {
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let ids = engine.pinned_folders_for(under.0).ok()?;
+                let ids = engine.pinned_folders_for(under.0).map_err(|kind| kind.asks_again())?;
                 let state = engine.local_state_for_changes().ok();
-                Some(
+                Ok(
                     ids.into_iter()
                         .map(|id| {
                             let item = state
@@ -208,7 +227,7 @@ impl<C: CredentialStores> Pins<C> {
                         .collect::<Vec<Pin>>(),
                 )
             }))
-            .unwrap_or(None);
+            .unwrap_or(Err(false));
             let _ = answers.send(Answer::Read(under, read));
             engine.wake_host();
         });
@@ -218,5 +237,10 @@ impl<C: CredentialStores> Pins<C> {
         }
         self.reading = true;
         self.old = false;
+        self.unreached = false;
     }
 }
+
+#[cfg(test)]
+#[path = "files_pins_tests.rs"]
+mod tests;

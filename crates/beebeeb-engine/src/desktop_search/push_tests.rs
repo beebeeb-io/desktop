@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use beebeeb_core::kdf::MasterKey;
+use beebeeb_core::encrypt::decrypt_chunk_raw;
+use beebeeb_core::kdf::{MasterKey, derive_search_index_key};
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex};
 
 use super::*;
 use crate::api_client::{DesktopApiError, SearchShardRef};
-use crate::state_db::StateDb;
+use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
 
 const KEY: [u8; 32] = [9u8; 32];
 const WINDOW: Duration = Duration::from_secs(600);
@@ -56,7 +57,7 @@ pub(super) fn reference_names(n: usize) -> Vec<(String, String)> {
 }
 
 /// Names a page and a half wide: a few hundred distinct words each, so a bucket of a few hundred files is several pages.
-fn wide_names(n: usize) -> Vec<(String, String)> {
+pub(super) fn wide_names(n: usize) -> Vec<(String, String)> {
     (0..n)
         .map(|i| {
             let words: Vec<String> = (0..380).map(|k| format!("t{i}x{k:03}")).collect();
@@ -65,7 +66,7 @@ fn wide_names(n: usize) -> Vec<(String, String)> {
         .collect()
 }
 
-fn records(names: &[(String, String)]) -> BTreeMap<String, LocalSearchRecord> {
+pub(super) fn records(names: &[(String, String)]) -> BTreeMap<String, LocalSearchRecord> {
     names
         .iter()
         .map(|(id, name)| {
@@ -85,10 +86,46 @@ fn records(names: &[(String, String)]) -> BTreeMap<String, LocalSearchRecord> {
         .collect()
 }
 
-fn index_of(names: &[(String, String)]) -> IncrementalLocalIndex {
+fn index_of(db: &StateDb, names: &[(String, String)]) -> IncrementalLocalIndex {
     let mut index = IncrementalLocalIndex::new();
-    index.apply(records(names));
+    apply(&mut index, db, records(names));
     index
+}
+
+/// The files of `db` become `wanted`, and the index follows. Answers what the refresh says changed.
+pub(super) fn apply(
+    index: &mut IncrementalLocalIndex,
+    db: &StateDb,
+    wanted: BTreeMap<String, LocalSearchRecord>,
+) -> usize {
+    let held: BTreeMap<String, String> = db
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.file_id, f.path))
+        .collect();
+    let mut batch = db.write_batch(1_000).unwrap();
+    for id in held.keys().filter(|id| !wanted.contains_key(*id)) {
+        db.delete_file(id).unwrap();
+        batch.row_done(|_| {}).unwrap();
+    }
+    for (id, record) in wanted.into_iter().filter(|(id, r)| held.get(id) != Some(&r.rel_path)) {
+        db.upsert_file(&FileEntry {
+            file_id: id,
+            path: record.rel_path,
+            status: FileStatus::Local,
+            size_bytes: record.size_bytes,
+            modified_at: record.modified_at,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        })
+        .unwrap();
+        batch.row_done(|_| {}).unwrap();
+    }
+    batch.finish().unwrap();
+    index.refresh(db).unwrap()
 }
 
 /// A clock the test moves.
@@ -311,7 +348,7 @@ impl Device {
     }
 }
 
-fn open_db() -> (tempfile::TempDir, StateDb) {
+pub(super) fn open_db() -> (tempfile::TempDir, StateDb) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = StateDb::open(dir.path().join("state.db")).expect("state db");
     (dir, db)
@@ -374,7 +411,7 @@ fn a_tenth_of_the_reference_account_converges_across_windows_and_then_makes_no_r
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(crate::test_api::large_account::LargeAccount::REFERENCE.files / 10);
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let cap = 20;
     let mut device = Device::new(&clock, cap);
 
@@ -428,7 +465,7 @@ fn a_settled_device_asks_the_server_once_in_six_hours() {
     let clock = ManualClock::new();
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
-    let index = index_of(&reference_names(300));
+    let index = index_of(&db, &reference_names(300));
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 3, Duration::from_secs(2));
     let settled = store.requests().len();
@@ -450,7 +487,7 @@ fn a_server_index_that_lost_its_pages_is_pushed_again() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(300);
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 3, Duration::from_secs(2));
     let pushed = store.pages();
@@ -470,7 +507,7 @@ fn the_reference_account_needs_one_window_and_the_production_account_four() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let reference = crate::test_api::large_account::LargeAccount::REFERENCE.files;
-    let index = index_of(&reference_names(reference));
+    let index = index_of(&db, &reference_names(reference));
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     let passes = device.run(&rt, &db, &index, &store, 3, Duration::from_secs(30));
     let summary = passes
@@ -516,11 +553,8 @@ fn the_reference_account_needs_one_window_and_the_production_account_four() {
 }
 
 /// The coordinates of the pages the local index makes (what a first push puts), without a server.
-fn pages_of(index: &IncrementalLocalIndex) -> BTreeSet<(u32, u32)> {
-    index
-        .local()
-        .unwrap()
-        .index
+fn pages_of(names: &[(String, String)]) -> BTreeSet<(u32, u32)> {
+    SearchIndex::build(names, DEFAULT_NUM_SHARDS)
         .encrypt_shards(&MasterKey::from_bytes(KEY))
         .unwrap()
         .iter()
@@ -536,7 +570,7 @@ fn a_cap_hit_in_the_middle_of_a_bucket_goes_on_without_putting_a_page_twice() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = wide_names(400);
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let mut device = Device::new(&clock, 30);
     device.run(&rt, &db, &index, &store, 400, Duration::from_secs(30));
     let pages = store.pages();
@@ -568,7 +602,7 @@ fn a_change_taken_back_after_a_cut_push_leaves_no_half_written_bucket() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let original = wide_names(400);
-    let mut index = index_of(&original);
+    let mut index = index_of(&db, &original);
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
 
@@ -576,7 +610,7 @@ fn a_change_taken_back_after_a_cut_push_leaves_no_half_written_bucket() {
     // pushes the first bucket's first page and stops.
     let mut renamed = original.clone();
     renamed[0].1 = renamed[0].1.replace("t0x", "u0x");
-    index.apply(records(&renamed));
+    apply(&mut index, &db, records(&renamed));
     let mut cut = Device::new(&clock, 2);
     let passes = cut.run(&rt, &db, &index, &store, 1, Duration::from_secs(30));
     assert!(passes[0].as_ref().is_err_and(|e| e.contains("cap")), "{passes:?}");
@@ -587,7 +621,7 @@ fn a_change_taken_back_after_a_cut_push_leaves_no_half_written_bucket() {
     );
 
     // The rename is taken back before the push goes on.
-    index.apply(records(&original));
+    apply(&mut index, &db, records(&original));
     let mut finish = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     finish.run(&rt, &db, &index, &store, 3, Duration::from_secs(30));
 
@@ -610,7 +644,7 @@ fn a_change_taken_back_after_a_cut_push_leaves_no_half_written_bucket() {
 
 /// How many pages a first push of `names` puts.
 fn original_pages(names: &[(String, String)]) -> usize {
-    pages_of(&index_of(names)).len()
+    pages_of(names).len()
 }
 
 /// Fix-all 2 item 16: an app that was closed in the middle of the first push goes on from the pages put.
@@ -621,7 +655,7 @@ fn a_restart_in_the_middle_of_a_push_resumes_where_it_stopped() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(crate::test_api::large_account::LargeAccount::REFERENCE.files / 10);
-    let first_index = index_of(&names);
+    let first_index = index_of(&db, &names);
     let mut first = Device::new(&clock, 25);
     let passes = first.run(&rt, &db, &first_index, &store, 1, Duration::from_secs(2));
     assert!(passes[0].is_err(), "the first window ends at the cap");
@@ -631,7 +665,7 @@ fn a_restart_in_the_middle_of_a_push_resumes_where_it_stopped() {
     drop(first_index);
 
     // The app is started again: a new local index from the same rows, a new state with a full budget.
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let mut second = Device::new(&clock, 25);
     second.run(&rt, &db, &index, &store, 400, Duration::from_secs(30));
     assert!(
@@ -651,8 +685,8 @@ fn a_409_on_one_shard_does_not_restart_the_others() {
         let (_dir, db) = open_db();
         let store = ScriptedStore::new(&clock);
         let names = reference_names(crate::test_api::large_account::LargeAccount::REFERENCE.files / 10);
-        let index = index_of(&names);
-        let all = pages_of(&index);
+        let index = index_of(&db, &names);
+        let all = pages_of(&names);
         let refused = *all.iter().nth(all.len() / 2).unwrap();
         store.refuse_puts_of(refused.0, refused.1, status);
         let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
@@ -701,7 +735,7 @@ fn a_page_another_device_wrote_is_merged_and_this_devices_own_are_not_read() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(600);
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
     assert_eq!(
@@ -722,7 +756,7 @@ fn a_page_another_device_wrote_is_merged_and_this_devices_own_are_not_read() {
     let mut changed = records(&renamed);
     changed.values_mut().for_each(|r| r.rel_path = r.name.clone());
     let mut index = index;
-    assert_eq!(index.apply(changed), names.len());
+    assert_eq!(apply(&mut index, &db, changed), names.len());
     let gets_before = store.count("GET");
     let passes = device.run(&rt, &db, &index, &store, 3, Duration::from_secs(61));
     assert!(passes.iter().any(Result::is_ok), "{passes:?}");
@@ -747,8 +781,8 @@ fn a_page_that_cannot_be_read_is_replaced_and_one_beyond_the_new_pages_removed()
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(200);
-    let index = index_of(&names);
-    let probe = pages_of(&index);
+    let index = index_of(&db, &names);
+    let probe = pages_of(&names);
     let bucket = probe.iter().next().unwrap().0;
     store.put_by_another_device(vec![
         EncryptedShard {
@@ -781,14 +815,14 @@ fn a_bulk_change_waits_for_the_index_to_be_still_and_a_rename_does_not() {
     let clock = ManualClock::new();
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
-    let mut index = index_of(&reference_names(50));
+    let mut index = index_of(&db, &reference_names(50));
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
 
     // A rename: pushed on the next tick.
     let mut names = reference_names(50);
     names[3].1 = "renamed once.txt".into();
-    index.apply(records(&names));
+    apply(&mut index, &db, records(&names));
     let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
     assert_eq!(passes.len(), 1, "a rename is not held back");
     let sent = store.requests().len();
@@ -798,7 +832,7 @@ fn a_bulk_change_waits_for_the_index_to_be_still_and_a_rename_does_not() {
     let mut growing = names.clone();
     for chunk in 0..6usize {
         growing.extend(all.iter().skip(50 + chunk * 100).take(100).cloned());
-        index.apply(records(&growing));
+        apply(&mut index, &db, records(&growing));
         let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(10));
         assert!(passes.is_empty(), "held back while the import goes on (chunk {chunk})");
     }
@@ -818,7 +852,7 @@ fn a_change_that_never_stops_holds_the_push_back_for_ten_minutes_at_most() {
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
     let mut names = reference_names(600);
-    let mut index = index_of(&names);
+    let mut index = index_of(&db, &names);
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
     let mut passes = Vec::new();
@@ -827,7 +861,7 @@ fn a_change_that_never_stops_holds_the_push_back_for_ten_minutes_at_most() {
         for (i, (_, name)) in names.iter_mut().enumerate().filter(|(i, _)| i % 10 == round % 10) {
             *name = format!("{name} {round}-{i}");
         }
-        index.apply(records(&names));
+        apply(&mut index, &db, records(&names));
         passes.extend(device.run(&rt, &db, &index, &store, 1, Duration::from_secs(10)));
         if !passes.is_empty() {
             break;
@@ -869,9 +903,10 @@ fn a_pass_that_met_the_cap_goes_on_when_the_window_has_slid_not_before() {
     let clock = ManualClock::new();
     let (_dir, db) = open_db();
     let store = ScriptedStore::new(&clock);
-    let index = index_of(&reference_names(
-        crate::test_api::large_account::LargeAccount::REFERENCE.files / 10,
-    ));
+    let index = index_of(
+        &db,
+        &reference_names(crate::test_api::large_account::LargeAccount::REFERENCE.files / 10),
+    );
     let mut device = Device::new(&clock, 20);
     let first = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(1));
     assert!(first[0].as_ref().is_err_and(|e| e.contains("cap")));
@@ -895,7 +930,7 @@ fn a_kept_progress_that_does_not_read_is_ignored() {
     db.put_search_push_progress("{ this is not progress").unwrap();
     let store = ScriptedStore::new(&clock);
     let names = reference_names(120);
-    let index = index_of(&names);
+    let index = index_of(&db, &names);
     let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
     let passes = device.run(&rt, &db, &index, &store, 2, Duration::from_secs(2));
     assert!(passes.iter().any(Result::is_ok), "{passes:?}");
@@ -915,18 +950,261 @@ fn a_kept_progress_that_does_not_read_is_ignored() {
 /// The numbers `IncrementalLocalIndex` keeps through changes are the numbers of a scan of the same index.
 #[test]
 fn the_numbers_kept_through_changes_are_the_numbers_of_a_scan() {
+    let (_dir, db) = open_db();
     let mut names = reference_names(300);
-    let mut index = index_of(&names);
+    let mut index = index_of(&db, &names);
     // Renames, a removal and an addition, in three steps.
     names[10].1 = "renamed ten.txt".into();
     names[250].1 = "Überweisung 2026.pdf".into();
-    index.apply(records(&names));
+    apply(&mut index, &db, records(&names));
     names.remove(40);
     names.push(("added-0001".into(), "A new file.docx".into()));
-    index.apply(records(&names));
-    let local = index.local().unwrap();
+    apply(&mut index, &db, records(&names));
+    let local = build_local_index(&db).unwrap();
     assert_eq!(local.records.len(), names.len());
-    assert_eq!(index.digests(), &BucketDigests::scan(local));
-    let fresh = index_of(&names);
-    assert_eq!(index.digests(), fresh.digests());
+    let numbers = names::digests(&db).unwrap();
+    assert_eq!(numbers, BucketDigests::scan(&local));
+    let (_dir, db) = open_db();
+    let fresh = index_of(&db, &names);
+    assert_eq!(&numbers, fresh.digests());
+}
+
+/// Names core's rules make something of: accents, camel case, words twice, a final sigma, no word at all, an old name.
+fn odd_names() -> Vec<(String, String)> {
+    [
+        "myVacationPhoto IMG_2024.JPG",
+        "Café_Münchën.txt",
+        "song song.SONG",
+        "ΟΔΟΣ.ΟΔΟΣ",
+        "su\u{FB00}ix ①.txt",
+        "...",
+        "İstanbul Straße.pdf",
+        " leading and trailing .md ",
+        "日本語 ファイル.txt",
+        "2024.2024.report",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| (format!("0dd00000-0025-4000-8000-{i:012x}"), (*name).to_string()))
+    .collect()
+}
+
+/// What is inside each page: the seal has a random nonce, so two seals of the same page differ and what they hold does
+/// not.
+fn opened<'a>(pages: impl IntoIterator<Item = (u32, u32, &'a [u8])>) -> BTreeMap<(u32, u32), Vec<u8>> {
+    let master = MasterKey::from_bytes(KEY);
+    pages
+        .into_iter()
+        .map(|(bucket, page, blob)| {
+            let key = derive_search_index_key(&master, bucket);
+            (
+                (bucket, page),
+                decrypt_chunk_raw(&key, blob).expect("a page this key opens"),
+            )
+        })
+        .collect()
+}
+
+fn opened_on(store: &ScriptedStore) -> BTreeMap<(u32, u32), Vec<u8>> {
+    let state = store.state.lock().unwrap();
+    opened(state.shards.iter().map(|((b, p), (_, blob))| (*b, *p, blob.as_slice())))
+}
+
+fn opened_from(index: &SearchIndex) -> BTreeMap<(u32, u32), Vec<u8>> {
+    let pages = index.encrypt_shards(&MasterKey::from_bytes(KEY)).unwrap();
+    opened(pages.iter().map(|s| (s.bucket, s.page, s.blob.as_slice())))
+}
+
+/// Not `assert_eq`: a page is names, and a failure would print megabytes of them.
+fn assert_same_pages(got: &BTreeMap<(u32, u32), Vec<u8>>, want: &BTreeMap<(u32, u32), Vec<u8>>, what: &str) {
+    let differ: Vec<&(u32, u32)> = got
+        .keys()
+        .chain(want.keys())
+        .filter(|at| got.get(*at) != want.get(*at))
+        .collect();
+    assert!(!want.is_empty(), "{what}: no page to compare");
+    assert!(
+        differ.is_empty(),
+        "{what}: pages that differ: {differ:?} of {}",
+        want.len()
+    );
+}
+
+/// drive-mac-093-10: the pages made one bucket at a time from `state.db` are, byte for byte, the ones core makes of the
+/// whole index in memory (the code before), on a first push and after renames, removals and additions.
+#[test]
+fn the_pages_are_the_ones_of_an_index_in_memory_byte_for_byte() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let mut names = reference_names(4_000);
+    names.extend(wide_names(400));
+    names.extend(odd_names());
+    let mut index = index_of(&db, &names);
+    let mut device = Device::new(&clock, 100_000);
+    let first = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    assert!(first[0].is_ok(), "{first:?}");
+    let old = build_local_index(&db).unwrap().index;
+    let pages = opened_from(&old);
+    assert!(pages.len() > 64, "setup: buckets of several pages ({})", pages.len());
+    assert_same_pages(&opened_on(&store), &pages, "first push");
+
+    for (i, (_, name)) in names.iter_mut().enumerate().filter(|(i, _)| i % 97 == 0) {
+        *name = format!("Renamed myFile {i}.txt");
+    }
+    names.drain(200..230);
+    names.push(("added-0001".into(), "Annual report added.pdf".into()));
+    apply(&mut index, &db, records(&names));
+    // A bulk change is held until the index has been still: the first tick sees it, the next one pushes it.
+    let second = device.run(&rt, &db, &index, &store, 2, Duration::from_secs(60));
+    assert!(second.last().is_some_and(|pass| pass.is_ok()), "{second:?}");
+    let old = build_local_index(&db).unwrap().index;
+    assert_same_pages(&opened_on(&store), &opened_from(&old), "after changes");
+}
+
+/// The merge with what another device indexed is the old merge byte for byte: the other device's files stay, a file it
+/// has under an old name loses the old words (their buckets are not the bucket of the file's record), a file known to
+/// be gone goes out.
+#[test]
+fn a_merge_is_the_merge_of_an_index_in_memory_byte_for_byte() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let names = reference_names(3_000);
+    let index = index_of(&db, &names);
+
+    let mut theirs: Vec<(String, String)> = names.iter().step_by(2).cloned().collect();
+    for (i, (_, name)) in theirs.iter_mut().enumerate().filter(|(i, _)| i % 11 == 0) {
+        *name = format!("older{} wording{}.txt", i, i % 7);
+    }
+    for i in 0..40 {
+        theirs.push((format!("web-only-{i}"), format!("web upload quarterly {i}.pdf")));
+        theirs.push((format!("gone-{i}"), format!("Annual report deleted{i}.pdf")));
+        db.put_owned_key_record(&crate::owner_keys::OwnedKeyRecord {
+            file_id: format!("gone-{i}"),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let theirs = SearchIndex::build(&theirs, DEFAULT_NUM_SHARDS);
+    let master = MasterKey::from_bytes(KEY);
+    let foreign = theirs.encrypt_shards(&master).unwrap();
+
+    let mut old = SearchIndex::from_encrypted_shards(&master, &foreign, DEFAULT_NUM_SHARDS).unwrap();
+    for (id, record) in &build_local_index(&db).unwrap().records {
+        old.upsert(id, &record.name);
+    }
+    for i in 0..40 {
+        old.remove(&format!("gone-{i}"));
+    }
+
+    store.put_by_another_device(foreign);
+    let mut device = Device::new(&clock, 100_000);
+    let pass = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    assert!(pass[0].as_ref().is_ok_and(|s| s.get_count > 0), "{pass:?}");
+    assert_same_pages(&opened_on(&store), &opened_from(&old), "merge");
+    let restored = on_server(&rt, &store).unwrap();
+    assert!(restored.query("older0").is_empty() && restored.query("deleted3").is_empty());
+    assert_eq!(restored.query("quarterly").len(), 40);
+}
+
+/// A server that has the account's data taken off this computer as soon as a pass has asked for the manifest.
+struct SignsOut<'a>(&'a ScriptedStore, &'a StateDb);
+
+impl SearchShardStore for SignsOut<'_> {
+    fn master_key_bytes(&self) -> [u8; 32] {
+        KEY
+    }
+    fn fetch_manifest<'a>(&'a self) -> StoreFuture<'a, Vec<SearchShardRef>> {
+        Box::pin(async move {
+            let manifest = self.0.fetch_manifest().await;
+            self.1.clear_account_data(false).unwrap();
+            manifest
+        })
+    }
+    fn get_shard<'a>(&'a self, bucket: u32, page: u32) -> StoreFuture<'a, Option<Vec<u8>>> {
+        self.0.get_shard(bucket, page)
+    }
+    fn put_shard<'a>(&'a self, shard: EncryptedShard) -> StoreFuture<'a, SearchShardRef> {
+        self.0.put_shard(shard)
+    }
+    fn delete_shard<'a>(&'a self, bucket: u32, page: u32) -> StoreFuture<'a, ()> {
+        self.0.delete_shard(bucket, page)
+    }
+}
+
+/// The names are read while the push runs: a sign-out that empties them in the middle writes nothing and, above all,
+/// removes no page of the account's index from the server.
+#[test]
+fn a_sign_out_in_the_middle_of_a_push_takes_nothing_off_the_server() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let mut names = reference_names(600);
+    let mut index = index_of(&db, &names);
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    let before = opened_on(&store);
+    let puts = store.count("PUT");
+
+    names.iter_mut().for_each(|(_, name)| name.push_str(".bak"));
+    apply(&mut index, &db, records(&names));
+    // A bulk change is held until the index has been still: the first tick sees it, the next one pushes it.
+    assert!(
+        device
+            .run(&rt, &db, &index, &store, 1, Duration::from_secs(60))
+            .is_empty(),
+        "setup: held"
+    );
+    clock.advance(Duration::from_secs(60));
+    let pass = rt.block_on(device.state.sync_if_due(&db, &index, &SignsOut(&store, &db)));
+    assert!(pass.is_some(), "setup: a pass was due");
+    assert!(
+        db.list_files().unwrap().is_empty(),
+        "setup: the sign-out came during the pass"
+    );
+    assert_eq!(store.count("DELETE"), 0);
+    assert_eq!(store.count("PUT"), puts);
+    assert_same_pages(&opened_on(&store), &before, "after the sign-out");
+}
+
+/// The same, with a file deleted just before: the number of its buckets is not known when the pass begins, so what tells
+/// an empty bucket from an emptied index is that the index is whole and the account's.
+#[test]
+fn a_sign_out_in_the_middle_of_a_push_after_a_delete_takes_nothing_off_the_server() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let mut names = reference_names(600);
+    let mut index = index_of(&db, &names);
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    let before = opened_on(&store);
+    let puts = store.count("PUT");
+
+    names.remove(7);
+    apply(&mut index, &db, records(&names));
+    assert!(!index.digests().all_known(), "setup: a number went with the file");
+    clock.advance(Duration::from_secs(60));
+    let pass = rt.block_on(device.state.sync_if_due(&db, &index, &SignsOut(&store, &db)));
+    assert!(pass.is_some(), "setup: a pass was due");
+    assert_eq!((store.count("DELETE"), store.count("PUT")), (0, puts));
+    assert_same_pages(&opened_on(&store), &before, "after the sign-out");
+
+    // And without a sign-out the file goes from the server.
+    let (_dir, db) = open_db();
+    let mut index = index_of(&db, &names);
+    names.remove(7);
+    let gone = reference_names(600)[8].0.clone();
+    apply(&mut index, &db, records(&names));
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    let store = ScriptedStore::new(&clock);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    let old = build_local_index(&db).unwrap();
+    assert!(!old.records.contains_key(&gone), "setup");
+    assert_same_pages(&opened_on(&store), &opened_from(&old.index), "after a delete");
 }

@@ -16,6 +16,7 @@ use super::source::{Answered, Kind, Left, Loaded, OriginalAnswer, PhotoId, Shape
 use super::{Intent, Original, Toast, Ui, Viewer, icons};
 use crate::State;
 use crate::frames::files::dialogs::Purpose;
+use crate::frames::files::source::ActionError;
 use crate::shell::app::GateState;
 use crate::source::DriveItem;
 use crate::theme::tokens::Theme;
@@ -58,7 +59,7 @@ pub struct Later {
     closed: bool,
     /// The photo whose original was opened by itself because it has no picture to show (once per photo).
     auto_original: Option<PhotoId>,
-    /// What Undo (Ctrl+Z) puts back: the photos the source said Beebeeb moved to Trash.
+    /// What Undo (Ctrl+Z) puts back: the photos the source said Beebeeb moved to Trash and that it can bring back.
     pub(super) undo: Vec<PhotoId>,
     /// The photos whose move to Trash was accepted and is not answered yet: Move… on one of them is refused, as in
     /// Files (the file is renamed on this PC while the request runs).
@@ -104,6 +105,17 @@ impl Ui {
         }
     }
 
+    /// These photos are not the account's to delete: said, with nothing asked and nothing to try again.
+    fn not_ours_to_trash(&mut self, ids: &[PhotoId]) {
+        let shared_itself = ids.iter().all(|id| self.source.shared_itself(*id));
+        self.toast = Some(Toast::Left {
+            what: What::Trash,
+            why: if shared_itself { Left::SomebodyElses } else { Left::Failed },
+            count: ids.len(),
+            again: Vec::new(),
+        });
+    }
+
     /// The open photo, as it is now, and the one that comes in when it leaves.
     fn open_and_next(&self) -> Option<(Viewing, Option<PhotoId>)> {
         let viewer = self.viewer.as_ref().filter(|viewer| viewer.gone.is_none())?;
@@ -123,6 +135,9 @@ impl Ui {
             return;
         };
         self.menu = None;
+        if !self.source.can_trash(was.id) {
+            return self.not_ours_to_trash(&[was.id]);
+        }
         if !self.ask_trash(&[was.id]) {
             return;
         }
@@ -134,16 +149,28 @@ impl Ui {
         self.left_the_stage(was, next);
     }
 
-    /// The open photo was moved to Trash: the next one comes in, and Undo is offered.
+    /// "Moved to Trash", with Undo for those of `done` it can bring back; without it when it can bring back none. Returns
+    /// what Undo is for.
+    fn say_trashed(&mut self, done: &[PhotoId]) -> Vec<PhotoId> {
+        let back: Vec<PhotoId> = done.iter().copied().filter(|id| self.source.can_restore(*id)).collect();
+        self.toast = Some(if back.is_empty() {
+            Toast::Words("Moved to Trash")
+        } else {
+            Toast::Trashed(back.clone())
+        });
+        back
+    }
+
+    /// The open photo was moved to Trash: the next one comes in, and Undo is offered where it can bring the photo back.
     fn left_the_stage(&mut self, was: Viewing, next: Option<PhotoId>) {
         self.selected.remove(&was.id);
-        self.toast = Some(Toast::Trashed(vec![was.id]));
+        let undo_offered = !self.say_trashed(&[was.id]).is_empty();
         let next = next.filter(|next| self.source.viewing(*next).is_some());
         match (next, &mut self.viewer) {
             (Some(next), Some(viewer)) => {
                 viewer.id = next;
                 viewer.original = Original::Preview;
-                viewer.gone = Some(was);
+                viewer.gone = undo_offered.then_some(was);
             }
             // The last one: back to the grid, where Undo is still offered.
             _ => {
@@ -153,9 +180,12 @@ impl Ui {
         self.relayout();
     }
 
-    /// Move to Trash on a selection.
+    /// Move to Trash on a selection. What is not the account's to delete stays selected; the others go.
     pub fn trash_selected(&mut self) {
-        let ids = self.selected_ids();
+        let (ids, left): (Vec<_>, Vec<_>) = self.selected_ids().into_iter().partition(|id| self.source.can_trash(*id));
+        if !left.is_empty() {
+            self.not_ours_to_trash(&left);
+        }
         if ids.is_empty() || !self.ask_trash(&ids) {
             return;
         }
@@ -363,8 +393,7 @@ impl Ui {
                     self.end_selecting();
                 }
                 if !done.is_empty() {
-                    self.later.undo = done.clone();
-                    self.toast = Some(Toast::Trashed(done.clone()));
+                    self.later.undo = self.say_trashed(&done);
                 }
                 match open {
                     // Still on the stage: it leaves now, as the board draws it.
@@ -397,8 +426,10 @@ impl Ui {
                 {
                     viewer.id = was.id;
                 }
-                // Not put back: still in Trash, and still what Undo is for.
-                self.later.undo.extend(left.iter().map(|item| item.0));
+                // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
+                self.later
+                    .undo
+                    .extend(left.iter().filter(|item| !matches!(item.1, Left::ForGood | Left::OwnersTrash)).map(|item| item.0));
                 self.say_left(What::Restore, &left);
             }
             Answered::Kept { id, keep, left } => match left {
@@ -442,9 +473,13 @@ impl Ui {
     }
 
     /// One message per answer: where some were left, that is the one (Ctrl+Z still undoes the rest). It counts and
-    /// gives the reason of what asking again can change; where every one left is protected, of those.
+    /// gives the reason of what asking again can change; where there is none of that, of the others.
     fn say_left(&mut self, what: What, left: &[(PhotoId, Left)]) {
-        let again: Vec<(PhotoId, Left)> = left.iter().copied().filter(|item| item.1 != Left::Protected).collect();
+        let again: Vec<(PhotoId, Left)> = left
+            .iter()
+            .copied()
+            .filter(|item| !matches!(item.1, Left::Protected | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses))
+            .collect();
         let Some(first) = again.first().or(left.first()) else {
             return;
         };
@@ -531,8 +566,11 @@ impl Ui {
     }
 
     /// The move was refused (not the name-taken case, which the dialog says itself).
-    pub fn move_left(&mut self) {
-        self.toast = Some(Toast::Words(WORDS_MOVE));
+    pub fn move_left(&mut self, why: ActionError) {
+        self.toast = Some(Toast::Words(match why {
+            ActionError::SomebodyElses => beebeeb_engine::drive_v2::status::SOMEBODY_ELSES,
+            _ => WORDS_MOVE,
+        }));
     }
 
     /// Done on the Sources dialog, without leaving it to the caller: only when that dialog is the open one.
@@ -578,6 +616,13 @@ impl Toast {
         if why == Left::InFlight {
             return "Still on its way \u{00B7} nothing was sent twice".into();
         }
+        if why == Left::SomebodyElses {
+            return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
+        }
+        if why == Left::OwnersTrash {
+            return "Couldn\u{2019}t put it back. It\u{2019}s in the owner\u{2019}s Trash, and only the owner can restore it."
+                .into();
+        }
         let several = count > 1;
         let base = match what {
             What::Trash if several => format!("Couldn\u{2019}t move {count} to Trash"),
@@ -593,7 +638,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::Failed | Left::InFlight => "",
+            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses => "",
         };
         base + reason
     }

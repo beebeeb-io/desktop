@@ -99,16 +99,26 @@ pub const NAME_SHARED_BUT_CASE: &str = "name_shared_but_case";
 pub const NAME_NOT_ALLOWED: &str = "name_not_allowed";
 
 /// Dm-75: on a Mac a file's mark is Finder's real state (dataless or not, by the system's list of materialised
-/// items: `engine_host::macos_downloaded::finder_state`), not the engine's own record of a copy. Elsewhere, for a
-/// folder and until the system has answered, the engine's mark stands.
+/// items: `engine_host::macos_downloaded::finder_state`), not the engine's own record of a copy. A kept folder is
+/// available offline only while Beebeeb is in Finder: its files' copies are Finder's. Elsewhere the engine's mark stands.
 fn finder_truth(id: &str, is_folder: bool, mark: Option<String>) -> Option<String> {
     #[cfg(target_os = "macos")]
     if !is_folder {
         use crate::engine_host::macos_downloaded::finder_state;
         return finder_state::mark(mark, finder_state::here(id));
     }
+    #[cfg(all(target_os = "macos", not(test)))]
+    if mark.as_deref() == Some("available_offline") && !crate::engine_host::finder_setup::is_ready() {
+        return Some("keeping".to_string());
+    }
     let _ = (id, is_folder);
     mark
+}
+
+/// Are the bytes of the kept file `id` here? The one answer behind every "On this Mac" and "Available offline" that is
+/// said of a kept file outside a list. Off a Mac a kept file's own mark stands.
+pub(crate) fn kept_is_here(id: &str) -> bool {
+    finder_truth(id, false, Some("available_offline".to_string())).as_deref() == Some("available_offline")
 }
 
 /// The engine's row as the UI's row. One place, so a field the UI adds is mapped once.
@@ -117,6 +127,7 @@ pub(crate) fn item(item: dto::DriveItem) -> DriveItem {
         dto::LocalState::Downloaded => Some("on_this_pc".to_string()),
         dto::LocalState::OnlineOnly => Some("online_only".to_string()),
         dto::LocalState::AvailableOffline => Some("available_offline".to_string()),
+        dto::LocalState::Keeping => Some("keeping".to_string()),
         // Its place on this PC is another item's (`case_place`): marked, its presses on disk refused.
         dto::LocalState::NameShared => Some(NAME_SHARED.to_string()),
         dto::LocalState::NameSharedButCase => Some(NAME_SHARED_BUT_CASE.to_string()),

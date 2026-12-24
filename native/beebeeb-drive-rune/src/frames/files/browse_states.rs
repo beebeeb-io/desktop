@@ -31,7 +31,7 @@ pub fn offline(s: &State) -> bool {
 
 /// Can this row not be opened now: a file that is only online, with no connection?
 pub fn needs_connection(s: &State, item: &DriveItem) -> bool {
-    !item.is_folder && item.pc_status.as_deref() == Some("online_only") && offline(s)
+    !item.is_folder && item.is_online_only() && offline(s)
 }
 
 fn loading(s: &State) -> Option<Loading> {
@@ -109,7 +109,7 @@ pub fn status_words(s: &State) -> Option<String> {
         ),
         count("on_this_pc"),
         count("available_offline"),
-        count("online_only")
+        s.listing.items.iter().filter(|i| i.is_online_only()).count()
     ))
 }
 

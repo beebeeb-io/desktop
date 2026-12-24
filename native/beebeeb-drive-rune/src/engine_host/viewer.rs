@@ -1705,10 +1705,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         false
     }
 
-    /// The editor opens for a text or a note the account may change, whose version was read.
+    /// The editor opens for a text or a note the account may change, whose version was read or which stays on this PC.
     fn can_save(&self) -> bool {
         self.change_facts()
-            .is_some_and(|(_, edit)| edit.can_write && edit.version > 0)
+            .is_some_and(|(_, edit)| edit.can_write && (edit.version > 0 || edit.only_here))
             && self
                 .open
                 .as_ref()
@@ -1718,6 +1718,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     /// Whether the file is kept on this PC was read from the local state.
     fn knows_offline(&self) -> bool {
         self.change_facts().is_some()
+    }
+
+    /// A file whose facts were not read keeps the line: the engine refuses what is not the account's to delete.
+    fn can_trash(&self) -> bool {
+        self.change_facts().is_none_or(|(_, edit)| edit.can_trash)
     }
 
     fn set_offline(&mut self, file_id: &str, on: bool) -> bool {
@@ -1826,6 +1831,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         if let Some(draft) = self.draft.take() {
             draft.discard();
         }
+    }
+
+    fn counts_unsaved(&mut self, file_id: &str, as_saved: bool) -> bool {
+        self.office_view_mut(file_id).is_some_and(|view| view.counts_unsaved(as_saved))
     }
 
     fn draft_safe(&self, file_id: &str) -> bool {

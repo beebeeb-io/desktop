@@ -392,6 +392,11 @@ pub struct Pumped {
 }
 
 pub trait SettingsSource {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     /// `true` only for a source whose values are sample content (`BoardSettings`): a build
     /// that ships must never open settings on one.
     fn sample(&self) -> bool {
@@ -560,6 +565,13 @@ impl BoardSettings {
             notes_closed: false,
             no_updater: false,
         }
+    }
+
+    /// DW-0789b with these lines as the newer version's notes.
+    #[cfg(test)]
+    pub fn with_note_lines(mut self, lines: Vec<String>) -> Self {
+        self.about.notes.lines = lines;
+        self
     }
 
     /// DW-0751, Rules: the last check for a newer version failed.

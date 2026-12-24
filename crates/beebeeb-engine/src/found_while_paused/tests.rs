@@ -905,6 +905,8 @@ fn scan(pc: &Pc) {
         [17u8; 32],
     ));
     let bridge = crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, pc.db.clone(), api);
+    // The account's first list is in: before it the scan sends no file (S14).
+    pc.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &pc.root);
 }
 

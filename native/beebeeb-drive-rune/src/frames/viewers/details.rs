@@ -61,7 +61,9 @@ pub fn panel_with(file: &OpenFile, offline_known: bool, reduced_quality: bool, t
     for (label, value, mono) in &d.facts {
         meta = meta.child(fact_row(fact_key(label), label, value, *mono, t));
     }
-    let state = if d.offline {
+    let state = if d.offline && !crate::source_engine::kept_is_here(&file.id) {
+        concat!("Not on ", beebeeb_engine::device_word!(), " yet")
+    } else if d.offline {
         "Available offline"
     } else {
         "Online only now"

@@ -56,4 +56,4 @@ pub use store::ConfigHost;
 // Public on every OS: the account switch (`app/account_switch.rs`) records the kept folder through it.
 pub use store::RealConfigFs;
 pub use types::ConfigMode;
-pub use types::{DesktopConfig, DesktopTheme, KnownFolderSource, LOCAL_CACHE_LIMIT_100_GB_BYTES, ReleaseChannel};
+pub use types::{DesktopConfig, DesktopTheme, KeptUnsentNote, KnownFolderSource, LOCAL_CACHE_LIMIT_100_GB_BYTES, ReleaseChannel};

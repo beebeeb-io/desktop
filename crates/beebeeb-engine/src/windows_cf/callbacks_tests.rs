@@ -59,12 +59,12 @@ fn safe_join_builds_path_under_root() {
     let root = std::path::Path::new("C:\\home\\me\\Beebeeb");
     // Leading slash + nested path → joined under the root.
     assert_eq!(
-        safe_join_under_root(root, "/docs/report.txt"),
+        crate::stored_path::path_under(root, "/docs/report.txt"),
         Some(root.join("docs").join("report.txt"))
     );
     // Bare leaf, no slash.
     assert_eq!(
-        safe_join_under_root(root, "bb-test-upload.txt"),
+        crate::stored_path::path_under(root, "bb-test-upload.txt"),
         Some(root.join("bb-test-upload.txt"))
     );
 }
@@ -74,15 +74,15 @@ fn safe_join_builds_path_under_root() {
 #[test]
 fn safe_join_rejects_unsafe_paths() {
     let root = std::path::Path::new("C:\\home\\me\\Beebeeb");
-    assert_eq!(safe_join_under_root(root, ""), None);
-    assert_eq!(safe_join_under_root(root, "/"), None);
-    assert_eq!(safe_join_under_root(root, "///"), None);
+    assert_eq!(crate::stored_path::path_under(root, ""), None);
+    assert_eq!(crate::stored_path::path_under(root, "/"), None);
+    assert_eq!(crate::stored_path::path_under(root, "///"), None);
     // `..` traversal anywhere in the path is refused.
-    assert_eq!(safe_join_under_root(root, "../escape.txt"), None);
-    assert_eq!(safe_join_under_root(root, "docs/../../escape.txt"), None);
-    assert_eq!(safe_join_under_root(root, "docs/./report.txt"), None);
+    assert_eq!(crate::stored_path::path_under(root, "../escape.txt"), None);
+    assert_eq!(crate::stored_path::path_under(root, "docs/../../escape.txt"), None);
+    assert_eq!(crate::stored_path::path_under(root, "docs/./report.txt"), None);
     // Empty interior segment (double slash) is refused.
-    assert_eq!(safe_join_under_root(root, "docs//report.txt"), None);
+    assert_eq!(crate::stored_path::path_under(root, "docs//report.txt"), None);
 }
 
 /// Desktop 0.8.15 (deliverable 2), the hydration storm. 0.8.14's guard opened every placeholder

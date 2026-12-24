@@ -1099,3 +1099,96 @@ fn engine_and_sign_out_remove_read_only_placeholders() {
     assert_eq!(marked, Ok(()), "the sign-out purge's delete");
     assert!(!b.exists());
 }
+
+/// Where what Windows tells of deletes and renames goes in [`one_file_to_the_recycle_bin_is_a_delete`].
+static TOLD: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::watcher::NotifyEvent>>> = Mutex::new(None);
+
+fn tell(event: crate::watcher::NotifyEvent) {
+    if let Some(told) = &*TOLD.lock().unwrap() {
+        let _ = told.send(event);
+    }
+}
+
+unsafe extern "system" fn told_deleted(info: *const CF_CALLBACK_INFO, _params: *const CF_CALLBACK_PARAMETERS) {
+    // SAFETY: valid for the duration of the callback.
+    let info = unsafe { &*info };
+    tell(crate::watcher::NotifyEvent::Delete {
+        path: super::callbacks::notify_full_path(info).unwrap(),
+        file_id: super::callbacks::file_id_of(info),
+        by_this_process: false,
+    });
+}
+
+unsafe extern "system" fn told_renamed(info: *const CF_CALLBACK_INFO, params: *const CF_CALLBACK_PARAMETERS) {
+    // SAFETY: valid for the duration of the callback; the rename-completion arm is the live one.
+    let (info, rename) = unsafe { (&*info, (*params).Anonymous.RenameCompletion) };
+    tell(crate::watcher::NotifyEvent::Rename {
+        source: volume_relative_to_full(info, rename.SourcePath.0).unwrap(),
+        target: super::callbacks::notify_full_path(info).unwrap(),
+        file_id: super::callbacks::file_id_of(info),
+        by_this_process: false,
+    });
+}
+
+/// 0.9.4: the Delete key on one downloaded file. Windows tells of it while the file is still at its place (4.7 ms on the
+/// build VM), and the account trashes it all the same.
+#[tokio::test]
+async fn one_file_to_the_recycle_bin_is_a_delete() {
+    let mut qa = QaRoot::new(OwnBackups::default());
+    let id = "0b5ec0de-0000-4000-8000-0000000000d1";
+    qa.item(id, "one.txt", false);
+    qa.connect();
+    cmd(&qa, "one_file_to_the_recycle_bin read", &format!("type {}", quoted(&qa.path("one.txt"))));
+    // SAFETY: the key of the connection made in `connect`, disconnected once.
+    unsafe { CfDisconnectSyncRoot(qa.key.take().unwrap()) }.unwrap();
+    let (told, mut events) = tokio::sync::mpsc::unbounded_channel();
+    *TOLD.lock().unwrap() = Some(told);
+    let one = |kind, callback| CF_CALLBACK_REGISTRATION {
+        Type: kind,
+        Callback: callback,
+    };
+    let table = [
+        one(CF_CALLBACK_TYPE_NOTIFY_DELETE, Some(test_delete)),
+        one(CF_CALLBACK_TYPE_NOTIFY_RENAME, Some(test_rename)),
+        one(CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION, Some(told_deleted)),
+        one(CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION, Some(told_renamed)),
+        one(CF_CALLBACK_TYPE_FETCH_DATA, Some(test_fetch)),
+        one(CF_CALLBACK_TYPE_NONE, None),
+    ];
+    let wide: Vec<u16> = qa.root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: as `connect`.
+    let key = unsafe {
+        CfConnectSyncRoot(
+            PCWSTR(wide.as_ptr()),
+            table.as_ptr(),
+            Some(Arc::as_ptr(&qa.fx) as *const std::ffi::c_void),
+            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+        )
+    };
+    qa.key = Some(key.unwrap());
+    let (bridge, _listener) = counting_bridge(&qa);
+    assert!(bridge.db().set_status_if(id, FileStatus::CloudOnly, FileStatus::Local).unwrap());
+    let place = qa.path("one.txt");
+    let mut delete = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')",
+            place.display()
+        ))
+        .spawn()
+        .unwrap();
+    let mut still_there = 0;
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(20), events.recv()).await {
+        still_there += usize::from(place.exists());
+        crate::watcher::take_delete_for_tests(&bridge, &qa.root, event).await;
+        if bridge.db().get_file(id).unwrap().unwrap().status == FileStatus::Trashing {
+            break;
+        }
+    }
+    *TOLD.lock().unwrap() = None;
+    assert!(delete.wait().unwrap().success());
+    println!("ld0113 one file to the bin: notices while it was still there: {still_there}");
+    assert!(!place.exists());
+    let row = bridge.db().get_file(id).unwrap().unwrap();
+    assert_eq!(row.status, FileStatus::Trashing, "the account trashes it");
+}

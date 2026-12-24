@@ -124,7 +124,11 @@ pub fn room(ui: &viewers::Ui) -> f32 {
 /// `recovery-discard`.
 pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
     let button = |key: &str, label: &str, press: fn(&mut State)| {
-        button::button(button::keys(key), label, None, Variant::Secondary, Size::Sm, ButtonState::Enabled, t).on_press(press)
+        // Enter on a focused one presses it (the document's window has no web focus).
+        crate::ui::banner::pressable(
+            button::button(button::keys(key), label, None, Variant::Secondary, Size::Sm, ButtonState::Enabled, t),
+            move |s: &mut State, _: &mut Tx| press(s),
+        )
     };
     let mut b = row()
         .key("recovery")

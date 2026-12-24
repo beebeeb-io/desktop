@@ -28,6 +28,8 @@ impl StateDb {
     /// The kept files this PC does not hold, oldest row first, at most `limit`: kept by [`KEPT_SQL`] (its own pin or
     /// an inherited one), a file with bytes, `cloud_only` (and `error` when `failed_too`: a failed Windows fetch ends
     /// there), with nothing queued and no edit held (the stale rule's two clauses). Task 2523 S6: what a tick fetches.
+    /// Windows: a name it allows no file with is passed over before the limit: such a file is only in the cloud, and
+    /// enough of them held back every file behind them for good.
     pub fn kept_files_to_fetch(&self, limit: usize, failed_too: bool) -> Result<Vec<KeptRow>> {
         let statuses = if failed_too {
             "'cloud_only', 'error'"
@@ -40,15 +42,75 @@ impl StateDb {
                AND item_kind = 'file' AND size_bytes > 0 AND status IN ({statuses})
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
                AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
-             ORDER BY rowid LIMIT ?1"
+             ORDER BY rowid"
         ))?;
-        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+        // Read one by one and stopped at the limit, so no more rows are looked at than it takes.
+        let rows = stmt.query_map([], |row| {
             Ok(KeptRow {
                 file_id: row.get(0)?,
                 path: row.get(1)?,
                 size_bytes: row.get(2)?,
             })
         })?;
+        // One renamed elsewhere to such a name still has its entry under the old one.
+        let has_place = |row: &KeptRow| {
+            crate::stored_path::has_place_on_windows(&row.path)
+                || super::moved_places::disk_path_conn(&conn, &row.file_id, &row.path)
+                    .is_ok_and(|on_disk| crate::stored_path::has_place_on_windows(&on_disk))
+        };
+        rows.filter(|row| !cfg!(target_os = "windows") || row.as_ref().map_or(true, has_place))
+        .take(limit)
+        .collect()
+    }
+
+    /// On a Mac: the kept files the engine holds no copy of (oldest row first, at most `limit`), for Finder to download:
+    /// also an empty file (Finder shows it as online only too) and one whose last download failed. Not one with
+    /// something queued or an edit held, and not one another person shares: Finder does not hold those.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
+        self.kept_finder_rows("status IN ('cloud_only', 'error')", 0, limit)
+            .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// On a Mac: the kept files the engine records a copy of, after the row `after`, at most `limit`, each with its row
+    /// number. Finder may have let such a copy go.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub(crate) fn kept_files_held_after(&self, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+        self.kept_finder_rows("status = 'local'", after, limit)
+    }
+
+    fn kept_finder_rows(&self, status: &str, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, file_id, path, size_bytes FROM files
+             WHERE rowid > ?1 AND {KEPT_SQL} AND item_kind = 'file' AND {status} AND namespace != 'shared_with_me'
+               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+               AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
+             ORDER BY rowid LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok((
+                row.get(0)?,
+                KeptRow {
+                    file_id: row.get(1)?,
+                    path: row.get(2)?,
+                    size_bytes: row.get(3)?,
+                },
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// On a Mac: the kept files below the folder at `path`: the id, the path, and whether the engine records a copy.
+    pub(crate) fn kept_files_below(&self, path: &str) -> Result<Vec<(String, String, bool)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // '0' is the character after '/': the range is everything below the folder, read through the path index.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT file_id, path, status NOT IN ('cloud_only', 'downloading', 'error') FROM files
+             WHERE path > ?1 || '/' AND path < ?1 || '0' AND {KEPT_SQL} AND item_kind = 'file'
+               AND namespace != 'shared_with_me'"
+        ))?;
+        let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
     }
 
@@ -198,6 +260,164 @@ mod tests {
                 size_bytes: 10
             }
         );
+    }
+
+    fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {
+        crate::file_provider_port::with_finder_copies(Default::default(), f)
+    }
+
+    fn put_in(db: &StateDb, id: &str, path: &str, parent: Option<&str>, folder: bool) {
+        put(db, id, path, 10, folder, FileStatus::CloudOnly);
+        let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+        contract.parent_id = parent.map(str::to_string);
+        db.set_file_contract_state(&contract).unwrap();
+    }
+
+    /// The ids in the change log after `since`, in order. Each is a change of what is kept.
+    fn logged(db: &StateDb, since: i64) -> Vec<String> {
+        let page = db
+            .list_file_changes_paged(Some(since.to_string().as_bytes()), 100_000)
+            .unwrap()
+            .unwrap();
+        let ids = page.0.into_iter().filter(|change| change.kind == FpChangeKind::Kept);
+        ids.map(|change| change.file_id).collect()
+    }
+
+    /// On a Mac a keep writes one change row for each item whose keep really changed, and none for the others; another
+    /// system's log does not move.
+    #[test]
+    fn a_keep_on_a_mac_logs_exactly_the_items_it_changed() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "one", "D/one.txt", Some("d"), false);
+        put_in(&db, "two", "D/two.txt", Some("d"), false);
+        put_in(&db, "else", "else.txt", None, false);
+        let tip = || db.fp_change_tip().unwrap();
+        let since = tip();
+        db.set_recursive_pin("one", true, 1).unwrap();
+        db.set_recursive_pin("one", false, 1).unwrap();
+        assert_eq!(tip(), since, "nothing is logged off a Mac");
+        on_a_mac(|| {
+            db.set_recursive_pin("one", true, 2).unwrap();
+            assert_eq!(logged(&db, since), ["one"]);
+            let since = tip();
+            db.set_recursive_pin("d", true, 3).unwrap();
+            assert_eq!(logged(&db, since), ["d", "two"], "the file kept already is not said again");
+            let since = tip();
+            db.set_recursive_pin("d", true, 4).unwrap();
+            assert!(logged(&db, since).is_empty(), "kept again changes nothing");
+            db.set_recursive_pin("d", false, 5).unwrap();
+            assert_eq!(logged(&db, since), ["d", "two"], "the file with a keep of its own stays kept");
+        });
+    }
+
+    /// A version before 0.9.4 fails on a word it does not know: the log holds none, and still says which changes are of
+    /// what is kept. Rows such a version wrote (no `kept`), and a word of a later one, are read too.
+    #[test]
+    fn the_log_holds_only_words_an_older_version_reads() {
+        let (_dir, db) = db();
+        put_in(&db, "one", "one.txt", None, false);
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| db.set_recursive_pin("one", true, 1).unwrap());
+        db.record_file_change("one", FpChangeKind::Deleted, None).unwrap();
+        for word in ["modified", "of_a_later_version"] {
+            db.test_execute(&format!(
+                "INSERT INTO fp_changes (seq, file_id, kind, recorded_at)
+                 SELECT MAX(seq) + 1, 'one', '{word}', 1 FROM fp_changes"
+            ))
+            .unwrap();
+        }
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT kind FROM fp_changes WHERE seq > ?1 ORDER BY seq").unwrap();
+        let words: Vec<String> = stmt.query_map([since], |row| row.get(0)).unwrap().collect::<Result<_>>().unwrap();
+        drop(stmt);
+        drop(conn);
+        assert_eq!(words, ["modified", "deleted", "modified", "of_a_later_version"]);
+        let page = db.list_file_changes_paged(Some(since.to_string().as_bytes()), 100).unwrap().unwrap().0;
+        let kinds: Vec<FpChangeKind> = page.into_iter().map(|change| change.kind).collect();
+        use FpChangeKind::{Deleted, Kept, Modified};
+        assert_eq!(kinds, [Kept, Deleted, Modified, Modified]);
+    }
+
+    /// A folder of many files is logged once each.
+    #[test]
+    fn a_kept_folder_of_many_files_is_logged_in_one_change() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        for n in 0..2_000 {
+            put_in(&db, &format!("f{n:05}"), &format!("D/{n}.txt"), Some("d"), false);
+        }
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| db.set_recursive_pin("d", true, 1).unwrap());
+        assert_eq!(logged(&db, since).len(), 2_001);
+    }
+
+    /// A Mac: what comes into a kept folder later is kept, what leaves it is not, an item taken out of the keep by its
+    /// own switch stays out, and a row whose folder is not known yet is left as it is.
+    #[test]
+    fn items_follow_the_kept_folder_they_are_in() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "out", "D/out.txt", Some("d"), false);
+        put_in(&db, "off", "D/off.txt", Some("d"), false);
+        on_a_mac(|| {
+            db.set_recursive_pin("d", true, 1).unwrap();
+            db.set_recursive_pin("off", false, 1).unwrap();
+        });
+        assert!(db.settle_inherited_pins().unwrap().is_empty(), "each switch said its own");
+        // A new folder with a file in it, a file moved out, and one whose folder has no row.
+        put_in(&db, "sub", "D/sub", Some("d"), true);
+        put_in(&db, "new", "D/sub/new.txt", Some("sub"), false);
+        put_in(&db, "out", "out.txt", None, false);
+        put_in(&db, "lost", "X/lost.txt", Some("no-such-folder"), false);
+        let since = db.fp_change_tip().unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["new", "out", "sub"]);
+        assert_eq!(logged(&db, since), ["new", "out", "sub"]);
+        let kept: Vec<String> = db.kept_rows().unwrap().into_iter().map(|e| e.file_id).collect();
+        assert_eq!(kept, ["d", "sub", "new"]);
+    }
+
+    /// What an older version switched is in the pins alone: Finder hears of it once, on or off, also when nothing is kept
+    /// any more.
+    #[test]
+    fn what_an_older_version_switched_is_said_once() {
+        let (_dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "in", "D/in.txt", Some("d"), false);
+        put_in(&db, "else", "else.txt", None, false);
+        // Off a Mac the switch writes what an older version writes.
+        db.set_recursive_pin("d", true, 1).unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "in"], "kept before this version ran");
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        db.set_recursive_pin("d", false, 2).unwrap();
+        db.set_recursive_pin("else", true, 2).unwrap();
+        let since = db.fp_change_tip().unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "else", "in"]);
+        assert_eq!(logged(&db, since), ["d", "else", "in"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        db.set_recursive_pin("else", false, 3).unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["else"], "the last one, with nothing kept");
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+    }
+
+    /// A keep reads the folder before it writes: while another connection writes, it waits for that one, and it is not
+    /// refused because of what that one changed.
+    #[test]
+    fn a_keep_waits_for_another_writer() {
+        let (dir, db) = db();
+        put_in(&db, "d", "D", None, true);
+        put_in(&db, "in", "D/in.txt", Some("d"), false);
+        let other = Connection::open(dir.path().join("state.db")).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; UPDATE files SET modified_at = 2 WHERE file_id = 'in';")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(db.set_recursive_pin("d", true, 1).unwrap(), ["d", "in"]);
+        release.join().unwrap();
+        assert_eq!(db.kept_rows().unwrap().len(), 2);
     }
 
     /// Nothing kept: no rows, zero and zero.

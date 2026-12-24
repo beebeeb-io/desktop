@@ -11,7 +11,8 @@
 //! The checks are `file_ops`' own, read from the state alone (nothing under the sync root is looked at): the name rules,
 //! a read-only share, the Backups tree (`backup_protect`), and a taken name in the folder (case-insensitive). The 8.3
 //! short-name check (`name_alias::conflict_below`) guards a name on a disk folder; here there is none.
-//! Windows queues one of these too: the rename of an item whose name it allows no file for. That one does look at the
+//! Windows queues these too when nothing on disk would change: the rename of an item whose name it allows no file for,
+//! and a rename or move to where the entry still is (`has_the_name_on_disk`). That rename does look at the
 //! disk, at the new name ([`refuse_anothers_place`], [`online_only_where_nothing_is`]).
 //! The bridge itself refuses a read-only share and the Backups tree again for a rename and a move, as for Finder's.
 
@@ -19,12 +20,12 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use super::{
-    backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only, validate_name,
-    vault_tree, Mutation,
+    backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only,
+    refuse_somebody_elses, validate_name, vault_tree, Mutation,
 };
 use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::{
-    is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
+    entry_place, is_ignored_finder_name, same_place, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
 };
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{entry_identity_at, ownership, EntryIdentity, Ownership};
@@ -62,10 +63,20 @@ fn id_of(outcome: FinderWriteOutcome) -> Result<String, DriveError> {
     }
 }
 
+/// Refuse work inside a folder that has no path (its name could not be read): what is made there would be stored as an
+/// item of the top level.
+fn refuse_unplaced(folder: Option<&FileEntry>) -> Result<(), DriveError> {
+    match folder {
+        Some(folder) if folder.path.trim_matches('/').is_empty() => Err(DriveError::NotFound),
+        _ => Ok(()),
+    }
+}
+
 /// A name that is free in `parent` (case-insensitive, from the state), after every check a create has.
 fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<(String, String), DriveError> {
     let name = validate_name(name)?;
     refuse_if_shared_read_only(db, parent)?;
+    refuse_unplaced(parent)?;
     let rel = join_rel(&folder_rel(parent), &name);
     if backup_protect::protected_destination(db, &rel).is_some() {
         return Err(DriveError::ReadOnly);
@@ -81,9 +92,11 @@ fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
 }
 
 fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
-    db.child_names_lowercase(parent_id)
-        .map(|names| names.contains(&name.to_lowercase()))
-        .unwrap_or(true)
+    crate::shared_container::has_the_name(parent_id, name)
+        || db
+            .child_names_lowercase(parent_id)
+            .map(|names| names.contains(&name.to_lowercase()))
+            .unwrap_or(true)
 }
 
 fn create_target(parent: Option<&FileEntry>, name: &str, rel: String, kind: FinderWriteItemKind) -> FinderWriteTarget {
@@ -238,11 +251,12 @@ pub fn refuse_anothers_place(
 /// Whether an entry that is not known to be `entry`'s is on disk at `rel`, or, in a folder that is there, at the place
 /// of one of the items in it.
 fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &str) -> Result<bool, DriveError> {
-    if !case_place::windows_allows(rel) {
+    if !case_place::has_place_on_windows(rel) {
         // Its own name, or a folder's above it: nothing can be there.
         return Ok(false);
     }
-    let Some(place) = EngineBridge::placeholder_path_under(sync_root, rel) else {
+    let on_disk = db.disk_path_at(rel).map_err(DriveError::db)?;
+    let Some(place) = EngineBridge::placeholder_path_under(sync_root, &on_disk) else {
         return Ok(true);
     };
     let meta = match std::fs::symlink_metadata(&place) {
@@ -252,8 +266,15 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
     let identity = entry_identity_at(&place);
     let own = match &identity {
         // A folder made on this PC stays a plain folder: it may be this one's own, left at its old name.
-        EntryIdentity::NotPlaceholder => entry.is_dir() && meta.is_dir(),
-        EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, rel) == Ownership::Own,
+        // An ordinary file where the item's entry is: its newest save.
+        EntryIdentity::NotPlaceholder => {
+            (entry.is_dir() && meta.is_dir())
+                || (!entry.is_dir()
+                    && meta.is_file()
+                    && db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_some()
+                    && same_place(&db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?, &on_disk))
+        }
+        EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, &on_disk) == Ownership::Own,
         EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
     };
     if !own {
@@ -273,7 +294,7 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
 
 /// Windows, after the queued [`rename`] of an item whose name it allowed no file for: a file of it that was downloaded
 /// under an older name has nothing at its new place, so it is online only there and the placeholder pass makes its
-/// entry. What is left at the older name stays on disk as it is.
+/// entry. One whose entry is still at its old place, as its line says, has it there: the mover brings it over.
 pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) -> Result<(), DriveError> {
     let Some(entry) = db.get_file(id).map_err(DriveError::db)? else {
         return Ok(());
@@ -282,10 +303,10 @@ pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) ->
         return Ok(());
     }
     for (file_id, path) in db.local_rows_at_or_under(&entry.path).map_err(DriveError::db)? {
-        if !case_place::windows_allows(&path) {
+        if !case_place::has_place_on_windows(&path) {
             continue;
         }
-        let Some(place) = EngineBridge::placeholder_path_under(sync_root, &path) else {
+        let Some(place) = entry_place(db, sync_root, &file_id, &path) else {
             continue;
         };
         // Read before the look at the disk: a fetch recorded since is not wiped.
@@ -316,6 +337,7 @@ pub fn move_items(
     let target_rel = folder_rel(target);
     let target_id = target.map(|t| t.file_id.as_str());
     refuse_if_shared_read_only(db, target)?;
+    refuse_unplaced(target)?;
     let mut plan = Vec::new();
     let mut batch_names = std::collections::HashSet::new();
     for entry in entries {
@@ -327,7 +349,7 @@ pub fn move_items(
         if entry.is_dir() && (lower_target == lower_old || lower_target.starts_with(&format!("{lower_old}/"))) {
             return Err(DriveError::Conflict);
         }
-        refuse_if_shared_read_only(db, Some(entry))?;
+        refuse_somebody_elses(db, entry)?;
         let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
         let new_rel = join_rel(&target_rel, &name);
         let own = backup_protect::own_backups();
@@ -453,7 +475,7 @@ pub fn copy_in(
         let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        // A name the bridge ignores (`.DS_Store`, `~$x.docx`, `*.tmp`) is never queued, so never an error either.
+        // A name the bridge ignores (`.DS_Store`, `~$x.docx`) is never queued, so never an error either.
         if validate_name(&name).is_err() || is_ignored_finder_name(&name) {
             continue;
         }

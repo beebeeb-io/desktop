@@ -89,7 +89,7 @@ pub(super) struct PreparedFinderModify {
     pub(super) payload: serde_json::Value,
 }
 
-/// The answer to a new item with a name that is never sent ([`is_ignored_finder_name`]). Nothing is queued.
+/// The answer to a new item with a name that is never sent (`ignored_names.rs`). Nothing is queued.
 pub(super) fn ignored_finder_item(filename: &str) -> FinderWriteOutcome {
     FinderWriteOutcome::Ignored {
         message: format!("{filename} is not synced"),
@@ -122,6 +122,9 @@ pub struct VersionConflictEntry {
 /// ([`crate::sign_out::kept_names`]'s `with_suffix`, 255 bytes): the stem is cut at a character boundary,
 /// never the suffix, the counter or the extension. The device is cut first, to
 /// [`KEEP_BOTH_DEVICE_MAX_BYTES`], so the suffix always leaves the stem room.
+///
+/// The copy is a new file, and one with an unfinished ending (`gear.part`) is never sent: there the suffix comes after
+/// the whole name.
 pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::collections::HashSet<String>) -> String {
     let device = crate::sign_out::kept_names::prefix_within(device, KEEP_BOTH_DEVICE_MAX_BYTES);
     let mut counter = 1u32;
@@ -131,42 +134,16 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
         } else {
             format!(" ({device}, {hhmm}) {counter}")
         };
-        let candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        let mut candidate = crate::sign_out::kept_names::with_suffix(original, &suffix);
+        if is_left_out_only_when_new(&candidate) {
+            let room = crate::sign_out::kept_names::MAX_NAME_BYTES.saturating_sub(suffix.len());
+            candidate = format!("{}{suffix}", crate::sign_out::kept_names::prefix_within(original, room));
+        }
         if !taken.contains(&candidate.to_lowercase()) {
             return candidate;
         }
         counter += 1;
     }
-}
-
-/// OS bookkeeping files (Windows `desktop.ini`/`Thumbs.db`, macOS `.DS_Store`, Office `~$` locks): never
-/// uploaded, never listed in Files. Rows already on the server are only hidden, not deleted.
-pub fn is_system_file_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" || trimmed.starts_with("~$")
-}
-
-pub fn is_ignored_finder_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || is_system_file_name(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        trimmed,
-        ".DS_Store" | ".DocumentRevisions-V100" | ".Spotlight-V100" | ".TemporaryItems" | ".Trashes" | "TemporaryItems"
-    ) || trimmed.starts_with("._")
-        || trimmed.starts_with("~$")
-        // LibreOffice/OpenOffice lock file: `.~lock.<name>#`
-        || (trimmed.starts_with(".~lock.") && trimmed.ends_with('#'))
-        || trimmed.ends_with('~')
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".temp")
-        || lower.ends_with(".swp")
-        || lower.ends_with(".swo")
-        || lower.ends_with(".part")
-        || lower.ends_with(".crdownload")
 }
 
 pub fn version_conflict_feed_from_db(db: &StateDb) -> anyhow::Result<Vec<VersionConflictEntry>> {
@@ -633,7 +610,10 @@ pub(super) fn remove_scaffold_dirs(sync_root: &Path, dirs: &[String]) {
         let path = sync_root.join(rel);
         // Task 2407 (core 2404): never a different (empty) folder the name reaches, e.g. a Windows 8.3 short name.
         if matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None)) {
-            let _ = std::fs::remove_dir(path);
+            crate::watcher::note_engine_removed_folder(&path);
+            if std::fs::remove_dir(&path).is_err() {
+                crate::watcher::forget_engine_removed_folder(&path);
+            }
         }
     }
 }
@@ -732,11 +712,7 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
     let (Some(dir), Some(name)) = (original.parent(), original.file_name().and_then(|n| n.to_str())) else {
         return;
     };
-    let mut owners = vec![format!("~${name}")];
-    if let Some((cut, _)) = name.char_indices().nth(2) {
-        owners.push(format!("~${}", &name[cut..]));
-    }
-    for owner in owners {
+    for owner in office_owner_names(name) {
         let path = dir.join(owner);
         if !matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None)) {
             continue;
@@ -745,6 +721,17 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// The names the Office owner file of the document `name` can have: the whole name, or without its first letter or two,
+/// by its length.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+pub(super) fn office_owner_names(name: &str) -> Vec<String> {
+    let mut owners = vec![format!("~${name}")];
+    for (cut, _) in name.char_indices().skip(1).take(2) {
+        owners.push(format!("~${}", &name[cut..]));
+    }
+    owners
 }
 
 /// Task 1640 (review P1-1, N5): copy `path` into `dir` as `<stem> (this PC)<ext>`, then
@@ -786,13 +773,18 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
 /// The bytes of `path`, flushed, under an ignored temporary name in `dir`, and their SHA-256. Nothing is left when it
 /// fails.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
-fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
+pub(super) fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
+    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
+    let hash = write_flushed(&mut std::fs::File::open(path)?, &temp)?;
+    Ok((temp, hash))
+}
+
+/// What `source` still has to read, in the new file `temp`, flushed, and its SHA-256. Nothing is left when it fails.
+pub(super) fn write_flushed(source: &mut std::fs::File, temp: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
-    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
     let written = (|| -> std::io::Result<String> {
-        let mut source = std::fs::File::open(path)?;
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -806,13 +798,10 @@ fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf
         out.sync_all()?;
         Ok(format!("{:x}", hasher.finalize()))
     })();
-    match written {
-        Ok(hash) => Ok((temp, hash)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(e)
-        }
-    }
+    drop(out);
+    written.inspect_err(|_| {
+        let _ = std::fs::remove_file(temp);
+    })
 }
 
 /// 0.9.3: the staged copy `staged` of a file that was not sent yet, back at the file's place `path`; never over an
@@ -836,7 +825,7 @@ pub(super) fn kept_copy_dir(db: &StateDb, sync_root: &Path, path: &Path, removed
     let mut dir = path.parent().unwrap_or(sync_root).to_path_buf();
     while dir != sync_root && dir.starts_with(sync_root) {
         let trashed = relative_db_path(sync_root, &dir)
-            .and_then(|rel| db.get_file_by_path(&rel).ok().flatten())
+            .and_then(|rel| db.get_file_by_disk_path(&rel).ok().flatten())
             .is_some_and(|row| row.status == FileStatus::Trashing);
         if !removed_dirs.contains(&dir) && !trashed {
             return dir;
@@ -918,7 +907,7 @@ pub(super) fn removed_folder_paths(db: &StateDb, sync_root: &Path) -> HashSet<Pa
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 fn is_another_live_items(db: &StateDb, identity: &EntryIdentity, row: &crate::state_db::PrunedRow) -> bool {
     *identity == EntryIdentity::NotPlaceholder
-        && db.file_rows_at_path(&row.path).unwrap_or_default().iter().any(|other| {
+        && db.file_rows_at_disk(row.entry_path()).unwrap_or_default().iter().any(|other| {
             other.file_id != row.file_id
                 && other.is_dir() == row.is_dir
                 && other.status != FileStatus::Trashing
@@ -938,11 +927,12 @@ pub(super) fn remove_pruned_entries(
     let mut removed_dirs: HashSet<PathBuf> = rows
         .iter()
         .filter(|row| row.is_dir)
-        .filter_map(|row| EngineBridge::placeholder_path_under(sync_root, &row.path))
+        .filter_map(|row| EngineBridge::placeholder_path_under(sync_root, row.entry_path()))
         .collect();
     removed_dirs.extend(removed_folder_paths(db, sync_root));
     for row in rows {
-        let Some(path) = EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+        // Where the entry is, which is not the row's path while a rename made elsewhere is not done here yet.
+        let Some(path) = EngineBridge::placeholder_path_under(sync_root, row.entry_path()) else {
             continue;
         };
         let rel = rel_under(sync_root, &path);
@@ -968,7 +958,7 @@ pub(super) fn remove_pruned_entries(
         // Task 2283: the entry is removed (or copied) only when it is this row's: a placeholder whose identity names
         // another file (a local rename the row has not followed, two server items at one path) is left as it is, and
         // the row is forgotten. One that cannot be read is kept for the retry (a folder: left).
-        match crate::unknown_check::ownership(db, &identity, &row.file_id, &row.path) {
+        match crate::unknown_check::ownership(db, &identity, &row.file_id, row.entry_path()) {
             Ownership::Own => {}
             Ownership::Other => {
                 tracing::warn!(
@@ -1015,7 +1005,22 @@ pub(super) fn remove_pruned_entries(
         } else {
             RemovedKind::File
         };
-        match remove_pruned_entry(sync_root, &path, kind, agreed, state, &copy_dir) {
+        let done = remove_pruned_entry(sync_root, &path, kind, agreed, state, &copy_dir);
+        // Nothing of the item is at its line's place any more: a row that stays (the Trash) or comes back needs none.
+        if row.disk.is_some()
+            && matches!(
+                done,
+                PrunedEntry::Removed
+                    | PrunedEntry::Gone
+                    | PrunedEntry::KeptCopy {
+                        removal: OriginalRemoval::Removed,
+                        ..
+                    }
+            )
+        {
+            let _ = db.forget_moved_place(&row.file_id);
+        }
+        match done {
             PrunedEntry::Removed if !row.is_dir => remove_office_owner_files(sync_root, &path),
             PrunedEntry::Removed | PrunedEntry::Gone => {}
             PrunedEntry::KeptCopy {
@@ -1090,7 +1095,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
         let gone = EngineBridge::placeholder_path_under(sync_root, &rel)
             .is_none_or(|path| std::fs::symlink_metadata(path).is_err());
         let listed = db
-            .get_file_by_path(&rel)
+            .get_file_by_disk_path(&rel)
             .is_ok_and(|row| row.is_some_and(|row| row.status != FileStatus::Trashing));
         if gone || listed {
             let _ = db.delete_kept_copy(id);
@@ -1123,7 +1128,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
         // there) does not own these bytes: they are still the deleted file's placeholder, which would
         // keep the other file's from being created, so they go as below (a change copied first); the
         // remove is the engine's own, so nothing is trashed (self-review #4).
-        match db.get_file_by_path(&copy.original_path) {
+        match db.get_file_by_disk_path(&copy.original_path) {
             Ok(Some(row)) if row.file_id == copy.original_file_id && row.status != FileStatus::Trashing => {
                 resolve(&copy);
                 continue;
@@ -1140,6 +1145,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
             local_hash: None,
             fetched_hash: None,
             was_trashing: false,
+            disk: None,
         };
         if is_another_live_items(db, &identity, &deleted) {
             resolve(&copy);
@@ -1230,7 +1236,7 @@ pub(super) fn remove_empty_kept_folders(db: &StateDb, sync_root: &Path) {
             let _ = db.forget_removed_folder(&rel);
             continue;
         };
-        match db.get_file_by_path(&rel) {
+        match db.get_file_by_disk_path(&rel) {
             // Listed again (restored on the web, or another folder moved there): it is not removed.
             Ok(Some(row)) if row.status != FileStatus::Trashing => {
                 let _ = db.forget_removed_folder(&rel);
@@ -1264,6 +1270,64 @@ pub(super) fn remove_empty_kept_folders(db: &StateDb, sync_root: &Path) {
             Err(_) => {}
         }
     }
+}
+
+/// `rows` were deleted for good. One that was in the Trash left nothing in the sync folder, or a record of what could
+/// not be removed: a file of it that is whole at its place was put back there, and may be the last copy. It becomes an
+/// ordinary file, which the scan sends as a new one. Returned: the rows whose entries are to be removed. One that
+/// cannot be made ordinary now (it is open) stays as it is.
+#[cfg(target_os = "windows")]
+pub(super) fn leave_what_was_put_back(
+    db: &StateDb,
+    sync_root: &Path,
+    mut rows: Vec<crate::state_db::PrunedRow>,
+) -> Vec<crate::state_db::PrunedRow> {
+    let (mut kept, mut failed) = (0_usize, 0_usize);
+    rows.retain(|row| {
+        let Some(path) = put_back_at(db, sync_root, row) else {
+            return true;
+        };
+        match crate::windows_cf::registration_teardown::revert(&path) {
+            Ok(_) => kept += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(file_id = %row.file_id, kind = ?error.kind(), "a file put back from the Trash could not be made a new one; it stays");
+            }
+        }
+        false
+    });
+    if kept + failed > 0 {
+        tracing::info!(kept, failed, "files put back from the Trash stay on this PC as new files");
+    }
+    rows
+}
+
+/// Nothing is removed from the folder on the other systems.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn leave_what_was_put_back(
+    _db: &StateDb,
+    _sync_root: &Path,
+    rows: Vec<crate::state_db::PrunedRow>,
+) -> Vec<crate::state_db::PrunedRow> {
+    rows
+}
+
+/// Where the file of `row`, which was in the Trash, is whole in the sync folder again. Not one this PC could not remove
+/// then, and none in the Backups tree.
+#[cfg(target_os = "windows")]
+pub(super) fn put_back_at(db: &StateDb, sync_root: &Path, row: &crate::state_db::PrunedRow) -> Option<PathBuf> {
+    if row.is_dir || !row.was_trashing {
+        return None;
+    }
+    let path = EngineBridge::placeholder_path_under(sync_root, row.entry_path())?;
+    let identity = crate::unknown_check::entry_identity_at(&path);
+    let put_back = matches!(identity, EntryIdentity::Names(_))
+        && crate::unknown_check::ownership(db, &identity, &row.file_id, row.entry_path()) == Ownership::Own
+        && crate::windows_cf::placeholders::fully_on_disk(&path)
+        && matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None))
+        && matches!(db.is_kept_original(&rel_under(sync_root, &path)), Ok(false))
+        && crate::backup_protect::protected_destination(db, row.entry_path()).is_none();
+    put_back.then_some(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -1395,18 +1459,5 @@ mod windows_cf {
         assert_eq!(r.names(), ["same.txt"], "no copy is made");
         r.trash("aaaa0000-0000-4000-8000-00000000a283");
         assert!(r.names().is_empty(), "the row's own entry is removed");
-    }
-}
-
-#[cfg(test)]
-mod ignore_rule_tests {
-    use super::is_ignored_finder_name;
-
-    #[test]
-    fn libreoffice_lock_files_are_ignored() {
-        assert!(is_ignored_finder_name(".~lock.report.odt#"));
-        assert!(is_ignored_finder_name(".~lock.a b.docx#"));
-        assert!(!is_ignored_finder_name("report.odt"));
-        assert!(!is_ignored_finder_name(".~lock.notes"));
     }
 }

@@ -594,6 +594,9 @@ pub struct LiveEngine<C: CredentialStores> {
     status: Mutex<EngineStatusView>,
     /// One start at a time, and the name of the folder it asked for ([`sync::StartWorker`]).
     starts: sync::StartWorker,
+    /// M11: the folder a lost sync folder's unsent files are in, and the one where files that can't be read stayed, once the
+    /// card about them opened.
+    kept_folders: Mutex<Vec<std::path::PathBuf>>,
     /// Whether this PC still has its first run to do. Not due until the app's start reads it
     /// ([`LiveEngine::wire_first_run`]): a handle nobody wired never shows one.
     first_run: Arc<setup::FirstRun>,
@@ -617,11 +620,44 @@ impl<C: CredentialStores> LiveEngine<C> {
             identity: opened.identity,
             messages: Mutex::new(messages),
             status: Mutex::new(EngineStatusView::default()),
-            starts: sync::StartWorker::default(),
+            starts: {
+                let engine = opened.engine.clone();
+                sync::StartWorker::telling(move || engine.wake_host())
+            },
+            kept_folders: Mutex::default(),
             first_run: Arc::default(),
             launcher: launcher::Launcher::default(),
             sign_in_watch: Mutex::default(),
         }
+    }
+
+    /// [`EngineActions::keep_aside_and_switch`] on the start worker, by either answer of the engine.
+    fn keep_aside(
+        &self,
+        keep: fn(
+            &Engine<C>,
+            std::path::PathBuf,
+        ) -> Result<beebeeb_engine::account_binding::DiscardDone, beebeeb_engine::account_binding::DiscardRefused>,
+    ) -> Result<(), actions::ActionError> {
+        let folder = setup::refused_folder(&*self.engine, &self.first_run);
+        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
+        self.starts
+            .ask(move || match keep(&engine, folder.clone()) {
+                Ok(done) => {
+                    tracing::info!(kept = done.kept, "keep aside: done");
+                    // S14: in a first run this was the start that worked.
+                    if done.start == Ok(beebeeb_engine::app::SyncStart::Started) {
+                        finder_setup::after_a_start();
+                        setup::note_started_in(&*engine, &first_run, folder);
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(?why, "keep aside: nothing was moved");
+                    sync::start_sync_now(&engine, &name, &first_run);
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
     /// win-35: a sign-in (the sign-in form was shown in this run), with the sync folder gone: the first run's folder step asks
@@ -655,7 +691,6 @@ impl<C: CredentialStores> LiveEngine<C> {
     pub fn wire_first_run(&self) {
         self.first_run.read(&*self.engine);
     }
-
 
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
     /// first run: `shell::run` calls it on its own, once, for the instance that is the app.
@@ -760,14 +795,15 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     /// (the account's own app lock) starts nothing here: its unlock does.
     fn switch_to(&self, id: &str) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.switch_account(id).map_err(|why| self.refused_switch(why))?;
+        let switched = leaving_finder(|| self.engine.switch_account(id));
+        switched.map_err(|why| self.refused_switch(why))?;
         let _ = self.start_sync();
         Ok(())
     }
 
     fn add_another(&self) -> Result<(), String> {
         refuse_over_unsaved_window()?;
-        self.engine.add_another_account().map_err(|why| self.refused_switch(why))
+        leaving_finder(|| self.engine.add_another_account()).map_err(|why| self.refused_switch(why))
     }
 
     fn sign_out(&self, id: &str) -> Result<(), String> {
@@ -784,6 +820,19 @@ impl<C: CredentialStores + 'static> LiveEngine<C> {
         }
         why.words().to_string()
     }
+}
+
+/// macOS: a switch and an add leave this account, so its Finder location goes first, as at a sign-out (macOS keeps what
+/// it never handed over). `leave` then moves the session, and the session as it is after it says what follows: the
+/// location comes back for the account that is signed in now, also when nothing was moved. Elsewhere only `leave` runs.
+fn leaving_finder<T>(leave: impl FnOnce() -> T) -> T {
+    if cfg!(target_os = "macos") && finder_setup::sign_out().is_err() {
+        // Never the reason: it can name a place. The next account's start asks for the removal again.
+        tracing::warn!("account switch: the Finder removal was not confirmed");
+    }
+    let left = leave();
+    finder_setup::session_changed();
+    left
 }
 
 /// A switch and an add leave this session, and the engine only counts the office editors: the window's own answer
@@ -895,13 +944,32 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         }
         let (engine, folder, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
         self.starts
-            .ask(move || sync::start_sync_now(&engine, &folder, &first_run))
+            .ask(move || {
+                sync::start_sync_now(&engine, &folder, &first_run);
+                if engine.view().start == beebeeb_engine::sync_view::Start::Running {
+                    finder_setup::after_a_start();
+                }
+            })
             .map(|_| ())
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
     fn sync_refusal(&self) -> Option<crate::frames::global::sync_off::SyncOff> {
-        sync::sync_refusal(&self.engine.view(), self.starts.folder_name())
+        // Said once the worker is done, which wakes the window: until then the view can already hold the refusal while
+        // the word about what could not be kept is still to come, and a card is shown once per attempt.
+        if self.starts.busy() {
+            return None;
+        }
+        // What the engine kept while it ran is told on the same card.
+        use beebeeb_engine::app::LostFolderWord::{NotKept, Unreadable};
+        if !matches!(self.engine.lost_folder_word(), Some(NotKept | Unreadable(_)))
+            && beebeeb_engine::engine_bridge::take_unsent_was_kept()
+        {
+            self.engine.recall_lost_folder_word();
+        }
+        let refusal = sync::sync_refusal(&self.engine.view(), self.starts.folder_name());
+        let off = sync::with_lost_folder_word(refusal, self.engine.lost_folder_word());
+        sync::with_finders_folder(off, finder_setup::untold_folder())
     }
 
     /// dc-111: what "Discard and switch" would lose, in the folder the refused start asked for (the settings' folder,
@@ -945,15 +1013,40 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     /// start follows, on the start worker (the engine copies files). A refused move changed nothing in the sync
     /// folder; a plain start then follows, so the refusal modal opens again with the truth.
     fn keep_aside_and_switch(&self) -> Result<(), actions::ActionError> {
-        use setup::SetupEngine as _;
-        let folder = self.engine.settings_folder().ok().flatten().unwrap_or_else(|| self.engine.suggested_folder());
-        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
-        self.starts
-            .ask(move || match engine.keep_aside_and_switch(folder) {
-                Ok(done) => tracing::info!(kept = done.kept, "keep aside: done"),
-                Err(why) => {
-                    tracing::warn!(?why, "keep aside: nothing was moved");
-                    sync::start_sync_now(&engine, &name, &first_run);
+        self.keep_aside(Engine::keep_aside_and_switch)
+    }
+
+    /// The same, without the files the card named as unreadable (macOS).
+    fn keep_the_rest_and_switch(&self) -> Result<(), actions::ActionError> {
+        self.keep_aside(Engine::keep_the_rest_and_switch)
+    }
+
+    /// M11: the card about a lost folder's changes, or about files macOS kept, opened: it is told, its folders kept for the
+    /// button.
+    fn lost_folder_told(&self) {
+        if let Some(beebeeb_engine::app::LostFolderWord::Kept(kept)) = self.engine.lost_folder_word() {
+            *self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner) =
+                kept.folder.into_iter().chain(kept.in_place_folder).collect();
+            self.engine.forget_lost_folder_word();
+        } else if let Some(folder) = finder_setup::untold_folder() {
+            *self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner) = vec![folder.into()];
+            finder_setup::folder_told();
+        }
+    }
+
+    /// M11: on a thread of its own (Explorer's start can wait).
+    fn show_kept_folder(&self) -> Result<(), actions::ActionError> {
+        let folders = self.kept_folders.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if folders.is_empty() {
+            return Err(actions::ActionError::NotAvailable("no kept folder"));
+        }
+        std::thread::Builder::new()
+            .name("kept-folder".into())
+            .spawn(move || {
+                for folder in &folders {
+                    if open_path(folder, &|| true).is_err() {
+                        tracing::warn!("the folder of the kept files was not opened");
+                    }
                 }
             })
             .map(|_| ())
@@ -1314,7 +1407,7 @@ impl<C: CredentialStores> EngineFilesSource<C> {
 fn local_items(items: &[DriveItem]) -> Vec<(String, bool)> {
     items
         .iter()
-        .map(|item| (item.id.clone(), item.pc_status.as_deref() == Some("available_offline")))
+        .map(|item| (item.id.clone(), item.is_kept()))
         .collect()
 }
 
@@ -1341,6 +1434,9 @@ fn path_the_system_opens(db: &StateDb, sync_root: &Path, id: &str) -> Result<std
 /// double-click on a file that is not on this PC yet. The copy is the answer's path. Blocks (it runs on the launch
 /// worker, before the launch lock is taken); the press's toast already says it is downloading.
 ///
+/// Nothing reads the copy back, so what is saved in it never reaches Beebeeb: it is read-only, which makes the app ask
+/// for another place at Save, and every open has a folder of its own, so an earlier copy is never replaced.
+///
 /// Dm-91: never on a Mac. A Mac opens Finder's copy ([`mac_copy_to_open`]); decrypted bytes are never written to the
 /// Mac's disk, so this function does not exist there.
 #[cfg(not(target_os = "macos"))]
@@ -1352,12 +1448,21 @@ fn fetch_for_open<C: CredentialStores>(
 ) -> Result<PathBuf, ActionError> {
     use std::sync::atomic::AtomicBool;
     let name = wanted.file_name().ok_or(ActionError::Failed)?;
-    let dest = std::env::temp_dir().join(OPEN_COPIES).join(id).join(name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let dest = std::env::temp_dir().join(OPEN_COPIES).join(id).join(format!("{now:x}")).join(name);
     std::fs::create_dir_all(dest.parent().ok_or(ActionError::Failed)?).map_err(|_| ActionError::Failed)?;
     save_copy::save_copy(engine, turn, id, &dest, &|_, _| {}, &AtomicBool::new(false)).map_err(|why| match why {
         save_copy::SaveRefused::NotSignedIn => ActionError::Unavailable,
         _ => ActionError::Failed,
     })?;
+    // Best effort: a copy that stays writable still opens.
+    if let Ok(meta) = std::fs::metadata(&dest) {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(true);
+        let _ = std::fs::set_permissions(&dest, permissions);
+    }
     Ok(dest)
 }
 
@@ -1683,10 +1788,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         files_facts::changed_label(item, chrono::Utc::now())
     }
 
-    fn can_add(&self, _folder: Option<&str>) -> bool {
-        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits). The
-        // operation itself goes through `local()`, which asks the engine again.
-        self.engine.view().start == Start::Running
+    fn can_add(&self, folder: Option<&str>) -> bool {
+        // Writable while an engine runs on the folder (asked on every frame: the view, which never waits) and it is
+        // not shared to be looked at only. The operation itself goes through `local()`, which asks the engine again.
+        self.engine.view().start == Start::Running && !self.places.read_only(folder)
+    }
+
+    fn read_only(&self, folder: Option<&str>) -> bool {
+        self.places.read_only(folder)
     }
 
     fn sort_of(&self, folder: Option<&str>) -> Option<crate::frames::files::Sort> {
@@ -1706,6 +1815,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     /// Undo of a move to Trash, under the session of that move.
     fn restore(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {
         self.trash.restore(items)
+    }
+
+    fn can_restore(&self, id: &str) -> bool {
+        self.trash.can_restore(id)
     }
 
     fn duplicate(&mut self, items: &[DriveItem], _taken: &[&str]) -> Result<(), ActionError> {
@@ -1904,6 +2017,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.pins.refresh();
     }
 
+    fn ask_pins_again(&mut self) -> bool {
+        self.pins.ask_again()
+    }
+
     fn item_of(&self, id: &str) -> Option<DriveItem> {
         // Not `local`: no sync root is needed to read one row, and a listing reads without one too.
         let state = self.engine.local_state_for_changes().ok()?;
@@ -2069,6 +2186,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.uploads.cancel(id)
     }
 
+    fn retries_upload(&self, id: &str) -> bool {
+        self.uploads.retries(id)
+    }
+
     fn cancels_upload(&self, id: &str) -> bool {
         self.uploads.cancels(id)
     }
@@ -2167,10 +2288,13 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         #[cfg(not(target_os = "macos"))]
         {
             // Renamed on disk, where the item is, unless Windows allows no file with its name: then nothing is on
-            // disk, and the rename of its row is queued as on a Mac.
+            // disk, and the rename of its row is queued as on a Mac. So is one to the name its entry still has.
             let on_disk = self.local(|db, sync_root| {
                 let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
-                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::windows_allows(&entry.path) {
+                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::has_place_on_windows(&entry.path) {
+                    return Ok(false);
+                }
+                if file_ops::has_the_name_on_disk(db, &entry, name).map_err(map_drive_err)? {
                     return Ok(false);
                 }
                 file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
@@ -2190,17 +2314,32 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
             self.engine.queued_move(&ids, folder).map_err(map_drive_err)
         });
+        // On disk; an item whose entry is still in that folder there has nothing to move, so its row's move is queued.
         #[cfg(not(target_os = "macos"))]
-        return self.local(|db, sync_root| {
+        let queued: Vec<String> = self.local(|db, sync_root| {
             let entries: Vec<_> = items
                 .iter()
                 .map(|i| file_ops::resolve(db, &i.id))
                 .collect::<Result<_, _>>()
                 .map_err(map_drive_err)?;
             let target = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
-            file_ops::move_items(db, sync_root, &entries, target.as_ref()).map_err(map_drive_err)?;
+            let (mut on_disk, mut queued) = (Vec::new(), Vec::new());
+            for entry in entries {
+                if file_ops::is_in_the_folder_on_disk(db, &entry, target.as_ref()).map_err(map_drive_err)? {
+                    queued.push(entry.file_id);
+                } else {
+                    on_disk.push(entry);
+                }
+            }
+            file_ops::move_items(db, sync_root, &on_disk, target.as_ref()).map_err(map_drive_err)?;
+            Ok(queued)
+        })?;
+        #[cfg(not(target_os = "macos"))]
+        if queued.is_empty() {
             Ok(())
-        });
+        } else {
+            self.engine.queued_move(&queued, folder).map_err(map_drive_err)
+        }
     }
 
     fn free_up_space(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {

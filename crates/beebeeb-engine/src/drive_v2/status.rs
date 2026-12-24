@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::dto::DriveItem;
-use crate::state_db::{FileEntry, HeldEdits, UnsentChange};
+use crate::engine_bridge::{FileNotSent, NotSentHere};
+use crate::state_db::RefusedDelete;
+use crate::state_db::{FileEntry, HeldEdits, PlaceWait, UnsentChange, WAITING_PLACES_REST, WaitingPlace};
 use crate::transfer_progress::{ActiveTransferDto, Direction};
 
 /// The engine snapshot fields the tray flyout, the banners, Backups and the getting-ready strip draw.
@@ -192,6 +194,25 @@ fn leaf(path: &str) -> (String, String) {
     }
 }
 
+const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
+
+/// A new item in a folder somebody else shared ([`UnsentChange::new_in_share`]): nothing sends it, so nothing says so.
+const NEW_IN_SHARE: &str = concat!(
+    "This version can’t add files to a folder somebody else shared. The file is only on ",
+    device_word!(),
+    "."
+);
+
+/// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
+pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
+
+/// A change this account may not make, refused by the server or here: its bytes stay.
+const NO_PERMISSION: &str = concat!(
+    "Not sent: this account can no longer change this item in Beebeeb. Your change stays on ",
+    device_word!(),
+    ". Nothing was lost."
+);
+
 /// Why a change did not sync, in plain words (DW-0428: "never a raw error code"). `None` when it has not stopped.
 pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if let Some(block) = change.blocked {
@@ -207,8 +228,17 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
-        "storage_full" | "quota" => "Not enough space in your Beebeeb.",
+        "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
+        "account_refused" => {
+            "Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost."
+        }
+        "permission" if change.shared && matches!(change.kind, "delete" | "move") => SOMEBODY_ELSES,
+        // Also a new folder, a rename, a move or a delete: never "this file".
+        "permission" => NO_PERMISSION,
+        "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
+        "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
         _ => return None,
@@ -257,6 +287,9 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
         Some("payload_missing") => {
             concat!(device_word_cap!(), " no longer has the bytes of this change, so it can’t be sent. The file on Beebeeb is as it was.")
         }
+        Some("payload_damaged") => {
+            concat!("Not sent: the copy of this change on ", device_word!(), " is damaged. The file on Beebeeb is as it was.")
+        }
         Some("base_unknown") => {
             concat!("Not sent: Beebeeb doesn’t know which version this change started from. Your copy stays on ", device_word!(), ". Nothing was lost.")
         }
@@ -264,13 +297,23 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
     }
 }
 
-/// A change counts as a problem when it stopped, is blocked or parked, or was uploaded but not marked as synced.
+/// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
+/// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
+/// shared, also one that waits for its folder: nothing sends that folder.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
+        || change.new_in_share
         || matches!(
             change.group.as_str(),
-            "gave_up" | "folder_in_trash" | "not_marked_synced"
+            "gave_up"
+                | "folder_in_trash"
+                | "waiting_for_key"
+                | "not_marked_synced"
+                | "quota"
+                | "account_refused"
+                | "permission"
+                | "locked"
         )
 }
 
@@ -299,7 +342,7 @@ pub fn transfer_rows(board: &[ActiveTransferDto], queue: &[UnsentChange]) -> Vec
             total: (t.total > 0).then_some(t.total),
             reason: t
                 .failed
-                .then_some("It didn’t finish. Nothing was lost; Beebeeb will try again."),
+                .then_some(WILL_TRY_AGAIN),
             retryable: false,
         })
         .collect();
@@ -365,6 +408,11 @@ pub struct SyncProblem {
     /// Task 2530: the file's version a Keep choice is made against (the read's); absent without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
+    /// 0.9.4: what the item is still called on this PC, while its new name waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub still_called: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_folder: bool,
 }
 
 /// Task 2530: a queue row's ways out: a parked change's from the engine's read; any other change's Try again where the
@@ -397,21 +445,32 @@ pub fn sync_problems(queue: &[UnsentChange]) -> Vec<SyncProblem> {
                 at: (c.queued_at > 0).then(|| super::model::iso(c.queued_at)),
                 version: c.version.filter(|_| !exits.is_empty()),
                 exits,
+                still_called: None,
+                is_folder: false,
             }
         })
         .collect()
 }
 
-/// Task 2524: why a held edit is not sent. A reason this build does not know says only that it is held back.
-fn held_reason(reason: &str) -> &'static str {
+/// Task 2524: why a held edit is not sent, and what to do. A reason this build does not know says only that it is held
+/// back. `keep_both`: the row offers it.
+fn held_reason(reason: &str, keep_both: bool) -> &'static str {
     match reason {
-        "base_unknown" => {
+        "base_unknown" if keep_both => {
             concat!(
-                "Not sent: Beebeeb doesn’t know which version this change started from. Your copy stays on ",
+                "Not sent: Beebeeb doesn’t know which version this change started from. Keep both sends it as a new file next to the original. Your copy stays on ",
                 device_word!(),
                 ". Nothing was lost."
             )
         }
+        "base_unknown" => {
+            concat!(
+                "Not sent: Beebeeb doesn’t know which version this change started from. Save it under a new name to send it. Your copy stays on ",
+                device_word!(),
+                ". Nothing was lost."
+            )
+        }
+        "read_only_share" => NO_PERMISSION,
         _ => concat!("Not sent: ", device_word!(), " is holding this change back."),
     }
 }
@@ -421,26 +480,28 @@ const UNCHECKED_WORDS: &str = concat!("Not sent until they are checked: ", devic
 
 /// Task 2524: what the engine holds and does not send, as problems so it never looks synced: one per held edit whose
 /// base is unknown (id `held:<file id>`), and ONE summary row for the `content_unknown` files (id
-/// `held:content_unknown`: the count and the first names). None can be tried again (`retryable` is false).
+/// `held:content_unknown`: the count and the first names). None can be tried again (`retryable` is false). 0.9.4: one
+/// whose base is unknown offers Keep both where the engine can do it (`engine_bridge/held_exits.rs`).
 pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
     let at = |t: i64| (t > 0).then(|| super::model::iso(t));
     let mut out: Vec<SyncProblem> = held
         .each
         .iter()
-        .map(|(file_id, path, reason, detected_at)| {
+        .map(|(file_id, path, reason, detected_at, version)| {
             let (name, folder) = leaf(path);
             SyncProblem {
                 id: format!("held:{file_id}"),
                 file_id: Some(file_id.clone()),
                 name,
                 folder,
-                reason: held_reason(reason),
+                reason: held_reason(reason, version.is_some()),
                 retryable: false,
                 backup: false,
                 at: at(*detected_at),
-                // Task 2530 (step 0): no engine path sends a held edit as a new file yet, so the row has words only.
-                exits: Vec::new(),
-                version: None,
+                exits: version.iter().map(|_| Exit::KeepBoth).collect(),
+                version: *version,
+                still_called: None,
+                is_folder: false,
             }
         })
         .collect();
@@ -468,8 +529,202 @@ pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
             at: at(held.unchecked_first.first().map_or(0, |f| f.2)),
             exits: Vec::new(),
             version: None,
+            still_called: None,
+            is_folder: false,
         });
     }
+    out
+}
+
+/// 0.9.4: why a file no row of the account can hold is not sent, and what to do.
+fn not_sent_here_words(why: NotSentHere) -> &'static str {
+    match why {
+        NotSentHere::NoFolder => concat!(
+            "Not sent: the folder this file is in can’t be synced. Move the file to another folder to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+        NotSentHere::LeftBehind => concat!(
+            "Not sent: this is a changed second copy of a file that has its place somewhere else in Beebeeb. Upload it as a new file to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+        NotSentHere::NoItem => concat!(
+            "Not sent: this file is no longer in your account. Upload it as a new file to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+        NotSentHere::ReadOnlyShare => NO_PERMISSION,
+    }
+}
+
+/// 0.9.4: the files on this PC that are not sent and have no row to be held on (`engine_bridge::files_not_sent`), as
+/// problems (id `held:here:<number>`).
+pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
+    files
+        .iter()
+        .map(|file| {
+            let (name, folder) = leaf(&file.rel);
+            SyncProblem {
+                id: format!("held:here:{}", file.seq),
+                file_id: None,
+                name,
+                folder,
+                reason: not_sent_here_words(file.why),
+                retryable: false,
+                backup: false,
+                at: (file.since > 0).then(|| super::model::iso(file.since)),
+                // A new file in a folder that cannot be synced would not be sent either: the person moves it.
+                exits: match file.why {
+                    NotSentHere::NoFolder | NotSentHere::ReadOnlyShare => Vec::new(),
+                    NotSentHere::LeftBehind | NotSentHere::NoItem => vec![Exit::UploadAsNew],
+                },
+                version: None,
+                still_called: None,
+                is_folder: false,
+            }
+        })
+        .collect()
+}
+
+/// 0.9.4: the deletes that were not done (`StateDb::refused_deletes`), as problems (id `undeleted:<file id>`). The item
+/// is here again, so nothing is left to send; the person takes the line off the list.
+pub fn refused_delete_problems(deletes: &[RefusedDelete]) -> Vec<SyncProblem> {
+    deletes
+        .iter()
+        .map(|delete| {
+            let (name, folder) = leaf(&delete.path);
+            SyncProblem {
+                id: format!("{REFUSED_DELETE}{}", delete.file_id),
+                file_id: Some(delete.file_id.clone()),
+                name,
+                folder,
+                reason: match (delete.end.share_root, delete.end.refused) {
+                    (true, true) => SOMEBODY_ELSES,
+                    // As `reason_for` has it, but for the change that stays: this one does not.
+                    (false, true) => {
+                        "Not sent: this account can no longer change this item in Beebeeb. Nothing was lost."
+                    }
+                    (_, false) => "Stopped after 5 tries.",
+                },
+                retryable: false,
+                backup: false,
+                at: (delete.end.at > 0).then(|| super::model::iso(delete.end.at)),
+                exits: vec![Exit::RemoveFromList],
+                version: None,
+                still_called: None,
+                is_folder: delete.is_dir,
+            }
+        })
+        .collect()
+}
+
+/// What the id of a [`refused_delete_problems`] row starts with.
+pub const REFUSED_DELETE: &str = "undeleted:";
+
+/// How many waiting entries get a row of their own; the others share one.
+const WAITING_ROWS: usize = 5;
+
+/// How many names the shared row carries.
+const WAITING_NAMES: usize = 5;
+
+/// How many waiting entries [`waiting_place_problems`] wants to be handed.
+pub const WAITING_READ: u32 = (WAITING_ROWS + WAITING_NAMES) as u32;
+
+/// 0.9.4: why an item renamed or moved in the account is not renamed or moved here yet, and what to do.
+fn waiting_place_words(place: &WaitingPlace) -> &'static str {
+    let renamed = place.old_name.is_some();
+    match (place.wait, renamed, place.is_dir) {
+        (PlaceWait::NameTaken, true, _) => concat!(
+            "Renamed on another device. Something else in its folder on ",
+            device_word!(),
+            " has that name, so it still has its old name here. Rename one of the two. Nothing was lost."
+        ),
+        (PlaceWait::NameTaken, false, _) => concat!(
+            "Moved on another device. Something else in its new folder on ",
+            device_word!(),
+            " has the same name, so it is still in its old folder here. Rename one of the two. Nothing was lost."
+        ),
+        (PlaceWait::NameRefused, true, _) => {
+            "Renamed in Beebeeb. Windows doesn’t allow the new name, so it still has its old name here. Rename it in Beebeeb. Nothing was lost."
+        }
+        (PlaceWait::NameRefused, false, _) => {
+            "Moved in Beebeeb. Windows doesn’t allow its name or its new folder’s name, so it is still in its old folder here. Rename it in Beebeeb. Nothing was lost."
+        }
+        (_, true, false) => {
+            "Renamed on another device. It is open in another program here, so it still has its old name. Close it there. Nothing was lost."
+        }
+        (_, false, false) => {
+            "Moved on another device. It is open in another program here, so it is still in its old folder. Close it there. Nothing was lost."
+        }
+        (_, true, true) => {
+            "Renamed on another device. Something in it is open in another program here, so it still has its old name. Close it there. Nothing was lost."
+        }
+        (_, false, true) => {
+            "Moved on another device. Something in it is open in another program here, so it is still in its old folder. Close it there. Nothing was lost."
+        }
+    }
+}
+
+/// 0.9.4: the items whose entry on this PC waits to be renamed or moved, as problems: a row each for the first ones
+/// (id `place:<file id>`), one shared row for the rest (`place:more`). `first`: `StateDb::waiting_places`, at most
+/// [`WAITING_READ`]; `counts`: how many there are in all, per reason. A refused name is not tried again: only another
+/// name helps, and that is tried by itself.
+pub fn waiting_place_problems(first: &[WaitingPlace], counts: &[(PlaceWait, u64)]) -> Vec<SyncProblem> {
+    let row = |id: &str, retryable: bool, since: i64| SyncProblem {
+        id: format!("place:{id}"),
+        file_id: None,
+        name: String::new(),
+        folder: String::new(),
+        reason: "",
+        retryable,
+        backup: false,
+        at: (since > 0).then(|| super::model::iso(since)),
+        exits: if retryable { vec![Exit::TryAgain] } else { Vec::new() },
+        version: None,
+        still_called: None,
+        is_folder: false,
+    };
+    let (own, rest) = first.split_at(first.len().min(WAITING_ROWS));
+    let mut out: Vec<SyncProblem> = own
+        .iter()
+        .map(|place| {
+            let (name, folder) = leaf(&place.path);
+            SyncProblem {
+                file_id: Some(place.file_id.clone()),
+                name,
+                folder,
+                reason: waiting_place_words(place),
+                still_called: place.old_name.clone(),
+                is_folder: place.is_dir,
+                ..row(&place.file_id, place.wait != PlaceWait::NameRefused, place.since)
+            }
+        })
+        .collect();
+    let Some(oldest) = rest.iter().map(|place| place.since).min() else {
+        return out;
+    };
+    let shown = |refused: bool| own.iter().filter(|place| (place.wait == PlaceWait::NameRefused) == refused).count();
+    let left = |refused: bool| {
+        let all: u64 = counts.iter().filter(|(wait, _)| (*wait == PlaceWait::NameRefused) == refused).map(|c| c.1).sum();
+        all.saturating_sub(shown(refused) as u64)
+    };
+    let (tries, refused) = (left(false), left(true));
+    // The two reads are two moments: never fewer than the names in hand.
+    let total = (tries + refused).max(rest.len() as u64);
+    let names: Vec<String> = rest.iter().map(|place| leaf(&place.path).0).collect();
+    let more = total - names.len() as u64;
+    let and_more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    let items = if total == 1 { "1 more item".to_string() } else { format!("{total} more items") };
+    out.push(SyncProblem {
+        name: format!("{items} not renamed or moved here yet ({}{and_more})", names.join(", ")),
+        reason: concat!(
+            "Renamed or moved in Beebeeb. On ",
+            device_word!(),
+            " they still have their old name or folder. Nothing was lost."
+        ),
+        ..row(WAITING_PLACES_REST, tries > 0, oldest)
+    });
     out
 }
 

@@ -210,6 +210,9 @@ impl Toast {
     /// The sentence of a failure: what did not happen and, where there is one, the way to fix it.
     /// Never a code (DW-0109).
     pub fn failure(action: Action, why: ActionError) -> String {
+        if why == ActionError::SomebodyElses {
+            return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
+        }
         let fix = match why {
             ActionError::Offline => " Check your connection.",
             ActionError::InFlight => " The last change is still on its way.",
@@ -222,6 +225,7 @@ impl Toast {
                  file in the web app first."
             }
             ActionError::NotSent => " It has changes that are not uploaded yet.",
+            ActionError::OwnersTrash => " It's in the owner's Trash, and only the owner can restore it.",
             ActionError::PinLimit => " Unpin a folder first.",
             ActionError::HoldsKept => concat!(" Something in it is kept on ", beebeeb_engine::device_word!(), "."),
             ActionError::NotToRecycleBin => " This file can't go to the Recycle Bin, so it was left as it is.",
@@ -720,6 +724,23 @@ impl State {
         self.show_folder(id);
     }
 
+    /// [`State::open_folder`] of a folder that is not reached through the one shown (from Shared, This PC, the sidebar's
+    /// pins, a link): until its own read says its path, it stands under Files as `name`.
+    pub(crate) fn open_folder_elsewhere(&mut self, id: String, name: Option<String>) {
+        use crate::source::Crumb;
+        self.open_folder(Some(id));
+        if self.folder_reads.opening.is_some_and(|open| !open.cached) {
+            if let Some(name) = name {
+                self.listing.folder.name = name;
+            }
+            let root = Crumb {
+                id: None,
+                name: "Files".into(),
+            };
+            self.listing.path = vec![root, self.listing.folder.clone()];
+        }
+    }
+
     /// Shows the folder with this id: read on the worker when the running app wired one, at once otherwise. With a
     /// worker the route changes on the press (title, path, selection): the folder's last rows from this session's
     /// cache show at once and the read merges into them; without them the list is skeleton rows until the answer
@@ -817,7 +838,10 @@ impl State {
             return self.take_reread(listing, error);
         }
         let reveal = self.actions.reveal.take();
-        (self.listing, self.list_error) = (listing, error);
+        (self.listing, self.list_error) = match error {
+            Some(error) => (self.unread_listing(listing, error), Some(error)),
+            None => (listing, None),
+        };
         self.entered();
         self.remember_listing();
         self.actions.reveal = reveal;
@@ -989,7 +1013,7 @@ impl State {
         if items.is_empty() {
             return false;
         }
-        if self.protects(&items) {
+        if self.keeps_unchanged(&items) {
             self.failed(Action::Duplicate, ActionError::Protected, tx);
             return true;
         }

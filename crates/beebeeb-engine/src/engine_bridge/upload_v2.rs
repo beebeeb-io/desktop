@@ -13,6 +13,7 @@
 //! Tests: `engine_bridge/tests/format_v2.rs`.
 
 use super::*;
+use crate::api_client::SealedFor;
 use crate::content_record::ContentRecord;
 use beebeeb_core::chunk_stream::{ChunkEncryptor, ExpectedChunkFormat};
 use beebeeb_core::kdf::FileKey;
@@ -140,6 +141,15 @@ fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String
         .unwrap_or_else(|_| sent.to_string())
 }
 
+/// The stored completion name `sent` of an edit that did not rename its file, on the name `served` the server has for the
+/// file now. `None`: that is the same name, or it does not open under the key, and `sent` goes as it is stored.
+fn stored_name_onto_served(name_key: &FileKey, sent: &str, served: &str) -> Option<String> {
+    use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
+    let ours = decrypt_file_metadata_with_key(name_key, sent).ok()?;
+    let theirs = decrypt_file_metadata_with_key(name_key, served).ok()?;
+    (ours.name != theirs.name).then(|| commitment_carried_onto(name_key, sent, served))
+}
+
 /// A FRESH `complete` answer names the row as that transaction left it. The name this upload sent:
 /// the server published it. Any other: the server ignored the completion name, and the row's
 /// content is this upload's as of that answer, so its commitment is written onto the name the
@@ -256,7 +266,158 @@ pub(crate) enum RestoreSent {
     Yes,
 }
 
+/// A change that is not sent now: the key of its item is not on this device yet. It stays queued with its bytes, is
+/// listed as not sent, and is asked again on the queue's backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ItemKeyNotHere;
+
+impl std::fmt::Display for ItemKeyNotHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::state_db::WAITS_FOR_ITEM_KEY)
+    }
+}
+
+impl std::error::Error for ItemKeyNotHere {}
+
+/// Whether `error` says that a change cannot be sealed for its item's owner yet: the item's key is not here, or the
+/// server took it for one that is sealed with another key (an item this PC does not know as somebody else's yet). Nothing
+/// was changed and the person's rights are what they were, so it waits: never paused, parked, put back or given up.
+pub(super) fn waits_for_its_items_key(error: &anyhow::Error) -> bool {
+    engine_cause::<ItemKeyNotHere>(error).is_some()
+        || engine_cause::<crate::api_client::SharedWriteUnsupported>(error).is_some()
+}
+
+pub(super) fn item_key_not_here() -> EngineError {
+    anyhow::Error::new(ItemKeyNotHere).into()
+}
+
+/// What a change of an item from a share is sealed with: the item's key from the share, and the record and sealed name
+/// of its current version. The name opens under the key. Its owner has that key, so a call that sends what this sealed
+/// says so ([`sealed_for`]).
+pub(super) struct SharedMaterial {
+    pub(super) key: FileKey,
+    pub(super) record: ContentRecord,
+    pub(super) name: String,
+    /// The folder the server has the item in. `None`: it says none.
+    pub(super) parent_id: Option<String>,
+}
+
+/// What the calls of a change declare: a write into somebody else's item only for one sealed with the key of its share.
+pub(super) fn sealed_for(shared: Option<&SharedMaterial>) -> SealedFor {
+    if shared.is_some() { SealedFor::ItsOwner } else { SealedFor::ThisAccount }
+}
+
+impl SharedMaterial {
+    /// The item's new `name`, on its current record and in the type its sealed name carries. A name that only stands
+    /// in for one this device could not read yet is not a new name: the item keeps the one it has.
+    pub(super) fn seal_new_name(&self, name: &str) -> Result<String, EngineError> {
+        if [ItemKind::File, ItemKind::Folder]
+            .iter()
+            .any(|kind| name == shared_placeholder_name(kind) || name == shared_claimed_name(kind))
+        {
+            return Ok(self.name.clone());
+        }
+        let current = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, &self.name)?;
+        let mime = current
+            .mime_type
+            .map(|current| beebeeb_core::media::guess_mime_type(name).map_or(current, str::to_string));
+        Ok(self.record.seal_name(&self.key, name, mime.as_deref())?)
+    }
+
+    /// Whether the item is called `name` now.
+    pub(super) fn is_called(&self, name: &str) -> bool {
+        decrypt_shared_name_with_key(&self.key, &self.name).is_some_and(|current| current == name)
+    }
+
+    /// Whether `sealed` opens under the item's key.
+    pub(super) fn opens(&self, sealed: &str) -> bool {
+        beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, sealed).is_ok()
+    }
+}
+
 impl EngineBridge {
+    /// What a change of `id` is sealed with when the item is from a share (`None`: an own item). Asked before anything
+    /// is sent; without the item's key it is [`ItemKeyNotHere`].
+    pub(super) async fn shared_material_of(
+        &self,
+        op: &PendingOperation,
+        id: &str,
+    ) -> Result<Option<SharedMaterial>, EngineError> {
+        if is_shared_item(&self.db, id)? {
+            return self.shared_row_material(&self.api, id).await.map(Some);
+        }
+        // Queued for an item of a share whose row is not here (any more): not an own item.
+        if super::parent_trashed::is_shared(op) {
+            return Err(item_key_not_here());
+        }
+        Ok(None)
+    }
+
+    /// The key of `id` from its share, as a read takes it, with the record and name the server holds now. The served
+    /// name must open under that key. An item the share has no key for waits, also this account's own upload into the
+    /// shared folder: for the server it is the folder owner's, who cannot open it as long as its key is not in the share.
+    /// An item with a key record is this account's own, whatever its row says now: it takes no other key than its own.
+    /// A blocked record that holds no key is only the trace of a move that was refused, and decides nothing.
+    async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
+        let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
+        let key = match self.shared_item_key_in_pass(id, &contract).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Err(item_key_not_here()),
+            Err(error) => {
+                let error = land_error_to_anyhow(error);
+                // A request that failed is the queue's to judge, as any other.
+                if error_http_status(&error).is_some() || has_transport_cause(&error) {
+                    return Err(error.into());
+                }
+                tracing::debug!(file_id = %id, "the item's key is not here yet");
+                return Err(item_key_not_here());
+            }
+        };
+        // Read last: what is sent is sealed on the record the server holds just before it.
+        let row = api.get_file(id).await?;
+        let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
+        let holds_a_key = |record: crate::owner_keys::OwnedKeyRecord| {
+            record.blocked_fingerprint.is_none() || record.owner_wrap.is_some() || record.pending_owner_wrap.is_some()
+        };
+        if self.db.get_owned_key_record(id)?.is_some_and(holds_a_key)
+            && !owned_key_and_record(&self.db, self.api.master_key(), id)
+                .is_ok_and(|(own, _)| own.as_bytes() == key.as_bytes())
+        {
+            return Err(item_key_not_here());
+        }
+        let opened =
+            beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).map_err(|_| item_key_not_here())?;
+        let record = ContentRecord::of(&opened);
+        if let Some(version) = record.version {
+            self.db.observe_file_version(id, version.counter, None)?;
+        }
+        let (key, record, name) = newest_material(&self.db, id, key, record, Some(served.to_string()))?;
+        Ok(SharedMaterial {
+            key,
+            record,
+            name: name.unwrap_or_else(|| served.to_string()),
+            parent_id: row["parent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string),
+        })
+    }
+
+    /// The key and current record an upload of `id` seals with: the share's for an item from a share, the new item's
+    /// own for a create, else the own item's.
+    pub(super) fn upload_material(
+        &self,
+        shared: Option<&SharedMaterial>,
+        is_create: bool,
+        id: &str,
+    ) -> Result<(FileKey, ContentRecord), EngineError> {
+        match shared {
+            Some(item) => {
+                let key = FileKey::from_bytes(*item.key.as_bytes());
+                newest_material(&self.db, id, key, item.record, None).map(|(key, record, _)| (key, record))
+            }
+            None if is_create => new_item_material(&self.db, self.api.master_key(), id),
+            None => owned_key_and_record(&self.db, self.api.master_key(), id),
+        }
+    }
+
     /// `POST .../versions/{version}/restore` for `file_id`, with the fresh metadata a protected file
     /// needs ([`restore_metadata`]). The server publishes that name in the transaction that makes the
     /// restored version current, and nothing is sent after it, as in core's client: each restore
@@ -310,18 +471,47 @@ impl EngineBridge {
         Ok(response)
     }
 
+    /// The name a session whose every chunk the server holds is completed with: the one stored before its first chunk. An
+    /// edit that did not rename its file takes the name the server has now: a session of an older version stored the
+    /// name of queue time, which may be from before a rename made elsewhere.
+    pub(super) async fn stored_completion_name(
+        &self,
+        op: &PendingOperation,
+        metadata: &serde_json::Value,
+        session: &UploadResume,
+        name_key: &FileKey,
+        shared: Option<&SharedMaterial>,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(sent) = self.db.upload_completion_name(&op.op_id)? else {
+            return Ok(None);
+        };
+        if session.is_create || metadata["name_changed"].as_bool() != Some(false) {
+            return Ok(Some(sent));
+        }
+        let served = match shared {
+            Some(item) => Some(item.name.clone()),
+            None => self.row_material(&self.api, &session.server_file_id, true).await?.2,
+        };
+        let Some(name) = served.and_then(|served| stored_name_onto_served(name_key, &sent, &served)) else {
+            return Ok(Some(sent));
+        };
+        // Stored before it is sent, as the first one was: what follows `complete` compares with it.
+        self.db.set_upload_completion_name(&op.op_id, &name)?;
+        Ok(Some(name))
+    }
+
     /// After `complete` answered: make sure the server holds this upload's commitment in the file's
     /// name, then remember it ([`after_fresh_complete`], [`after_repeated_complete`]). A server
     /// that publishes the completion name answers with it, and nothing is sent. A fresh answer that
     /// names another name is a server that ignored it (`BB_VERSION_METADATA` off): the commitment
     /// goes onto that name as a metadata update. A repeat (`already_completed`, which names
     /// nothing) is decided from the row as it is NOW: another upload or a restore may have followed,
-    /// and this upload's name is never written over a newer one.
+    /// and this upload's name is never written over a newer one. `whose`: for whom `name_key` seals, as the upload declared it.
     pub(super) async fn publish_completion_name(
         &self,
         api: &ApiClient,
         file_id: &str,
-        name_key: &FileKey,
+        (name_key, whose): (&FileKey, SealedFor),
         sent: &str,
         session_object_version_id: &str,
         answer: &serde_json::Value,
@@ -339,7 +529,7 @@ impl EngineBridge {
         match step {
             PublishStep::Held(name) => self.remember_published_name(file_id, name_key, &name),
             PublishStep::Write(name) => {
-                api.update_metadata(file_id, Some(&name), crate::api_client::ParentChange::Unchanged)
+                api.update_metadata_for(file_id, Some(&name), crate::api_client::ParentChange::Unchanged, whose)
                     .await?;
                 self.remember_published_name(file_id, name_key, &name)
             }
@@ -358,14 +548,19 @@ impl EngineBridge {
     ///
     /// With `local_when_unreadable`, a read the server refuses with 403, 404 or 410 (the row is gone,
     /// or is not this account's to read) and a served name that does not open under this device's key (a request
-    /// row's, a blocked row's) give the local record.
+    /// row's, a blocked row's) give the local record. Without a key record here such a name makes one, when it opens
+    /// under another key of this account's; else the item's key is not known ([`ItemKeyNotHere`]).
     pub(super) async fn row_material(
         &self,
         api: &ApiClient,
         id: &str,
         local_when_unreadable: bool,
     ) -> Result<(FileKey, ContentRecord, Option<String>), EngineError> {
-        let (key, local, local_name) = owned_material(&self.db, self.api.master_key(), id)?;
+        if is_shared_item(&self.db, id)? {
+            let item = self.shared_row_material(api, id).await?;
+            return Ok((item.key, item.record, Some(item.name)));
+        }
+        let (mut key, mut local, mut local_name) = owned_material(&self.db, self.api.master_key(), id)?;
         let row = match api.get_file(id).await {
             Ok(row) => row,
             // The row is gone, or is not this account's to read: the local record. Any other failure
@@ -376,6 +571,22 @@ impl EngineBridge {
             }
             Err(error) => return Err(error.into()),
         };
+        if local_when_unreadable
+            && let Some(served) = row["name_encrypted"].as_str().filter(|served| served.starts_with('{'))
+            && beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_err()
+            && self.db.get_owned_key_record(id)?.is_none()
+        {
+            // The row says which of the item's keys its name is under, and the key record made from it is what everything
+            // else about the item reads from now on.
+            if !crate::owner_keys::own_name_opens(self.api.master_key(), id, &row) {
+                return Err(item_key_not_here());
+            }
+            self.prepare_owned_rows(std::slice::from_ref(&row)).await?;
+            (key, local, local_name) = owned_material(&self.db, self.api.master_key(), id)?;
+            if beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).is_err() {
+                return Err(item_key_not_here());
+            }
+        }
         // A folder has no content and so no record to carry.
         if row["is_folder"].as_bool() == Some(true) {
             return Ok((key, local, local_name));
@@ -420,7 +631,23 @@ impl EngineBridge {
     /// A name sealed when its op was queued, as it is SENT ([`queued_name_for_sending`]), on the
     /// item's record as the server holds it now ([`Self::row_material`]).
     pub(super) async fn queued_name_on_the_served_record(&self, id: &str, queued: &str) -> Result<String, EngineError> {
+        // A request row has its own key for a new name and no content of this account's (`owned_metadata_for_rename`).
+        if let Some(record) = self.db.get_owned_key_record(id)?
+            && record.request_row
+            && record.blocked_fingerprint.is_none()
+        {
+            let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key());
+            let (key, pin) = crate::owner_keys::rename_material(&master, id, &record)?;
+            return Ok(reseal_queued_name(&key, ContentRecord::pin_only(pin), queued));
+        }
         let (key, current, _) = self.row_material(&self.api, id, true).await?;
+        // Queued before the item had a key record here, under the key its id gives: sealed again under the item's own.
+        if beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, queued).is_err()
+            && let Ok((derived, ..)) = own_derived_material(self.api.master_key(), id)
+            && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&derived, queued)
+        {
+            return Ok(current.seal_name(&key, &opened.name, opened.mime_type.as_deref())?);
+        }
         Ok(reseal_queued_name(&key, current, queued))
     }
 

@@ -401,13 +401,15 @@ pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
     Offline { on: bool, done: bool },
     /// The edit is stored as the file's next version `version` (the file `id` under `name`: a Keep both is a new
-    /// file next to the first), when `at`.
+    /// file next to the first), when `at`. `only_here`: that new file is in a folder somebody else shared, so this version
+    /// does not send it, and it has no version.
     Saved {
         id: String,
         name: String,
         body: Body,
         version: u32,
         at: String,
+        only_here: bool,
     },
     /// The edit is stored on this PC and sent as soon as Beebeeb can be reached; the version it becomes is not known
     /// yet. `version`: the one it was saved from, which the text on screen is based on (its label).
@@ -415,6 +417,9 @@ pub enum Settled {
     /// Stored on this PC and uploading now (mac-259): the same as `Queued`, but Beebeeb can be reached; the status
     /// says "uploading", not the offline words.
     Uploading { body: Body, version: u32 },
+    /// Stored on this PC alone: the file is a new one in a folder somebody else shared, which this version does not send.
+    /// Otherwise as `Queued`.
+    OnlyHere { body: Body, version: u32 },
     /// Keep theirs: the edit is dropped and the file as Beebeeb has it is shown.
     Opened { body: Body, version: u32 },
     /// The file is at a version past the one the edit began from (saved on another device, or by an earlier opening
@@ -448,6 +453,7 @@ impl fmt::Debug for Settled {
             Settled::Saved { body, version, .. } => write!(f, "Saved(version {version}, {body:?})"),
             Settled::Queued { body, version } => write!(f, "Queued(version {version}, {body:?})"),
             Settled::Uploading { body, version } => write!(f, "Uploading(version {version}, {body:?})"),
+            Settled::OnlyHere { body, version } => write!(f, "OnlyHere(version {version}, {body:?})"),
             Settled::Opened { body, version } => write!(f, "Opened(version {version}, {body:?})"),
             Settled::Conflict(theirs) => write!(f, "Conflict(version {})", theirs.version),
             Settled::Newer(_) => f.write_str("Newer"),
@@ -655,6 +661,8 @@ pub struct KeptText {
 pub struct UnsentSave {
     /// The upload goes on now (as far as this PC knows Beebeeb can be reached); otherwise it waits for the connection.
     pub uploading: bool,
+    /// Nothing sends it: the file is a new one in a folder somebody else shared.
+    pub only_here: bool,
 }
 
 /// The editor's door to the open file's source (`frames/office/edit`): the `source` field is private to `viewers`.
@@ -782,6 +790,11 @@ pub trait ViewerSource {
     fn knows_offline(&self) -> bool {
         true
     }
+    /// Whether the account may delete the open file. `false`: no Move to Trash is drawn (what somebody shared itself is
+    /// its owner's to delete).
+    fn can_trash(&self) -> bool {
+        true
+    }
     /// What a change handed over by `set_offline` (when [`ViewerSource::answers_later`]), `save` or `resolve`
     /// became. `None`: nothing new.
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {
@@ -875,6 +888,11 @@ pub trait ViewerSource {
     fn draft_saved(&mut self, _sent: &str, _base: u32) {}
     /// The text editor closed with nothing left to keep (saved, or dropped by the person): the draft goes for good.
     fn draft_end(&mut self) {}
+    /// The engine counts the open Office document as unsaved and refuses a sign-out for it. `as_saved`: its editor
+    /// holds the saved content; once every edit is answered it counts no more.
+    fn counts_unsaved(&mut self, _file_id: &str, _as_saved: bool) -> bool {
+        false
+    }
     /// What is unsaved in the open editor is sealed on this PC as it is now (asked while the app is locked).
     fn draft_safe(&self, _file_id: &str) -> bool {
         false

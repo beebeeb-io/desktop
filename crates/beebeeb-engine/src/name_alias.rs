@@ -7,6 +7,9 @@
 //! The answer is core's `path_safety::short_name_alias` (core v0.2.7). It reads the existing entry's own long name from
 //! the file system, never the shape of the requested name: real files have `~` in their names. Other hosts never
 //! resolve a name to a differently named entry; there core answers without touching the disk.
+//!
+//! Task 2413, path checks: on Windows the same question is answered for a link (a junction or a symlink made inside the
+//! sync folder): what it reaches is another place, so it is a conflict too.
 
 use std::collections::HashSet;
 use std::io;
@@ -20,7 +23,7 @@ pub struct NameConflict;
 impl std::fmt::Display for NameConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "name conflict: the name reaches a different existing entry (an 8.3 short name or another alias); \
+            "name conflict: the name reaches a different existing entry (an 8.3 short name, a link or another alias); \
              it was not touched",
         )
     }
@@ -29,7 +32,7 @@ impl std::fmt::Display for NameConflict {
 impl std::error::Error for NameConflict {}
 
 /// Whether creating, truncating, replacing, renaming, copying or deleting `path` would touch a DIFFERENT existing entry
-/// that a component of `path` below `base` reaches through another of its names.
+/// that a component of `path` below `base` reaches through another of its names, or through a link (Windows).
 ///
 /// `base` is trusted (the sync root, or a folder already checked); every component of `path` below it is looked up,
 /// and the first that does not exist ends the walk (a create makes exactly that name).
@@ -44,6 +47,10 @@ pub fn conflict_below(base: &Path, path: &Path) -> io::Result<Option<NameConflic
     #[cfg(any(test, feature = "test-support"))]
     if let Some(answer) = stub::answer(base, rel) {
         return answer;
+    }
+    #[cfg(target_os = "windows")]
+    if crate::stored_path::link_below(base, path)? {
+        return Ok(Some(NameConflict));
     }
     beebeeb_core::path_safety::short_name_alias(base, rel)
         .map(|found| found.map(|_| NameConflict))
@@ -79,7 +86,8 @@ pub fn refuse_conflict_under_roots(dest: &Path, roots: &[&Path]) -> io::Result<(
 }
 
 /// Where a Windows reclaim (free up space, a selective-sync exclusion) may dehydrate a row's file: its place below
-/// `sync_root`, built from the row's '/'-joined path. `None` for an empty path, and for a path whose name reaches a
+/// `sync_root`, built from the row's '/'-joined path. `None` for a path with no place there
+/// ([`crate::stored_path::path_under`]), and for a path whose name reaches a
 /// different file or folder (a Windows 8.3 short name; `canonicalize` would follow it to that file's long name) or
 /// that cannot be checked: the file stays local.
 #[cfg_attr(
@@ -87,11 +95,7 @@ pub fn refuse_conflict_under_roots(dest: &Path, roots: &[&Path]) -> io::Result<(
     allow(dead_code)
 )]
 pub fn reclaim_place(sync_root: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel.trim_matches('/');
-    if rel.is_empty() {
-        return None;
-    }
-    let place = sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let place = crate::stored_path::path_under(sync_root, rel)?;
     matches!(conflict_below(sync_root, &place), Ok(None)).then_some(place)
 }
 
@@ -108,7 +112,7 @@ pub fn reclaim_place_of(
     file_id: &str,
     rel: &str,
 ) -> Option<PathBuf> {
-    let place = reclaim_place(places.sync_root(), rel)?;
+    let place = reclaim_place(places.sync_root(), &places.rel_on_disk(file_id, rel)?)?;
     places.is_own_place(file_id).then_some(place)
 }
 

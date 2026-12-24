@@ -31,9 +31,33 @@ pub enum Changes {
     Unknown,
 }
 
+/// 0.9.4: what happened to a folder, by its file id. The paths of [`Changes`] cannot say it: a folder that is gone names
+/// only the folder it was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderChange {
+    /// Deleted, or moved into the Recycle Bin.
+    Gone,
+    /// Renamed or moved: in the sync folder, or out of it.
+    Moved,
+}
+
+/// 0.9.4: the folders of the whole volume that went or moved since the last [`ChangeFeed::take_folders`], in the order
+/// it happened.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FolderChanges {
+    pub changes: Vec<(u64, FolderChange)>,
+    /// Some are missing (a journal gap, or more than are kept): nothing known before says where a folder is now.
+    pub lost: bool,
+}
+
 /// A source of [`Changes`].
 pub trait ChangeFeed: Send {
     fn take(&mut self) -> Changes;
+
+    /// 0.9.4: the folder changes read by the takes so far. A feed that cannot say names none.
+    fn take_folders(&mut self) -> FolderChanges {
+        FolderChanges::default()
+    }
 }
 
 /// No feed: every pass walks the whole tree.
@@ -140,6 +164,20 @@ impl ChangeFeed for Gathered {
         self.named = false;
         std::mem::replace(&mut self.held, Changes::Nothing)
     }
+
+    fn take_folders(&mut self) -> FolderChanges {
+        self.feed.take_folders()
+    }
+}
+
+/// 0.9.4: whether `path` is in the Recycle Bin of its volume.
+pub(super) fn in_recycle_bin(path: &Path) -> bool {
+    path.components()
+        .find_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.eq_ignore_ascii_case("$Recycle.Bin")),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -164,6 +202,8 @@ mod usn {
     const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
     const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
     const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+    /// 0.9.4: folder changes kept until they are taken; above this they are lost.
+    const MAX_FOLDER_CHANGES: usize = 100_000;
     /// Reads per take before the feed gives up and asks for a full walk (64 KB each).
     const MAX_READS_PER_TAKE: usize = 256;
     const BUF: usize = 64 * 1024;
@@ -203,6 +243,12 @@ mod usn {
         canonical_root: PathBuf,
         /// Parent folder id to its path under the sync root (`None`: elsewhere or unreadable).
         parents: HashMap<u64, Option<PathBuf>>,
+        /// 0.9.4: see [`ChangeFeed::take_folders`].
+        folders: FolderChanges,
+        /// The last rename noted, `(folder, parent)`: the journal repeats it when the folder's handle is closed.
+        last_rename: Option<(u64, u64)>,
+        /// The folders not taken yet that were renamed to a place that cannot be opened, with their index in `folders`.
+        unplaced: HashMap<u64, usize>,
     }
 
     impl UsnFeed {
@@ -265,6 +311,9 @@ mod usn {
                     sync_root: sync_root.to_path_buf(),
                     canonical_root: canonical_root.clone(),
                     parents: HashMap::new(),
+                    folders: FolderChanges::default(),
+                    last_rename: None,
+                    unplaced: HashMap::new(),
                 };
                 let mut buf = vec![0u8; BUF];
                 if feed.read(&mut buf).is_some() {
@@ -318,6 +367,67 @@ mod usn {
                 self.next_usn = data.next_usn;
             }
             self.parents.clear();
+            self.lose_folders();
+        }
+
+        fn lose_folders(&mut self) {
+            self.folders = FolderChanges {
+                changes: Vec::new(),
+                lost: true,
+            };
+            self.last_rename = None;
+            self.unplaced.clear();
+        }
+
+        /// 0.9.4: keep what a record says of the folder `folder`: gone, or somewhere else than it was. Where a rename
+        /// took it is read from its new parent, and when that cannot be opened from the folder itself. When neither
+        /// can, it moved: it is not where it was, and a later delete is none at that place. Unless that delete comes
+        /// at once: NTFS puts a deleted folder that a program still has open in such a place of its own first.
+        fn note_folder(&mut self, folder: u64, parent: u64, reason: u32) {
+            if self.folders.lost {
+                return;
+            }
+            let change = if reason & USN_REASON_FILE_DELETE != 0 {
+                self.last_rename = None;
+                if let Some(at) = self.unplaced.remove(&folder)
+                    && let Some(renamed) = self.folders.changes.get_mut(at).filter(|renamed| renamed.0 == folder)
+                {
+                    renamed.1 = FolderChange::Gone;
+                    return;
+                }
+                FolderChange::Gone
+            } else if reason & USN_REASON_RENAME_NEW_NAME != 0 {
+                if self.last_rename == Some((folder, parent)) {
+                    return;
+                }
+                self.last_rename = Some((folder, parent));
+                self.unplaced.remove(&folder);
+                if self.parent_path(parent).is_some() {
+                    FolderChange::Moved
+                } else {
+                    let own = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+                    let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
+                        .or_else(|| resolve(&self.root_dir, folder, own));
+                    match to {
+                        Some(to) if in_recycle_bin(&to) => FolderChange::Gone,
+                        Some(_) => FolderChange::Moved,
+                        None => {
+                            self.unplaced.insert(folder, self.folders.changes.len());
+                            FolderChange::Moved
+                        }
+                    }
+                }
+            } else {
+                return;
+            };
+            if self.folders.changes.last() == Some(&(folder, change)) {
+                return;
+            }
+            if self.folders.changes.len() >= MAX_FOLDER_CHANGES {
+                self.lose_folders();
+                return;
+            }
+            self.folders.changes.push((folder, change));
         }
 
         /// The path under the sync root of the folder with file id `parent`, cached.
@@ -407,6 +517,7 @@ mod usn {
                         {
                             // A renamed or removed folder leaves stale paths for what is cached under it.
                             forget_parents = true;
+                            self.note_folder(file, parent, reason);
                         }
                         if name_len == 0 {
                             // RC2-1: the read without administrator rights names no file. The file's own
@@ -450,6 +561,11 @@ mod usn {
             // More records than one take reads: walk everything and start from the present end.
             self.resync();
             Changes::Unknown
+        }
+
+        fn take_folders(&mut self) -> FolderChanges {
+            self.unplaced.clear();
+            std::mem::take(&mut self.folders)
         }
     }
 

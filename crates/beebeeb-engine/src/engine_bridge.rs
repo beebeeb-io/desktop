@@ -71,6 +71,9 @@ pub struct EngineBridge {
     /// entire in-progress due-operations batch, or a fresh watcher/File-
     /// Provider write landing mid-teardown, through unchecked.
     stopping: Arc<AtomicBool>,
+    /// `stopping` is the engine's: what this bridge starts beside a call may outlive the call, and ends with the engine.
+    /// A bridge made for one call holds copies of the token and the key that go when the call ends.
+    is_the_engines: bool,
     /// Files whose landed Finder write still waits for its new thumbnails (spec §5.6). The
     /// landing takes the op off the queue before they are uploaded, and until they are, the
     /// server holds the previous version's (one per file): [`Self::finder_thumbnail`] refuses.
@@ -81,14 +84,29 @@ pub struct EngineBridge {
     /// The owner's request keys, loaded once per account pass instead of once
     /// per download (P2-2).
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
+    /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
+    keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     failed_snapshots: std::sync::atomic::AtomicU32,
+    /// Task 2413: rows the last snapshot, or an op since, left out because their folder has no place here (its name
+    /// cannot be read). Empty after a start: the first op on such a row then asks for one snapshot, which fills it.
+    not_placed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Task 2244: edits newly held since the scan last logged its count ([`Self::take_newly_held`]), by
     /// reason: content unknown, then base unknown. A hold made between passes (a file's close) is counted
     /// in the next pass's line.
     newly_held: [std::sync::atomic::AtomicUsize; 2],
+    /// 0.9.4: entries a walk found renamed on this PC ([`Self::noted_renamed_here`]): where each is, and its item.
+    renamed_here: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>,
+    /// 0.9.4: items an event left without an entry at their own place, each with where the event took it
+    /// ([`Self::note_without_entry`]).
+    without_entry: std::sync::Mutex<HashMap<String, Option<String>>>,
+    /// 0.9.4: items the person deleted or moved out of the sync folder at a place the account does not have them any
+    /// more, each with that place on disk: undone, the entry is back there, and that is no move (`watcher::renames`).
+    pub(crate) gone_from_old_place: std::sync::Mutex<HashMap<String, String>>,
+    /// 0.9.4: where a walk of this run found a second entry of an item, beside its own ([`Self::left_behind_takes_over`]).
+    left_behind: std::sync::Mutex<HashMap<String, PathBuf>>,
     /// Spec D11 (task 1888, review P2): the account's resume and pass requests, shared with the runner. A one-shot
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
@@ -102,6 +120,12 @@ pub struct EngineBridge {
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
+    /// 0.9.4: the account refuses uploads: the others wait a moment ([`retry_rule`]).
+    refusal_brake: retry_rule::RefusalBrake,
+    /// 0.9.4: whether deletes are still arriving from the sync folder; the trashes queued meanwhile wait for the end.
+    pub(crate) trash_hold: crate::watcher::TrashHold,
+    /// 0.9.4: which item each folder made on this PC is, until it is a placeholder.
+    pub(crate) plain_folders: crate::watcher::PlainFolders,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
@@ -112,31 +136,65 @@ mod lifecycle;
 mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
+use upload_v2::SharedMaterial;
+// A new file or folder in a folder somebody else shared with this account.
+mod shared_create;
+pub(crate) use shared_create::new_item_waits_on_disk_at;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
-mod backup_upload;
+pub(crate) mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
+mod finder_move;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
-pub(crate) use finder_edit::is_sealed_office;
+pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
+use finder_move::SaveMovePutBack;
 mod hydrate;
+// 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
+mod entry_found;
+pub(crate) use entry_found::{
+    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, is_left_on_the_container, item_by_place, item_id_of,
+    moved_here_to, names_another, place_as_line, rows_where_they_are, same_place,
+};
+pub use entry_found::{entry_place, is_items_own, try_entry_place};
+mod not_sent_here;
+pub use not_sent_here::{FileNotSent, NotSentHere, files_not_sent};
+mod held_exits;
+pub use held_exits::HeldSettled;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+// 0.9.4: a delete in the app that can still be taken back.
+#[cfg(target_os = "windows")]
+mod trash_waits;
+#[cfg(target_os = "windows")]
+pub(crate) use trash_waits::{take_back_waiting_trash, trashes_wait};
+mod over_placeholder; // W4: a plain file put over an online-only one.
+mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 #[cfg(target_os = "windows")]
 pub(crate) use trashed_place::restore_in_place;
 #[cfg(target_os = "windows")]
 use trashed_place::{put_back_unsent, remove_older_leftovers};
+// 0.9.4: files that were never sent, before a delete for good takes them.
+mod unsent_before_delete;
+pub use unsent_before_delete::take_unsent_was_kept;
 mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+// 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
+mod release_refused;
+mod refused_deletes;
+pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
+mod retry_rule;
 mod shared_roots;
+pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
+use shared_roots::own_key_of_shared_name;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
 #[cfg(all(target_os = "windows", test))]
@@ -145,14 +203,24 @@ pub(crate) use kept_refetch::fetch_kept_placeholder;
 pub(crate) use kept_refetch::queue_kept_step;
 #[cfg(target_os = "windows")]
 pub(crate) use kept_refetch::spawn_kept_batch;
+#[cfg(target_os = "macos")]
+pub(crate) use kept_refetch::{press_waits, spawn_finder_step};
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };
+// A refused edit in the sync folder: kept both, before the pass below.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
 // Task 2523: another device's version reaches the copy on this PC.
 mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};
 // LD-0105 W2: a Windows range session's preparation and its "whole" record.
 mod range_fetch;
+// A file that is only partly on this PC (Windows): the version of its bytes, and a change made in it.
+mod partly_edited;
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use partly_edited::hold;
+pub use partly_edited::{BeforeFill, BytesOnDisk, FillRefused, ServedVersion, bytes_on_disk, gaps};
 pub use backup_tree::{BackupChild, BackupFolderState, BackupSnapshot, tighter_clock};
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use range_fetch::{PrepEnd, RangePrep};
@@ -248,12 +316,14 @@ mod tests {
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
     mod conflicts;
+    mod finder_move;
     mod finder_queue;
     mod heal_2446;
     mod hydration;
     mod metadata;
     mod shared;
     mod trash_ops;
+    mod unfinished_names;
     mod uploads;
     mod uploads_2;
     mod uploads_3;
@@ -328,6 +398,7 @@ mod tests {
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
     mod trashed_entries;
+    mod unsent_before_delete;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.
@@ -375,7 +446,7 @@ mod tests {
     use uploads_3::{ResumableUploadMock, ResumeMockMode, count_requests, init_item_id, resumable_create_op};
     #[cfg(target_os = "macos")] // the one test that restores over a landed save
     use uploads_5::list_seeded_version_as_protected;
-    use uploads_5::{fp_save, protect_seeded_row, queue_save, seed_uploaded_db_row, seed_uploaded_row};
+    use uploads_5::{fp_save, protect_seeded_row, purge_as_revoked, queue_save, seed_uploaded_db_row, seed_uploaded_row};
     #[cfg(unix)]
     use uploads_7::{land_one_save, remote_update};
     use uploads_8::{assert_kept_uploading, failing_passes};
@@ -576,9 +647,11 @@ use landing::*;
 pub use landing::{finder_staging_candidates, keep_both_name};
 mod staging_bases;
 pub use landing::{
-    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, is_ignored_finder_name, is_system_file_name,
-    version_conflict_feed_from_db,
+    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
+mod ignored_names;
+use ignored_names::{is_left_out_only_when_new, wait_for_an_unfinished_file};
+pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 
 pub mod syncflow;

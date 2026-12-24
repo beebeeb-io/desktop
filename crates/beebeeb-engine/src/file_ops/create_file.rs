@@ -5,7 +5,7 @@
 //! The 0.8 desktop's rules, unchanged: the name is checked as every other name is ([`super::validate_name`]), a
 //! read-only share and the Backups tree refuse, and a taken name is refused, never overwritten:
 //! - against the folder's names, on disk and in the mirror, in any case ([`super::name_taken`]);
-//! - against what else the name reaches on Windows, an 8.3 short name (task 2407, [`name_alias::conflict_below`]);
+//! - against what else the name reaches on Windows, an 8.3 short name (task 2407, [`crate::name_alias::conflict_below`]);
 //! - and the file is given its name without replacing anything, so an entry that appeared since those checks is a
 //!   taken name too.
 //!
@@ -18,10 +18,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{folder_rel, full_path, join_rel, name_taken, refuse_if_shared_read_only, validate_name};
+use super::{child_path, folder_rel, full_path, join_rel, name_taken, refuse_if_shared_read_only, validate_name};
 use crate::backup_protect;
 use crate::drive_v2::DriveError;
-use crate::name_alias;
 use crate::state_db::{FileEntry, StateDb};
 
 /// The most bytes a new file is made with: the 0.8 desktop's limit for what its viewers and editors hand over.
@@ -48,7 +47,8 @@ pub fn create_file(
 /// second New file of the same name is refused as taken by the file on disk. `false`: not queued here (the scan
 /// still finds it, as before).
 pub fn list_new_file(bridge: &crate::engine_bridge::EngineBridge, sync_root: &Path, rel: &str) -> bool {
-    match full_path(sync_root, rel) {
+    let on_disk = bridge.db().disk_path_at(rel).map_err(DriveError::db);
+    match on_disk.and_then(|rel| full_path(sync_root, &rel)) {
         Ok(path) => crate::watcher::dispatch_local_create(bridge, sync_root, &path, "new_file"),
         Err(_) => false,
     }
@@ -81,21 +81,16 @@ fn create_file_with(
     if backup_protect::protected_destination(db, &rel).is_some() {
         return Err(DriveError::ReadOnly);
     }
+    crate::drive_v2::case_place::refuse_shared_place(db, sync_root, parent)?;
     if name_taken(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name) {
         return Err(DriveError::NameTaken);
     }
-    crate::drive_v2::case_place::refuse_shared_place(db, sync_root, parent)?;
-    let path = full_path(sync_root, &rel)?;
-    match name_alias::conflict_below(sync_root, &path) {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(DriveError::NameTaken),
-        Err(_) => return Err(DriveError::Failed("name check")),
-    }
+    let path = child_path(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name)?;
     write_new(&path, bytes, write)?;
     Ok(rel)
 }
 
-/// A name the watcher and the scan ignore (`.part`, [`crate::engine_bridge::is_ignored_finder_name`]), beside `path`
+/// A name the watcher and the scan ignore (this exact form, [`crate::engine_bridge::is_ignored_finder_name`]), beside `path`
 /// (the same folder, so the move to the final name stays on one volume). Never a name a person made.
 fn partial_path(path: &Path, attempt: u32) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -85,22 +85,41 @@ pub fn is_enabled(run_value: Option<&str>, startup_approved: Option<&[u8]>) -> b
     run_value.is_some() && approved
 }
 
-/// Whether a Run value starts the program at `exe`, in either shape: ours (quoted) or the
-/// 0.8.x plugin's (bare, also when the path has spaces). Windows paths compare without case.
-pub fn points_at(run_value: &str, exe: &str) -> bool {
+/// The program a Run value starts, in either shape: ours (quoted) or the 0.8.x plugin's (bare, also when the path has
+/// spaces).
+fn program_of(run_value: &str) -> &str {
     let value = run_value.trim();
-    let program = match value.strip_prefix('"') {
+    match value.strip_prefix('"') {
         Some(rest) => rest.split('"').next().unwrap_or_default(),
         None => {
             // Bare: the path is the whole value, or everything before the first " -" argument.
             let bytes = value.as_bytes();
             let end = (0..bytes.len())
-                .find(|i| value[*i..].starts_with(" -"))
+                .find(|i| bytes[*i..].starts_with(b" -"))
                 .unwrap_or(bytes.len());
             value[..end].trim_end()
         }
-    };
-    !exe.is_empty() && program.eq_ignore_ascii_case(exe)
+    }
+}
+
+/// Whether a Run value starts the program at `exe`. Windows paths compare without case.
+pub fn points_at(run_value: &str, exe: &str) -> bool {
+    !exe.is_empty() && program_of(run_value).eq_ignore_ascii_case(exe)
+}
+
+/// Whether the program a Run value starts is gone from this PC: the drive is there and the file is not. A drive that is
+/// not there now (a removable one) and a path that cannot be read do not count: that program may come back.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn program_is_gone(run_value: &str) -> bool {
+    let program = std::path::Path::new(program_of(run_value));
+    program.is_absolute()
+        && matches!(program.try_exists(), Ok(false))
+        && program.ancestors().last().is_some_and(std::path::Path::exists)
+}
+
+/// The file name of a Windows path, whatever this runs on.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 /// Whether an existing Run value should be replaced by [`command_line`]: it starts THIS
@@ -119,7 +138,8 @@ pub enum Wish {
     Enable,
     /// The Settings switch, off.
     Disable,
-    /// At start: bring the 0.8.x app's entry FOR THIS PROGRAM into this app's shape.
+    /// At start: bring the 0.8.x app's entry FOR THIS PROGRAM into this app's shape, also when the program lived
+    /// elsewhere and is gone from there (an MSI install that became a per-user one).
     Adopt,
 }
 
@@ -138,15 +158,28 @@ pub enum RunChange {
 pub struct OwnedByAnotherInstall;
 
 /// Decides the change. `existing`: this identity's Run value as it is now; `exe`: this
-/// program's own path. Whatever the wish, a value that starts another program is never
-/// written over and never deleted.
-pub fn plan(wish: Wish, existing: Option<&str>, exe: &str) -> Result<RunChange, OwnedByAnotherInstall> {
+/// program's own path; `gone`: the program `existing` starts is no longer on this PC
+/// ([`program_is_gone`]). Whatever the wish, a value that starts another program that is there is
+/// never written over and never deleted.
+///
+/// A program that is gone starts nothing. The case that matters: the 0.8.x MSI lived in `Program Files`, this app
+/// in the user's own folder, and the MSI's uninstall leaves the value. The switch may take over any such value;
+/// at start only one for a program of this program's own file name, so the setting survives the move.
+pub fn plan(wish: Wish, existing: Option<&str>, exe: &str, gone: bool) -> Result<RunChange, OwnedByAnotherInstall> {
     if exe.is_empty() {
         return Ok(RunChange::Leave);
     }
     let ours = existing.map(|value| points_at(value, exe));
     match (wish, ours) {
         (Wish::Enable, None) => Ok(RunChange::Write(command_line(exe))),
+        (Wish::Enable, Some(false)) if gone => Ok(RunChange::Write(command_line(exe))),
+        (Wish::Adopt, Some(false))
+            if gone
+                && existing
+                    .is_some_and(|value| file_name(program_of(value)).eq_ignore_ascii_case(file_name(exe))) =>
+        {
+            Ok(RunChange::Write(command_line(exe)))
+        }
         (Wish::Enable, Some(false)) => Err(OwnedByAnotherInstall),
         (Wish::Enable | Wish::Adopt, Some(true)) => {
             if existing == Some(command_line(exe).as_str()) {
@@ -244,9 +277,9 @@ mod tests {
             format!("{installed} "),
             format!("\"{installed}\""),
         ] {
-            assert_eq!(plan(Wish::Enable, Some(&existing), dev), Err(OwnedByAnotherInstall));
-            assert_eq!(plan(Wish::Disable, Some(&existing), dev), Ok(RunChange::Leave));
-            assert_eq!(plan(Wish::Adopt, Some(&existing), dev), Ok(RunChange::Leave));
+            assert_eq!(plan(Wish::Enable, Some(&existing), dev, false), Err(OwnedByAnotherInstall));
+            assert_eq!(plan(Wish::Disable, Some(&existing), dev, false), Ok(RunChange::Leave));
+            assert_eq!(plan(Wish::Adopt, Some(&existing), dev, false), Ok(RunChange::Leave));
         }
     }
 
@@ -254,22 +287,55 @@ mod tests {
     fn this_programs_own_value_is_written_rewritten_and_deleted() {
         let exe = "C:\\Program Files\\Beebeeb\\beebeeb-desktop.exe";
         let ours = command_line(exe);
-        assert_eq!(plan(Wish::Enable, None, exe), Ok(RunChange::Write(ours.clone())));
-        assert_eq!(plan(Wish::Enable, Some(&ours), exe), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Enable, None, exe, false), Ok(RunChange::Write(ours.clone())));
+        assert_eq!(plan(Wish::Enable, Some(&ours), exe, false), Ok(RunChange::Leave));
         // The 0.8.x plugin's bare value for this program.
         let bare = format!("{exe} ");
-        assert_eq!(plan(Wish::Enable, Some(&bare), exe), Ok(RunChange::Write(ours.clone())));
-        assert_eq!(plan(Wish::Adopt, Some(&bare), exe), Ok(RunChange::Write(ours.clone())));
-        assert_eq!(plan(Wish::Adopt, Some(&ours), exe), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Enable, Some(&bare), exe, false), Ok(RunChange::Write(ours.clone())));
+        assert_eq!(plan(Wish::Adopt, Some(&bare), exe, false), Ok(RunChange::Write(ours.clone())));
+        assert_eq!(plan(Wish::Adopt, Some(&ours), exe, false), Ok(RunChange::Leave));
         // Off stays off at start.
-        assert_eq!(plan(Wish::Adopt, None, exe), Ok(RunChange::Leave));
-        assert_eq!(plan(Wish::Disable, Some(&ours), exe), Ok(RunChange::Delete));
-        assert_eq!(plan(Wish::Disable, Some(&bare), exe), Ok(RunChange::Delete));
-        assert_eq!(plan(Wish::Disable, None, exe), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Adopt, None, exe, false), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Disable, Some(&ours), exe, false), Ok(RunChange::Delete));
+        assert_eq!(plan(Wish::Disable, Some(&bare), exe, false), Ok(RunChange::Delete));
+        assert_eq!(plan(Wish::Disable, None, exe, false), Ok(RunChange::Leave));
         // No known path of its own: touch nothing.
         for wish in [Wish::Enable, Wish::Disable, Wish::Adopt] {
-            assert_eq!(plan(wish, Some(&ours), ""), Ok(RunChange::Leave));
+            assert_eq!(plan(wish, Some(&ours), "", false), Ok(RunChange::Leave));
         }
+    }
+
+    /// The 0.8.x MSI is gone from Program Files and its value stayed: start at login goes on with the per-user app.
+    #[test]
+    fn a_value_for_a_program_that_is_gone_is_taken_over() {
+        let msi = "C:\\Program Files\\Beebeeb\\beebeeb-desktop.exe ";
+        let exe = "C:\\home\\anna\\AppData\\Local\\Beebeeb\\beebeeb-desktop.exe";
+        let ours = Ok(RunChange::Write(command_line(exe)));
+        assert_eq!(plan(Wish::Adopt, Some(msi), exe, true), ours);
+        assert_eq!(plan(Wish::Enable, Some(msi), exe, true), ours);
+        assert_eq!(plan(Wish::Disable, Some(msi), exe, true), Ok(RunChange::Leave), "starts nothing already");
+        // Still there: another install's own.
+        assert_eq!(plan(Wish::Adopt, Some(msi), exe, false), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Enable, Some(msi), exe, false), Err(OwnedByAnotherInstall));
+        // At start, only a program of the same name: a build that was deleted never turns this app's start on.
+        let other = "\"C:\\dev\\target\\debug\\beebeeb-drive.exe\" --autostart";
+        assert_eq!(plan(Wish::Adopt, Some(other), exe, true), Ok(RunChange::Leave));
+        assert_eq!(plan(Wish::Enable, Some(other), exe, true), ours, "the person asked");
+    }
+
+    #[test]
+    fn a_program_is_gone_only_when_its_drive_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("with space - and dash").join("app.exe");
+        let value = format!("\"{}\" --autostart", exe.display());
+        assert!(program_is_gone(&value));
+        std::fs::create_dir(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        assert!(!program_is_gone(&value));
+        assert!(!program_is_gone("app.exe"), "no full path: not known");
+        assert!(!program_is_gone(""));
+        #[cfg(windows)]
+        assert!(!program_is_gone("\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\app.exe"), "no such drive");
     }
 
     #[test]

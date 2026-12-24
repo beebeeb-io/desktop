@@ -28,7 +28,10 @@
 //! 6. A folder that disagrees is drift when the next check still finds it disagreeing and no op touched it in
 //!    between: the sync cursor did not move, or the mirror's rows under it are what they were. Then a re-snapshot is
 //!    asked for (`StateDb::request_resnapshot`) and the stored digests are cleared, so the check after it reads every
-//!    folder again.
+//!    folder again. A folder that still disagrees after that, with the same rows here, is one no snapshot cures (a row
+//!    moved below a folder that has no place here): it asks for no other.
+//! 7. A folder this PC holds without a path (its name could not be read) is not entered: sync leaves out what is under
+//!    it.
 //!
 //! A server without digests (`Unsupported`) is not asked again in this process; `NotReady` and failures wait for the
 //! next window. One log line per check, counts only: never an id or a name.
@@ -140,6 +143,8 @@ struct RootState {
     running: bool,
     unsupported: bool,
     watching: Option<Watching>,
+    /// The folders that disagreed when a re-snapshot was asked for, with what the mirror held under each then.
+    asked: HashMap<String, u64>,
 }
 
 fn states() -> &'static Mutex<HashMap<PathBuf, RootState>> {
@@ -225,11 +230,13 @@ pub(crate) async fn check_capped(bridge: &EngineBridge, sync_root: &Path, cap: u
 }
 
 async fn run_check(bridge: &EngineBridge, sync_root: &Path, cap: usize) -> DriftReport {
-    let (unsupported, watching) = with_state(sync_root, |state| (state.unsupported, state.watching.take()));
+    let (unsupported, watching, mut asked) = with_state(sync_root, |state| {
+        (state.unsupported, state.watching.take(), state.asked.clone())
+    });
     let (report, watching) = if unsupported {
         (DriftReport::new(DriftAction::Unsupported), None)
     } else {
-        match check(bridge, watching.clone(), cap).await {
+        match check(bridge, watching.clone(), &mut asked, cap).await {
             Ok(done) => done,
             Err(error) => {
                 tracing::warn!(error = %error, "sync drift check: a read failed; the next window tries again");
@@ -239,6 +246,7 @@ async fn run_check(bridge: &EngineBridge, sync_root: &Path, cap: usize) -> Drift
     };
     with_state(sync_root, |state| {
         state.watching = watching;
+        state.asked = asked;
         if report.action == DriftAction::Unsupported {
             state.unsupported = true;
         }
@@ -381,6 +389,7 @@ struct Pending {
 async fn check(
     bridge: &EngineBridge,
     watching: Option<Watching>,
+    asked: &mut HashMap<String, u64>,
     cap: usize,
 ) -> anyhow::Result<(DriftReport, Option<Watching>)> {
     let count = RequestCount::default();
@@ -435,6 +444,14 @@ async fn check(
             }
             let child = top.enter[top.next_child].clone();
             top.next_child += 1;
+            // Held without a path: what is under it was left out on purpose, so there is nothing to compare.
+            if bridge
+                .db()
+                .get_file(&child)?
+                .is_some_and(|row| row.path.trim_matches('/').is_empty())
+            {
+                continue;
+            }
             match read_digests(bridge.api(), &child, &count).await {
                 Ok(folder) => stack.push(Frame::new(folder, &known, &watched)),
                 // Gone since its parent was read: the parent's digest moved, so the parent is not stored.
@@ -459,7 +476,9 @@ async fn check(
         report.changed += 1;
         visited.insert(frame.folder.id.clone());
         match verdict {
-            Verdict::Agrees => {}
+            Verdict::Agrees => {
+                asked.remove(&frame.folder.id);
+            }
             Verdict::InFlux => report.in_flux += 1,
             Verdict::Disagrees(mirror) => {
                 disagreeing.insert(frame.folder.id.clone(), Seen { cursor, mirror });
@@ -497,16 +516,19 @@ async fn check(
     }
 
     let previous = watching.unwrap_or_default();
-    // Drift: a folder that disagreed last time and again now, with no op on it in between.
+    // Drift: a folder that disagreed last time and again now, with no op on it in between. Not one a re-snapshot was
+    // already asked for while these same rows were here: another would change nothing.
     let drift = disagreeing.iter().any(|(folder, now)| {
-        previous
-            .get(folder)
-            .is_some_and(|then| then.cursor == now.cursor || then.mirror == now.mirror)
+        asked.get(folder) != Some(&now.mirror)
+            && previous
+                .get(folder)
+                .is_some_and(|then| then.cursor == now.cursor || then.mirror == now.mirror)
     });
     if drift {
         report.action = DriftAction::Resnapshot;
         bridge.db().request_resnapshot()?;
         bridge.db().clear_remote_folder_digests()?;
+        asked.extend(disagreeing.iter().map(|(folder, now)| (folder.clone(), now.mirror)));
         report.requests = count.get();
         return Ok((report, None));
     }
@@ -727,7 +749,8 @@ async fn compare_folder(bridge: &EngineBridge, folder_id: &str, count: &RequestC
         }
         if !child.path.is_empty()
             && !child.name_unreadable
-            && server_name(bridge, id, row).is_some_and(|name| !path_ends_in(&child.path, &name))
+            && server_name(bridge, id, row)
+                .is_some_and(|name| !path_ends_in(&child.path, &crate::shared_container::own_leaf(folder_id, name, id)))
         {
             return Ok(disagrees);
         }

@@ -6,14 +6,14 @@
 //! naming decision D-OV-4 is one edit. The DW-1557 row is `viewers::scene_licence`, the panel as the viewer's status bar
 //! hosts it from About.
 
-use rune::{El, TextStyle, col, el, row};
+use rune::{El, TextStyle, Tx, col, el, row};
 
 use crate::theme::scale::{self as sc, space};
 use crate::State;
 use crate::frames::viewers;
 use crate::theme::tokens::{Theme, type_};
 use crate::ui::dialog::{Dialog, Surface, dialog};
-use crate::ui::kit;
+use crate::ui::{banner, kit};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 
 /// 12px on 15px (`.t-sub`).
@@ -71,13 +71,13 @@ fn link(index: usize, words: &str, t: &Theme) -> El {
     // "Third-party licences" opens the installed licence lines (Settings' open-source-licences target); "Source code"
     // opens the tagged source address in the browser. A failure to open says so in the toast, as About does.
     let link = if index == 1 {
-        link.on_press(|s: &mut State| {
+        banner::pressable(link, |s: &mut State, _: &mut Tx| {
             if let Err(why) = crate::frames::settings::about::open_licences(s) {
                 s.settings.toast = Some(why);
             }
         })
     } else {
-        link.on_press(|s: &mut State| {
+        banner::pressable(link, |s: &mut State, _: &mut Tx| {
             if crate::engine_host::signin::open_web_page(SOURCE_URL).is_err() {
                 s.settings.toast = Some("Could not open that page");
             }

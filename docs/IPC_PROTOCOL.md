@@ -389,7 +389,8 @@ again, the old identifier no longer matches, and the write meets 409 and parks.
     so it can meet 409 and park `stale_base`: a false park, with its bytes kept.
 - **Immediate parks.** The 409 "stale base version for replacement upload" at
   `init` parks a File Provider upload at once: the server's version only grows.
-  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once. Any
+  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once; one whose bytes are not the ones that
+  were staged (its recorded hash) parks it `payload_damaged`, and nothing of it is completed on the server. Any
   other error reading the copy retries, with a fixed text and no path.
 - **A failure that waiting or the person can cure never parks a File Provider
   upload** (spec §8.4, final review). Decided by the error's type and kind
@@ -574,15 +575,23 @@ which has no content to modify, so a second server folder appears.
   nothing. The extension reports `cannotSynchronize`: the system shows an error,
   keeps the edit on disk and backs off. It is never `NoSuchItem`, which would
   make the system delete the item on disk.
-- A create under a name that is never sent (`.DS_Store`, `~$…`, `….tmp` and the
-  like) is answered `Ignored`. The extension completes it with `excludedFromSync`:
-  the system keeps the file or folder on disk, sends one delete for it (an unknown
-  id: a success), and creates it again when its metadata changes, a rename included.
+- A create under a name that is never sent is answered `Ignored`
+  (`engine_bridge/ignored_names.rs`; on a Mac only what the system, Office and
+  LibreOffice make for themselves: `.DS_Store`, `._…`, `Icon\r`, `~$…`,
+  `.~lock.…#`). The extension completes it with `excludedFromSync`: the system
+  keeps the file or folder on disk, sends one delete for it (an unknown id: a
+  success), and creates it again when its metadata changes, a rename included.
 - A modify is never `Ignored`, whatever the name: the item is in the account, so
   the rename or the edit is queued. An app from another build may still answer
   so; the extension then reports `cannotSynchronize`, which keeps the item and
   its change on disk, and never `excludedFromSync`, whose delete would name the
   account's item.
+- On a Mac a create or modify under an unfinished name (`….crdownload`, `….part`, `….tmp`,
+  `….temp`, `….swp`, `….swo`, `…~`) is an ordinary write that waits in the queue
+  until a minute passed without a newer one, half an hour at most. A newer one
+  takes its place, also when the earlier one was refused for space or found no
+  connection; a rename or a move of the file, or a trash of it or of a folder
+  above it, ends the wait (`state_db/settling.rs`).
 - A delete of an unknown id stays an idempotent success (see "Trash semantics").
 - No create or modify reply carries `item: None` unless it is an ignored create. A
   queued create or modify whose row cannot be read back answers `Error`
@@ -771,7 +780,7 @@ parked op stops logging.
 
 | Event | Line (`warn!` unless noted) | Fields |
 | --- | --- | --- |
-| a create, modify or delete the daemon refused | `Finder write refused` | `op`, `reason`: a staging category (`malformed_path`, `traversal`, `outside_staging`, …), `contents_not_a_file`, `engine_stopping`, `write_policy`, `malformed_request`, `io`, `database`, `other`; `unknown_item` (with `id`, or `id_kind`); `staging_root_unavailable` (the reply is `WriteRetryLater`); `staged_copy_gone` (an engine-start sweep removed the accept's staged copy before it committed; nothing queued, the reply is `WriteRetryLater`); `row_unreadable` (a queued create or modify whose row cannot be read back; added during implementation, beyond the spec's original table); (fix round 12) `in_trash` (a content save of an item in the trash; nothing queued, the reply is `Error`) — lead, 2026-10-11 (final review); `accepts_closed` (a sign-out closed Finder accepts after its engine stop; nothing queued for a save, a rename or move, a folder create or a delete, and the reply is `WriteRetryLater`) — lane for the lead, 2026-10-19 (1887) |
+| a create, modify or delete the daemon refused | `Finder write refused` | `op`, `reason`: a staging category (`malformed_path`, `traversal`, `outside_staging`, …), `contents_not_a_file`, `engine_stopping` (the reply is `WriteRetryLater`), `write_policy`, `malformed_request`, `io`, `database`, `other`; `unknown_item` (with `id`, or `id_kind`); `staging_root_unavailable` (the reply is `WriteRetryLater`); `staged_copy_gone` (an engine-start sweep removed the accept's staged copy before it committed; nothing queued, the reply is `WriteRetryLater`); `row_unreadable` (a queued create or modify whose row cannot be read back; added during implementation, beyond the spec's original table); (fix round 12) `in_trash` (a content save of an item in the trash; nothing queued, the reply is `Error`) — lead, 2026-10-11 (final review); `accepts_closed` (a sign-out closed Finder accepts after its engine stop; nothing queued for a save, a rename or move, a folder create or a delete, and the reply is `WriteRetryLater`) — lane for the lead, 2026-10-19 (1887) |
 | an `init` refused with 409, retried | `upload refused by the server (409 Conflict); will retry` | `op_id`, `file_id`, `attempt`, `max_attempts`, `base_version`, `class` (`stale_base`, `in_progress`, `other`) |
 | a stale-base 409 that parks a File Provider upload at once | `upload refused by the server (409 Conflict); its base is stale, parked with its bytes kept in the queue` | the same, with `class` and `reason` `stale_base`; `attempt` is the attempt that was made (1 for a first try) |
 | a 409 that uses up an op's attempts | `upload refused by the server (409 Conflict); attempts used up, parked with its bytes kept in the queue` | the same; `reason="stale_base"` only for that class |
@@ -859,7 +868,18 @@ error. No error message ever contains raw reply bytes.
 | `template_identifier` | string, optional | the template's `itemIdentifier`, the item the deletion was for; sent only when `deletion_conflicted` is true |
 | `template_content_version` | string, optional | the template's `itemVersion.contentVersion`, decoded as a modify's base is; sent only when `deletion_conflicted` is true |
 
-All three are `#[serde(default)]`: an older daemon ignores them and keeps the
+`QueueFinderModify` also says what the person changed:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name_changed` | bool, optional | `changedFields` has the filename; `false`: the app keeps the name it has, `filename` is only what the system last knew |
+| `parent_changed` | bool, optional | the same for the parent and `parent_id` |
+
+A rename or move without contents gives the item its new place in the app's list in the same transaction that queues
+the change, so the reply names it. When the item cannot go there (the folder is gone, in the Trash, or inside the item
+itself) nothing is queued and the reply names the place the item has; the system puts it back there.
+
+All of these are `#[serde(default)]`: an older daemon ignores them and keeps the
 ordinary create. An older extension never sends them, and the new daemon then
 treats the request as an ordinary create.
 
@@ -1000,7 +1020,7 @@ process death and daemon restarts.
 
 Returns `FileProviderChanges { changes: [...], next_anchor: string|null }`.
 Each change row: `{ file_id, kind, old_parent_id, new_parent_id, item? }` —
-`kind` is `created | modified | deleted | reparented`; `item` is the FULL
+`kind` is `created | modified | deleted | reparented | kept`; `item` is the FULL
 `FileProviderItemPayload` for live rows (the replica can call `didUpdateItems`
 without a second round-trip), absent for deletions and for rows that vanished
 since the change was recorded. Paged: at most `limit` (clamped 1..100,
@@ -1009,6 +1029,14 @@ while more remain and as the up-to-date marker when the batch completed the
 window. The anchor is the change-log rowid in decimal ASCII — strictly
 ascending, ≤ 500 bytes for any realistic history (Apple caps anchors and page
 tokens at 500 bytes).
+
+`kept`: whether the item is kept on this Mac changed, on or off (or it is a
+folder the system must know for a kept file in it). The extension reports it in
+the working set whatever folder it is in; every other change of an item that is
+not kept passes the materialized-set filter.
+
+The extension reports one page per `enumerateChanges` call, with that page's
+anchor and `moreComing: true` until the log is at its end.
 
 Parents in a change row (fix-all 2, item 12): `new_parent_id` is the folder the
 item is in when the change was logged (`null`: the top level; for a `deleted`

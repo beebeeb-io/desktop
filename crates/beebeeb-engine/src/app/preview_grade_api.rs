@@ -66,7 +66,9 @@ fn fetch_failure(error: &anyhow::Error) -> ThumbRefused {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
         AccountCallError::NotSignedIn => ThumbRefused::NotSignedIn,
-        AccountCallError::ServerError | AccountCallError::Unreadable => ThumbRefused::Failed,
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+            ThumbRefused::Failed
+        }
     }
 }
 
@@ -85,7 +87,7 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|error| match error {
                 AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
                 AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
-                AccountCallError::Offline => PreviewsRefused::Offline,
+                AccountCallError::Offline | AccountCallError::Unavailable => PreviewsRefused::Offline,
                 AccountCallError::ServerError | AccountCallError::Unreadable => PreviewsRefused::Failed,
             })?;
         if !self.acct.session_unchanged_since(session) {
@@ -130,7 +132,9 @@ impl<C: CredentialStores> Engine<C> {
                 AccountCallError::NotSignedIn => ThumbRefused::NotSignedIn,
                 AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
                 AccountCallError::Offline => ThumbRefused::Offline,
-                AccountCallError::ServerError | AccountCallError::Unreadable => ThumbRefused::Failed,
+                AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+                    ThumbRefused::Failed
+                }
             })??;
         if sealed.len() > MAX_SEALED {
             return Err(ThumbRefused::Unreadable);

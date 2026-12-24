@@ -138,17 +138,25 @@ fn write_menu(identity: AppIdentity, root: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Takes this build's four keys away, with everything under them. A key that is not there is not an error.
-fn remove_menu(_identity: AppIdentity) -> Result<(), PlatformError> {
-    for verb in ExplorerVerb::ALL {
-        reg_delete_tree(&verb_key(crate::shell::identity::engine_identity(), verb))?;
+/// Takes this build's four keys away, with everything under them. A key that is not there is not an error. Also run by
+/// the uninstaller (`uninstall_hook`): the four items start a program that goes with it.
+pub(crate) fn remove_menu(_identity: AppIdentity) -> Result<(), PlatformError> {
+    remove_keys(ExplorerVerb::ALL.map(|verb| verb_key(crate::shell::identity::engine_identity(), verb)))
+}
+
+/// Every key is tried, also after one that failed; the first failure is the answer.
+fn remove_keys(keys: impl IntoIterator<Item = String>) -> Result<(), PlatformError> {
+    let mut answer = Ok(());
+    for key in keys {
+        let removed = reg_delete_tree(&key);
+        answer = answer.and(removed);
     }
-    Ok(())
+    answer
 }
 
 /// The menu's registry values (each key under `HKEY_CURRENT_USER`), verb by verb in the board's order: the words, the
 /// files it applies to (those whose path starts with the sync folder's), the icon, and the command. Pure, so the rule
-/// is tested without touching the registry. The uninstaller removes the same four keys ([`verb_key`]).
+/// is tested without touching the registry. The uninstaller removes the same four keys ([`remove_menu`]).
 pub(crate) fn menu_entries(identity: AppIdentity, exe: &str, root: &Path) -> Vec<RegistryValue> {
     let icon = format!("{},0", quote_arg_always(exe));
     let applies_to = format!("System.ItemPathDisplay:~<\"{}\"", root.to_string_lossy());

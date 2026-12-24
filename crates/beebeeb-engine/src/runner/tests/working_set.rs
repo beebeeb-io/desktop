@@ -43,17 +43,22 @@ fn tick1697_working_set_signal_merges_local_and_remote_into_one_signal() {
 fn task_2190_a_commands_undelivered_signal_is_carried_by_the_next_tick() {
     owe_working_set_signal(&["parked".to_string()]);
     owe_working_set_signal(&["parked".to_string(), "copy".to_string()]);
+    // The list is one for the whole process, and other tests owe to it at the same time: only this test's ids count.
+    let own = |ids: &[String]| -> Vec<String> {
+        let mine = |id: &&String| ["parked", "copy", "tick"].contains(&id.as_str());
+        ids.iter().filter(mine).cloned().collect()
+    };
     let mut owed = OwedWorkingSetSignal::default();
     owed.take_command_debt();
     assert_eq!(
-        owed.merged_with(&[]),
+        own(&owed.merged_with(&[])),
         vec!["parked".to_string(), "copy".to_string()],
         "the next tick signals them"
     );
     owed.take_command_debt();
     let merged = owed.merged_with(&["tick".to_string()]);
     assert_eq!(
-        merged,
+        own(&merged),
         vec!["parked".to_string(), "copy".to_string(), "tick".to_string()],
         "taken once"
     );
@@ -168,11 +173,8 @@ fn a_failed_tick_pays_a_pending_debt_with_one_signal() {
         signal_owed_debt_after_a_failed_tick(&mut owed, &db);
     });
     assert_eq!(SIGNALS_ASKED.with(|asked| asked.get()) - before, 1, "one signal");
-    assert_eq!(
-        owed.merged_with(&[]),
-        vec!["reset-1".to_string()],
-        "the busy gate dropped it, so it is still owed"
-    );
+    // What a test beside this one owes joins the same debt.
+    assert!(owed.ids.contains(&"reset-1".to_string()), "the busy gate dropped it, so it is still owed");
 }
 
 #[cfg(target_os = "macos")]

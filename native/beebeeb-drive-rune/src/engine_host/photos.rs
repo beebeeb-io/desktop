@@ -11,7 +11,7 @@
 //!   shows is kept here, in memory, for the session (the engine has no setting for it).
 //! - thumbnails: the shared store (`engine_host/thumbs.rs`), in memory only.
 //! - Move to Trash and Undo: the Files window's calls ([`TrashCalls`]: `Engine::trash_items_for` /
-//!   `restore_items_for`), bound to the session and the account of the press; Undo sends the stamp of the move.
+//!   `undo_trash_for`), bound to the session and the account of the press; Undo sends the stamp of the move.
 //! - Keep on this PC: [`Engine::set_kept_for`], for the session of the press.
 //! - Photo sources' folders and the devices' backup line: `folders`, a folder's `set_shown`, `add_folder` and
 //!   `remove_folder`, and `backup_status` (`photos_folders.rs`; the engine keeps the folders from Files the account
@@ -1521,9 +1521,12 @@ fn row_of(id: String) -> DriveItem {
 fn left_of(why: ActionError) -> Left {
     match why {
         ActionError::Protected => Left::Protected,
+        ActionError::SomebodyElses => Left::SomebodyElses,
         ActionError::Offline => Left::Offline,
         ActionError::Unavailable => Left::Unavailable,
         ActionError::InFlight => Left::InFlight,
+        ActionError::OwnersTrash => Left::OwnersTrash,
+        ActionError::NotSent | ActionError::OutOfReach => Left::ForGood,
         _ => Left::Failed,
     }
 }
@@ -2149,6 +2152,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.file_of(id).is_some_and(|photo| photo.kept)
     }
 
+    fn kept_is_here(&self, id: PhotoId) -> bool {
+        self.file_of(id)
+            .is_some_and(|photo| crate::source_engine::kept_is_here(&photo.id))
+    }
+
     fn keep_offline(&mut self, id: PhotoId, keep: bool) -> Result<(), Left> {
         // The session and account of the press, read before anything else.
         let pressed = stamp(&self.engine);
@@ -2339,6 +2347,14 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         )
     }
 
+    fn can_trash(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_none_or(|photo| photo.can_trash)
+    }
+
+    fn shared_itself(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_some_and(|photo| photo.shared_itself)
+    }
+
     fn trash(&mut self, ids: &[PhotoId]) -> Result<(), Left> {
         let now = stamp(&self.engine);
         self.look(&now);
@@ -2365,5 +2381,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.look(&now);
         let rows = self.rows(ids).ok_or(Left::Unavailable)?;
         self.trash.restore(&rows).map_err(left_of)
+    }
+
+    fn can_restore(&self, id: PhotoId) -> bool {
+        self.rows(&[id]).is_some_and(|rows| rows.iter().all(|row| self.trash.can_restore(&row.id)))
     }
 }

@@ -51,6 +51,7 @@ alac
 alias
 all
 allow
+allowed
 alone
 already
 already-tracked
@@ -176,6 +177,7 @@ capped
 capture
 carries
 category
+certain
 cf
 cf_callback_info
 cfconnectsyncroot
@@ -287,8 +289,10 @@ cx
 daemon
 daemon_uid
 daily
+damaged
 data
 database
+date
 dated
 dates
 db
@@ -311,6 +315,7 @@ dehydrated
 delete
 delete_count
 deleted
+deletes
 delivered
 depth
 descendant
@@ -459,6 +464,7 @@ flushing
 flyout
 folded
 folder
+folder_count
 folder_id
 folders
 folders_changed
@@ -516,7 +522,6 @@ has
 hash
 have
 head
-heal
 hear
 heartbeat
 heic
@@ -569,6 +574,7 @@ init
 initialized
 inside
 inspect
+install
 instance
 instead
 intent
@@ -588,6 +594,7 @@ is_dir
 is_symlink
 it
 item
+item_count
 item_id
 items
 its
@@ -619,6 +626,7 @@ launchagent
 layout
 ld-0105
 lease
+leaves_its_share
 left
 leftover
 legacy
@@ -632,6 +640,7 @@ lifetime
 limit
 limited
 limits
+line
 lines
 link
 linux
@@ -674,7 +683,6 @@ mailbackup
 manifest
 mark
 mark_failed
-mark_not_in_sync
 marked
 marking
 marks
@@ -720,6 +728,7 @@ moved_files
 moved_items
 moved_legacy_device_identity
 moved_legacy_lock
+moves
 moving
 mp2
 mp3
@@ -752,7 +761,6 @@ non-regular
 non-utf8
 none
 not
-not-in-sync
 not_a_placeholder
 not_found
 not_here
@@ -763,6 +771,7 @@ not_there
 not_wholly_on_disk
 noted
 nothing
+notice
 notices
 notification
 notify
@@ -778,7 +787,6 @@ nsposixerrordomain
 nsurlerrordomain
 nsworkspace
 null
-null-envelope
 object
 of
 off
@@ -797,6 +805,7 @@ once
 one
 onedrive
 online
+online_only
 only
 op
 op-log
@@ -808,6 +817,7 @@ open_conflict_window
 open_elsewhere
 open_ms
 opened
+opened_count
 opened_ms
 opener
 openinfiles
@@ -827,6 +837,7 @@ orphaned
 os
 os_error
 other
+others
 ours
 out
 outcome
@@ -978,6 +989,7 @@ question
 queue
 queued
 queued_after_ms
+quick
 quit
 quits
 quitting
@@ -998,6 +1010,7 @@ reactivation
 read
 read-only
 read_ms
+read_only
 readable
 reader
 reading
@@ -1049,6 +1062,7 @@ removing
 ren
 rename
 renamed
+renames
 render_ms
 reopened
 repair
@@ -1063,7 +1077,6 @@ requested
 requester
 requester_image
 requester_pid
-requesting
 requests
 required_length
 required_offset
@@ -1104,6 +1117,7 @@ root_id
 roots
 route
 row
+row_count
 rows
 run
 runner
@@ -1127,6 +1141,7 @@ scanning
 scheduling
 scope
 screen
+sealed
 sealed-key
 search
 search-index
@@ -1184,6 +1199,7 @@ signaled
 signaling
 signalled
 signed
+signed-out
 signed_out
 since
 size
@@ -1275,6 +1291,7 @@ t_ms
 tail
 take
 taken
+taken_back
 taken_fetch
 takes
 target
@@ -1318,6 +1335,7 @@ toast
 toggle
 token
 tokio
+told
 toml
 too
 too_large
@@ -1334,6 +1352,7 @@ transferred
 transport
 trash
 trashed
+trashes
 trashing
 tree
 tried

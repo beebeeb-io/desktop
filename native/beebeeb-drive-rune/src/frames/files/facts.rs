@@ -16,7 +16,7 @@ use crate::theme::tokens::{type_, Theme};
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_list::{self as lists, Item, Trailing};
 use crate::ui::settings_shell::SUB;
-use crate::ui::{button, kit};
+use crate::ui::{banner, button, kit};
 use crate::State;
 use rune::{col, el, row, El, Tx};
 
@@ -105,9 +105,10 @@ fn on_this_pc(item: &DriveItem) -> &'static str {
 
 fn done(index: usize, t: &Theme) -> El {
     row().center_y().justify_end().child(
-        button::outline_button(&format!("btn-{index}"), "Done", None, t)
+        banner::pressable(button::outline_button(&format!("btn-{index}"), "Done", None, t), State::close_dialog)
             .default_button()
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_dialog(tx)),
+            // The keyboard arrives here, never on Restore or Version history.
+            .autofocus(),
     )
 }
 
@@ -151,7 +152,8 @@ pub fn details(s: &State, item: &DriveItem, t: &Theme) -> El {
             // No hairline above it: the board wraps this row in its link, so the rule between
             // neighbouring rows does not apply.
             .opens();
-        rows.push(lists::item(0, index, &it, t).on_press(|s: &mut State| {
+        // Enter on it opens the versions; Done is Enter's from anywhere else.
+        rows.push(banner::pressable(lists::item(0, index, &it, t), |s: &mut State, _: &mut Tx| {
             s.begin_versions();
         }));
     }
@@ -215,14 +217,13 @@ fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, t: &T
         ))
     } else {
         let id = v.id.clone();
-        r.child(
-            controls::button(button, "Restore", None, Emphasis::Plain, t)
-                .description(format!(
-                    "Makes the version of {} the current one. No version is deleted.",
-                    v.when
-                ))
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.restore_version(&id, tx)),
-        )
+        r.child(banner::pressable(
+            controls::button(button, "Restore", None, Emphasis::Plain, t).description(format!(
+                "Makes the version of {} the current one. No version is deleted.",
+                v.when
+            )),
+            move |s: &mut State, tx: &mut Tx| s.restore_version(&id, tx),
+        ))
     }
 }
 

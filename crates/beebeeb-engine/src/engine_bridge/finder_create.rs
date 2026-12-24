@@ -5,7 +5,7 @@ use super::*;
 impl EngineBridge {
     /// mac-258: one line per File Provider create the engine queued, so a Finder create that never
     /// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no
-    /// name and no id. An ignored create (a temporary Finder item) queued nothing and logs nothing.
+    /// name and no id. An ignored create (`ignored_names.rs`) queued nothing and logs nothing.
     /// The IPC create calls it with the engine's answer; the create paths themselves are pinned
     /// (`refusals_3`).
     pub fn log_finder_create_queued(outcome: &FinderWriteOutcome, kind: &'static str) {
@@ -86,10 +86,10 @@ impl EngineBridge {
                     // The row, its contract (`Folder`, under its parent) and the op in one transaction, so a
                     // nested child dispatched later still resolves this folder as its parent, and a refused
                     // create leaves no row.
-                    Some(crate::state_db::FinderFolderRow {
+                    crate::state_db::QueuedRow::New {
                         entry: &entry,
                         parent_id: target.parent_id.as_deref(),
-                    }),
+                    },
                 )
                 .map_err(land_error_to_anyhow)
             }
@@ -103,18 +103,11 @@ impl EngineBridge {
                     payload,
                     ..
                 } = self.prepare_finder_create(&target, contents, start)?;
-                // Spec §7.2 (final review): the row and its parent in one transaction, as the
-                // landing will write them, so no listing sees a new nested file without its
-                // parent while it is queued.
-                self.db.upsert_file_with_contract(&row, |contract| {
-                    contract.item_kind = ItemKind::File;
-                    contract.parent_id = target.parent_id.clone();
-                })?;
                 let outcome = self
                     .enqueue_finder_operation(
                         OperationKind::UploadVersion,
                         Some(file_id),
-                        target.parent_id,
+                        target.parent_id.clone(),
                         // target_path = the FULL relative key, so
                         // defer_local_upload_finalization joins sync_root + this
                         // and finds the nested file on disk to re-stamp it in-sync.
@@ -123,7 +116,13 @@ impl EngineBridge {
                         Some(staged_path),
                         None,
                         None,
-                        None,
+                        // Spec §7.2 (final review): the row and its parent in one transaction, as the
+                        // landing will write them, so no listing sees a new nested file without its
+                        // parent while it is queued; and with the op (audit L4).
+                        crate::state_db::QueuedRow::New {
+                            entry: &row,
+                            parent_id: target.parent_id.as_deref(),
+                        },
                     )
                     .map_err(land_error_to_anyhow)?;
                 staged.retain();
@@ -133,7 +132,7 @@ impl EngineBridge {
     }
 
     /// What every Finder create checks first, and the ids it gets. `None`: the name is
-    /// one Finder writes for itself, which is ignored.
+    /// one that is never sent (`ignored_names.rs`).
     fn start_finder_create(&self, target: &FinderWriteTarget) -> Result<Option<FinderCreateStart>, EngineError> {
         // refuse a brand-new
         // enqueue once this engine has been asked to stop. Both the Windows
@@ -276,7 +275,10 @@ impl EngineBridge {
         let Some(start) = self.start_finder_create(&target)? else {
             return Ok(Some((FpWrite::plain(ignored_finder_item(&target.filename)), None)));
         };
-        let prepared = self.prepare_finder_create(&target, contents, start)?;
+        let mut prepared = self.prepare_finder_create(&target, contents, start)?;
+        if retire.is_none() {
+            wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
+        }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);

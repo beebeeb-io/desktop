@@ -210,6 +210,8 @@ pub struct StagedSave {
     /// As far as this computer knows Beebeeb can be reached, so the upload goes on now. `false`: it waits for the
     /// connection.
     pub uploading: bool,
+    /// The file is a new one in a folder somebody else shared: this version does not send it, nor the save.
+    pub only_here: bool,
     /// The opening that read it carries the save on: its next save goes after it, and the version the save lands as
     /// is that opening's own ([`super::viewer_edit_api::EditFacts::own`]). `false`: read for no opening, or the save
     /// is held back (parked), and a save after it is refused until it is settled.
@@ -330,7 +332,9 @@ pub(crate) fn failure(error: EngineError) -> OpenFileError {
         AccountCallError::SessionEnded => OpenFileError::SessionEnded,
         AccountCallError::Offline => OpenFileError::Offline,
         AccountCallError::NotSignedIn => OpenFileError::NotSignedIn,
-        AccountCallError::ServerError | AccountCallError::Unreadable => OpenFileError::Failed,
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+            OpenFileError::Failed
+        }
     }
 }
 
@@ -522,14 +526,14 @@ impl<C: CredentialStores> Engine<C> {
         let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
         // The row and whether its copy is behind, in one visit to the local state.
-        let (entry, behind) = self
+        let (entry, behind, unversioned) = self
             .local_state()
             .map_err(refused)?
             .with(|db| {
                 let Some(entry) = db.get_file(file_id)? else {
-                    return Ok((None, false));
+                    return Ok((None, false, false));
                 };
-                Ok::<_, rusqlite::Error>((Some(entry), copy_is_behind(db, file_id)?))
+                Ok::<_, rusqlite::Error>((Some(entry), copy_is_behind(db, file_id)?, version_not_told(db, file_id)?))
             })
             .map_err(refused)?
             .map_err(|_| OpenFileError::Failed)?;
@@ -549,6 +553,11 @@ impl<C: CredentialStores> Engine<C> {
             && let Some(copy) = self.open_staged_copy(file_id, max_bytes, cancel, turn, use_staged)?
         {
             return Ok(LocalCopy::Opened(copy));
+        }
+        // No version of this file is ever told here, so no copy of it is known to be the newest: Beebeeb's is shown.
+        if unversioned && recorded == OnThisPc::InSync && !proving {
+            tracing::info!("viewer: local copy not the current version, or none is known (shared on its own)");
+            return Ok(LocalCopy::Behind);
         }
         // mac-247: the bytes this viewer saved last, when the row is still at the version they became: read from memory
         // (never written anywhere), so the open right after a save is local on a Mac before Finder holds the new copy.
@@ -743,9 +752,14 @@ impl<C: CredentialStores> Engine<C> {
             None => return None,
         };
         // As the Files window resolves a row for the system's Open: below the folder, by plain names only.
-        let path = crate::file_ops::full_path(&root, &entry.path).ok()?;
+        let path = crate::file_ops::full_path(&root, &self.rel_on_disk(entry)?).ok()?;
         (matches!(crate::name_alias::conflict_below(&root, &path), Ok(None)) && self.place_is_this_rows(&root, entry))
             .then_some(path)
+    }
+
+    /// Where `entry` is below the folder on this computer (`state_db::moved_places`). `None`: it cannot be asked.
+    pub(crate) fn rel_on_disk(&self, entry: &crate::state_db::FileEntry) -> Option<String> {
+        self.local_state().ok()?.with(|db| db.disk_path_of(&entry.file_id, &entry.path)).ok()?.ok()
     }
 
     /// Whether the entry at `entry`'s place below `root` is this row's, asked of the local state: not another row's
@@ -804,6 +818,14 @@ pub(super) fn copy_behind_reason(db: &crate::state_db::StateDb, file_id: &str) -
         Some(version) if version < current => Some(format!("record version {version} != current version {current}")),
         Some(_) => None,
     })
+}
+
+/// Whether `file_id` is a file shared with this person on its own (not in a shared folder): the list of shares names no
+/// version, so its row's `current_version` says nothing of what the owner uploaded since.
+fn version_not_told(db: &crate::state_db::StateDb, file_id: &str) -> rusqlite::Result<bool> {
+    Ok(db
+        .get_file_contract_state(file_id)?
+        .is_some_and(|contract| contract.is_shared() && contract.shared_root_id.as_deref() == Some(file_id)))
 }
 
 fn ms_of(elapsed: std::time::Duration) -> u64 {

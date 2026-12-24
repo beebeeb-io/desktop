@@ -248,6 +248,7 @@ fn sf2237d_t5_rename_and_replacement_keep_key() {
             &payload,
             &session,
             None,
+            None,
         ))
         .unwrap();
     let wire = s.state.lock().unwrap().uploads.clone();

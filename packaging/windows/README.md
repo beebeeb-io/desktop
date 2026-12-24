@@ -6,9 +6,11 @@ Plain `makensis`, no Tauri CLI. Spec: `docs/superpowers/specs/2026-11-11-native-
 |---|---|
 | `installer.nsi`, `utils.nsh`, `English.nsh` | The installer script Tauri generated for 0.8.x, kept line for line; the changes are listed at the top of `installer.nsi`. |
 | `hooks.nsh` | Our hooks: remove the WebView2 profile after install, grant the helpers to the sandbox group, the staged updates on uninstall. |
-| `build-installer.ps1` | Builds the installer; refuses a script that still handles WebView2. `-Mode test` ("Beebeeb Test", `io.beebeeb.app.test`, unsigned) or `-Mode release` (signed, fails closed). |
+| `build-installer.ps1` | Builds the installer; refuses a script that still handles WebView2, and an exe that needs the Visual C++ runtime. `-Mode test` ("Beebeeb Test", `io.beebeeb.app.test`, unsigned) or `-Mode release` (signed, fails closed). |
 | `verify-install.ps1` | Read-only checks of an installed or uninstalled state; ends with a count line. The install-folder check reads the file list from the `Delete` lines of `installer.nsi`'s uninstall section (binary, both helpers, licence notice, `uninstall.exe`). |
 | `verify-install.tests.ps1` | Self test of that file check on fake folders in `$env:TEMP` (plain PowerShell, no Pester): `powershell -NoProfile -File verify-install.tests.ps1`. |
+| `keep-copies.nsh`, `keep-copies.tests.ps1` | "Delete the application data" keeps "Changes not sent" and "Replaced on this PC", and its self test on made-up folders (needs NSIS): `powershell -NoProfile -File keep-copies.tests.ps1`. |
+| `pe-imports.ps1`, `pe-imports.tests.ps1` | Reads which libraries an exe needs to start, and its self test: `powershell -NoProfile -File pe-imports.tests.ps1`. |
 | `rehearsal/serve.ts`, `rehearsal/db-fingerprint.ts` | Helpers for the upgrade rehearsal below. |
 
 **Status.** Section A and native check 1 ran on Windows for the first time on 2026-11-12, on the build VM
@@ -57,6 +59,9 @@ running: nothing below looks at it. Check that afterwards (step 8).
 $env:CARGO_TARGET_DIR = 'C:\bb-win\native\target'
 Set-Location C:\bb-win\native\desktop\native\beebeeb-drive-rune
 $env:BEEBEEB_APP_IDENTIFIER = 'io.beebeeb.app.test'     # the test identity is compiled in (also the default); the packager checks the binary's mark
+# The Visual C++ runtime goes inside the app and both helpers: a clean PC does not have it, and the packager refuses an
+# exe that needs it. A RUSTFLAGS variable would replace this one: leave that unset.
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 # The two helpers the installer ships beside it (own crates, same target folder): build-installer.ps1 refuses without them.
@@ -64,7 +69,7 @@ foreach ($h in 'beebeeb-office-render','beebeeb-media-helper') {
   Set-Location "C:\bb-win\native\desktop\native\$h"; cargo build --release --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo build $h failed" }
 }
-Remove-Item Env:BEEBEEB_APP_IDENTIFIER
+Remove-Item Env:BEEBEEB_APP_IDENTIFIER, Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 $real = @(Get-Process beebeeb-desktop -ErrorAction SilentlyContinue | ForEach-Object Id)   # for step 8
 
 # 2. Build the test installer. Prints INSTALLER, SIZE, SHA256.
@@ -96,7 +101,7 @@ Remove-NetFirewallRule -DisplayName 'Beebeeb Test: no network'
 # 6. Uninstall silently (the uninstaller copies itself to %TEMP% and returns at once: wait for the folder to go).
 Start-Process -FilePath "$env:LOCALAPPDATA\Beebeeb Test\uninstall.exe" -ArgumentList '/S' -Wait
 1..30 | ForEach-Object { if (Test-Path "$env:LOCALAPPDATA\Beebeeb Test") { Start-Sleep 1 } }
-# 7. Verify: must end with "VERIFY uninstalled: 6 passed, 0 failed".
+# 7. Verify: must end with "VERIFY uninstalled: 7 passed, 0 failed".
 .\verify-install.ps1 -Mode test -Version 0.9.0 -Phase uninstalled
 
 # 8. The real Beebeeb was never closed: the same process ids as before step 1. Must print True. Without a real
@@ -123,7 +128,7 @@ have not run):**
    printed `ok` (`test result: ok. 78 passed; 0 failed`). Not yet run on the lead's PC or the build VM.
 
 Prove the checker can fail before trusting it: run step 4 with `-Version 9.9.9` (must print `FAIL  uninstall entry:
-DisplayVersion` and exit 1), and step 7 while the app is still installed (must fail 5 of 6).
+DisplayVersion` and exit 1), and step 7 while the app is still installed (must fail 5 of 7).
 
 What a silent uninstall leaves, on purpose. Measured after a signed-out start: the settings file
 `%APPDATA%\beebeeb-test\desktop.toml` and the install-location key `HKCU\Software\beebeeb\Beebeeb Test` (the 0.8.25
@@ -131,10 +136,10 @@ uninstaller leaves `HKCU\Software\beebeeb\Beebeeb` the same way); that start mad
 a signed-in session, also: the state folder `%LOCALAPPDATA%\io.beebeeb.app.test`, the scratch and cache folders
 `%TEMP%\beebeeb-test` and `%LOCALAPPDATA%\beebeeb-test`, the rest of `%APPDATA%\beebeeb-test` (for example
 `Changes not sent`, where a sign-out keeps unsent changes), the `io.beebeeb.app.test/…` credentials and the
-Explorer sync root (spec §5). "Delete the application data" removes only `%APPDATA%\io.beebeeb.app.test` and
-`%LOCALAPPDATA%\io.beebeeb.app.test`. After it, a test build that was signed in does not start again (one line on
-stderr and the start-refusal box, exit 2): its stored credentials are left with no local data to say which server
-they were made for, so no server gets them. It starts once those `io.beebeeb.app.test/…` credentials are removed too.
+Explorer sync root (spec §5). "Delete the application data" removes `%APPDATA%\io.beebeeb.app.test`,
+`%LOCALAPPDATA%\io.beebeeb.app.test`, both `beebeeb-test` folders and those credentials. It never deletes a person's own
+copies: `Changes not sent` (in `%APPDATA%\beebeeb-test`, and in the state folder) and `Replaced on this PC` (in the state
+folder) stay, and the uninstaller says where.
 
 No step changed anything of the real Beebeeb (`%LOCALAPPDATA%\Beebeeb`, `%LOCALAPPDATA%\io.beebeeb.app`,
 `%APPDATA%\beebeeb`, `%APPDATA%\io.beebeeb.app`, its registry keys, shortcuts and `io.beebeeb.app/…` credentials),
@@ -245,7 +250,10 @@ Variants, each a full run from step 3 (uninstall "Beebeeb Test" first, keep `$da
   `& "$work\site\Beebeeb_0.9.0_x64-setup.exe" /P /R /UPDATE` by hand): same assertions.
 - **B3, from an MSI install:** in step 3 build with `--bundles msi`, install the `.msi`; expected: one UAC prompt
   (the MSI is removed), then a per-user install; `verify-install.ps1` must still report exactly one uninstall
-  entry.
+  entry. Start at login can only be checked with the release identity on both sides: the two test builds' programs have
+  different names, so the value is left alone. Turn it on in the 0.8.25 app first; afterwards
+  `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).Beebeeb` must name the per-user exe with
+  `--autostart`.
 - **B4, the bridge** (after the `main` lane has built 0.8.25 from
   `docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`): write the manifest to `desktop\v2\stable.json`, sign it
   (`bun run tauri signer sign`), keep a `desktop\latest.json` that still says 0.8.25; expected: the server shows

@@ -28,7 +28,7 @@ pub(super) const CLIENT_HEADER_VALUE: &str = "desktop";
 
 pub(super) const CLIENT_VERSION_HEADER_NAME: &str = "X-Beebeeb-Client-Version";
 
-pub(super) const CLIENT_VERSION_HEADER_VALUE: &str = match option_env!("BEEBEEB_RELEASE_VERSION") {
+pub(crate) const CLIENT_VERSION_HEADER_VALUE: &str = match option_env!("BEEBEEB_RELEASE_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
@@ -39,12 +39,48 @@ pub(super) const CLIENT_VERSION_HEADER_VALUE: &str = match option_env!("BEEBEEB_
 // server behaviour it gates, never globally. For this client those are the upload session (init, chunk,
 // complete) and the metadata update (`PATCH /api/v1/files/{id}`): the server refuses a v2-protocol write
 // without `file-write-v2` once v1 writes end, and a new name for a version-protected file without
-// `version-metadata-v1`. The value is the one core's own client sends (`beebeeb-client`
+// `version-metadata-v1`. A write into an item somebody else shared adds one word ([`SealedFor`]). The value is the one
+// core's own client sends (`beebeeb-client`
 // `NATIVE_CAPABILITIES`, `beebeeb-transfer` `V2_WRITE_CAPABILITIES`); neither constant is public, so it
 // is spelled here and pinned by a test.
 pub(super) const CAPABILITIES_HEADER_NAME: &str = beebeeb_core::direct_transfer::CAPABILITIES_HEADER;
 
 pub(super) const WRITE_CAPABILITIES: &str = "file-write-v2, version-metadata-v1";
+
+/// [`WRITE_CAPABILITIES`] and the word of a write into somebody else's item ([`SealedFor::ItsOwner`]).
+const SHARED_WRITE_CAPABILITIES: &str = "file-write-v2, version-metadata-v1, shared-write-v1";
+
+const SHARED_WRITE_CAPABILITY: &str = "shared-write-v1";
+
+/// Who can open what a write call sends. A write into an item of somebody else declares `shared-write-v1`: the promise
+/// that every name and all content it carries is sealed with the key the item's owner has. So this is not a guess about
+/// the item: a call takes [`SealedFor::ItsOwner`] only together with the key from the share (`engine_bridge`'s
+/// `SharedMaterial`), or when it carries nothing sealed at all (a trash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedFor {
+    /// An item of this account, sealed with its own key. Never declared as anything else.
+    ThisAccount,
+    /// An item somebody else shared with this account.
+    ItsOwner,
+}
+
+impl SealedFor {
+    /// What an upload session's calls and a metadata update declare.
+    pub(super) fn write_capabilities(self) -> &'static str {
+        match self {
+            SealedFor::ThisAccount => WRITE_CAPABILITIES,
+            SealedFor::ItsOwner => SHARED_WRITE_CAPABILITIES,
+        }
+    }
+
+    /// What a move to the Trash declares: nothing for an item of this account.
+    pub(super) fn trash_capability(self) -> Option<&'static str> {
+        match self {
+            SealedFor::ThisAccount => None,
+            SealedFor::ItsOwner => Some(SHARED_WRITE_CAPABILITY),
+        }
+    }
+}
 
 /// Builds a `HeaderMap` carrying the writer-provenance headers, for
 /// `reqwest::ClientBuilder::default_headers`. Shared by [`ApiClient::new`] and

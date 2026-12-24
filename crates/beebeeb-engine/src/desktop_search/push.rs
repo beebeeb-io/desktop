@@ -22,6 +22,12 @@
 //! kept, and what cannot be read is replaced. While some owned items are blocked (the listing is partial) every page of
 //! a bucket is read and nothing is removed, as before.
 //!
+//! The names of a few buckets at a time ([`READ_AT_ONCE`]) are read from `state.db` in one pass over them
+//! (`names::read_buckets`), made into pages a bucket at a time and dropped. A bucket whose number is not known is visited
+//! too: the read makes the number, and says whether there is anything to push. A bucket whose names changed since the
+//! pass began, or since they were read, is left for the next pass: its pages would not be what the kept number says, and
+//! a sign-out that empties the index meanwhile must not empty the server's.
+//!
 //! Every request counts against a [`RequestBudget`]; when it is spent the pass stops, says so once per window, and
 //! the next pass waits until the window has slid. A failed request does not undo the buckets already done: the bucket
 //! it hit stays for the next pass, the others go on.
@@ -33,11 +39,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use beebeeb_core::kdf::MasterKey;
-use beebeeb_core::search_index::{EncryptedShard, SearchIndex};
+use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::digest::BucketDigests;
-use super::{IncrementalLocalIndex, LocalSearchIndex, SearchIndexSyncSummary, SearchShardStore, StoreFuture};
+use super::names::BucketNames;
+use super::{IncrementalLocalIndex, SearchIndexSyncSummary, SearchShardStore, StoreFuture, names};
+use crate::account_binding::Identity;
 use crate::api_client::{DesktopApiError, SearchShardRef};
 use crate::state_db::StateDb;
 
@@ -60,11 +68,12 @@ const BULK_DIRTY_BUCKETS: usize = 16;
 const QUIET_BEFORE_A_BULK_PUSH: Duration = Duration::from_secs(20);
 /// A change that never stops does not hold the push back longer than this.
 const LONGEST_HOLD: Duration = Duration::from_secs(10 * 60);
-/// Core clones the whole index for every encryption it is asked for, so the buckets are encrypted in groups.
-const BUCKETS_PER_ENCRYPTION: usize = 16;
 /// A pass whose buckets fail this many times in a row stops: the server is not answering this device.
 const FAILED_BUCKETS_IN_A_ROW: usize = 3;
 const PROGRESS_FORMAT: u32 = 1;
+/// The names of this many buckets are held at once (some 2 MB each in a library of 340,000 files). One changed name is in
+/// a handful of buckets, so one read serves it.
+const READ_AT_ONCE: usize = 16;
 
 /// Where "now" comes from: the system clock, or a test's.
 pub trait SearchClock: Send + Sync {
@@ -363,9 +372,12 @@ impl Progress {
         self.buckets.get(&bucket).and_then(|r| r.pushed).map(|Hex(d)| d)
     }
 
-    /// Whether `bucket` has anything to do: its number is not the one it was pushed with, or it was never pushed and
-    /// holds something (here, or, when `on_server`, on the server: those are looked at once).
-    fn needs_a_visit(&self, bucket: u32, current: u128, on_server: bool) -> bool {
+    /// Whether `bucket` has anything to do: its number is not known or not the one it was pushed with, or it was never
+    /// pushed and holds something (here, or, when `on_server`, on the server: those are looked at once).
+    fn needs_a_visit(&self, bucket: u32, current: Option<u128>, on_server: bool) -> bool {
+        let Some(current) = current else {
+            return true;
+        };
         match self.pushed(bucket) {
             Some(pushed) => pushed != current,
             None => current != 0 || on_server,
@@ -376,7 +388,10 @@ impl Progress {
 /// One bucket to visit in a pass.
 struct Visit {
     bucket: u32,
-    current: u128,
+    /// The number the bucket has here; `None`: not known until its names are read.
+    current: Option<u128>,
+    /// What the server holds in the bucket is looked at once.
+    on_server: bool,
     /// The pages the server holds for the bucket and their versions.
     server: BTreeMap<u32, i64>,
     /// The pages to read first: the ones this device cannot vouch for (all of them while the listing is partial).
@@ -386,7 +401,8 @@ struct Visit {
 impl Visit {
     fn new(
         bucket: u32,
-        current: u128,
+        current: Option<u128>,
+        on_server: bool,
         server: BTreeMap<u32, i64>,
         record: Option<&BucketRecord>,
         partial: bool,
@@ -399,6 +415,7 @@ impl Visit {
         Self {
             bucket,
             current,
+            on_server,
             server,
             read,
         }
@@ -449,10 +466,23 @@ fn is_a_conflict(error: &anyhow::Error) -> bool {
     )
 }
 
+/// What the pages of a group say of files that the names of one bucket must know to be merged as if the whole group was
+/// in memory: a name this device replaced or knows to be gone, whose record is in another bucket than its words.
+#[derive(Default)]
+struct Elsewhere {
+    /// The pages (bucket, place in what was read of it) with those records.
+    pages: BTreeSet<(u32, usize)>,
+    /// The files among them this device has under another name.
+    renamed: BTreeSet<String>,
+}
+
 struct Pass<'a, T: SearchShardStore> {
     db: &'a StateDb,
-    local: &'a LocalSearchIndex,
-    digests: &'a BucketDigests,
+    files: usize,
+    /// Whose names the pass began with.
+    owner: Option<Identity>,
+    /// The numbers that were not known are filled in as the buckets are read.
+    digests: &'a mut BucketDigests,
     store: &'a T,
     budget: &'a RequestBudget,
     master: MasterKey,
@@ -475,17 +505,15 @@ impl<T: SearchShardStore> Pass<'_, T> {
 
         // What the server holds in a bucket this device has nothing for is looked at once (it may hold what no key opens),
         // but not before this device has any name: a computer that has not synced yet has nothing to merge with.
-        let looks_at_the_server = self.local.index.file_count() > 0;
+        let looks_at_the_server = self.files > 0;
         let mut visits = Vec::new();
         for bucket in 0..self.shards {
             let current = self.digests.get(bucket);
             let server = remote.remove(&bucket).unwrap_or_default();
-            if self
-                .progress
-                .needs_a_visit(bucket, current, looks_at_the_server && !server.is_empty())
-            {
+            let on_server = looks_at_the_server && !server.is_empty();
+            if self.progress.needs_a_visit(bucket, current, on_server) {
                 let record = self.progress.buckets.get(&bucket);
-                visits.push(Visit::new(bucket, current, server, record, self.partial));
+                visits.push(Visit::new(bucket, current, on_server, server, record, self.partial));
             }
         }
         // Buckets the server has never had from this device come first: a first push finishes in the windows it needs
@@ -569,7 +597,47 @@ impl<T: SearchShardStore> Pass<'_, T> {
         Ok(())
     }
 
-    async fn merge_group(&mut self, group: Vec<Visit>) -> anyhow::Result<()> {
+    /// The names of the buckets of `visits` that hold any, in one read of `state.db`, and the numbers that were not known.
+    fn read_names(&mut self, visits: &mut [Visit]) -> anyhow::Result<BTreeMap<u32, BucketNames>> {
+        let asked: Vec<(u32, Option<u128>)> = visits
+            .iter()
+            .filter(|visit| visit.current != Some(0))
+            .map(|visit| (visit.bucket, visit.current))
+            .collect();
+        let mut read = BTreeMap::new();
+        for (names, (bucket, _)) in names::read_buckets(self.db, &asked)?.into_iter().zip(asked) {
+            if let Some(number) = names.number {
+                self.digests.made(bucket, number);
+                visits
+                    .iter_mut()
+                    .filter(|visit| visit.bucket == bucket)
+                    .for_each(|visit| visit.current = Some(number));
+            }
+            read.insert(bucket, names);
+        }
+        Ok(read)
+    }
+
+    /// The number to push the bucket of `visit` with, now that its names (`None`: it holds none) are read; `None` when
+    /// they changed since the pass began or since they were read, or there turns out to be nothing to push. A number that
+    /// was made just now says nothing of the pass's beginning: the index must still be whole and of the same account.
+    fn number_to_push(&self, visit: &Visit, names: Option<&BucketNames>) -> anyhow::Result<Option<u128>> {
+        let Some(number) = names.map_or(visit.current, |names| names.number) else {
+            return Ok(None);
+        };
+        let push = self.progress.needs_a_visit(visit.bucket, Some(number), visit.on_server)
+            && self.db.search_bucket_numbers(self.shards)?.get(visit.bucket as usize) == Some(&Some(number))
+            && names::search_index_built(self.db)
+            && self.db.owner()? == self.owner;
+        Ok(push.then_some(number))
+    }
+
+    /// Core's pages of `bucket`, from the index that was filled for it.
+    fn pages_of(&self, bucket: u32, index: &SearchIndex) -> anyhow::Result<Vec<EncryptedShard>> {
+        Ok(index.encrypt_buckets(&self.master, &BTreeSet::from([bucket]))?)
+    }
+
+    async fn merge_group(&mut self, mut group: Vec<Visit>) -> anyhow::Result<()> {
         let mut readable: BTreeMap<u32, Vec<EncryptedShard>> = BTreeMap::new();
         let mut unreadable: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut failed: BTreeSet<u32> = BTreeSet::new();
@@ -586,46 +654,147 @@ impl<T: SearchShardStore> Pass<'_, T> {
             }
         }
 
+        group.retain(|visit| !failed.contains(&visit.bucket));
         let with_content: BTreeSet<u32> = group
             .iter()
-            .filter(|v| v.current != 0 && !failed.contains(&v.bucket))
-            .map(|v| v.bucket)
+            .filter(|visit| visit.current != Some(0))
+            .map(|visit| visit.bucket)
             .collect();
-        let pages = if with_content.is_empty() {
+        // The names known to be gone: they go out of what other devices indexed.
+        let gone = if self.partial || with_content.is_empty() {
             Vec::new()
         } else {
-            // What other devices indexed, with every local name on top (a name this device renamed replaces the
-            // other device's entry for it), and the names known to be gone out.
-            let foreign: Vec<EncryptedShard> = group
-                .iter()
-                .flat_map(|v| readable.remove(&v.bucket).unwrap_or_default())
-                .collect();
-            let mut merged = SearchIndex::from_encrypted_shards(&self.master, &foreign, self.shards)?;
-            for (id, record) in &self.local.records {
-                merged.upsert(id, &record.name);
-            }
-            if !self.partial {
-                for entry in self.db.list_owned_key_records()? {
-                    if self.db.get_file(&entry.file_id)?.is_none() {
-                        merged.remove(&entry.file_id);
-                    }
+            self.db.key_records_without_a_file()?
+        };
+        let in_one_read = group.len() <= READ_AT_ONCE;
+        let mut elsewhere = BTreeMap::new();
+        let mut read = BTreeMap::new();
+        for some in group.chunks_mut(READ_AT_ONCE) {
+            read = self.read_names(some)?;
+            for visit in some.iter() {
+                let shards = readable.get(&visit.bucket).map_or(&[][..], Vec::as_slice);
+                let names = read.get(&visit.bucket);
+                self.elsewhere(visit.bucket, shards, names, &with_content, &gone, &mut elsewhere)?;
+                if names.is_some_and(|names| names.number.is_none()) {
+                    failed.insert(visit.bucket);
                 }
             }
-            merged.encrypt_buckets(&self.master, &with_content)?
-        };
-
-        for visit in &group {
-            if failed.contains(&visit.bucket) {
-                continue;
+        }
+        // A bucket that changed while it was read is left. The rest is not read again when it was read in one go.
+        group.retain(|visit| !failed.contains(&visit.bucket));
+        for some in group.chunks_mut(READ_AT_ONCE) {
+            if !in_one_read {
+                read = self.read_names(some)?;
             }
-            let ours: Vec<&EncryptedShard> = pages.iter().filter(|s| s.bucket == visit.bucket).collect();
-            let bad = unreadable.remove(&visit.bucket).unwrap_or_default();
-            match self.write_merged(visit, &ours, &bad).await {
-                Ok(()) => self.bucket_done(),
-                Err(error) => self.bucket_failed(visit.bucket, error)?,
+            for visit in some.iter() {
+                let names = read.remove(&visit.bucket);
+                let Some(number) = self.number_to_push(visit, names.as_ref())? else {
+                    continue;
+                };
+                let pages = match &names {
+                    Some(names) if number != 0 => {
+                        let elsewhere = elsewhere.remove(&visit.bucket).unwrap_or_default();
+                        self.merged_pages(names, visit, &readable, &elsewhere, &gone)?
+                    }
+                    _ => Vec::new(),
+                };
+                drop(names);
+                let bad = unreadable.remove(&visit.bucket).unwrap_or_default();
+                match self.write_merged(visit, number, &pages, &bad).await {
+                    Ok(()) => self.bucket_done(),
+                    Err(error) => self.bucket_failed(visit.bucket, error)?,
+                }
             }
         }
         Ok(())
+    }
+
+    /// Adds to `out`, for each bucket of `wanted`, which of the pages (`shards`) of the bucket `home` it is merged with
+    /// ([`Elsewhere`]). Core drops a word a file no longer has only from an index that holds the file's old record, and
+    /// that record is in the bucket of the file's id, not of the word. `names`: what this device has in `home`.
+    fn elsewhere(
+        &self,
+        home: u32,
+        shards: &[EncryptedShard],
+        names: Option<&BucketNames>,
+        wanted: &BTreeSet<u32>,
+        gone: &[String],
+        out: &mut BTreeMap<u32, Elsewhere>,
+    ) -> anyhow::Result<()> {
+        if wanted.iter().all(|bucket| *bucket == home) {
+            return Ok(());
+        }
+        // Each page twice: `remove` says whether it holds a file's record, `upsert` which buckets a new name changes.
+        let mut pages = Vec::new();
+        for (place, shard) in shards.iter().enumerate() {
+            let page = SearchIndex::from_encrypted_shards(&self.master, std::slice::from_ref(shard), self.shards)?;
+            if !page.is_empty() {
+                pages.push(((home, place), page.clone(), page));
+            }
+        }
+        if pages.is_empty() {
+            return Ok(());
+        }
+        for id in gone {
+            for (at, _, page) in &mut pages {
+                for bucket in page.remove(id).into_iter().filter(|b| *b != home && wanted.contains(b)) {
+                    out.entry(bucket).or_default().pages.insert(*at);
+                }
+            }
+        }
+        for (id, name) in names.into_iter().flat_map(BucketNames::files) {
+            for (at, holds, page) in &mut pages {
+                if holds.remove(id).is_empty() {
+                    continue;
+                }
+                for bucket in page
+                    .upsert(id, name)
+                    .into_iter()
+                    .filter(|b| *b != home && wanted.contains(b))
+                {
+                    let bucket = out.entry(bucket).or_default();
+                    bucket.pages.insert(*at);
+                    bucket.renamed.insert(id.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The pages of a bucket: what other devices indexed in it, with every local name on top (a name this device renamed
+    /// replaces the other device's entry for it), and the names known to be gone out.
+    fn merged_pages(
+        &self,
+        names: &BucketNames,
+        visit: &Visit,
+        readable: &BTreeMap<u32, Vec<EncryptedShard>>,
+        elsewhere: &Elsewhere,
+        gone: &[String],
+    ) -> anyhow::Result<Vec<EncryptedShard>> {
+        let foreign: Vec<EncryptedShard> = readable
+            .get(&visit.bucket)
+            .into_iter()
+            .flatten()
+            .chain(
+                elsewhere
+                    .pages
+                    .iter()
+                    .filter_map(|(bucket, place)| readable.get(bucket)?.get(*place)),
+            )
+            .cloned()
+            .collect();
+        let mut merged = SearchIndex::from_encrypted_shards(&self.master, &foreign, self.shards)?;
+        drop(foreign);
+        for id in &elsewhere.renamed {
+            if let Some(name) = self.db.search_name(id)? {
+                merged.upsert(id, &name);
+            }
+        }
+        names.put_in(&mut merged);
+        for id in gone {
+            merged.remove(id);
+        }
+        self.pages_of(visit.bucket, &merged)
     }
 
     /// Reads the pages of `visit` this device cannot vouch for. A page that does not read is returned apart; while the
@@ -663,7 +832,8 @@ impl<T: SearchShardStore> Pass<'_, T> {
     async fn write_merged(
         &mut self,
         visit: &Visit,
-        pages: &[&EncryptedShard],
+        number: u128,
+        pages: &[EncryptedShard],
         bad: &BTreeSet<u32>,
     ) -> anyhow::Result<()> {
         let bucket = visit.bucket;
@@ -673,7 +843,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
         self.report.pages.insert(bucket, (pages.len(), 0));
         let mut ours = BTreeMap::new();
         for shard in pages {
-            let put = self.store.put_shard((*shard).clone()).await?;
+            let put = self.store.put_shard(shard.clone()).await?;
             self.report.put += 1;
             self.report.pages.entry(bucket).and_modify(|p| p.1 += 1);
             ours.insert(shard.page, put.version);
@@ -682,7 +852,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
         // With local names in the bucket every page beyond the ones written goes (what was in them is in those). With
         // none, what cannot be read goes and what this device wrote (the version still the server's); what another
         // device wrote stays. While the listing is partial nothing else is ever taken out.
-        let stale: Vec<u32> = if visit.current != 0 {
+        let stale: Vec<u32> = if number != 0 {
             visit.server.keys().copied().filter(|page| *page >= wanted).collect()
         } else if self.partial {
             Vec::new()
@@ -699,23 +869,29 @@ impl<T: SearchShardStore> Pass<'_, T> {
             self.report.delete += 1;
         }
         let record = self.progress.record(bucket);
-        record.pushed = Some(Hex(visit.current));
+        record.pushed = Some(Hex(number));
         record.ours = ours;
         Ok(())
     }
 
-    /// The buckets every page of which on the server is this device's: made from the local index alone, in groups.
-    async fn plain_phase(&mut self, visits: Vec<Visit>) -> anyhow::Result<()> {
-        for group in visits.chunks(BUCKETS_PER_ENCRYPTION) {
-            let with_content: BTreeSet<u32> = group.iter().filter(|v| v.current != 0).map(|v| v.bucket).collect();
-            let pages = if with_content.is_empty() {
-                Vec::new()
-            } else {
-                self.local.index.encrypt_buckets(&self.master, &with_content)?
-            };
-            for visit in group {
-                let ours: Vec<&EncryptedShard> = pages.iter().filter(|s| s.bucket == visit.bucket).collect();
-                match self.write_plain(visit, &ours).await {
+    /// The buckets every page of which on the server is this device's: made from the local index alone.
+    async fn plain_phase(&mut self, mut visits: Vec<Visit>) -> anyhow::Result<()> {
+        for some in visits.chunks_mut(READ_AT_ONCE) {
+            let mut read = self.read_names(some)?;
+            for visit in some.iter() {
+                let names = read.remove(&visit.bucket);
+                let Some(number) = self.number_to_push(visit, names.as_ref())? else {
+                    continue;
+                };
+                let pages = match names {
+                    Some(names) if number != 0 => {
+                        let mut index = SearchIndex::new(self.shards);
+                        names.put_in(&mut index);
+                        self.pages_of(visit.bucket, &index)?
+                    }
+                    _ => Vec::new(),
+                };
+                match self.write_plain(visit, number, &pages).await {
                     Ok(()) => self.bucket_done(),
                     Err(error) => self.bucket_failed(visit.bucket, error)?,
                 }
@@ -726,7 +902,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
 
     /// Puts the pages of a bucket that were not put for this very content, removes the ones beyond them, and keeps the
     /// place after every page: a push cut at any request goes on from the next page.
-    async fn write_plain(&mut self, visit: &Visit, pages: &[&EncryptedShard]) -> anyhow::Result<()> {
+    async fn write_plain(&mut self, visit: &Visit, number: u128, pages: &[EncryptedShard]) -> anyhow::Result<()> {
         let bucket = visit.bucket;
         let wanted = pages.len() as u32;
         self.report.pages.insert(bucket, (pages.len(), 0));
@@ -734,9 +910,9 @@ impl<T: SearchShardStore> Pass<'_, T> {
         // From the first page put the bucket on the server is neither what it was nor what it will be. It is "pushed"
         // again when all of it is, so a change taken back meanwhile does not make a half-written bucket look done.
         record.pushed = None;
-        if record.building.as_ref().is_none_or(|b| b.digest != Hex(visit.current)) {
+        if record.building.as_ref().is_none_or(|b| b.digest != Hex(number)) {
             record.building = Some(Building {
-                digest: Hex(visit.current),
+                digest: Hex(number),
                 done: BTreeSet::new(),
             });
         }
@@ -753,7 +929,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
             if in_place {
                 self.report.skipped += 1;
             } else {
-                let put = self.store.put_shard((*shard).clone()).await?;
+                let put = self.store.put_shard(shard.clone()).await?;
                 self.report.put += 1;
                 let record = self.progress.record(bucket);
                 record.ours.insert(page, put.version);
@@ -770,7 +946,7 @@ impl<T: SearchShardStore> Pass<'_, T> {
         }
         let record = self.progress.record(bucket);
         record.ours.retain(|page, _| *page < wanted);
-        record.pushed = Some(Hex(visit.current));
+        record.pushed = Some(Hex(number));
         record.building = None;
         Ok(())
     }
@@ -866,15 +1042,22 @@ impl SearchSyncState {
         index: &IncrementalLocalIndex,
         store: &impl SearchShardStore,
     ) -> Option<anyhow::Result<SearchIndexSyncSummary>> {
-        let local = index.local()?;
+        let files = index.file_count()?;
         let now = self.clock.now();
         self.notice_changes(index, now);
         if self.retry_after.is_some_and(|at| now < at) {
             return None;
         }
         self.progress.load_once(db);
-        let digests = index.digests();
-        let to_write = (0..local.index.num_shards())
+        let mut digests = index.digests().clone();
+        if !digests.all_known() {
+            // A pass since the last refresh may have made them.
+            digests = match names::known_digests(db) {
+                Ok(known) => known,
+                Err(error) => return Some(Err(error)),
+            };
+        }
+        let to_write = (0..DEFAULT_NUM_SHARDS)
             .filter(|bucket| self.progress.needs_a_visit(*bucket, digests.get(*bucket), false))
             .count();
         let fresh_due = self
@@ -883,20 +1066,24 @@ impl SearchSyncState {
         if to_write == 0 && !fresh_due {
             return None;
         }
+        // Emptied, or being made again: what is in it is not the library.
+        if !names::search_index_built(db) {
+            return None;
+        }
         if to_write >= BULK_DIRTY_BUCKETS && self.still_changing(now) {
             return None;
         }
         self.last_change_at = None;
         self.first_change_at = None;
-        Some(self.run_pass(db, local, digests, store).await)
+        Some(self.run_pass(db, files, digests, store).await)
     }
 
     /// One pass over what changed. Whatever it did stays done, whatever it ends with.
     async fn run_pass(
         &mut self,
         db: &StateDb,
-        local: &LocalSearchIndex,
-        digests: &BucketDigests,
+        files: usize,
+        mut digests: BucketDigests,
         store: &impl SearchShardStore,
     ) -> anyhow::Result<SearchIndexSyncSummary> {
         let budget = Arc::clone(&self.budget);
@@ -906,29 +1093,31 @@ impl SearchSyncState {
         };
         let taken_before = budget.taken();
         let mut report = PassReport::default();
-        let outcome = match db.list_owned_key_records() {
-            Ok(records) => {
-                let partial = records.iter().any(|r| r.blocked_fingerprint.is_some());
-                Pass {
+        let begun = db
+            .has_blocked_key_record()
+            .and_then(|partial| Ok((partial, db.owner()?)));
+        let outcome = match begun {
+            Ok((partial, owner)) => {
+                let mut pass = Pass {
                     db,
-                    local,
-                    digests,
+                    files,
+                    owner,
+                    digests: &mut digests,
                     store: &budgeted,
                     budget: &budget,
                     master: MasterKey::from_bytes(store.master_key_bytes()),
                     partial,
-                    shards: local.index.num_shards(),
+                    shards: DEFAULT_NUM_SHARDS,
                     progress: &mut self.progress,
                     report: &mut report,
-                }
-                .run()
-                .await
+                };
+                pass.run().await
             }
             Err(error) => Err(error.into()),
         };
         self.progress.save(db);
         report.requests = usize::try_from(budget.taken() - taken_before).unwrap_or(usize::MAX);
-        let left = self.pages_left(local, digests, &report);
+        let left = self.pages_left(&digests, &report);
         if report.requests > 0 {
             tracing::info!(
                 pages_pushed = report.put,
@@ -946,12 +1135,12 @@ impl SearchSyncState {
                 self.failures = 0;
                 self.retry_after = None;
                 Ok(SearchIndexSyncSummary {
-                    indexed_file_count: local.index.file_count(),
+                    indexed_file_count: files,
                     remote_manifest_count: report.manifest,
                     put_count: report.put,
                     get_count: report.get,
                     delete_count: report.delete,
-                    num_shards: local.index.num_shards(),
+                    num_shards: DEFAULT_NUM_SHARDS,
                     pages_left: left,
                     requests: report.requests,
                 })
@@ -982,18 +1171,18 @@ impl SearchSyncState {
 
     /// The pages still to put: exact for the buckets this pass made pages for, an estimate (the pages a bucket has
     /// had, else the average of this pass's) for the buckets it did not get to.
-    fn pages_left(&self, local: &LocalSearchIndex, digests: &BucketDigests, report: &PassReport) -> usize {
+    fn pages_left(&self, digests: &BucketDigests, report: &PassReport) -> usize {
         let made: usize = report.pages.values().map(|(pages, _)| pages).sum();
         let average = if report.pages.is_empty() {
             1
         } else {
             made.div_ceil(report.pages.len()).max(1)
         };
-        (0..local.index.num_shards())
-            .filter(|bucket| self.progress.pushed(*bucket) != Some(digests.get(*bucket)))
+        (0..DEFAULT_NUM_SHARDS)
+            .filter(|bucket| self.progress.needs_a_visit(*bucket, digests.get(*bucket), false))
             .map(|bucket| match report.pages.get(&bucket) {
                 Some((pages, in_place)) => pages.saturating_sub(*in_place),
-                None if digests.get(bucket) == 0 => 0,
+                None if digests.get(bucket) == Some(0) => 0,
                 None => self
                     .progress
                     .buckets
@@ -1008,10 +1197,10 @@ impl SearchSyncState {
 /// Push the local names once, now, whatever the cap (a caller that asks for a push gets it).
 pub(super) async fn sync_local_index_to_store(
     db: &StateDb,
-    local: &LocalSearchIndex,
     store: &impl SearchShardStore,
 ) -> anyhow::Result<SearchIndexSyncSummary> {
     let mut state = SearchSyncState::with_budget(RequestBudget::new(usize::MAX, REQUEST_WINDOW));
-    let digests = BucketDigests::scan(local);
-    state.run_pass(db, local, &digests, store).await
+    names::refresh(db, &|| false)?;
+    let digests = names::known_digests(db)?;
+    state.run_pass(db, db.search_name_count()?, digests, store).await
 }

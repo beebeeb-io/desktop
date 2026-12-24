@@ -10,10 +10,10 @@ pub(super) fn test_bridge(db_path: &Path) -> EngineBridge {
 
 pub(super) fn test_bridge_with_api(db_path: &Path, base_url: String, master_key: [u8; 32]) -> EngineBridge {
     let db = Arc::new(StateDb::open(db_path).unwrap());
-    let api = Arc::new(
-        ApiClient::new(base_url, "token".into(), master_key)
-            .with_rate_limits(std::time::Duration::from_millis(10), std::time::Duration::from_millis(100)),
-    );
+    let api = Arc::new(ApiClient::new(base_url, "token".into(), master_key).with_rate_limits(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(100),
+    ));
     EngineBridge::new(&crate::identity::REAL, db, api)
 }
 
@@ -35,19 +35,28 @@ pub(super) struct UploadMockServer {
     pub(super) shutdown: Arc<AtomicBool>,
 }
 
+/// A chunk the server could not take: tried again.
+const CHUNK_FAILS: &str = "500 Internal Server Error";
+
 impl UploadMockServer {
     pub(super) fn start(fail_chunk: bool) -> Self {
-        Self::start_inner(fail_chunk, false)
+        Self::start_inner(fail_chunk.then_some(CHUNK_FAILS), false)
+    }
+
+    /// Variant whose chunk is refused with an answer waiting does not cure and that leaves the session open (422): such
+    /// an upload uses up its attempts. After a 500 it is tried again without end.
+    pub(super) fn start_refusing_the_chunk() -> Self {
+        Self::start_inner(Some("422 Unprocessable Entity"), false)
     }
 
     /// Variant whose `PUT …/thumbnail` responses are 500s — drives the
     /// task-1700 diagnosability test (failed post-complete work must be
     /// visible on the outcome, never silent).
     pub(super) fn start_failing_thumbnail_uploads(fail_chunk: bool) -> Self {
-        Self::start_inner(fail_chunk, true)
+        Self::start_inner(fail_chunk.then_some(CHUNK_FAILS), true)
     }
 
-    pub(super) fn start_inner(fail_chunk: bool, fail_thumbnails: bool) -> Self {
+    fn start_inner(chunk_answer: Option<&'static str>, fail_thumbnails: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -68,7 +77,7 @@ impl UploadMockServer {
                 // post-complete thumbnail work: every mock response says
                 // `Connection: close`, so the thumbnail PUTs need a fresh
                 // accept, and under enough runner load the decode + 2×
-                // WebP-encode + blurhash + encrypt gap exceeds the window.
+                // WebP-encode + encrypt gap exceeds the window.
                 // The listener then dies first, the upload fails with a
                 // connection error, the product's warn swallows it (no
                 // subscriber in tests), and the test panicked at the
@@ -123,7 +132,7 @@ impl UploadMockServer {
                                 "200 OK",
                                 serde_json::json!({ "id": id, "name_encrypted": name, "is_folder": false }),
                             ),
-                            None => upload_mock_response(&request, fail_chunk, fail_thumbnails),
+                            None => upload_mock_response(&request, chunk_answer, fail_thumbnails),
                         };
                         server_requests.lock().unwrap().push(request);
                         stream.write_all(response.as_bytes()).unwrap();

@@ -72,7 +72,7 @@ fn from_call(error: AccountCallError) -> PreviewsRefused {
     match error {
         AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
         AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
-        AccountCallError::Offline => PreviewsRefused::Offline,
+        AccountCallError::Offline | AccountCallError::Unavailable => PreviewsRefused::Offline,
         AccountCallError::ServerError | AccountCallError::Unreadable => PreviewsRefused::Failed,
     }
 }
@@ -175,6 +175,14 @@ fn media_slot(key: &MediaKey) -> MediaSlot {
     slot
 }
 
+/// The server answered, and its answer did not come in whole.
+fn answer_was_cut(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|cause| cause.is_body() || cause.is_decode())
+}
+
 /// One log line for a failed read: which call, the kind and the HTTP status. Never an id or a body.
 pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
     let status = crate::engine_bridge::error_http_status(error).map_or(0_i64, i64::from);
@@ -185,7 +193,7 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
             AccountCallError::Offline => "offline",
             AccountCallError::Unreadable => "unreadable",
             AccountCallError::NotSignedIn | AccountCallError::SessionEnded => "session_ended",
-            AccountCallError::ServerError => "server_error",
+            AccountCallError::ServerError | AccountCallError::Unavailable => "server_error",
         }
     };
     tracing::warn!(call, kind, status, "photo previews: a read failed");
@@ -199,6 +207,12 @@ impl<C: CredentialStores> Engine<C> {
     pub(super) fn forget_media_read(&self, session: SessionGeneration) {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
         *media_slot(&key).blocking_lock() = MediaKept::default();
+    }
+
+    /// Holds this engine's slot: another test's new key drops the expired slots nobody holds, also one just aged.
+    #[cfg(test)]
+    pub(super) fn hold_media_slot(&self, session: SessionGeneration) -> impl Sized + use<C> {
+        media_slot(&(session, self.config.account_id.clone(), self.config.api_base.clone()))
     }
 
     /// fixall C4: makes the kept failure of this engine's media read for `session` `by` older, so a test need not
@@ -262,11 +276,11 @@ impl<C: CredentialStores> Engine<C> {
                 let error = anyhow::Error::from(error);
                 log_read_failure("media", &error);
                 // A 401 is the session's news; Offline never reached the server, so there is nothing to damp and the
-                // link may be back at the next ask. Neither is kept (an answered failure is).
-                if matches!(
-                    super::settings_api::kind_of(&error),
-                    AccountCallError::SessionEnded | AccountCallError::Offline
-                ) {
+                // link may be back at the next ask. Neither is kept (an answered failure is, also one that reads as
+                // Offline because its body was cut off: the server made the whole list for it).
+                let kind = super::settings_api::kind_of(&error);
+                if kind == AccountCallError::SessionEnded || (kind == AccountCallError::Offline && !answer_was_cut(&error))
+                {
                     slot.failed = None;
                     return Err(error);
                 }
@@ -505,7 +519,7 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) => {
                 return match super::settings_api::kind_of(&error) {
                     AccountCallError::NotSignedIn | AccountCallError::SessionEnded => moved,
-                    AccountCallError::Offline => stopped(Stopped::Offline),
+                    AccountCallError::Offline | AccountCallError::Unavailable => stopped(Stopped::Offline),
                     _ => stopped(Stopped::Failed),
                 };
             }
@@ -707,7 +721,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -827,7 +841,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -857,7 +871,7 @@ impl<C: CredentialStores> Engine<C> {
             && self.session_is_still(session, &key)
             && self
                 .runtime
-                .block_on(api.upload_thumbnail(file_id, "large", &sealed, None))
+                .block_on(api.upload_thumbnail(file_id, "large", &sealed))
                 .is_err()
         {
             tracing::info!("generated thumbnails: the large thumbnail was not sent");

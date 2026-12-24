@@ -16,6 +16,7 @@
 //! The decisions are pure and cross-platform so the macOS suite reaches them; the Windows
 //! adapters live in `windows_cf`.
 
+use crate::engine_bridge::{ByPlace, EntryFound, entry_found, item_by_place, item_id_of};
 use crate::state_db::{FileStatus, GuardedRow, StateDb};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -235,6 +236,13 @@ pub(crate) mod identity_for_tests {
 
     thread_local! {
         static GIVEN: RefCell<HashMap<PathBuf, EntryIdentity>> = RefCell::new(HashMap::new());
+        static ORDINARY: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// What is in `folder` is ordinary files and folders, as elsewhere. Windows does not say so of a folder that is no sync
+    /// folder: there the identity of an entry reads as unreadable, and the app leaves the entry alone.
+    pub(crate) fn ordinary_in(folder: &Path) {
+        ORDINARY.with(|folders| folders.borrow_mut().push(folder.to_path_buf()));
     }
 
     pub(crate) fn names(path: &Path, file_id: &str) {
@@ -243,7 +251,10 @@ pub(crate) mod identity_for_tests {
 
     /// Only while something is there: a removed entry has no identity.
     pub(super) fn of(path: &Path) -> Option<EntryIdentity> {
-        let given = GIVEN.with(|g| g.borrow().get(path).cloned())?;
+        let ordinary = || ORDINARY.with(|folders| folders.borrow().iter().any(|folder| path.starts_with(folder)));
+        let given = GIVEN
+            .with(|g| g.borrow().get(path).cloned())
+            .or_else(|| ordinary().then_some(EntryIdentity::NotPlaceholder))?;
         std::fs::symlink_metadata(path).is_ok().then_some(given)
     }
 }
@@ -260,7 +271,8 @@ pub enum Ownership {
 }
 
 /// Task 2283: whether `identity` names `file_id`: its own id, or a provisional id this file's server id replaced
-/// (`id_aliases`). A placeholder that names no id is the row's only while no other live row has `rel_path`: two
+/// (`id_aliases`, or an upload that landed and is not on the entry yet). `rel_path` is the entry's place on disk. A
+/// placeholder that names no id is the row's only while no other live row has `rel_path`: two
 /// server items at one path are one entry, and nothing on it says whose it is. An ordinary file carries no identity;
 /// the row's content rules decide for it.
 pub fn ownership(db: &StateDb, identity: &EntryIdentity, file_id: &str, rel_path: &str) -> Ownership {
@@ -268,12 +280,12 @@ pub fn ownership(db: &StateDb, identity: &EntryIdentity, file_id: &str, rel_path
         EntryIdentity::NotPlaceholder => Ownership::Own,
         EntryIdentity::Unreadable => Ownership::Unknown,
         EntryIdentity::Names(id) if id == file_id => Ownership::Own,
-        EntryIdentity::Names(id) => match db.resolve_alias(id) {
-            Ok(Some(server_id)) if server_id == file_id => Ownership::Own,
+        EntryIdentity::Names(id) => match item_id_of(db, id) {
+            Ok(named) if named == file_id => Ownership::Own,
             Ok(_) => Ownership::Other,
             Err(_) => Ownership::Unknown,
         },
-        EntryIdentity::Nameless => match db.file_rows_at_path(rel_path) {
+        EntryIdentity::Nameless => match db.file_rows_at_disk(rel_path) {
             Ok(rows) => {
                 if rows
                     .iter()
@@ -338,9 +350,11 @@ pub struct GuardSummary {
 /// Desktop 0.8.15: how a guard pass is steered from outside. `stop` is asked before each row (the
 /// engine stopping: a lock or a sign-out must not wait for the pass, which holds the callback
 /// bridge). `progress` is told how many rows were walked after each one.
+/// `rebuilt`: a rebuilt `state.db` still owes its check of the files on disk (`local_state::RebuiltCheck`).
 pub struct GuardControl<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub progress: &'a mut dyn FnMut(usize),
+    pub rebuilt: bool,
 }
 
 fn in_population(row: &GuardedRow) -> bool {
@@ -387,6 +401,7 @@ pub fn guard_rows(
             view,
             mark,
             &clear,
+            control.rebuilt,
             &mut summary,
             &mut empty,
             &mut left_alone,
@@ -419,17 +434,17 @@ fn guard_row(
     view: &dyn Fn(&Path) -> PlatformView,
     mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     clear: &dyn Fn(&str) -> anyhow::Result<()>,
+    rebuilt: bool,
     summary: &mut GuardSummary,
     empty: &mut Vec<String>,
     left_alone: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let Some(path) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+    // Where the entry is on disk; a name Windows refuses can be the row's while the entry still has its old one. `None`
+    // also for a name Windows allows no file with: nothing is there to mark.
+    let rel = db.disk_path_of(&row.file_id, &row.path)?;
+    let Some(path) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &rel) else {
         return clear(&row.file_id);
     };
-    // Windows allows no file with this name: nothing is there to mark.
-    if cfg!(target_os = "windows") && !crate::drive_v2::case_place::windows_allows(&row.path) {
-        return clear(&row.file_id);
-    }
     let seen = view(&path);
     // Review-157 F1 (spec row 22): a file that can't be read now (held by another app) may
     // hold bytes that read in sync; its mark stays pending and is retried every tick.
@@ -446,7 +461,7 @@ fn guard_row(
     } = &seen
     {
         let named = EntryIdentity::Names(identity.clone());
-        match ownership(db, &named, &row.file_id, &row.path) {
+        match ownership(db, &named, &row.file_id, &rel) {
             Ownership::Own => {}
             Ownership::Other => {
                 left_alone.push(row.file_id.clone());
@@ -462,6 +477,26 @@ fn guard_row(
     let decision = decide_guard(&seen, row.fetched_min_version, in_population(row));
     if decision.mark_empty {
         empty.push(row.file_id.clone());
+    }
+    let partly = matches!(
+        seen,
+        PlatformView::Placeholder {
+            on_disk: OnDisk::Partly,
+            ..
+        }
+    );
+    if decision.mark_not_in_sync && partly {
+        // A version id is recorded only for a placeholder that was empty then: a fetch of this app put the bytes there,
+        // and the next open goes on with them or has them emptied. Marked, it would open only once the mark is found to be
+        // the engine's own (`fill_guard::marked_by_the_engine`).
+        if db.minted_version(&row.file_id)?.is_some() {
+            return clear(&row.file_id);
+        }
+        // After a rebuild no row says which version a cut-off download was of: emptied, and fetched at the next open.
+        if rebuilt {
+            db.mark_ranges_stale(&row.file_id)?;
+            return clear(&row.file_id);
+        }
     }
     if decision.mark_not_in_sync {
         if let Err(e) = mark(&path) {
@@ -484,11 +519,13 @@ pub fn retry_marks(
     view: &dyn Fn(&Path) -> PlatformView,
     mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     stop: &dyn Fn() -> bool,
+    rebuilt: bool,
 ) -> anyhow::Result<usize> {
     let rows = db.list_mark_pending(MARK_RETRIES_PER_TICK)?;
     let mut control = GuardControl {
         stop,
         progress: &mut |_| {},
+        rebuilt,
     };
     let summary = guard_rows(db, sync_root, &rows, view, mark, &mut control)?;
     let mut marked = summary.marked;
@@ -516,6 +553,10 @@ fn same_place(a: &str, b: &str) -> bool {
 /// a file with no row at all. A row of ANOTHER file at `rel_path` does not matter: the identity
 /// decides. An orphan that reads in sync is marked not in sync and kept on record for the check
 /// (S3); anything else is forgotten. `Ok(true)`: a mark was made.
+///
+/// 0.9.4 (R6): the entry of a live item at another place than its row's gets its line here (`entry_found`), so the mover
+/// brings it home; what is not certain now is looked at again. The rule above still decides whether its bytes need the
+/// mark and the record.
 pub fn verify_orphan(
     db: &StateDb,
     sync_root: &Path,
@@ -527,11 +568,6 @@ pub fn verify_orphan(
         db.forget_unknown_orphan(rel_path)?;
         return Ok(false);
     };
-    // Windows allows no file with this name: nothing is there.
-    if cfg!(target_os = "windows") && !crate::drive_v2::case_place::windows_allows(rel_path) {
-        db.forget_unknown_orphan(rel_path)?;
-        return Ok(false);
-    }
     let (on_disk, in_sync, identity) = match view(&path) {
         PlatformView::Placeholder {
             on_disk,
@@ -545,6 +581,28 @@ pub fn verify_orphan(
             return Ok(false);
         }
     };
+    // An id nothing knows, at the place of a live file: that file's own entry, never an orphan.
+    match item_by_place(db, &identity, rel_path)? {
+        ByPlace::No => {}
+        ByPlace::Later => return Ok(false),
+        ByPlace::Item(_) => {
+            db.forget_unknown_orphan(rel_path)?;
+            return Ok(false);
+        }
+    }
+    let identity = item_id_of(db, &identity)?;
+    match entry_found(db, sync_root, &path, &EntryIdentity::Names(identity.clone()))? {
+        EntryFound::Later => return Ok(false),
+        // The item's own entry, only not where its row is yet: a download that was cut off, as in [`guard_row`]. Marked, it
+        // would never open again.
+        EntryFound::InPlace(_) | EntryFound::Followed(_) | EntryFound::RenamedHere(_)
+            if on_disk == OnDisk::Partly && db.minted_version(&identity)?.is_some() =>
+        {
+            db.forget_unknown_orphan(rel_path)?;
+            return Ok(false);
+        }
+        _ => {}
+    }
     let owner = db.get_file(&identity)?;
     // Review-157 F7: bytes at another path than the owner's are the owner's state's business only
     // when the owner has agreed content; a row merely marked empty (its new placeholder) says
@@ -753,6 +811,7 @@ mod tests {
             &mut GuardControl {
                 stop: &|| false,
                 progress: &mut |_| {},
+                rebuilt: false,
             },
         )
     }
@@ -763,7 +822,7 @@ mod tests {
         view: &dyn Fn(&Path) -> PlatformView,
         mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
-        retry_marks(db, root, view, mark, &|| false)
+        retry_marks(db, root, view, mark, &|| false, false)
     }
 
     fn placeholder(on_disk: OnDisk, in_sync: bool) -> PlatformView {
@@ -1399,6 +1458,7 @@ mod tests {
                     walked.set(done);
                     seen.push(done);
                 },
+                rebuilt: false,
             },
         )
         .unwrap();
@@ -1436,6 +1496,7 @@ mod tests {
             &mut GuardControl {
                 stop: &|| false,
                 progress: &mut |done| seen.push(done),
+                rebuilt: false,
             },
         )
         .unwrap();

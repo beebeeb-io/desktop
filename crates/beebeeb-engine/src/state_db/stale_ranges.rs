@@ -14,13 +14,16 @@
 
 use super::*;
 
+/// `'stale'` is [`super::STALE_RANGES`]: a fetch found the bytes on disk to be of another version than the server's,
+/// or of none that can be named (a legacy row, whose listing names no version either).
 /// The rule, on a `files` row: a file whose placeholder was minted from (or a session recorded) a version that is not
 /// the one the listing shows now, with no agreed content (a copy with agreed content is the stale-copy pass's), not
-/// mid-transfer or in conflict, nothing queued for it, no held edit, not poisoned (the poison sweep owns that one).
-const STALE_RANGES_SQL: &str = "item_kind = 'file' AND status IN ('local', 'cloud_only')
+/// mid-transfer or in conflict (one in error is named: a fetch refused or cut off leaves it there), nothing queued for it, no held edit, not poisoned (the poison sweep owns that one).
+const STALE_RANGES_SQL: &str = "item_kind = 'file' AND status IN ('local', 'cloud_only', 'error')
      AND local_hash IS NULL
-     AND minted_object_version_id IS NOT NULL AND current_object_version_id IS NOT NULL
-     AND minted_object_version_id != current_object_version_id
+     AND minted_object_version_id IS NOT NULL
+     AND (minted_object_version_id = 'stale' OR (current_object_version_id IS NOT NULL
+          AND minted_object_version_id != current_object_version_id))
      AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
      AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
      AND NOT EXISTS (SELECT 1 FROM cf_poison p WHERE p.file_id = files.file_id)";
@@ -41,10 +44,23 @@ pub struct StaleRanges {
 impl StateDb {
     /// Up to `limit` rows the rule names, oldest row first.
     pub fn list_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
+        self.stale_ranges_where(STALE_RANGES_SQL, limit)
+    }
+
+    /// Of those rows, the ones a fetch marked ([`super::STALE_RANGES`]): asked on every tick, so read through their own
+    /// index (`idx_files_marked_stale`), which holds only them.
+    pub fn list_marked_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
+        self.stale_ranges_where(
+            &format!("minted_object_version_id = 'stale' AND {STALE_RANGES_SQL}"),
+            limit,
+        )
+    }
+
+    fn stale_ranges_where(&self, rule: &str, limit: usize) -> Result<Vec<StaleRanges>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT file_id, path, minted_object_version_id, size_bytes, modified_at
-             FROM files WHERE {STALE_RANGES_SQL} ORDER BY rowid LIMIT ?1"
+             FROM files WHERE {rule} ORDER BY rowid LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(StaleRanges {

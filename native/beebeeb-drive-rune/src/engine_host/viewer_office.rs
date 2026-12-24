@@ -136,6 +136,10 @@ pub(crate) trait Host: Send {
     /// The save the helper handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again,
     /// so a lock seals them and a sign-out counts them. Default: nothing.
     fn save_not_landed(&mut self) {}
+    /// A sign-out counts this document as unsaved ([`OfficeHost::counts_unsaved`]). Default: it does not.
+    fn counts_unsaved(&mut self, _as_saved: bool) -> bool {
+        false
+    }
     /// Nothing is unsaved, or a lock sealed all of it. Default: not known.
     fn draft_sealed(&self) -> bool {
         false
@@ -369,6 +373,10 @@ impl Host for Live {
 
     fn save_not_landed(&mut self) {
         self.host.save_not_landed();
+    }
+
+    fn counts_unsaved(&mut self, as_saved: bool) -> bool {
+        self.host.counts_unsaved(as_saved)
     }
 
     fn draft_sealed(&self) -> bool {
@@ -1151,6 +1159,14 @@ impl OfficeView {
     /// What is unsaved here is sealed on this PC ([`Host::draft_sealed`]).
     pub(crate) fn draft_sealed(&self) -> bool {
         self.host.borrow().as_ref().is_some_and(|host| host.draft_sealed())
+    }
+
+    /// A sign-out counts this document as unsaved ([`Host::counts_unsaved`]). `as_saved`: the window's editor holds
+    /// the saved content; an answer it did not take yet says otherwise.
+    pub(crate) fn counts_unsaved(&mut self, as_saved: bool) -> bool {
+        self.pump_edit();
+        let as_saved = as_saved && self.edit_out.is_empty();
+        self.host.get_mut().as_mut().is_some_and(|host| host.counts_unsaved(as_saved))
     }
 
     /// The window's wake for this session: rung when typing pauses and the words are due.

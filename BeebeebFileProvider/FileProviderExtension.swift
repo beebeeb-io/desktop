@@ -69,7 +69,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         for containerItemIdentifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest
     ) throws -> NSFileProviderEnumerator {
-        FileProviderEnumerator(containerIdentifier: containerItemIdentifier, ipc: ipc)
+        FileProviderEnumerator(containerIdentifier: containerItemIdentifier, ipc: ipc, domain: domain)
     }
 
     func fetchContents(
@@ -744,10 +744,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     private let containerIdentifier: NSFileProviderItemIdentifier
     private let ipc: XPCBridge
+    private let domain: NSFileProviderDomain
 
-    init(containerIdentifier: NSFileProviderItemIdentifier, ipc: XPCBridge) {
+    init(containerIdentifier: NSFileProviderItemIdentifier, ipc: XPCBridge, domain: NSFileProviderDomain) {
         self.containerIdentifier = containerIdentifier
         self.ipc = ipc
+        self.domain = domain
         super.init()
     }
 
@@ -787,6 +789,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     containerIdentifier: containerIdentifier,
                     ipc: ipc
                 )
+                ExcludedNames.offerAgain(in: domain)
                 // Stable ordering: sort the FULL list once. Slicing a sorted
                 // list keeps every page's ordering stable across re-paging.
                 let sorted = models.sorted { lhs, rhs in
@@ -883,6 +886,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     /// system's anchor, report updates/deletes, and finish with the REAL
     /// anchor. Apple (`Enum.h:170-202`): these are "really required. System
     /// performance will be severely degraded if they are not implemented."
+    /// One page of the log per call (`nextBatch`), with that page's own anchor:
+    /// the system refuses a batch far over its suggested size, and one that is
+    /// interrupted goes on from the last page it took.
     func enumerateChanges(
         for observer: NSFileProviderChangeObserver,
         from syncAnchor: NSFileProviderSyncAnchor
@@ -901,62 +907,23 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 }
 
                 let materialized: Set<String>? = Self.materializedContainersForFiltering()
-                let batch = Self.batchSize(observer)
-                var updates: [FileProviderItem] = []
-                var deletions: [NSFileProviderItemIdentifier] = []
-                var deliveredAny = false
-                var nextAnchor: String?
-
-                // Page through the daemon's log. Each reply's `next_anchor` is
-                // the resume token; the loop stops when the daemon reports
-                // the batch complete (its anchor stops advancing).
-                var cursor: String? = since == 0 ? nil : String(since)
-                while true {
-                    let response = try ipc.listChanges(sinceAnchor: cursor, limit: batch)
-                    for change in response.changes {
-                        guard Self.changeBelongsToContainer(
-                            change,
-                            container: containerIdentifier,
-                            materialized: materialized
-                        ) else {
-                            continue
-                        }
-                        switch change.kind {
-                        case "deleted":
-                            deletions.append(NSFileProviderItemIdentifier(change.fileID))
-                        default:
-                            // created/modified/reparented carry the full item
-                            // payload; a row that vanished between the change
-                            // and this poll has no payload — skip it (its
-                            // later `deleted` row, if any, reports the exit).
-                            if let item = change.item {
-                                updates.append(FileProviderItem(model: item))
-                            }
-                        }
-                    }
-                    deliveredAny = deliveredAny || !response.changes.isEmpty
-                    if let anchor = response.nextAnchor {
-                        nextAnchor = anchor
-                        // Stop when the daemon's anchor stops advancing (the
-                        // batch completed the window).
-                        if anchor == cursor {
-                            break
-                        }
-                        cursor = anchor
-                    } else {
-                        // Empty log: nothing was ever recorded.
-                        break
-                    }
+                let limit = Self.batchSize(observer)
+                let batch = try Self.nextBatch(
+                    after: since == 0 ? nil : String(since),
+                    belongs: { change in
+                        Self.changeBelongsToContainer(change, container: containerIdentifier, materialized: materialized)
+                    },
+                    page: { cursor in try ipc.listChanges(sinceAnchor: cursor, limit: limit) }
+                )
+                ExcludedNames.offerAgain(in: domain)
+                if !batch.updates.isEmpty {
+                    observer.didUpdate(batch.updates)
+                }
+                if !batch.deletions.isEmpty {
+                    observer.didDeleteItems(withIdentifiers: batch.deletions)
                 }
 
-                if !updates.isEmpty {
-                    observer.didUpdate(updates)
-                }
-                if !deletions.isEmpty {
-                    observer.didDeleteItems(withIdentifiers: deletions)
-                }
-
-                if let anchor = nextAnchor {
+                if let anchor = batch.anchor {
                     // Task 1697 review fix: the daemon's anchor is a raw
                     // decimal rowid; the system's wire anchor must be the
                     // encoded `v1:` form. A raw decimal handed to the system
@@ -967,7 +934,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                         WorkingSetStore.recordAnchor(wire)
                         observer.finishEnumeratingChanges(
                             upTo: NSFileProviderSyncAnchor(Data(wire.utf8)),
-                            moreComing: false
+                            moreComing: batch.moreComing
                         )
                     } else {
                         // Unparseable daemon anchor: do not advance the
@@ -979,7 +946,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                             moreComing: false
                         )
                     }
-                } else if deliveredAny || nextAnchor == nil {
+                } else {
                     // An empty log has no anchor yet: finish with the starting
                     // anchor so the system's cursor does not regress, and
                     // report up-to-date.
@@ -990,6 +957,49 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 }
             } catch {
                 observer.finishEnumeratingWithError(Self.changesError(error))
+            }
+        }
+    }
+
+    /// What one call reports: a page's changes for this container, the
+    /// daemon's anchor after it (nil: the log is empty), and whether the
+    /// system must ask again.
+    struct ChangeBatch {
+        var updates: [FileProviderItem] = []
+        var deletions: [NSFileProviderItemIdentifier] = []
+        var anchor: String?
+        var moreComing = false
+    }
+
+    /// The first page after `cursor` that has something for this container.
+    /// Pages with nothing for it are passed over. `page` reads one page of the
+    /// daemon's log; the log is at its end when the anchor stops advancing.
+    static func nextBatch(
+        after cursor: String?,
+        belongs: (XPCBridge.DaemonChange) -> Bool,
+        page: (String?) throws -> XPCBridge.ChangesPage
+    ) rethrows -> ChangeBatch {
+        var batch = ChangeBatch(anchor: cursor)
+        while true {
+            let response = try page(batch.anchor)
+            for change in response.changes where belongs(change) {
+                if change.kind == "deleted" {
+                    batch.deletions.append(NSFileProviderItemIdentifier(change.fileID))
+                } else if let item = change.item {
+                    // Every other kind carries the full item payload; a row
+                    // that vanished between the change and this poll has
+                    // none: skip it (its later `deleted` row, if any,
+                    // reports the exit).
+                    batch.updates.append(FileProviderItem(model: item))
+                }
+            }
+            guard let anchor = response.nextAnchor, anchor != batch.anchor else {
+                return batch
+            }
+            batch.anchor = anchor
+            if !batch.updates.isEmpty || !batch.deletions.isEmpty {
+                batch.moreComing = true
+                return batch
             }
         }
     }
@@ -1008,6 +1018,10 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     ///   materialized-set filter — report when old-or-new parent is
     ///   materialized (the root container always is; task 1701 removed the
     ///   synthetic namespace roots that used to be always-materialized too).
+    ///   A kept item always passes: the system must hear that it is kept to
+    ///   download it, also in a folder nobody opened in Finder yet. So does a
+    ///   change of what is kept (`kept`): the system must hear of the release
+    ///   too, or it keeps the item for good.
     /// - Any other container: only items whose old-or-new parent IS that
     ///   container (the system also drives per-container change
     ///   enumerations; delivering unrelated items would confuse it).
@@ -1017,6 +1031,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         materialized: Set<String>?
     ) -> Bool {
         if container == .workingSet {
+            if change.kind == "kept" || change.item?.pinned == true {
+                return true
+            }
             return WorkingSetStore.changeTouchesMaterialized(
                 oldParent: change.oldParentID,
                 newParent: change.newParentID ?? change.item?.parentIdentifier,
@@ -1040,6 +1057,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             // for long (sendRequest times out at metadataTimeoutSeconds).
             var anchor: String?
             if let daemonAnchor = try? ipc.syncAnchor() {
+                ExcludedNames.offerAgain(in: domain)
                 // Task 1697 review fix: encode the daemon's raw decimal rowid
                 // into the wire form BEFORE handing it to the system or
                 // persisting it — a raw decimal fails decodeAnchor on the

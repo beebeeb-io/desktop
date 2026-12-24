@@ -51,6 +51,8 @@ pub enum Outside {
 pub enum ActionError {
     /// Backups and service folders cannot change (DW-0425).
     Protected,
+    /// A delete or move of what somebody else shared: only they can do it. Asking again changes nothing.
+    SomebodyElses,
     /// It needs a connection, and there is none.
     Offline,
     /// Nothing is connected that could do it (a window that only reads a database).
@@ -99,6 +101,10 @@ pub enum ActionError {
     NameNotAllowed,
     /// Pin to sidebar left it: the sidebar already holds as many pins as web allows. Nothing was changed.
     PinLimit,
+    /// Undo of a move to Trash left it: this account cannot put it back. Asking again changes nothing.
+    OutOfReach,
+    /// Undo of a move to Trash left it: its delete was sent, and it is in the Trash of who shared it.
+    OwnersTrash,
 }
 
 /// What a person asked for, in the words the failure message uses (DW-0109: "Couldn't rename.").
@@ -311,11 +317,21 @@ pub trait FilesSource: Send + 'static {
     /// May things be added to the folder with this id (`None`: the root)? Not to Backups, a service
     /// folder, Trash or Shared with me (DW-0414, DW-0481).
     fn can_add(&self, folder: Option<&str>) -> bool;
+    /// Is the folder with this id someone else's, shared to be looked at only? What is in it opens and can be kept on
+    /// this PC; it is not renamed, moved, duplicated or deleted. Default: no such folder.
+    fn read_only(&self, _folder: Option<&str>) -> bool {
+        false
+    }
     /// The sort this folder was left with (DW-0404: "Each folder remembers its own sort").
     fn sort_of(&self, folder: Option<&str>) -> Option<super::Sort>;
     fn set_sort(&mut self, folder: Option<&str>, sort: super::Sort);
     fn trash(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
     fn restore(&mut self, items: &[DriveItem]) -> Result<(), ActionError>;
+    /// Can Undo bring back this item, which was moved to Trash? `false`: it is somebody else's and already in its
+    /// owner's Trash.
+    fn can_restore(&self, _id: &str) -> bool {
+        true
+    }
     /// Copies of these, each next to its original; they arrive through [`FilesSource::changes`].
     /// `taken`: the folder's names as the window shows them.
     fn duplicate(&mut self, items: &[DriveItem], taken: &[&str]) -> Result<(), ActionError>;
@@ -408,6 +424,11 @@ pub trait FilesSource: Send + 'static {
     }
     /// Read the account's pins again (the window got focus: a pin made on the web shows up).
     fn refresh_pins(&mut self) {}
+    /// Beebeeb was reached (`shell::ask_again`): pins that failed to load for want of an answer are read again.
+    /// `true`: they will be.
+    fn ask_pins_again(&mut self) -> bool {
+        false
+    }
     /// The item with this id, as this account's local state holds it. `None`: not known, or not this account's.
     fn item_of(&self, _id: &str) -> Option<DriveItem> {
         None
@@ -489,6 +510,10 @@ pub trait FilesSource: Send + 'static {
     /// Try the upload with this id again now.
     fn retry_upload(&mut self, _id: &str) -> Result<(), ActionError> {
         Err(ActionError::Unavailable)
+    }
+    /// Can Try again do anything for THIS upload, which stopped? `false`: its row does not offer it.
+    fn retries_upload(&self, _id: &str) -> bool {
+        true
     }
     /// Cancel the upload with this id (a NEW file only): the copy goes to the Recycle Bin, the change is dropped.
     /// A source that answers later says what it did as [`Change::Cancelled`].

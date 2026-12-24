@@ -625,18 +625,38 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
+pub(crate) use files::{RENAME_HOLDS_THE_NAME_ONLY, held_name_in};
 pub mod fp_listing;
+// Items an earlier version listed without the right to be moved, told to Finder again.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+mod fp_movable;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
+mod kept_marks;
 mod landing;
+mod missing_files;
+pub use missing_files::LocalFile;
+// A rename or move made here that the server does not have yet: what waits for it, and its undo.
+mod local_moves;
+use local_moves::{PastSave, past_refused_save_conn, save_move_waits_conn, sent_change_conn, unblock_move_out_conn};
+use local_moves::{moves_into_deleted_go_back_conn, note_own_trash_of_moved_folders_conn, saves_follow_conn};
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+// 0.9.4: what a delete for good would take of files that were never sent.
+mod unsent_before_delete;
+pub use unsent_before_delete::{SubtreeDelete, UnsentCopy, UnsentFile, UnsentKeeping};
+mod trash_fold;
+// 0.9.4: the deletes that were not done, listed for the person.
+mod refused_deletes;
+pub use refused_deletes::{DeleteEnd, RefusedDelete};
 mod trash_settle;
 mod schema;
+// drive-mac-093-10: the names the search index matches, read by query.
+pub(crate) mod search;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
 mod search_push;
 mod search_recent;
@@ -646,11 +666,27 @@ pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
 mod stale_copies;
 pub use stale_copies::StaleCopy;
 mod place_writes;
+// M13: a staged copy's hash. W4: the version a plain file over an online-only one is based on.
+mod staged_hash;
+// The staged copies nothing names, and what they are while they stay.
+mod unfinished_copies;
+pub use unfinished_copies::UnfinishedCopy;
+mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
+// 0.9.4: items whose entry in the sync folder is not where their row says.
+mod moved_places;
+mod shared_container;
+pub use moved_places::{
+    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_places_freed,
+    take_places_freed,
+};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use stale_ranges::StaleRanges;
+// Which version the bytes in a Windows placeholder are of, for the whole-file fetch.
+mod fill;
+pub use fill::{FilledVersion, STALE_RANGES};
 mod account_switch;
 mod signout;
 mod sync;
@@ -674,6 +710,9 @@ mod backup_scan_stats;
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;
+// M12: the change time and digest a backup record holds.
+mod backup_change_time;
+pub use backup_change_time::{BACKUP_FOUND_CHANGED_MS, BackupChangeNote, BackupChangeRow, BackupContentSeen};
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;
@@ -681,30 +720,51 @@ mod unsent;
 mod parked_exit;
 pub use parked_exit::{ParkExit, ParkedSettle, RemoveParked};
 use parked_exit::{park_exits_conn, settleable_at_conn};
+// 0.9.4: a share that ended, and a change of it that was not sent.
+#[cfg(not(target_os = "macos"))]
+mod ended_shares;
+#[cfg(not(target_os = "macos"))]
+pub use ended_shares::EndedShares;
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;
 pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 // What the Uploads panel cancels: a NEW file never in Beebeeb (its change, its row), and the sizes it shows.
 mod unsent_cancel;
+// The saves of a file an app is still writing: sent once it rests.
+pub(crate) mod settling;
 mod superseded;
 pub use superseded::Superseded;
+// New files and folders in a folder somebody else shared: where they are, and their move.
+mod new_in_share;
+pub use new_in_share::PlaceOfNew;
+// Which keys open the content of a shared file's version.
+mod content_opens;
+// 0.9.4: the uploads and new folders an older version stopped, sent again once.
+mod release_refused;
+pub use release_refused::RefusedShared;
+// A refused edit in the sync folder: kept both.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
+#[cfg(not(target_os = "macos"))]
+pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
 use superseded::retire_superseded_conn;
-use unsent::{NOT_DOWNLOADED_SQL, UNSENT_KINDS_SQL};
+use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
-pub use unsent_cancel::{CancelDone, CancelNew};
+pub use unsent_cancel::{CancelDone, CancelNew, was_cancelled};
 
 mod types;
 use types::*;
 pub use types::{
     AcceptOutcome, BackupEnqueue, BackupLayout, BackupPassMark, BackupPassRecord, BackupStop, BackupStopWrite,
     BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FP_LOG_TOP, FileChange,
-    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow,
+    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, QueuedRow,
     FinderWrite, FpChangeKind, ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput,
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
-    NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
+    NO_CONNECTION, NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
-    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
+    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
+    WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
 mod types_surface;

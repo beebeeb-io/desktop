@@ -117,6 +117,8 @@ pub enum PcState {
     OnlineOnly,
     Downloaded,
     AvailableOffline,
+    /// Kept, and its bytes are not here yet (a Mac: Finder still has to download it).
+    Keeping,
 }
 
 impl PcState {
@@ -126,6 +128,7 @@ impl PcState {
             Some("online_only") => Some(PcState::OnlineOnly),
             Some("on_this_pc") => Some(PcState::Downloaded),
             Some("available_offline") => Some(PcState::AvailableOffline),
+            Some("keeping") => Some(PcState::Keeping),
             _ => None,
         }
     }
@@ -136,6 +139,7 @@ impl PcState {
             PcState::OnlineOnly => "online-only",
             PcState::Downloaded => "downloaded",
             PcState::AvailableOffline => "available-offline",
+            PcState::Keeping => "downloading",
         }
     }
 
@@ -145,6 +149,7 @@ impl PcState {
             PcState::OnlineOnly => "Online only",
             PcState::Downloaded => "Downloaded",
             PcState::AvailableOffline => "Available offline",
+            PcState::Keeping => concat!("Not on ", beebeeb_engine::device_word!(), " yet"),
         }
     }
 
@@ -153,6 +158,7 @@ impl PcState {
             PcState::OnlineOnly => &icons::CLOUD,
             PcState::Downloaded => &icons::CHECK_CIRCLE,
             PcState::AvailableOffline => &icons::AVAILABLE_OFFLINE,
+            PcState::Keeping => &crate::theme::icons_settings::DOWNLOAD_TRAY,
         }
     }
 }
@@ -169,6 +175,8 @@ pub fn pc_glyph(key: impl Into<String>, state: PcState, surface: Color, t: &Them
             15.0,
             t.text,
         ),
+        // The mark of a row that downloads (`frames::files::keeping::pc_mark`).
+        PcState::Keeping => kit::state_glyph(key, state.icon(), None, state.id(), 14.0, t.text_tertiary),
         _ => kit::state_glyph(key, state.icon(), None, state.id(), 15.0, t.text_tertiary),
     }
     .role("image")

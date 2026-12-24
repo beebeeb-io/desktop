@@ -16,27 +16,25 @@ impl EngineBridge {
             )
             .into());
         }
-        let Some(contract) = self.db.get_file_contract_state(parent_id)? else {
+        let Some(share) = self.share_around(Some(parent_id))? else {
             return Ok(None);
         };
-        if contract.is_shared() && !contract.can_write() {
+        if !share.can_write() {
             return Err(anyhow::anyhow!("read-only shared folder cannot accept new Finder items").into());
         }
-        Ok(Some(contract).filter(|contract| contract.is_shared()))
+        Ok(Some(share))
     }
 
     pub(super) fn ensure_item_allows_shared_write(
         &self,
         file_id: &str,
-        operation: &str,
+        operation: &'static str,
     ) -> Result<Option<FileContractState>, EngineError> {
         let Some(contract) = self.db.get_file_contract_state(file_id)? else {
             return Ok(None);
         };
         if contract.is_shared() && !contract.can_write() {
-            return Err(
-                anyhow::anyhow!("read-only shared item cannot be changed from Finder during {operation}").into(),
-            );
+            return Err(anyhow::Error::new(SharedReadOnly { operation, share_root: contract.is_share_root() }).into());
         }
         Ok(Some(contract).filter(|contract| contract.is_shared()))
     }
@@ -140,7 +138,7 @@ impl EngineBridge {
         let path = entry
             .ok_or_else(|| anyhow::anyhow!("no state.db row for {file_id}"))?
             .path;
-        let place = local_file_path_under_sync_root(sync_root, &path)?;
+        let place = try_entry_place(&self.db, sync_root, file_id, &path)?;
         let seen = PlaceSeen::take_async(&place).await?;
         if self.place_holds_an_unsent_change(file_id, &place, true, false)? {
             tracing::warn!("hydrate refused: the local file holds a change that is not sent");
@@ -179,6 +177,9 @@ impl EngineBridge {
         // only copy. It refuses, and the file keeps its bytes. A Finder fetch (macOS) writes
         // to the extension's own staging copy, never there.
         let in_sync_folder = self.dest_is_files_sync_folder_place(file_id, dest_path, allowed_roots)?;
+        if in_sync_folder {
+            self.refuse_another_items(dest_path, file_id)?;
+        }
         // Dm-72: on a Mac the bytes of a Finder fetch become the file's one copy on this computer (Finder's). Not
         // while a change of the file's own is on its way out (a held Finder write, a queued upload): its landing
         // records the content.
@@ -267,19 +268,21 @@ impl EngineBridge {
             .map(|entry| entry.path)
             .unwrap_or_default();
         let transfer = self.transfers.begin_download(file_id, &path, 0);
-        let hydrated = self.do_hydrate_versioned(file_id, progress, None).await;
+        let hydrated = self.do_hydrate_versioned(file_id, progress, None, legacy_version, None).await;
         // Past the only cancellation point (the download await): every path
         // below sets the final status itself.
         if let Some(guard) = downloading_guard.as_mut() {
             guard.disarm();
         }
         match hydrated {
-            Ok((mut buf, downloaded_version)) => {
+            Ok((mut buf, served)) => {
                 // Write the decrypted bytes to disk (this is the intentional
                 // disk-writing path — sync root / conflict resolution / FUSE).
                 // Make the destination directory if needed.
+                // Task 2413: asked again, as a folder on the way may have become a link during the download.
                 if let Some(parent) = dest_path.parent()
-                    && let Err(e) = std::fs::create_dir_all(parent)
+                    && let Err(e) = crate::name_alias::refuse_conflict_under_roots(dest_path, allowed_roots)
+                        .and_then(|()| std::fs::create_dir_all(parent))
                 {
                     buf.zeroize();
                     // this used to `?` straight out of the
@@ -356,7 +359,7 @@ impl EngineBridge {
                 // classification sees the new bytes against the old baseline. With no version
                 // either, the content is not known (review F1), rather than left naming other bytes.
                 if let Some(hash) = hydrated_hash.as_deref() {
-                    let recorded = match downloaded_version.or(legacy_version) {
+                    let recorded = match served.number {
                         Some(version) => self.db.record_local_baseline(file_id, version, hash),
                         None => self.db.mark_content_unknown(file_id),
                     };
@@ -530,12 +533,27 @@ impl EngineBridge {
         file_id: &str,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
     ) -> anyhow::Result<FetchedBytes> {
+        self.hydrate_file_to_memory_after(file_id, meter, None).await
+    }
+
+    /// [`Self::hydrate_file_to_memory_metered`], asking `before` once the version is known and before it is
+    /// downloaded (again when the version changed and the download starts over): the Windows fetch checks there that
+    /// the bytes already on disk are of that version (`windows_cf::fill_guard`).
+    pub async fn hydrate_file_to_memory_after(
+        &self,
+        file_id: &str,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        before: Option<BeforeFill<'_>>,
+    ) -> anyhow::Result<FetchedBytes> {
         // Self-review #1: counted from before anything is recorded until the caller's transfer ended.
         let ticket = self.begin_fetch(file_id);
         let legacy_version = self.legacy_download_version(file_id)?;
         self.db.set_status(file_id, FileStatus::Downloading)?;
-        match self.do_hydrate_versioned(file_id, None, meter).await {
-            Ok((buf, downloaded_version)) => {
+        match self
+            .do_hydrate_versioned(file_id, None, meter, legacy_version, before)
+            .await
+        {
+            Ok((buf, served)) => {
                 // Task 1640 (review N1, F1): every fetch, of a range or of the whole file, is
                 // recorded BEFORE its bytes are transferred: the version it serves and the hash of
                 // all of that version's bytes join the file's candidate (`record_fetched_version`),
@@ -547,8 +565,8 @@ impl EngineBridge {
                 // bytes. A download that names no version leaves the content not known. A failure
                 // to record fails the fetch, as every other failure here does.
                 let hash = sha256_hex(&buf);
-                let fetched = downloaded_version
-                    .or(legacy_version)
+                let fetched = served
+                    .number
                     .map(|version| FetchedVersion { version, hash });
                 let recorded = match &fetched {
                     Some(fetched) => self.db.record_fetched_version(file_id, fetched.version, &fetched.hash),
@@ -566,6 +584,7 @@ impl EngineBridge {
                 Ok(FetchedBytes {
                     bytes: buf,
                     version: fetched,
+                    served,
                     ticket,
                 })
             }
@@ -598,12 +617,30 @@ impl EngineBridge {
     /// Task 1640: a fetch is recorded before its first byte is transferred. Its hash is not known then,
     /// so the version joins the candidate with [`STREAMING_HASH`], which no content ever hashes to: a
     /// stream cut off midway leaves a candidate never promoted, at a version never too high.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(test)]
     pub async fn stream_whole_file<S>(
         &self,
         file_id: &str,
         file_size: u64,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        sink: S,
+    ) -> anyhow::Result<Option<Result<FetchedBytes, u64>>>
+    where
+        S: FnMut(u64, &[u8]) -> anyhow::Result<()>,
+    {
+        self.stream_whole_file_after(file_id, file_size, meter, None, sink)
+            .await
+    }
+
+    /// The streamed fetch ([`STREAMING_HASH`] and the size rule above), asking `before` once the version is known
+    /// and before anything is recorded or handed over ([`Self::hydrate_file_to_memory_after`]).
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub async fn stream_whole_file_after<S>(
+        &self,
+        file_id: &str,
+        file_size: u64,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        before: Option<BeforeFill<'_>>,
         mut sink: S,
     ) -> anyhow::Result<Option<Result<FetchedBytes, u64>>>
     where
@@ -624,7 +661,7 @@ impl EngineBridge {
         if chunk_count == 0 || stride == 0 || stride % STREAM_PAGE != 0 {
             return Ok(None);
         }
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, &meta).await?;
         let record = recorded_content_format(&name_key, &meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)
@@ -650,8 +687,11 @@ impl EngineBridge {
         }
 
         let ticket = self.begin_fetch(file_id);
-        let legacy_version = self.legacy_download_version(file_id)?;
-        let version = meta["download_version"]["version_number"].as_i64().or(legacy_version);
+        let served = ServedVersion::from_metadata(&meta, pin.as_ref(), self.legacy_download_version(file_id)?);
+        if let Some(before) = before {
+            before(&served)?;
+        }
+        let version = served.number;
         self.db.set_status(file_id, FileStatus::Downloading)?;
         let recorded = match version {
             Some(version) => self.db.record_fetched_version(file_id, version, STREAMING_HASH),
@@ -714,6 +754,7 @@ impl EngineBridge {
                 Ok(Some(Ok(FetchedBytes {
                     bytes: Zeroizing::new(Vec::new()),
                     version: version.map(|version| FetchedVersion { version, hash }),
+                    served,
                     ticket,
                 })))
             }
@@ -753,6 +794,10 @@ impl EngineBridge {
         if alone {
             self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
         } else {
+            // A streamed download's candidate has no hash yet: it gets the real one, so the stamp pass can compare
+            // the bytes on disk with it once (`promote_fetched_content`), and the file does not stay unknown.
+            self.db
+                .name_streamed_candidate(file_id, fetched.version, STREAMING_HASH, &fetched.hash)?;
             tracing::debug!(file_id = %file_id, "whole fetch overlapped by another fetch of the file; its candidate stays");
         }
         drop(fetches);
@@ -817,7 +862,7 @@ impl EngineBridge {
             let (plain, _) = self.hydrate_whole_file(file_id, &meta, None).await?;
             return Ok(ServerContent::Hash(version, sha256_hex(&plain)));
         }
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, &meta).await?;
         let record = recorded_content_format(&name_key, &meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)
@@ -907,20 +952,74 @@ impl EngineBridge {
     /// under. For an ordinary row both are the same. A request row's content is
     /// under `C` while a rename by an old client seals the name under the
     /// derived string key, so the chunk-format pin must come from the name key
-    /// (A9c).
+    /// (A9c). `meta` is the served metadata the download reads: a shared item whose name in it opens under this
+    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's. An
+    /// own name that names no version can be a rename alone: the content is then read with the key that opens it.
     pub(super) async fn file_keys_for_download(
         &self,
         file_id: &str,
+        meta: &serde_json::Value,
     ) -> Result<(beebeeb_core::kdf::FileKey, beebeeb_core::kdf::FileKey), EngineError> {
         if self.is_request_row(file_id) {
             let row = self.api.get_file(file_id).await?;
             let found = self.request_row_keys(&row).await.map_err(EngineError::from)?;
             return Ok((found.content_key, found.name_key));
         }
-        let key = self.file_key_for_download(file_id).await?;
+        let shared = self
+            .db
+            .get_file_contract_state(file_id)?
+            .filter(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
+        let own = shared.zip(meta["name_encrypted"].as_str()).and_then(|(contract, served)| {
+            own_key_of_shared_name(self.api.master_key(), file_id, served).map(|own| (contract, own))
+        });
+        let key = match own {
+            Some((contract, (own, opened))) => {
+                if opened.version.is_none()
+                    && let Some(from_share) = self.share_key_of_content(file_id, &contract, meta, &own, &opened).await?
+                {
+                    return Ok((from_share, own));
+                }
+                own
+            }
+            None => self.file_key_for_download(file_id).await?,
+        };
         // `FileKey` is not `Copy`; the content key keeps this instance.
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
         Ok((key, name_key))
+    }
+
+    /// The key of the share when that, and not `own`, opens the content `meta` names: the name alone is this account's
+    /// own. `None`: `own` is for the content as well, as far as can be told. An error is a request for the share that
+    /// failed, never the question itself.
+    async fn share_key_of_content(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+        meta: &serde_json::Value,
+        own: &beebeeb_core::kdf::FileKey,
+        opened: &beebeeb_core::encrypt::NameMetadata,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let Some(pin) = crate::download_pin::PinnedVersion::from_metadata(meta)? else {
+            return Ok(None);
+        };
+        if self.content_known_to_open(file_id, &pin.object_version_id, &[own]) == Some(Some(0)) {
+            return Ok(None);
+        }
+        let from_share = match self.shared_item_key(file_id, contract).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let error = land_error_to_anyhow(error);
+                if super::shared_roots::is_no_answer_about_keys(&error) {
+                    return Err(error.into());
+                }
+                return Ok(None);
+            }
+        };
+        let record = crate::content_record::ContentRecord::of(opened);
+        // Without an answer in time the file is opened with the own key, as one this account saved here needs it.
+        let opens = self.content_opens_with(file_id, &pin, record, &[&from_share, own]).await;
+        Ok((opens == Some(Some(0))).then_some(from_share))
     }
 
     pub(super) async fn file_key_for_download(&self, file_id: &str) -> Result<beebeeb_core::kdf::FileKey, EngineError> {
@@ -944,14 +1043,46 @@ impl EngineBridge {
                 .map(|key| beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes()))
                 .map_err(EngineError::from);
         }
-        if !contract.can_read() {
-            return Err(anyhow::anyhow!("shared item is not readable").into());
-        }
+        self.shared_item_key(file_id, &contract)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("folder share is missing the child key").into())
+    }
 
-        let share_id = contract
-            .share_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("shared item is missing invite id"))?;
+    /// The key of an item somebody else shared with this account, from its share. `None`: the shared folder lists no
+    /// key for it.
+    pub(super) async fn shared_item_key(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let share = self.open_share(share_of_readable(contract)?).await?;
+        self.key_in_share(&share, file_id, contract)
+    }
+
+    /// [`Self::shared_item_key`] for a change of the queue: the changes of one pass ask for each share once
+    /// ([`super::shared_roots::KeysOfPass`]).
+    pub(super) async fn shared_item_key_in_pass(
+        &self,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let share_id = share_of_readable(contract)?;
+        let share = match self.kept_share(share_id) {
+            Some(share) => {
+                self.owner_key_scope().check()?;
+                share
+            }
+            None => {
+                let share = Arc::new(self.open_share(share_id).await?);
+                self.keep_share(share_id, &share);
+                share
+            }
+        };
+        self.key_in_share(&share, file_id, contract)
+    }
+
+    /// The share `share_id` as Beebeeb lists it now, with the keys of what is in it when it is a folder.
+    async fn open_share(&self, share_id: &str) -> Result<super::shared_roots::OpenShare, EngineError> {
         let body = self.api.list_shared_roots().await?;
         let invite = body
             .get("invites")
@@ -965,30 +1096,50 @@ impl EngineBridge {
         if mapping.claimed {
             return Err(anyhow::anyhow!("shared invite {share_id} is still opening: its key has not arrived").into());
         }
+        if mapping.sender_public_key.is_none() {
+            return Err(anyhow::anyhow!("shared invite {share_id} is missing sender_public_key").into());
+        }
+        let folder = if mapping.is_folder {
+            Some(self.shared_folder_material(&mapping).await?)
+        } else {
+            None
+        };
+        Ok(super::shared_roots::OpenShare { mapping, folder })
+    }
+
+    /// The key of the item `file_id` in `share`. `None`: the shared folder lists no key for it.
+    fn key_in_share(
+        &self,
+        share: &super::shared_roots::OpenShare,
+        file_id: &str,
+        contract: &FileContractState,
+    ) -> Result<Option<beebeeb_core::kdf::FileKey>, EngineError> {
+        let mapping = &share.mapping;
+        if let Some((folder_key, folder_keys)) = &share.folder {
+            let Some(wrap) = encrypted_file_key_from_folder_keys_response(folder_keys, file_id) else {
+                return Ok(None);
+            };
+            return self
+                .shared_folder_child_key(
+                    folder_key,
+                    &mapping.file_id,
+                    file_id,
+                    if contract.item_kind == ItemKind::Folder { 2 } else { 1 },
+                    wrap,
+                    KeyCustody::from_folder_keys(folder_keys),
+                )
+                .map(Some);
+        }
+        let share_id = &mapping.invite_id;
         let sender_public_key = mapping
             .sender_public_key
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("shared invite {share_id} is missing sender_public_key"))?;
-
-        if mapping.is_folder {
-            let (folder_key, folder_keys) = self.shared_folder_material(&mapping).await?;
-            let wrap = encrypted_file_key_from_folder_keys_response(&folder_keys, file_id)
-                .ok_or_else(|| anyhow::anyhow!("folder share is missing the child key"))?;
-            self.shared_folder_child_key(
-                &folder_key,
-                &mapping.file_id,
-                file_id,
-                1,
-                wrap,
-                KeyCustody::from_folder_keys(&folder_keys),
-            )
-        } else {
-            let encrypted_file_key = mapping
-                .encrypted_file_key
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("share invite {share_id} is missing encrypted_file_key"))?;
-            unwrap_direct_shared_file_key(self.api.master_key(), sender_public_key, file_id, encrypted_file_key)
-        }
+        let encrypted_file_key = mapping
+            .encrypted_file_key
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("share invite {share_id} is missing encrypted_file_key"))?;
+        unwrap_direct_shared_file_key(self.api.master_key(), sender_public_key, file_id, encrypted_file_key).map(Some)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -997,20 +1148,23 @@ impl EngineBridge {
         file_id: &str,
         progress: Option<&HydrateProgressFn>,
     ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
-        self.do_hydrate_versioned(file_id, progress, None)
+        self.do_hydrate_versioned(file_id, progress, None, None, None)
             .await
             .map(|(plaintext, _)| plaintext)
     }
 
     /// [`Self::do_hydrate`], also saying which server version the bytes are: the download
     /// metadata's `download_version.version_number` (task 1640), `None` for a legacy file whose
-    /// metadata names no version.
+    /// metadata names no version (`legacy_version` stands in for it). `before` is asked in each attempt, before its
+    /// download.
     async fn do_hydrate_versioned(
         &self,
         file_id: &str,
         progress: Option<&HydrateProgressFn>,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Option<i64>), EngineError> {
+        legacy_version: Option<i64>,
+        before: Option<BeforeFill<'_>>,
+    ) -> Result<(Zeroizing<Vec<u8>>, ServedVersion), EngineError> {
         let _file_uuid: uuid::Uuid = file_id
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid file_id (not a UUID): {e}"))?;
@@ -1021,10 +1175,14 @@ impl EngineBridge {
         // layout since we last saw it.
         let meta = self.api.get_file(file_id).await?;
         self.with_one_restart(file_id, meta, |meta| async move {
-            let version = meta["download_version"]["version_number"].as_i64();
+            let pin = crate::download_pin::PinnedVersion::from_metadata(&meta)?;
+            let served = ServedVersion::from_metadata(&meta, pin.as_ref(), legacy_version);
+            if let Some(before) = before {
+                before(&served)?;
+            }
             self.hydrate_whole_file_metered(file_id, &meta, progress, meter)
                 .await
-                .map(|(plaintext, _)| (plaintext, version))
+                .map(|(plaintext, _)| (plaintext, served))
         })
         .await
     }
@@ -1137,7 +1295,7 @@ impl EngineBridge {
                 .ok_or_else(|| anyhow::anyhow!("server response missing chunk_count"))? as u32,
         };
 
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, meta).await?;
         let record = recorded_content_format(&name_key, meta)?;
 
         // Rate-limit ceiling for downloads, and the transport (task 2173).
@@ -1308,6 +1466,20 @@ impl EngineBridge {
         required_offset: u64,
         required_length: u64,
     ) -> anyhow::Result<Option<HydratedRange>> {
+        self.hydrate_file_range_of(file_id, required_offset, required_length, None)
+            .await
+    }
+
+    /// [`Self::hydrate_file_range`], only of the version `of`: a reader that joined a streamed download gets the
+    /// bytes its other ranges are of, or an error (the file changed on the server meanwhile).
+    #[cfg(any(target_os = "windows", any(test, feature = "test-support")))]
+    pub async fn hydrate_file_range_of(
+        &self,
+        file_id: &str,
+        required_offset: u64,
+        required_length: u64,
+        of: Option<&ServedVersion>,
+    ) -> anyhow::Result<Option<HydratedRange>> {
         let _file_uuid: uuid::Uuid = file_id
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid file_id (not a UUID): {e}"))?;
@@ -1317,7 +1489,7 @@ impl EngineBridge {
         let meta = self.api.get_file(file_id).await?;
         let read = self
             .with_one_restart(file_id, meta, |meta| async move {
-                self.range_attempt(file_id, required_offset, required_length, &meta)
+                self.range_attempt(file_id, required_offset, required_length, &meta, of)
                     .await
             })
             .await;
@@ -1343,8 +1515,14 @@ impl EngineBridge {
         required_offset: u64,
         required_length: u64,
         meta: &serde_json::Value,
+        of: Option<&ServedVersion>,
     ) -> Result<Option<HydratedRange>, EngineError> {
         let pin = crate::download_pin::PinnedVersion::from_metadata(meta)?;
+        if let Some(of) = of
+            && *of != ServedVersion::from_metadata(meta, pin.as_ref(), self.legacy_download_version(file_id)?)
+        {
+            return Err(anyhow::Error::new(FillRefused("version")).into());
+        }
         let (chunk_count, size_bytes, chunk_size_bytes) = match &pin {
             Some(pin) => (
                 u64::from(pin.chunk_count),
@@ -1392,7 +1570,7 @@ impl EngineBridge {
 
         self.db.set_status(file_id, FileStatus::Downloading)?;
 
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, meta).await?;
         let record = recorded_content_format(&name_key, meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)
@@ -1480,7 +1658,16 @@ pub(super) enum ServerContent {
 
 /// Drive-complete 169 (task 1640): the candidate hash a streamed fetch records before its first byte,
 /// when the real hash is not known yet. Not hex, so no content ever hashes to it: never promoted.
-const STREAMING_HASH: &str = "streaming:not-hashed-yet";
+pub(super) const STREAMING_HASH: &str = "streaming:not-hashed-yet";
+
+/// The share the item of `contract` is from, when this account may read it.
+fn share_of_readable(contract: &FileContractState) -> Result<&str, EngineError> {
+    if !contract.can_read() {
+        return Err(anyhow::anyhow!("shared item is not readable").into());
+    }
+    let share_id = contract.share_id.as_deref();
+    Ok(share_id.ok_or_else(|| anyhow::anyhow!("shared item is missing invite id"))?)
+}
 
 /// Drive-complete 169: the streamed whole-file refetch holds a chunk at a time, never the file.
 #[cfg(test)]

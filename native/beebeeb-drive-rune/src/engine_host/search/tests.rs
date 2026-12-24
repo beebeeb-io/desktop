@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::app::{Engine, EngineConfig};
+use beebeeb_engine::desktop_search::{refresh_search_index, search_local};
 use beebeeb_engine::host::ChannelHost;
 use beebeeb_engine::identity::TEST;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
@@ -49,7 +50,11 @@ struct Host {
     nothing_synced: AtomicBool,
     /// How far the first listing has come, as the engine says it: (listed, total); `None`: not known.
     listing: Mutex<Option<(u64, u64)>>,
+    /// The disk is too full for the index.
+    full: AtomicBool,
     builds: AtomicUsize,
+    /// How many of them a person asked for.
+    presses: AtomicUsize,
     woken: AtomicUsize,
     /// The recent searches each account keeps on this computer (the engine's row per account).
     recents: Mutex<HashMap<String, Vec<String>>>,
@@ -129,24 +134,30 @@ impl SearchHost for Host {
         !self.locked.load(Ordering::SeqCst) && self.account.lock().unwrap().is_some()
     }
 
-    fn index(&self) -> Result<LocalSearchIndex, LocalStateRefused> {
+    fn prepare(&self, pressed: bool) -> Result<(), NotReady> {
         self.builds.fetch_add(1, Ordering::SeqCst);
+        if pressed {
+            self.presses.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.full.load(Ordering::SeqCst) {
+            return Err(NotReady::NoRoom);
+        }
         if self.broken.load(Ordering::SeqCst) {
-            return Err(LocalStateRefused::Unreadable);
+            return Err(LocalStateRefused::Unreadable.into());
         }
         if self.nothing_synced.load(Ordering::SeqCst) {
-            return Err(LocalStateRefused::NothingSynced);
+            return Err(LocalStateRefused::NothingSynced.into());
         }
         // As the engine's handle: the list of the account it is recorded for, with the vault open; another account's
         // is refused with the engine's own word.
         if !self.unlocked() {
-            return Err(LocalStateRefused::Locked);
+            return Err(LocalStateRefused::Locked.into());
         }
         if self.account() != self.owner {
-            return Err(LocalStateRefused::OtherAccount);
+            return Err(LocalStateRefused::OtherAccount.into());
         }
         let db = StateDb::open(&self.db).map_err(|_| LocalStateRefused::Unreadable)?;
-        let index = build_local_index(&db).map_err(|_| LocalStateRefused::Unreadable);
+        let ready = refresh_search_index(&db).map_err(|_| LocalStateRefused::Unreadable.into());
         let mut hold = self.hold.lock().unwrap();
         if hold.0 {
             hold.0 = false;
@@ -156,7 +167,25 @@ impl SearchHost for Host {
             drop(hold);
             assert!(!timed_out.timed_out(), "the test never let the held build go");
         }
-        index
+        ready
+    }
+
+    fn query(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<DesktopSearchResult>>, LocalStateRefused> {
+        if !self.unlocked() || self.account() != self.owner {
+            return Err(LocalStateRefused::Locked);
+        }
+        let db = StateDb::open(&self.db).map_err(|_| LocalStateRefused::Unreadable)?;
+        match search_built(&db, query, limit, true, cancelled) {
+            Ok(Searched::Found(results)) => Ok(Some(results)),
+            Ok(Searched::NotBuilt) => Err(LocalStateRefused::NothingSynced),
+            Ok(Searched::Cancelled) => Ok(None),
+            Err(_) => Err(LocalStateRefused::Unreadable),
+        }
     }
 
     fn listing(&self) -> Option<Loading> {
@@ -261,7 +290,9 @@ fn host(account: Option<&str>) -> Arc<Host> {
         db: path,
         broken: AtomicBool::new(false),
         nothing_synced: AtomicBool::new(false),
+        full: AtomicBool::new(false),
         builds: AtomicUsize::new(0),
+        presses: AtomicUsize::new(0),
         woken: AtomicUsize::new(0),
         recents: Mutex::new(HashMap::new()),
         recent_calls: AtomicUsize::new(0),
@@ -274,7 +305,9 @@ fn host(account: Option<&str>) -> Arc<Host> {
 fn settle(source: &mut EngineSearchSource<Host>) {
     let began = Instant::now();
     // A refusal that waits to be built again is not an answer on its way.
-    while source.pump().busy && (source.building.is_some() || source.shared_out || source.asked.is_some() || source.recent_out.is_some()) {
+    while source.pump().busy
+        && (source.building.is_some() || source.shared_out || source.asked.is_some() || source.recent_out.is_some())
+    {
         assert!(began.elapsed() < HOLD_FOR, "an answer did not come back");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -300,6 +333,7 @@ fn found(source: &mut EngineSearchSource<Host>, query: &str, narrow: Narrow) -> 
         Answer::Searching => panic!("the query was not answered"),
         Answer::Unavailable => panic!("search answered Unavailable"),
         Answer::NotThisAccounts => panic!("search answered NotThisAccounts"),
+        Answer::NoRoom => panic!("search answered NoRoom"),
     }
 }
 
@@ -364,7 +398,8 @@ fn names_on_this_pc_are_found_in_any_case_with_where_they_are() {
 
 #[test]
 fn a_results_facts_are_what_the_index_holds() {
-    let source = opened(&host(Some(ME)));
+    let mut source = opened(&host(Some(ME)));
+    found(&mut source, "contract", Narrow::All);
     let facts = source.details("f-signed").expect("a known result");
     assert_eq!(facts.kind, "PDF document");
     assert_eq!(facts.size, "840 KB");
@@ -869,15 +904,19 @@ fn the_engine_handle_is_a_search_host() {
         Some(ME),
     ))
     .unwrap();
+    refresh_search_index(&db).expect("a direct build");
     assert_eq!(
-        build_local_index(&db).expect("a direct build").records.len(),
+        search_local(&db, "contract", 10, false)
+            .expect("a direct search")
+            .results
+            .len(),
         1,
         "the state has a row"
     );
     drop(db);
     engine.use_local_state_for_test(path);
     assert!(
-        SearchHost::index(&engine).is_err(),
+        SearchHost::prepare(&engine, false).is_err(),
         "signed out: no index of the local state"
     );
     assert_eq!(
@@ -974,19 +1013,15 @@ fn the_window_tells_the_source_to_forget_when_its_account_changes() {
     frames(&mut rt);
 }
 
-/// A `{:?}` of a result, of the index or of one of its records prints no name, no place and no id.
+/// A `{:?}` of a result, of its record or of the answer prints no name, no place and no id.
 #[test]
-fn a_result_and_the_index_print_no_name() {
+fn a_result_and_its_record_print_no_name() {
     let host = host(Some(ME));
     let mut source = opened(&host);
     let hits = found(&mut source, "contract", Narrow::All);
-    let index = SearchHost::index(&*host).expect("the index");
-    let record = index.records.get("f-signed").expect("a record");
+    let record = source.facts.iter().find(|r| r.file_id == "f-signed").expect("a record");
     assert_eq!(record.name, "Contract signed 2025.pdf");
-    let printed = format!(
-        "{hits:?} {index:?} {record:?} {:?}",
-        source.search("contract", Narrow::All)
-    );
+    let printed = format!("{hits:?} {record:?} {:?}", source.search("contract", Narrow::All));
     for secret in [
         "Contract",
         "contract",
@@ -998,7 +1033,9 @@ fn a_result_and_the_index_print_no_name() {
     ] {
         assert!(!printed.contains(secret), "{secret} is printed: {printed}");
     }
-    assert!(printed.contains("Hit") && printed.contains("records: 5"), "{printed}");
+    for printed_type in ["Hit", "DesktopSearchResult", "Found"] {
+        assert!(printed.contains(printed_type), "{printed}");
+    }
 }
 
 /// The ways the turn moves on after A searched: a lock; a lock and an unlock (the same account in another turn, with
@@ -1115,8 +1152,13 @@ fn follow_forgets_on_turn_change() {
 fn a_build_landing_under_a_new_turn_is_dropped() {
     for (said, move_on) in turn_moves() {
         let host = host(Some(ME));
-        let theirs = build_local_index(&StateDb::open(&host.db).expect("the state")).expect("A's index");
-        assert_eq!(theirs.records.len(), 5, "the control: the answer holds A's names");
+        let db = StateDb::open(&host.db).expect("the state");
+        refresh_search_index(&db).expect("A's index");
+        assert_eq!(
+            search_local(&db, "o", 10, false).expect("A's names").results.len(),
+            5,
+            "the control: the state holds A's names"
+        );
         let mut source = EngineSearchSource::new(host.clone());
         source.opened();
         source.ask("contract", Narrow::All);
@@ -1124,7 +1166,7 @@ fn a_build_landing_under_a_new_turn_is_dropped() {
 
         move_on(&host);
         // No pump: the window's state still belongs to A's turn, and the build is still waited for.
-        source.take_in(Landed::Built(job, session_of(&*host), Ok(theirs)));
+        source.take_in(Landed::Built(job, session_of(&*host), Ok(())));
         assert!(source.held.is_none(), "{said}: an index of another turn is held");
         assert_eq!(source.installed, 0, "{said}: an index of another turn is installed");
         assert!(source.built_at.is_none(), "{said}: a dropped build counts as fresh");
@@ -1188,6 +1230,46 @@ fn a_refusal_during_the_first_sync_is_built_again_when_sync_is_done() {
     assert_eq!(ids(&found(&mut source, "contract", Narrow::All)).len(), 4);
 }
 
+/// A disk that is too full for the index is said as that, also while the build is asked again by itself; only Try again
+/// is a press, and once there is room Search answers.
+#[test]
+fn a_disk_that_is_too_full_is_said_until_there_is_room() {
+    let host = host(Some(ME));
+    host.full.store(true, Ordering::SeqCst);
+    let mut source = opened(&host);
+    source.ask("contract", Narrow::All);
+    assert!(!source.wired());
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom);
+    assert_eq!(source.search("", Narrow::All), Answer::NoRoom);
+
+    source.retry_after = Duration::ZERO;
+    let builds = host.builds.load(Ordering::SeqCst);
+    source.pump();
+    assert!(source.building.is_some(), "asked again by itself");
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom, "the words stay");
+    // Pressed while that one is out: the next build is the person's.
+    source.rebuild();
+    assert_eq!(source.search("contract", Narrow::All), Answer::Searching);
+    let began = Instant::now();
+    while source.pressed.is_some() || source.building.is_some() {
+        source.retry_after = Duration::from_secs(3_600);
+        source.pump();
+        assert!(began.elapsed() < HOLD_FOR, "the press was not answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.builds.load(Ordering::SeqCst), builds + 2);
+    assert_eq!(host.presses.load(Ordering::SeqCst), 1);
+    assert_eq!(source.search("contract", Narrow::All), Answer::NoRoom);
+    assert_eq!(source.said, Some(NotReady::NoRoom));
+
+    host.full.store(false, Ordering::SeqCst);
+    source.rebuild();
+    settle(&mut source);
+    assert_eq!(host.presses.load(Ordering::SeqCst), 2);
+    assert_eq!(source.said, None);
+    assert_eq!(ids(&found(&mut source, "contract", Narrow::All)).len(), 4);
+}
+
 /// Reopening Search after a refusal builds at once, even within FRESH_FOR; a refusal is not "fresh".
 #[test]
 fn reopening_search_after_a_refusal_builds_again() {
@@ -1216,7 +1298,10 @@ fn while_the_first_listing_runs_the_answer_carries_how_far_it_is() {
         source.search("contract", Narrow::All),
         Answer::Found {
             hits: Vec::new().into(),
-            loading: Some(Loading { listed: 0, total: 40_112 })
+            loading: Some(Loading {
+                listed: 0,
+                total: 40_112
+            })
         }
     );
     // Part of the list is in: the matches so far come with the count; a complete list carries none.
@@ -1235,12 +1320,21 @@ fn while_the_first_listing_runs_the_answer_carries_how_far_it_is() {
     match source.search("contract", Narrow::All) {
         Answer::Found { hits, loading } => {
             assert!(!hits.is_empty());
-            assert_eq!(loading, Some(Loading { listed: 10, total: 40_112 }));
+            assert_eq!(
+                loading,
+                Some(Loading {
+                    listed: 10,
+                    total: 40_112
+                })
+            );
         }
         other => panic!("{other:?}"),
     }
     *host.listing.lock().unwrap() = Some((40_112, 40_112));
-    assert!(matches!(source.search("contract", Narrow::All), Answer::Found { loading: None, .. }));
+    assert!(matches!(
+        source.search("contract", Narrow::All),
+        Answer::Found { loading: None, .. }
+    ));
 }
 
 #[test]
@@ -1250,9 +1344,14 @@ fn a_results_shared_line_says_how_it_is_shared_once_the_shares_are_read() {
         .lock()
         .unwrap()
         .insert("f-signed".into(), "Anyone with the link".into());
-    let source = opened(&host);
+    let mut source = opened(&host);
+    found(&mut source, "contract", Narrow::All);
     assert_eq!(source.details("f-signed").unwrap().shared, "Anyone with the link");
-    assert_eq!(source.details("f-draft").unwrap().shared, "", "not shared, or not known: never invented");
+    assert_eq!(
+        source.details("f-draft").unwrap().shared,
+        "",
+        "not shared, or not known: never invented"
+    );
 }
 
 /// A named move of the host's turn.

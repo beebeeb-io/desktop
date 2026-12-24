@@ -274,6 +274,8 @@ impl StateDb {
         ensure_column(conn, "files", "inherited_pin_state", "TEXT NOT NULL DEFAULT 'unpinned'")?;
         ensure_column(conn, "files", "last_opened_at", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "files", "last_sync_at", "INTEGER NOT NULL DEFAULT 0")?;
+        // 0.9.4: the change is of what is kept on this Mac (`FpChangeKind::stored`). NULL on every other row.
+        ensure_column(conn, "fp_changes", "kept", "INTEGER")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL
@@ -401,7 +403,8 @@ impl StateDb {
                 resume_digest TEXT,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_unknown_checks_mark_pending ON unknown_checks(mark_pending) WHERE mark_pending = 1;
+            -- Its older name is a sign (`release_refused::note_an_older_version_conn`): never made again.
+            CREATE INDEX IF NOT EXISTS idx_unknown_checks_marked ON unknown_checks(mark_pending) WHERE mark_pending = 1;
             -- Task 2191 (D12): a placeholder at `path` whose identity names `file_id`, a file of
             -- unknown content that lives at another path (a remote rename or move left it there).
             -- Task 2190 (the lead's condition on E3): a sync-folder edit the scan holds and does not
@@ -428,6 +431,12 @@ impl StateDb {
               OR (OLD.status = 'local' AND NEW.status != 'local')
             BEGIN
                 DELETE FROM held_edits WHERE file_id = OLD.file_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS files_held_edit_goes_with_trash
+            AFTER UPDATE OF status ON files
+            WHEN NEW.status = 'trashing' AND OLD.status != 'trashing'
+            BEGIN
+                DELETE FROM held_edits WHERE file_id = NEW.file_id;
             END;
             CREATE TABLE IF NOT EXISTS unknown_orphans (
                 path TEXT PRIMARY KEY,
@@ -508,6 +517,23 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // 0.9.4: `queue_hold_summary`'s groups of changes the account cannot take now read this alone, as the one above.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_account_refused
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE {WAITS_FOR_THE_ACCOUNT_SQL};"
+        ))?;
+        // 0.9.4: `resting_uploads` and `count_waiting_for_key`, asked with the two above, read this alone.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_waits_for_key
+                 ON operation_queue(file_id) WHERE last_error = '{WAITS_FOR_ITEM_KEY}';"
+        ))?;
+        // 0.9.4: every file of a walk asks twice whether a waiting rename left its place (`RENAMES_IN_QUEUE`): the queue
+        // can hold tens of thousands of uploads, and this only the renames.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_renames
+                 ON operation_queue(file_id) WHERE kind IN ('rename_file', 'move_file');",
+        )?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
         // with the database locked, on 341,000 rows).
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
@@ -525,12 +551,16 @@ impl StateDb {
         // the summary's group leaves the downloads out (`UNSENT_KINDS_SQL`); it replaces `idx_operation_queue_parent`.
         #[cfg(not(target_os = "macos"))]
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_operation_queue_create_folder
-                 ON operation_queue(parent_id, file_id, paused_reason, attempts, max_attempts)
+            "DROP INDEX IF EXISTS idx_operation_queue_create_folder;
+             CREATE INDEX IF NOT EXISTS idx_operation_queue_new_folder
+                 ON operation_queue(parent_id, file_id, paused_reason, attempts, max_attempts, last_error)
                  WHERE kind = 'create_folder';
              DROP INDEX IF EXISTS idx_operation_queue_parent;
              CREATE INDEX IF NOT EXISTS idx_operation_queue_parent_kind
-                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);",
+                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);
+             -- `list_refused_edits` asks every tick: it holds only the refused sync-folder edits.
+             CREATE INDEX IF NOT EXISTS idx_operation_queue_refused_edit
+                 ON operation_queue(file_id) WHERE last_error_class = 'stale_base' AND write_id IS NULL;",
         )?;
         // Task 1640 (review F5): why a file deleted elsewhere was kept (`KeptReason`).
         ensure_column(conn, "kept_copies", "reason", "TEXT NOT NULL DEFAULT 'copy'")?;
@@ -606,6 +636,15 @@ impl StateDb {
         // LD-0105 / task 2180: the version a Windows placeholder was minted from (`cf_streaming.rs`).
         // NULL on every row from before it: no identity, so bytes on disk for it are never trusted.
         ensure_column(conn, "files", "minted_object_version_id", "TEXT")?;
+        // The placeholders marked to be emptied, asked for on every tick (`list_marked_stale_ranges`): only those rows.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
+                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
+        )?;
+        // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
+        let first = !has_column(conn, "files", "minted_version_number")?;
+        ensure_column(conn, "files", "minted_version_number", "INTEGER")?;
+        super::over_placeholder::follow_the_place(conn, first)?;
         // LD-0105 S6: placeholders a failed fetch wrote into, until the empty step has dehydrated them.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cf_poison (
@@ -635,10 +674,18 @@ impl StateDb {
         Self::migrate_backup_schema(conn)?;
         // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
         super::place_writes::create_tables(conn)?;
+        super::moved_places::create_table(conn)?;
+        super::kept_marks::create_table(conn)?;
+        super::release_refused::note_an_older_version_conn(conn)?;
+        super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;
+        super::search::create_tables(conn)?;
         super::backup_digest_cache::create_table(conn)?;
+        super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;
+        // M13: the hash a staged copy was given while it was made. NULL on a copy an older version staged.
+        ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
         conn.execute(
@@ -791,6 +838,19 @@ impl StateDb {
             "acknowledged_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        // The trash of a folder asks for the moves that are still to be sent (`EARLIER_MOVES_IN_QUEUE`): this holds only those, not
+        // the uploads that wait. A folder in the Trash is asked for every tick until the server has it there.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_moves_out ON operation_queue(file_id)
+                 WHERE kind = 'move_file'
+                    OR CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parent_changed') END = 1;",
+        )?;
+        // The saves that wait until their file rests (`settling.rs`): the trash of an item asks for those in it.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_settling ON operation_queue(next_retry_at)
+                 WHERE {} IS NOT NULL;",
+            settling::SINCE_SQL
+        ))?;
         Ok(())
     }
 }

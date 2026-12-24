@@ -34,6 +34,8 @@ pub enum DesktopApiError {
     InitConflict(InitConflict),
     /// An upload request refused with a non-2xx, carrying the server's code.
     UploadRefused(UploadRefused),
+    /// An upload request into somebody else's item that did not declare what it is sealed with.
+    SharedWriteUnsupported(SharedWriteUnsupported),
     /// A custody write refused until the folder's owner upgrades it (L11).
     UpgradeRequired(UpgradeRequired),
     /// A search shard was offered empty; the server stores it as absent.
@@ -101,6 +103,7 @@ impl std::fmt::Display for DesktopApiError {
             DesktopApiError::HttpStatus { status, snippet, .. } => write!(f, "HTTP {status}: {snippet}"),
             DesktopApiError::InitConflict(error) => error.fmt(f),
             DesktopApiError::UploadRefused(error) => error.fmt(f),
+            DesktopApiError::SharedWriteUnsupported(error) => error.fmt(f),
             DesktopApiError::UpgradeRequired(error) => error.fmt(f),
             DesktopApiError::EmptyShardBlob => f.write_str("search shard blob must not be empty"),
             DesktopApiError::ShardBlobTooLarge { bucket, page, bytes } => {
@@ -124,6 +127,7 @@ impl std::error::Error for DesktopApiError {
             DesktopApiError::Transport(error) => Some(error),
             DesktopApiError::InitConflict(error) => Some(error),
             DesktopApiError::UploadRefused(error) => Some(error),
+            DesktopApiError::SharedWriteUnsupported(error) => Some(error),
             DesktopApiError::UpgradeRequired(error) => Some(error),
             _ => None,
         }

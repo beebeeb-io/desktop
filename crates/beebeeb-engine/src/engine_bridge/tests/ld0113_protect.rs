@@ -303,17 +303,21 @@ async fn the_engines_own_rename_inside_an_own_backup_is_never_put_back() {
 fn live_row(bridge: &EngineBridge, file_id: &str, path: &str, kind: ItemKind) {
     bridge
         .db
-        .upsert_file(&FileEntry {
-            file_id: file_id.into(),
-            path: path.into(),
-            status: FileStatus::Local,
-            size_bytes: if kind == ItemKind::Folder { 0 } else { 4 },
-            modified_at: 0,
-            content_hash: None,
-            remote_updated_at: 0,
-            parent_id: None,
-            item_kind: kind,
-        })
+        .upsert_file_with_contract(
+            &FileEntry {
+                file_id: file_id.into(),
+                path: path.into(),
+                status: FileStatus::Local,
+                size_bytes: if kind == ItemKind::Folder { 0 } else { 4 },
+                modified_at: 0,
+                content_hash: None,
+                remote_updated_at: 0,
+                parent_id: None,
+                item_kind: kind.clone(),
+            },
+            // The row alone does not say that it is a folder.
+            |contract| contract.item_kind = kind.clone(),
+        )
         .unwrap();
 }
 
@@ -427,6 +431,8 @@ async fn a_move_into_the_tree_that_got_through_goes_back() {
     let (bridge, listener) = counting_bridge(dir.path());
     flagged_root(&bridge, FileStatus::CloudOnly);
     let report = "0b5ec0de-0000-4000-8000-0000000000aa";
+    // Its folder is an item too: a rename in a folder that is none waits for it.
+    live_row(&bridge, "0b5ec0de-0000-4000-8000-0000000000ad", "Docs", ItemKind::Folder);
     live_row(&bridge, report, "Docs/report.pdf", ItemKind::File);
     let (source, target) = (
         sync_root.join("Docs").join("report.pdf"),

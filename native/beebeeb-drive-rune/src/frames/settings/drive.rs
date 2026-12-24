@@ -212,6 +212,11 @@ pub enum Control {
 
 /// What Drive's settings panes read and change.
 pub trait DriveSettings {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     /// Whether `control` is drawn. A source with nothing behind it says `false`: no switch that does nothing.
     fn shows(&self, control: Control) -> bool {
         let _ = control;

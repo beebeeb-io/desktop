@@ -20,7 +20,7 @@ use crate::shell::registry::{self, DialogFrame, FeedbackPolicy, FrameGroup};
 use crate::theme::scale::space;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::dialog::{Dialog, Foot, Head, dialog};
-use crate::ui::kit;
+use crate::ui::{banner, kit};
 
 /// One of the other desktop's menus: its name and its commands, each with its key or its home.
 pub struct List {
@@ -306,7 +306,7 @@ fn command(c: usize, r: usize, name: &str, home: &str, t: &Theme) -> El {
 
 /// Close, at the end of the card's foot.
 fn close_button(t: &Theme) -> El {
-    button_keyed(
+    let button = button_keyed(
         CLOSE_KEY.into(),
         "Close",
         ButtonKind::Outline,
@@ -314,6 +314,6 @@ fn close_button(t: &Theme) -> El {
         None,
         t,
     )
-    .focus_ring(2.0, 2.0, t.accent_deep)
-    .on_press(close)
+    .focus_ring(2.0, 2.0, t.accent_deep);
+    banner::pressable(button, |s: &mut State, _: &mut Tx| close(s))
 }

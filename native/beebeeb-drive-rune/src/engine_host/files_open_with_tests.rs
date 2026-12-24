@@ -385,7 +385,7 @@ fn open_file_downloads_a_cloud_only_file_before_it_opens() {
             .lock()
             .unwrap()
             .iter()
-            .find(|(p, _)| p.ends_with(format!("{DOWNLOAD}/Invented download.txt")))
+            .find(|(p, _)| p.ends_with("Invented download.txt") && p.iter().any(|part| part == DOWNLOAD))
             .cloned();
         if let Some(seen) = seen {
             break seen;

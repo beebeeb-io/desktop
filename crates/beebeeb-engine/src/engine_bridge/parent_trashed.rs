@@ -30,13 +30,13 @@ pub struct StrandedOps {
 }
 
 /// Whether `op` makes a new item, as against a change of one the server has.
-fn makes_an_item(op: &PendingOperation) -> bool {
+pub(super) fn makes_an_item(op: &PendingOperation) -> bool {
     op.kind == OperationKind::CreateFolder
         || operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata))
 }
 
 /// A change in a folder shared with this account: never sent into a folder of its own instead.
-fn is_shared(op: &PendingOperation) -> bool {
+pub(super) fn is_shared(op: &PendingOperation) -> bool {
     operation_metadata(op).is_ok_and(|metadata| {
         ["shared_root_id", "share_id"]
             .iter()
@@ -146,6 +146,8 @@ impl EngineBridge {
             None if makes_an_item(op) => target.to_string(),
             None => return Ok(None),
         };
+        // The item's own entry; a folder that only the Trash has now has its line no more, and its path is the row's.
+        let rel = self.db.disk_path_at(&rel)?;
         let Some(place) = Self::placeholder_path_under(sync_root, &rel) else {
             return Ok(None);
         };

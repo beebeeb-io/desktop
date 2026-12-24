@@ -56,7 +56,12 @@ impl<C: CredentialStores> Engine<C> {
         }
         state
             .with_shared(|db| pin(self.identity, &self.config.api_base, db, &sync_root, file_id, kept))
-            .map_err(|_| NOT_SIGNED_IN.to_string())?
+            .map_err(|_| NOT_SIGNED_IN.to_string())??;
+        // On a Mac the runner asks Finder for the downloads: now, not at its next tick.
+        if crate::file_provider_port::local_copies_are_finders() {
+            self.nudge_runner();
+        }
+        Ok(())
     }
 }
 
@@ -144,6 +149,8 @@ pub const SHARED_PLACE: &str = "another item here has the same name on this comp
 pub const SHARED_PLACE_BUT_CASE: &str = "another item here has the same name but for capital letters on this computer";
 /// This system allows no file with the item's name (`drive_v2::case_place`): nothing of it can be kept.
 pub const NAME_NOT_ALLOWED: &str = "this computer does not allow a file with this name";
+/// A Mac: the item is one another person shares, which Finder does not show, so it cannot be kept there.
+pub const NOT_IN_FINDER: &str = "an item another person shares cannot be kept on this computer";
 /// The pin change was refused or failed.
 const NOT_CHANGED: &str = "could not change what is kept on this computer";
 
@@ -160,6 +167,14 @@ fn pin(
     kept: bool,
 ) -> Result<(), String> {
     use crate::drive_v2::case_place::{CaseRule, Clash, PlaceCheck};
+    // On a Mac a kept copy is Finder's, and what another person shares is not in Finder: its bytes would never come.
+    if kept
+        && crate::file_provider_port::local_copies_are_finders()
+        && crate::finder_show::item_namespace(&db, file_id).map_err(|_| NOT_CHANGED.to_string())?
+            == Some(crate::state_db::Namespace::SharedWithMe)
+    {
+        return Err(NOT_IN_FINDER.to_string());
+    }
     if let Ok(Some(entry)) = db.get_file(file_id) {
         match PlaceCheck::new(&db, sync_root, CaseRule::host()).clash(&entry) {
             Ok(None) => {}

@@ -66,6 +66,8 @@ const EMPTY: u8 = 3;
 const UNREADABLE: u8 = 4;
 /// A change only: something in front of Beebeeb answers what does not read, and nothing was stored.
 const UNREADABLE_NOT_TAKEN: u8 = 5;
+/// A read only: a gateway in front of Beebeeb says it is away (503).
+const AWAY: u8 = 6;
 /// The switches' read answers as the list's does.
 const AS_THE_LIST: u8 = 255;
 
@@ -130,6 +132,7 @@ fn mode_reply(mode: u8) -> Option<Reply> {
     match mode {
         SERVER_ERROR => Some(Reply::json(500, json!({ "error": "a server body" }))),
         SESSION_ENDED => Some(Reply::json(401, json!({ "error": "a server body" }))),
+        AWAY => Some(Reply::json(503, json!({ "error": "a gateway's body" }))),
         UNREADABLE | UNREADABLE_NOT_TAKEN => Some(Reply::ok(json!("not the expected shape"))),
         _ => None,
     }

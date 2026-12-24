@@ -1306,6 +1306,7 @@ fn the_guard_keeps_a_mark_pending_for_a_file_in_a_denied_folder() {
         &mut crate::unknown_check::GuardControl {
             stop: &|| false,
             progress: &mut |_| {},
+            rebuilt: false,
         },
     )
     .unwrap();
@@ -1321,6 +1322,7 @@ fn the_guard_keeps_a_mark_pending_for_a_file_in_a_denied_folder() {
             &mut crate::unknown_check::GuardControl {
                 stop: &|| false,
                 progress: &mut |_| {},
+                rebuilt: false,
             },
         )
         .unwrap();
@@ -1512,6 +1514,11 @@ fn our_own_open_of_a_scoped_cloud_only_file_fails_with_os_error_389() {
         "ERROR_CLOUD_FILE_UNSUCCESSFUL: {error:?}"
     );
     assert_eq!(fetches("t24-"), 0, "nothing was served to this process");
+    // The answer reaches this thread before the provider's thread has written down that it refused.
+    let since = std::time::Instant::now();
+    while refused("t24-") == 0 && since.elapsed().as_secs() < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(refused("t24-") >= 1, "the provider refused it");
     drop(scope);
     assert_eq!(

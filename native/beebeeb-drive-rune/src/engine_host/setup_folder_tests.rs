@@ -776,6 +776,8 @@ fn a_refused_start_shows_the_modal_in_the_first_run_and_another_folder_can_be_ch
         attempt: 1,
         kind: Refused::FolderOfAnotherProvider,
         folder: Some("Beebeeb".into()),
+        in_place: None,
+        unreadable: Default::default(),
     }));
     wait_for(&mut rt, "the modal", |rt| rt.state.shell.sync_off().is_some());
     assert_eq!(rt.state.shell.sync_off_opened(), 1);

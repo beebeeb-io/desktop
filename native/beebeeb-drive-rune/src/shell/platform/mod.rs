@@ -341,7 +341,7 @@ pub trait Platform: Send + Sync {
         #[cfg(not(target_os = "macos"))]
         SaveAnswer::Failed
     }
-    /// Whether Print on sign-up's key screen has a print path here. `false`: the press is only logged.
+    /// Whether Print on sign-up's key screen has a print path here. `false`: Print is not drawn.
     fn can_print_key_sheet(&self) -> bool {
         false
     }

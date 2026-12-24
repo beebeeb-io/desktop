@@ -23,6 +23,7 @@
 //! Names and paths are never logged; the result carries counts and the one folder the person is shown.
 #![cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
 
+use crate::engine_bridge::{entry_place, names_another};
 use crate::state_db::{HeldChange, ProofOp, ProofRow, StateDb};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 /// The folder next to the Beebeeb folder that kept items move into (plain hyphen, lead ruling (a) 1). Its name, by the
 /// lead's ruling on self-review F9 (2026-10-29), is true whether or not OneDrive or Dropbox syncs the folder it is made in.
-pub const KEPT_FOLDER_NAME: &str = "Beebeeb - not uploaded";
+pub const KEPT_FOLDER_NAME: &str = crate::sign_out::kept_names::BESIDE_FOLDER_NAME;
 
 /// What "Keep on this PC only" did, for Settings › Sync (`src/windows/foundWhilePaused.ts`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -317,14 +318,20 @@ pub fn keep(
     };
     let kept_dir = parent.join(KEPT_FOLDER_NAME).join(today);
     for item in plan.items {
-        let source =
-            match crate::engine_bridge::local_file_path_under_sync_root(sync_root, item.rel_path.trim_matches('/')) {
-                Ok(source) if source != sync_root && std::fs::symlink_metadata(&source).is_ok() => source,
-                _ => {
-                    result.not_moved += 1;
-                    continue;
-                }
-            };
+        // Where it is on disk, and never another item's entry (`state_db::moved_places`).
+        let source = match on_disk(db, sync_root, &item) {
+            Some(source)
+                if source != sync_root
+                    && std::fs::symlink_metadata(&source).is_ok()
+                    && item.ids.first().is_some_and(|id| !matches!(names_another(db, &source, id), Ok(true) | Err(_))) =>
+            {
+                source
+            }
+            _ => {
+                result.not_moved += 1;
+                continue;
+            }
+        };
         // Task 2407 (core 2404): an item whose name reaches a different entry (a Windows 8.3 short name) is not this
         // item on disk: that entry is never made plain or moved out. A check that cannot finish moves nothing either.
         if !matches!(crate::name_alias::conflict_below(sync_root, &source), Ok(None)) {
@@ -380,6 +387,15 @@ pub fn keep(
     Ok(result)
 }
 
+/// Where the item's entry is in the sync folder; its first id is the item itself ([`KeepItem::ids`]).
+fn on_disk(db: &StateDb, sync_root: &Path, item: &KeepItem) -> Option<PathBuf> {
+    let rel = item.rel_path.trim_matches('/');
+    match item.ids.first() {
+        Some(id) => entry_place(db, sync_root, id, rel),
+        None => crate::engine_bridge::local_file_path_under_sync_root(sync_root, rel).ok(),
+    }
+}
+
 /// After the move: keep the only copies, forget the item's rows and changes in one transaction, then remove the staged
 /// copies its uploads held. Only a copy the journal names (`staged_payloads`) is removed, never one in the Beebeeb
 /// folder or the kept folder (a person's file). A copy whose live file is gone holds the only copy of those bytes: it
@@ -391,8 +407,7 @@ fn finish(db: &StateDb, sync_root: &Path, journal: &Journal) -> Result<(), Strin
         .map_err(|e| format!("read the kept item's staged copies: {e}"))?;
     let kept_dir = Path::new(&journal.kept_dir);
     let kept_root = kept_dir.parent().unwrap_or(kept_dir);
-    let moved_from =
-        crate::engine_bridge::local_file_path_under_sync_root(sync_root, journal.item.rel_path.trim_matches('/')).ok();
+    let moved_from = on_disk(db, sync_root, &journal.item);
     let mut remove: Vec<&Path> = Vec::new();
     for copy in staged.iter().map(Path::new) {
         if !copy.is_absolute() || inside(copy, sync_root) || inside(copy, kept_root) {
@@ -505,8 +520,7 @@ pub fn recover(db: &StateDb, sync_root: &Path) -> Result<Recovery, String> {
     let journal = serde_json::from_str::<Journal>(&raw).ok();
     let moved = journal.as_ref().is_some_and(|journal| {
         let source_there =
-            crate::engine_bridge::local_file_path_under_sync_root(sync_root, journal.item.rel_path.trim_matches('/'))
-                .map_or(true, |source| std::fs::symlink_metadata(source).is_ok());
+            on_disk(db, sync_root, &journal.item).is_none_or(|source| std::fs::symlink_metadata(source).is_ok());
         !source_there && std::fs::symlink_metadata(&journal.target).is_ok()
     });
     match journal.filter(|_| moved) {

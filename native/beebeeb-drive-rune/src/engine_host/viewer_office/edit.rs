@@ -186,12 +186,13 @@ pub(super) const NEW_NOT_SENT: &str = "Not saved yet: your new document is still
      Your edit stays open: save again in a moment.";
 
 /// A new file is only queued when `create_office` answers: the local state holds no version for it (0) until its
-/// upload lands (w24, the Windows test machine). A worker's: bounded by `wait`, and it ends at once when the version cannot be read.
+/// upload lands (w24, the Windows test machine). A worker's: bounded by `wait`, and it ends at once when the version cannot be read
+/// or the file is one that is not sent.
 fn wait_until_landed<E: ViewerEngine>(engine: &E, session: SessionGeneration, file_id: &str, wait: Duration) {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         match engine.edit_facts(session, file_id, 0) {
-            Some(facts) if facts.version == 0 => std::thread::sleep(CREATE_LAND_POLL),
+            Some(facts) if facts.version == 0 && !facts.only_here => std::thread::sleep(CREATE_LAND_POLL),
             _ => return,
         }
     }
@@ -240,6 +241,7 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
                 body: placeholder(),
                 version: u32::try_from(version).unwrap_or(0),
                 at: hhmm(),
+                only_here: false,
             },
             Some(version),
         ),
@@ -255,6 +257,13 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
         // mac-263: online, uploading now: said as uploading, never as the offline words.
         Ok(SaveEnd::Uploading { base }) => (
             Settled::Uploading {
+                body: placeholder(),
+                version: u32::try_from(base).unwrap_or(0),
+            },
+            Some(base),
+        ),
+        Ok(SaveEnd::OnlyHere { base }) => (
+            Settled::OnlyHere {
                 body: placeholder(),
                 version: u32::try_from(base).unwrap_or(0),
             },
@@ -435,8 +444,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     fn office_ask_save(&mut self, file_id: &str, base: i64, how: How) -> SaveOutcome {
         // A document made here is saved although it had no version when it was opened: its save waits for its upload.
         let facts = self.change_facts().map(|(opening, facts)| (opening.session, facts));
-        let unlanded =
-            facts.is_some_and(|(session, facts)| facts.version == 0 && self.office_made_here(file_id, session));
+        let unlanded = facts.is_some_and(|(session, facts)| {
+            facts.version == 0 && (facts.only_here || self.office_made_here(file_id, session))
+        });
         let writable = facts.is_some_and(|(_, facts)| facts.can_write && (facts.version > 0 || unlanded));
         let Some(stamp) = self.stamp_of(file_id).filter(|_| writable) else {
             return SaveOutcome::Failed;
@@ -565,9 +575,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     /// frame's `Ui::office_begin_edit`). `None`: it was not, or that save has settled.
     pub(in crate::engine_host::viewer) fn office_unsent_save(&self, file_id: &str) -> Option<UnsentSave> {
         self.office_view(file_id)?;
-        let staged = self.office.shown.as_ref()?.staged?;
-        Some(UnsentSave {
-            uploading: staged.uploading,
+        if let Some(staged) = self.office.shown.as_ref()?.staged {
+            return Some(UnsentSave {
+                uploading: staged.uploading,
+                only_here: staged.only_here,
+            });
+        }
+        // Just made here, and opened on the bytes it was made of.
+        let (_, facts) = self.change_facts().filter(|(opening, _)| opening.file_id == file_id)?;
+        facts.only_here.then_some(UnsentSave {
+            uploading: false,
+            only_here: true,
         })
     }
 
@@ -652,6 +670,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 How::Save if unlanded => {
                     wait_until_landed(engine, session, &id, SAVE_LAND_WAIT);
                     match engine.edit_facts(session, &id, epoch) {
+                        // Not sent by this version: there is no landing to wait for, and the save is stored with it.
+                        Some(now) if now.only_here => {
+                            settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name)
+                        }
                         Some(now) if now.version > 0 => {
                             settle(engine.save_office(session, &id, &bytes, base.max(1), epoch), &id, &name)
                         }
@@ -675,8 +697,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                                 id: copy.id,
                                 name: copy.name,
                                 body: placeholder(),
-                                version: 1,
+                                // A copy that is not sent has no version.
+                                version: u32::from(!copy.only_here),
                                 at,
+                                only_here: copy.only_here,
                             },
                             None,
                         ),
@@ -694,7 +718,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 // Stored here only: the blob stays until the version is known to be in Beebeeb
                 // (`office_discard_when_landed`).
-                Settled::Queued { .. } | Settled::Uploading { .. } => {
+                Settled::Queued { .. } | Settled::Uploading { .. } | Settled::OnlyHere { .. } => {
+                    // Nothing sends this one, so its landing is not waited for: the save on this PC holds the edit.
+                    if matches!(end.0, Settled::OnlyHere { .. }) {
+                        discard_blob_before(engine, session, &id, pressed_at);
+                    }
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
@@ -885,6 +913,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             body: file.body,
                             version: file.version.max(1),
                             at: hhmm(),
+                            only_here: false,
                         }
                     }
                     Err(_) => Settled::Said("Your new document was made, but it could not be opened here.".to_string()),
@@ -910,13 +939,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let settled = self.take_settled(file_id)?;
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
-        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
+        let landed = matches!(
+            settled,
+            Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. } | Settled::OnlyHere { .. }
+        );
         let revision = self.office.work.revision.take();
         // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
         let copied = matches!(&settled, Settled::Saved { id, .. } if id != file_id);
         if let Some(saved) = revision.as_ref().filter(|_| !copied) {
             let answer = match settled {
-                Settled::Saved { .. } => SaveAnswer::Landed,
+                Settled::Saved { .. } | Settled::OnlyHere { .. } => SaveAnswer::Landed,
                 Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,
                 _ => SaveAnswer::NotLanded,
             };
@@ -951,12 +983,14 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 body: Body::OfficeState(_),
                 version,
                 at,
+                only_here,
             } => Settled::Saved {
                 id,
                 name,
                 body: view.body_now(),
                 version,
                 at,
+                only_here,
             },
             Settled::Queued {
                 body: Body::OfficeState(_),
@@ -969,6 +1003,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 body: Body::OfficeState(_),
                 version,
             } => Settled::Uploading {
+                body: view.body_now(),
+                version,
+            },
+            Settled::OnlyHere {
+                body: Body::OfficeState(_),
+                version,
+            } => Settled::OnlyHere {
                 body: view.body_now(),
                 version,
             },

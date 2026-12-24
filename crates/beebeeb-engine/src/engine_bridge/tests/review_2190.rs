@@ -667,8 +667,8 @@ async fn task_2190_fu2_a_remote_trash_of_the_file_or_its_folder_makes_every_choi
 }
 
 /// Review-169, after F2 (lead): this Mac trashes or moves a folder the file is in while the window is
-/// open. A local trash marks only the folder's row and queues its op on the folder (`queue_finder_delete`);
-/// a move queues on the folder. The file's own row and queue stay as they were until the server's echo.
+/// open. A local trash marks the folder and what is in it and queues its op on the folder (`queue_finder_delete`);
+/// a move queues on the folder. The file's own queue stays as it was until the server's echo.
 /// The ancestor walk sees both, at any depth: every choice is `Moved`, and nothing is sent again. The last
 /// case is a folder above marked `trashing` with nothing queued on it: the walk follows `parent_id`, while
 /// the pull's mark of a remote trash follows path prefixes, so a row the prefix misses is still caught.
@@ -742,10 +742,10 @@ async fn task_2190_fu2_a_trash_or_move_of_a_folder_above_makes_every_choice_move
             1,
             "{case}: nothing queued on the file"
         );
-        assert_ne!(
-            bridge.db.get_file(file).unwrap().unwrap().status,
-            FileStatus::Trashing,
-            "{case}: its row not marked"
+        assert_eq!(
+            bridge.db.get_file(file).unwrap().unwrap().status == FileStatus::Trashing,
+            case.starts_with("trash"),
+            "{case}: only a delete marks its row"
         );
         let mut keep = task_2190_keep_into(dir.path());
         for choice in [ParkedChoice::Local, ParkedChoice::Remote, ParkedChoice::Both] {
@@ -1065,6 +1065,8 @@ async fn task_2190_held_a_held_edit_stays_settled_in_the_scan_memo() {
         .unwrap();
     std::fs::write(&local, b"saved on this PC").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan_with(&bridge, &sync_root, &mut memo);
     assert_eq!(memo.classified, 1, "the first pass classifies the edit");
     assert_eq!(bridge.db.list_held_edits().unwrap().len(), 1, "and holds it");

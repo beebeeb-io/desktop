@@ -69,6 +69,7 @@ fn land_request_bundles_the_landing_inputs() {
         mime_type: None,
         post_complete_errors: &mut post_complete_errors,
         sync_root: Path::new("/sync"),
+        shared: None,
     };
     assert_eq!(request.local_file_id.as_str(), "891ade83-2178-5932-91bd-4bea46844faa");
     assert_eq!(request.op.op_id, "op-1");

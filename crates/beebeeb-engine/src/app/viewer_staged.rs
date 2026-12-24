@@ -131,11 +131,15 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 _ => false,
             };
+            let only_here = self
+                .local_state()
+                .is_ok_and(|state| state.with(|db| db.is_new_in_share(file_id).unwrap_or(false)).unwrap_or(false));
             let staged = StagedSave {
                 base: save.base,
                 saved_at: save.queued_at,
                 // A save held back (parked) is not on its way.
-                uploading: !save.parked && self.unsent_save_is_uploading(),
+                uploading: !save.parked && !only_here && self.unsent_save_is_uploading(),
+                only_here,
                 continued,
             };
             let read_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);

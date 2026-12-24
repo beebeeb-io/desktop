@@ -95,6 +95,7 @@ fn rig() -> Rig {
     };
     let engine = Arc::new(Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens"));
     let dir = tempfile::tempdir().unwrap();
+    crate::unknown_check::identity_for_tests::ordinary_in(dir.path());
     let root = dir.path().join("sync");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("Invented draft.txt"), b"my edit on this pc").unwrap();

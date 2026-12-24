@@ -32,6 +32,12 @@ pub trait SyncRootPort: Send + Sync {
     fn remove_synced_items(&self, _db: &StateDb, _folder: &Path, _unasked: &[String]) -> Result<(), String> {
         Err("this OS cannot remove another account's synced items".to_string())
     }
+    /// Whether the synced items are in storage of the system's own, not in `folder` (macOS: a File Provider domain).
+    /// Then nothing of a person's is in `folder`, and [`remove_synced_items`](Self::remove_synced_items) takes the whole
+    /// place out of the system, which itself keeps every file in it that was never handed over.
+    fn items_are_in_system_storage(&self) -> bool {
+        false
+    }
     /// Whether the item at `path` (as the database writes it, under `folder`) may hold bytes on this PC. Asked for a
     /// file of unknown content before an account switch: one that may is never deleted unasked (sign-out's D11 rule).
     /// `false` only when the OS proves there are none: no item is there. An OS that cannot tell says `true`.
@@ -43,6 +49,11 @@ pub trait SyncRootPort: Send + Sync {
     /// bytes changed since. Asked only after the removal refused, so the person can be offered to keep such files
     /// aside. An OS that cannot tell says `false`: nothing is offered and nothing is moved.
     fn left_by_a_person(&self, _folder: &Path, _path: &str) -> bool {
+        false
+    }
+    /// S14: whether the item at `path` is an ordinary file or folder, no placeholder and no link: one the scan would
+    /// send to the account as new. An OS whose sync folder is not scanned says `false`: nothing is asked.
+    fn made_here(&self, _path: &Path) -> bool {
         false
     }
 }
@@ -96,6 +107,16 @@ impl SyncRootPort for OsSyncRoots {
         .map(|_| ())
         .map_err(|_| "the purge refused".to_string())
     }
+    #[cfg(target_os = "macos")]
+    fn items_are_in_system_storage(&self) -> bool {
+        true
+    }
+    /// The Finder location of the previous account goes, whole; macOS keeps what was never handed over in a folder of
+    /// its own. `Ok` also when there was none.
+    #[cfg(target_os = "macos")]
+    fn remove_synced_items(&self, _db: &StateDb, _folder: &Path, _unasked: &[String]) -> Result<(), String> {
+        crate::file_provider_port::remove_location().map_err(|_| "the Finder location stays".to_string())
+    }
     /// No item at the path: no bytes. A placeholder with no byte on disk (never fetched into) holds none either (w29:
     /// proven through a handle that fetches nothing). Any other item (an ordinary file, a placeholder with anything
     /// on disk, a folder, something that cannot be read) may hold some.
@@ -117,6 +138,17 @@ impl SyncRootPort for OsSyncRoots {
             Ok(item) if item.is_file() => {
                 crate::windows_cf::placeholders::placeholder_in_sync(&at) != Some(true)
                     && !crate::windows_cf::signout::placeholder_holds_nothing(&at)
+            }
+            _ => false,
+        }
+    }
+    /// Read with attribute access only (nothing is fetched). An item that cannot be read counts as made here.
+    #[cfg(target_os = "windows")]
+    fn made_here(&self, path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(item) if item.is_file() || item.is_dir() => {
+                !crate::windows_cf::placeholders::is_cloud_placeholder(path)
+                    && crate::windows_cf::placeholders::placeholder_in_sync(path).is_none()
             }
             _ => false,
         }

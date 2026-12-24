@@ -38,6 +38,9 @@ pub struct Ui {
     /// The folder each row Undo holds was moved from (by id): an Undo answered while another folder is shown puts
     /// nothing in that one. A row with no entry is the folder shown's.
     pub from: HashMap<String, Option<String>>,
+    /// The last answer moved items, and Undo brings none of them back (`FilesSource::can_restore`): its message has no
+    /// Undo button.
+    pub for_good: bool,
 }
 
 /// A row whose move to Trash is on its way: the row, the place it had at the press and the folder it was shown in.
@@ -49,7 +52,8 @@ pub struct Moving {
 }
 
 impl State {
-    /// Move the selection to Trash, without a question: Undo and Trash both bring it back.
+    /// Move the selection to Trash, without a question: Undo and Trash both bring it back. An item in a folder somebody
+    /// else shared is in its owner's Trash once its delete is sent; Undo brings it back until then.
     /// Like the other actions it answers whether anything is to be drawn: a change, or the message of a failure.
     pub fn trash_selection(&mut self, tx: &mut Tx) -> bool {
         if self.needs_session(tx) {
@@ -73,7 +77,7 @@ impl State {
             self.actions.toast_until = None;
         }
         // Refused before the source is asked (`protected.rs`).
-        let asked = if self.protects(&items) {
+        let asked = if self.keeps_unchanged(&items) {
             Err(ActionError::Protected)
         } else {
             self.actions.source.trash(&items)
@@ -107,6 +111,7 @@ impl State {
             return;
         }
         self.actions.undo = self.take_out(&ids);
+        self.actions.trash.for_good = false;
         self.clear_selection();
         self.show_toast(Toast::Trashed, tx);
     }
@@ -236,6 +241,10 @@ impl State {
             self.actions
                 .undo
                 .retain(|(_, held)| !moved.iter().any(|(_, item)| item.id == held.id));
+            moved.retain(|(_, item)| self.actions.source.can_restore(&item.id));
+            if any {
+                self.actions.trash.for_good = moved.is_empty();
+            }
             self.actions.undo.extend(moved);
             (shown, any)
         } else {
@@ -250,7 +259,12 @@ impl State {
                     kept.push(row);
                 }
             }
-            // Not put back: still in Trash, and still what Undo is for.
+            // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
+            let out_of_reach = |id: &str| {
+                left.iter()
+                    .any(|item| item.id == id && matches!(item.left, Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
+            };
+            kept.retain(|(_, item)| !out_of_reach(&item.id));
             self.actions.undo.extend(kept);
             // Put back in Beebeeb, but moved from another folder than the one shown now: it is back in its own
             // folder, and nothing is put in this one (review of 2468, L318).
@@ -281,10 +295,22 @@ impl State {
             action,
             why,
             ids: left.iter().map(|outcome| outcome.id.clone()).collect(),
-            // Try again is for what asking again can change: not a protected item.
+            // Try again is for what asking again can change: not a protected item, one that is not sent yet, or one Undo
+            // cannot reach.
             again: left
                 .iter()
-                .filter(|outcome| outcome.left != Some(ActionError::Protected))
+                .filter(|outcome| {
+                    !matches!(
+                        outcome.left,
+                        Some(
+                            ActionError::Protected
+                                | ActionError::SomebodyElses
+                                | ActionError::NotSent
+                                | ActionError::OutOfReach
+                                | ActionError::OwnersTrash
+                        )
+                    )
+                })
                 .map(|outcome| outcome.id.clone())
                 .collect(),
         });

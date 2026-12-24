@@ -166,7 +166,7 @@ impl StateDb {
         keep_matched: bool,
     ) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for key in person_keys(account_id, email, peers) {
             if keep_matched
                 && mark_in(&tx, &key)?.is_some_and(|(fp, k)| fp == fingerprint_hex && k == MarkKind::Matched)

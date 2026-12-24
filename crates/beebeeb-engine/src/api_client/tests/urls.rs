@@ -61,11 +61,11 @@ fn test_desktop_contract_urls_trim_base_and_encode_queries() {
         "https://api.beebeeb.io/api/v1/files/file%2Fone/versions/version%20two/download"
     );
     assert_eq!(
-        client.thumbnail_upload_url(FileId::new("file/one"), "medium", Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")),
-        "https://api.beebeeb.io/api/v1/files/file%2Fone/thumbnail?blurhash=LEHV6nWB2yk8pyo0adR%2A.7kCMdnj"
+        client.thumbnail_upload_url(FileId::new("file/one"), "medium"),
+        "https://api.beebeeb.io/api/v1/files/file%2Fone/thumbnail"
     );
     assert_eq!(
-        client.thumbnail_upload_url(FileId::new("file/one"), "large", Some("ignored")),
+        client.thumbnail_upload_url(FileId::new("file/one"), "large"),
         "https://api.beebeeb.io/api/v1/files/file%2Fone/thumbnail/large"
     );
 }

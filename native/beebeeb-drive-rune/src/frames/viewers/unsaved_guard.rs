@@ -6,7 +6,8 @@
 //! when the app quits for the update ([`holds_restart`]).
 //!
 //! Locked, nothing can be saved and nobody may drop the edits: a quit goes on when the lock sealed them as a draft
-//! (offered when the file opens again), and else says to unlock first. An editor that stopped under the question is
+//! (offered when the file opens again), and else says to unlock first. Behind the no-plan screen a quit goes on the same
+//! way, and else asks. An editor that stopped under the question is
 //! said, and the person still chooses.
 //!
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
@@ -23,6 +24,7 @@ use super::Ui;
 use crate::State;
 use crate::engine_host::office_host;
 use crate::theme::tokens::{self, Theme};
+use crate::ui::banner;
 use crate::ui::account_set::{self as set, Look, Size};
 use crate::ui::skin;
 
@@ -270,6 +272,22 @@ fn stopped(s: &State) -> bool {
     edit.is_some_and(|edit| edit.stopped && edit.unsaved())
 }
 
+/// The engine would refuse the no-plan screen's sign-out for the open Office document, though [`holds`] says nothing: an
+/// edit is not answered yet, or the editor stopped. Words still in a cell's editor are asked about too. A document that is
+/// the saved one again counts no more after this.
+fn refused_for_the_editor(s: &mut State) -> bool {
+    if crate::frames::office::edit::sheet::editing(s).is_some() {
+        return true;
+    }
+    s.viewer.ui.as_mut().is_some_and(|ui| {
+        let Some(edit) = ui.office.edit.as_ref() else {
+            return false;
+        };
+        let as_saved = !edit.stopped && !edit.saving && !edit.restore_asked && !edit.unsaved();
+        ui.source.counts_unsaved(&ui.file.id, as_saved)
+    })
+}
+
 /// What a question that has nothing to save says, and whether the ending may go on from it.
 fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
     let device = beebeeb_engine::device_word!();
@@ -292,9 +310,13 @@ fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
 
 /// The question with nothing to save: `go` (Quit, Sign out, Update) when the ending may go on, and Cancel.
 fn no_save_question(title: &str, words: &str, go: bool, t: &Theme) -> El {
-    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
-    let go_b = set::button("btn-1", title, None, Look::Primary, Size::Medium, false, t).on_press_tx(on_go);
+    // The keys are [`question`]'s: Enter on a focused button presses that button.
+    let cancel_b =
+        banner::pressable(set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t), on_cancel);
+    let go_b = banner::pressable(set::button("btn-1", title, None, Look::Primary, Size::Medium, false, t), on_go);
     let card = if skin::current() == skin::Skin::Mac {
+        // The keyboard arrives on the main button here too, though Cancel comes first.
+        let go_b = go_b.autofocus();
         let buttons = if go { vec![cancel_b, go_b] } else { vec![cancel_b] };
         set::sheet_enter(title, 440.0, title, words, buttons, go.then_some(1), t)
     } else {
@@ -329,13 +351,18 @@ pub(crate) fn question(
         .label(format!("{discard}, destructive"));
     // Cancel stays on while a save runs: it ends the question, not the save, so a save that never answers cannot hold
     // the app open.
-    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
+    // Enter on a focused button presses THAT button: the question stands over windows without web focus too. Save
+    // is one as well: on a Mac, Tab reaches only the buttons that hear their own keys.
+    let cancel_b =
+        banner::pressable(set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t), on_cancel);
     if !saving {
-        save_b = save_b.on_press_tx(on_save);
-        discard_b = discard_b.on_press_tx(on_discard);
+        save_b = banner::pressable(save_b, on_save);
+        discard_b = banner::pressable(discard_b, on_discard);
     }
-    // Enter presses Save in both orders.
+    // From anywhere else Enter presses Save, in both orders.
     let card = if skin::current() == skin::Skin::Mac {
+        // Cancel comes first in a sheet: the keyboard arrives on Save all the same.
+        let save_b = if saving { save_b } else { save_b.autofocus() };
         set::sheet_enter(title, 440.0, title, words, vec![cancel_b, discard_b, save_b], Some(2), t)
     } else {
         let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
@@ -356,11 +383,11 @@ pub(crate) fn words(name: &str, saving: bool) -> String {
 /// An end of the editor was asked for. `true`: there are unsaved changes, so the question is up over the window and
 /// the caller stops; `false`: nothing is unsaved, the caller goes on.
 pub(crate) fn ask(s: &mut State, then: Then) -> bool {
-    if !holds(s) {
+    if !holds(s) && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
         return false;
     }
-    if then == Then::Quit && locked(s) {
-        // The lock seals in the background: a quit right after it waits for that, for a moment.
+    if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
+        // The lock (and the no-plan screen) seals in the background: a quit right after it waits for that, for a moment.
         use crate::engine_host::viewer::viewer_office::text_draft;
         text_draft::wait_for_lock_seals();
         if !kept_as_draft(s) {
@@ -594,6 +621,14 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         if stopped(s) {
             return say_stopped(s);
         }
+        // An edit still on its way: its answer says whether anything is unsaved.
+        if leave.then == Then::GateSignOut && refused_for_the_editor(s) {
+            if s.viewer.ui.as_ref().is_some_and(|ui| ui.office.edit.as_ref().is_some_and(|edit| edit.stopped)) {
+                return say_stopped(s);
+            }
+            tx.wake_after(Duration::from_millis(100));
+            return false;
+        }
         proceed(s, tx, leave.then, false);
         return true;
     }
@@ -604,6 +639,13 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
         // Nothing landed: the editor that was to save it stopped.
         Some(true) if stopped(s) => say_stopped(s),
+        // Saved, and an edit after it is not answered yet: the question is back until it is.
+        Some(true) if leave.then == Then::GateSignOut && refused_for_the_editor(s) => {
+            if let Some(l) = s.viewer.leave.as_mut() {
+                l.saving = false;
+            }
+            true
+        }
         // An update is refused while a file uploads: the save it asked for lands first.
         Some(true)
             if leave.then == Then::Update

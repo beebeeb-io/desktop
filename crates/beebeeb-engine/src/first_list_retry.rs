@@ -62,7 +62,6 @@ pub fn wait_secs(step: i64, retry_after: Option<i64>, jitter_permille: u32) -> i
 }
 
 /// The Retry-After of a 429 or 503 somewhere in `error`'s chain, as the snapshot back-off reads it (60 to 1800 s).
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn retry_after_of(error: &anyhow::Error) -> Option<i64> {
     error
         .chain()

@@ -5,7 +5,10 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 35] = [
+pub(super) const ACCOUNT_TABLES: [&str; 37] = [
+    // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
+    // and the delete of every `files` row has no name left to look for.
+    "search_names",
     "owned_key_records",
     "files",
     "operation_queue",
@@ -62,6 +65,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 35] = [
     "landed_writes",
     "place_writes",
     "own_placements",
+    // 0.9.4: where the entry of an item is while its row is somewhere else (file ids, names): the account's.
+    "moved_places",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
@@ -87,7 +92,13 @@ pub(super) fn guarded_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardedRo
 }
 
 /// Per-device tables: not counted as account data, emptied by a reset anyway.
-pub(super) const DEVICE_TABLES: [&str; 2] = [
+pub(super) const DEVICE_TABLES: [&str; 5] = [
+    // The search index's work: which `files` rows it has still to read (ids, last deletes included), a number per
+    // bucket and which ids it leaves out. They follow `files` and `search_names`, which are counted; alone they are no
+    // account's data.
+    "search_dirty",
+    "search_buckets",
+    "search_hidden",
     "bandwidth_samples",
     // LD-0113 Amendment 9: which of this device's folders OneDrive moved and the question about each (paths).
     "backup_source_questions",
@@ -233,14 +244,15 @@ pub(super) const DUE_PARENT_GATE_SQL: &str = "";
 pub(super) const DUE_PARENT_GATE_SQL: &str = "AND NOT EXISTS (SELECT 1 FROM operation_queue p
                      WHERE p.kind = 'create_folder' AND p.file_id = operation_queue.parent_id)";
 
-/// D7: the folders whose create cannot land until the person or a pass acts: paused or out of attempts, and every folder
-/// made inside one of them, at any depth. A change in one waits for its folder (`waiting_for_folder`) and is no
-/// transfer work. For `WITH RECURSIVE`; reads `idx_operation_queue_create_folder` alone.
+/// D7: the folders whose create cannot land until the person or a pass acts: paused, out of attempts or not sent
+/// ([`WAITS_FOR_ITEM_KEY`]: made in a folder somebody else shared), and every folder made inside one of them, at any
+/// depth. A change in one waits for its folder (`waiting_for_folder`) and is no transfer work. For `WITH
+/// RECURSIVE`; reads `idx_operation_queue_new_folder` alone.
 #[cfg(not(target_os = "macos"))]
 pub(super) const HELD_FOLDER_CTE: &str = "held_folder(file_id) AS (
          SELECT file_id FROM operation_queue
          WHERE kind = 'create_folder' AND file_id IS NOT NULL
-           AND (paused_reason IS NOT NULL OR attempts >= max_attempts)
+           AND (paused_reason IS NOT NULL OR attempts >= max_attempts OR last_error = 'item_key_not_here')
          UNION
          SELECT inner_create.file_id FROM held_folder
          JOIN operation_queue inner_create
@@ -248,11 +260,18 @@ pub(super) const HELD_FOLDER_CTE: &str = "held_folder(file_id) AS (
          WHERE inner_create.file_id IS NOT NULL
      )";
 
+/// 0.9.4: a change the account cannot take now ([`WAITS_FOR_SPACE`], [`WAITS_FOR_ACCOUNT`]). Word for word the condition
+/// of `idx_operation_queue_account_refused`, or that index is not used.
+pub(super) const WAITS_FOR_THE_ACCOUNT_SQL: &str = "last_error IN ('quota_exceeded', 'account_refused')";
+
 /// Task 2204: a Windows rename (`metadata.local_rename`) not sent yet: unclaimed, and neither
 /// parked nor paused.
 pub(super) const PENDING_LOCAL_RENAME_SQL: &str = "kind IN ('rename_file', 'move_file')
        AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1
        AND claim_id IS NULL AND attempts < max_attempts AND paused_reason IS NULL";
+
+/// The queue, for a question about [`PENDING_LOCAL_RENAME_SQL`] with no file id: by the index of the renames alone.
+pub(super) const RENAMES_IN_QUEUE: &str = "operation_queue INDEXED BY idx_operation_queue_renames";
 
 /// The columns [`file_overview_row`] reads.
 pub(super) const FILE_OVERVIEW_COLUMNS: &str =
@@ -342,6 +361,13 @@ pub(super) const EARLIER_IN_QUEUE_SQL: &str = "earlier.rowid < this.rowid";
 pub(super) const EARLIER_IN_QUEUE_SQL: &str =
     "earlier.created_at < this.created_at OR (earlier.created_at = this.created_at AND earlier.rowid < this.rowid)";
 
+/// An op's place in [`DUE_ORDER_SQL`]'s order, as a value to compare: two columns, the first of which says nothing on macOS.
+#[cfg(target_os = "macos")]
+pub(super) const QUEUE_PLACE_SQL: &str = "0, rowid";
+
+#[cfg(not(target_os = "macos"))]
+pub(super) const QUEUE_PLACE_SQL: &str = "created_at, rowid";
+
 /// Task 2190 (plan §3.1, D2): a parked op the person may decide, as the alias `this`: a File
 /// Provider content write (it has a write id) parked on a stale base, unclaimed, with no completion
 /// recorded; nothing queued behind it for the file (D2: no newer save, and no trash, move or rename,
@@ -376,6 +402,88 @@ pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND 
             OR EXISTS (SELECT 1 FROM files AS folder WHERE folder.file_id = above.id AND folder.status = 'trashing')
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
+
+/// The queue as `earlier`, for [`MOVE_OUT_BEFORE_TRASH_SQL`]: by the index of the moves alone. That text has the condition
+/// of the index word for word, or the index can not be used.
+pub(super) const EARLIER_MOVES_IN_QUEUE: &str = "operation_queue AS earlier INDEXED BY idx_operation_queue_moves_out";
+
+/// The part of [`MOVE_OUT_BEFORE_TRASH_SQL`] that says what `earlier` moved, and from where; without whether it is still to
+/// be sent.
+macro_rules! moved_out_of_this {
+    () => {
+        "earlier.kind IN ('move_file', 'upload_version', 'upload_file')
+    AND (earlier.kind = 'move_file'
+         OR CASE WHEN json_valid(earlier.metadata_json)
+                 THEN json_extract(earlier.metadata_json, '$.parent_changed') END = 1)
+    AND EXISTS (
+        WITH RECURSIVE above(id, depth) AS (
+            SELECT CASE WHEN CASE WHEN json_valid(earlier.metadata_json)
+                                  THEN json_type(earlier.metadata_json, '$.vacated_parent_id') END IS NOT NULL
+                        THEN json_extract(earlier.metadata_json, '$.vacated_parent_id')
+                        WHEN earlier.kind = 'move_file'
+                        THEN (SELECT parent_id FROM files WHERE file_id = earlier.file_id) END, 1
+            UNION ALL
+            SELECT folder.parent_id, above.depth + 1 FROM files AS folder JOIN above ON folder.file_id = above.id
+             WHERE above.depth < 512)
+        SELECT 1 FROM above WHERE above.id = this.file_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM operation_queue AS made
+         WHERE made.file_id = earlier.file_id AND NULLIF(made.parent_id, '') IS NULLIF(earlier.parent_id, '')
+           AND (made.kind = 'create_folder'
+                OR (made.kind IN ('upload_version', 'upload_file')
+                    AND CASE WHEN json_valid(made.metadata_json)
+                             THEN json_extract(made.metadata_json, '$.operation') END = 'create_file')))"
+    };
+}
+
+/// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
+/// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
+/// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
+/// for good (`permission`), or sealed under a key that was replaced; nor the move of an item whose own create is still
+/// queued and already goes to the move's folder: the server makes it there, and never had it in this one. Nothing makes
+/// a move wait for a trash.
+///
+/// The folder a move starts from is the one it recorded (`vacated_parent_id`; null: the top level). A plain Finder move
+/// recorded none and leaves its row there until the echo, so it is the row's. From there up by primary key, with
+/// [`DECIDABLE_PARKED_SQL`]'s depth cap.
+pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = concat!(
+    "earlier.attempts < earlier.max_attempts
+    AND COALESCE(earlier.paused_reason, '') NOT IN ('permission', 'key_replaced')
+    AND ",
+    moved_out_of_this!()
+);
+
+/// Nothing sends `earlier` any more: it is out of attempts, was refused for good, or its key was replaced.
+const EARLIER_STOPPED_SQL: &str = "(earlier.attempts >= earlier.max_attempts
+        OR COALESCE(earlier.paused_reason, '') IN ('permission', 'key_replaced'))";
+
+/// The moves the trash `?1` of a folder waits for, as its claim reads them; kept in one place for its query-plan test. And
+/// the saves that moved their file out of the folder and stopped (second column): the server has the file in there, and
+/// nothing sends their move any more.
+pub(super) fn moves_before_trash_sql() -> String {
+    format!(
+        "SELECT earlier.op_id, {EARLIER_STOPPED_SQL}
+           FROM operation_queue AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE this.op_id = ?1 AND earlier.op_id != this.op_id
+            AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND ({EARLIER_IN_QUEUE_SQL})
+            AND (NOT {EARLIER_STOPPED_SQL} OR earlier.write_id IS NOT NULL)
+            AND {}",
+        moved_out_of_this!()
+    )
+}
+
+/// The stopped saves of [`moves_before_trash_sql`] for the folder `?1` itself, when its trash does not go through the queue.
+pub(super) fn stopped_moves_out_sql() -> String {
+    format!(
+        "SELECT earlier.op_id
+           FROM (SELECT ?1 AS file_id) AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND {EARLIER_STOPPED_SQL} AND earlier.write_id IS NOT NULL
+            AND {}",
+        moved_out_of_this!()
+    )
+}
 
 /// Task 2190: [`StateDb::list_held_edits`]'s read, kept in one place for its query-plan test.
 pub(super) const LIST_HELD_EDITS_SQL: &str = "SELECT held.file_id, file.path, held.reason, held.detected_at
@@ -414,7 +522,7 @@ pub(super) fn decidable_parked_at_conn(conn: &Connection, op_id: &str, shown: i6
 /// A file past the op's base that still names the object the op was made from names an old one: it is cleared (no
 /// snapshot carries the new one). After a landing the row names the landed object, which stays.
 pub(super) fn retire_parked_conn<C: std::ops::Deref<Target = Connection>>(tx: &C, op_id: &str) -> Result<Option<String>> {
-    let (file_id, write_id, payload): (String, String, Option<String>) = tx.query_row(
+    let (file_id, write_id, payload): (String, Option<String>, Option<String>) = tx.query_row(
         "SELECT file_id, write_id, payload_path FROM operation_queue WHERE op_id = ?1",
         params![op_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -559,11 +667,12 @@ pub(super) fn record_file_change_conn<C: std::ops::Deref<Target = Connection>>(
     // after asking File Provider to enumerate it — Finder received an empty
     // feed and missed every update.
     let recorded_at = now_secs();
+    let (word, kept) = kind.stored();
     conn.prepare_cached(
-        "INSERT INTO fp_changes (seq, file_id, kind, old_parent_id, new_parent_id, recorded_at)
-         VALUES (0, ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO fp_changes (seq, file_id, kind, old_parent_id, new_parent_id, recorded_at, kept)
+         VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![file_id, kind.as_str(), old_parent_id, new_parent_id, recorded_at])?;
+    .execute(params![file_id, word, old_parent_id, new_parent_id, recorded_at, kept])?;
     let seq = conn.last_insert_rowid();
     conn.prepare_cached("UPDATE fp_changes SET seq = ?1 WHERE id = ?1")?.execute(params![seq])?;
     // The anchor cursor tracks the log tip even before any consumer reads:
@@ -678,7 +787,6 @@ pub(super) const KEPT_DIR_KEY: &str = "found_while_paused.kept_dir";
 
 /// an op (aliased `o`) that creates its item on the server: a folder's
 /// create, or an upload whose metadata says it creates the file (`engine_bridge::is_create_file_operation`).
-#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) const CREATE_OP_SQL: &str = "(o.kind = 'create_folder'
      OR (o.kind IN ('upload_version', 'upload_file')
          AND COALESCE(CASE WHEN json_valid(o.metadata_json) THEN json_extract(o.metadata_json, '$.operation') END = 'create_file', 0)))";
@@ -845,7 +953,8 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// local-state wipe, so counting it would keep `has_account_data` true after a completed sign-out — permanently,
 /// because the set only grows — and the next engine start would want a reset or refuse on Windows. B05e's share
 /// rows (`share_marks::SHARE_TRUST_ROWS`) survive a sign-out for the same reason and are not counted either, nor
-/// are the first-time guide marks (`guide_mark`).
+/// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
+/// in neither list (`kept_marks`).
 pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
     let mut rows: i64 = conn.query_row(
         &format!(

@@ -277,9 +277,11 @@ impl ApiClient {
     }
 
     /// LD-0113: a 409 `protected_folder` is a [`ProtectedFolderRefused`] (the Backups root).
-    pub async fn trash_file(&self, file_id: &str) -> anyhow::Result<serde_json::Value> {
+    pub async fn trash_file(&self, file_id: &str, whose: SealedFor) -> anyhow::Result<serde_json::Value> {
         let url = self.file_url(FileId::new(file_id));
-        let resp = self.send_paced(&self.client, || self.client.delete(&url)).await?;
+        let resp = self
+            .send_paced(&self.client, || declare_trash(self.client.delete(&url), whose))
+            .await?;
         let resp = typed_refusal_response(resp).await?;
         Ok(resp.json().await?)
     }
@@ -287,9 +289,11 @@ impl ApiClient {
     /// [`ApiClient::trash_file`] without reading the answer: `Ok` is any 2xx, whatever its body says; a 409
     /// `protected_folder` is a [`ProtectedFolderRefused`] all the same. For a caller that only needs to know the
     /// move to Trash was made.
-    pub async fn trash_file_sent(&self, file_id: &str) -> anyhow::Result<()> {
+    pub async fn trash_file_sent(&self, file_id: &str, whose: SealedFor) -> anyhow::Result<()> {
         let url = self.file_url(FileId::new(file_id));
-        let resp = self.send_paced(&self.client, || self.client.delete(&url)).await?;
+        let resp = self
+            .send_paced(&self.client, || declare_trash(self.client.delete(&url), whose))
+            .await?;
         typed_refusal_response(resp).await?;
         Ok(())
     }
@@ -367,11 +371,24 @@ impl ApiClient {
         Ok(crate::app::trash_bulk_api::parse_answer(&answer))
     }
 
+    /// [`Self::update_metadata_for`] of an item of this account.
     pub async fn update_metadata(
         &self,
         file_id: &str,
         name_encrypted: Option<&str>,
         parent: ParentChange<'_>,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.update_metadata_for(file_id, name_encrypted, parent, SealedFor::ThisAccount)
+            .await
+    }
+
+    /// `PATCH /api/v1/files/{id}`: a new name, a new parent, or both. `whose`: with which key `name_encrypted` is sealed.
+    pub async fn update_metadata_for(
+        &self,
+        file_id: &str,
+        name_encrypted: Option<&str>,
+        parent: ParentChange<'_>,
+        whose: SealedFor,
     ) -> anyhow::Result<serde_json::Value> {
         let body = metadata_update_body(name_encrypted, parent);
         let url = self.file_url(FileId::new(file_id));
@@ -379,7 +396,7 @@ impl ApiClient {
             .send_paced(&self.client, || {
                 self.client
                     .patch(&url)
-                    .header(CAPABILITIES_HEADER_NAME, WRITE_CAPABILITIES)
+                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
                     .json(&body)
             })
             .await?;
@@ -406,5 +423,13 @@ impl ApiClient {
             .send_paced(&self.client, || self.client.post(&url).json(&body))
             .await?;
         Ok(typed_refusal_response(resp).await?.json().await?)
+    }
+}
+
+/// The DELETE of a move to the Trash, with what it declares for an item of `whose`.
+fn declare_trash(request: reqwest::RequestBuilder, whose: SealedFor) -> reqwest::RequestBuilder {
+    match whose.trash_capability() {
+        Some(word) => request.header(CAPABILITIES_HEADER_NAME, word),
+        None => request,
     }
 }

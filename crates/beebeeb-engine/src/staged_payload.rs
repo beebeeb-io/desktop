@@ -4,8 +4,77 @@ use crate::state_db::StateDb;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+
+// Which copies nothing names can go, and which stay as changes that were never sent.
+pub mod unfinished;
+
+/// The bytes of a staged copy are not the bytes that were staged (M13: a power cut, a bad disk). It is never sent.
+#[derive(Debug)]
+pub struct StagedCopyDamaged;
+
+impl std::fmt::Display for StagedCopyDamaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("staged upload payload is damaged")
+    }
+}
+
+impl std::error::Error for StagedCopyDamaged {}
+
+/// Compares the bytes an upload seals with the hash its staged copy was given (M13), as they are read: what is
+/// compared is what is sent, and a large copy is not read twice. The caller asks [`Self::verify`] when the last chunk
+/// was read and before it is sent, so a session with every chunk acknowledged always holds a whole copy.
+pub struct CopyCheck {
+    expected: String,
+    seen: Arc<Mutex<sha2::Sha256>>,
+}
+
+impl CopyCheck {
+    pub fn new(expected: String) -> Self {
+        use sha2::Digest;
+        Self {
+            expected,
+            seen: Arc::new(Mutex::new(sha2::Sha256::new())),
+        }
+    }
+
+    /// `source`, with every byte read from it taken into the hash.
+    pub fn read<R: Read + Send + 'static>(&self, source: R) -> impl Read + Send + 'static {
+        HashedRead {
+            source,
+            seen: self.seen.clone(),
+        }
+    }
+
+    /// Whether the bytes read so far are the whole copy as it was staged.
+    pub fn verify(&self) -> Result<(), StagedCopyDamaged> {
+        use sha2::Digest;
+        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if format!("{:x}", seen.finalize()) == self.expected {
+            Ok(())
+        } else {
+            Err(StagedCopyDamaged)
+        }
+    }
+}
+
+struct HashedRead<R> {
+    source: R,
+    seen: Arc<Mutex<sha2::Sha256>>,
+}
+
+impl<R: Read> Read for HashedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.source.read(buf)?;
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(&buf[..n]);
+        Ok(n)
+    }
+}
 
 pub struct StagedPayload {
     db: Arc<StateDb>,
@@ -15,8 +84,12 @@ pub struct StagedPayload {
     /// drop compares against instead of re-opening `source` by path.
     source_file: Option<std::fs::File>,
     retained: bool,
+    /// Let go of after [`Drop`] settled the copy, or [`StagedPayload::retain`] was told its accept committed.
+    _being_made: unfinished::BeingMade,
 }
 impl StagedPayload {
+    /// The copy is on the disk (flushed, its directory entry too) and its hash is recorded when this returns: the
+    /// queue row that names it is written after, so a power cut never leaves a row whose copy did not make it (M13).
     pub fn copy(db: Arc<StateDb>, source: &Path, root: PathBuf) -> anyhow::Result<Self> {
         anyhow::ensure!(source.is_file(), "Upload source is not a file");
         std::fs::create_dir_all(&root)?;
@@ -24,6 +97,7 @@ impl StagedPayload {
             .join(uuid::Uuid::new_v4().to_string())
             .to_string_lossy()
             .into_owned();
+        let being_made = unfinished::BeingMade::at(&path);
         // Journal BEFORE creating any plaintext; a crash cannot orphan the copy.
         db.track_staged_payload(&path, Some(&source.to_string_lossy()), false)?;
         let staged = Self {
@@ -32,8 +106,10 @@ impl StagedPayload {
             source: source.to_path_buf(),
             source_file: None,
             retained: false,
+            _being_made: being_made,
         };
-        std::fs::copy(source, &staged.path)?;
+        let hash = copy_open_file(&std::fs::File::open(source)?, Path::new(&staged.path))?;
+        staged.record_hash(hash)?;
         Ok(staged)
     }
     /// [`Self::copy`] from a file the caller already holds open and checked
@@ -53,6 +129,7 @@ impl StagedPayload {
             .join(uuid::Uuid::new_v4().to_string())
             .to_string_lossy()
             .into_owned();
+        let being_made = unfinished::BeingMade::at(&path);
         // Journal BEFORE creating any plaintext; a crash cannot orphan the copy.
         db.track_staged_payload(&path, Some(&source.to_string_lossy()), false)?;
         let staged = Self {
@@ -61,9 +138,35 @@ impl StagedPayload {
             source: source.to_path_buf(),
             source_file: Some(source_file),
             retained: false,
+            _being_made: being_made,
         };
-        copy_open_file(file, Path::new(&staged.path))?;
+        let hash = copy_open_file(file, Path::new(&staged.path))?;
+        staged.record_hash(hash)?;
         Ok(staged)
+    }
+    /// Records the copy's `hash` (`None`: a clone too large to read here). A copy of another staged copy ("Keep both")
+    /// is refused when the bytes are not the ones that one was staged with: a new hash would hide the damage.
+    fn record_hash(&self, hash: Option<String>) -> anyhow::Result<()> {
+        if let Some(expected) = self.db.staged_payload_hash(&self.source.to_string_lossy())? {
+            let hash = match &hash {
+                Some(hash) => hash.clone(),
+                None => crate::engine_bridge::sha256_file_hex(Path::new(&self.path))?,
+            };
+            anyhow::ensure!(hash == expected, StagedCopyDamaged);
+        }
+        if let Some(hash) = hash {
+            self.db.set_staged_payload_hash(&self.path, &hash)?;
+        }
+        Ok(())
+    }
+    /// SHA-256 (hex) of the copy: the recorded one, else (a large clone) read now and recorded.
+    pub fn content_hash(&self) -> anyhow::Result<String> {
+        if let Some(hash) = self.db.staged_payload_hash(&self.path)? {
+            return Ok(hash);
+        }
+        let hash = crate::engine_bridge::sha256_file_hex(Path::new(&self.path))?;
+        self.db.set_staged_payload_hash(&self.path, &hash)?;
+        Ok(hash)
     }
     pub fn path(&self) -> &str {
         &self.path
@@ -119,8 +222,7 @@ pub fn remove_or_log(db: &StateDb, path: &Path) {
 /// Engine start (spec §8.7 S6): unlink the released copies `StateDb::engine_start_repair` listed,
 /// each by its journalled absolute path, so a copy staged in a folder an earlier build used goes
 /// too (spec §8.4). A copy that cannot be removed keeps its row for the next start. Returns how
-/// many were removed. macOS only: the release journal is written only there.
-#[cfg(target_os = "macos")]
+/// many were removed.
 pub fn remove_released(db: &StateDb, paths: &[String]) -> usize {
     let mut removed = 0;
     for path in paths {
@@ -138,7 +240,7 @@ pub fn remove_released(db: &StateDb, paths: &[String]) -> usize {
 #[cfg(unix)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UnreferencedSweep {
-    /// Journal rows of accepts that never committed, cleared with their copies.
+    /// Journal rows of copies nothing names that went ([`unfinished::settle`]).
     pub unfinished: usize,
     /// Files that no row names, unlinked.
     pub unjournalled: usize,
@@ -165,14 +267,8 @@ impl UnreferencedSweep {
 /// write (spec §8.7 S6): remove every staged plaintext copy in the staging `roots` that nothing
 /// will upload.
 ///
-/// 1. A journal row with `completed = 0` that no op, resume row or finalization names: an accept
-///    that never committed (a crash between its journal row and its transaction, or a refusal
-///    after the copy). Its row is deleted first, guarded ([`StateDb::forget_unfinished_unreferenced`]:
-///    only while it is still unfinished and nothing names it), and only then is its copy unlinked.
-///    An accept still running (a stopping engine's handler) requires that row in its own
-///    transaction, so it either committed first, and its op keeps the row and the copy, or finds
-///    the row gone, queues nothing and is retried. A copy whose unlink fails has no row left, so the
-///    next start's step 2 finds it.
+/// 1. A journal row with `completed = 0` that nothing names: it goes with its copy as [`unfinished::settle`] decides,
+///    which keeps every copy that can be the only one of a change.
 /// 2. A regular file directly in a staging folder that no row of `staged_payloads`,
 ///    `operation_queue`, `upload_resume` or `upload_finalizations` names: a copy whose row an
 ///    older build's sign-out deleted. It is unlinked. Each folder is listed before the rows are
@@ -180,11 +276,12 @@ impl UnreferencedSweep {
 ///    rows read after it, unless nothing names it. Read the other way round, an accept that
 ///    journalled after the read and copied before the listing would lose its copy.
 ///
-/// On macOS the system hands a write's bytes over again when it retries the write, so a copy no
-/// row names is never the only copy of a save still to upload. A write whose accept never
-/// committed was never acknowledged, so the system still holds its bytes as a pending change. A
-/// committed write's copy is named by its op until it lands, and released after. A copy whose op
-/// an older build's sign-out purged belongs to a save that sign-out already discarded.
+/// Step 2 leaves the copies alone that a database moved aside still names, and every copy while one is there that cannot
+/// say what it named (`crate::moved_aside`).
+///
+/// A copy no row names is never the only copy of a save still to upload: it has a row from before it is made until its
+/// change is sent, or it was kept for the person. A copy whose op an older build's sign-out purged belongs to a save that
+/// sign-out already discarded.
 ///
 /// It never follows a link. Each folder is opened without following one, and must be a directory
 /// this user owns; inside it, only regular files are touched (`lstat`), never a link, a subfolder
@@ -205,42 +302,25 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
             Err(refusal) => sweep.failed(&refusal.into_io_error()),
         }
     }
-    // 1. Accepts that never committed. The row goes first, guarded (`forget_unfinished_unreferenced`),
-    // then the copy: an accept's transaction requires the row, so an accept still running (a
-    // stopping engine's handler) either committed first, and its op keeps the row and the copy, or
-    // finds the row gone and queues nothing (`WriteRetryLater`).
-    for path in db.unfinished_unreferenced_payloads()? {
-        let path_ref = Path::new(&path);
-        let (Some(parent), Some(name)) = (path_ref.parent(), path_ref.file_name()) else {
-            continue;
-        };
-        let Some((_, dir)) = folders.iter().find(|(root, _)| *root == parent) else {
-            continue;
-        };
-        let regular = match dir.stat_entry(name) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                sweep.kept(&e);
-                continue;
-            }
-            // A link or a folder at the journalled name is never followed or removed, and keeps
-            // its row.
-            Ok(stat) if !is_regular_file(&stat) => continue,
-            Ok(_) => true,
-        };
-        if !db.forget_unfinished_unreferenced(&path)? {
-            continue;
+    // 1. Copies nothing names.
+    let settled = unfinished::settle(db, &|path| {
+        let (parent, name) = (path.parent()?, path.file_name()?);
+        let (_, dir) = folders.iter().find(|(root, _)| *root == parent)?;
+        match dir.stat_entry(name) {
+            // A link or a folder is never removed.
+            Ok(stat) if !is_regular_file(&stat) => None,
+            Ok(_) => Some(dir.unlink_entry(name)),
+            Err(error) => Some(Err(error)),
         }
-        sweep.unfinished += 1;
-        // A copy already gone (its accept's own cleanup won the race) is done, not kept. Any other
-        // failure leaves the copy without a row: the next start's step 2 finds it.
-        if regular
-            && let Err(e) = dir.unlink_entry(name)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            sweep.kept(&e);
-        }
-    }
+    })?;
+    sweep.unfinished = settled.gone;
+    sweep.kept += settled.kept;
+    sweep.failure = sweep.failure.or(settled.failure);
+    let state_dir = db.file_path().and_then(|file| file.parent().map(Path::to_path_buf));
+    let Some(named_aside) = state_dir.map_or(Some(Default::default()), |dir| crate::moved_aside::copies_named(&dir))
+    else {
+        return Ok(sweep);
+    };
     // 2. Files no row names. Every folder is listed before the rows are read: a copy is made only
     // after its journal row (`StagedPayload`), so a copy the listing saw is named by the rows read
     // after it unless nothing names it.
@@ -253,11 +333,17 @@ pub fn sweep_unreferenced(db: &StateDb, roots: &[PathBuf]) -> rusqlite::Result<U
     }
     #[cfg(any(test, feature = "test-support"))]
     run_between_listing_and_names();
-    let named: std::collections::HashSet<std::ffi::OsString> = db
-        .staged_copy_names()?
-        .iter()
-        .filter_map(|path| Path::new(path).file_name().map(std::ffi::OsStr::to_os_string))
-        .collect();
+    // A copy the person's answer left where it is has no row either; without the list of those nothing goes.
+    let left = match crate::left_in_place::names_in(roots.iter().map(PathBuf::as_path)) {
+        Ok(left) => left,
+        Err(e) => {
+            sweep.failed(&e);
+            return Ok(sweep);
+        }
+    };
+    let mut named = crate::moved_aside::copies_of(db)?;
+    named.extend(named_aside);
+    named.extend(left);
     for (dir, names) in listings {
         for name in names.iter().filter(|name| !named.contains(*name)) {
             match dir.stat_entry(name) {
@@ -301,6 +387,14 @@ fn is_regular_file(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
+/// Whether the copy at `path` is a sealed document (`beebeeb_core::local_seal`) and no plain file, by its first bytes.
+pub(crate) fn is_sealed_copy(path: &Path) -> bool {
+    let mut start = [0u8; 6];
+    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && start[..5] == *b"BBSN\x01"
+        && (1..=3).contains(&start[5])
+}
+
 pub fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     same_contents(std::fs::File::open(a)?, std::fs::File::open(b)?)
 }
@@ -313,12 +407,21 @@ fn same_bytes_as_open_file(path: &Path, open: &std::fs::File) -> std::io::Result
     same_contents(std::fs::File::open(path)?, open)
 }
 
-/// Copy everything in `source` (from its start) into a new file at `dest`.
+/// Copy everything in `source` (from its start) into a new, private file at `dest`, flushed to the disk with its
+/// directory entry (M13). Returns its SHA-256 (hex), taken from the bytes as they are written.
 /// On macOS this first tries an APFS clone of the open file
 /// (`fclonefileat`), which is what `std::fs::copy` does by path: instant and
-/// no extra disk blocks for a large file.
-fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
-    use std::io::Seek;
+/// no extra disk blocks for a large file. A clone reads nothing, so its hash costs a read of its own: taken up to
+/// [`CLONE_HASHED_UP_TO`], `None` above it (such a copy is sent without the check, as before).
+fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, Write};
+    // A copy that fails partway is never kept: a partial plaintext copy would outlive its write,
+    // and the drop would keep it as "not a duplicate". The file is this call's own (`create_new`, or its clone).
+    let or_remove = |error: std::io::Error| {
+        let _ = std::fs::remove_file(dest);
+        error
+    };
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
@@ -332,16 +435,20 @@ fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
             // The clone keeps the source's mode: make the copy private through the file itself
             // (`fchmod`). A copy that cannot be made private is not kept.
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let private = std::fs::OpenOptions::new()
+            return std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(dest)
-                .and_then(|copy| copy.set_permissions(std::fs::Permissions::from_mode(0o600)));
-            if let Err(error) = private {
-                let _ = std::fs::remove_file(dest);
-                return Err(error);
-            }
-            return Ok(());
+                .and_then(|copy| {
+                    copy.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    flush_file(&copy)?;
+                    flush_entry(dest)?;
+                    if copy.metadata()?.len() > CLONE_HASHED_UP_TO {
+                        return Ok(None);
+                    }
+                    crate::engine_bridge::sha256_file_hex(dest).map(Some)
+                })
+                .map_err(or_remove);
         }
         // Not clonable (another volume, a filesystem without clones): copy
         // the bytes below. A failed clone creates nothing at `dest`.
@@ -356,13 +463,72 @@ fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut writer = options.open(dest)?;
-    // A copy that fails partway is never kept: a partial plaintext copy would outlive its write,
-    // and the drop would keep it as "not a duplicate". The file is this call's own (`create_new`).
-    if let Err(error) = std::io::copy(&mut reader, &mut writer) {
-        drop(writer);
-        let _ = std::fs::remove_file(dest);
-        return Err(error);
+    let mut copy = || -> std::io::Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; COPY_STEP]);
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    writer.write_all(&buf[..n])?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // The copy has the source's time, as Windows' own copy call gave it: a save's row takes its time from here.
+        #[cfg(windows)]
+        if let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) {
+            writer.set_modified(modified)?;
+        }
+        flush_file(&writer)?;
+        flush_entry(dest)?;
+        Ok(format!("{:x}", hasher.finalize()))
+    };
+    let copied = copy();
+    drop(writer);
+    copied.map(Some).map_err(or_remove)
+}
+
+/// How much one step of a copy reads.
+const COPY_STEP: usize = 1024 * 1024;
+
+/// macOS: a cloned copy up to this size is read once for its hash when it is staged. A larger one would hold up the
+/// system's hand-over of the write for as long as reading it takes.
+#[cfg(target_os = "macos")]
+const CLONE_HASHED_UP_TO: u64 = 64 * 1024 * 1024;
+
+/// The file's bytes are on the disk before anything written after this (M13).
+///
+/// macOS: `F_BARRIERFSYNC`, never `F_FULLFSYNC` (what `File::sync_all` does there, and which empties the whole drive's
+/// cache for every save). What is needed is the order: the copy before the queue row that names it. The barrier gives
+/// exactly that; the row itself (SQLite's own `fsync`) is no more durable than the copy, so a cut can lose both,
+/// never leave the row with a torn copy. A volume without the barrier gets a plain `fsync`.
+fn flush_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for both calls; neither takes a pointer.
+        let flushed =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) != -1 || libc::fsync(file.as_raw_fd()) == 0 };
+        if flushed { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()
+}
+
+/// The directory entry of `path` is on the disk too. On Windows the file's own flush writes it.
+fn flush_entry(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        return match flush_file(&std::fs::File::open(folder)?) {
+            // A filesystem that cannot flush a folder: the copy itself is flushed.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+            flushed => flushed,
+        };
+    }
+    let _ = path;
     Ok(())
 }
 
@@ -550,30 +716,43 @@ mod tests {
         assert!(root.is_dir(), "the folder itself stays");
     }
 
-    /// P2-1: a crash between the journal row and the accept's transaction leaves a
-    /// `completed = 0` row that no op names. Its copy and its row go; so does a row whose copy
-    /// was never made.
+    /// A copy nothing names goes with its row when its source still holds the same bytes; so does a row whose copy was
+    /// never made. One whose source says something else, or nothing, stays, and step 2 leaves it alone too.
     #[cfg(unix)]
     #[test]
-    fn the_start_sweep_removes_an_unfinished_copy_and_its_row() {
+    fn the_start_sweep_removes_only_an_unfinished_copy_that_holds_nothing_of_its_own() {
         let temp = tempfile::tempdir().unwrap();
         let db = StateDb::open(temp.path().join("state.db")).unwrap();
         let root = private_root(temp.path());
-        let orphan = copy_in(&root, b"an accept that never committed");
-        db.track_staged_payload(&orphan.to_string_lossy(), Some("/handed-over"), false)
-            .unwrap();
+        let source = temp.path().join("source.txt");
+        std::fs::write(&source, b"still there").unwrap();
+        let track = |copy: &Path, source: Option<&Path>| {
+            let source = source.map(|source| source.to_string_lossy().into_owned());
+            db.track_staged_payload(&copy.to_string_lossy(), source.as_deref(), false)
+                .unwrap();
+        };
+        let twice = copy_in(&root, b"still there");
+        track(&twice, Some(&source));
         let never_made = root.join(uuid::Uuid::new_v4().to_string());
-        db.track_staged_payload(&never_made.to_string_lossy(), None, false)
-            .unwrap();
+        track(&never_made, None);
+        let only = copy_in(&root, b"nowhere else");
+        track(&only, Some(&source));
+        let unknown = copy_in(&root, b"handed over");
+        track(&unknown, Some(Path::new("a-label")));
         let sweep = sweep_unreferenced(&db, std::slice::from_ref(&root)).unwrap();
-        assert!(!orphan.exists(), "the copy is removed");
-        assert!(
-            db.staged_payloads_for_signout().unwrap().is_empty(),
-            "both rows are deleted"
+        assert!(!twice.exists(), "its source holds the same");
+        assert_eq!(std::fs::read(&only).unwrap(), b"nowhere else");
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"handed over");
+        assert_eq!(db.unfinished_copies().unwrap().len(), 2, "their rows stay too");
+        assert_eq!(
+            sweep,
+            UnreferencedSweep {
+                unfinished: 2,
+                unjournalled: 0,
+                kept: 0,
+                failure: None
+            }
         );
-        assert_eq!(sweep.unfinished, 2, "{sweep:?}");
-        assert_eq!(sweep.unjournalled, 0, "{sweep:?}");
-        assert_eq!(sweep.failure, None);
     }
 
     /// A copy any of the four tables names is kept, file and row: an op's payload, a resume row,

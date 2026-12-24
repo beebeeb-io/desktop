@@ -49,6 +49,7 @@ pub mod explorer_command;
 pub mod file_ops;
 pub mod file_provider_port;
 pub mod folder_digest;
+pub mod follow_places;
 pub mod finder_setup;
 pub mod first_list_retry;
 #[cfg(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))]
@@ -69,6 +70,7 @@ pub mod ipc_socket;
 pub mod ipc_write_dedup;
 pub mod keychain;
 pub mod known_folder;
+pub mod left_in_place;
 pub mod link_health;
 #[cfg(target_os = "linux")]
 pub mod linux_fuse;
@@ -76,6 +78,7 @@ pub mod linux_fuse;
 pub mod linux_thumbnail;
 pub mod local_state;
 pub mod lockfile;
+pub mod moved_aside;
 pub mod name_alias;
 pub mod no_fetch_scope;
 pub mod operation_failure;
@@ -96,12 +99,14 @@ pub mod session;
 pub mod session_commands;
 pub mod shared_folder_index;
 pub mod sign_out;
+pub(crate) mod shared_container;
 pub mod signin;
 #[cfg(any(test, feature = "test-support"))]
 pub mod source_pin;
 pub mod staged_payload;
 pub mod state_db;
 pub mod state_paths;
+pub mod stored_path;
 pub mod surfaces;
 pub mod sync_activity;
 pub mod sync_folder_rule;

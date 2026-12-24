@@ -279,7 +279,7 @@ pub(crate) fn unsaved_count_in(registry: &Registry) -> usize {
 pub(crate) fn flush_all_in(registry: &Registry, budget: Duration) {
     let deadline = Instant::now() + budget;
     let live: Vec<Arc<Shared>> = lock(&registry.hosts).iter().filter_map(Weak::upgrade).collect();
-    let asked: Vec<&Arc<Shared>> = live.iter().filter(|shared| shared.flush_begin()).collect();
+    let asked: Vec<&Arc<Shared>> = live.iter().filter(|shared| shared.flush_begin(deadline)).collect();
     for shared in asked {
         shared.flush_wait(deadline);
     }
@@ -302,7 +302,7 @@ pub(crate) fn screen_lock_begin_in(registry: &'static Registry, budget: Duration
     // Counted before the first ask, so a close the shell asks for from now on waits.
     lock(&registry.screen).running += 1;
     let open_at_lock: Vec<Arc<Shared>> = lock(&registry.hosts).iter().filter_map(Weak::upgrade).collect();
-    let asked = open_at_lock.iter().filter(|shared| shared.flush_begin()).cloned().collect();
+    let asked = open_at_lock.iter().filter(|shared| shared.flush_begin(deadline)).cloned().collect();
     ScreenLockFlush {
         registry,
         open_at_lock,
@@ -331,7 +331,7 @@ impl Drop for ScreenLockFlush {
             if state.running > 0 { None } else { state.deferred.take() }
         };
         for shared in &self.asked {
-            shared.flush_end();
+            shared.flush_end(self.deadline);
         }
         // The session ended meanwhile: every helper of the process goes (one opened after this lock too).
         if let Some(why) = why {
@@ -355,6 +355,57 @@ pub(crate) fn end_session_in(registry: &Registry, why: CloseWhy) {
         }
     }
     kill_all_in(registry, why);
+}
+
+/// The first wait before a draft that was not kept is tried again while the account has no plan; it doubles up to
+/// [`SEAL_AGAIN_MOST`].
+const SEAL_AGAIN: Duration = Duration::from_secs(2);
+const SEAL_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// Moves when the account has no plan any more and when that ends: the seals of an earlier time stop.
+static WITHOUT_PLAN: AtomicU64 = AtomicU64::new(0);
+
+/// The account has no plan, and is still signed in: every editor stays open with what is typed in it, and seals it now, as
+/// at a lock. Never waits. What the disk did not take is tried again until it is kept, the plan is there or the session
+/// ends. A document that is only shown closes.
+pub fn keep_without_plan() {
+    let turn = WITHOUT_PLAN.fetch_add(1, Ordering::SeqCst) + 1;
+    keep_without_plan_in(&PROCESS, LOCK_FLUSH_BUDGET, SEAL_AGAIN, move || {
+        WITHOUT_PLAN.load(Ordering::SeqCst) == turn
+    });
+}
+
+/// The account has a plan again, or its session moved on: [`keep_without_plan`] is over.
+pub fn without_plan_ended() {
+    WITHOUT_PLAN.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn keep_without_plan_in(
+    registry: &'static Registry,
+    budget: Duration,
+    again: Duration,
+    stands: impl Fn() -> bool + Send + 'static,
+) {
+    let live = move || -> Vec<Arc<Shared>> { lock(&registry.hosts).iter().filter_map(Weak::upgrade).collect() };
+    for shared in live().iter().filter(|shared| !shared.edits()) {
+        shared.close(CloseWhy::SignedOut);
+    }
+    end_spare();
+    let run = screen_lock_begin_in(registry, budget);
+    // A thread that cannot start drops `run`: the seal was asked for, and the editors stay open with their text.
+    let _ = std::thread::Builder::new()
+        .name("office-no-plan-seal".into())
+        .spawn(move || {
+            run.finish();
+            let mut wait = again;
+            while stands() && live().iter().any(|shared| shared.unsealed()) {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(SEAL_AGAIN_MOST);
+                if stands() {
+                    screen_lock_begin_in(registry, budget).finish();
+                }
+            }
+        });
 }
 
 /// A render request, as [`OfficeHost::request_page`] handed it out.
@@ -856,9 +907,19 @@ pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>, Option<u64>) -> bool + Send
 #[derive(Default)]
 struct Flush {
     sink: Option<FlushSink>,
-    /// A waiter is waiting: the worker may seal. Cleared when the waiter leaves, so a late answer seals nothing.
-    armed: bool,
+    /// Until when the worker may seal: the last deadline of the flushes that wait. Cleared when that waiter leaves, so a
+    /// late answer seals nothing, and a flush that ends does not stop a later one.
+    until: Option<Instant>,
     done: bool,
+}
+
+impl Flush {
+    /// The waiter of `deadline` leaves.
+    fn end(&mut self, deadline: Instant) {
+        if self.until == Some(deadline) {
+            self.until = None;
+        }
+    }
 }
 
 struct Inner {
@@ -900,14 +961,28 @@ impl Shared {
         wake.notify_all();
     }
 
+    /// An editing session: it seals what is typed in it.
+    fn edits(&self) -> bool {
+        lock(&self.flush.0).sink.is_some()
+    }
+
+    /// Holds edits that neither a save nor a draft has, and an editor that can still give them.
+    fn unsealed(&self) -> bool {
+        self.unsaved.load(Ordering::SeqCst) && !self.sealed.load(Ordering::SeqCst) && {
+            let inner = lock(&self.inner);
+            inner.closed.is_none() && !inner.worker_ended && !matches!(inner.state, OfficeState::Stopped { .. })
+        }
+    }
+
     /// The sink, while a waiter waits.
     fn flush_sink(&self) -> Option<FlushSink> {
         let state = lock(&self.flush.0);
-        state.armed.then(|| state.sink.clone()).flatten()
+        let waits = state.until.is_some_and(|until| Instant::now() < until);
+        waits.then(|| state.sink.clone()).flatten()
     }
 
-    /// Ask the worker to seal this document's unsaved work. `false`: nothing to wait for (no sink, closed, no worker).
-    fn flush_begin(&self) -> bool {
+    /// Ask the worker to seal this document's unsaved work by `deadline`. `false`: nothing to wait for (no sink, closed, no worker).
+    fn flush_begin(&self, deadline: Instant) -> bool {
         if lock(&self.inner).closed.is_some() {
             return false;
         }
@@ -916,11 +991,11 @@ impl Shared {
             if state.sink.is_none() {
                 return false;
             }
-            state.armed = true;
+            state.until = state.until.max(Some(deadline));
             state.done = false;
         }
         if self.commands.send(Input::Flush).is_err() {
-            self.flush_end();
+            self.flush_end(deadline);
             return false;
         }
         true
@@ -936,11 +1011,11 @@ impl Shared {
             };
             guard = wake.wait_timeout(guard, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        guard.armed = false;
+        guard.end(deadline);
     }
 
-    fn flush_end(&self) {
-        lock(&self.flush.0).armed = false;
+    fn flush_end(&self, deadline: Instant) {
+        lock(&self.flush.0).end(deadline);
     }
 
     /// Kills the helper through the shared handle, wipes the state and every answer not taken, tells the worker,
@@ -1126,6 +1201,8 @@ pub struct OfficeHost {
     told_closed: bool,
     /// An editing session (`open_edit`, `new_doc`): the `edit` calls are for it only.
     editing: bool,
+    /// The last edit sent, until [`OfficeHost::poll_edit`] hands over its answer.
+    last_edit: Option<RequestId>,
 }
 
 impl OfficeHost {
@@ -1554,6 +1631,7 @@ fn open_mode_sized<S: Starter>(
         next_request: 0,
         told_closed: false,
         editing: !matches!(mode, Mode::View),
+        last_edit: None,
     };
     if refused.is_some() {
         shared.mark_worker_ended();

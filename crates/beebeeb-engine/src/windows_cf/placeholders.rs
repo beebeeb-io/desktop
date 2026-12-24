@@ -43,6 +43,10 @@ use windows::core::PCWSTR;
 mod create;
 pub(super) use create::{MintSpec, NameRefused, mint, mint_batch};
 pub use create::{create_placeholder, create_placeholder_with, entry_name_at};
+// 0.9.4: a folder made on this PC becomes a placeholder.
+#[path = "placeholder_folder.rs"]
+mod folder;
+pub use folder::{convert_folder, folder_at};
 // The resize to a decrypted length (win-32), in its own file under the size ratchet.
 #[path = "placeholder_resize.rs"]
 mod resize;
@@ -1168,6 +1172,11 @@ pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std:
     // `None`: not a placeholder (or not readable; the handle below tells the two apart).
     let state = placeholder_in_sync(path);
     if state == Some(true) || !fully_on_disk(path) {
+        return Ok(false);
+    }
+    // 0.9.4: an ordinary file waits for the first walk of a run: its item may be under another name here, renamed while the
+    // app was closed, and this is then a copy put at the old name.
+    if state.is_none() && crate::state_db::first_walk_owed() {
         return Ok(false);
     }
     if db.sync_folder_upload_queued(file_id)? {

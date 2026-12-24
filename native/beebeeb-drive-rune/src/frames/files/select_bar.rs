@@ -71,6 +71,8 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
     } else {
         "Make available offline"
     };
+    // In a folder shared to be looked at only: no Share, Move or Move to Trash (as the file menu, `menus::file_menu`).
+    let changes = !s.in_read_only_share();
     Some(
         row()
             .key("selbar")
@@ -87,10 +89,10 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
             .child(kit::label("selbar-count", words, type_::HEAD, t.text))
             .child(link)
             .child(el().key("selbar-space").grow(1.0))
-            .child(
+            .children(changes.then(|| {
                 action_button("selbar-share", "Share\u{2026}", &icons::SHARE, t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_from_bar(tx)),
-            )
+                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_from_bar(tx))
+            }))
             .child(
                 action_button("selbar-keep", keep_words, &icons::AVAILABLE_OFFLINE, t).on_press_tx(
                     |s: &mut State, tx: &mut Tx| {
@@ -98,15 +100,15 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
                     },
                 ),
             )
-            .child(action_button("selbar-move", "Move\u{2026}", &MOVE_TO, t).on_press_tx(
-                |s: &mut State, tx: &mut Tx| {
+            .children(changes.then(|| {
+                action_button("selbar-move", "Move\u{2026}", &MOVE_TO, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
                     s.begin_move(tx);
-                },
-            ))
-            .child(
+                })
+            }))
+            .children(changes.then(|| {
                 action_button("selbar-trash", "Move to Trash", &icons::TRASH, t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.trash_from_bar(tx)),
-            )
+                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.trash_from_bar(tx))
+            }))
             .child(
                 button::button(
                     button::keys("selbar-done"),

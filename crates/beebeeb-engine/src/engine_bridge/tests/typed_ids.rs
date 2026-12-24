@@ -42,6 +42,7 @@ fn land_request_carries_the_landing_ids_as_ids() {
         mime_type: None,
         post_complete_errors: &mut post_complete_errors,
         sync_root: Path::new("/sync"),
+        shared: None,
     };
 
     assert_eq!(request.local_file_id.as_str(), "452ec2e0-399f-5d73-a904-3595c5c65c32");

@@ -346,7 +346,9 @@ impl OfficeHost {
             Err(_) => return Err(EditRefused::Invalid),
         }
         super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.send_edit(Message::Edit(edit)))
+        let id = self.send_edit(Message::Edit(edit));
+        self.last_edit = Some(id);
+        Ok(id)
     }
 
     /// What a click on `page` at (`x_pt`, `y_pt`) does to the selection. Answered by [`EditEvent::Edited`].
@@ -385,6 +387,7 @@ impl OfficeHost {
         super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = self.next_id();
         self.command(Command::Edit(EditCommand::Image { id, bytes, png }));
+        self.last_edit = Some(id);
         Ok(id)
     }
 
@@ -412,7 +415,31 @@ impl OfficeHost {
 
     /// The editor's answers since the last call (call [`OfficeHost::poll`] first: it moves them here). Never blocks.
     pub fn poll_edit(&mut self) -> Vec<EditEvent> {
-        std::mem::take(&mut lock(&self.shared.inner).edit_events).into()
+        let events: Vec<EditEvent> = std::mem::take(&mut lock(&self.shared.inner).edit_events).into();
+        let last = self.last_edit;
+        if events
+            .iter()
+            .any(|event| matches!(event, EditEvent::Edited { id, .. } | EditEvent::Failed { id, .. } if Some(*id) == last))
+        {
+            self.last_edit = None;
+        }
+        events
+    }
+
+    /// Whether a sign-out counts this document as unsaved ([`super::super::unsaved_count`]). Every edit counts there,
+    /// also one that leaves the content as it was (a click in a cell) or takes it back (Undo). `as_saved`: the caller
+    /// took every answer so far, and the content is the saved one. With no edit still on its way that is all of it,
+    /// and it counts no more. Edits are sent from the caller's thread only, so none can come in between.
+    pub fn counts_unsaved(&mut self, as_saved: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if lock(&self.shared.inner).closed.is_some() || !self.shared.unsaved.load(Ordering::SeqCst) {
+            return false;
+        }
+        if as_saved && self.last_edit.is_none() && self.ready().is_ok() {
+            self.shared.unsaved.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     /// After a second crash within a minute the document is open read-only ([`EditEvent::ReadOnly`]).

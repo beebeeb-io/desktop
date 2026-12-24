@@ -13,14 +13,14 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rune::{Cx, El, row};
+use rune::{Cx, El, Tx, row};
 
 use crate::State;
 use crate::shell::actions::ActionError;
 use crate::shell::app::Event;
 use crate::theme::tokens::{self, type_};
 use crate::ui::settings_dialog::{self, Weight};
-use crate::ui::{dialog, kit};
+use crate::ui::{banner, dialog, kit};
 
 /// How many names the confirmation shows (the engine sends at most this many).
 pub const NAMES_SHOWN: usize = 5;
@@ -168,10 +168,14 @@ pub fn card(pending: &Pending, cx: &mut Cx<State>) -> El {
         body.push(kit::label(format!("discard-switch-name-{index}"), name, type_::BODY, t.text).wrap());
     }
     body.push(kit::label("discard-switch-kept", &words.kept, type_::BODY, t.text_secondary).wrap());
-    let cancel = settings_dialog::button(0, words.cancel, Weight::Quiet, &t)
-        .default_button()
-        .on_press(|_s: &mut State| CONFIRMATION.cancel());
-    let confirm = settings_dialog::button_danger(1, words.confirm, &t).on_press(|s: &mut State| {
+    let cancel = banner::pressable(
+        settings_dialog::button(0, words.cancel, Weight::Quiet, &t),
+        |_: &mut State, _: &mut Tx| CONFIRMATION.cancel(),
+    )
+    .default_button();
+    // Enter is Cancel's, except on this button itself, focused.
+    let confirm = settings_dialog::button_danger(1, words.confirm, &t);
+    let confirm = banner::pressable(confirm, |s: &mut State, _: &mut Tx| {
         let actions = s.shell.actions.clone();
         if let Err(error) = CONFIRMATION.confirm(&*actions) {
             tracing::warn!(?error, "discard and switch was not asked");

@@ -187,6 +187,10 @@ pub struct LibraryPhoto {
     pub device: Option<String>,
     /// The version number Beebeeb recorded (1: the only one).
     pub versions: i64,
+    /// The account may delete it: not a photo somebody shared itself, nor one shared to be looked at only.
+    pub can_trash: bool,
+    /// Somebody shared the photo itself: only they can move or delete it.
+    pub shared_itself: bool,
 }
 
 impl std::fmt::Debug for LibraryPhoto {
@@ -342,7 +346,9 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
         AccountCallError::NotSignedIn => ThumbRefused::NotSignedIn,
-        AccountCallError::ServerError | AccountCallError::Unreadable => ThumbRefused::Failed,
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+            ThumbRefused::Failed
+        }
     }
 }
 
@@ -712,7 +718,12 @@ impl<C: CredentialStores> Engine<C> {
         }
         let facts = facts
             .filter(|facts| facts.duration_seconds.is_some())
-            .unwrap_or_else(|| facts_of_copy(&sync_root, &entry.path, true));
+            .unwrap_or_else(|| {
+                let Some(rel) = self.rel_on_disk(&entry).filter(|_| self.place_is_this_rows(&sync_root, &entry)) else {
+                    return PhotoMeta::default();
+                };
+                facts_of_copy(&sync_root, &rel, true)
+            });
         // Handed over only for the session it was read for.
         state.still_this_session()?;
         Ok(facts.duration_seconds)
@@ -768,7 +779,8 @@ impl<C: CredentialStores> Engine<C> {
         else {
             return Ok(None);
         };
-        let Ok(path) = local_file_path_under_sync_root(&sync_root, &entry.path) else {
+        let place = self.rel_on_disk(&entry).filter(|_| self.place_is_this_rows(&sync_root, &entry));
+        let Some(Ok(path)) = place.map(|rel| local_file_path_under_sync_root(&sync_root, &rel)) else {
             return Ok(None);
         };
         if !copy_fits(&path, max_bytes) {
@@ -951,6 +963,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
         .into_iter()
         .map(|row| (row.file_id, row.current_version))
         .collect();
+    let not_ours = db.not_ours_to_trash().ok()?;
     let mut photos = Vec::with_capacity(rows.len());
     for (row, name, taken_at) in rows {
         let mut folders: Vec<String> = row
@@ -972,6 +985,8 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
             uploading: row.status == FileStatus::Uploading,
             device: photo_meta::backup_device(&roots, &row.path),
             versions: versions.get(&row.file_id).copied().unwrap_or(1).max(1),
+            can_trash: !not_ours.contains_key(&row.file_id),
+            shared_itself: not_ours.get(&row.file_id).copied().unwrap_or(false),
             id: row.file_id,
         });
     }

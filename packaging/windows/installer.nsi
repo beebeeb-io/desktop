@@ -3,11 +3,16 @@
 ;
 ; Provenance: this is the installer script `tauri build --bundles nsis` generated for Beebeeb 0.8.x (Tauri bundler's
 ; NSIS template, Copyright 2019-2024 Tauri Programme within The Commons Conservancy, MIT OR Apache-2.0), taken from
-; a real build and changed in four places only, each marked "Beebeeb:" below or described here:
+; a real build and changed in these places only, each marked "Beebeeb:" below or described here:
 ;   1. the identity values are passed in by the build script or fixed below, instead of being generated;
 ;   2. the WebView2 section is gone;
 ;   3. the file-association include is gone (Beebeeb registers none);
-;   4. the hooks are Beebeeb's own (hooks.nsh).
+;   4. the hooks are Beebeeb's own (hooks.nsh), and deleting the app data keeps copies of a person's files
+;      (keep-copies.nsh);
+;   5. over another version the page starts at "Do not uninstall", and over an MSI install it only says what happens;
+;   6. start at login goes on after an MSI install (section Install);
+;   7. deleting the Beebeeb folder or the app data says it when files in it are not uploaded yet (un.ConfirmLeave);
+;   8. over an install that stays there is no folder page (SkipFolderPage).
 ; Everything else is kept line for line on purpose: 0.8.x's updater starts this installer with `/P /R /UPDATE /ARGS`
 ; and expects what the old one did (close the running app, replace it in the same folder, start it again), and an
 ; install over 0.8.x must find the old install by the same registry keys. Do not "tidy" it.
@@ -244,6 +249,10 @@ Function PageReinstall
   ; still refuse an MSI install older than the bridge release).
   Call FindWixInstall
   ${If} $WixMode = 1
+    ; Beebeeb: Back to this page after the MSI was removed: nothing left to compare or remove, so skip the page.
+    ; $WixMode stays 1: the install section still brings the shortcuts and start at login over.
+    ReadRegStr $R0 HKLM "$R6" "UninstallString"
+    ${IfThen} $R0 == "" ${|} Abort ${|}
     Goto compare_version
   ${EndIf}
 
@@ -304,12 +313,21 @@ Function PageReinstall
   ; we are downgrading or not.
   ${If} $PassiveMode = 1
     Call PageLeaveReinstall
+  ; Beebeeb: over an MSI install there is nothing to choose, PageLeaveReinstall always removes it first: say that.
+  ${ElseIf} $WixMode = 1
+    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(msiIsReplaced)"
+    nsDialogs::Create 1018
+    Pop $R4
+    ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+    ${NSD_CreateLabel} 0 0 100% 60u "$(msiIsReplacedLong)"
+    Pop $R1
+    nsDialogs::Show
   ${Else}
     nsDialogs::Create 1018
     Pop $R4
     ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
 
-    ${NSD_CreateLabel} 0 0 100% 24u $R1
+    ${NSD_CreateLabel} 0 0 100% 40u $R1
     Pop $R1
 
     ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
@@ -324,16 +342,22 @@ Function PageReinstall
     !endif
     ${NSD_OnClick} $R3 PageReinstallUpdateSelection
 
-    ; Check the first radio button if this the first time
-    ; we enter this page or if the second button wasn't
-    ; selected the last time we were on this page
+    ; Beebeeb: the first time on this page, over another version, the second button is checked: "Do not uninstall".
+    ; An uninstall takes the online-only files out of the folder and unregisters it; installing over it keeps
+    ; everything. The same version starts at the first button, "Add/Reinstall components". Later the last choice stays.
+    ${If} $ReinstallPageCheck == ""
+      StrCpy $ReinstallPageCheck 1
+      ${IfThen} $R0 <> 0 ${|} StrCpy $ReinstallPageCheck 2 ${|}
+    ${EndIf}
+    ; The focus goes to the checked button: a radio button that gets the focus can check itself.
     ${If} $ReinstallPageCheck <> 2
       SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
+      ${NSD_SetFocus} $R2
     ${Else}
       SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
+      ${NSD_SetFocus} $R3
     ${EndIf}
 
-    ${NSD_SetFocus} $R2
     nsDialogs::Show
   ${EndIf}
 FunctionEnd
@@ -346,12 +370,13 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
-
   ; If migrating from Wix, always uninstall
+  ; Beebeeb: before the buttons are read, that page has none.
   ${If} $WixMode = 1
     Goto reinst_uninstall
   ${EndIf}
+
+  ${NSD_GetState} $R2 $R1
 
   ; In update mode, always proceeds without uninstalling
   ${If} $UpdateMode = 1
@@ -402,6 +427,12 @@ Function PageLeaveReinstall
 
     ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
 
+    ; Beebeeb: the MSI is gone when its entry is, also when it asks for a restart, or when a per-user install sits beside it.
+    ${If} $WixMode = 1
+      ReadRegStr $R1 HKLM "$R6" "UninstallString"
+      ${IfThen} $R1 == "" ${|} Goto reinst_done ${|}
+    ${EndIf}
+
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       ; User cancelled wix uninstaller? return to select un/reinstall page
@@ -423,7 +454,9 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Beebeeb: not over an install that stays: it is replaced where it is. In another folder the old program would stay, and
+; go on starting at login.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipFolderPage
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -504,9 +537,51 @@ Function un.ConfirmShow ; Add add a `Delete app data` check box
   SendMessage $KeepFilesCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
+; Beebeeb: asks the app what deleting would lose (uninstall_hook.rs); $0 is its answer: 0 nothing, 3 maybe a file that is
+; not uploaded, anything else not known. The window stands still meanwhile, so the header says why.
+!macro BB_UNINSTALL_CHECK words
+  StrCpy $0 "missing"
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro MUI_HEADER_TEXT "$(MUI_UNTEXT_CONFIRM_TITLE)" "$(checkingUploads)"
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" ${words}'
+    Pop $0
+    !insertmacro MUI_HEADER_TEXT "$(MUI_UNTEXT_CONFIRM_TITLE)" "$(MUI_UNTEXT_CONFIRM_SUBTITLE)"
+  ${EndIf}
+!macroend
 Function un.ConfirmLeave
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
   SendMessage $KeepFilesCheckbox ${BM_GETCHECK} 0 0 $KeepFilesCheckboxState
+  StrCpy $2 "" ; "yes": the person already said that files may be lost
+  ; Beebeeb: unticked deletes the folder. Say it when a file in it may not be uploaded. No ticks the box again and stays
+  ; on this page.
+  ${If} $KeepFilesCheckboxState <> ${BST_CHECKED}
+    !insertmacro BB_UNINSTALL_CHECK "--uninstall-check"
+    ${If} $0 != "0"
+      StrCpy $1 "$(deleteFolderNotKnown)"
+      ${IfThen} $0 == "3" ${|} StrCpy $1 "$(deleteFolderNotUploaded)" ${|}
+      ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$1$\n$\n$(deleteFolderAnyway)" IDNO`
+        SendMessage $KeepFilesCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+        StrCpy $KeepFilesCheckboxState ${BST_CHECKED}
+        Abort
+      ${EndIf}
+      StrCpy $2 "yes"
+    ${EndIf}
+  ${EndIf}
+  ; Beebeeb: the app data holds files saved in the app until they are uploaded, also when the folder stays. No unticks the
+  ; box and stays on this page.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $2 == ""
+    !insertmacro BB_UNINSTALL_CHECK "--uninstall-check data"
+    ${If} $0 != "0"
+      StrCpy $1 "$(deleteDataNotKnown)"
+      ${IfThen} $0 == "3" ${|} StrCpy $1 "$(deleteDataNotUploaded)" ${|}
+      ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$1$\n$\n$(deleteDataAnyway)" IDNO`
+        SendMessage $DeleteAppDataCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+        StrCpy $DeleteAppDataCheckboxState 0
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -627,7 +702,7 @@ Section Install
 
   ; Copy external binaries
   ; Beebeeb: the two helpers the app starts confined; it looks for each beside its own exe (office_host::helper_exe,
-  ; media::transport::HELPER_NAME). Like the app exe they need the VC++ runtime (VCRUNTIME140.dll) from the system, nothing else of ours.
+  ; media::transport::HELPER_NAME). Like the app exe they carry the Visual C++ runtime inside (build-installer.ps1 checks it).
   File "${OFFICERENDERSRCPATH}"
   File "${MEDIAHELPERSRCPATH}"
 
@@ -685,6 +760,21 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "URLUpdateInfo" "${HOMEPAGE}"
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
+
+  ; Beebeeb: this install took the place of an MSI install, whose uninstall leaves the start-at-login value behind,
+  ; naming a program that is gone. On stays on: it now starts this app, in the app's own form (shell/autostart.rs,
+  ; command_line). Off (no value) stays off. An MSI that is still there (/S does not remove it) keeps its value.
+  ${If} $WixMode = 1
+    ReadRegStr $R0 HKLM "$R6" "UninstallString"
+    ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${If} $R0 == ""
+    ${AndIf} $R1 != ""
+      ${StrLoc} $R2 $R1 "\${MAINBINARYNAME}.exe" ">"
+      ${If} $R2 != ""
+        WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
@@ -839,7 +929,13 @@ Section Uninstall
 
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; Beebeeb: never the copies of a person's own files in it (keep-copies.nsh).
+    !if "${BB_STATE_FOLDER}" != "$LOCALAPPDATA\${BUNDLEID}"
+      Push "${BB_STATE_FOLDER}"
+      Call un.BbDeleteExceptCopies
+    !endif
+    Push "$LOCALAPPDATA\${BUNDLEID}"
+    Call un.BbDeleteExceptCopies
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
@@ -861,6 +957,15 @@ FunctionEnd
 
 Function Skip
   Abort
+FunctionEnd
+
+Function SkipFolderPage
+  ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} $R1 != ""
+  ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function SkipIfPassive

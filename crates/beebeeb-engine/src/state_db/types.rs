@@ -207,6 +207,9 @@ pub enum FpChangeKind {
     Modified,
     Deleted,
     Reparented,
+    /// Whether the item is kept on this Mac changed (on or off), or Finder must know it for something kept in it. The
+    /// extension reports it whatever folder it is in.
+    Kept,
 }
 
 impl FpChangeKind {
@@ -216,16 +219,28 @@ impl FpChangeKind {
             FpChangeKind::Modified => "modified",
             FpChangeKind::Deleted => "deleted",
             FpChangeKind::Reparented => "reparented",
+            FpChangeKind::Kept => "kept",
         }
     }
 
-    pub(super) fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "created" => Some(FpChangeKind::Created),
-            "modified" => Some(FpChangeKind::Modified),
-            "deleted" => Some(FpChangeKind::Deleted),
-            "reparented" => Some(FpChangeKind::Reparented),
-            _ => None,
+    /// The word in the log's `kind` column. A version before 0.9.4 reads no page of the log with a word it does not know,
+    /// so [`Self::Kept`] is written as `modified`, with the row's `kept` column set, which such a version does not read.
+    pub(super) fn stored(self) -> (&'static str, Option<bool>) {
+        match self {
+            FpChangeKind::Kept => (FpChangeKind::Modified.as_str(), Some(true)),
+            kind => (kind.as_str(), None),
+        }
+    }
+
+    /// The change a row of the log says ([`Self::stored`]). A word of a later version is a change of the item like any
+    /// other: one row must never keep the rest of the log from Finder.
+    pub(super) fn from_stored(kind: &str, kept: Option<bool>) -> Self {
+        match kind {
+            "created" => FpChangeKind::Created,
+            "deleted" => FpChangeKind::Deleted,
+            "reparented" => FpChangeKind::Reparented,
+            _ if kept == Some(true) => FpChangeKind::Kept,
+            _ => FpChangeKind::Modified,
         }
     }
 }
@@ -257,6 +272,17 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
+/// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
+pub const WAITS_FOR_SPACE: &str = "quota_exceeded";
+pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
+/// The `last_error` of a change that was not sent because the key of its item is not on this device yet. It is asked
+/// again on the queue's backoff.
+pub const WAITS_FOR_ITEM_KEY: &str = "item_key_not_here";
+/// 0.9.4: the `last_error` of a trash of an item somebody else shared of which no try reached the server: each one met
+/// no connection. It can be taken back as one that was never tried. The next failure of another kind takes its place.
+pub const NO_CONNECTION: &str = "no_connection";
+
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
 /// Windows: the `file_id` (for logging / dedupe), the server-relative `path`
@@ -283,6 +309,16 @@ pub struct PrunedRow {
     /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
     /// another item's unless that entry's placeholder names this one.
     pub was_trashing: bool,
+    /// 0.9.4: where the item's entry is in the sync folder, when that is not at `path` (`moved_places`; read with the
+    /// row, whose line goes with it).
+    pub disk: Option<String>,
+}
+
+impl PrunedRow {
+    /// Where the item's entry is in the sync folder.
+    pub fn entry_path(&self) -> &str {
+        self.disk.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// One row in the `files` table.
@@ -381,6 +417,11 @@ impl FileContractState {
 
     pub fn is_shared(&self) -> bool {
         self.namespace == Namespace::SharedWithMe
+    }
+
+    /// What somebody shared itself (a folder, or a single file), not something in a shared folder: its owner's to delete.
+    pub fn is_share_root(&self) -> bool {
+        self.is_shared() && self.shared_root_id.as_deref() == Some(self.file_id.as_str())
     }
 }
 
@@ -833,6 +874,8 @@ pub struct ItemPresentation {
     pub unparked_finder_upload: bool,
     /// A Finder upload of this file has parked (attempts used up, spec §9.1).
     pub parked_finder_upload: bool,
+    /// The newest server name could not be read; the row shows an older one.
+    pub name_unreadable: bool,
     /// Only the tests read it (production never did, and macOS warned on the unread field):
     /// the flag exists in a test build alone.
     #[cfg(any(test, feature = "test-support"))]
@@ -876,10 +919,25 @@ pub enum FinderEnqueue {
     AcceptsClosed,
 }
 
-/// A Finder folder create's row, written in the same transaction as its op, so a refused create leaves no row behind.
-pub struct FinderFolderRow<'a> {
-    pub entry: &'a FileEntry,
-    pub parent_id: Option<&'a str>,
+/// What a queued Finder or sync-folder change does to its item's row, in the transaction that queues it
+/// ([`StateDb::enqueue_finder_change`]).
+#[derive(Debug, Clone, Copy)]
+pub enum QueuedRow<'a> {
+    /// Nothing: a rename or move whose row follows the server's answer.
+    Unchanged,
+    /// A create's row, so a refused create leaves no row behind.
+    New {
+        entry: &'a FileEntry,
+        parent_id: Option<&'a str>,
+    },
+    /// An edit: the row is `Uploading` and describes the bytes the op holds.
+    Written {
+        file_id: &'a str,
+        size_bytes: i64,
+        modified_at: i64,
+    },
+    /// A delete in Finder or the sync folder: the row and everything in it.
+    TrashedWithContents { file_id: &'a str },
 }
 
 /// A successor's direct predecessor, as the claim reads it (spec §8.4).
@@ -980,6 +1038,8 @@ pub enum ParkReason {
     StaleBase,
     BaseUnknown,
     PayloadMissing,
+    /// The staged copy is there, but its bytes are not the ones that were staged (M13).
+    PayloadDamaged,
     PredecessorParked,
     PredecessorLost,
     RekeyFailed,
@@ -994,6 +1054,7 @@ impl ParkReason {
             ParkReason::StaleBase => "stale_base",
             ParkReason::BaseUnknown => "base_unknown",
             ParkReason::PayloadMissing => "payload_missing",
+            ParkReason::PayloadDamaged => "payload_damaged",
             ParkReason::PredecessorParked => "predecessor_parked",
             ParkReason::PredecessorLost => "predecessor_lost",
             ParkReason::RekeyFailed => "rekey_failed",
@@ -1095,6 +1156,9 @@ pub struct TookOver {
 pub enum ClaimOutcome {
     /// The op is gone.
     Gone,
+    /// 0.9.4: the trash of an item the server never had left the queue with that item, and nothing is sent: the staged
+    /// copies released with it, to unlink.
+    Dropped(Vec<String>),
     /// Not an attempt: an earlier content op of the same file is queued and has not parked.
     Wait,
     /// Not an attempt: the hand-over committed, and the successor itself must still wait

@@ -58,6 +58,8 @@ pub mod mark_of_web;
 pub mod stale_copy;
 // Drive-complete win-04: the copy in the sync folder follows a save made in the app.
 pub mod own_save;
+// What a placeholder holds decides whether a whole-file fetch may write into it, and where.
+pub mod fill_guard;
 // dc-103c: a placeholder holding ranges of a version the server moved past, emptied so the next open fetches the new one.
 pub mod stale_ranges;
 // Win-27: the one-time repair at start of the copies 0.9.x left with a zero tail.
@@ -571,7 +573,7 @@ pub(crate) fn register_sync_root_with(
 /// writes that shell metadata — the `…\Explorer\SyncRootManager\<id>` shell
 /// entry, the `CLSID\{…}` namespace tree, and the nav-pane mount — in one WinRT
 /// call. The per-file in-sync / pin state is already stamped by
-/// `create_placeholder` (MARK_IN_SYNC) and `mark_in_sync`/`mark_not_in_sync`, so
+/// `create_placeholder` (MARK_IN_SYNC) and `mark_in_sync`, so
 /// once the provider is shell-registered the overlays, Status column, sidebar
 /// entry, and menu all render from existing state — no per-file rework.
 ///
@@ -1358,6 +1360,13 @@ pub fn seed_placeholders(bridge: Arc<EngineBridge>, sync_root: &std::path::Path)
     // The callback can fire as soon as a placeholder exists, so the bridge must
     // be reachable before we create any placeholder below.
     set_bridge(bridge.clone());
+    // 0.9.4: before anything is placed: a library synced before waits for the first walk of the sync folder. So does one
+    // whose database was lost and is listed again: its entries are all still there (not certain: as if it was).
+    let rebuilt = crate::state_paths::beebeeb_state_dir_for(bridge.identity)
+        .is_ok_and(|state_dir| !matches!(crate::local_state::RebuiltCheck::read(&state_dir), Ok(None)));
+    bridge.db().places_run_starts(rebuilt);
+    // The files listed as not sent are of an earlier run, which may have been another account's.
+    bridge.forget_files_not_sent();
     crate::backup_protect::reconcile_backups_tree_soon(bridge.db_arc(), sync_root); // LD-0113 review #4
     let created = populate_placeholders(bridge.db(), sync_root, &mut placed_memo()).created;
     // Zero-knowledge: a count, never the sync root's path.
@@ -1402,6 +1411,7 @@ pub fn refresh_placeholders(sync_root: &std::path::Path) -> populate::PopulateSt
         created = s.created,
         already_existed = s.already_existed,
         create_errors = s.create_errors,
+        waiting = s.waiting,
         name_conflicts = s.name_conflicts,
         name_check_errors = s.name_check_errors,
         db_ms = s.db_ms,
@@ -1485,7 +1495,9 @@ pub fn reconcile_placeholder_state_with(
     // `file_overview_rows` pairs each row with its EFFECTIVE-pinned flag, computed
     // with the same predicate the in-app "Files" tab uses — exactly the current
     // pin truth we must diff the OS-reported pin against.
-    let rows = match db.file_overview_rows() {
+    // Listed where each entry is on disk (`state_db::moved_places`).
+    let rows = db.file_overview_rows().and_then(|rows| crate::engine_bridge::rows_where_they_are(db, rows));
+    let rows = match rows {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "reconcile_placeholder_state: could not list files");
@@ -1499,22 +1511,42 @@ pub fn reconcile_placeholder_state_with(
     let db_ms = started.elapsed().as_millis() as u64;
 
     // Relative '/'-joined keys map onto the sync root the SAME way `populate_placeholders` does.
-    let native = |rel: &str| sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let plan = crate::os_state_reconcile::plan_reconcile(
+    // The top level is the folder itself; `None`: no place on this PC (`stored_path::path_under`).
+    let native = |rel: &str| {
+        if rel.trim_matches('/').is_empty() {
+            Some(sync_root.to_path_buf())
+        } else {
+            crate::stored_path::path_under(sync_root, rel)
+        }
+    };
+    let mut plan = crate::os_state_reconcile::plan_reconcile(
         rows,
         cursor.load(Ordering::Relaxed),
         // A folder whose name Windows refuses is never on disk: nothing to list, not a folder that failed to list
         // (that asked for another full pass, every time and for good).
         |parent| {
-            if crate::drive_v2::case_place::windows_allows(parent) {
-                placeholders::list_dir_attributes(&native(parent))
-            } else {
-                Ok(Default::default())
-            }
+            native(parent).map_or_else(|| Ok(Default::default()), |dir| placeholders::list_dir_attributes(&dir))
         },
-        |rel| placeholders::read_os_placeholder_state(&native(rel)),
+        |rel| native(rel).and_then(|path| placeholders::read_os_placeholder_state(&path)),
     );
     cursor.store(plan.next_cursor, Ordering::Relaxed);
+    // What was read at the place of a shared item can be the entry of a new one made there, or the ordinary file that is to
+    // become it: the shared item stays online only until the place is free (`engine_bridge/shared_create.rs`).
+    let is_a_new_items = |file_id: &str| -> rusqlite::Result<bool> {
+        let Some(row) = db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let rel = db.disk_path_of(file_id, &row.path)?;
+        if crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &rel, file_id)? {
+            return Ok(true);
+        }
+        native(&rel).map_or(Ok(false), |place| crate::engine_bridge::names_another(db, &place, file_id))
+    };
+    plan.deltas.retain(|(file_id, status, _)| {
+        *status != Some(crate::state_db::FileStatus::Local)
+            || !matches!(db.get_file_contract_state(file_id), Ok(Some(item)) if item.is_shared())
+            || !is_a_new_items(file_id).unwrap_or(false)
+    });
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1615,6 +1647,7 @@ pub fn guard_unknown_placeholders(sync_root: &std::path::Path, generation: u64) 
     let mut control = GuardControl {
         stop: &stop,
         progress: &mut progress,
+        rebuilt: bridge.rebuilt_check_owed(),
     };
     match crate::unknown_check::guard_rows(
         bridge.db(),
@@ -1663,7 +1696,14 @@ pub fn retry_pending_marks(sync_root: &std::path::Path) {
     };
     let stop = || bridge.is_revoked() || bridge.is_stopping();
     let mut mark = |path: &std::path::Path| placeholders::mark_not_in_sync_path(path);
-    match crate::unknown_check::retry_marks(bridge.db(), sync_root, &placeholders::platform_view, &mut mark, &stop) {
+    match crate::unknown_check::retry_marks(
+        bridge.db(),
+        sync_root,
+        &placeholders::platform_view,
+        &mut mark,
+        &stop,
+        bridge.rebuilt_check_owed(),
+    ) {
         Ok(0) => {}
         Ok(marked) => tracing::info!(marked, "guard: pending marks made"),
         Err(e) => tracing::warn!(error = %e, "guard: the retry stopped"),
@@ -1679,19 +1719,22 @@ pub fn retry_kept_originals(sync_root: &std::path::Path) {
     crate::engine_bridge::retry_kept_originals(bridge.db(), sync_root, &placeholders::placeholder_local_entry_trusting);
 }
 
-/// Task 1640 (review P2-5): a file's size and modification time.
+/// Task 1640 (review P2-5): a file's size and modification time, and where it is: Windows clears the in-sync state of a
+/// file that is renamed or moved, and leaves the other two as they were.
 #[cfg(target_os = "windows")]
-fn file_fingerprint(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+type SeenFile = (std::path::PathBuf, u64, std::time::SystemTime);
+
+#[cfg(target_os = "windows")]
+fn file_fingerprint(path: &std::path::Path) -> Option<SeenFile> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()?))
 }
 
 /// Task 1640 (review P2-5): the files the stamp pass found or marked in sync, by their
 /// fingerprint then: unchanged since, they are not opened again.
 #[cfg(target_os = "windows")]
-fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, std::time::SystemTime)>> {
-    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, std::time::SystemTime)>>> =
-        OnceLock::new();
+fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, SeenFile>> {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, SeenFile>>> = OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
@@ -1715,7 +1758,7 @@ fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// ## Bounded
 ///
 /// Candidates come from `list_stamp_candidates` (agreed content recorded, no upload queued),
-/// filtered before the cap. A file found in sync whose size and modification time have not
+/// filtered before the cap. A file found in sync whose place, size and modification time have not
 /// changed is skipped without opening it; at most [`MAX_IN_SYNC_STAMPS_PER_PASS`] files that need
 /// work are handled per pass.
 ///
@@ -1749,6 +1792,7 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
     let mut stamped: usize = 0;
     let mut errors: usize = 0;
     let mut checked: usize = 0;
+    let (walk_owed, renames) = (crate::state_db::first_walk_owed(), bridge.renames_waiting());
 
     for (file_id, path) in &candidates {
         if checked >= MAX_IN_SYNC_STAMPS_PER_PASS {
@@ -1761,19 +1805,31 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         if rel.is_empty() {
             continue;
         }
-        let local_path = sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Some(local_path) = crate::engine_bridge::entry_place(bridge.db(), sync_root, file_id, rel) else {
+            continue;
+        };
         // Skip placeholders that don't exist on disk yet. They will be
         // minted by `refresh_placeholders` (which runs before this pass) and
         // will be stamped on the next tick once they appear.
         let Some(fingerprint) = file_fingerprint(&local_path) else {
             continue;
         };
-        // A file found in sync whose size and modification time have not changed since is
+        // A file found in sync whose place, size and modification time have not changed since is
         // skipped without opening it: only files that need work count toward the cap.
         if in_sync_seen().lock().unwrap_or_else(|p| p.into_inner()).get(file_id) == Some(&fingerprint) {
             continue;
         }
-        if placeholders::placeholder_in_sync(&local_path) == Some(true) {
+        let in_sync = placeholders::placeholder_in_sync(&local_path);
+        // `stamp_if_agreed` marks no ordinary file yet, and those must not use up the pass; nor one whose item has an entry
+        // at another name that is not sent, or that is in a new folder at a renamed one's old place.
+        if in_sync.is_none()
+            && (walk_owed
+                || renames.takes_along(file_id)
+                || crate::watcher::in_a_folder_in_doubt(&bridge, sync_root, &local_path))
+        {
+            continue;
+        }
+        if in_sync == Some(true) {
             // Task 1640 (review N1): a file range fetches brought in, now whole and in sync, gets
             // its candidate as the agreed content. Until then it is not "seen": a fetch that
             // completes it may leave its size and time as they were.
@@ -1791,6 +1847,10 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
                 continue;
             }
             checked += 1;
+            // Another item's bytes are never recorded as this one's.
+            if !crate::engine_bridge::is_items_own(bridge.db(), &local_path, file_id) {
+                continue;
+            }
             match placeholders::promote_fetched_content(bridge.db(), file_id, &local_path) {
                 Ok(true) => {
                     in_sync_seen()
@@ -1814,6 +1874,11 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         match placeholders::stamp_if_agreed(bridge.db(), file_id, &local_path) {
             Ok(true) => {
                 stamped += 1;
+                // 0.9.4: a save that was an ordinary file until now: when the item was renamed elsewhere, its entry can
+                // be moved at the next tick.
+                if let Err(e) = bridge.db().try_moved_place_now(file_id) {
+                    tracing::debug!(error = %e, "stamp_local_files_in_sync: a waiting entry could not be made due");
+                }
                 if let Some(after) = file_fingerprint(&local_path) {
                     in_sync_seen()
                         .lock()
@@ -1837,6 +1902,9 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
 
 // A placeholder's identity read by its place (the prune of two server items with one name).
 pub mod identity_at;
+// 0.9.4: an entry goes where its row went.
+mod follow_places;
+pub use follow_places::follow_moved_places;
 // The placeholder pass (task 2240, LD-0113), in its own file under the size ratchet.
 mod populate;
 use populate::populate_placeholders;

@@ -37,8 +37,8 @@ pub fn pane(pane: Pane, source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
     match (pane, source.deletion()) {
         (Pane::DeleteFactor, _) if f.confirmation.is_some() => second_factor(source, f, t),
         (Pane::DeleteLink, Deletion::LinkSent) => link_sent(source, f, &email, t),
-        (Pane::DeleteScheduled, Deletion::Scheduled { on }) | (Pane::DeleteLink, Deletion::Scheduled { on }) => {
-            scheduled(source, &on, &email, t)
+        (Pane::DeleteScheduled | Pane::DeleteLink, Deletion::Scheduled { on, store_renews }) => {
+            scheduled(source, &on, store_renews, &email, t)
         }
         _ => what_goes(source, f, t),
     }
@@ -199,16 +199,8 @@ pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
             // the request without): the password step sends the link.
             if !source.two_factor().on {
                 f.code = rune::TextEdit::new("").secure().revealed(true);
-                match send_link(ui) {
-                    Some(frame) => return Some(frame),
-                    // Beebeeb wants a code after all (what we know of the account was stale): ask for it.
-                    None if ui.form.confirmation.is_some() => {
-                        ui.form.problem = None;
-                        ui.pane = Pane::DeleteFactor;
-                        return Some("DW-A80");
-                    }
-                    None => return None,
-                }
+                ui.pane = Pane::Delete;
+                return send_link(ui);
             }
             ui.pane = Pane::DeleteFactor;
             Some("DW-A80")
@@ -313,8 +305,9 @@ fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
     )
 }
 
-/// Sends the confirmation link: the step-up's confirmation and the second factor together.
-fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
+/// Sends the confirmation link: the step-up's confirmation and the second factor together, from the code page, from
+/// the password page (an account without two-factor) or from the notice about a store's plan over either.
+pub(super) fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
     let f = &mut ui.form;
     let code = form::code(f, if f.backup_code { 8 } else { 6 });
     let source = ui.source.as_deref_mut()?;
@@ -322,17 +315,46 @@ fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
         // The proof of the password was used: step 1 again.
         return Some("DW-A58");
     };
-    match source.request_deletion(confirmation, &code) {
+    let known = ui.pages.delete.word_of(&source.identity().email);
+    match source.request_deletion(confirmation, &code, known) {
         Ok(()) => Some("DW-A81"),
         Err(not_asked) => match not_asked.confirmation {
+            // Told first: the notice opens over the page, and what was typed stays for "I know, go on".
+            Some(confirmation) if not_asked.why == CodeRefused::StoreRenews => {
+                f.confirmation = Some(confirmation);
+                f.problem = None;
+                form::focus(f, None);
+                ui.dialog = Some(Dialog::StoreRenewal);
+                None
+            }
+            // Nothing was reached from the notice: it stays and says so, and the same press tries again.
+            Some(confirmation) if not_asked.why == CodeRefused::Offline && ui.dialog == Some(Dialog::StoreRenewal) => {
+                f.confirmation = Some(confirmation);
+                f.problem = Some(Problem::Offline);
+                None
+            }
+            // Beebeeb wants a code after all (what we know of the account was stale): ask for it.
+            Some(confirmation) if ui.pane == Pane::Delete && not_asked.why == CodeRefused::Wrong => {
+                f.confirmation = Some(confirmation);
+                Some("DW-A80")
+            }
+            // No code was asked: the password page says why (or the source does, over it), and takes the password again.
+            Some(_) if ui.pane == Pane::Delete => {
+                ui.dialog = None;
+                f.problem = (not_asked.why == CodeRefused::Offline).then_some(Problem::Offline);
+                f.current = form::secure();
+                form::focus(f, Some(form::CURRENT_KEY));
+                None
+            }
             // The proof of the password still stands: only the code is retyped.
             Some(confirmation) => {
+                ui.dialog = None;
                 f.confirmation = Some(confirmation);
                 f.problem = match not_asked.why {
                     CodeRefused::Wrong => Some(Problem::WrongCode),
                     CodeRefused::Offline => Some(Problem::Offline),
                     // Not the code: the source says why over the page.
-                    CodeRefused::Expired | CodeRefused::NotConfirmed => None,
+                    CodeRefused::Expired | CodeRefused::NotConfirmed | CodeRefused::StoreRenews => None,
                 };
                 f.code = rune::TextEdit::new("").secure().revealed(true);
                 form::focus(f, Some(form::CODE_KEY));
@@ -343,6 +365,60 @@ fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
             None => Some("DW-A58"),
         },
     }
+}
+
+/// Only the person can stop a plan paid through Apple, and nothing is deleted yet.
+const STORE_PLAN_FIRST: &str = "Your account is not deleted yet. Your plan is paid through Apple, and deleting your account doesn't stop it: only you can, in your App Store subscriptions. Until you do, Apple keeps charging you.";
+/// The same where the deletion is scheduled already.
+const STORE_PLAN: &str = "Your plan is paid through Apple, and deleting your account doesn't stop it: only you can, in your App Store subscriptions. Until you do, Apple keeps charging you.";
+
+/// "Open App Store subscriptions", in the browser: what is open here stays as it is.
+fn store_link(t: &Theme) -> El {
+    fm::link(1, "Open App Store subscriptions", grid::grid::ROW_DESC, false, t).on_press(|s: &mut State| {
+        s.settings
+            .ask(crate::frames::settings::Intent::Web("app-store-subscriptions"))
+    })
+}
+
+/// The notice before the deletion is asked for (`Dialog::StoreRenewal`). Enter is Cancel, never "I know, go on".
+fn store_notice(f: &Form, t: &Theme) -> El {
+    let mut body = vec![row().key("store-link").w_full().child(store_link(t))];
+    if f.problem == Some(Problem::Offline) {
+        body.push(said("store-msg", "Beebeeb can't be reached. Nothing was deleted.", t));
+    }
+    // Keys of their own: the page under the dialog has btn-0 and btn-1.
+    let (go_on, _) = button(4, "I know, go on", Look::Danger, false, t);
+    let (cancel, _) = button(5, "Cancel", Look::Plain, false, t);
+    let close = |s: &mut State| {
+        s.account.dialog = None;
+        // Cancel after a try that reached nothing: the next press is told again.
+        s.account.pages.delete.forget_word();
+        form::arrive(&mut s.account);
+    };
+    let title = "Delete your Beebeeb account?";
+    crate::ui::skin::current()
+        .dialog_destructive(
+            title,
+            440.0,
+            title,
+            Some(STORE_PLAN_FIRST),
+            body,
+            cancel.default_button().on_press(close),
+            go_on
+                .label("I know, go on, destructive")
+                .on_press(super::act(know_go_on)),
+            t,
+        )
+        .modal(false, close)
+}
+
+/// "I know, go on": the only press that gives the word. The same request goes again with it.
+fn know_go_on(ui: &mut AccountUi) -> Option<&'static str> {
+    if ui.dialog != Some(Dialog::StoreRenewal) {
+        return None;
+    }
+    ui.pages.delete.known_for = Some(ui.source.as_deref()?.identity().email);
+    send_link(ui)
 }
 
 /// Step 3 of 4 (DW-A81): nothing is deleted until the link in the email is used.
@@ -404,13 +480,24 @@ fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, t: &Theme) -> El
 }
 
 /// Step 4 of 4 (DW-A82): scheduled, when, and how to undo it.
-fn scheduled(source: &dyn AccountSource, on: &str, email: &str, t: &Theme) -> El {
+fn scheduled(source: &dyn AccountSource, on: &str, store_renews: bool, email: &str, t: &Theme) -> El {
     let mut keys = Keys::new();
     let (undo, _) = button(0, "Undo deletion", Look::Primary, false, t);
     let (sign_out, _) = button(1, "Sign out", Look::Plain, false, t);
     let mut body = Vec::new();
     body.extend(offline_notice(source, t));
     body.push(steps(4, 4, "Scheduled", t));
+    if store_renews {
+        body.push(grid::notice(
+            "notice-store-plan",
+            Notice {
+                tone: NoticeTone::Grey,
+                text: STORE_PLAN.into(),
+                action: Some(store_link(t)),
+            },
+            t,
+        ));
+    }
     body.push(au::banner(
         &mut keys,
         Tone::Neutral,
@@ -468,10 +555,12 @@ pub enum DeletionAsk {
     Undo,
 }
 
-/// The password asked over DW-A81 and DW-A82 (`Dialog::DeletionPassword`); else nothing.
+/// The password asked over DW-A81 and DW-A82 (`Dialog::DeletionPassword`), and the notice about a store's plan over
+/// the steps before the link; else nothing.
 pub fn overlay(dialog: Option<&Dialog>, f: &Form, t: &Theme) -> Option<El> {
     match dialog {
         Some(Dialog::DeletionPassword(ask)) => Some(password_ask(*ask, f, t)),
+        Some(Dialog::StoreRenewal) => Some(store_notice(f, t)),
         _ => None,
     }
 }
@@ -641,13 +730,31 @@ pub fn undone(name: &str, t: &Theme, cx: &mut Cx<State>) -> El {
 
 /// This page's own state (set-01's slot: a page task keeps what it holds open here).
 #[derive(Default)]
-pub struct Local;
+pub struct Local {
+    /// The account whose person pressed "I know, go on" in this try. It goes along with every request of the try (a
+    /// code or a password asked again too), and is gone once the notice is closed or the steps before the link are left
+    /// (`AccountUi::show`).
+    known_for: Option<String>,
+}
+
+impl Local {
+    /// Whether the word was given in this try, for the account `email`.
+    fn word_of(&self, email: &str) -> bool {
+        self.known_for.as_deref() == Some(email)
+    }
+    pub(super) fn word_given(&self) -> bool {
+        self.known_for.is_some()
+    }
+    pub(super) fn forget_word(&mut self) {
+        self.known_for = None;
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::super::source::{BoardAccount, Deletion, BOARD_CODE, BOARD_PASSWORD};
-    use super::super::tests::{click, settle, window};
-    use super::super::{form, Pane};
+    use super::super::tests::{click, key, settle, window};
+    use super::super::{form, Dialog, Pane};
     use crate::init;
 
     fn delete_page(board: BoardAccount) -> rune::Runtime<crate::State> {
@@ -680,6 +787,142 @@ mod tests {
         password_step(&mut rt);
         assert_eq!(rt.state.account.pane, Pane::DeleteFactor);
         assert_eq!(rt.state.account.source.as_ref().unwrap().deletion(), Deletion::None);
-        let _ = BOARD_CODE;
+    }
+
+    fn type_code(rt: &mut rune::Runtime<crate::State>, code: &'static str) {
+        rt.update(move |s, _| form::type_in(&mut s.account.form.code, code));
+        settle(rt);
+        click(rt, "btn-1");
+    }
+
+    fn asked(rt: &rune::Runtime<crate::State>) -> Vec<String> {
+        let sent = rt.state.account.source.as_ref().unwrap().sent();
+        sent.into_iter()
+            .filter(|line| line.starts_with("POST account/deletion"))
+            .collect()
+    }
+
+    /// A plan a store renews: told first, nothing asked yet, and "I know, go on" needs nothing typed again.
+    #[test]
+    fn a_store_plan_is_told_before_the_link_and_going_on_sends_it() {
+        for two_factor in [true, false] {
+            let board = BoardAccount::new().with_store_plan();
+            let mut rt = delete_page(if two_factor { board } else { board.without_two_factor() });
+            password_step(&mut rt);
+            if two_factor {
+                type_code(&mut rt, BOARD_CODE);
+            }
+            assert_eq!(rt.state.account.dialog, Some(Dialog::StoreRenewal));
+            assert!(asked(&rt).is_empty());
+            click(&mut rt, "link-1-box");
+            assert_eq!(
+                rt.state.settings.intents,
+                vec![crate::frames::settings::Intent::Web("app-store-subscriptions")]
+            );
+            click(&mut rt, "btn-4");
+            assert_eq!(rt.state.account.pane, Pane::DeleteLink);
+            assert_eq!(rt.state.account.dialog, None);
+            assert_eq!(
+                asked(&rt),
+                ["POST account/deletion step-up-token code store_renewal_known"]
+            );
+            assert!(!rt.state.account.pages.delete.word_given(), "for this request only");
+        }
+    }
+
+    /// Cancel, Escape and Enter give no word: the next press is told again.
+    #[test]
+    fn leaving_the_store_notice_gives_no_word() {
+        for how in ["cancel", "escape", "enter"] {
+            let mut rt = delete_page(BoardAccount::new().with_store_plan());
+            password_step(&mut rt);
+            type_code(&mut rt, BOARD_CODE);
+            match how {
+                "cancel" => click(&mut rt, "btn-5"),
+                "escape" => key(&mut rt, rune::Key::Escape),
+                _ => key(&mut rt, rune::Key::Enter),
+            }
+            assert_eq!(rt.state.account.dialog, None, "{how}");
+            type_code(&mut rt, BOARD_CODE);
+            assert_eq!(rt.state.account.dialog, Some(Dialog::StoreRenewal), "{how}: told again");
+            assert!(asked(&rt).is_empty(), "{how}");
+        }
+    }
+
+    /// "I know, go on" reached nothing and the notice stayed: Cancel, Escape and Enter take the word back.
+    #[test]
+    fn leaving_the_store_notice_after_a_try_that_failed_takes_the_word_back() {
+        for how in ["cancel", "escape", "enter"] {
+            let mut rt = delete_page(BoardAccount::new().with_store_plan());
+            password_step(&mut rt);
+            type_code(&mut rt, BOARD_CODE);
+            // As `know_go_on` leaves it when Beebeeb can't be reached.
+            rt.update(|s, _| {
+                let email = s.account.source.as_ref().unwrap().identity().email;
+                s.account.pages.delete.known_for = Some(email);
+                s.account.form.problem = Some(form::Problem::Offline);
+            });
+            settle(&mut rt);
+            match how {
+                "cancel" => click(&mut rt, "btn-5"),
+                "escape" => key(&mut rt, rune::Key::Escape),
+                _ => key(&mut rt, rune::Key::Enter),
+            }
+            assert_eq!(rt.state.account.dialog, None, "{how}");
+            assert!(!rt.state.account.pages.delete.word_given(), "{how}");
+            type_code(&mut rt, BOARD_CODE);
+            assert_eq!(rt.state.account.dialog, Some(Dialog::StoreRenewal), "{how}: told again");
+            assert!(asked(&rt).is_empty(), "{how}");
+        }
+    }
+
+    /// A code that ran out while the notice was read is asked again, and the word goes along. Closing the window,
+    /// leaving the page and another account drop it.
+    #[test]
+    fn the_word_lasts_for_this_try_only() {
+        let after_the_word = || {
+            let mut rt = delete_page(BoardAccount::new().with_store_plan());
+            password_step(&mut rt);
+            type_code(&mut rt, "000000");
+            click(&mut rt, "btn-4");
+            assert_eq!(rt.state.account.dialog, None);
+            assert_eq!(rt.state.account.pane, Pane::DeleteFactor);
+            assert_eq!(rt.state.account.form.problem, Some(form::Problem::WrongCode));
+            assert!(rt.state.account.pages.delete.word_given());
+            rt
+        };
+        let mut rt = after_the_word();
+        type_code(&mut rt, BOARD_CODE);
+        assert_eq!(rt.state.account.pane, Pane::DeleteLink, "not told twice");
+
+        let mut rt = after_the_word();
+        rt.update(|s, _| super::super::on_window_closed(s));
+        assert!(!rt.state.account.pages.delete.word_given());
+        assert!(rt.state.account.form.confirmation.is_none());
+        assert_eq!(rt.state.account.pane, Pane::Account);
+
+        let mut rt = after_the_word();
+        rt.update(|s, _| super::super::go(s, "DW-A51"));
+        assert!(!rt.state.account.pages.delete.word_given());
+
+        let mut rt = after_the_word();
+        rt.update(|s, _| super::super::end_flows(s));
+        assert!(!rt.state.account.pages.delete.word_given());
+        assert!(!rt.state.account.pages.delete.word_of("another-account@example.eu"));
+    }
+
+    /// The scheduled page says it only while a store renews the plan.
+    #[test]
+    fn the_scheduled_page_says_that_a_store_renews_the_plan() {
+        for (scene, says) in [("A-delete-scheduled", false), ("A-delete-scheduled-store-plan", true)] {
+            let mut state = init();
+            assert!(super::super::scene(scene, &mut state));
+            let rt = window(state);
+            let shown = rt
+                .elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some(super::STORE_PLAN));
+            assert_eq!(shown, says, "{scene}");
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::ui::dialog::{Dialog, Foot, Head, Surface, dialog};
 use crate::ui::file_row::{self, RowLook};
 use crate::ui::file_tile::{self, TilePicture, TileSize};
 use crate::ui::grid_tiles::Thumb;
-use crate::ui::kit;
+use crate::ui::{banner, kit};
 use crate::ui::menu::{self, Entry};
 use crate::ui::status_bar::{Dot, bar as status_bar};
 use crate::ui::settings_controls::{self as controls, Emphasis};
@@ -429,7 +429,8 @@ fn close_upload_menu(s: &mut State, _: &mut Tx) {
     s.actions.upload_menu = None;
 }
 
-fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, t: &Theme) -> El {
+/// `can_retry`: it stopped, and Try again is offered (`FilesSource::retries_upload`).
+fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, can_retry: bool, t: &Theme) -> El {
     let key = format!("upload-{i}");
     let (sub, ink, done) = match &upload.state {
         UploadState::Failed(why) => (why.clone(), crate::theme::tokens::red_text(t.dark), None),
@@ -440,13 +441,12 @@ fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, t: &Theme) 
     if let Some(done) = done {
         cells.push(bar(&format!("{key}-bar"), done, &format!("{}, {sub}", upload.name), t).w(80.0));
     }
-    if matches!(upload.state, UploadState::Failed(_)) {
+    if can_retry {
         let id = upload.id.clone();
-        cells.push(
-            controls::button(i, "Try again", None, Emphasis::Plain, t)
-                .key(format!("{key}-retry"))
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.retry_one_upload(&id, tx)),
-        );
+        cells.push(banner::pressable(
+            controls::button(i, "Try again", None, Emphasis::Plain, t).key(format!("{key}-retry")),
+            move |s: &mut State, tx: &mut Tx| s.retry_one_upload(&id, tx),
+        ));
     }
     let id = upload.id.clone();
     let mut r = file_row::row_with(
@@ -529,6 +529,7 @@ pub fn layer(s: &State, t: &Theme) -> Option<El> {
                 uploads.items.len(),
                 upload,
                 menu == Some(upload.id.as_str()) && s.actions.source.cancels_upload(&upload.id),
+                matches!(upload.state, UploadState::Failed(_)) && s.actions.source.retries_upload(&upload.id),
                 t,
             ));
         }
@@ -542,11 +543,10 @@ pub fn layer(s: &State, t: &Theme) -> Option<El> {
         .mt(4.0)
         .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
         .border_layout()
-        .child(
-            controls::button(8, pause, Some(&icons_files::PAUSE), Emphasis::Plain, t)
-                .key("uploads-pause")
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.pause_uploads(tx)),
-        );
+        .child(banner::pressable(
+            controls::button(8, pause, Some(&icons_files::PAUSE), Emphasis::Plain, t).key("uploads-pause"),
+            |s: &mut State, tx: &mut Tx| s.pause_uploads(tx),
+        ));
     // 232 pt from the window's left edge, 34 pt over its bottom: above the status line.
     let card = dialog(
         Dialog {

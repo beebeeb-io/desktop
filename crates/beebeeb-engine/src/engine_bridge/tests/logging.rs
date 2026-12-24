@@ -93,14 +93,6 @@ async fn log_queue_state_moved() {
         .list_operations_for_file("43c0df67-e887-5a79-9f9a-772247f56239")
         .unwrap()
         .remove(0);
-    let mut contract = bridge
-        .db
-        .get_file_contract_state("43c0df67-e887-5a79-9f9a-772247f56239")
-        .unwrap()
-        .unwrap();
-    contract.namespace = Namespace::SharedWithMe;
-    contract.shared_root_id = Some("revoked-root".into());
-    bridge.db.set_file_contract_state(&contract).unwrap();
     let logs = capture_logs_async(async {
         let ((), ()) = tokio::join!(
             async {
@@ -114,7 +106,7 @@ async fn log_queue_state_moved() {
                 })
                 .await
                 .expect("init never reached the mock");
-                bridge.db.purge_revoked_shared_content(&[]).unwrap();
+                purge_as_revoked(&bridge.db, "43c0df67-e887-5a79-9f9a-772247f56239", "revoked-root");
             }
         );
     })

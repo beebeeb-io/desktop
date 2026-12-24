@@ -4,7 +4,7 @@
 //! is `FRAMES.md`.
 
 pub mod actions;
-mod actions_items;
+pub(crate) mod actions_items;
 mod actions_links;
 mod actions_new;
 pub mod actions_sort;
@@ -188,6 +188,8 @@ fn notice_words(notice: Notice) -> &'static str {
         Notice::ChangeRefused => "Couldn\u{2019}t make that change. Nothing was changed.",
         Notice::AlreadyAccepted => "Already accepted.",
         Notice::RequestStillOpen => "Close the request first.",
+        // On a Mac what another person shares is not in Finder, so it cannot be kept there either.
+        Notice::NotOnThisPc if cfg!(target_os = "macos") => "This isn\u{2019}t on this Mac, so it can\u{2019}t be shown in Finder.",
         Notice::NotOnThisPc => concat!("This isn\u{2019}t on ", beebeeb_engine::device_word!(), ". Make it available offline to show it in ", beebeeb_engine::file_manager!(), "."),
         Notice::NoFolder => "This request has no folder of its own. Its files arrive in your Beebeeb.",
         Notice::RefreshFailed => "Couldn\u{2019}t refresh Shared. What\u{2019}s shown may be out of date.",
@@ -536,8 +538,13 @@ const SHOW_IN_FM: &str = concat!("Show in ", beebeeb_engine::file_manager!());
 const MENU_WITH_ME: &[Entry] = &[
     Entry::new("Open").keys("Enter"),
     Entry::new("Preview").keys("Space"),
+    // Not on a Mac: a kept copy is Finder's, and what another person shares is not in Finder.
+    #[cfg(not(all(target_os = "macos", not(test))))]
     Entry::new("Make available offline").rule(),
+    #[cfg(not(all(target_os = "macos", not(test))))]
     Entry::new(SHOW_IN_FM),
+    #[cfg(all(target_os = "macos", not(test)))]
+    Entry::new(SHOW_IN_FM).rule(),
     Entry::new("Details").keys("Alt+Enter"),
     Entry::new("Leave\u{2026}").danger().rule(),
 ];

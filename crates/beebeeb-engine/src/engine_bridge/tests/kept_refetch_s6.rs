@@ -153,6 +153,8 @@ async fn s6_kept_linux_a_fetch_whose_row_moved_is_dropped() {
         .db
         .test_execute(&format!("UPDATE files SET path = 'moved.txt' WHERE file_id = '{file}'"))
         .unwrap();
+    // Linux keeps no line of where an entry still is (`state_db::moved_places`); a test build does.
+    bridge.db.forget_moved_place(file).unwrap();
     std::fs::write(&place, b"the person's file at the old name").unwrap();
     drain_upload_queue(&bridge, &sync_root).await;
     let ops = bridge.db.list_operations_for_file(file).unwrap();

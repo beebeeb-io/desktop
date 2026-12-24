@@ -32,6 +32,39 @@ impl FileProviderPort for FileProviderBridgePort {
         bridge::with_finder_copy(item_id, read)
     }
 
+    /// As long as the reconciler gives its own removal. A test build never touches the system's domain.
+    fn remove_location(&self) -> Result<(), FpError> {
+        #[cfg(test)]
+        {
+            Err(FpError::app(
+                beebeeb_engine::finder_setup::error::app_code::UNEXPECTED_BRIDGE_RETURN,
+                "not in a test",
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            ports::remove_location(
+                std::sync::Arc::new(ports::SystemBridge),
+                ports::BRIDGE_GATE_WAIT,
+                beebeeb_engine::finder_setup::driver::op_limit(beebeeb_engine::finder_setup::core::Op::RemoveDomain),
+                crate::engine_host::finder_setup::location_taken_out,
+            )
+        }
+    }
+
+    /// The answer the files' own rows get (`finder_state`), so a folder never says more than they do.
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        #[cfg(test)]
+        {
+            let _ = item_ids;
+            None
+        }
+        #[cfg(not(test))]
+        {
+            Some(crate::engine_host::macos_downloaded::finder_state::all_here(item_ids))
+        }
+    }
+
     fn request_download(&self, item_id: &str) -> bool {
         #[cfg(test)]
         {

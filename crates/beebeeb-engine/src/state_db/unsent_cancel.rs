@@ -4,8 +4,22 @@
 //! desktop#423, P1 #2.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// The new files whose upload was cancelled in this run. The row of each is gone, and Windows still reports that its file
+/// went to the Recycle Bin: read by its place alone, that would be the delete of another item with the same name.
+static CANCELLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether the upload of the new file `file_id` was cancelled in this run ([`StateDb::cancel_new_upload`]).
+pub fn was_cancelled(file_id: &str) -> bool {
+    CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).contains(file_id)
+}
+
+fn not_cancelled(file_id: &str) {
+    CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).remove(file_id);
+}
 
 /// What the decision of [`StateDb::cancel_new_upload`] says of a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,9 +95,10 @@ impl StateDb {
             .flatten();
         let copy = match row {
             Some((_, true)) => payload.as_deref().map(PathBuf::from),
+            // Where its entry is: a folder above it may still wait to be moved.
             Some((rel, false)) => {
                 let staged = payload.as_deref().map(PathBuf::from).filter(|staged| staged.is_file());
-                match (path_of(&rel), staged) {
+                match (path_of(&super::moved_places::disk_path_conn(&tx, &file_id, &rel)?), staged) {
                     (Some(place), Some(staged)) => match holds_the_copy(&tx, &rel, &file_id, &place)? {
                         Some(true) => Some(place),
                         Some(false) => Some(staged),
@@ -97,7 +112,10 @@ impl StateDb {
         let Some(path) = copy else {
             return Ok(CancelDone::NoPath);
         };
-        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
+        tx.execute(
+            "DELETE FROM operation_queue WHERE op_id = ?1 OR (file_id = ?2 AND kind = 'trash_file')",
+            params![op_id, file_id],
+        )?;
         tx.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;
         if let Some(path) = payload {
             tx.execute(
@@ -107,11 +125,14 @@ impl StateDb {
             )?;
         }
         delete_file_conn(&tx, &file_id)?;
+        // Before the move: its events can be handled before the commit.
+        CANCELLED.lock().unwrap_or_else(PoisonError::into_inner).insert(file_id.clone());
         if recycle(&path).is_err() {
+            not_cancelled(&file_id);
             tx.rollback()?;
             return Ok(CancelDone::NotMoved);
         }
-        tx.commit()?;
+        tx.commit().inspect_err(|_| not_cancelled(&file_id))?;
         Ok(CancelDone::Cancelled)
     }
 }
@@ -182,8 +203,11 @@ fn decide_conn(conn: &Connection, op_id: &str) -> Result<CancelNew> {
     if claim.is_some() {
         return Ok(CancelNew::Busy);
     }
+    // 0.9.4: not the trash of this very file, which waits for this upload (`trash_waits_for_its_create_conn`): it goes
+    // with it.
     let others: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM operation_queue WHERE file_id = ?1 AND op_id <> ?2",
+        "SELECT COUNT(*) FROM operation_queue
+         WHERE file_id = ?1 AND op_id <> ?2 AND NOT (kind = 'trash_file' AND claim_id IS NULL)",
         params![file_id, op_id],
         |row| row.get(0),
     )?;

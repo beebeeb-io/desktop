@@ -77,7 +77,7 @@ mod tests;
 use rune::{Cx, El, Key, KeyEvent, Tx};
 
 use crate::State;
-use crate::shell::app::{Event, Screen};
+use crate::shell::app::{Event, GateState, Screen};
 use crate::shell::host;
 use crate::shell::registry::FrameGroup;
 use crate::theme::tokens;
@@ -388,6 +388,11 @@ impl Ui {
         self.source.knows_offline()
     }
 
+    /// Whether Move to Trash is offered for the open file (`ViewerSource::can_trash`).
+    pub(crate) fn can_trash(&self) -> bool {
+        self.source.can_trash()
+    }
+
     /// A link in a note: to the web in the browser, else a file in Drive.
     pub fn follow_link(&mut self, dest: &str) {
         self.intent(if markdown::is_web(dest) {
@@ -675,6 +680,24 @@ impl Ui {
         std::mem::take(&mut self.kept_over_lock)
     }
 
+    /// A text with changes, or an Office document in its editor: also one whose editor stopped, whose last changes the
+    /// person was not asked about yet.
+    fn holds_an_editor(&self) -> bool {
+        self.dirty()
+            || (!matches!(self.file.body, Body::Stopped(_))
+                && self.office.edit.is_some())
+    }
+
+    /// Another screen covers the file: where the person was in it is kept.
+    fn keep_for_later(&mut self) {
+        if let Body::Doc(doc) = &mut self.file.body {
+            doc.keep_place();
+        }
+        self.caret_to_show = self.editor.is_some();
+        self.kept_over_lock = true;
+        self.consent = None;
+    }
+
     /// Leaving the file was asked for. `true`: there are unsaved changes, so the question is
     /// up (DW-1525) and the file stays.
     pub fn hold_for_changes(&mut self) -> bool {
@@ -690,13 +713,15 @@ impl Ui {
         true
     }
 
-    /// Put a question over the edit: the keyboard is the dialog's until it is answered.
+    /// Put a question over the edit: the keyboard is the dialog's until it is answered. The question a refused save
+    /// brings opens by itself, while the person types: the keyboard is on no button of it, so the next Enter or Space
+    /// of the text answers nothing.
     fn ask(&mut self, dialog: Dialog) {
         if let Some(editor) = self.editor.as_mut() {
             editor.edit.focused = false;
         }
+        self.focus = matches!(dialog, Dialog::Unsaved).then_some("dlg-btn-0");
         self.dialog = Some(dialog);
-        self.focus = Some("dlg-btn-0");
     }
 
     /// The engine's progress since the last call. `true`: the view must run again.
@@ -921,11 +946,30 @@ pub fn close(s: &mut State) {
 /// file only because the lock screen is what the window shows, so the file stays as it is. It is not closed and it
 /// asks no question about unsaved changes; its typed text, its scroll and its zoom are there when the screen opens.
 fn covered_by_the_lock(s: &State) -> bool {
-    matches!(s.shell.app.screen(), Screen::Gate(crate::shell::app::GateState::Locked))
+    matches!(s.shell.app.screen(), Screen::Gate(GateState::Locked))
         && s.viewer
             .ui
             .as_ref()
             .is_some_and(|ui| ui.source.kept_across_lock(&ui.file.id))
+}
+
+/// The no-plan screen covers the window and the open file is an editor's: it stays as it is, with its text, and asks
+/// nothing. An Office editor stays whatever it says is unsaved: the last keys may still be on their way to it.
+pub(crate) fn covered_without_plan(s: &State) -> bool {
+    matches!(s.shell.app.screen(), Screen::Gate(GateState::NoPlan))
+        && s.viewer.ui.as_ref().is_some_and(Ui::holds_an_editor)
+}
+
+/// The account has no plan any more and is still signed in (the shell calls this at that edge): what is typed is sealed as
+/// its draft now, as at a lock, and an open editor keeps its place for when there is a plan.
+pub fn keep_without_plan(s: &mut State) {
+    if let Some(ui) = s.viewer.ui.as_mut().filter(|ui| ui.holds_an_editor()) {
+        ui.note_draft();
+        ui.keep_for_later();
+    }
+    // Before the seal is asked for, so it is in it.
+    crate::frames::office::edit::sheet::keep_typed(s);
+    crate::engine_host::viewer::viewer_office::text_draft::keep_without_plan();
 }
 
 /// A lock of the screen covers the window and the open file is held across it (item 7b; the shell calls this at the lock's
@@ -937,12 +981,7 @@ pub fn lock_covers(s: &mut State) {
     if !ui.source.kept_across_lock(&ui.file.id) {
         return;
     }
-    if let Body::Doc(doc) = &mut ui.file.body {
-        doc.keep_place();
-    }
-    ui.caret_to_show = ui.editor.is_some();
-    ui.kept_over_lock = true;
-    ui.consent = None;
+    ui.keep_for_later();
 }
 
 /// Drop the open file once the route left it (the shell's Esc and Back run before this group's
@@ -954,7 +993,7 @@ pub fn sync(s: &mut State) {
         .as_ref()
         .is_some_and(|ui| here.as_deref() != Some(ui.file.id.as_str()))
     {
-        if covered_by_the_lock(s) {
+        if covered_by_the_lock(s) || covered_without_plan(s) {
             return;
         }
         // Unsaved changes: the route comes back to the file and the question is asked
@@ -985,8 +1024,8 @@ pub fn sync(s: &mut State) {
 /// The session ended under the window (`shell::host`'s poll, with the Files window's reset). The
 /// account left (a sign-out, another account): the open file is dropped whatever it holds, also
 /// unsaved changes and an open question, and so is a New file dialog with its typed name; nothing
-/// of it is drawn or asked for again under the next account. A lock is the same account coming
-/// back: [`sync`] decides, as for any route that left the file.
+/// of it is drawn or asked for again under the next account. A lock, or no plan, is the same account
+/// coming back: [`sync`] decides, as for any route that left the file.
 pub fn end_session(s: &mut State, account_left: bool) {
     if !account_left {
         return;
@@ -1256,7 +1295,10 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(crate::theme::dark(cx));
     if let Some(editor) = &ui.editor {
         let dirty = editor.dirty();
-        let unsaved = format!("Changes not saved yet \u{00B7} version {}", ui.file.version);
+        let unsaved = match ui.file.version {
+            0 => "Changes not saved yet".to_string(),
+            version => format!("Changes not saved yet \u{00B7} version {version}"),
+        };
         let status = chrome::Status {
             dot: if dirty { chrome::Dot::Warn } else { chrome::Dot::Green },
             text: if dirty {

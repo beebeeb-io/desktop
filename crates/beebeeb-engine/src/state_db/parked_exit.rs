@@ -2,7 +2,9 @@
 //! base the conflict window decides ([`DECIDABLE_PARKED_SQL`], unchanged). One closed list per way out:
 //! - Keep the other (`EngineBridge::resolve_parked` `Remote`): `predecessor_lost`, `permission_denied`.
 //! - Keep both (`resolve_parked` `Both`): `predecessor_lost`.
-//! - Try again: `rekey_failed`, made due now with its base and its bytes as they are.
+//! - Try again: `rekey_failed`, made due now with its base and its bytes as they are. A write the server refused
+//!   (`permission_denied`) too, but the list offers it only for one that nothing else settles: a row has one button, and
+//!   Keep the other is behind it.
 //! - Remove from the list: `payload_missing`, the one discard, only while no bytes of the change are on this PC: its
 //!   staged copy is gone, and the file's place is not the change (it is on macOS, where a File Provider write's place
 //!   is the system's own copy of it; on Windows and Linux a write-keyed save is the viewer's, from a staged copy only:
@@ -44,9 +46,12 @@ pub(super) const DECIDABLE_PARKED_ANY_SQL: &str = "this.kind = 'upload_version' 
 /// refused again as a new file in the same folder.
 const KEEP_BOTH_ONLY_SQL: &str = "this.last_error_class = 'predecessor_lost'";
 
-/// A `rekey_failed` park Try again may make due again, as the alias `this`.
-const TRY_AGAIN_PARKED_SQL: &str = "this.last_error_class = 'rekey_failed' AND this.attempts >= this.max_attempts
-    AND this.paused_reason IS NULL AND this.claim_id IS NULL
+/// A park Try again may make due again, as the alias `this`: one that could not be prepared, or one the server refused
+/// (it is asked again, with the same base: a file that changed since then stops it as a stale base). Never a delete.
+const TRY_AGAIN_PARKED_SQL: &str = "(this.last_error_class = 'rekey_failed'
+         OR (this.last_error_class = 'permission_denied' AND this.kind != 'trash_file'
+             AND EXISTS (SELECT 1 FROM files AS file WHERE file.file_id = this.file_id AND file.status != 'trashing')))
+    AND this.attempts >= this.max_attempts AND this.paused_reason IS NULL AND this.claim_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
                     WHERE resume.op_id = this.op_id AND resume.completed_version IS NOT NULL)";
 
@@ -83,6 +88,8 @@ pub enum ParkExit {
     KeepBoth,
     KeepOther,
     KeepThisPcs,
+    /// 0.9.4: a file of no item (or a left-behind copy of one) goes up as a new file.
+    UploadAsNew,
     RemoveFromList,
 }
 
@@ -138,7 +145,7 @@ pub(super) fn settleable_at_conn(conn: &Connection, op_id: &str, shown: i64, set
 }
 
 /// The staged copy of the change is on this PC (unreadable counts as there: never discard on a doubt).
-fn staged_copy_here(path: &str) -> bool {
+pub(super) fn staged_copy_here(path: &str) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -155,7 +162,7 @@ pub(super) fn park_exits_conn(conn: &Connection, op_id: &str) -> Result<Vec<Park
     if widened_conn(conn, op_id, ParkedSettle::KeepOther)? {
         exits.push(ParkExit::KeepOther);
     }
-    if exists_where(conn, op_id, TRY_AGAIN_PARKED_SQL, "")? {
+    if exits.is_empty() && exists_where(conn, op_id, TRY_AGAIN_PARKED_SQL, "")? {
         exits.push(ParkExit::TryAgain);
     }
     if !PLACE_HOLDS_THE_CHANGE && exists_where(conn, op_id, REMOVABLE_PARKED_SQL, "")? {
@@ -184,9 +191,10 @@ impl StateDb {
         park_exits_conn(&conn, op_id)
     }
 
-    /// Try again on a `rekey_failed` park, in one transaction: made due now with its attempts back to 0 and its error
-    /// cleared, as `rebase_parked` does, but its base, its bytes and its metadata stay as they are; a write-keyed file
-    /// that presents `error` presents `uploading` again. `false`: it is no longer such a park, and nothing changed.
+    /// Try again on a park of [`TRY_AGAIN_PARKED_SQL`], in one transaction: made due now with its attempts back to 0 and
+    /// its error cleared, as `rebase_parked` does, but its base, its bytes and its metadata stay as they are; a
+    /// write-keyed file that presents `error` presents `uploading` again. `false`: it is no longer such a park, and
+    /// nothing changed.
     pub fn try_parked_again(&self, op_id: &str, now: i64) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

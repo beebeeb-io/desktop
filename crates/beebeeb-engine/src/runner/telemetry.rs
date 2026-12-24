@@ -42,6 +42,9 @@ pub struct AuthHealth {
     /// When a feed last decided something (a clear or a refusal): milliseconds on [`monotonic_millis`]'s clock, plus
     /// one; 0 = never.
     last_fed: AtomicU64,
+    /// How often the runner's own calls were answered (a pull that came back, a beat, the paused tick's check):
+    /// [`Self::answers`].
+    answers: AtomicU64,
 }
 
 impl AuthHealth {
@@ -51,6 +54,16 @@ impl AuthHealth {
 
     pub fn is_expired(&self) -> bool {
         self.expired.load(Ordering::Relaxed)
+    }
+
+    /// Counts the answers the running engine got from the server; it only goes up. A new one says the server was
+    /// reached, as soon as it was: before the queue of the same tick is sent, and while sync is paused.
+    pub(crate) fn answers(&self) -> u64 {
+        self.answers.load(Ordering::Relaxed)
+    }
+
+    fn note_answered(&self) {
+        self.answers.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The session's token as the runner sends it, for the feeds that follow ([`Self::note_api_answer`],
@@ -125,6 +138,9 @@ impl AuthHealth {
     /// P3-2: a 5xx whose body mentions "401" is not a refusal). `None`: the call worked, which clears the run. A 401
     /// answer adds one. Anything else (offline, a 5xx, a body that did not read) leaves the run as it is.
     pub(super) fn note_api_answer(&self, error: Option<&anyhow::Error>) {
+        if error.is_none() {
+            self.note_answered();
+        }
         let decided = self.count_api_answer(error);
         self.stamp_fed_if(decided);
     }
@@ -206,6 +222,7 @@ impl AuthHealth {
     /// came back or was refused. A tick that failed any other way leaves the session watch free to ask.
     pub(super) fn note_tick(&self, tick: &crate::engine_bridge::SyncTickOutcome) {
         let decided = if tick.reached_server {
+            self.note_answered();
             self.clear();
             true
         } else if let Some(why) = &tick.pull_failure {

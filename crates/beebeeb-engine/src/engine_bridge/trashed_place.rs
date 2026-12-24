@@ -65,7 +65,8 @@ pub(super) fn put_back_unsent(db: &StateDb, sync_root: &Path, back: &[crate::sta
             continue;
         };
         let rel = now.path.trim_matches('/');
-        let Some(path) = EngineBridge::placeholder_path_under(sync_root, rel) else {
+        // Put back where the item's entry goes: in its folder as that is on disk.
+        let Some(path) = entry_place(db, sync_root, &row.file_id, rel) else {
             continue;
         };
         // The one live item at `rel` is `id`.
@@ -87,6 +88,16 @@ pub(super) fn put_back_unsent(db: &StateDb, sync_root: &Path, back: &[crate::sta
         else {
             continue;
         };
+        // M13: a damaged copy never becomes the person's file; its upload finds the damage and says so.
+        let damaged = match db.staged_payload_hash(&staged) {
+            Ok(recorded) => recorded.is_some_and(|recorded| {
+                !matches!(super::sha256_file_hex(Path::new(&staged)), Ok(hash) if hash == recorded)
+            }),
+            Err(_) => true,
+        };
+        if damaged {
+            continue;
+        }
         let put = std::fs::create_dir_all(dir).and_then(|()| copy_back(Path::new(&staged), &path));
         if let Err(e) = put {
             tracing::warn!(kind = ?e.kind(), "a restored file that was not sent could not be put back; it is only uploaded");
@@ -118,6 +129,10 @@ fn made_since_settled(db: &StateDb, dir: &Path) -> bool {
 /// trash made elsewhere, and one on this PC whose content was never recorded stays. An ordinary folder goes only when it
 /// is empty, not newer than the item, made before this version settled the rows, and the item was in the Trash then
 /// ([`StateDb::is_settling`]).
+///
+/// 0.9.4: a file that is whole at its place and was deleted in the sync folder is no leftover: that delete took it away,
+/// so it was put back there. It becomes an ordinary file, sent as a new one. Where the activity log cannot say so any
+/// more, a whole file stays as it is, with the folders it is in.
 #[cfg(target_os = "windows")]
 pub(super) fn remove_older_leftovers(
     db: &StateDb,
@@ -127,7 +142,7 @@ pub(super) fn remove_older_leftovers(
     let _landing = trash_landing();
     let mut rows = db.settled_trashed_rows()?;
     rows.retain_mut(|row| {
-        let Some(path) = EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+        let Some(path) = EngineBridge::placeholder_path_under(sync_root, row.entry_path()) else {
             return false;
         };
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -157,11 +172,62 @@ pub(super) fn remove_older_leftovers(
             || crate::windows_cf::placeholders::placeholder_local_entry_trusting(&path, false)
                 == LocalEntry::NothingLocal
     });
+    let rows = without_put_back(db, sync_root, rows)?;
     if !rows.is_empty() {
         tracing::info!(items = rows.len(), "what an older version left of trashed items is removed");
     }
     remove_pruned_placeholders(db, sync_root, &rows);
     Ok(())
+}
+
+/// `rows` ([`remove_older_leftovers`]) without the files a person put back, or may have.
+#[cfg(target_os = "windows")]
+fn without_put_back(
+    db: &StateDb,
+    sync_root: &Path,
+    rows: Vec<crate::state_db::PrunedRow>,
+) -> Result<Vec<crate::state_db::PrunedRow>, EngineError> {
+    let (deleted, all_known) = db.items_deleted_here()?;
+    // The item itself, or a folder it is in: the delete of a folder can be the only one that was noted.
+    let deleted_here = |file_id: &str| -> Result<bool, EngineError> {
+        let mut id = file_id.to_string();
+        for _ in 0..MAX_DEPTH {
+            if deleted.contains(&id) {
+                return Ok(true);
+            }
+            match db.get_file(&id)?.and_then(|row| row.parent_id).filter(|parent| !parent.is_empty()) {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        Ok(false)
+    };
+    let (mut put_back, mut goes, mut stays_in) = (Vec::new(), Vec::new(), HashSet::new());
+    for row in rows {
+        let Some(place) = super::landing::put_back_at(db, sync_root, &row) else {
+            goes.push(row);
+            continue;
+        };
+        let was_deleted = deleted_here(&row.file_id)?;
+        if !was_deleted && all_known {
+            goes.push(row);
+            continue;
+        }
+        stays_in.extend(place.ancestors().skip(1).take_while(|dir| *dir != sync_root).map(Path::to_path_buf));
+        if was_deleted {
+            put_back.push(row);
+        }
+    }
+    if !stays_in.is_empty() {
+        goes.retain(|row| {
+            !row.is_dir
+                || EngineBridge::placeholder_path_under(sync_root, row.entry_path())
+                    .is_none_or(|dir| !stays_in.contains(&dir))
+        });
+    }
+    // All of these are whole at their places: none is given back to be removed.
+    super::landing::leave_what_was_put_back(db, sync_root, put_back);
+    Ok(goes)
 }
 
 /// The folder an entry of the sync folder is in, as the state DB knows it.
@@ -178,41 +244,33 @@ pub(crate) enum ParentFolder {
     Trashed,
 }
 
+/// Whether the file at `place` is there with all its bytes.
+pub(super) fn wholly_here(place: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    let whole = crate::windows_cf::placeholders::fully_on_disk(place);
+    #[cfg(not(target_os = "windows"))]
+    let whole = true;
+    whole && std::fs::symlink_metadata(place).is_ok_and(|meta| meta.is_file())
+}
+
 /// How deep a leftover folder is searched for something new.
 const MAX_DEPTH: usize = 32;
 
 impl EngineBridge {
+    /// The folder `path` is in ([`folder_at`]): `Unknown` is asked again, never read as the top level. So is one that may be
+    /// another folder than the item whose place it has.
     pub(crate) fn parent_folder_of(&self, sync_root: &Path, path: &Path) -> ParentFolder {
-        let Some(parent_dir) = path.parent() else {
-            return ParentFolder::Unknown;
-        };
-        if parent_dir == sync_root {
-            return ParentFolder::Root;
-        }
-        let Some(rel) = relative_db_path(sync_root, parent_dir) else {
-            return ParentFolder::Unknown;
-        };
-        let mut above = rel.as_str();
-        loop {
-            match self.db.get_file_by_path(above) {
-                Ok(Some(row)) if row.status == FileStatus::Trashing => return ParentFolder::Trashed,
-                Ok(Some(row)) if above.len() == rel.len() && row.is_dir() => return ParentFolder::Live(row.file_id),
-                // A row that is somehow a file, or a live folder above one with no row yet.
-                Ok(Some(_)) | Err(_) => return ParentFolder::Unknown,
-                Ok(None) => {}
-            }
-            match above.rsplit_once('/') {
-                Some((up, _)) => above = up,
-                None => return ParentFolder::Unknown,
-            }
+        match path.parent().map_or(ParentFolder::Unknown, |dir| folder_at(&self.db, sync_root, dir)) {
+            ParentFolder::Live(_) if crate::watcher::in_a_folder_in_doubt(self, sync_root, path) => ParentFolder::Unknown,
+            folder => folder,
         }
     }
 
-    /// Whether the trash of the item at `rel`, or of a folder it is in, still waits to be sent.
+    /// Whether the trash of the item at `rel` (on disk), or of a folder it is in, still waits to be sent.
     pub(crate) fn trash_waits_at(&self, rel: &str) -> bool {
         let mut above = rel;
         loop {
-            let waits = self.db.file_rows_at_path(above).unwrap_or_default().iter().any(|row| {
+            let waits = self.db.file_rows_at_disk(above).unwrap_or_default().iter().any(|row| {
                 row.status == FileStatus::Trashing && self.db.has_waiting_trash(&row.file_id).unwrap_or(true)
             });
             if waits {
@@ -245,6 +303,9 @@ impl EngineBridge {
             return Ok(RowAtPath::NotWhollyOnDisk);
         }
         let folder = self.parent_folder_of(sync_root, path);
+        if let Some(row) = self.saved_over_a_delete(path, &folder, &rows)? {
+            return Ok(RowAtPath::One(row));
+        }
         for row in rows {
             let of_another_folder = matches!(
                 (&folder, &row.parent_id),
@@ -264,6 +325,209 @@ impl EngineBridge {
         Ok(RowAtPath::None)
     }
 
+    /// 0.9.4: the item whose delete the plain file at `path` takes back: a program that saves by delete and write, or the
+    /// file put back. Its bytes are the item's next version then, or the same ones. Only the one file of `rows` whose own
+    /// trash nobody sent yet, in the same live folder, and only when what is there can be sent as an edit of it (or the item
+    /// is one somebody else shared): in every other case the file is a new item.
+    fn saved_over_a_delete(
+        &self,
+        path: &Path,
+        folder: &ParentFolder,
+        rows: &[FileEntry],
+    ) -> Result<Option<FileEntry>, EngineError> {
+        let folder = match folder {
+            ParentFolder::Root => "",
+            ParentFolder::Live(id) => id.as_str(),
+            ParentFolder::Unknown | ParentFolder::Trashed => return Ok(None),
+        };
+        let mut deleted = Vec::new();
+        for row in rows {
+            if !row.is_dir()
+                && row.parent_id.as_deref().unwrap_or_default() == folder
+                && self.db.rows_of_unsent_trash(&row.file_id)?.is_some()
+            {
+                deleted.push(row.file_id.as_str());
+            }
+        }
+        let [file_id] = deleted[..] else {
+            return Ok(None);
+        };
+        // A delete that was tried and failed can be hours old (no connection): other bytes written there since are a new
+        // file, the same ones are the file put back.
+        if self.db.trash_was_tried(file_id)?
+            && !matches!(sync_folder_content(&self.db, file_id, path, None)?, SyncFolderContent::Agreed)
+        {
+            return Ok(None);
+        }
+        // For an item somebody else shared, what cannot be sent is held and listed as its edit.
+        if !(is_shared_item(&self.db, file_id)? || self.can_be_its_edit(file_id, path)?)
+            || !self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))? {
+            return Ok(None);
+        }
+        tracing::info!("upload driver: a deleted file has bytes at its place again; its delete is not sent");
+        Ok(self.db.get_file(file_id)?)
+    }
+
+    /// Whether the ordinary file at `path` can be sent as an edit of `file_id`, or is what the account has already: its
+    /// content was agreed at a known version, or an upload of it still waits (its landing gives the base).
+    pub(crate) fn can_be_its_edit(&self, file_id: &str, path: &Path) -> Result<bool, EngineError> {
+        Ok(match sync_folder_content(&self.db, file_id, path, None)? {
+            SyncFolderContent::Agreed | SyncFolderContent::Changed { base: Some(_) } => true,
+            SyncFolderContent::Queued => self.db.has_waiting_upload(file_id)?,
+            _ => false,
+        })
+    }
+
+    /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here,
+    /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a
+    /// folder's with what went with it. `true`: it is.
+    pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
+        let seen = entry_identity_at(path);
+        let (named, plain) = match &seen {
+            EntryIdentity::Names(named) => (named.clone(), None),
+            EntryIdentity::NotPlaceholder if path.is_dir() => match crate::watcher::deleted_plain_folder(self, path) {
+                Some((folder, item)) => (item, Some(folder)),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let _landing = trash_landing();
+        // A delete in the app took the entry away while this waited for it.
+        if entry_identity_at(path) != seen {
+            return false;
+        }
+        let undone = (|| -> Result<bool, rusqlite::Error> {
+            let id = item_id_of(&self.db, &named)?;
+            let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
+                return Ok(false);
+            };
+            if row.status != FileStatus::Trashing
+                || row.is_dir() != path.is_dir()
+                || !same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
+            {
+                return Ok(false);
+            }
+            let Some(rows) = self.db.rows_of_unsent_trash(&id)? else {
+                return Ok(false);
+            };
+            // The look at a large folder takes longer than the trash waits.
+            self.trash_hold.delete_arrived();
+            // Read once per undo: what is wholly on this PC is looked at for edits again.
+            let here = rows
+                .iter()
+                .filter(|row| {
+                    !row.is_dir
+                        && EngineBridge::placeholder_path_under(sync_root, row.entry_path())
+                            .is_some_and(|place| wholly_here(&place) && is_items_own(&self.db, &place, &row.file_id))
+                })
+                .map(|row| row.file_id.clone())
+                .collect();
+            self.db.undo_unsent_trash(&id, &here)
+        })();
+        match undone {
+            Ok(true) => {
+                if let Some(folder) = plain {
+                    crate::watcher::plain_folder_is_back(self, folder, &named);
+                }
+                // What did not come back with it is made again.
+                crate::state_db::note_places_freed();
+                tracing::info!("upload driver: a delete was taken back before it was sent");
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "upload driver: whether a delete was taken back could not be read");
+                false
+            }
+        }
+    }
+
+    /// 0.9.4: the entry at `path` was put back into the sync folder from outside it (a restore from the Recycle Bin), and
+    /// its item is in the Trash with no delete of it left to take back: the account is asked to restore it (after the
+    /// delete, when that is being sent in this very moment). Its row
+    /// follows when the account says so. Only at its own place, and only for such an event: an entry of a trashed item that
+    /// a walk finds is a leftover.
+    pub(crate) fn restore_put_back(&self, sync_root: &Path, path: &Path) {
+        let EntryIdentity::Names(named) = entry_identity_at(path) else {
+            return;
+        };
+        let _landing = trash_landing();
+        let item = (|| -> Result<Option<String>, rusqlite::Error> {
+            let id = item_id_of(&self.db, &named)?;
+            let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
+                return Ok(None);
+            };
+            // Only its owner can restore a shared item, and a request that waits would keep it away when they do.
+            if self.db.get_file_contract_state(&id)?.is_some_and(|item| item.is_shared()) {
+                return Ok(None);
+            }
+            Ok((row.status == FileStatus::Trashing
+                && same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
+                && (!self.db.has_pending_trash(&id)? || self.db.trash_is_being_sent(&id)?))
+            .then_some(id))
+        })();
+        let queued = match item {
+            Ok(None) => return,
+            Ok(Some(id)) => self.enqueue_finder_operation(
+                OperationKind::RestoreFile,
+                Some(id),
+                None,
+                None,
+                serde_json::json!({ "operation": "restore_file" }),
+                None,
+                None,
+                None,
+                crate::state_db::QueuedRow::Unchanged,
+            ),
+            Err(e) => Err(e.into()),
+        };
+        match queued {
+            Ok(_) => tracing::info!("upload driver: a deleted item was put back; the account is asked to restore it"),
+            Err(e) => tracing::warn!(error = %e, "upload driver: a deleted item that was put back could not be restored"),
+        }
+    }
+
+    /// 0.9.4: whether `error` refuses the trash `op` for good, of an item somebody else shared with this person or that
+    /// this person put in their folder, or ends it as the step of a save it was. Not a refusal that ends by itself or by what the person does about the account.
+    pub(super) fn is_refused_shared_trash(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
+        let refused = error_http_status(error) == Some(403)
+            || engine_cause::<crate::api_client::ProtectedFolderRefused>(error).is_some()
+            || engine_cause::<super::shared_create::SavedUnderOtherCapitals>(error).is_some();
+        let Some(file_id) = op.file_id.as_deref().filter(|_| refused && op.kind == OperationKind::TrashFile) else {
+            return false;
+        };
+        let shared = |id: &str| is_shared_item(&self.db, id).unwrap_or(false);
+        engine_cause::<crate::api_client::AccountRefused>(error).is_none()
+            && (super::parent_trashed::is_shared(op)
+                || shared(file_id)
+                || matches!(self.db.get_file(file_id), Ok(Some(row)) if row.parent_id.as_deref().is_some_and(shared)))
+    }
+
+    /// Whether the folder the item `file_id` is in is one somebody else shared, or in one.
+    pub(super) fn is_in_a_share(&self, file_id: &str) -> Result<bool, rusqlite::Error> {
+        let Some(row) = self.db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let place = self.db.place_of_new(row.parent_id.as_deref())?;
+        Ok(matches!(place, crate::state_db::PlaceOfNew::Share(_)))
+    }
+
+    /// 0.9.4: whether no earlier try of the trash `op` reached the server.
+    pub(super) fn trash_was_never_sent(op: &PendingOperation) -> bool {
+        op.kind == OperationKind::TrashFile
+            && (op.attempts == 0 || op.last_error.as_deref() == Some(crate::state_db::NO_CONNECTION))
+    }
+
+    /// 0.9.4: whether no try of the trash `op` of a shared item has reached the server, this one, which failed with `error`,
+    /// included: only a request that got no connection is known not to have.
+    pub(super) fn trash_never_left(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
+        Self::trash_was_never_sent(op)
+            && error
+                .chain()
+                .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))
+            && op.file_id.as_deref().is_some_and(|id| is_shared_item(&self.db, id).unwrap_or(false))
+    }
+
     /// Whether a person put the entry at `path` there: no row of the account and no leftover of a trashed item. A
     /// folder counts when it is a new one or something in it is new. What cannot be read counts as not new.
     fn is_new_here(&self, sync_root: &Path, path: &Path, depth: usize) -> bool {
@@ -276,7 +540,7 @@ impl EngineBridge {
         let (Some(rel), Ok(meta)) = (relative_db_path(sync_root, path), std::fs::symlink_metadata(path)) else {
             return false;
         };
-        let Ok(rows) = self.db.file_rows_at_path(&rel) else {
+        let Ok(rows) = self.db.file_rows_at_disk(&rel) else {
             return false;
         };
         if rows.iter().any(|row| row.status != FileStatus::Trashing) {
@@ -308,7 +572,7 @@ impl EngineBridge {
     /// when it holds something new. `wanted`: the caller knows of something new in it. `None`: it is left as it is.
     pub(crate) fn folder_over_trashed(&self, sync_root: &Path, dir: &Path, wanted: bool) -> Option<String> {
         drop(trash_landing());
-        if self.parent_folder_of(sync_root, dir) == ParentFolder::Trashed
+        if matches!(self.parent_folder_of(sync_root, dir), ParentFolder::Trashed | ParentFolder::Unknown)
             || !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
         {
             return None;
@@ -318,7 +582,7 @@ impl EngineBridge {
             EntryIdentity::Nameless => true,
             EntryIdentity::Unreadable => return None,
             EntryIdentity::Names(id) => {
-                let id = self.db.resolve_alias(&id).ok()?.unwrap_or(id);
+                let id = item_id_of(&self.db, &id).ok()?;
                 // Another item's folder (renamed elsewhere, not followed on disk yet) is that item's.
                 if self.db.get_file(&id).ok()?.is_some_and(|row| row.status != FileStatus::Trashing) {
                     return None;
@@ -363,31 +627,31 @@ impl EngineBridge {
         }
         let mut dirs: Vec<&Path> = path.ancestors().skip(1).take_while(|dir| *dir != sync_root).collect();
         dirs.reverse();
-        dirs.into_iter().all(|dir| {
-            let Some(Ok(row)) = relative_db_path(sync_root, dir).map(|rel| self.db.get_file_by_path(&rel)) else {
-                return false;
-            };
-            match row {
-                Some(row) if row.status != FileStatus::Trashing => row.is_dir(),
-                Some(_) => may_make(dir) && self.folder_over_trashed(sync_root, dir, true).is_some(),
-                None => {
-                    may_make(dir)
-                        && entry_identity_at(dir) == EntryIdentity::NotPlaceholder
-                        && self.ensure_local_folder(sync_root, dir).is_some()
-                }
+        dirs.into_iter().all(|dir| match folder_at(&self.db, sync_root, dir) {
+            ParentFolder::Root | ParentFolder::Live(_) => true,
+            ParentFolder::Trashed => may_make(dir) && self.folder_over_trashed(sync_root, dir, true).is_some(),
+            ParentFolder::Unknown => {
+                may_make(dir)
+                    && match entry_identity_at(dir) {
+                        EntryIdentity::NotPlaceholder => self.ensure_local_folder(sync_root, dir).is_some(),
+                        // The placeholder of a folder that is gone from the account: something new is in it, so it is a
+                        // new folder, as over a trashed one.
+                        EntryIdentity::Names(_) => self.folder_over_trashed(sync_root, dir, true).is_some(),
+                        EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
+                    }
             }
         })
     }
 
-    /// For a file that is not sent because only a trashed folder has its folder's name: when the file is new, its
-    /// folders are made. `true`: they are, and the file can be judged again.
+    /// For a file that is not sent because only a trashed folder has its folder's name, or because its folder has no row
+    /// yet: when the file is new, its folders are made. `true`: they are, and the file can be judged again.
     pub(crate) fn make_folders_for_new_file(
         &self,
         sync_root: &Path,
         path: &Path,
         may_make: &dyn Fn(&Path) -> bool,
     ) -> bool {
-        self.parent_folder_of(sync_root, path) == ParentFolder::Trashed
+        matches!(self.parent_folder_of(sync_root, path), ParentFolder::Trashed | ParentFolder::Unknown)
             && self.is_new_here(sync_root, path, 0)
             && self.make_folders_above(sync_root, path, may_make)
     }

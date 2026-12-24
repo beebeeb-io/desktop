@@ -1030,6 +1030,34 @@ fn a_fresh_install_starts_on_the_channel_its_build_was_cut_on() {
     assert!(!seed_first_run(&path, None));
 }
 
+/// A build published to alpha starts new installs on stable, and never moves a tester of 0.8.x off alpha or beta.
+/// Mutant: `config.release_channel = built` in `follow_build`.
+#[test]
+fn a_stable_starting_build_keeps_the_channel_a_person_chose_before() {
+    let stable = Some(ReleaseChannel::Stable);
+    let fresh = DesktopConfig::default();
+    assert_eq!(channels(Some(&fresh), stable), (Channel::Stable, Channel::Stable));
+
+    let folder = tempfile::tempdir().expect("a temp dir");
+    let path = folder.path().join("desktop.toml");
+    for (chosen, shown) in [(ReleaseChannel::Beta, Channel::Beta), (ReleaseChannel::Alpha, Channel::Alpha)] {
+        // What 0.8.x leaves: a choice, and no installed channel.
+        DesktopConfig::update_at(&path, |c| {
+            c.release_channel = chosen;
+            c.installed_release_channel = None;
+            (true, ())
+        })
+        .expect("saved");
+        let before = DesktopConfig::load_from(&path).expect("the file");
+        assert_eq!(channels(Some(&before), stable), (shown, Channel::Stable));
+        assert!(seed_first_run(&path, stable));
+        let after = DesktopConfig::load_from(&path).expect("the file");
+        assert_eq!(after.release_channel, chosen);
+        assert_eq!(after.installed_release_channel, stable);
+        assert_eq!(channels(Some(&after), stable), (shown, Channel::Stable));
+    }
+}
+
 /// A Mac: a fresh install follows its build's channel, written once. An alpha or beta that 0.9.2 wrote down without an
 /// installed channel is a choice and stays, whatever the build; a choice made later stays too.
 #[test]

@@ -121,21 +121,9 @@ pub const SETTLE_BYTES_HERE: &str = concat!(beebeeb_engine::device_word_cap!(), 
 pub const SETTLE_FAILED: &str = "Couldn't do that. The change is still listed.";
 pub const SETTLED_KEPT_OTHER: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is in Changes not sent, in Beebeeb's app data.");
 pub const SETTLED_KEPT_BOTH: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued as a new file next to the original.");
+pub const SETTLED_SENT_AS_NEW: &str = "A copy is next to it and is sent as a new file.";
 pub const SETTLED_SENT_AGAIN: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued to be sent.");
 pub const SETTLED_REMOVED: &str = "Removed from the list. The file on Beebeeb is as it was.";
-
-/// Dm-71: keep offline on a Mac goes through the File Provider only. The pin (the engine's, which on a Mac queues no
-/// fetch of its own) makes the item's content policy "keep downloaded"; this asks the system to fetch it now, by the
-/// bridge's pin call. The extension's fetch is the one download and the one copy on disk.
-#[cfg(all(target_os = "macos", not(test)))]
-mod macos_keep {
-    /// `false`: the system refused (a folder is one it may refuse: its files are fetched by their own content
-    /// policy). Dm-75: the one request the viewer and Open with make too (`materialise::request_download`). Waits up
-    /// to ten seconds: a worker's.
-    pub(super) fn ask_for_download(id: &str) -> bool {
-        crate::shell::platform::macos::macos_fp::materialise::request_download(id).is_ok()
-    }
-}
 
 /// What the adapter asks of the engine handle. The app's is `Engine`; a test's is a state database in a folder of
 /// its own.
@@ -171,6 +159,8 @@ pub trait ThisPcEngine: Send + Sync + 'static {
         shown_version: Option<i64>,
         device: &str,
     ) -> Result<Settled, SettleRefused>;
+    /// 0.9.4: sync looks at what waits now, not at its next turn. Never waits.
+    fn sync_soon(&self) {}
 }
 
 impl<C: CredentialStores> ThisPcEngine for Engine<C> {
@@ -209,6 +199,9 @@ impl<C: CredentialStores> ThisPcEngine for Engine<C> {
         device: &str,
     ) -> Result<Settled, SettleRefused> {
         Engine::settle_parked_for(self, session, op_id, pick, shown_version, device)
+    }
+    fn sync_soon(&self) {
+        self.retry_first_list();
     }
 }
 
@@ -470,11 +463,6 @@ fn run<E: ThisPcEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
         },
         Ask::Keep(id) => {
             let kept = engine.syncing() && owns_state(engine, &whose) && engine.set_kept_for(whose.session, &id, true).is_ok();
-            // Dm-71: on a Mac the kept bytes come by the system's one fetch; it is asked for it now.
-            #[cfg(all(target_os = "macos", not(test)))]
-            if kept && !macos_keep::ask_for_download(&id) {
-                log("this pc: the system was not asked for a kept item's download (it fetches it at its next look)");
-            }
             (!kept).then_some(NOT_KEPT_AGAIN)
         }
         Ask::Release(ids) => {
@@ -526,6 +514,7 @@ fn settle<E: ThisPcEngine>(
         match engine.settle_parked_for(whose.session, problem, pick, version, &device) {
             Ok(Settled::KeptOther { .. }) => Ok(SETTLED_KEPT_OTHER),
             Ok(Settled::KeptBoth) => Ok(SETTLED_KEPT_BOTH),
+            Ok(Settled::SentAsNew) => Ok(SETTLED_SENT_AS_NEW),
             Ok(Settled::SentAgain) => Ok(SETTLED_SENT_AGAIN),
             Ok(Settled::Removed) => Ok(SETTLED_REMOVED),
             Ok(Settled::Moved) => Err(SETTLE_MOVED),
@@ -552,14 +541,24 @@ fn retry<E: ThisPcEngine>(engine: &E, whose: &Whose, ids: &[String]) -> Option<u
     let now = chrono::Utc::now().timestamp();
     // A parked change is never re-armed by the queue's rule (spec D8); the one park whose way out is Try again
     // (task 2530, `rekey_failed`) is made due by its own transaction, and one that is not is counted as not tried.
-    let tried = |db: &StateDb, id: &str| match db.retry_unsent_change(id, now) {
-        Ok(beebeeb_engine::state_db::RetryOutcome::Parked) => db.try_parked_again(id, now).unwrap_or(false),
-        Ok(_) => true,
-        Err(_) => false,
+    // 0.9.4: an item that waits to be renamed or moved here is no change of the queue's; sync moves it at its next turn,
+    // which is asked for now.
+    let place = |id: &str| id.strip_prefix("place:").map(str::to_string);
+    let tried = |db: &StateDb, id: &str| match place(id) {
+        Some(which) => db.retry_waiting_place(&which).is_ok(),
+        None => match db.retry_unsent_change(id, now) {
+            Ok(beebeeb_engine::state_db::RetryOutcome::Parked) => db.try_parked_again(id, now).unwrap_or(false),
+            Ok(_) => true,
+            Err(_) => false,
+        },
     };
-    engine
+    let failed = engine
         .change_local_state(|db| ids.iter().filter(|id| !tried(db, id)).count())
-        .ok()
+        .ok()?;
+    if ids.iter().any(|id| place(id).is_some()) {
+        engine.sync_soon();
+    }
+    Some(failed)
 }
 
 /// The session is still `whose` and the local state is handed out to it.
@@ -616,6 +615,14 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
     // Task 2524: a held sync-folder edit is not in the queue; it is a problem all the same (never looks synced).
     let held = db.held_edit_overview(QUEUE_LIMIT).map_err(|_| "held")?;
     found.extend(status::held_edit_problems(&held));
+    let here = beebeeb_engine::engine_bridge::files_not_sent(QUEUE_LIMIT as usize);
+    found.extend(status::not_sent_here_problems(&here));
+    let undone = db.refused_deletes(QUEUE_LIMIT as usize).map_err(|_| "deletes")?;
+    found.extend(status::refused_delete_problems(&undone));
+    // 0.9.4: an item renamed or moved elsewhere that is not renamed or moved here yet.
+    let waiting = db.waiting_places(status::WAITING_READ).map_err(|_| "places")?;
+    let counts = db.waiting_place_counts().map_err(|_| "places")?;
+    found.extend(status::waiting_place_problems(&waiting, &counts));
     let retryable = found.iter().filter(|p| p.retryable).map(|p| p.id.clone()).collect();
     let settles = found
         .iter()
@@ -625,7 +632,8 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
     let mut problems: Vec<(i64, Change)> = found
         .iter()
         .map(|p| {
-            let at = queued_at(&queue, &held, &p.id);
+            let at = p.at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+            let at = at.map_or(0, |at| at.timestamp());
             (at, problem(p, at))
         })
         .collect();
@@ -687,36 +695,28 @@ fn exits_of(p: &SyncProblem) -> Vec<Exit> {
             status::Exit::KeepBoth => Exit::KeepBoth,
             status::Exit::KeepOther => Exit::KeepOther,
             status::Exit::KeepThisPcs => Exit::KeepThisPcs,
+            status::Exit::UploadAsNew => Exit::UploadAsNew,
             status::Exit::RemoveFromList => Exit::RemoveFromList,
         })
         .collect()
 }
 
-fn queued_at(
-    queue: &[beebeeb_engine::state_db::UnsentChange],
-    held: &beebeeb_engine::state_db::HeldEdits,
-    id: &str,
-) -> i64 {
-    if id.starts_with("held:") {
-        // A held edit: when the scan first found it.
-        return held.detected_at(id);
-    }
-    queue.iter().find(|c| c.id == id).map_or(0, |c| c.queued_at)
-}
-
-/// A problem row. `at` 0: the queue did not record when (its time stays empty, its day is today's).
+/// A problem row. `at` 0: the engine did not record when (its time stays empty, its day is today's).
 fn problem(p: &SyncProblem, at: i64) -> Change {
     let (date, time) = when(at);
     Change {
         id: p.file_id.clone().unwrap_or_else(|| format!("change:{}", p.id)),
         name: p.name.clone(),
-        kind: kind_of(&p.name, false),
+        kind: kind_of(&p.name, p.is_folder),
         what: What::Failed {
             problem: p.id.clone(),
-            reason: if p.id.starts_with("held:") {
-                Reason::Held(p.reason)
-            } else {
-                Reason::Said(p.reason)
+            reason: match &p.still_called {
+                Some(old) => Reason::StillCalled {
+                    why: p.reason,
+                    old: old.clone(),
+                },
+                None if p.id.starts_with("held:") => Reason::Held(p.reason),
+                None => Reason::Said(p.reason),
             },
             exits: exits_of(p),
         },
@@ -853,14 +853,20 @@ fn kept(db: &StateDb, backups: &BackupsTree) -> Result<(Vec<Kept>, KeptFiles), S
 
 /// Dm-75: a kept file's state as Available offline counts it. On a Mac that is Finder's real state (the system's
 /// list of materialised items, `macos_downloaded::finder_state`): a file Finder holds no bytes of is not on this
-/// Mac yet whatever the engine records, and one Finder holds is. A file on its way, and every file elsewhere or
-/// until the system has answered, keeps the engine's state.
+/// Mac yet whatever the engine records, and one Finder holds is, also while a change of it is on its way up. The same
+/// answer as the file list's mark (`source_engine::kept_is_here`). A file on its way down, and every file elsewhere,
+/// keeps the engine's state.
 fn finder_status(file_id: &str, status: &FileStatus) -> FileStatus {
-    #[cfg(target_os = "macos")]
-    match (status, super::macos_downloaded::finder_state::here(file_id)) {
-        (FileStatus::Local, Some(false)) => return FileStatus::CloudOnly,
-        (FileStatus::CloudOnly, Some(true)) => return FileStatus::Local,
-        _ => {}
+    #[cfg(all(target_os = "macos", not(test)))]
+    if matches!(
+        status,
+        FileStatus::Local | FileStatus::CloudOnly | FileStatus::Uploading | FileStatus::Conflict
+    ) {
+        return if crate::source_engine::kept_is_here(file_id) {
+            FileStatus::Local
+        } else {
+            FileStatus::CloudOnly
+        };
     }
     let _ = file_id;
     status.clone()
@@ -1077,6 +1083,7 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
             Exit::KeepBoth => ParkedPick::KeepBoth,
             Exit::KeepOther => ParkedPick::KeepOther,
             Exit::KeepThisPcs => ParkedPick::KeepThisPcs,
+            Exit::UploadAsNew => ParkedPick::UploadAsNew,
             Exit::RemoveFromList => ParkedPick::RemoveFromList,
             // Try again is the row's own (`retry`).
             Exit::TryAgain => return,

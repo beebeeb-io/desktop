@@ -71,7 +71,7 @@ fn a_column_added_by_another_connection_is_not_an_error_but_a_missing_table_is()
 }
 
 /// The Windows sign-out leaves no account data behind, whatever `ACCOUNT_TABLES` and `DEVICE_TABLES` list: one row
-/// goes into every listed table it does not refuse on (a dummy value per column, from the schema), and after
+/// goes into every listed table it does not refuse on (a dummy value per column, from the schema; a trigger may have put one there already), and after
 /// `finish_windows_signout` every listed table is empty and `has_account_data` is false. A table added to either list
 /// and not cleared, or listed but missing from the schema, fails here. The three tables it refuses on (an unsent
 /// change is never discarded) must already be empty; the tests above cover each refusal.
@@ -122,7 +122,7 @@ fn a_windows_sign_out_empties_every_account_table() {
                 .unzip();
             conn.execute(
                 &format!(
-                    "INSERT INTO {table} ({}) VALUES ({})",
+                    "INSERT OR REPLACE INTO {table} ({}) VALUES ({})",
                     names.join(", "),
                     values.join(", ")
                 ),

@@ -188,12 +188,20 @@ fn w36_an_idle_tick_keeps_no_handle_and_does_no_work_per_row() {
         "{changed:?}"
     );
     assert!(r.root.join("dir0").join("file0.bin").exists() && r.root.join("dir1").join("new.bin").exists());
-    // A row that moved is placed at its new path.
+    // 0.9.4: a row that moved has its entry at its old place, which the mover brings over (`follow_places`): no second one
+    // is made. One whose entry is gone is placed at its new path.
     let mut moved = r.db.get_file("dir1/new.bin").unwrap().unwrap();
     moved.path = "dir3/new.bin".into();
     r.db.upsert_file(&moved).unwrap();
     let (after_move, _, _) = tick(&r, &mut memo, &cursor);
-    assert_eq!((after_move.visited, after_move.created), (1, 1), "{after_move:?}");
+    assert_eq!(
+        (after_move.visited, after_move.created, after_move.waiting),
+        (0, 0, 1),
+        "{after_move:?}"
+    );
+    r.db.forget_moved_place("dir1/new.bin").unwrap();
+    let (no_entry, _, _) = tick(&r, &mut memo, &cursor);
+    assert_eq!((no_entry.visited, no_entry.created), (1, 1), "{no_entry:?}");
 }
 
 /// 2026-12-21, a real PC after 4 days: 176,067 Process handles and both passes in full on every tick, from 38 rows named
@@ -232,11 +240,12 @@ fn rows_with_a_name_windows_refuses_get_no_call_and_no_retry() {
     let reconciled = reconcile_placeholder_state_with(&r.db, &r.root, &cursor);
     assert_eq!((reconciled.counts.list_errors, reconciled.deltas.len()), (0, 0), "{:?}", reconciled.counts);
 
-    // Renamed to a name Windows takes: placed.
+    // Renamed to a name Windows takes: placed, once the mover (`follow_places`) found no entry at the refused name.
     let id = "notes/say \"hi\".txt";
     let mut fixed = r.db.get_file(id).unwrap().unwrap();
     fixed.path = "notes/say hi.txt".into();
     r.db.upsert_file(&fixed).unwrap();
+    r.db.forget_moved_place(id).unwrap();
     let after = populate_placeholders(&r.db, &r.root, &mut memo);
     assert_eq!((after.created, after.refused), (1, 10), "{after:?}");
 }
@@ -303,6 +312,10 @@ fn w37_placeholder_rows_named_in_another_case_or_by_a_short_name_keep_no_handle(
             r.db.upsert_file(&row).unwrap();
             by_short_name += 1;
         }
+    }
+    // As a database from before 0.9.4 has them: no line says where such a row's entry is.
+    for row in r.db.list_files().unwrap() {
+        r.db.forget_moved_place(&row.file_id).unwrap();
     }
     println!("W37 rows={rows} by_case={EACH} by_short_name={by_short_name}");
     if by_short_name == 0 && std::env::var_os("GITHUB_ACTIONS").is_some() {

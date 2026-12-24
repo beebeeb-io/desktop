@@ -2,7 +2,8 @@
 //! `engine_host::finder_setup::view()`, and the one thing to do about it. Adding, Ready, Turned off in
 //! System Settings, Failed (its one sentence and its one action), Missing. Over it: Turn off / Turn on, Repair
 //! with its question, and Sync, which shows paused while the extension is turned off (RELEASE_BLOCKERS 2179),
-//! with the row for a folder macOS kept (`kept_unsynced_folder`).
+//! with the rows for a folder macOS kept (`kept_unsynced_folder`) and for the folder this app kept another account's
+//! unsent changes in (`kept_unsent_folder`).
 //!
 //! Must not: decide a state, a retry or a transition (the reconciler does). This page only reads the view and
 //! sends the person's press. The copy is `finder_setup` spec §6.2's table and the design's "exact strings".
@@ -27,6 +28,8 @@ pub const REPAIR_FAILED: &str = "Couldn’t repair Beebeeb in Finder";
 pub const REPAIR_FAILED_WHY: &str = "Nothing was changed that you need to undo. Try again.";
 pub const KEPT_TITLE: &str = "Files kept on this Mac";
 pub const KEPT_WHY: &str = "Files that hadn’t reached your vault yet were kept on this Mac, in this folder:";
+pub const UNSENT_TITLE: &str = "Changes that were never sent";
+pub const UNSENT_WHY: &str = "Files with these changes were kept on this Mac, in this folder:";
 pub const TURN_OFF_FAILED: &str = "Couldn’t turn off Beebeeb in Finder";
 pub const TURNING_OFF: &str = "Turning off…";
 
@@ -83,6 +86,8 @@ pub enum Press {
     ResumeSync,
     KeptShow,
     KeptDismiss,
+    UnsentShow,
+    UnsentDismiss,
 }
 
 impl Press {
@@ -100,18 +105,20 @@ impl Press {
             Self::OpenInFinder => "Open in Finder",
             Self::PauseSync => "Pause syncing",
             Self::ResumeSync => "Resume sync",
-            Self::KeptShow => "Show in Finder",
-            Self::KeptDismiss => "Dismiss",
+            Self::KeptShow | Self::UnsentShow => "Show in Finder",
+            Self::KeptDismiss | Self::UnsentDismiss => "Dismiss",
         }
     }
 }
 
-/// What the page reads: the reconciler's view, whether sync is paused, and the folder macOS kept.
+/// What the page reads: the reconciler's view, whether sync is paused, and the folders macOS and this app kept.
 #[derive(Clone, Debug)]
 pub struct Page {
     pub view: FinderSetupView,
     pub sync_paused: bool,
     pub kept: Option<String>,
+    /// The folder with changes that were never sent.
+    pub unsent: Option<String>,
 }
 
 impl Page {
@@ -174,6 +181,7 @@ pub struct FinderUi {
     pub pressed: Vec<Press>,
     pub work: Arc<Mutex<Work>>,
     kept: Option<String>,
+    unsent: Option<String>,
     /// A folder a worker's removal kept, there until the next press or open moves it into `kept` (the pane is drawn
     /// from `&SettingsUi`, so a worker cannot set `kept` itself). The row shows it at once.
     arrived: Arc<Mutex<Option<String>>>,
@@ -183,6 +191,16 @@ impl FinderUi {
     /// The folder macOS kept, while its row shows.
     pub fn kept(&self) -> Option<&str> {
         self.kept.as_deref()
+    }
+
+    /// The folder with changes that were never sent, while its row shows.
+    pub fn unsent(&self) -> Option<&str> {
+        self.unsent.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn set_unsent_for_test(&mut self, folder: Option<&str>) {
+        self.unsent = folder.map(str::to_owned);
     }
 
     #[cfg(test)]
@@ -219,13 +237,15 @@ impl FinderUi {
                 view: crate::engine_host::finder_setup::view(),
                 sync_paused: drive_paused,
                 kept: self.shown_kept(),
+                unsent: self.unsent.clone(),
             },
         }
     }
 }
 
 /// The page opened: a folder macOS kept since the last open (`take_kept_folder`, saved to the settings file so a
-/// restart keeps it), else the one the settings file holds (`kept_unsynced_folder`) until it is dismissed.
+/// restart keeps it), else the one the settings file holds (`kept_unsynced_folder`) until it is dismissed; and the
+/// folder with changes that were never sent, as the settings file holds it.
 pub fn open(ui: &mut SettingsUi) {
     if ui.finder.page.is_some() {
         return;
@@ -238,6 +258,7 @@ pub fn open(ui: &mut SettingsUi) {
     if ui.finder.kept.is_none() {
         ui.finder.kept = saved::read();
     }
+    ui.finder.unsent = saved::read_unsent();
 }
 
 /// How a removal on a worker ended, handed to the page: the work's end state, and the folder macOS kept (with a
@@ -297,6 +318,29 @@ mod saved {
     }
 
     #[cfg(all(target_os = "macos", not(test)))]
+    pub fn read_unsent() -> Option<String> {
+        beebeeb_engine::config::DesktopConfig::load_for(crate::shell::identity::engine_identity())
+            .ok()
+            .and_then(|cfg| cfg.kept_unsent_folder)
+    }
+
+    /// Only while it is still the folder the row showed.
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub fn dismiss_unsent(shown: &str) {
+        let identity = crate::shell::identity::engine_identity();
+        let saved = beebeeb_engine::config::DesktopConfig::update_for(identity, |cfg| {
+            let is_it = cfg.kept_unsent_folder.as_deref() == Some(shown);
+            if is_it {
+                cfg.kept_unsent_folder = None;
+            }
+            (is_it, ())
+        });
+        if saved.is_err() {
+            tracing::warn!("settings: the folder of the unsent changes could not be dismissed");
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
     pub fn dismiss(shown: &str) {
         use crate::shell::platform::macos::macos_fp::removal;
         if let Err(error) = removal::dismiss_saved_kept_folder(crate::shell::identity::engine_identity(), shown) {
@@ -311,6 +355,14 @@ mod saved {
     pub fn read() -> Option<String> {
         None
     }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub fn read_unsent() -> Option<String> {
+        None
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub fn dismiss_unsent(_shown: &str) {}
 
     #[cfg(any(not(target_os = "macos"), test))]
     pub fn dismiss(_shown: &str) {}
@@ -381,6 +433,12 @@ pub fn press(s: &mut State, press: Press) {
             }
             ui.ask(Intent::Open("kept-folder-dismiss"));
         }
+        Press::UnsentShow => ui.ask(Intent::Open("unsent-folder-show")),
+        Press::UnsentDismiss => {
+            if let Some(shown) = ui.finder.unsent.take() {
+                saved::dismiss_unsent(&shown);
+            }
+        }
         Press::Repair => {}
     }
 }
@@ -420,6 +478,7 @@ pub fn fixed(s: &mut State, setup: FinderSetup, reason: Option<FinderFailureReas
         view,
         sync_paused: false,
         kept: kept.map(str::to_owned),
+        unsent: None,
     });
 }
 
@@ -437,6 +496,7 @@ pub fn show(s: &mut State, setup: FinderSetup, reason: Option<FinderFailureReaso
         view,
         sync_paused: false,
         kept: None,
+        unsent: None,
     });
     super::open_on(s, "DM-18");
     if repair {

@@ -328,11 +328,18 @@ fn serve_session_piece(r: Request, ready: Instant) {
 /// session's own `transfer_piece`; three buffered robocopies
 /// of fresh placeholders of the QA clip's size each copy it, byte for byte. Red on the mutant
 /// `CF_TRANSFER_MAX = 16 MiB` (one CfExecute per piece, as at fa0c6fc): ERROR 379, exit 8.
+///
+/// A copy on a busy shared machine can end the same way by chance (GitHub, 23 December 2026: 1.7 s between two pieces, the
+/// third copy). So up to two copies are made again; pieces that are too big fail every time.
 #[test]
 fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces() {
     let data = F2B_DATA.get_or_init(|| content(F2B_SIZE));
     let mut runs = Vec::new();
-    for i in 0..3 {
+    let mut again = 0;
+    for i in 0..5 {
+        if runs.len() == 3 {
+            break;
+        }
         let mut qa = QaRoot::new(crate::windows_cf::HYDRATION_POLICY);
         qa.connect_with(session_piece_fetch, Some(fix_cancel));
         FIX_SERVED.lock().unwrap().clear();
@@ -365,8 +372,14 @@ fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces(
             "robocopy exit {exit:?} [{errors}], copy byte-equal {whole}, refused {refused}"
         ));
         let log = std::mem::take(&mut *FIX_LOG.lock().unwrap());
-        runs.push((exit, errors, whole, refused));
-        if exit != Some(1) || !whole || refused != 0 {
+        let timed_out = exit == Some(8) && refused == 0 && errors.contains("ERROR 379") && again < 2;
+        let failed = exit != Some(1) || !whole || refused != 0;
+        if timed_out {
+            again += 1;
+        } else {
+            runs.push((exit, errors, whole, refused));
+        }
+        if failed {
             // The first 60 lines, then at most 160 refusals, cancels and overlaps, then always the last 20.
             let tail = log.len().saturating_sub(20).max(60);
             let flagged = |line: &str| ["refused", "CANCEL", "overlaps"].iter().any(|word| line.contains(word));

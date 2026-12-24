@@ -211,7 +211,19 @@ impl State {
         items.iter().any(|item| item.is_protected) || self.protection_of(items).is_some()
     }
 
-    /// The same, of the selection.
+    /// Is the folder shown someone else's, shared to be looked at only?
+    pub fn in_read_only_share(&self) -> bool {
+        self.list_error.is_none() && self.actions.source.read_only(self.listing.folder.id.as_deref())
+    }
+
+    /// May none of these be moved, renamed, duplicated or deleted: protected, or of a folder that is shared to be
+    /// looked at only?
+    pub fn keeps_unchanged(&self, items: &[DriveItem]) -> bool {
+        let here = self.listing.folder.id.as_deref();
+        self.protects(items) || self.in_read_only_share() && items.iter().any(|item| item.parent_id.as_deref() == here)
+    }
+
+    /// The same as [`State::protects`], of the selection.
     pub fn protects_selection(&self) -> bool {
         self.protects(&self.selected_items())
     }
@@ -251,6 +263,9 @@ impl State {
             Some(Protection::DeviceBackup(_) | Protection::BackupsRoot) => {
                 Some(self.set_toast(Toast::Failed(action, ActionError::Protected)))
             }
+            // In a folder shared to be looked at only, also from a list that is not that folder's: that it did not
+            // happen is said.
+            None if !self.protects(items) => Some(self.set_toast(Toast::Failed(action, ActionError::Protected))),
             // The source has no words for it: nothing is shown here (the frame asked for is DW-1110's).
             None => None,
         }
@@ -298,8 +313,13 @@ impl State {
     /// Tells the source which folder is shown, once per folder and per session (`poll`; also at the press of an open,
     /// so a Backups folder's places are read beside its rows).
     pub(super) fn tell_folder_shown(&mut self) {
+        if self.list_error.is_some() {
+            // What the source read of a folder that was not there yet is read again once it is.
+            self.actions.protected.told = None;
+            return;
+        }
         let shown = (self.actions.session_no, self.listing.folder.id.clone());
-        if self.list_error.is_none() && self.actions.protected.told.as_ref() != Some(&shown) {
+        if self.actions.protected.told.as_ref() != Some(&shown) {
             self.actions.source.folder_shown(shown.1.as_deref());
             self.actions.protected.told = Some(shown);
             self.actions.protected.told_at = Some(std::time::Instant::now());
@@ -488,7 +508,7 @@ pub fn status_words(s: &State) -> Option<String> {
         .listing
         .items
         .iter()
-        .filter(|i| i.pc_status.as_deref() == Some("online_only"))
+        .filter(|i| i.is_online_only())
         .count();
     Some(format!(
         concat!("{} on ", beebeeb_engine::device_word!(), " \u{00B7} {} online only"),
@@ -600,6 +620,7 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
             PcState::OnlineOnly => "online only",
             PcState::Downloaded => concat!("on ", beebeeb_engine::device_word!()),
             PcState::AvailableOffline => "available offline",
+            PcState::Keeping => concat!("not on ", beebeeb_engine::device_word!(), " yet"),
         }
         .to_string()
     }));
@@ -676,11 +697,13 @@ pub fn notice(s: &State, t: &Theme) -> Option<El> {
 pub fn layer(s: &State, t: &Theme) -> Option<El> {
     let words = s.actions.protected.alert.as_ref()?;
     let tile = backups_kit::tile(0, TileTone::Neutral, &icons::LOCK, 36.0, t);
-    let ok = settings_dialog::button(0, "OK", Weight::Primary, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
+    let ok = banner::pressable(settings_dialog::button(0, "OK", Weight::Primary, t), |s: &mut State, tx: &mut Tx| {
         s.close_protected(tx);
     });
-    let open_settings = backups_kit::button_md(1, "Open Settings", None, Md::Plain, t)
-        .on_press(|s: &mut State| s.open_protected_settings());
+    let open_settings = banner::pressable(
+        backups_kit::button_md(1, "Open Settings", None, Md::Plain, t),
+        open_settings,
+    );
     let card = dialog::dialog(
         dialog::Dialog {
             alert: true,

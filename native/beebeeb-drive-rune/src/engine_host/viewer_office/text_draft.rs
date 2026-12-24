@@ -5,8 +5,8 @@
 //! - **What is typed** comes from the window's poll ([`TextDraft::note`]); it takes one short lock and never waits for the
 //!   disk.
 //! - **Written** by a thread that lives while something is unsealed: when typing pauses, at the latest every
-//!   [`EVERY`], and only when the text changed since the last draft. Also at a lock and at a quit ([`on_session_end`],
-//!   [`seal_for_quit`]): the quit's is done, synced, when it returns.
+//!   [`EVERY`], and only when the text changed since the last draft. Also at a lock, when the account has no plan any more
+//!   and at a quit ([`on_session_end`], [`keep_without_plan`], [`seal_for_quit`]): the quit's is done, synced, when it returns.
 //! - **Gone** after a save that landed or is stored here, after a discard, and when the text is the saved one again
 //!   ([`Tap`]'s own rules; its gate keeps a write that is already on its way from putting a dropped draft back).
 //! - **Locked:** a screen lock's short grant seals what was typed before it (`office_session_end`); after that no key can
@@ -265,21 +265,25 @@ fn seal_all() {
     }
 }
 
-/// The engine's session end, for every open editor: the texts here, then the Office documents
-/// ([`office_host::on_session_end`]).
+/// The engine's session end, for every open editor: the texts here and the Office documents
+/// ([`office_host::on_session_end`]). A lock never waits longer than [`LOCK_FLUSH_BUDGET`]: a text the disk did not
+/// take by then stays in the window, and a quit says to unlock first ([`TextDraft::safe`]).
 pub(crate) fn on_session_end(ending: SessionEnding) {
     match ending {
-        SessionEnding::Lock => seal_all(),
-        SessionEnding::ScreenLock => {
-            SEALING.fetch_add(1, Ordering::SeqCst);
-            let started = std::thread::Builder::new().name("viewer-text-lock".into()).spawn(|| {
+        SessionEnding::Lock => {
+            let deadline = Instant::now() + LOCK_FLUSH_BUDGET;
+            let (done, sealed) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("viewer-text-lock".into()).spawn(move || {
                 seal_all();
-                SEALING.fetch_sub(1, Ordering::SeqCst);
+                let _ = done.send(());
             });
-            if started.is_err() {
-                SEALING.fetch_sub(1, Ordering::SeqCst);
+            office_host::on_session_end(ending);
+            if started.is_ok() {
+                let _ = sealed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
+            return;
         }
+        SessionEnding::ScreenLock => seal_in_background(),
         // Every draft of the account is deleted after this. A write on its way holds `tap`: it ends first.
         SessionEnding::SignOut => {
             for draft in live() {
@@ -291,9 +295,29 @@ pub(crate) fn on_session_end(ending: SessionEnding) {
     office_host::on_session_end(ending);
 }
 
+/// Every text is sealed on a thread of its own; [`wait_for_lock_seals`] waits for it.
+fn seal_in_background() {
+    SEALING.fetch_add(1, Ordering::SeqCst);
+    let started = std::thread::Builder::new().name("viewer-text-lock".into()).spawn(|| {
+        seal_all();
+        SEALING.fetch_sub(1, Ordering::SeqCst);
+    });
+    if started.is_err() {
+        SEALING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The account has no plan any more and stays signed in: every open editor's text is sealed now, and stays in its editor
+/// ([`office_host::keep_without_plan`]). Never waits; a text the disk did not take is the writer's to try again.
+pub(crate) fn keep_without_plan() {
+    seal_in_background();
+    office_host::keep_without_plan();
+}
+
 /// Before the process may end: what is unsaved in every open editor is sealed when this returns, as far as it can be.
 pub(crate) fn seal_for_quit() {
-    on_session_end(SessionEnding::Lock);
+    seal_all();
+    office_host::on_session_end(SessionEnding::Lock);
 }
 
 /// How many open editors hold edits no save has stored: what a sign-out asks about.

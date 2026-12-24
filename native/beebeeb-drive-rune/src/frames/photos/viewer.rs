@@ -441,7 +441,11 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
     }
     stage = stage.child(strip);
 
-    let kept = ui.source.kept_offline(viewer.id);
+    let offline = match ui.source.kept_offline(viewer.id) {
+        false => "Offline",
+        true if ui.source.kept_is_here(viewer.id) => concat!("On ", beebeeb_engine::device_word!()),
+        true => concat!("Not on ", beebeeb_engine::device_word!(), " yet"),
+    };
     let act = |i: usize, name: &'static str, ic: &'static rune::Icon| {
         col()
             .key(format!("ph-act-{i}"))
@@ -463,11 +467,15 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
             .center()
             .child(act(0, "Share", &icons::SHARE).on_press(|s: &mut State| s.photos.open_share()))
             .child(
-                act(1, if kept { concat!("On ", beebeeb_engine::device_word!()) } else { "Offline" }, &icons::OFFLINE)
+                act(1, offline, &icons::OFFLINE)
                     .on_press(|s: &mut State| s.photos.press_offline()),
             )
             .child(act(2, "Details", &icons::INFO).on_press(|s: &mut State| s.photos.open_details()))
-            .child(act(3, "Trash", &icons::TRASH).on_press(|s: &mut State| s.photos.trash_open())),
+            .children(
+                ui.source
+                    .can_trash(viewer.id)
+                    .then(|| act(3, "Trash", &icons::TRASH).on_press(|s: &mut State| s.photos.trash_open())),
+            ),
     );
 
     if let Some(toast) = &ui.toast {

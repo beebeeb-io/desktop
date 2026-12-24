@@ -43,8 +43,10 @@ pub use direct::{
     BodyBytes, BodyCap, ChunkApiError, ChunkOverLimit, ChunkUnreachable, GrantReply, OnBody, fetch_from_storage, now_ms,
 };
 mod headers;
-pub use headers::provenance_headers;
 use headers::*;
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+pub(crate) use headers::CLIENT_VERSION_HEADER_VALUE;
+pub use headers::{SealedFor, provenance_headers};
 // #335 review P2-1: a plain-http API base on this computer never goes through a proxy.
 mod proxy;
 pub use proxy::api_base_client_builder;
@@ -59,9 +61,10 @@ pub use ids::{FileId, FolderId, InviteId, SharedFolderId, UploadSessionId, Versi
 mod types;
 use types::*;
 pub use types::{
-    CreatedSession, DesktopUploadInitRequest, DesktopUploadInitResponse, HeartbeatBody, InitConflict,
-    InitConflictClass, ListFilesScope, MAX_SEARCH_SHARD_BLOB_BYTES, ParentChange, ParentTrashed, ProtectedFolderRefused,
-    RegisteredDevice, SearchShardRef, SyncOp, SyncOps, SyncSnapshot, UploadChunkResponse, UploadRefusalCode,
+    AccountRefused, CreatedSession, DesktopUploadInitRequest, DesktopUploadInitResponse, HeartbeatBody, InitConflict,
+    InitConflictClass, ListFilesScope, MAX_SEARCH_SHARD_BLOB_BYTES, MoveConflict, MoveConflictRefused, ParentChange,
+    ParentTrashed, ProtectedFolderRefused, RegisteredDevice, SearchShardRef, SharedWriteUnsupported, SyncOp, SyncOps,
+    SyncSnapshot, UploadChunkResponse, UploadRefusalCode,
     UploadRefused, classify_init_conflict,
 };
 /// Tests only: the engine's tests provoke and pin the server's two 409 init messages by name.

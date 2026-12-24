@@ -31,7 +31,7 @@ use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
-use crate::engine_bridge::{EngineBridge, PlaceSeen, local_file_path_under_sync_root};
+use crate::engine_bridge::{EngineBridge, PlaceSeen, entry_place, is_items_own, try_entry_place};
 use crate::state_db::FileStatus;
 
 #[cfg(test)]
@@ -339,8 +339,10 @@ impl<C: CredentialStores> Engine<C> {
         let mut files = Vec::new();
         let mut unread = 0;
         for entry in waiting {
-            let here = local_file_path_under_sync_root(&root, &entry.path)
+            let here = self
+                .local_state()
                 .ok()
+                .and_then(|state| state.with(|db| entry_place(db, &root, &entry.file_id, &entry.path)).ok()?)
                 .and_then(|path| std::fs::metadata(path).ok())
                 .filter(|meta| meta.is_file())
                 .and_then(|meta| Some((iso(meta.modified().ok()?), meta.len())));
@@ -404,7 +406,15 @@ impl<C: CredentialStores> Engine<C> {
         let mut safety = None;
         let mut seen = None;
         if choice == ConflictChoice::KeepThere {
-            let path = local_file_path_under_sync_root(&root, &entry.path).map_err(|_| ResolveRefused::Failed)?;
+            // Where its entry is, and only while that is this item's: never a copy of another item.
+            let path = state
+                .with(|db| {
+                    try_entry_place(db, &root, file_id, &entry.path)
+                        .ok()
+                        .filter(|place| is_items_own(db, place, file_id))
+                })
+                .map_err(local::<ResolveRefused>)?
+                .ok_or(ResolveRefused::Failed)?;
             seen = Some(PlaceSeen::take(&path).map_err(|_| ResolveRefused::Failed)?);
             if path.is_file() {
                 let folder = self

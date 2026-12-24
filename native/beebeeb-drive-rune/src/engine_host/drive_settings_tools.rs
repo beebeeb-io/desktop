@@ -26,7 +26,7 @@ pub fn step_failed(step: SpeedStep, why: AccountCallError) -> String {
     };
     match why {
         AccountCallError::SessionEnded => format!("{named} Sign in again and try again."),
-        AccountCallError::ServerError | AccountCallError::Unreadable => {
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
             format!("{named} Beebeeb answered with an error. Try again later.")
         }
         AccountCallError::NotSignedIn | AccountCallError::Offline => {
@@ -228,13 +228,26 @@ fn finder_facts() -> Option<FinderFacts> {
     None
 }
 
+/// The channel for the support bundle. On Windows the build names the channel a new install starts on, not the one this PC
+/// follows, so a released build there reads the settings file.
+fn followed_channel() -> String {
+    let built = crate::engine_host::settings::channel_words();
+    if cfg!(windows)
+        && built != "none"
+        && let Ok(config) = beebeeb_engine::config::DesktopConfig::load_for(crate::shell::identity::engine_identity())
+    {
+        return config.release_channel.as_str().to_string();
+    }
+    built.to_string()
+}
+
 /// What the window adds to the support bundle: this build, this system, Finder's state and the tail of the log (read
 /// through the app's allow-list; the engine cleans it once more). A worker's: it reads the log file.
 pub fn host_facts() -> HostFacts {
     HostFacts {
         app: AppFacts {
             version: crate::engine_host::settings::version_words(),
-            channel: crate::engine_host::settings::channel_words().to_string(),
+            channel: followed_channel(),
             commit: crate::engine_host::settings::commit_words(),
         },
         system: system_facts(),

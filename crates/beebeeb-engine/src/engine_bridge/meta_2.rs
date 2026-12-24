@@ -309,7 +309,7 @@ pub(super) fn shared_placeholder_name(item_kind: &ItemKind) -> &'static str {
 
 pub(super) fn safe_shared_leaf_name(name: &str) -> Option<String> {
     let leaf = name.trim();
-    if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains('/') || leaf.contains('\\') {
+    if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains(['/', '\\', '\0']) {
         return None;
     }
     if leaf.is_empty() {
@@ -341,6 +341,22 @@ pub(super) fn shared_name_from_metadata(
     shared_placeholder_name(item_kind).to_string()
 }
 
+/// The last name in the path `row` has here, for a shared file whose served name does not open now. `None`: it has none,
+/// or one that only stood in until the share's key came.
+pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
+    let leaf = row.path.trim_matches('/').rsplit('/').next().and_then(safe_shared_leaf_name)?;
+    (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
+}
+
+/// The path the row of the folder `folder_id` has now. A refresh wrote the path down before it listed the folder, and the
+/// folder can be renamed or moved here in between. `None`: it has no row.
+fn folder_place_now(db: &StateDb, folder_id: &str) -> Result<Option<String>, EngineError> {
+    Ok(db.get_file(folder_id)?.map(|folder| folder.path).filter(|path| !path.trim_matches('/').is_empty()))
+}
+
+/// `file_key`: the key that opens the served name (`EngineBridge::key_of_shared_version`). `None`: none does, and
+/// a file this PC knows keeps its name, version, size and times, so the copy here is not replaced by one that cannot be
+/// opened. It is marked until a name opens.
 pub(super) fn apply_shared_metadata_file_row(
     db: &StateDb,
     f: &serde_json::Value,
@@ -355,11 +371,42 @@ pub(super) fn apply_shared_metadata_file_row(
         return Ok(None);
     }
 
+    // The version the list names: a file of a shared folder has it in `download_version` alone.
+    let served = &f["download_version"];
+    let version = f["current_version"]
+        .as_i64()
+        .or_else(|| f["version"].as_i64())
+        .or_else(|| f["version_number"].as_i64())
+        .or_else(|| served["version_number"].as_i64());
+    let object_version_id = f["current_object_version_id"]
+        .as_str()
+        .or_else(|| f["object_version_id"].as_str())
+        .or_else(|| served["object_version_id"].as_str())
+        .map(str::to_string);
+    // Read and written in one transaction: a landing or a delete in between is never written over, and a
+    // folder's row and the new items in it change their place together.
+    let row_and_contract = db.write_batch(usize::MAX)?;
+    let folder = parent_id.as_deref().map(|id| folder_place_now(db, id)).transpose()?.flatten();
+    let parent_rel_path = folder.as_deref().unwrap_or(parent_rel_path);
     let existing = db.get_file(file_id)?;
-    let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
-    let remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
+    let held_version = match &existing {
+        Some(_) => db.get_file_contract_state(file_id)?.map_or(0, |contract| contract.current_version),
+        None => 0,
+    };
+    let mut size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
+    let mut remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
+    let mut modified_at = remote_updated;
     let item_kind = item_kind_from_metadata(f);
-    let leaf = shared_name_from_metadata(f, &item_kind, file_key);
+    let unreadable = item_kind == ItemKind::File && file_key.is_none();
+    let kept = existing.as_ref().filter(|_| unreadable);
+    // A list from before a save of this device landed: the version, the size and the times stay the landed ones.
+    let older = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version));
+    if let Some(row) = kept.or(older) {
+        (size, modified_at, remote_updated) = (row.size_bytes, row.modified_at, row.remote_updated_at);
+    }
+    let leaf = kept
+        .and_then(kept_shared_leaf)
+        .unwrap_or_else(|| shared_name_from_metadata(f, &item_kind, file_key));
     let path = if parent_rel_path.is_empty() {
         leaf
     } else {
@@ -371,20 +418,27 @@ pub(super) fn apply_shared_metadata_file_row(
         .map(|entry| entry.status.clone())
         .unwrap_or(FileStatus::CloudOnly);
 
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         file_id: file_id.to_string(),
         path,
         status,
         size_bytes: size,
-        modified_at: remote_updated,
+        modified_at,
         content_hash: existing.as_ref().and_then(|entry| entry.content_hash.clone()),
         remote_updated_at: remote_updated,
         parent_id: parent_id.clone(),
         item_kind: item_kind.clone(),
     };
+    // As for an own row: a change that is still to be sent, or a delete, has its own way to the version it needs.
+    let takes_version = kept.is_none()
+        && matches!(
+            entry.status,
+            FileStatus::Local | FileStatus::CloudOnly | FileStatus::Downloading
+        );
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
-    db.upsert_file_with_contract(&entry, |contract| {
+    // The path written: what is in a folder renamed or moved here is listed under it.
+    entry.path = db.upsert_shared_file_row(&entry, |contract| {
         contract.namespace = Namespace::SharedWithMe;
         contract.parent_id = parent_id;
         contract.shared_root_id = Some(root.file_id.clone());
@@ -396,19 +450,70 @@ pub(super) fn apply_shared_metadata_file_row(
             .as_str()
             .or_else(|| f["mime_type"].as_str())
             .map(str::to_string);
-        contract.current_version = f["current_version"]
-            .as_i64()
-            .or_else(|| f["version"].as_i64())
-            .or_else(|| f["version_number"].as_i64())
-            .unwrap_or(contract.current_version);
-        contract.current_object_version_id = f["current_object_version_id"]
-            .as_str()
-            .or_else(|| f["object_version_id"].as_str())
-            .map(str::to_string)
-            .or(contract.current_object_version_id.take());
+        if let Some(version) = version.filter(|version| takes_version && *version >= contract.current_version) {
+            // The id of an older version never stands beside a newer number.
+            let same = version == contract.current_version;
+            contract.current_object_version_id =
+                object_version_id.or_else(|| contract.current_object_version_id.take().filter(|_| same));
+            contract.current_version = version;
+        }
         contract.last_sync_at = now;
     })?;
+    record_name_readability(db, file_id, unreadable, false, &entry.path)?;
+    new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
+    row_and_contract.finish()?;
     Ok(Some(entry))
+}
+
+/// The place of a file the list of the shared folder `root` names, whose version is not known to open yet: a row of that
+/// share follows the folder it is in, `parent_id` at `parent_rel_path`, under the name it has. Only the place changes, and
+/// a rename or move made here holds against it, as in [`apply_shared_metadata_file_row`].
+pub(super) fn shared_file_follows_its_folder(
+    db: &StateDb,
+    file_id: &str,
+    root: &SharedRootMapping,
+    parent_id: &str,
+    parent_rel_path: &str,
+) -> Result<(), EngineError> {
+    // Read and written in one transaction, as above.
+    let row_and_contract = db.write_batch(usize::MAX)?;
+    let folder = folder_place_now(db, parent_id)?;
+    let parent_rel_path = folder.as_deref().unwrap_or(parent_rel_path);
+    let Some(row) = db.get_file(file_id)? else {
+        return Ok(());
+    };
+    let Some(leaf) = kept_shared_leaf(&row) else {
+        return Ok(());
+    };
+    let path = format!("{}/{leaf}", parent_rel_path.trim_matches('/'));
+    if row.path.trim_matches('/') == path && row.parent_id.as_deref() == Some(parent_id) {
+        return Ok(());
+    }
+    let of_this_share = db.get_file_contract_state(file_id)?.is_some_and(|contract| {
+        contract.namespace == Namespace::SharedWithMe && contract.shared_root_id.as_deref() == Some(root.file_id.as_str())
+    });
+    if !of_this_share {
+        return Ok(());
+    }
+    crate::reject_unsafe_rel_path(&path).map_err(|e| anyhow::anyhow!("unsafe shared item path for {file_id}: {e}"))?;
+    let parent_id = Some(parent_id.to_string());
+    let entry = FileEntry { path, parent_id: parent_id.clone(), ..row };
+    db.upsert_shared_file_row(&entry, |contract| contract.parent_id = parent_id)?;
+    row_and_contract.finish()?;
+    Ok(())
+}
+
+/// The row of a shared folder was `before` and is at `path` now: the new items made here in it are at their place in it
+/// still.
+pub(super) fn new_items_follow_a_shared_folder(
+    db: &StateDb,
+    before: Option<&FileEntry>,
+    path: &str,
+) -> Result<(), EngineError> {
+    if let Some(before) = before.filter(|row| row.is_dir() && row.path.trim_matches('/') != path.trim_matches('/')) {
+        db.new_items_follow_their_folder(&before.file_id, &before.path, path)?;
+    }
+    Ok(())
 }
 
 pub(super) fn apply_shared_context(metadata: &mut serde_json::Value, contract: Option<&FileContractState>) {
@@ -419,6 +524,62 @@ pub(super) fn apply_shared_context(metadata: &mut serde_json::Value, contract: O
     metadata["share_id"] = serde_json::json!(contract.share_id);
     metadata["permission_bits"] = serde_json::json!(contract.permission_bits);
     metadata["uploaded_by"] = serde_json::json!("authenticated_desktop_user");
+}
+
+/// The name a server row gives its item.
+struct ServerLeaf {
+    /// Empty: there is none to take.
+    leaf: String,
+    /// It carries one that cannot be read.
+    unreadable: bool,
+    /// Task 2413: of those, a name that did not decrypt: only that one may read better from a fresh list.
+    undecryptable: bool,
+}
+
+fn server_leaf(
+    db: &StateDb,
+    f: &serde_json::Value,
+    existing: Option<&FileEntry>,
+    file_id: &str,
+    master_key: &[u8; 32],
+) -> Result<ServerLeaf, EngineError> {
+    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
+    // P3-2 (task 2445): the typed return distinguishes blocked from named.
+    // A blocked record keeps the path empty so the row retries its name on
+    // the next sync with the right key; it is never stored as the path.
+    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
+    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
+    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
+    let mut undecryptable = false;
+    let mut from_a_listing = false;
+    let leaf = match stored {
+        crate::owner_keys::StoredName::Blocked => String::new(),
+        crate::owner_keys::StoredName::Name(name) => name,
+        crate::owner_keys::StoredName::None => match read_server_name(f, existing, file_id, master_key) {
+            ServerName::Readable(name) => name,
+            ServerName::Unreadable => {
+                undecryptable = true;
+                String::new()
+            }
+            ServerName::Absent => {
+                from_a_listing = true;
+                resolve_relative_path(f, file_id, master_key)
+            }
+        },
+    };
+    // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
+    // as one whose name could not be read. (An old listing's plaintext `path` may be several names: each is one.)
+    let one_name = if from_a_listing {
+        crate::stored_path::is_a_path(&leaf)
+    } else {
+        crate::stored_path::is_one_name(&leaf)
+    };
+    let refused = !leaf.is_empty() && !one_name;
+    Ok(ServerLeaf {
+        leaf: if refused { String::new() } else { leaf },
+        unreadable: undecryptable || refused,
+        undecryptable,
+    })
 }
 
 // Mirrors the server row plus its ownership context; callers pass each part from a different place.
@@ -446,25 +607,14 @@ pub(super) fn apply_metadata_file_row(
     let existing = db.get_file(file_id)?;
     let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
     let remote_updated = json_timestamp_secs(f, &["updated_at"]).unwrap_or(0);
-    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
-    // P3-2 (task 2445): the typed return distinguishes blocked from named.
-    // A blocked record keeps the path empty so the row retries its name on
-    // the next sync with the right key; it is never stored as the path.
-    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
-    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
-    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
-    let mut name_unreadable = false;
-    let leaf = match stored {
-        crate::owner_keys::StoredName::Blocked => String::new(),
-        crate::owner_keys::StoredName::Name(name) => name,
-        crate::owner_keys::StoredName::None => match read_server_name(f, existing.as_ref(), file_id, master_key) {
-            ServerName::Readable(name) => name,
-            ServerName::Unreadable => {
-                name_unreadable = true;
-                String::new()
-            }
-            ServerName::Absent => resolve_relative_path(f, file_id, master_key),
-        },
+    let ServerLeaf {
+        leaf,
+        unreadable: mut name_unreadable,
+        undecryptable,
+    } = server_leaf(db, f, existing.as_ref(), file_id, master_key)?;
+    let leaf = match namespace {
+        Namespace::SharedWithMe => leaf,
+        _ => crate::shared_container::own_leaf(parent_rel_path, leaf, file_id),
     };
     // Compose the nested path. An empty leaf means the name didn't decrypt;
     // keep it empty so the placeholder seeder skips the row (and retries next
@@ -483,8 +633,9 @@ pub(super) fn apply_metadata_file_row(
     // path and parent are where the file is on disk; the server's are still the old ones.
     // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
     // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
-    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
-    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back.
+    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path. A rename
+    // holds the name alone there: a move made elsewhere is followed, or trashing the old folder would take the item along.
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
@@ -505,8 +656,17 @@ pub(super) fn apply_metadata_file_row(
             || entry.parent_id.as_deref() != f["parent_id"].as_str())
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
+        if cfg!(target_os = "macos") {
+            let leaf = path.trim_matches('/').rsplit('/').next().filter(|leaf| !leaf.is_empty());
+            db.note_change_elsewhere(file_id, leaf, f["parent_id"].as_str())?;
+        }
     }
-    let path = held.as_ref().map_or(path, |entry| entry.path.clone());
+    let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
+    let path = match held.as_ref() {
+        Some(entry) if holds_folder => entry.path.clone(),
+        Some(entry) => crate::state_db::held_name_in(&entry.path, parent_rel_path),
+        None => path,
+    };
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.
     let path = if path.is_empty() {
@@ -519,6 +679,13 @@ pub(super) fn apply_metadata_file_row(
         })
     } else {
         path
+    };
+    // Task 2413: the same for the path as a whole: one an earlier build stored is not kept when it breaks the rule.
+    let path = if path.is_empty() || crate::stored_path::is_a_path(&path) {
+        path
+    } else {
+        name_unreadable = true;
+        String::new()
     };
     let status = existing
         .as_ref()
@@ -542,14 +709,14 @@ pub(super) fn apply_metadata_file_row(
     };
     let is_file = item_kind == ItemKind::File;
     let server_parent_id = match held.as_ref() {
-        Some(entry) => entry.parent_id.clone(),
-        None => f["parent_id"].as_str().map(str::to_string),
+        Some(entry) if holds_folder => entry.parent_id.clone(),
+        _ => f["parent_id"].as_str().map(str::to_string),
     };
 
     // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
     // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
     // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
-    let moved_from_the_top = held.is_none()
+    let moved_from_the_top = !holds_folder
         && server_parent_id.is_some()
         && existing
             .as_ref()
@@ -605,7 +772,7 @@ pub(super) fn apply_metadata_file_row(
         db.record_move_from_the_top(file_id)?;
     }
     apply_system_role_field(db, file_id, f)?;
-    record_name_readability(db, file_id, name_unreadable, &entry.path)?;
+    record_name_readability(db, file_id, name_unreadable, undecryptable, &entry.path)?;
     // Task 1640 (review F1): a move changes no byte, but the candidate is never promoted at the
     // new place: it becomes mixed, its version kept.
     if moved {
@@ -616,10 +783,17 @@ pub(super) fn apply_metadata_file_row(
     // places are recorded for the tick's retry (Windows), which keeps one only when the identity
     // there names a file of unknown content living elsewhere (`unknown_check::verify_orphan`).
     if moved && cfg!(any(target_os = "windows", any(test, feature = "test-support"))) && is_file {
+        // 0.9.4: as places on disk. Its own entry is where its line says (its old place), which the retry finds to be no
+        // orphan; at the new path another file's may still be.
         if let Some(previous) = existing.as_ref() {
-            db.put_unknown_orphan(&previous.path, file_id, true)?;
+            db.put_unknown_orphan(&db.disk_path_of(file_id, &previous.path)?, file_id, true)?;
         }
-        db.put_unknown_orphan(&entry.path, file_id, true)?;
+        // By its folder: the path itself is this item's now, whose line would give the old place again.
+        let new_place = match entry.path.rsplit_once('/') {
+            Some((folder, leaf)) if !folder.is_empty() => format!("{}/{leaf}", db.disk_path_at(folder)?),
+            _ => entry.path.clone(),
+        };
+        db.put_unknown_orphan(&new_place, file_id, true)?;
     }
     Ok(Some(entry))
 }
@@ -690,19 +864,30 @@ fn read_server_name(
 /// the name) clears the mark. An unchanged mark asks nothing, so a name that stays unreadable is no loop.
 /// dc-136c: when the keys change, `StateDb::retry_unreadable_names` asks for that list again, and
 /// `process_metadata_row` applies a marked row from it whatever its times say.
-fn record_name_readability(db: &StateDb, file_id: &str, unreadable: bool, path: &str) -> Result<(), EngineError> {
+/// Task 2413: a name that decrypts but is not one name (`undecryptable` is `false`) is marked the same and asks for no
+/// list: that would say the same name again.
+pub(super) fn record_name_readability(
+    db: &StateDb,
+    file_id: &str,
+    unreadable: bool,
+    undecryptable: bool,
+    path: &str,
+) -> Result<(), EngineError> {
     if unreadable {
         if db.set_name_unreadable(file_id, true)? {
             // Zero-knowledge: the id only, never the blob nor the kept name.
             tracing::warn!(
                 file_id = %file_id,
                 category = "name_unreadable",
-                "the server's name for this item could not be decrypted; its last readable name is kept"
+                "the server's name for this item could not be read; its last readable name is kept"
             );
-            db.request_resnapshot()?;
+            if undecryptable {
+                db.request_resnapshot()?;
+            }
         }
     } else if !path.is_empty() && db.set_name_unreadable(file_id, false)? {
-        tracing::info!(file_id = %file_id, "the name of this item can be read again");
+        // A line per file, and a shared folder whose keys are back can have many.
+        tracing::debug!(file_id = %file_id, "the name of this item can be read again");
     }
     Ok(())
 }
@@ -883,6 +1068,18 @@ fn process_metadata_row_decided(
                 bridge.db().forget_settling(file_id)?;
                 return apply(bridge);
             }
+            // 0.9.4: nor when it went to the Trash with its folder here, while another device had moved it out of that
+            // folder: the server did not trash it. A list that lags is put right by the later `file_trash`. (An op's row
+            // names no parent for the top level.)
+            let parent = f["parent_id"].as_str().filter(|parent| !parent.is_empty());
+            if cfg!(any(target_os = "windows", target_os = "macos", test))
+                && (source == RowSource::Op || f.get("parent_id").is_some())
+                && parent != entry.parent_id.as_deref().filter(|parent| !parent.is_empty())
+                && bridge.db().moved_out_of_the_trash(file_id, parent)?
+            {
+                tracing::info!(file_id = %file_id, "an item in a folder deleted here was moved out of it elsewhere; it is not in the Trash");
+                return apply(bridge);
+            }
             // Still report path/kind so a (rare) trashing folder's independent
             // children continue to enumerate; do NOT touch this row's status.
             Ok(Some((entry.path, entry.item_kind)))
@@ -979,7 +1176,16 @@ fn process_metadata_row_decided(
             if matches!(entry.status, FileStatus::CloudOnly | FileStatus::Downloading) || heal_empty {
                 return apply(bridge);
             }
-            Ok(Some((entry.path, entry.item_kind)))
+            // Audit S12: its content is this device's to send or settle, its name and folder are the server's.
+            let leaf = server_leaf(bridge.db(), f, Some(&entry), file_id, bridge.api().master_key())?.leaf;
+            let leaf = crate::shared_container::own_leaf(parent_rel_path, leaf, file_id);
+            let path = bridge.db().follow_server_place(
+                file_id,
+                Some(leaf.as_str()),
+                f["parent_id"].as_str().filter(|parent| !parent.is_empty()),
+                parent_rel_path,
+            )?;
+            Ok(Some((path.unwrap_or(entry.path), entry.item_kind)))
         }
     }
 }

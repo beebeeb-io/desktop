@@ -16,6 +16,7 @@ Modules 1–34, sorted by path.
 | `account_switch.rs` | w26-account-switch (v5 bug 6): account A signed out and left its local data bound to it (a sign-out keeps it), and account B starts sync on | — |
 | `account_switch_discard_tests.rs` | dc-111, "Discard and switch", at the engine: account A signed out leaving files that may hold changes it never sent, so B's start is refused | — |
 | `account_switch_keep_aside_tests.rs` | dc-RC-b, "Keep them aside", at the engine: account A signed out leaving files in the sync folder that are no synced copies (ordinary files, | — |
+| `account_switch_mac_tests.rs` | The account switch where the synced files are in the system's own storage (a Mac's File Provider domain), at the engine: account A signed ou | — |
 | `account_switch_switcher_tests.rs` | dc-167's red test, at the engine: A signs in, B is added, then A, B, A by the switcher. | — |
 | `account_twofactor_api.rs` | Two-factor authentication of the signed-in account, over core's `account_flows` (`totp_setup`, `totp_confirm`, `totp_disable`, `regenerate_b | — |
 | `account_twofactor_api_tests.rs` | Two-factor and email change at the engine: over a real local socket (the bearer token goes with each request, a refused code is a fixed kind | — |
@@ -33,10 +34,9 @@ Modules 1–34, sorted by path.
 | `bindings.rs` | The engine's calls for the plan40 batch-1 slices, one file per slice, so no two slices share a file and `app.rs` holds ONE line for all of t | — |
 | `conflicts_api.rs` | Two versions of a file, for a host without a UI toolkit (the native Files window's conflict dialog): the files that changed in two places an | — |
 | `conflicts_api_tests.rs` | Two versions at the engine, against the fake account on loopback: which rows are listed and from what (the file on disk, the server's curren | — |
+| `copies_set_apart.rs` | At an account switch where the files are in the sync folder: the previous account's staged copies nothing names (`crate::staged_payload::unf | — |
 | `credential_stores.rs` | Where the handle keeps an account's session token and vault key, and the one older layout it still reads: the flat layout of a 0.8.x PC from | — |
 | `credential_stores_tests.rs` | The flat layout of a 0.8.x PC at the engine handle (`credential_stores`): its session moves into the account's slot at open, a failed move n | — |
 | `downloads_api.rs` | What this account downloads now, for the native Files window's "Downloading" rows (DW-0412): the copies coming down, each with how far it ha | — |
 | `downloads_api_tests.rs` | `Engine::downloads_for` with a real handle, a state database of the test's own and a board of the host. | — |
 | `explorer_api.rs` | Explorer's "Free up space" command and the engine handle (task 2490). | — |
-| `explorer_api_tests.rs` | Explorer's "Free up space" command against a real engine handle (task 2490): the signed-in owner frees as before; signed out keeping the loc | — |
-| `files_facts_api.rs` | What the Files window's sidebar says about the account beside the list, for a host without a UI toolkit: how many files are kept on this PC | — |

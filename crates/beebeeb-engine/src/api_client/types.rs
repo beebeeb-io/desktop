@@ -171,6 +171,10 @@ pub enum UploadRefusalCode {
     ObjectBudgetExceeded,
     /// 403: the account is read-only for an unpaid invoice.
     BillingReadOnly,
+    /// 403: the account is suspended for an unpaid invoice.
+    BillingSuspended,
+    /// 403: the person froze the account in its settings.
+    AccountFrozen,
     /// 409 (the upload gate): the trial ended and the account is read-only.
     AccountLapsed,
     /// 409 (the upload gate): the account has no plan.
@@ -185,6 +189,8 @@ impl UploadRefusalCode {
             "quota_exceeded" => Some(UploadRefusalCode::QuotaExceeded),
             "object_budget_exceeded" => Some(UploadRefusalCode::ObjectBudgetExceeded),
             "billing_read_only" => Some(UploadRefusalCode::BillingReadOnly),
+            "billing_suspended" => Some(UploadRefusalCode::BillingSuspended),
+            "account_frozen" => Some(UploadRefusalCode::AccountFrozen),
             "account_lapsed" => Some(UploadRefusalCode::AccountLapsed),
             "plan_required" => Some(UploadRefusalCode::PlanRequired),
             "trial_cancelled_read_only" => Some(UploadRefusalCode::TrialCancelledReadOnly),
@@ -235,6 +241,9 @@ pub(super) async fn upload_response(resp: reqwest::Response) -> ApiResult<reqwes
     };
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
     let error = body.get("error").and_then(|value| value.as_str());
+    if status_error.status() == Some(reqwest::StatusCode::FORBIDDEN) && error == Some(SHARED_WRITE_UNSUPPORTED) {
+        return Err(DesktopApiError::SharedWriteUnsupported(SharedWriteUnsupported { status_error }));
+    }
     let code = error.and_then(UploadRefusalCode::from_code);
     let file_changed =
         status_error.status() == Some(reqwest::StatusCode::CONFLICT) && error == Some(FILE_CHANGED_DURING_UPLOAD);
@@ -243,6 +252,28 @@ pub(super) async fn upload_response(resp: reqwest::Response) -> ApiResult<reqwes
         file_changed,
         status_error,
     }))
+}
+
+const SHARED_WRITE_UNSUPPORTED: &str = "shared_write_unsupported";
+
+/// The server refused a write into somebody else's item because the call did not say that it is sealed for the item's
+/// owner ([`SealedFor`]): `403 {"error": "shared_write_unsupported"}`. The person's rights have not changed, so it is
+/// not a refusal of permission. Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct SharedWriteUnsupported {
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for SharedWriteUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for SharedWriteUnsupported {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
 }
 
 /// LD-0113 (spec §5.3): a change the server refused because its item is a protected folder (the
@@ -269,16 +300,30 @@ impl std::error::Error for ProtectedFolderRefused {
 }
 
 /// `resp` when it is a 2xx; a 409 whose body names `protected_folder` is a
-/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any other status is
-/// `error_for_status`'s error, as before.
+/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`], one of
+/// [`MoveConflict`]'s codes a [`MoveConflictRefused`]; a 403 that names
+/// `shared_write_unsupported` a [`SharedWriteUnsupported`]; any status whose body names a
+/// refusal the person cures ([`UploadRefusalCode`]) an [`AccountRefused`]; any other is `error_for_status`'s error.
 pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     let Some(status_error) = resp.error_for_status_ref().err() else {
         return Ok(resp);
     };
-    if resp.status() != reqwest::StatusCode::CONFLICT {
+    let conflict = resp.status() == reqwest::StatusCode::CONFLICT;
+    if !conflict && !matches!(resp.status().as_u16(), 402 | 403 | 413 | 507) {
         return Err(status_error.into());
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if let Some(code) = body["error"].as_str().and_then(UploadRefusalCode::from_code) {
+        return Err(AccountRefused { code, status_error }.into());
+    }
+    if status_error.status() == Some(reqwest::StatusCode::FORBIDDEN)
+        && body["error"].as_str() == Some(SHARED_WRITE_UNSUPPORTED)
+    {
+        return Err(SharedWriteUnsupported { status_error }.into());
+    }
+    if !conflict {
+        return Err(status_error.into());
+    }
     if body.get("error").and_then(|value| value.as_str()) == Some(beebeeb_types::backup::PROTECTED_FOLDER_ERROR) {
         let message = body
             .get("message")
@@ -290,7 +335,80 @@ pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::R
     if body.get("error").and_then(|value| value.as_str()) == Some("parent_trashed") {
         return Err(ParentTrashed { status_error }.into());
     }
+    if let Some(conflict) = body
+        .get("error")
+        .and_then(|value| value.as_str())
+        .and_then(MoveConflict::from_code)
+    {
+        return Err(MoveConflictRefused { conflict, status_error }.into());
+    }
     Err(status_error.into())
+}
+
+/// 0.9.4: a new folder, a rename, a move or a trash the server refused because the account cannot take changes now (a
+/// full plan, an unpaid invoice). Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct AccountRefused {
+    pub code: UploadRefusalCode,
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for AccountRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for AccountRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
+}
+
+/// Why the server refused a move with a 409 that says something of the item, not of the folder it goes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveConflict {
+    /// `share_busy`: another sharing change of these folders runs. Asking again helps.
+    ShareBusy,
+    /// `item_moved`: the item moved while the request ran. Asking again helps.
+    ItemMoved,
+    /// `item_trashed`: the item itself is in the Trash.
+    ItemTrashed,
+}
+
+impl MoveConflict {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "share_busy" => Some(Self::ShareBusy),
+            "item_moved" => Some(Self::ItemMoved),
+            "item_trashed" => Some(Self::ItemTrashed),
+            _ => None,
+        }
+    }
+
+    /// Asking again does not change the answer.
+    pub fn is_final(self) -> bool {
+        self == Self::ItemTrashed
+    }
+}
+
+/// A 409 of [`MoveConflict`]. Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct MoveConflictRefused {
+    pub conflict: MoveConflict,
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for MoveConflictRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for MoveConflictRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
 }
 
 /// 0.9.3: a create or a move the server refused because its folder is in the Trash: `409 {"error": "parent_trashed"}`.

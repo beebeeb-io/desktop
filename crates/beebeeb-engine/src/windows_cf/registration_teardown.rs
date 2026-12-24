@@ -14,12 +14,16 @@
 //!   4. [`SyncFolderChoice::Remove`]: the folder is deleted, unless a known folder (Desktop, Documents, …) lives in
 //!      it; then it is kept as in step 1 and the report says so.
 //!
+//! Before that, when the person unticks "Keep downloaded files", the uninstaller asks [`uploads`] whether every file in
+//! the folder is on the server (`beebeeb-drive.exe --uninstall-check`), so it can say what deleting the folder loses.
+//!
 //! Never fetches: no file is opened for its data. A failure on one item is counted and the rest goes on; the
 //! process exit code says whether anything was left (the uninstaller carries on either way).
 
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
@@ -125,6 +129,7 @@ pub(crate) fn roots_to_tear_down(
 }
 
 /// Step 1 for one root: make every placeholder wholly on disk plain, remove every file placeholder that is not.
+/// One that is not wholly on disk but was changed here is left as it is and counted as a failure.
 /// Children first, the root itself last. Counts into `report`.
 pub(crate) fn keep_downloaded(root: &Path, report: &mut TeardownReport) {
     walk(root, report);
@@ -161,6 +166,15 @@ fn walk(path: &Path, report: &mut TeardownReport) {
             }
         },
         EntryAction::RemoveCloudOnly => {
+            use crate::engine_bridge::LocalEntry;
+            // Changed here before all of it was downloaded, or not readable: what is here may be nowhere else. It stays.
+            if !matches!(
+                super::placeholders::placeholder_local_entry(path),
+                LocalEntry::InSync | LocalEntry::NothingLocal
+            ) {
+                report.failures += 1;
+                return;
+            }
             let _writable = super::read_only::Lifted::new(path);
             match std::fs::remove_file(path) {
                 Ok(()) => report.cloud_only_removed += 1,
@@ -265,16 +279,146 @@ fn shell_roots() -> Vec<(String, PathBuf)> {
     found
 }
 
-/// The uninstall: every sync folder of `identity`, torn down per `choice`. The app must not be running.
-pub fn uninstall(identity: &'static EngineIdentity, choice: SyncFolderChoice) -> TeardownReport {
+/// Whether every file in the sync folder is on the server, before the folder is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uploads {
+    AllUploaded,
+    /// At least one file is, or may be, only on this PC.
+    MayNotBeUploaded,
+    /// A folder or the local state could not be read, or the time ran out.
+    NotKnown,
+}
+
+/// How long [`uploads`] looks: the uninstaller's page waits for it. A file costs one open for its attributes.
+const UPLOADS_LIMIT: Duration = Duration::from_secs(15);
+
+/// Whether deleting the sync folders of `identity` would lose a file. `state_dir` holds its `state.db`. Read-only: it
+/// changes nothing and fetches nothing, and the app may be running.
+pub fn uploads(identity: &'static EngineIdentity, state_dir: &Path) -> Uploads {
+    let known = known_folders();
+    let deleted: Vec<PathBuf> = our_roots(identity)
+        .into_iter()
+        // What `uninstall` leaves alone is not lost: another provider's folder, one a known folder lives in.
+        .filter(|root| crate::sync_root_owner::check(identity, root).is_ok())
+        .filter(|root| !remove_would_take_known_folder(root, &known))
+        .collect();
+    if deleted.is_empty() {
+        return Uploads::AllUploaded;
+    }
+    let mut answer = uploads_in_state(&state_dir.join(crate::state_paths::STATE_DB_FILENAME));
+    let deadline = Instant::now() + UPLOADS_LIMIT;
+    for root in deleted {
+        if answer == Uploads::MayNotBeUploaded {
+            break;
+        }
+        match uploads_in_folder(&root, deadline) {
+            Uploads::AllUploaded => {}
+            other => answer = other,
+        }
+    }
+    answer
+}
+
+/// Whether deleting the app data in `state_dir`, with the copies of files saved in the app beside it, would lose a new or
+/// changed file that is still to send. The sync folder does not matter here: it may stay. Read-only, as [`uploads`].
+pub fn uploads_in_app_data(state_dir: &Path) -> Uploads {
+    answer_from_state(&state_dir.join(crate::state_paths::STATE_DB_FILENAME), |db| db.new_or_changed_file_waits())
+}
+
+/// What the local state says: a new or changed file in the folder still to send, or a file whose "not in sync" mark
+/// is still to be made, so the mark on disk cannot be trusted ([`uploads_in_folder`]). No database: nothing waits.
+fn uploads_in_state(path: &Path) -> Uploads {
+    answer_from_state(path, |db| {
+        if !db.mark_pending_ids()?.is_empty() || !db.list_pending_unknown_orphans(1)?.is_empty() {
+            return Ok(true);
+        }
+        db.new_or_changed_file_waits()
+    })
+}
+
+/// `waits` asked of the database at `path`, opened read-only. No database: nothing waits.
+fn answer_from_state(path: &Path, waits: impl Fn(&crate::state_db::StateDb) -> rusqlite::Result<bool>) -> Uploads {
+    use crate::state_db::{ReadOnlyOpenError, StateDb};
+    let db = match StateDb::open_read_only(path) {
+        Ok(db) => db,
+        Err(ReadOnlyOpenError::NotFound) => return Uploads::AllUploaded,
+        Err(_) => return Uploads::NotKnown,
+    };
+    match waits(&db) {
+        Ok(true) => Uploads::MayNotBeUploaded,
+        Ok(false) => Uploads::AllUploaded,
+        Err(_) => Uploads::NotKnown,
+    }
+}
+
+/// What the folder says: a file with bytes here that Windows does not hold as in sync (made or changed here and not
+/// sent), also when only a part of it is here. Links are not followed, an untouched cloud-only file is on the server. Windows' and Office's own small files do not count;
+/// other names the app never uploads (`.part`, `.tmp`, `name~`) do: such a file is only here.
+/// Stops at the first one, and at `deadline`.
+fn uploads_in_folder(root: &Path, deadline: Instant) -> Uploads {
+    use crate::engine_bridge::LocalEntry;
+    let mut answer = Uploads::AllUploaded;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                answer = Uploads::NotKnown;
+                continue;
+            }
+        };
+        for entry in entries {
+            if Instant::now() >= deadline {
+                return Uploads::NotKnown;
+            }
+            // The attributes come with the listing: nothing is opened for them.
+            let Ok((entry, metadata)) = entry.and_then(|entry| entry.metadata().map(|metadata| (entry, metadata)))
+            else {
+                answer = Uploads::NotKnown;
+                continue;
+            };
+            match entry_action(metadata.is_dir(), metadata.file_type().is_symlink(), metadata.file_attributes()) {
+                EntryAction::Leave => {}
+                // Changed here before all of it was downloaded: Windows still calls it cloud-only.
+                EntryAction::RemoveCloudOnly => match super::placeholders::placeholder_local_entry(&entry.path()) {
+                    LocalEntry::InSync | LocalEntry::NothingLocal => {}
+                    LocalEntry::WhollyLocal | LocalEntry::PartlyLocal => return Uploads::MayNotBeUploaded,
+                    LocalEntry::Unreadable => answer = Uploads::NotKnown,
+                },
+                EntryAction::Revert if metadata.is_dir() => folders.push(entry.path()),
+                EntryAction::Revert => {
+                    let system = crate::engine_bridge::is_system_file_name(&entry.file_name().to_string_lossy());
+                    if !system && super::placeholders::placeholder_in_sync(&entry.path()) != Some(true) {
+                        return Uploads::MayNotBeUploaded;
+                    }
+                }
+            }
+        }
+    }
+    answer
+}
+
+/// Every sync folder of `identity`: the registered ones and the settings' own.
+fn our_roots(identity: &'static EngineIdentity) -> Vec<PathBuf> {
     let config_root = crate::config::DesktopConfig::load_for(identity)
         .ok()
         .and_then(|config| config.sync_root);
-    let roots = roots_to_tear_down(identity.cloud_files_provider_name(), &shell_roots(), config_root.as_deref());
-    let known: Vec<PathBuf> = crate::known_folder::KNOWN_FOLDERS
+    roots_to_tear_down(identity.cloud_files_provider_name(), &shell_roots(), config_root.as_deref())
+}
+
+/// Where Windows has the known folders (Desktop, Documents, …) now.
+fn known_folders() -> Vec<PathBuf> {
+    crate::known_folder::KNOWN_FOLDERS
         .iter()
         .filter_map(|folder| crate::known_folder::resolve_known_folder_current(folder.key))
-        .collect();
+        .collect()
+}
+
+/// The uninstall: every sync folder of `identity`, torn down per `choice`. The app must not be running.
+pub fn uninstall(identity: &'static EngineIdentity, choice: SyncFolderChoice) -> TeardownReport {
+    let roots = our_roots(identity);
+    let known = known_folders();
     let mut report = TeardownReport::default();
     for root in roots {
         tear_down_root(
@@ -499,5 +643,86 @@ mod tests {
         );
         assert_eq!(report.failures, 1, "{report:?}");
         assert!(root.join("a.txt").exists());
+    }
+
+    use crate::state_db::OperationKind;
+
+    fn operation(id: &str, kind: OperationKind) -> crate::state_db::PendingOperation {
+        crate::state_db::PendingOperation {
+            op_id: id.into(),
+            kind,
+            file_id: Some(format!("file-{id}")),
+            parent_id: None,
+            target_path: Some("Docs/a.txt".into()),
+            metadata_json: None,
+            payload_path: None,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 5,
+            next_retry_at: 0,
+            last_error: None,
+            backup_source_key: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    /// Unticking "Keep downloaded files" deletes the folder: a file made here and never sent is lost with it. Mutant:
+    /// answer `AllUploaded` always.
+    #[test]
+    fn registration_teardown_uploads_sees_a_file_made_here_and_an_edit() {
+        let qa = QaRoot::new();
+        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::MayNotBeUploaded, "made here, never sent");
+        std::fs::remove_file(qa.root.join("made-here.txt")).unwrap();
+        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::AllUploaded, "one downloaded, one cloud-only");
+        std::fs::write(qa.root.join("~$draft.docx"), b"a lock file").unwrap();
+        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::AllUploaded, "Office's own lock file");
+        // Windows clears the in-sync mark on a write; the platform does it here too, no provider is needed.
+        let downloaded = qa.root.join("folder").join("downloaded.txt");
+        std::fs::write(&downloaded, b"changed bytes").unwrap();
+        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::MayNotBeUploaded, "changed here, not sent");
+        assert!(is_cloud_placeholder(&qa.root.join("cloud.bin")), "nothing was fetched or changed");
+    }
+
+    #[test]
+    fn registration_teardown_uploads_says_not_known_when_the_time_is_up() {
+        let qa = QaRoot::new();
+        assert_eq!(uploads_in_folder(&qa.root, Instant::now()), Uploads::NotKnown);
+        assert_eq!(uploads_in_folder(&qa.root.join("not there"), soon()), Uploads::AllUploaded);
+    }
+
+    #[test]
+    fn registration_teardown_uploads_reads_the_local_state() {
+        use crate::state_db::StateDb;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::state_paths::STATE_DB_FILENAME);
+        assert_eq!(uploads_in_state(&path), Uploads::AllUploaded, "no local state");
+        std::fs::write(&path, b"not a database, and long enough to be read as one").unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::NotKnown);
+        std::fs::remove_file(&path).unwrap();
+
+        let db = StateDb::open(&path).unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::AllUploaded);
+        db.enqueue_operation(&operation("a", OperationKind::RenameFile)).unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::AllUploaded, "a rename loses no bytes");
+        db.enqueue_operation(&operation("b", OperationKind::UploadVersion)).unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::MayNotBeUploaded, "an edit waits");
+    }
+
+    #[test]
+    fn registration_teardown_uploads_does_not_trust_a_mark_still_to_be_made() {
+        use crate::state_db::StateDb;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::state_paths::STATE_DB_FILENAME);
+        let db = StateDb::open(&path).unwrap();
+        db.put_unknown_orphan("Docs/a.txt", "f-1", false).unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::AllUploaded);
+        db.put_unknown_orphan("Docs/a.txt", "f-1", true).unwrap();
+        assert_eq!(uploads_in_state(&path), Uploads::MayNotBeUploaded);
     }
 }

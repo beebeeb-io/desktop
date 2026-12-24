@@ -314,7 +314,21 @@ pub(crate) fn remove_keeping_unsynced_gated() -> Result<DomainRemoval, RemovalFa
     let mut kept_state = KEPT_NONE_REPORTED;
     let mut error = BeebeebFpErrorC::zeroed();
     let code = unsafe { bridge::beebeeb_fp_remove(buffer.as_mut_ptr(), buffer.len(), &mut kept_state, &mut error) };
-    decode_removal(code, kept_state, &buffer, error)
+    let removal = decode_removal(code, kept_state, &buffer, error);
+    if removal.is_ok() {
+        forget_the_extensions_state();
+    }
+    removal
+}
+
+/// The File Provider extension's own memory of the location that is gone (`WorkingSetStore.swift`: how far it read the
+/// change log, and which folders were open). It is of that location alone: kept, the next one, perhaps another
+/// account's with a change log of its own, could miss changes. Best effort.
+fn forget_the_extensions_state() {
+    let cache = beebeeb_engine::ipc_socket::macos_hydrate_cache_dir(crate::shell::identity::engine_identity());
+    if let Some(container) = cache.parent() {
+        let _ = std::fs::remove_file(container.join("fileprovider-state.json"));
+    }
 }
 
 /// The sweep's removal of one stale domain by identifier: the same bridge function, the same decode.

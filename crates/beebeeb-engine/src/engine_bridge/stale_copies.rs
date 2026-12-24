@@ -113,7 +113,7 @@ impl EngineBridge {
                 pass.later += 1;
                 continue;
             }
-            let Ok(place) = local_file_path_under_sync_root(sync_root, &copy.path) else {
+            let Some(place) = entry_place(&self.db, sync_root, &copy.file_id, &copy.path) else {
                 pass.later += 1;
                 continue;
             };
@@ -192,12 +192,20 @@ impl EngineBridge {
                 pass.later += 1;
                 continue;
             }
-            let Ok(place) = local_file_path_under_sync_root(sync_root, &stale.path) else {
+            let Some(place) = entry_place(&self.db, sync_root, &stale.file_id, &stale.path) else {
                 pass.later += 1;
                 continue;
             };
             match crate::windows_cf::stale_ranges::wipe(&self.db, &stale, &place) {
-                Wiped::Emptied => pass.emptied.push(stale.file_id),
+                Wiped::Emptied { kept } => {
+                    if kept {
+                        pass.refetch.push(KeptPlace {
+                            file_id: stale.file_id.clone(),
+                            place,
+                        });
+                    }
+                    pass.emptied.push(stale.file_id);
+                }
                 // A placeholder that holds nothing needs no wipe (populate gives it the current identity).
                 Wiped::Later("empty") => {}
                 Wiped::Later(_) => pass.later += 1,

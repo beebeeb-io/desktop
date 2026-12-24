@@ -428,8 +428,13 @@ pub(super) struct NotificationsPart<C: CredentialStores> {
     /// The read on its way was asked for by the person (a pane opened, "Try again"): when it fails and what is
     /// held stays, the toast says so all the same. A write's failure takes it back: that toast stands alone.
     loud: bool,
+    /// The read on its way was asked for because Beebeeb was reached (`ask_again`): when it fails, the pane's own state
+    /// says so and no toast does.
+    quiet: bool,
     /// A read failed while a write was on its way and was not judged: read again when no write is out.
     recheck: bool,
+    /// The last judged read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// The session the writes on their way were sent under (`marking`, `switching` count answers still to come,
     /// whichever session asked): only a write of the read's own session defers that read's verdict.
     writes_of: Option<SessionGeneration>,
@@ -489,6 +494,8 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
             asked: None,
             checking: None,
             loud: false,
+            quiet: false,
+            unreached: false,
             recheck: false,
             writes_of: None,
             ended_told: None,
@@ -630,6 +637,8 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
         }
         // The read that starts now is the one anything that asked meanwhile waits for.
         self.again = false;
+        self.unreached = false;
+        self.quiet = false;
         self.reads += 1;
         self.asked_for = Some(self.engine.session_turn());
         let (number, changes, writes) = (self.reads, self.changes, self.write_answers);
@@ -875,7 +884,8 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
                             // of date"; only a read the person asked for says it failed too.
                             self.stale = unconfirmed;
                             self.checking = None;
-                            if !unconfirmed || self.loud {
+                            self.unreached = kind.asks_again();
+                            if self.loud || !(unconfirmed || self.quiet) {
                                 *toast = Some(NOT_LOADED);
                             }
                             self.loud = false;
@@ -1021,6 +1031,16 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
         if !fresh {
             self.read_loud();
         }
+    }
+
+    /// Beebeeb was reached: the panes that show are read again when their last read found no way to it.
+    pub(super) fn ask_again(&mut self) -> bool {
+        let due = self.unreached && self.showing && self.reading.is_none();
+        if due {
+            self.read();
+            self.quiet = true;
+        }
+        due
     }
 
     /// The window's poll: drop what belongs to a session that ended, take in what the workers answered.

@@ -29,6 +29,9 @@ pub enum NotifyEvent {
         file_id: Option<String>,
         by_this_process: bool,
     },
+    /// 0.9.4: the change journal says that a folder of the account is gone ([`local_folders`]). Not from a callback;
+    /// judged once more here, then handled as a `Delete`.
+    FolderGone(GoneFolder),
 }
 
 /// Owned handle to the running upload driver. Dropping it signals BOTH the
@@ -87,6 +90,41 @@ pub fn spawn(bridge: Arc<EngineBridge>, sync_root: PathBuf) -> Option<WatcherHan
     })
 }
 
+/// How long a deleted entry may still be seen at its place.
+#[cfg(target_os = "windows")]
+const LEAVES_WITHIN: Duration = Duration::from_millis(500);
+
+/// Windows tells of a downloaded file's move into the Recycle Bin a few milliseconds before the file has left its place.
+/// Looked at then, the item still has its entry, and its delete would count as none. So this waits until the entry is
+/// gone, or something else is there; no longer than [`LEAVES_WITHIN`], for an item that did get its entry back. Later
+/// events wait too: they keep their order.
+#[cfg(target_os = "windows")]
+pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
+    use crate::unknown_check::{EntryIdentity, entry_identity_at};
+    let (path, id) = match event {
+        NotifyEvent::Delete { path, file_id: Some(id), by_this_process: false } => (path, id),
+        NotifyEvent::Rename { source, target, file_id: Some(id), by_this_process: false }
+            if super::change_feed::in_recycle_bin(target) =>
+        {
+            (source, id)
+        }
+        _ => return,
+    };
+    let item = item_id_of(bridge.db(), id).ok();
+    let since = Instant::now();
+    while since.elapsed() < LEAVES_WITHIN {
+        let still_there = match entry_identity_at(path) {
+            EntryIdentity::Names(there) => item.is_some() && item_id_of(bridge.db(), &there).ok() == item,
+            EntryIdentity::Unreadable => true,
+            EntryIdentity::NotPlaceholder | EntryIdentity::Nameless => false,
+        };
+        if !still_there {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Drain NOTIFY events: debounce close-completions per path and dispatch
 /// deletes/renames immediately. Once a close-completion path has settled, run
 /// the shared classifier and (if it survives) enqueue an encrypted upload.
@@ -103,6 +141,8 @@ pub(super) async fn debounce_loop(
     // once its last event is older than DEBOUNCE (it has stopped changing).
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(DEBOUNCE_TICK);
+    // 0.9.4: trashes the last run left waiting for more deletes: none come any more.
+    trash_hold::release(&bridge, &sync_root, true, true);
 
     loop {
         tokio::select! {
@@ -112,7 +152,20 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                #[cfg(target_os = "windows")]
+                if let Some(event) = &maybe_event {
+                    until_it_left(&bridge, event).await;
+                }
+                let maybe_event = match maybe_event {
+                    Some(event) => match local_folders::as_delete(&bridge, &sync_root, event) {
+                        Some(event) => Some(event),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 match maybe_event {
+                    // `as_delete` gives none.
+                    Some(NotifyEvent::FolderGone(_)) => {}
                     Some(NotifyEvent::CloseCompletion(path)) => {
                         // Debounce: record/refresh the settle timer for this path.
                         pending.insert(path, Instant::now());
@@ -131,6 +184,7 @@ pub(super) async fn debounce_loop(
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
+                            bridge.trash_hold.delete_arrived();
                             handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
                         }
                     }
@@ -150,6 +204,12 @@ pub(super) async fn debounce_loop(
                 // task 0806: sweep stale engine-delete suppressions so a registered
                 // delete whose NOTIFY never arrived can't shadow a later user delete.
                 prune_stale_engine_suppressions();
+                if bridge.trash_hold.ended() {
+                    trash_hold::release(&bridge, &sync_root, false, false);
+                }
+                if bridge.trash_hold.ended_in_shares() {
+                    trash_hold::release(&bridge, &sync_root, true, false);
+                }
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
                     .iter()

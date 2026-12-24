@@ -32,6 +32,7 @@ use crate::keychain::SecretBytes;
 use crate::session::Session;
 use crate::signin::gate::NextAfterSignIn;
 use crate::signin::key_owner;
+use crate::signin::password::is_gateway_down;
 
 /// The proof string and, when the ceremony gave one, the key.
 type ProvedKey = (Zeroizing<String>, Option<Zeroizing<[u8; 32]>>);
@@ -120,7 +121,7 @@ pub(crate) fn problem_of(error: &PasskeyError) -> PasskeyProblem {
             _ => PasskeyProblem::Refused,
         },
         PasskeyError::Server { status: 429, .. } => PasskeyProblem::RateLimited,
-        PasskeyError::Server { status: 503, .. } => PasskeyProblem::Offline,
+        PasskeyError::Server { status, .. } if is_gateway_down(*status) => PasskeyProblem::Offline,
         _ => PasskeyProblem::Refused,
     }
 }

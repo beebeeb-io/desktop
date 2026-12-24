@@ -11,11 +11,12 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
     } else {
         item.size.map(format_size).unwrap_or_default()
     };
-    let kept = item.pc_status.as_deref() == Some("available_offline");
+    let kept = item.is_kept();
     let place = match item.pc_status.as_deref() {
         Some("online_only") => "Online only now",
         Some("on_this_pc") => "Downloaded",
         Some("available_offline") => concat!("Kept on ", beebeeb_engine::device_word!()),
+        Some("keeping") => concat!("Not on ", beebeeb_engine::device_word!(), " yet"),
         _ => "",
     };
     let offline_note = match (place.is_empty(), size.is_empty()) {

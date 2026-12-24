@@ -313,6 +313,8 @@ pub fn on_engine<C: beebeeb_engine::app::CredentialStores>(
 
 /// The flyout's content (`registry::FLYOUT`).
 pub fn view(s: &FlyoutState, cx: &mut Cx<FlyoutState>) -> El {
+    // Enter on a focused button presses it, as Space does ([`on_key`] leaves it that key).
+    cx.web_focus();
     let name = crate::shell::identity::AppIdentity::CURRENT.product_name();
     view::flyout(&s.tray, name, FLYOUT, crate::theme::dark(cx))
 }
@@ -444,6 +446,8 @@ pub fn on_key<S: 'static>(host: Host<S>) -> impl Fn(&mut S, &KeyEvent, &mut Tx) 
             Key::Up => ui.move_selection(-1),
             Key::Home => ui.select_edge(false),
             Key::End => ui.select_edge(true),
+            // The list's own Enter: with a button focused it is that button's, never the selected row's.
+            Key::Enter if tx.focused().is_some_and(|key| key != view::LIST_KEY) => return false,
             Key::Enter => {
                 let Some(row) = ui.selected else { return false };
                 ui.open_row(row);
@@ -454,6 +458,10 @@ pub fn on_key<S: 'static>(host: Host<S>) -> impl Fn(&mut S, &KeyEvent, &mut Tx) 
         };
         match moved {
             Some(row) => {
+                // The arrows are the list's: from a button they take the keyboard to it, so Enter is the row's.
+                if tx.focused().is_some_and(|key| key != view::LIST_KEY) {
+                    tx.focus(view::LIST_KEY, tx.focus_visible());
+                }
                 tx.scroll_into_view(view::row_key(row));
                 true
             }

@@ -43,6 +43,14 @@
 //! refuses while the database holds any of it. The kept folder's record is written with steps Windows accepts
 //! ([`KeptRecordFs`]). If the removal still refuses, the previous account's synced rows and owner record stay.
 //!
+//! 0.9.4: a queued change's bytes can be in its staged copy alone: its file is not in the folder any more, or an
+//! online-only one is there again. Such a change is asked about like a file in the folder ([`Left::only_copies`]), so a
+//! start nobody answered for never forgets it. Both answers also copy every staged copy that differs from what was in the
+//! folder ([`keep_staged_too`]); one that cannot be read refuses the answer and stays. Then the answer itself forgets the
+//! work ([`Engine::forget_the_answered_work`]): the start after it would take the staged copies for new questions.
+//! A staged copy no queued change names any more is asked about the same way, by the name of the file it was copied from.
+//! One without such a name, sealed, or that cannot be read keeps the other account out: it stays where it is.
+//!
 //! dc-167, the account switcher (the owner 2026-11-21: a switch keeps the key, a sign-out forgets): every account signed
 //! in on this PC keeps its session (token, owner, email, lock entries) in a parked slot of its own
 //! ([`parked_slot_name`]) while another account is the current one, and its vault key in its R4 slot. A switch parks
@@ -53,13 +61,27 @@
 //! only; the current account and every other one are left alone. The ids of parked accounts are listed in
 //! [`PARKED_INDEX`] beside state.db (ids only: the emails stay in the credential store).
 
+//!
+//! macOS: the synced files are in a File Provider domain, not in the sync folder, so nothing is looked for in that
+//! folder ([`SyncRootPort::items_are_in_system_storage`]). First A's Finder location goes, whole; macOS keeps what it
+//! never handed over in a folder of its own, and the shell tells where. Then only the queue can hold unsent work. None:
+//! the switch goes on. Some: the start is refused as `LeftoverFilesOfAnotherAccount`, and "Keep them aside" copies it
+//! into the app's kept folder ([`Engine::keep_unsent_and_switch`]). A crash before the one transaction that clears A's
+//! rows leaves them as they were, and the next start asks again; after it B's start finds no data. What was kept is saved
+//! in desktop.toml before that transaction, so it is told also after a restart. When A stays signed in on this Mac, that
+//! transaction saves its "Available offline" marks for its return (`state_db::kept_marks`).
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::lost_folder_keep::{KeptFromLostFolder, LostFolderWord, has_unsent_changes};
 use super::{CredentialStores, Engine, LocalState};
 use crate::account::SessionTransition;
 use crate::account_binding::{DiscardAsk, DiscardDone, DiscardRefused, Identity, canonical_email, same_account};
 use crate::config::DesktopConfig;
+use crate::identity::EngineIdentity;
 use crate::keychain::{AuthSecretStore, AuthVault, LockFlag};
+use crate::sign_out::kept_names::{ASIDE_FOLDER_START, KeptRole, kept_relative_path};
 use crate::signin::gate::GateState;
 use crate::state_db::StateDb;
 use crate::sync_root_port::{OsSyncRoots, SyncRootPort};
@@ -72,6 +94,8 @@ const ITEMS_STAY: &str = "the folder's items stay";
 const ITS_CHANGES_STAY: &str = "its changes stay in the folder";
 /// RC2-5: the previous account's waiting work is new folders, and nothing of it holds a file.
 const ITS_FOLDERS_STAY: &str = "its new folders stay";
+/// macOS: the previous account's queue holds changes that were never sent.
+const ITS_QUEUE_STAYS: &str = "its unsent changes stay";
 
 impl<C: CredentialStores> Engine<C> {
     /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
@@ -197,6 +221,10 @@ impl<C: CredentialStores> Engine<C> {
             _ => false,
         };
         if !other_account {
+            if port.items_are_in_system_storage() {
+                // An answer that failed for the other account says nothing about this one.
+                self.set_changes_not_kept(None);
+            }
             return None;
         }
         let previous = owner.as_ref()?;
@@ -206,8 +234,9 @@ impl<C: CredentialStores> Engine<C> {
         // anything stays) and the removal is asked once more.
         if (removed == Err(ITEMS_STAY) || removed == Err(ITS_FOLDERS_STAY))
             && discard_offered_on_this_os()
-            && let Ok(left) = in_the_way(&data.db, sync_root, port)
+            && let Ok(left) = in_the_way(self.identity, &data.db, sync_root, port)
             && left.files.is_empty()
+            && left.only_copies.is_empty()
             && !left.folders.is_empty()
         {
             tracing::info!(folders = left.folders.len(), "account switch: empty folders the previous account left go");
@@ -217,14 +246,13 @@ impl<C: CredentialStores> Engine<C> {
         match removed {
             Ok(()) => {
                 tracing::info!("account switch: the previous account's local data was removed");
-                self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
-                self.wipe_preview_store_at_session_end();
                 None
             }
             Err(why) => {
                 tracing::warn!(why, "account switch: the previous account's local data stays");
                 match why {
                     GUARDED_FILE => Some(super::SyncStartRefused::UnsentFileOfAnotherAccount),
+                    ITS_QUEUE_STAYS => Some(super::SyncStartRefused::LeftoverFilesOfAnotherAccount),
                     // Only where the person's answer can finish the switch, and only when something of theirs is
                     // there to answer for: any other refusal of the removal stays the plain one.
                     ITEMS_STAY
@@ -236,7 +264,7 @@ impl<C: CredentialStores> Engine<C> {
                     // RC2-5: its changes are items in the folder; what is there is the person's to keep or discard.
                     ITS_CHANGES_STAY | ITS_FOLDERS_STAY
                         if discard_offered_on_this_os()
-                            && in_the_way(&data.db, sync_root, port).is_ok_and(|left| !left.is_empty()) =>
+                            && in_the_way(self.identity, &data.db, sync_root, port).is_ok_and(|left| !left.is_empty()) =>
                     {
                         Some(super::SyncStartRefused::LeftoverFilesOfAnotherAccount)
                     }
@@ -254,18 +282,26 @@ impl<C: CredentialStores> Engine<C> {
         port: &dyn SyncRootPort,
     ) -> Result<(), &'static str> {
         let db = &data.db;
+        if port.items_are_in_system_storage() {
+            // The location first: while it is there, Finder can still hand over a change.
+            port.remove_synced_items(db, sync_root, &[]).map_err(|_| ITEMS_STAY)?;
+            if has_unsent_changes(db)? {
+                return Err(ITS_QUEUE_STAYS);
+            }
+            return self.forget_its_data_then_its_copies(db, previous, sync_root);
+        }
         let mut unasked = Vec::new();
         let mut answered = false;
         if let Some(kind) = db.work_waiting_for_a_person().map_err(|_| "unreadable")? {
-            // RC2-5: work whose every byte is an item in the folder is settled once a person's answer took those
-            // items out (keep aside, discard) or they hold nothing: what is still there with bytes refuses.
+            // RC2-5: work whose every byte is an item in the folder is settled when those items hold nothing: what is
+            // still there with bytes refuses, and so does a change whose bytes are in its staged copy alone.
             let settled = discard_offered_on_this_os()
-                .then(|| its_changes(db, sync_root, port))
+                .then(|| its_changes(self.identity, db, sync_root, port))
                 .transpose()
                 .map_err(|_| "unreadable")?
                 .flatten();
             let Some(changes) = settled else { return Err(kind) };
-            if !changes.files.is_empty() {
+            if !changes.files.is_empty() || !only_in_staged(&changes.staged, &changes.files).is_empty() {
                 return Err(ITS_CHANGES_STAY);
             }
             if !changes.folders.is_empty() {
@@ -299,13 +335,7 @@ impl<C: CredentialStores> Engine<C> {
         // file that is not at rest; left there, every answered switch ended in the plain refusal. From here on the
         // previous account's rows describe only what is still in the folder.
         if answered {
-            let payloads = db
-                .forget_work_in_the_folder()
-                .map_err(|_| "unreadable")?
-                .ok_or("its work changed")?;
-            tracing::info!("account switch: the previous account's answered changes were forgotten");
-            // Their staged copies hold nothing the answer did not keep. One that is not ours to delete stays.
-            let _ = self.remove_its_copies(&payloads, sync_root);
+            self.forget_the_answered_work(db, sync_root)?;
         }
         if db.has_account_data().map_err(|_| "unreadable")? {
             port.remove_synced_items(db, sync_root, &unasked).map_err(|_| ITEMS_STAY)?;
@@ -314,20 +344,53 @@ impl<C: CredentialStores> Engine<C> {
         // be removed leaves A's rows and owner record as they were, so the switch is refused and can be tried again.
         let files = db.local_state_file_paths().map_err(|_| "unreadable")?;
         self.remove_its_copies(&files, sync_root)?;
-        let purge = db.purge_all_local_state().map_err(|_| "the rows stay")?;
-        let mut copies = purge.payload_paths;
-        copies.extend(purge.cache_paths);
-        self.remove_its_copies(&copies, sync_root)?;
-        // The owner record goes in this transaction: until it commits, B is still refused, and A's settings, share
-        // pins and key are all still here (dc-014), so A signs back in to exactly what it left.
-        if db.clear_account_data(false).is_err() {
-            // The purge forgot the owner record; A's rows are still here, so it is put back:
-            // A signs in again to its own data, and B stays refused as before.
-            if db.set_owner(previous).is_err() {
-                tracing::warn!("account switch: the previous account's owner record could not be put back");
-            }
-            return Err("the rows stay");
+        db.clear_account_data(false).map_err(|_| "the rows stay")?;
+        self.forget_the_rest_of(db, previous);
+        Ok(())
+    }
+
+    /// The previous account's waiting work goes, once nothing of it is only on this PC: an answer kept it, or there was
+    /// nothing to keep. A no-op when none waits.
+    fn forget_the_answered_work(&self, db: &StateDb, sync_root: &Path) -> Result<(), &'static str> {
+        if db.work_waiting_for_a_person().map_err(|_| "unreadable")?.is_none() {
+            return Ok(());
         }
+        let payloads = db
+            .forget_work_in_the_folder()
+            .map_err(|_| "unreadable")?
+            .ok_or("its work changed")?;
+        tracing::info!("account switch: the previous account's answered changes were forgotten");
+        // Their staged copies hold nothing the answer did not keep. One that is not ours to delete stays.
+        let _ = self.remove_its_copies(&payloads, sync_root);
+        Ok(())
+    }
+
+    /// macOS: the rows first. Until they are gone the staged copies are the previous account's to send; a copy that is
+    /// left after them is no row's, and the engine's next start removes it.
+    fn forget_its_data_then_its_copies(
+        &self,
+        db: &StateDb,
+        previous: &Identity,
+        sync_root: &Path,
+    ) -> Result<(), &'static str> {
+        let files = db.local_state_file_paths().map_err(|_| "unreadable")?;
+        let user_id = previous.user_id.as_deref().unwrap_or_default();
+        let stays_signed_in = self.parked_ids().iter().any(|id| id == user_id);
+        db.clear_account_data_of(user_id, stays_signed_in).map_err(|_| "the rows stay")?;
+        self.forget_the_rest_of(db, previous);
+        if let Err(why) = self.remove_its_copies(&files, sync_root) {
+            tracing::warn!(why, "account switch: a copy of the previous account's is left for the next start");
+        }
+        Ok(())
+    }
+
+    /// The last part of the switch, after the one transaction that cleared every row and the owner record: what is kept of
+    /// the previous account elsewhere on this PC. Until that transaction commits, B is still refused, and A's settings,
+    /// share pins and key are all still here (dc-014), so A signs back in to what it left. The app ending at any moment
+    /// leaves A's data with its owner, or none of it.
+    fn forget_the_rest_of(&self, db: &StateDb, previous: &Identity) {
+        self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
+        self.wipe_preview_store_at_session_end();
         // Forgotten last, only once A's data is gone. A failure here no longer keeps B out (the owner record is B's
         // to take now): what is left is A's alone, keyed by A's id, and B never reads it.
         if let Err(why) = self.forget_its_settings(previous) {
@@ -339,7 +402,6 @@ impl<C: CredentialStores> Engine<C> {
             }
             self.forget_its_key(user_id);
         }
-        Ok(())
     }
 
     /// The staged and cached copies the forgotten rows named, outside the sync folder. RC2-5: a queued change's
@@ -350,6 +412,10 @@ impl<C: CredentialStores> Engine<C> {
         for path in paths {
             let path = Path::new(path);
             if path.starts_with(sync_root) {
+                continue;
+            }
+            // Gone already, also when the system cleaned up its whole folder: there is nothing to ask about it.
+            if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                 continue;
             }
             if !crate::is_disposable_cache_path(self.identity, path) {
@@ -454,7 +520,7 @@ impl<C: CredentialStores> Engine<C> {
 
     fn discard_ask_on(&self, sync_root: &Path, port: &dyn SyncRootPort) -> Result<DiscardAsk, DiscardRefused> {
         let (db, _previous) = self.previous_accounts_data()?;
-        let paths = in_the_way(&db, sync_root, port)?.files;
+        let paths = in_the_way(self.identity, &db, sync_root, port)?.asked_about();
         if paths.is_empty() {
             return Err(DiscardRefused::NothingToDiscard);
         }
@@ -474,24 +540,30 @@ impl<C: CredentialStores> Engine<C> {
                 return Err(DiscardRefused::SyncRunning);
             }
             let (db, previous) = self.previous_accounts_data()?;
-            let left = in_the_way(&db, &sync_root, port)?;
-            if left.files != ask.paths {
+            let left = in_the_way(self.identity, &db, &sync_root, port)?;
+            if left.asked_about() != ask.paths {
                 return Err(DiscardRefused::Changed);
             }
             self.keep_its_key_in_its_slot(&previous)?;
             let root = self.kept_root().ok_or(DiscardRefused::KeepFailed)?;
-            let sources: Vec<PathBuf> = ask.paths.iter().map(|path| item_at(&sync_root, path)).collect();
-            let (kept_in, copies) = keep_copies(&root, &ask.paths, &sources).map_err(|why| {
+            let sources: Vec<PathBuf> = left.files.iter().map(|path| item_at(&sync_root, path)).collect();
+            let (kept_in, copies) = keep_copies(&root, &left.files, &sources).map_err(|why| {
                 tracing::warn!(why, "discard and switch: nothing was removed");
                 DiscardRefused::KeepFailed
             })?;
-            self.record_kept_folder(&kept_in)?;
+            let staged_too = keep_staged_too(&kept_in, &left, &copies).map_err(|why| {
+                tracing::warn!(why, "discard and switch: nothing was removed");
+                let _ = std::fs::remove_dir_all(&kept_in);
+                DiscardRefused::KeepFailed
+            })?;
+            self.record_kept(Some(&kept_in), None)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
-            if !every_copy_holds_the_same(&sources, &copies) {
+            let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 return Err(DiscardRefused::Changed);
-            }
-            take_out(&sync_root, &sources, &left.folders)?;
-            Ok((kept_in, copies.len()))
+            };
+            take_out(&sync_root, &originals, &left.folders)?;
+            self.forget_what_was_kept(&db, &sync_root)?;
+            Ok((kept_in, copies.len() + staged_too))
         });
         // RC3-1: the host's own line hides the reason; this one names it (a fixed word, never a name).
         let (kept_in, kept) = kept.inspect_err(|why| {
@@ -505,11 +577,13 @@ impl<C: CredentialStores> Engine<C> {
 
     /// dc-RC-b, "Keep them aside": see the module. Every file of the previous account that keeps the switch out moves
     /// into a new folder beside the sync folder, then the start runs. `Err`: nothing left the sync folder, except
-    /// after `KeepFailed` from a removal the OS refused midway (every file is then in the new folder, some in both).
+    /// after `KeepFailed` from a removal that stopped midway, refused by the OS or at a file saved in that moment (every
+    /// file is then in the new folder, some in both).
     pub fn keep_aside_and_switch(&self, sync_root: PathBuf) -> Result<DiscardDone, DiscardRefused> {
-        if !discard_offered_on_this_os() {
+        if !discard_offered_on_this_os() && !cfg!(target_os = "macos") {
             return Err(DiscardRefused::Unsupported);
         }
+        crate::file_provider_port::install_from(&*self.host);
         self.keep_aside_on(sync_root, &OsSyncRoots::new(self.identity))
     }
 
@@ -523,7 +597,43 @@ impl<C: CredentialStores> Engine<C> {
         self.keep_aside_on(sync_root, port)
     }
 
-    fn keep_aside_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+    /// "Go on anyway" on a Mac, after [`LostFolderWord::Unreadable`] named the files that could not be read:
+    /// [`Engine::keep_aside_and_switch`] without them. One of them that can be read by now is kept like the rest; another
+    /// one that cannot is asked about first.
+    pub fn keep_the_rest_and_switch(&self, sync_root: PathBuf) -> Result<DiscardDone, DiscardRefused> {
+        crate::file_provider_port::install_from(&*self.host);
+        self.keep_the_rest_on(sync_root, &OsSyncRoots::new(self.identity))
+    }
+
+    /// [`Engine::keep_the_rest_and_switch`] with the OS's answers from `port`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keep_the_rest_and_switch_with(
+        &self,
+        sync_root: PathBuf,
+        port: &dyn SyncRootPort,
+    ) -> Result<DiscardDone, DiscardRefused> {
+        self.keep_the_rest_on(sync_root, port)
+    }
+
+    fn keep_the_rest_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        if !port.items_are_in_system_storage() {
+            return Err(DiscardRefused::Unsupported);
+        }
+        self.keep_unsent_and_switch(sync_root, port, &self.copies_told_unreadable())
+    }
+
+    /// "Keep them aside" on a Mac: every change in the previous account's queue is copied into a new folder in the app's
+    /// kept folder, that folder and what is in it are recorded, then its data goes and the start runs. What was kept, and
+    /// what could not be, is told as a lost folder's changes are ([`Engine::lost_folder_word`]). `Err`: the queue and its
+    /// copies are as they were; after `KeepFailed` the question that opens again says so, and names the files that could not
+    /// be read. `without`: the staged copies the person goes on without.
+    fn keep_unsent_and_switch(
+        &self,
+        sync_root: PathBuf,
+        port: &dyn SyncRootPort,
+        without: &[PathBuf],
+    ) -> Result<DiscardDone, DiscardRefused> {
+        let mut unreadable = None;
         let kept = self.runtime.block_on(async {
             let _step = self.transition.lock().await;
             let slot = self.acct.engine.lock().await;
@@ -531,7 +641,71 @@ impl<C: CredentialStores> Engine<C> {
                 return Err(DiscardRefused::SyncRunning);
             }
             let (db, previous) = self.previous_accounts_data()?;
-            let left = in_the_way(&db, &sync_root, port)?;
+            port.remove_synced_items(&db, &sync_root, &[]).map_err(|_| DiscardRefused::KeepFailed)?;
+            if !has_unsent_changes(&db).map_err(|_| DiscardRefused::Unreadable)? {
+                return Err(DiscardRefused::NothingToDiscard);
+            }
+            self.keep_its_key_in_its_slot(&previous)?;
+            let sealed_to = self
+                .config
+                .state_dir
+                .join(format!("unsent-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            let keeping = self.keep_what_waits(&db, &sync_root, &sealed_to, true, true, without).map_err(|nothing| {
+                tracing::warn!(
+                    why = nothing.why,
+                    unreadable = nothing.unreadable.names.len(),
+                    "keep aside: nothing was removed"
+                );
+                unreadable = Some(nothing.unreadable).filter(|files| !files.names.is_empty());
+                DiscardRefused::KeepFailed
+            })?;
+            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept)) {
+                self.take_kept_record_back(keeping.kept.folder.as_deref());
+                keeping.undo();
+                return Err(why);
+            }
+            self.forget_its_data_then_its_copies(&db, &previous, &sync_root).map_err(|why| {
+                tracing::warn!(why, "keep aside: the copies were made; the previous account's local data stays");
+                self.take_kept_record_back(None);
+                DiscardRefused::KeepFailed
+            })?;
+            Ok(keeping.kept)
+        });
+        let kept = kept.inspect_err(|why| {
+            tracing::warn!(kind = refusal_kind(why), "keep aside: refused");
+            let word = unreadable.take().map_or(LostFolderWord::NotKept, LostFolderWord::Unreadable);
+            self.set_changes_not_kept((*why == DiscardRefused::KeepFailed).then_some(word));
+        })?;
+        tracing::info!(
+            files = kept.files,
+            others = kept.others,
+            sealed = kept.sealed,
+            damaged = kept.damaged,
+            "keep aside: the previous account's unsent changes were kept; the switch goes on"
+        );
+        let (kept_in, files) = (kept.folder.clone().unwrap_or_default(), kept.files + kept.damaged);
+        self.set_lost_folder_word(Some(LostFolderWord::Kept(kept)));
+        let start = self.start_on(sync_root, port);
+        Ok(DiscardDone { kept_in, kept: files, start })
+    }
+
+    fn keep_aside_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        if port.items_are_in_system_storage() {
+            return self.keep_unsent_and_switch(sync_root, port, &[]);
+        }
+        // S14: files found by a new install are no other account's; they have a way aside of their own.
+        if let Some((kept_in, kept)) = self.keep_found_files_aside(&sync_root, port)? {
+            let start = self.start_on(sync_root, port);
+            return Ok(DiscardDone { kept_in, kept, start });
+        }
+        let kept = self.runtime.block_on(async {
+            let _step = self.transition.lock().await;
+            let slot = self.acct.engine.lock().await;
+            if slot.as_ref().is_some_and(|runner| runner.is_running()) {
+                return Err(DiscardRefused::SyncRunning);
+            }
+            let (db, previous) = self.previous_accounts_data()?;
+            let left = in_the_way(self.identity, &db, &sync_root, port)?;
             if left.is_empty() {
                 return Err(DiscardRefused::NothingToDiscard);
             }
@@ -541,14 +715,20 @@ impl<C: CredentialStores> Engine<C> {
                 tracing::warn!(why, "keep aside: nothing was removed");
                 DiscardRefused::KeepFailed
             })?;
+            let staged_too = keep_staged_too(&aside, &left, &copies).map_err(|why| {
+                tracing::warn!(why, "keep aside: nothing was removed");
+                let _ = std::fs::remove_dir_all(&aside);
+                DiscardRefused::KeepFailed
+            })?;
             let sources: Vec<PathBuf> = left.files.iter().map(|path| item_at(&sync_root, path)).collect();
-            if !every_copy_holds_the_same(&sources, &copies) {
+            let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 // The new folder holds copies only, made by this call: every original is still in the sync folder.
                 let _ = std::fs::remove_dir_all(&aside);
                 return Err(DiscardRefused::Changed);
-            }
-            take_out(&sync_root, &sources, &left.folders)?;
-            Ok((aside, copies.len()))
+            };
+            take_out(&sync_root, &originals, &left.folders)?;
+            self.forget_what_was_kept(&db, &sync_root)?;
+            Ok((aside, copies.len() + staged_too))
         });
         let (kept_in, kept) = kept.inspect_err(|why| {
             tracing::warn!(kind = refusal_kind(why), "keep aside: refused, nothing was taken out");
@@ -556,6 +736,15 @@ impl<C: CredentialStores> Engine<C> {
         tracing::info!(kept, "keep aside: the previous account's files are beside the sync folder; the switch goes on");
         let start = self.start_on(sync_root, port);
         Ok(DiscardDone { kept_in, kept, start })
+    }
+
+    /// The answer's last step, under its locks: every byte of the waiting work is in the new folder. A failure leaves the
+    /// staged copies and their rows, and the next start asks about them again.
+    fn forget_what_was_kept(&self, db: &StateDb, sync_root: &Path) -> Result<(), DiscardRefused> {
+        self.forget_the_answered_work(db, sync_root).map_err(|why| {
+            tracing::warn!(why, "account switch: the copies were made; the previous account's local data stays");
+            DiscardRefused::KeepFailed
+        })
     }
 
     /// The local data, when it is recorded as another account's by user id (the only proof the switch accepts).
@@ -604,7 +793,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The 1887 kept folder ("Changes not sent"). A test keeps under its own state folder.
-    fn kept_root(&self) -> Option<PathBuf> {
+    pub(super) fn kept_root(&self) -> Option<PathBuf> {
         #[cfg(test)]
         return Some(self.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME));
         #[cfg(not(test))]
@@ -612,18 +801,42 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.
-    fn record_kept_folder(&self, kept_in: &Path) -> Result<(), DiscardRefused> {
+    /// `kept`: what the window still has to tell of it, in the same write.
+    fn record_kept(&self, kept_in: Option<&Path>, kept: Option<&KeptFromLostFolder>) -> Result<(), DiscardRefused> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| DiscardRefused::KeepFailed)?;
-        let folder = kept_in.to_string_lossy().into_owned();
+        let folder = kept_in.map(|folder| folder.to_string_lossy().into_owned());
+        let untold = kept.map(KeptFromLostFolder::to_note);
         DesktopConfig::update_at_durable_with(
             &path,
             |config| {
-                config.kept_unsent_folder = Some(folder);
+                if folder.is_some() {
+                    config.kept_unsent_folder = folder;
+                }
+                if untold.is_some() {
+                    config.kept_unsent_untold = untold;
+                }
                 (true, ())
             },
             &KeptRecordFs,
         )
         .map_err(|_| DiscardRefused::KeepFailed)
+    }
+
+    /// The keep did not finish: there is nothing to tell, and `undone`, its folder, goes again. (A durable write can fail
+    /// after its change is in the file.)
+    fn take_kept_record_back(&self, undone: Option<&Path>) {
+        let undone = undone.map(|folder| folder.to_string_lossy().into_owned());
+        let taken = DesktopConfig::update_for(self.identity, |config| {
+            let mut changed = config.kept_unsent_untold.take().is_some();
+            if undone.is_some() && config.kept_unsent_folder == undone {
+                config.kept_unsent_folder = None;
+                changed = true;
+            }
+            (changed, ())
+        });
+        if taken.is_err() {
+            tracing::warn!("keep aside: the record of a keep that did not finish stays");
+        }
     }
 }
 
@@ -672,7 +885,7 @@ fn refusal_kind(why: &DiscardRefused) -> &'static str {
 
 /// Only where the OS can remove another account's synced items (`SyncRootPort::remove_synced_items`) can a switch
 /// finish: elsewhere taking the files out would change nothing about the refusal.
-fn discard_offered_on_this_os() -> bool {
+pub(super) fn discard_offered_on_this_os() -> bool {
     cfg!(any(target_os = "windows", test, feature = "test-support"))
 }
 
@@ -683,12 +896,28 @@ fn discard_offered_on_this_os() -> bool {
 struct Left {
     files: Vec<String>,
     folders: Vec<String>,
+    /// The places of the changes whose bytes are in a staged copy alone, each once.
+    only_copies: Vec<String>,
+    /// Every staged copy of the waiting changes, the newest of a file first.
+    staged: Vec<StagedCopy>,
 }
 
 impl Left {
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.folders.is_empty()
+        self.files.is_empty() && self.folders.is_empty() && self.only_copies.is_empty()
     }
+
+    /// What the person answers for: the files in the folder, then the changes that have only their staged copy.
+    fn asked_about(&self) -> Vec<String> {
+        self.files.iter().chain(&self.only_copies).cloned().collect()
+    }
+}
+
+/// A staged copy that is on this PC, and the place in the folder of its item (no `/` in front).
+#[derive(Debug)]
+struct StagedCopy {
+    place: String,
+    staged: PathBuf,
 }
 
 /// See [`Left`]. Only reads, in name order. A link is never followed, and a folder that cannot be listed holds nothing
@@ -716,7 +945,10 @@ fn left_by_a_person(
         for (name, kind) in items {
             let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
             if kind.is_dir() {
-                if db.get_file_by_path(&path).map_err(|_| DiscardRefused::Unreadable)?.is_none() {
+                // The app's own folder for what others shared was not left by a person; what is in it is looked at.
+                if !crate::shared_container::is_container(&path)
+                    && db.get_file_by_disk_path(&path).map_err(|_| DiscardRefused::Unreadable)?.is_none()
+                {
                     left.folders.push(path.clone());
                 }
                 folders.push(path);
@@ -733,18 +965,29 @@ fn left_by_a_person(
 
 /// The previous account's files that keep B out, and the folders no row names: first the files of unknown content
 /// that may hold bytes it never sent, in the database's order (`remove_the_previous_account`'s guarded check), then
-/// what a person left ([`left_by_a_person`]). Other work of its refuses: that needs its account.
-fn in_the_way(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Result<Left, DiscardRefused> {
+/// what a person left ([`left_by_a_person`]), and the changes with only a staged copy. Other work of its refuses: that
+/// needs its account.
+fn in_the_way(
+    identity: &'static EngineIdentity,
+    db: &StateDb,
+    sync_root: &Path,
+    port: &dyn SyncRootPort,
+) -> Result<Left, DiscardRefused> {
     let changes = match db.work_waiting_for_a_person().map_err(|_| DiscardRefused::Unreadable)? {
         None => Changes::default(),
-        Some(_) => its_changes(db, sync_root, port)?.ok_or(DiscardRefused::OtherWork)?,
+        Some(_) => its_changes(identity, db, sync_root, port)?.ok_or(DiscardRefused::OtherWork)?,
     };
     let guarded = db.guarded_paths().map_err(|_| DiscardRefused::Unreadable)?;
     let mut files: Vec<String> = guarded
         .into_iter()
         .filter(|path| {
-            let there = item_at(sync_root, path).symlink_metadata();
-            there.is_ok_and(|item| item.is_file()) && port.may_hold_bytes(sync_root, path)
+            // Task 2413: only an entry this row's own path reaches, never one behind a link.
+            // The cheap looks first: this asks every file of the folder.
+            crate::stored_path::path_under(sync_root, path).is_some_and(|own| {
+                own.symlink_metadata().is_ok_and(|item| item.is_file())
+                    && port.may_hold_bytes(sync_root, path)
+                    && matches!(crate::name_alias::conflict_below(sync_root, &own), Ok(None))
+            })
         })
         .collect();
     let listed = |files: &[String], path: &str| files.iter().any(|unsent| unsent.trim_start_matches('/') == path);
@@ -761,32 +1004,133 @@ fn in_the_way(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Result
     // A folder before what is in it (a prefix sorts first), each once: `take_out` removes them the deepest first.
     folders.sort();
     folders.dedup();
-    Ok(Left { files, folders })
+    let only_copies = only_in_staged(&changes.staged, &files);
+    Ok(Left {
+        files,
+        folders,
+        only_copies,
+        staged: changes.staged,
+    })
 }
 
 /// RC2-5: the items of the previous account's waiting work ([`StateDb::work_in_the_folder`]), by path under the
 /// folder (`/` between names): the files there that may hold bytes, the folders there, and the paths with no item
 /// (answered for, or never made: whatever is found there later was made since, `remove_synced_items`' `unasked`).
 /// A file there with no bytes on this PC is a placeholder like any synced one: the removal proves and deletes it.
+/// `staged`: the staged copies of the work that are on this PC; [`only_in_staged`] tells which hold bytes nothing else has.
 #[derive(Debug, Default)]
 struct Changes {
     files: Vec<String>,
     folders: Vec<String>,
     gone: Vec<String>,
+    staged: Vec<StagedCopy>,
+}
+
+/// The staged copies of the previous account's waiting work that are on this PC, outside the sync folder. One that cannot
+/// be looked at counts as there: the copy of it then fails, and with it the answer. Last the ones no queued change names
+/// (an older change than any that waits). `None`: one is sealed with that account's key, so a copy of it would be nothing a
+/// person can open, or no queued change names it and it has no name to ask by or cannot be read.
+fn its_staged_copies(
+    identity: &'static EngineIdentity,
+    db: &StateDb,
+    sync_root: &Path,
+) -> Result<Option<Vec<StagedCopy>>, DiscardRefused> {
+    let mut copies = Vec::new();
+    for work in db.staged_work_in_the_folder().map_err(|_| DiscardRefused::Unreadable)? {
+        let staged = PathBuf::from(work.staged);
+        // In the folder: it is the item itself.
+        if staged.starts_with(sync_root) || !crate::sign_out::waiting::staged_copy_exists(&staged) {
+            continue;
+        }
+        if work.of_a_backup && !crate::is_disposable_cache_path(identity, &staged) {
+            continue;
+        }
+        let metadata = work.metadata.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        if metadata.is_some_and(|metadata| crate::engine_bridge::is_sealed_office(&metadata)) {
+            return Ok(None);
+        }
+        let mut place = work.place.trim_start_matches('/').to_string();
+        if place.is_empty() {
+            place = kept_relative_path(None, &work.op_id, KeptRole::Newest).concat();
+        }
+        copies.push(StagedCopy { place, staged });
+    }
+    for (staged, source) in db.staged_without_a_change().map_err(|_| DiscardRefused::Unreadable)? {
+        let staged = PathBuf::from(staged);
+        if !crate::sign_out::waiting::staged_copy_exists(&staged) {
+            continue;
+        }
+        let place = source.and_then(|source| place_of_source(Path::new(&source), &staged, sync_root));
+        let Some(place) = place.filter(|_| !staged.starts_with(sync_root) && !may_be_sealed(&staged)) else {
+            return Ok(None);
+        };
+        copies.push(StagedCopy { place, staged });
+    }
+    Ok(Some(copies))
+}
+
+/// The place in the folder of the file `source` that `staged` was copied from, its name alone when it was somewhere else.
+/// `None`: it was no file with a name of its own (a save made in the app, another staged copy).
+fn place_of_source(source: &Path, staged: &Path, sync_root: &Path) -> Option<String> {
+    if !source.is_absolute() || source.parent() == staged.parent() {
+        return None;
+    }
+    let place = source.strip_prefix(sync_root).ok().or_else(|| source.file_name().map(Path::new))?;
+    let parts = place.components().map(|part| match part {
+        std::path::Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    Some(parts.collect::<Option<Vec<_>>>()?.join("/")).filter(|place| !place.is_empty())
+}
+
+/// Whether a staged copy no change describes may be sealed with its account's key (core's recovery snapshot starts with
+/// these bytes). One that cannot be read may be.
+fn may_be_sealed(staged: &Path) -> bool {
+    use std::io::Read;
+    let mut start = Vec::new();
+    let read = std::fs::File::open(staged).and_then(|file| file.take(4).read_to_end(&mut start));
+    read.is_err() || start == b"BBSN"
+}
+
+/// The places of `staged` where no file of `files` (those that hold bytes) is, each once.
+fn only_in_staged(staged: &[StagedCopy], files: &[String]) -> Vec<String> {
+    let mut told: HashSet<&str> = files.iter().map(|path| path.trim_start_matches('/')).collect();
+    let alone = staged.iter().filter(|copy| told.insert(&copy.place));
+    alone.map(|copy| copy.place.clone()).collect()
 }
 
 /// See [`Changes`]. `None` when other work of the previous account waits (that needs its account). Only reads.
-fn its_changes(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Result<Option<Changes>, DiscardRefused> {
+fn its_changes(
+    identity: &'static EngineIdentity,
+    db: &StateDb,
+    sync_root: &Path,
+    port: &dyn SyncRootPort,
+) -> Result<Option<Changes>, DiscardRefused> {
     let Some(items) = db.work_in_the_folder().map_err(|_| DiscardRefused::Unreadable)? else {
         return Ok(None);
     };
-    let mut changes = Changes::default();
+    let Some(staged) = its_staged_copies(identity, db, sync_root)? else {
+        return Ok(None);
+    };
+    let mut changes = Changes {
+        staged,
+        ..Changes::default()
+    };
     for path in items {
         let path = path.trim_start_matches('/').to_string();
         if path.is_empty() {
             continue;
         }
-        match item_at(sync_root, &path).symlink_metadata() {
+        // Task 2413: a path with no place on this PC has no item; one that goes through a link, or that cannot be told,
+        // keeps the switch out like a link itself.
+        let Some(place) = crate::stored_path::path_under(sync_root, &path) else {
+            changes.gone.push(path);
+            continue;
+        };
+        if !matches!(crate::name_alias::conflict_below(sync_root, &place), Ok(None)) {
+            return Ok(None);
+        }
+        match place.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => changes.gone.push(path),
             Err(_) => return Err(DiscardRefused::Unreadable),
             Ok(item) if item.is_dir() => changes.folders.push(path),
@@ -799,19 +1143,46 @@ fn its_changes(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Resul
     Ok(Some(changes))
 }
 
-/// Whether every source and its copy hold the same bytes now.
-fn every_copy_holds_the_same(sources: &[PathBuf], copies: &[PathBuf]) -> bool {
-    sources.len() == copies.len()
-        && sources.iter().zip(copies).all(|(source, copy)| same_bytes(source, copy).unwrap_or(false))
+/// An original as it was when it was compared with its copy: its size and last write tell a save made since.
+type Original<'a> = (&'a Path, (u64, std::time::SystemTime));
+
+fn size_and_last_write(path: &Path) -> std::io::Result<(u64, std::time::SystemTime)> {
+    let file = path.symlink_metadata()?;
+    Ok((file.len(), file.modified()?))
+}
+
+/// The originals, when every one of them and its copy hold the same bytes. Comparing many or large files takes a while,
+/// so all are looked at once more at the end: `None` also when one of them was saved meanwhile.
+fn every_copy_holds_the_same<'a>(sources: &'a [PathBuf], copies: &[PathBuf]) -> Option<Vec<Original<'a>>> {
+    if sources.len() != copies.len() {
+        return None;
+    }
+    let mut originals = Vec::with_capacity(sources.len());
+    for (source, copy) in sources.iter().zip(copies) {
+        let before = size_and_last_write(source).ok()?;
+        if !same_bytes(source, copy).unwrap_or(false) {
+            return None;
+        }
+        originals.push((source.as_path(), before));
+    }
+    let unchanged = |(source, before): &Original| size_and_last_write(source).is_ok_and(|now| now == *before);
+    originals.iter().all(unchanged).then_some(originals)
 }
 
 /// Each original out of the sync folder (its copy was proven first), then each folder no row names that this
-/// emptied, the deepest first: `remove_dir` takes only an empty one, so a folder still holding anything stays.
-fn take_out(sync_root: &Path, sources: &[PathBuf], folders: &[String]) -> Result<(), DiscardRefused> {
-    for source in sources {
+/// emptied, the deepest first: `remove_dir` takes only an empty one, so a folder still holding anything stays. Right
+/// before it goes each original is looked at again: one saved since stays, with every one after it.
+fn take_out(sync_root: &Path, originals: &[Original], folders: &[String]) -> Result<(), DiscardRefused> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    for (source, before) in originals {
+        match size_and_last_write(source) {
+            Ok(now) if now == *before => (),
+            Err(e) if gone(&e) => continue,
+            _ => return Err(DiscardRefused::KeepFailed),
+        }
         match std::fs::remove_file(source) {
             Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) if gone(&e) => (),
             Err(_) => return Err(DiscardRefused::KeepFailed),
         }
     }
@@ -834,7 +1205,7 @@ fn aside_folder_name(previous: &Identity, on: chrono::NaiveDate) -> String {
         .collect();
     let address = address.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let whose = if address.is_empty() { "the previous account" } else { address };
-    format!("Beebeeb files from {whose} ({})", on.format("%Y-%m-%d"))
+    format!("{ASIDE_FOLDER_START}{whose} ({})", on.format("%Y-%m-%d"))
 }
 
 /// dc-RC-b: a new folder `name` beside the sync folder (`name (2)` when taken: never into a folder that is there),
@@ -883,9 +1254,58 @@ fn copy_aside(sync_root: &Path, name: &str, left: &Left) -> Result<(PathBuf, Vec
     }
 }
 
+/// Every staged copy of `left` whose bytes are in none of the `copies` just made (of `left.files`, in their order) goes
+/// into the new folder `into` as well, at its item's own path: `name (2)` beside a copy of what was in the folder, and an
+/// older save (than another staged copy, or than what was in the folder) with "earlier save" in its name. How many were
+/// made. `Err`: one could not be read or copied; the caller removes the folder, and every staged copy is where it was.
+fn keep_staged_too(into: &Path, left: &Left, copies: &[PathBuf]) -> Result<usize, &'static str> {
+    const NOT_KEPT: &str = "a staged copy could not be kept";
+    let mut made: HashMap<&str, Vec<PathBuf>> = HashMap::new();
+    for (path, copy) in left.files.iter().zip(copies) {
+        made.entry(path.trim_start_matches('/')).or_default().push(copy.clone());
+    }
+    let mut saves: HashMap<&str, u32> = HashMap::new();
+    let mut kept = 0;
+    for copy in &left.staged {
+        let there = made.entry(&copy.place).or_default();
+        // The first one: saved before what was in the folder (a copy has the time of its file), it is an earlier save.
+        let save = saves.entry(&copy.place).or_insert_with(|| {
+            let saved = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+            u32::from(there.first().is_some_and(|newer| {
+                matches!((saved(&copy.staged), saved(newer)), (Some(this), Some(newer)) if this < newer)
+            }))
+        });
+        let role = if *save == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(*save) };
+        *save += 1;
+        let mut has_it = false;
+        for one in there.iter() {
+            has_it = has_it || same_bytes(&copy.staged, one).map_err(|_| NOT_KEPT)?;
+        }
+        if has_it {
+            continue;
+        }
+        let mut path = kept_relative_path(Some(&copy.place), "", role);
+        if cfg!(windows) {
+            for part in &mut path {
+                *part = crate::app::owned_state::parked_exit_api::part_windows_takes(part);
+            }
+        }
+        let name = path.pop().ok_or(NOT_KEPT)?;
+        let folder = path.iter().fold(into.to_path_buf(), |at, part| at.join(part));
+        let folder = if std::fs::create_dir_all(&folder).is_ok() { folder } else { into.to_path_buf() };
+        let new = copy_new(&copy.staged, &folder, &name).map_err(|_| NOT_KEPT)?;
+        if !same_bytes(&copy.staged, &new).unwrap_or(false) {
+            return Err(NOT_KEPT);
+        }
+        there.push(new);
+        kept += 1;
+    }
+    Ok(kept)
+}
+
 /// `source` copied into a file made new in `directory` (`create_new`; `name (2)` when `file` is taken), flushed,
 /// with the source's modified time when the OS takes it. A copy that fails leaves no file.
-fn copy_new(source: &Path, directory: &Path, file: &str) -> std::io::Result<PathBuf> {
+pub(super) fn copy_new(source: &Path, directory: &Path, file: &str) -> std::io::Result<PathBuf> {
     use crate::sign_out::kept_names::with_suffix;
     let mut n = 1;
     loop {
@@ -918,7 +1338,7 @@ fn item_at(sync_root: &Path, path: &str) -> PathBuf {
 }
 
 /// Whether two files hold the same bytes, read in pieces.
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(super) fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
@@ -1143,6 +1563,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(SwitchRefused::Store);
         }
         self.unlist_parked(user_id.trim());
+        self.forget_kept_marks_of(user_id);
         self.wipe_office_recovery_aside(user_id);
         if let Some(token) = token {
             // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
@@ -1158,6 +1579,14 @@ impl<C: CredentialStores> Engine<C> {
         tracing::info!("account switch: an account signed in on this PC was signed out");
         self.publish();
         Ok(())
+    }
+
+    /// The "Available offline" marks a switch saved for `user_id` go: it does not come back to them.
+    fn forget_kept_marks_of(&self, user_id: &str) {
+        let path = crate::state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+        if path.exists() && StateDb::open_for_save(&path).and_then(|db| db.forget_kept_marks(user_id)).is_err() {
+            tracing::warn!("account switch: the saved Available offline marks of a signed-out account stay");
+        }
     }
 
     /// The current session out of the install slot and memory, kept whole in its parked slot; its key kept in its R4
@@ -1266,7 +1695,7 @@ impl<C: CredentialStores> Engine<C> {
         self.config.state_dir.join(PARKED_INDEX)
     }
 
-    fn parked_ids(&self) -> Vec<String> {
+    pub(super) fn parked_ids(&self) -> Vec<String> {
         std::fs::read_to_string(self.parked_index())
             .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default()

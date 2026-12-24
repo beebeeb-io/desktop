@@ -12,14 +12,8 @@ impl ApiClient {
     /// thumbnail blob in the web/mobile envelope (`nonce(12) || ciphertext+tag`).
     /// The server stores it opaquely; plaintext thumbnail bytes must never reach
     /// this method.
-    pub async fn upload_thumbnail(
-        &self,
-        file_id: &str,
-        variant: &str,
-        encrypted: &[u8],
-        blurhash: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let url = self.thumbnail_upload_url(FileId::new(file_id), variant, blurhash);
+    pub async fn upload_thumbnail(&self, file_id: &str, variant: &str, encrypted: &[u8]) -> anyhow::Result<()> {
+        let url = self.thumbnail_upload_url(FileId::new(file_id), variant);
         let resp = self
             .send_paced(&self.client, || {
                 self.client
@@ -32,14 +26,25 @@ impl ApiClient {
         Ok(())
     }
 
+    /// [`Self::init_upload_for`] of an item of this account.
     pub async fn init_upload(&self, body: &DesktopUploadInitRequest) -> anyhow::Result<DesktopUploadInitResponse> {
+        self.init_upload_for(body, SealedFor::ThisAccount).await
+    }
+
+    /// `POST /api/v1/uploads/init`. `whose`: with which key everything of this session is sealed; its later calls take
+    /// the same.
+    pub async fn init_upload_for(
+        &self,
+        body: &DesktopUploadInitRequest,
+        whose: SealedFor,
+    ) -> anyhow::Result<DesktopUploadInitResponse> {
         // No idempotency key: sent once, after any running pause; a 429 is the error.
         let url = self.upload_init_url();
         let resp = self
             .send_paced(&self.client, || {
                 self.client
                     .post(&url)
-                    .header(CAPABILITIES_HEADER_NAME, WRITE_CAPABILITIES)
+                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
                     .json(body)
             })
             .await?;
@@ -75,6 +80,18 @@ impl ApiClient {
         chunk_idx: u32,
         data: bytes::Bytes,
     ) -> anyhow::Result<UploadChunkResponse> {
+        self.upload_session_chunk_for(upload_session_id, chunk_idx, data, SealedFor::ThisAccount)
+            .await
+    }
+
+    /// [`Self::upload_session_chunk_shared`] of a session opened for `whose` item.
+    pub async fn upload_session_chunk_for(
+        &self,
+        upload_session_id: &str,
+        chunk_idx: u32,
+        data: bytes::Bytes,
+        whose: SealedFor,
+    ) -> anyhow::Result<UploadChunkResponse> {
         let url = self.upload_chunk_url(UploadSessionId::new(upload_session_id), chunk_idx);
         let timeout = super::direct::storage_timeout(data.len() as u64);
         let resp = self
@@ -82,7 +99,7 @@ impl ApiClient {
                 self.client
                     .put(&url)
                     .timeout(timeout)
-                    .header(CAPABILITIES_HEADER_NAME, WRITE_CAPABILITIES)
+                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
                     .header("Content-Type", "application/octet-stream")
                     .body(data.clone())
             })
@@ -99,6 +116,17 @@ impl ApiClient {
         upload_session_id: &str,
         completion_name: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
+        self.complete_upload_session_for(upload_session_id, completion_name, SealedFor::ThisAccount)
+            .await
+    }
+
+    /// [`Self::complete_upload_session`] of a session opened for `whose` item.
+    pub async fn complete_upload_session_for(
+        &self,
+        upload_session_id: &str,
+        completion_name: Option<&str>,
+        whose: SealedFor,
+    ) -> anyhow::Result<serde_json::Value> {
         let body = match completion_name {
             Some(name) => serde_json::json!({ "name_encrypted": name, "version_metadata_encrypted": name }),
             None => serde_json::json!({}),
@@ -110,7 +138,7 @@ impl ApiClient {
             .send_paced(&self.client, || {
                 self.client
                     .post(&url)
-                    .header(CAPABILITIES_HEADER_NAME, WRITE_CAPABILITIES)
+                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
                     .json(&body)
             })
             .await?;
@@ -121,6 +149,9 @@ impl ApiClient {
     /// (`POST /api/v1/uploads/{session}/heartbeat`, which also renews it). `false` for every refusal
     /// (reaped, completed, not this account's): the caller asks only to decide whether the file's
     /// in-flight upload is its own. A request that did not arrive, and a server error, is an error.
+    ///
+    /// It never declares a write into somebody else's item: the session it asks about is one that will not be continued,
+    /// and for such an item it is over with this question.
     pub async fn upload_session_is_live(&self, upload_session_id: &str) -> anyhow::Result<bool> {
         let url = format!(
             "{}/heartbeat",

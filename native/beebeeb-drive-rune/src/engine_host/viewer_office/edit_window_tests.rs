@@ -977,6 +977,28 @@ fn text_typed_before_the_snapshot_timer_is_kept_across_a_screen_lock_and_an_unlo
     );
 }
 
+/// The plan answer comes late and says none: the edited document stays in its editor behind the no-plan screen, with no
+/// question, and is there as it was once there is a plan.
+#[test]
+fn an_edited_document_stays_open_behind_the_no_plan_screen() {
+    let mut w = window("noplan");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.account.set_plan_state("none");
+    assert_eq!(w.engine.recheck_gate(), EngineGate::NoPlan);
+    w.until("the no-plan screen covers the document", |w| !w.has("edit-chrome"));
+    w.settle();
+    assert_eq!(w.edit().map(|edit| edit.0), Some(true), "the unsaved edits are in the document");
+    assert!(w.rt.state.viewer.ui.as_ref().is_some_and(|ui| ui.office.over.is_none()), "nothing is asked");
+    w.account.set_plan_state("active");
+    assert_eq!(w.engine.recheck_gate(), EngineGate::Ready);
+    w.until("the document is back", |w| w.has("edit-chrome"));
+    assert_eq!(w.edit().map(|edit| edit.0), Some(true));
+    assert_eq!(w.rt.state.actions.toast, None, "nothing was set aside, nothing is announced");
+}
+
 /// Bug 8 (the Windows test machine run 7): an edited document open, the screen locked and unlocked; Files and the
 /// Settings gear must answer at once (the recording saw ~60 s of nothing). A lock keeps the open document with its
 /// unsaved edits (item 7b: it never closes it), so what answers at once is the one question every way out of an

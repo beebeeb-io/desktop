@@ -338,7 +338,7 @@ pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_
     let Ok(Some(row)) = db.get_file(file_id) else {
         return;
     };
-    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+    let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &row.path) else {
         return;
     };
     let bound = match db.get_operation(op_id) {
@@ -548,9 +548,19 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
     if row.status == crate::state_db::FileStatus::Trashing {
         return;
     }
-    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+    let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &row.path) else {
         return;
     };
+    // Its entry was thrown away (at an old name, or with a folder) while the upload waited: once a full walk finds none
+    // either, it is only online and gets one again.
+    if row.status == crate::state_db::FileStatus::Local
+        && matches!(super::placeholders::platform_view(&place), crate::unknown_check::PlatformView::Missing)
+    {
+        if let Some(bridge) = super::bridge() {
+            bridge.note_missing_after_upload(file_id);
+        }
+        return;
+    }
     if place_holds_it {
         // What the engine placed is read back before it is taken for the version that landed.
         if matches!(
@@ -666,7 +676,7 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
     match db.list_own_placements() {
         Ok(placements) => {
             for (own, path) in placements {
-                if let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &path) {
+                if let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, &own.file_id, &path) {
                     verify(db, &own.file_id, &place);
                 }
             }
@@ -691,7 +701,8 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
         {
             continue;
         }
-        let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &dead.path) else {
+        let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, &dead.write.file_id, &dead.path)
+        else {
             continue;
         };
         let reverted = revert(db, &dead, &place);
@@ -760,10 +771,15 @@ pub(super) enum Served {
 /// request. `false`: no record; the callback goes on to the server as always.
 ///
 /// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
-pub(super) unsafe fn serve(bridge: &CallbackLease<EngineBridge>, file_id: &str, fetch: Fetch) -> bool {
+pub(super) unsafe fn serve(
+    bridge: &CallbackLease<EngineBridge>,
+    file_id: &str,
+    fetch: Fetch,
+    guard: &super::fill_guard::Guard<'_>,
+) -> bool {
     let cancelled = || bridge.is_revoked() || bridge.is_stopping();
     // SAFETY: the caller's contract.
-    match unsafe { serve_record(bridge.db(), file_id, fetch, cancelled) } {
+    match unsafe { serve_record(bridge.db(), file_id, fetch, cancelled, Some(guard)) } {
         Served::NoRecord => false,
         Served::Failed | Served::Sent { whole: false, .. } => true,
         Served::Sent { whole: true, place } => {
@@ -775,7 +791,8 @@ pub(super) unsafe fn serve(bridge: &CallbackLease<EngineBridge>, file_id: &str, 
     }
 }
 
-/// [`serve`] without the bridge: the record, the staged copy checked against it, the transfer.
+/// [`serve`] without the bridge: the record, the staged copy checked against it, the transfer. `guard` keeps every
+/// byte that is on disk already (`fill_guard`: a program can write to a part that was served while the rest comes).
 ///
 /// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
 pub(super) unsafe fn serve_record(
@@ -783,8 +800,9 @@ pub(super) unsafe fn serve_record(
     file_id: &str,
     fetch: Fetch,
     cancelled: impl Fn() -> bool + Copy,
+    guard: Option<&super::fill_guard::Guard<'_>>,
 ) -> Served {
-    use super::callbacks::{fail_transfer, rest_ranges, transfer_range};
+    use super::callbacks::fail_transfer;
     let Fetch {
         connection_key,
         transfer_key,
@@ -818,32 +836,27 @@ pub(super) unsafe fn serve_record(
             return Served::Failed;
         }
     };
-    // SAFETY: the caller's contract; `bytes` outlives every call.
-    let required = unsafe {
-        transfer_range(
-            connection_key,
-            transfer_key,
-            request_key,
-            &bytes,
-            cancelled,
-            required_offset,
-            required_length,
-        )
+    let fill = super::fill_guard::Fill {
+        guard,
+        connection_key,
+        transfer_key,
+        request_key,
+        required: (required_offset, required_length),
+        cancelled: &cancelled,
+        left_out: std::cell::Cell::new(false),
     };
-    if let Err(e) = required {
+    // SAFETY: the caller's contract; `bytes` outlives every call.
+    if let Err(e) = unsafe { fill.send_required(&bytes) } {
         tracing::warn!(file_id = %file_id, error = %e, "own save: the transfer of its staged copy failed");
         fail();
         return Served::Failed;
     }
     // The reader is unblocked; the rest of the file goes in too (LD-0110), so the place holds the whole save.
-    let whole = rest_ranges(required_offset, required_length, bytes.len() as i64)
-        .into_iter()
-        .flatten()
-        .all(|(offset, length)| {
-            // SAFETY: the caller's contract; `bytes` outlives every call.
-            unsafe { transfer_range(connection_key, transfer_key, request_key, &bytes, cancelled, offset, length) }
-                .is_ok()
-        });
+    // SAFETY: the caller's contract; `bytes` outlives every call.
+    let whole = unsafe { fill.send_rest(&bytes) }.is_ok();
+    if fill.left_out.get() {
+        fail();
+    }
     tracing::info!(file_id = %file_id, whole, "own save: the copy in the sync folder was served from this PC");
     Served::Sent { whole, place }
 }

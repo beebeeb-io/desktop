@@ -113,6 +113,10 @@ fn regression_2229_pass(
     sync_root: &Path,
     memo: &mut crate::watcher::ScanMemo,
 ) -> (usize, usize) {
+    // The account's first list is in: before it the scan sends no file (S14).
+    if bridge.db.get_sync_cursor().unwrap().is_none() {
+        bridge.db.set_sync_cursor(1).unwrap();
+    }
     crate::watcher::run_one_scan_with(bridge, sync_root, memo);
     (memo.classified, memo.skipped)
 }
@@ -519,6 +523,8 @@ async fn task_2204_rename_then_a_new_file_at_the_old_name(window: Task2204Window
     let (dir, sync_root, server, mut bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
     write_when_free(&a, b"old bytes").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     assert_eq!(
         regression_1640_uploads_queued_for(&bridge, "a.txt"),
@@ -634,6 +640,8 @@ async fn task_2204_the_pull_holds_a_renamed_row() {
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
     write_when_free(&a, b"bytes").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -710,6 +718,8 @@ async fn task_2204_an_excel_save_is_an_edit_of_the_file() {
         sync_root.join("~tmp1.tmp"),
     );
     write_when_free(&original, b"version one").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.xlsx").unwrap().unwrap().file_id;
@@ -760,6 +770,8 @@ async fn task_2204_a_delete_after_a_rename_or_a_swap_is_a_delete() {
     for name in ["gone.txt", "report.txt", "final.txt"] {
         write_when_free(sync_root.join(name), name.as_bytes()).unwrap();
     }
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let trashes = |id: &str| {
@@ -805,6 +817,8 @@ async fn task_2204_a_queued_hydrate_follows_the_rename() {
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
     write_when_free(&a, b"bytes").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -842,6 +856,8 @@ async fn task_2204_a_safe_save_of_a_file_of_unknown_content_keeps_the_delete() {
         sync_root.join("~tmp2.tmp"),
     );
     write_when_free(&original, b"version one").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.xlsx").unwrap().unwrap().file_id;
@@ -888,6 +904,8 @@ async fn task_2204_an_edit_queued_before_a_rename_lands_first() {
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
     write_when_free(&a, b"first").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -949,6 +967,8 @@ async fn task_2204_a_trash_after_a_rename_waits_for_it() {
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
     write_when_free(&a, b"bytes").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -997,31 +1017,38 @@ async fn task_2204_a_malformed_op_does_not_stop_classify() {
     );
 }
 
-/// S0 keeps today's behaviour for what it does not cover: a folder (its descendants would
-/// need re-keying too), a rename onto another tracked file, and a move into a folder with no
-/// row (the full design, review-128).
+/// 0.9.4: what S0 left out moves its row too: a folder, a rename onto another tracked file (which keeps its own row,
+/// never trashed on a guess), and a move into a folder made a moment ago, which is made in the account first.
 #[tokio::test]
-async fn task_2204_folders_replaces_and_unresolved_parents_are_not_rekeyed() {
+async fn task_2204_folders_replaces_and_moves_into_a_new_folder_are_rekeyed() {
     let master_key = [207u8; 32];
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     for name in ["a.txt", "t.txt", "m.txt"] {
         write_when_free(sync_root.join(name), name.as_bytes()).unwrap();
     }
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let row = |path: &str| bridge.db.get_file_by_path(path).unwrap();
+    let path_of = |id: &str| bridge.db.get_file(id).unwrap().unwrap().path;
+    bridge.db.set_sync_cursor(1).unwrap();
     // A rename onto a tracked file.
+    let (a_id, t_id, m_id) = (row("a.txt").unwrap().file_id, row("t.txt").unwrap().file_id, row("m.txt").unwrap().file_id);
     let (a, t) = (sync_root.join("a.txt"), sync_root.join("t.txt"));
     remove_when_free(&t).unwrap();
     rename_when_free(&a, &t).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &t).await;
-    assert!(row("a.txt").is_some(), "a replace keeps today's behaviour (no re-key)");
+    assert_eq!((path_of(&a_id), path_of(&t_id)), ("t.txt".into(), "t.txt".into()));
+    assert_ne!(bridge.db.get_file(&t_id).unwrap().unwrap().status, FileStatus::Trashing);
     // A move into a folder that has no row yet.
     let (m, moved) = (sync_root.join("m.txt"), sync_root.join("newdir").join("m.txt"));
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
     rename_when_free(&m, &moved).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &m, &moved).await;
-    assert!(row("m.txt").is_some(), "an unresolved parent keeps today's behaviour");
+    let newdir = row("newdir").expect("the new folder is made first");
+    let moved_row = bridge.db.get_file(&m_id).unwrap().unwrap();
+    assert_eq!((moved_row.path.as_str(), moved_row.parent_id), ("newdir/m.txt", Some(newdir.file_id)));
     // A folder.
     let (f, g) = (sync_root.join("f"), sync_root.join("g"));
     std::fs::create_dir_all(&f).unwrap();
@@ -1029,7 +1056,7 @@ async fn task_2204_folders_replaces_and_unresolved_parents_are_not_rekeyed() {
     assert!(row("f").unwrap().is_dir(), "precondition: a folder row");
     rename_when_free(&f, &g).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &f, &g).await;
-    assert!(row("f").is_some(), "a folder keeps today's behaviour");
+    assert!(row("f").is_none() && row("g").unwrap().is_dir(), "the folder's row moves at once");
 }
 
 // ── Task 2190: a concurrent edit (this device and the web), as main behaves today ──

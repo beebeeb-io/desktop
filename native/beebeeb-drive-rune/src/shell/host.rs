@@ -120,6 +120,10 @@ pub struct Shell {
     /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
+    /// Beebeeb answered the engine since the last round of [`super::ask_again`] (`TrayInputs::server_answers`).
+    pub(super) reached: bool,
+    /// When that round last asked for something.
+    pub(super) asked_again: Option<std::time::Instant>,
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
     /// the list landed: the windows read again at once, not at the end of the (long) tick that brought it.
     first_list_awaited: bool,
@@ -187,6 +191,8 @@ impl Shell {
             #[cfg(test)]
             sync_off_opened: 0,
             check_finished: false,
+            reached: false,
+            asked_again: None,
             first_list_awaited: false,
             files_reread_due: false,
             away: super::away::AwayLock::default(),
@@ -283,6 +289,9 @@ impl Shell {
     pub fn refresh(&mut self) -> bool {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
         let inputs = self.actions.tray_inputs();
+        // Taken by itself: an answer alone moves nothing the b or the flyout shows.
+        let answers = inputs.server_answers;
+        self.reached |= std::mem::replace(&mut self.tray_inputs.server_answers, answers) != answers;
         if inputs != self.tray_inputs {
             // RC2-6b: not every check: on a large idle account the lists read after each one were 16 MB of state.db
             // every 30 s.
@@ -700,6 +709,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // Sign-up's print panel: a lock of the app ends it; one that could not open is said on the screen.
     let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
     changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
+    let can_print = s.shell.platform().can_print_key_sheet();
+    if let Some(ui) = s.signin.as_mut().filter(|ui| ui.can_print() != can_print) {
+        ui.offer_print(can_print);
+        changed = true;
+    }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
@@ -804,8 +818,17 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         s.shell.actions.log_app_lock();
     }
     if let Some((gate, account)) = seen {
-        let left_ready = gate == super::app::GateState::Ready && now.0 != gate;
         let other_account = account.is_some() && now.1 != account;
+        // No plan, and the same account: an editor stays open behind that screen with what was typed in it, sealed as at
+        // a lock. When the session goes on from there to a lock or its end, it ends as from Ready.
+        use super::app::GateState::{FirstRun, NoPlan, Ready};
+        let no_plan = !other_account && now.0 == NoPlan && gate != NoPlan;
+        let left_no_plan = gate == NoPlan && now.0 != NoPlan;
+        let left_ready =
+            (gate == Ready && now.0 != gate) || (left_no_plan && !matches!(now.0, Ready | FirstRun));
+        if left_no_plan {
+            crate::engine_host::office_host::without_plan_ended();
+        }
         // The lock path's fade (review of #463; privacy): the content of a session that closed or changed leaves in
         // this frame's commit. Compared with what the last poll saw, so a gate a refresh moved between two polls
         // counts too. Otherwise every removed element fades out over 0.15 s under the lock screen.
@@ -841,12 +864,15 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             if screen_lock {
                 // What the person was looking at is kept for the first frame after the lock screen.
                 crate::frames::viewers::lock_covers(s);
-            } else {
+            } else if !no_plan {
                 crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
             }
             // An item's Details or Preview: the page and what its read decrypted go too.
             crate::frames::item::end_session(s);
             changed = true;
+        }
+        if no_plan {
+            crate::frames::viewers::keep_without_plan(s);
         }
         // The rows are the session's too. `on_gate_change` reads them again when THIS poll's
         // refresh moved the gate; another account under a gate that stays Ready, and a change
@@ -879,6 +905,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     // The storage figure of the account that signed in, once its read answered.
     changed |= super::storage_view::poll(s);
+    // Beebeeb was reached: what failed to load without it is asked again.
+    super::ask_again::after_beebeeb_was_reached(s, tx);
     // Windows Hello's answer to an approval of another device's sign-in (DW-A14). Read after the
     // session: an answer that comes with a lock or a sign-out finds its wait already ended.
     changed |= crate::frames::account::approve::poll(s);
@@ -944,6 +972,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         crate::frames::files::reset::end_search(s);
         changed |= outcome == Outcome::Changed;
     }
+    changed |= open_the_routes_folder(s);
     // A message that went takes what its Try again held with it.
     changed |= crate::frames::files::reset::poll(s);
     // Backups shows its own folder in the Files window (`frames::files::protected`, DW-0422).
@@ -951,6 +980,30 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // A link the source answered since: only this `Tx` can put it on the clipboard (`frames::files::link`).
     changed |= crate::frames::files::link::poll(s, tx);
     changed
+}
+
+/// A place that names a folder of Files (a shared folder opened from Shared, a kept one from This PC, a link): the Files
+/// window opens it, as it opens a pinned folder. Before `protected::poll`, which keeps the section and the folder shown
+/// together. `true`: the window changed.
+fn open_the_routes_folder(s: &mut State) -> bool {
+    let named =
+        matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files && route.folder.is_some());
+    // The gate's own read of the top of Files comes first: Back leads to it.
+    let gate_reads = s.folder_reads.pending.as_ref().is_some_and(|read| read.kind == ReadFor::Gate);
+    if !named || gate_reads || !super::session_gate::open(s) {
+        return false;
+    }
+    let Some(folder) = s.shell.app.take_folder() else {
+        return false;
+    };
+    crate::frames::files::reset::close_dialogs(s);
+    crate::frames::files::reset::end_search(s);
+    if s.listing.folder.id.as_ref() != Some(&folder) || s.list_error.is_some() {
+        let name = crate::frames::shared::actions_items::name_of(s, &folder)
+            .or_else(|| s.this_pc.kept().iter().find(|kept| kept.id == folder).map(|kept| kept.name.clone()));
+        s.open_folder_elsewhere(folder, name);
+    }
+    true
 }
 
 /// The ONE place capture exclusion is decided, at the end of every poll: the person's switch "Hide Beebeeb from
@@ -1158,20 +1211,34 @@ fn open_sync_refusal(s: &mut State) -> bool {
         return false;
     }
     let gate = s.shell.app.gate();
+    // M11: what was kept (from a lost folder, another account or by macOS) is no refusal of a start: it waits for the window.
+    let kept = refusal.kind.is_a_word();
     if gate != super::app::GateState::Ready && gate != super::app::GateState::FirstRun {
-        s.shell.refusal_seen = Some(refusal.attempt);
+        if !kept {
+            s.shell.refusal_seen = Some(refusal.attempt);
+        }
         return false;
     }
     if s.shell.app.dialog().is_some() {
         return false;
     }
-    s.shell.refusal_seen = Some(refusal.attempt);
+    if kept {
+        s.shell.actions.lost_folder_told();
+    } else {
+        s.shell.refusal_seen = Some(refusal.attempt);
+    }
     s.shell.sync_off = Some(refusal);
     #[cfg(test)]
     {
         s.shell.sync_off_opened += 1;
     }
     dispatch(s, Event::OpenDialog(Dialog::SyncOff)) == Outcome::Changed
+}
+
+/// A scene's refusal modal: `off` over the window, as [`open_sync_refusal`] puts it there.
+pub fn show_refusal_for_scene(s: &mut State, off: SyncOff) {
+    s.shell.sync_off = Some(off);
+    dispatch(s, Event::OpenDialog(Dialog::SyncOff));
 }
 
 /// win-35: Settings' "Sync is off" asks for the refusal modal again (the way out of a lost sync folder: make a new
@@ -1182,6 +1249,9 @@ pub fn reopen_sync_refusal(s: &mut State) {
     };
     if s.shell.app.dialog().is_some() {
         return;
+    }
+    if refusal.kind.is_a_word() {
+        s.shell.actions.lost_folder_told();
     }
     s.shell.sync_off = Some(refusal);
     dispatch(s, Event::OpenDialog(Dialog::SyncOff));
@@ -1459,6 +1529,10 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
+            // The lock seals what is typed: the last letters too.
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away
@@ -1467,6 +1541,9 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
         TrayEvent::Resumed { away } => {
+            if let Some(ui) = &s.viewer.ui {
+                ui.note_draft();
+            }
             let shell = &mut s.shell;
             shell
                 .away
@@ -1564,6 +1641,7 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     }
     // The window went to the tray: nothing typed into sign-in waits in it, nor a half-done step's proof.
     crate::frames::signin::wipe::on_window_closed(s);
+    crate::frames::account::on_window_closed(s);
     // The person left Beebeeb ("Locks again after: Immediately" locks).
     let shell = &mut s.shell;
     shell

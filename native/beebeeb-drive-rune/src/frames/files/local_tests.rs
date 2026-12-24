@@ -633,3 +633,21 @@ fn late_keep_answer_keeps_moved_to_trash_and_undo() {
     assert!(rt.state.actions.undo.is_empty());
     assert_eq!(rt.state.actions.trash.restoring.len(), 1, "Undo asked for it");
 }
+
+/// A kept file whose bytes are not here yet: the switch is on, its line says so, and no count or mark calls it here.
+#[test]
+fn a_kept_file_still_to_come_is_kept_and_not_here() {
+    use crate::frames::files::row_facts::details_of_row;
+    use crate::ui::file_list::PcState;
+    let mut rt = super::super::tests::runtime();
+    rt.state.select_only(6);
+    rt.state.listing.items[6].pc_status = Some("keeping".into());
+    let item = rt.state.listing.items[6].clone();
+    assert!(rt.state.selection_is_kept(), "the switch is on, and a press takes it off");
+    assert!(!rt.state.selection_is_on_this_pc() && item.is_online_only());
+    let facts = details_of_row(&item, "Files");
+    let not_yet = concat!("Not on ", beebeeb_engine::device_word!(), " yet");
+    assert!(facts.kept_offline && facts.offline_note.starts_with(not_yet));
+    let state = PcState::of(item.pc_status.as_deref()).unwrap();
+    assert_eq!((state.id(), state.name()), ("downloading", not_yet));
+}

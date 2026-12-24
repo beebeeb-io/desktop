@@ -16,7 +16,7 @@
 //! BLOCKS on the local state and (for cancel) the file system: a worker's. Must not: log or `Debug` a name or a
 //! folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{CredentialStores, Engine, LocalStateRefused};
@@ -115,7 +115,7 @@ pub enum CancelOutcome {
     RecycleFailed,
 }
 
-fn unix_now() -> i64 {
+pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -164,10 +164,19 @@ impl<C: CredentialStores> Engine<C> {
         let mut stopped = Vec::new();
         let mut moves = Vec::new();
         let mut waits = Vec::new();
+        // New files that stay here for now: a save made in the app waits behind the file's own upload, which says so.
+        let held: HashSet<&str> = queue
+            .iter()
+            .filter(|c| c.kind == "new_file" && matches!(c.group.as_str(), "waiting_for_key" | "waiting_for_folder"))
+            .filter_map(|c| c.file_id.as_deref())
+            .collect();
         for change in &queue {
             let Some(file_id) = change.file_id.clone() else {
                 continue;
             };
+            if change.kind == "edit" && held.contains(file_id.as_str()) {
+                continue;
+            }
             let (name, folder) = leaf(&change.path);
             let size = sizes.get(&file_id).copied().unwrap_or(0).max(0) as u64;
             let mut row = UploadRow {
@@ -179,7 +188,8 @@ impl<C: CredentialStores> Engine<C> {
                 new_file: change.kind == "new_file",
                 stands: UploadStands::Waiting,
             };
-            if is_problem(change) {
+            // Its folder does not go up by itself, so this file is not on its way either.
+            if is_problem(change) || change.group == "waiting_for_folder" {
                 row.stands = UploadStands::Stopped {
                     words: reason_for(change)
                         .unwrap_or("It didn\u{2019}t sync. Nothing was lost.")

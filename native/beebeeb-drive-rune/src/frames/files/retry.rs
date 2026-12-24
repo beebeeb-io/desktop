@@ -87,7 +87,8 @@ impl State {
         offers_try_again(action)
             && !matches!(
                 why,
-                ActionError::NotOnThisSystem
+                ActionError::Protected
+                    | ActionError::NotOnThisSystem
                     | ActionError::HoldsKept
                     | ActionError::NotYet
                     | ActionError::NotAFile
@@ -97,6 +98,9 @@ impl State {
                     | ActionError::NameSharedButCase
                     | ActionError::NameNotAllowed
                     | ActionError::PinLimit
+                    | ActionError::OutOfReach
+                    | ActionError::OwnersTrash
+                    | ActionError::SomebodyElses
             )
             && match action {
                 Action::Upload => !matches!(&self.actions.retry_upload, Some((_, files)) if files.is_empty()),

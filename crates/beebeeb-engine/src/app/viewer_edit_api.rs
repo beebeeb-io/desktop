@@ -421,9 +421,14 @@ pub struct EditFacts {
     pub kept: bool,
     /// The account may change the file.
     pub can_write: bool,
+    /// The account may delete the file: it may change it, and it is not what somebody shared itself.
+    pub can_trash: bool,
     /// The version the local state holds is one the saves of the asking opening became (a save answered
     /// [`SaveEnd::Queued`] included, once it landed): not another device's, and not another opening's.
     pub own: bool,
+    /// A new file in a folder somebody else shared, whose newest bytes are staged on this PC: this version does not send
+    /// it, so it has no version, and a save of it is answered [`SaveEnd::OnlyHere`].
+    pub only_here: bool,
 }
 
 /// Why nothing was done.
@@ -455,6 +460,9 @@ pub enum SaveEnd {
     /// Stored on this PC; the upload is not done yet (it is sent as soon as Beebeeb can be reached). `base`: the
     /// version it was saved from (the one this save continued from, which the view's text is then based on).
     Queued { base: i64 },
+    /// Stored on this PC with the file, which is a new one in a folder somebody else shared: this version sends neither.
+    /// `base`: as for [`Self::Queued`].
+    OnlyHere { base: i64 },
     /// mac-254: stored on this PC for good (the sealed blob staged, the op queued) and on its way to Beebeeb in the
     /// background; the answer does not wait for the server. Its landing (or its refusal as stale) is told by the
     /// version the file is at, as an offline save's is. `base`: as for [`Self::Queued`].
@@ -480,6 +488,8 @@ mod viewer_edit_superseded_tests;
 pub struct NewCopy {
     pub id: String,
     pub name: String,
+    /// It is a new file in a folder somebody else shared: this version does not send it.
+    pub only_here: bool,
 }
 
 impl<C: CredentialStores> Engine<C> {
@@ -505,17 +515,23 @@ impl<C: CredentialStores> Engine<C> {
                     })
                     .contains_key(&contract.current_version)
                 });
-                Ok::<_, rusqlite::Error>((contract, own))
+                let new = contract.as_ref().is_some_and(|contract| contract.current_version <= 0);
+                let only_here = new
+                    && db.is_new_in_share(file_id)?
+                    && db.staged_save_source(file_id)?.is_some_and(|save| !save.parked);
+                Ok::<_, rusqlite::Error>((contract, own, only_here))
             })
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?;
-        let (contract, own) = read;
+        let (contract, own, only_here) = read;
         let contract = contract.ok_or(EditRefused::Unavailable)?;
         Ok(EditFacts {
             version: contract.current_version,
             kept: contract.effective_pin_state() == PinState::Pinned,
             can_write: contract.can_write(),
+            can_trash: contract.can_write() && !contract.is_share_root(),
             own,
+            only_here,
         })
     }
 
@@ -582,6 +598,39 @@ impl<C: CredentialStores> Engine<C> {
                 token: Some(token),
             },
         )
+    }
+
+    /// The write a save of the opening `opening` goes after when the opening has no queued save of its own, for a new file
+    /// in a folder somebody else shared, whose writes stay in the queue: the file's own create while nothing else is
+    /// queued for its content, or a save the window made before a lock. The opening carries it on. `None`: any other file,
+    /// or the newest write is somebody else's.
+    fn write_that_stays_here(
+        &self,
+        state: &super::owned_state::OwnedState<'_>,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+    ) -> Option<String> {
+        use crate::state_db::OperationKind;
+        let own = self.acct.viewer_saves.ops_of(file_id, opening);
+        let read = state.with(|db| {
+            if !db.is_new_in_share(file_id)? {
+                return Ok(None);
+            }
+            let Some(save) = db.staged_save_source(file_id)?.filter(|save| !save.parked) else {
+                return Ok(None);
+            };
+            let writes: Vec<String> = db
+                .list_operations_for_file(file_id)?
+                .into_iter()
+                .filter(|op| matches!(op.kind, OperationKind::UploadFile | OperationKind::UploadVersion))
+                .map(|op| op.op_id)
+                .collect();
+            let follows = own.contains(&save.op_id) || writes == [save.op_id.as_str()];
+            Ok::<_, rusqlite::Error>(follows.then_some(save))
+        });
+        let save = read.ok()?.ok()??;
+        self.continue_unsent_save(session, file_id, opening, &save).then_some(save.write_id)
     }
 
     /// The opening `opening` of `file_id` goes on from `earlier` with the person's edit still in the window (the same
@@ -800,7 +849,8 @@ impl<C: CredentialStores> Engine<C> {
                 .and_then(crate::write_token::parse_token)
                 .map(|token| token.write_id)
         })
-        .flatten();
+        .flatten()
+        .or_else(|| self.write_that_stays_here(&state, session, file_id, opening));
         let chain = own_write.map_or(ChainAfter::Nothing, ChainAfter::Only);
         // A save this opening made that the server refused is replaced by this one, in the accept's transaction.
         let replaces = saves.ops_of(file_id, opening);
@@ -849,6 +899,12 @@ impl<C: CredentialStores> Engine<C> {
         }
         let queued_ms = began.elapsed().as_millis() as u64;
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
+        // A new item in a folder somebody else shared is not sent yet (`state_db/new_in_share.rs`): the save is stored
+        // here with it, and there is no upload to wait for or to speak of.
+        let only_here = state.with(|db| db.is_new_in_share(file_id)).map_err(|_| EditRefused::NotSignedIn)?;
+        if matches!(only_here, Ok(true)) {
+            return Ok(SaveEnd::OnlyHere { base });
+        }
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
         // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
@@ -1134,7 +1190,13 @@ impl<C: CredentialStores> Engine<C> {
                     credentials.0.clone(),
                     *credentials.1,
                 ));
-                EngineBridge::new(self.identity, db.clone(), api)
+                // The runner's own pass requests: while a release waits for its pass, this sends nothing either.
+                EngineBridge::new(self.identity, db.clone(), api).with_resume(crate::runner::ResumeTicket {
+                    asked: self.acct.auth_resume_asked.clone(),
+                    done: self.acct.auth_resume_done.clone(),
+                    pass_wanted: self.acct.reconcile_pass_wanted.clone(),
+                    pass_served: self.acct.reconcile_pass_served.clone(),
+                })
             })
             .ok()?;
         Some((bridge, root))
@@ -1222,7 +1284,10 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Failed)?;
         match outcome {
-            FinderWriteOutcome::Queued { file_id: Some(id), .. } => Ok(NewCopy { id, name }),
+            FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
+                let only_here = matches!(state.with(|db| db.is_new_in_share(&id)), Ok(Ok(true)));
+                Ok(NewCopy { id, name, only_here })
+            }
             _ => Err(EditRefused::Failed),
         }
     }

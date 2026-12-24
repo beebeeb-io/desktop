@@ -100,7 +100,7 @@ pub const INTENT_LIMIT: usize = 32;
 pub struct BackupsUi {
     /// `None`: nothing answers for Backups yet (a build that ships before the engine lane
     /// wires it). The view then draws the shell's "not built yet" frame.
-    source: Option<Box<dyn BackupsSource>>,
+    pub(crate) source: Option<Box<dyn BackupsSource>>,
     pub page: Page,
     pub dialog: Option<Dialog>,
     /// The authenticator code being typed. Secure: wiped on drop, on close and after use.
@@ -766,17 +766,19 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     ui.mail_answered();
     let m = ev.mods;
     let plain = !m.cmd && !m.ctrl && !m.alt && !m.logo;
+    // Enter with a modifier answers nothing: Rune hands it on even while Cancel has the keyboard.
+    let enter = ev.key == Key::Enter && m == rune::Mods::default();
     // Delete this backup takes a password in a text field of its own (the field has the keys); Mail Backup's
     // turn-off still takes the code boxes.
     if ui.dialog.as_ref().is_some_and(|d| matches!(d, Dialog::DeleteDevice(_)))
-        && ev.key == Key::Enter
+        && enter
         && ui.code_len() > 0
     {
         ui.delete_device();
         return true;
     }
     // DW-1410's second step takes the password in its own field too.
-    if ui.stop_asks_password() && ev.key == Key::Enter && ui.code_len() > 0 {
+    if ui.stop_asks_password() && enter && ui.code_len() > 0 {
         ui.stop_folder_to_trash();
         return true;
     }
@@ -791,7 +793,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 ui.erase_code_digit();
                 return true;
             }
-            Key::Enter if ui.code_len() == CODE_LEN => {
+            Key::Enter if enter && ui.code_len() == CODE_LEN => {
                 ui.mail_turn_off();
                 return true;
             }

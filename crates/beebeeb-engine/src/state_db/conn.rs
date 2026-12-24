@@ -115,7 +115,10 @@ pub(super) fn get_file_conn<C: std::ops::Deref<Target = Connection>>(
     }
 }
 
-/// [`StateDb::record_local_write`] on an open connection or transaction.
+/// A local content write is queued: the row is `Uploading` and describes
+/// the bytes the write holds (`size_bytes`, `modified_at`). Path, content
+/// hash and the remote stamp are left alone, so the content version does
+/// not move until the upload lands. A missing row is left missing.
 pub(super) fn record_local_write_conn<C: std::ops::Deref<Target = Connection>>(
     conn: &C,
     file_id: &str,
@@ -239,7 +242,8 @@ pub(super) fn insert_operation_conn(conn: &Connection, op: &PendingOperation) ->
             OperationPauseReason::FoundWhilePaused.as_str()
         ],
     )?;
-    Ok(())
+    // In the caller's transaction where there is one: an earlier save of the item is never overtaken by this op.
+    settling::end_waits_for_op_conn(conn, op)
 }
 
 /// Spec §7.2 (final review): the path sweeps' last step, in their transaction, after their
@@ -292,10 +296,12 @@ pub(super) fn rehome_kept_row_conn<C: std::ops::Deref<Target = Connection>>(conn
         // sends the top level.
         let metadata_json = metadata_json.map(|raw| match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(mut metadata) if metadata["operation"].as_str() != Some("create_file") && metadata.is_object() => {
+                // One that moved the file already left the folder it recorded: the server still has the file there.
+                let moved_before = metadata["parent_changed"] == true;
                 metadata["parent_changed"] = serde_json::json!(true);
                 // P2-3: the folder it left is the source the adoption guard
                 // names; the row is already at the top level.
-                if let Some(parent) = &row.parent_id {
+                if let Some(parent) = row.parent_id.as_ref().filter(|_| !moved_before) {
                     metadata["vacated_parent_id"] = serde_json::json!(parent);
                 }
                 metadata.to_string()
@@ -334,6 +340,127 @@ pub(super) fn queued_save_move_conn<C: std::ops::Deref<Target = Connection>>(
         }
     }
     Ok((false, None))
+}
+
+/// Audit S12: whether a queued File Provider save of `file_id`, parked or not, renamed the file: a save after it sends
+/// that name too. One accepted by an older version did not record it and counts as a rename, as it was sent then; a
+/// create gives the file its name itself.
+pub(super) fn queued_save_rename_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue
+           WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+             AND CASE WHEN json_valid(metadata_json)
+                 THEN json_extract(metadata_json, '$.operation') IS NOT 'create_file'
+                      AND COALESCE(json_extract(metadata_json, '$.name_changed'), 1) = 1
+                 ELSE 1 END)",
+        params![file_id],
+        |row| row.get(0),
+    )
+}
+
+/// Audit S12: whether this device has a rename (first) or a move (second) of `file_id` that the server does not have
+/// yet. A `local_rename` op holds both until it is gone, parked included, as in `upsert_server_file_row`; so does a
+/// Finder rename or move that can still be sent, and a create, whose item the server has no word on. 0.9.4: a rename holds
+/// only the name, but on macOS. A save holds what it says it changed; one accepted by an older version did not say, and
+/// holds.
+pub(super) fn own_place_unsent_conn(conn: &Connection, file_id: &str) -> Result<(bool, bool)> {
+    conn.query_row(
+        "WITH ops AS (
+             SELECT kind, write_id, attempts < max_attempts AND COALESCE(paused_reason, '') != 'permission' AS live,
+                    CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS meta
+             FROM operation_queue WHERE file_id = ?1),
+         held AS (
+             SELECT CASE WHEN kind IN ('rename_file', 'move_file')
+                         THEN live OR COALESCE(json_extract(meta, '$.local_rename'), 0) = 1
+                         WHEN kind IN ('upload_version', 'upload_file')
+                         THEN COALESCE(json_extract(meta, '$.operation'), '') = 'create_file'
+                         ELSE kind = 'create_folder' END AS both,
+                    ?2 AND kind = 'rename_file' AS name_only,
+                    kind IN ('upload_version', 'upload_file') AS upload, write_id IS NOT NULL AS accepted, meta
+             FROM ops)
+         SELECT COALESCE(MAX(both OR (upload AND COALESCE(json_extract(meta, '$.name_changed'), accepted))), 0),
+                COALESCE(MAX((both AND NOT name_only)
+                             OR (upload AND COALESCE(json_extract(meta, '$.parent_changed'), accepted))), 0)
+         FROM held",
+        params![file_id, super::files::RENAME_HOLDS_THE_NAME_ONLY],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+/// The row of `file_id` goes to `new_path` in `new_parent_id`, a folder with everything below it, for a change made on
+/// this PC. Queued fetches write there. `old_path` is where the row was. Where the entry is, the caller says in the same
+/// transaction: it went along ([`forget_place_conn`](super::moved_places::forget_place_conn)), it is at another place
+/// ([`entry_is_at_conn`]), or it did not move, and then the line the trigger wrote or left is right.
+pub(super) fn move_row_with_entry_conn(
+    conn: &Connection,
+    file_id: &str,
+    old_path: &str,
+    new_path: &str,
+    new_parent_id: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+        params![file_id, new_path, new_parent_id],
+    )?;
+    // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
+    // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
+    // each row is rebuilt in its own form.
+    let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
+    conn.execute(
+        "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                 || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+         WHERE EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'folder')
+           AND file_id IN (WITH RECURSIVE d(id) AS (
+                  SELECT file_id FROM files WHERE parent_id = ?1
+                  UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+              SELECT id FROM d)
+           AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+        params![file_id, old_trim, new_trim],
+    )?;
+    // A queued hydrate writes where the file is now, never over a new file at the old name. By the op's own row (its
+    // primary key), never by a search for what is in the folder.
+    conn.execute(
+        "UPDATE operation_queue SET target_path = (SELECT path FROM files WHERE file_id = operation_queue.file_id)
+         WHERE kind = 'hydrate_file' AND target_path IS NOT NULL
+           AND EXISTS (SELECT 1 FROM files AS f WHERE f.file_id = operation_queue.file_id
+                         AND (f.file_id = ?1 OR substr(TRIM(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
+        params![file_id, new_trim],
+    )?;
+    Ok(())
+}
+
+/// A folder's row went from `old_path` to `new_path` for a change made on this PC: the places that waiting renames of what
+/// is in it left follow. Not `op_id`'s, the folder's own.
+pub(super) fn vacated_paths_follow_conn(conn: &Connection, old_path: &str, new_path: &str, op_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+             ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+         WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+           AND CASE WHEN json_valid(metadata_json)
+                    THEN json_extract(metadata_json, '$.local_rename') = 1
+                         AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                             = ?1 || '/' END",
+        params![old_path.trim_matches('/'), new_path.trim_matches('/'), op_id],
+    )?;
+    Ok(())
+}
+
+/// The entry of `file_id` is at `name` in the folder `folder` (`None`: `name` is its whole path), which is not its row's
+/// place: its line says so, whatever it said. It is moved from `due` (Unix seconds) on.
+pub(super) fn entry_is_at_conn(
+    conn: &Connection,
+    file_id: &str,
+    folder: Option<&str>,
+    name: &str,
+    due: i64,
+) -> Result<()> {
+    super::moved_places::forget_place_conn(conn, file_id)?;
+    conn.execute(
+        "INSERT INTO moved_places(file_id, parent_id, name, retry_at, since)
+         VALUES (?1, ?2, ?3, ?4, CAST(strftime('%s', 'now') AS INTEGER))",
+        params![file_id, folder, name, due],
+    )?;
+    Ok(())
 }
 
 /// The name and parent a File Provider save was made under, applied in its accept (spec §7.2).
@@ -675,6 +802,45 @@ pub(super) fn predecessor_conn(conn: &Connection, write_id: &str) -> Result<Opti
     .optional()
 }
 
+/// N's metadata as it takes over the save W. When W moved the file and the server has not heard of it, the server has the
+/// file in the folder W left: N moves it from there, also when N itself took it on from W's folder. Not when N put the
+/// file back in that folder.
+fn with_the_move_of_conn(
+    conn: &Connection,
+    n: &PendingOperation,
+    w: &Predecessor,
+    w_metadata: &serde_json::Value,
+) -> Result<Option<String>> {
+    let left = w_metadata["vacated_parent_id"].as_str();
+    if w_metadata["parent_changed"] != true || left == n.parent_id.as_deref() {
+        return Ok(n.metadata_json.clone());
+    }
+    // W's session, or W itself once that is gone (null: the top level).
+    let folder = |parent: &Option<String>| parent.clone().filter(|id| !id.is_empty());
+    let moved_to = w_metadata.get("moved_to").map(|to| to.as_str().map(str::to_string));
+    let sent = moved_to == Some(folder(&w.parent_id))
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_resume WHERE op_id = ?1 AND metadata_applied != 0)",
+            params![w.op_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let metadata = n.metadata_json.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let Some(mut metadata) = metadata.filter(serde_json::Value::is_object) else {
+        return Ok(n.metadata_json.clone());
+    };
+    if sent {
+        // N is for the folder the server has the file in: a save after N asks N.
+        if folder(&n.parent_id) == folder(&w.parent_id) {
+            metadata["moved_to"] = serde_json::json!(folder(&n.parent_id));
+        }
+        return Ok(Some(metadata.to_string()));
+    }
+    metadata["parent_changed"] = serde_json::json!(true);
+    // Null: the top level.
+    metadata["vacated_parent_id"] = serde_json::json!(left);
+    Ok(Some(metadata.to_string()))
+}
+
 /// §8.4: successor N takes parked predecessor W's role. N's bytes contain W's (§8.2,
 /// last point), so no byte the person saved is lost. W's op and resume row are removed
 /// and its payload is journalled for release; the caller unlinks it after the commit
@@ -687,13 +853,14 @@ pub(super) fn hand_over_conn(
     n: &PendingOperation,
     w: &Predecessor,
 ) -> Result<()> {
-    let w_is_create = w
+    let w_metadata: serde_json::Value = w
         .metadata_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .is_some_and(|m| m["operation"].as_str() == Some("create_file"));
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let w_is_create = w_metadata["operation"].as_str() == Some("create_file");
     // A Finder create is `upload_version` with `"operation": "create_file"`.
-    // N takes W's create: W's kind, parent and path, and N's metadata as a create.
+    // N takes W's create: W's kind, parent (unless N moved the file) and path, and N's metadata as a create.
     let (kind, parent_id, target_path, metadata_json) = if w_is_create {
         let mut metadata: serde_json::Value = n
             .metadata_json
@@ -701,12 +868,19 @@ pub(super) fn hand_over_conn(
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         metadata["operation"] = serde_json::json!("create_file");
+        // N moved the file too: it is made in the folder N put it in, and there is no move left to send.
+        let moved = metadata["parent_changed"] == true;
         if let Some(map) = metadata.as_object_mut() {
             map.remove("base_version_identifier");
+            if moved {
+                map.insert("parent_changed".into(), serde_json::json!(false));
+                map.remove("vacated_parent_id");
+                map.remove("owner_only");
+            }
         }
         (
             w.kind.clone(),
-            w.parent_id.clone(),
+            if moved { n.parent_id.clone() } else { w.parent_id.clone() },
             w.target_path.clone(),
             Some(metadata.to_string()),
         )
@@ -715,7 +889,7 @@ pub(super) fn hand_over_conn(
             n.kind.as_str().to_string(),
             n.parent_id.clone(),
             n.target_path.clone(),
-            n.metadata_json.clone(),
+            with_the_move_of_conn(conn, n, w, &w_metadata)?,
         )
     };
     let moved = conn.execute(

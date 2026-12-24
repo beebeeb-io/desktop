@@ -96,7 +96,8 @@ fn unknown_paths(db: &StateDb) -> anyhow::Result<HashMap<String, crate::unknown_
         paths.insert(path_key(&path), ExpectedAt::OrphanCandidate);
     }
     for row in db.list_guarded()? {
-        paths.insert(path_key(&row.path), ExpectedAt::Guarded(row.file_id));
+        let on_disk = db.disk_path_of(&row.file_id, &row.path)?;
+        paths.insert(path_key(&on_disk), ExpectedAt::Guarded(row.file_id));
     }
     Ok(paths)
 }
@@ -161,9 +162,17 @@ pub fn purge(
             let mut kept: Vec<Kept> = Vec::new();
             let unknown_set = unknown_paths(db)?;
             if let Some(root) = root {
-                let known: HashMap<_, _> = rows
+                // By where each entry is on disk (`state_db::moved_places`); its identity is checked before it goes.
+                let placed =
+                    crate::engine_bridge::rows_where_they_are(db, rows.iter().map(|r| (r.clone(), false)).collect())?;
+                // An item in the Trash keeps its old path, which a live item can have now: the live one is last and counts.
+                let (trashed, live): (Vec<_>, Vec<_>) = placed
                     .iter()
-                    .map(|r| (r.path.trim_start_matches('/').replace('/', "\\"), r))
+                    .partition(|(r, _)| r.status == crate::state_db::FileStatus::Trashing);
+                let known: HashMap<_, _> = trashed
+                    .into_iter()
+                    .chain(live)
+                    .map(|(r, _)| (r.path.trim_start_matches('/').replace('/', "\\"), r))
                     .collect();
                 anyhow::ensure!(
                     root.is_dir(),
@@ -311,6 +320,21 @@ fn prepare(
         } else if let Some(expected) = unknown_set.get(&relative).filter(|_| !path.is_dir())
             && prepare_unknown(db, &path, &relative, expected, unknown, kept, handles)?
         {
+            continue;
+        }
+        // The app's own folder for what others shared has no row. It goes like any folder; what is in it is asked one by one.
+        if crate::shared_container::is_container(&relative)
+            && !known.contains_key(&relative)
+            && std::fs::symlink_metadata(&path)?.is_dir()
+        {
+            directories.push(
+                std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
+                    .share_mode(FILE_SHARE_READ.0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(&path)?,
+            );
+            prepare(db, root, &path, known, unknown_set, unknown, keep_dir, kept, handles, directories)?;
             continue;
         }
         let Some(row) = known.get(&relative) else {
@@ -533,9 +557,13 @@ fn prepare_unknown(
     // path goes through the ordinary rules, which refuse unsent changes.
     let (placeholder, identity) = super::placeholders::handle_identity(&file);
     let owner = match identity.as_deref() {
-        Some(id) => db
-            .get_file(id)?
-            .map(|row| (row.path, db.has_agreed_content(id).unwrap_or(true))),
+        Some(id) => match db.get_file(id)? {
+            Some(row) => Some((
+                db.disk_path_of(id, &row.path)?,
+                db.has_agreed_content(id).unwrap_or(true),
+            )),
+            None => None,
+        },
         None => None,
     };
     let rel_db = relative.replace('\\', "/");
