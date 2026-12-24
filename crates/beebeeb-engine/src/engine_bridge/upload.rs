@@ -1386,10 +1386,20 @@ fn edited_sibling_name(name: &str, n: u32) -> String {
     } else {
         format!(" (edited {n})")
     };
-    match extension {
+    let marked = match extension {
         Some(extension) => format!("{stem}{suffix}.{extension}"),
         None => format!("{stem}{suffix}"),
+    };
+    // A file request can be for a name that is never sent when new (`.part`, `.tmp`, `.crdownload`, `~`, `~$…`): the
+    // edited copy is a new file, so its name must be one that is sent.
+    if !crate::engine_bridge::is_ignored_finder_name(&marked) {
+        return marked;
     }
+    let plain = format!("{name}{suffix}");
+    if !crate::engine_bridge::is_ignored_finder_name(&plain) {
+        return plain;
+    }
+    format!("{suffix} {name}").trim_start().to_string()
 }
 
 /// `leaf` beside the row at `path`: the same parent directory, a new name.

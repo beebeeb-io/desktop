@@ -272,12 +272,18 @@ pub fn is_in_the_folder_on_disk(
     target: Option<&FileEntry>,
 ) -> Result<bool, DriveError> {
     let target_id = target.map(|folder| folder.file_id.as_str());
-    if entry.parent_id.as_deref() == target_id
-        || db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_none()
-    {
+    if entry.parent_id.as_deref() == target_id {
         return Ok(false);
     }
     let on_disk = db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+    // A name the account has and Windows refuses has no entry on disk: there is nothing to move there, and the move
+    // is sent through the queue, which keeps the account's name (`queued::move_items`).
+    if cfg!(target_os = "windows") && !entry.path.is_empty() && !crate::stored_path::has_place_on_windows(on_disk.trim_matches('/')) {
+        return Ok(true);
+    }
+    if db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_none() {
+        return Ok(false);
+    }
     let folder = on_disk.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder);
     Ok(folder.to_lowercase() == folder_on_disk(db, target_id, &folder_rel(target))?.to_lowercase())
 }

@@ -1174,7 +1174,7 @@ fn event_row(
     // A walk was here first, and the line says already where this rename took the entry. Not by this process, so it is
     // the person's all the same; a program that puts its document back from a temporary name changed nothing.
     if check == ProtectionCheck::Check
-        && !crate::engine_bridge::is_ignored_finder_name(name)
+        && (!crate::engine_bridge::is_ignored_finder_name(name) || crate::engine_bridge::is_left_out_only_when_new(name))
         && let Some(to) = renamed_to.and_then(|to| crate::engine_bridge::relative_db_path(sync_root, to))
         && same_place(&own_place, &to)
         && !same_place(&row.path, &to)
@@ -1182,7 +1182,7 @@ fn event_row(
     {
         return Ok(Some(row));
     }
-    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
+    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) && !crate::engine_bridge::is_left_out_only_when_new(name) {
         renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
     } else {
         // Or where the last event about it took it: renamed, and changed again before that was handled.

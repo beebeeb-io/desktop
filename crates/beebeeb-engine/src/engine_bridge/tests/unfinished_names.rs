@@ -81,3 +81,76 @@ fn a_download_still_being_written_is_sent_once_it_has_its_name() {
     assert_eq!(due[0].op_id, queued[0].op_id);
     drop(server.finish());
 }
+
+/// W22 (c): a rename of an item in the account to a name that ends in `.part`, `.tmp`, `.crdownload` or `~`, and a
+/// move of such a file, is sent; a new item with such a name is still left out.
+#[tokio::test]
+async fn a_rename_to_an_unfinished_name_and_a_move_of_such_a_file_are_sent_once_it_is_in_the_account() {
+    const KEY: [u8; 32] = [152u8; 32];
+    const OTHER: &str = "a2210000-0000-4000-8000-000000000001";
+    const GEAR: &str = "a2210000-0000-4000-8000-000000000002";
+    let (dir, sync_root, server, bridge) = rule3_setup(KEY);
+    let names = [
+        ("report.txt", "report.part"),
+        ("temp.txt", "temp.tmp"),
+        ("down.txt", "down.crdownload"),
+        ("back.txt", "back.txt~"),
+    ];
+    for (from, _) in names {
+        std::fs::write(sync_root.join(from), b"bytes").unwrap();
+    }
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
+    crate::watcher::run_one_scan(&bridge, &sync_root);
+    drain_upload_queue(&bridge, &sync_root).await;
+    for (from, to) in names {
+        let (a, b) = (sync_root.join(from), sync_root.join(to));
+        let id = bridge.db.get_file_by_path(from).unwrap().unwrap().file_id;
+        std::fs::rename(&a, &b).unwrap();
+        crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
+        let row = bridge.db.get_file(&id).unwrap().unwrap();
+        assert_eq!(row.path, to, "the row took the new name");
+        let ops = bridge.db.list_operations_for_file(&id).unwrap();
+        assert_eq!(ops.len(), 1, "{to}: the rename is sent");
+        assert_eq!(ops[0].kind, OperationKind::RenameFile, "{to}");
+        assert_eq!(ops[0].target_path.as_deref(), Some(to), "{to}");
+        let metadata: serde_json::Value =
+            serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["local_rename"], true, "{to}");
+        assert!(metadata["name_encrypted"].is_string(), "{to}: the new name is sent: {metadata}");
+        assert!(bridge.db.has_queued_local_rename(&id).unwrap(), "{to}");
+    }
+
+    // A move of a file the account has under such a name: the folder changes, the name stays.
+    use crate::file_ops::{queued, resolve, resolve_folder};
+    seed_folder_row(&bridge, OTHER, "Other");
+    seed_bridge_row(&bridge, GEAR, "gear.part", None, FileStatus::CloudOnly, 0);
+    let gear = resolve(bridge.db(), GEAR).unwrap();
+    let other = resolve_folder(bridge.db(), Some(OTHER)).unwrap();
+    let mut ids = Vec::new();
+    queued::move_items(&bridge, &[gear], other.as_ref(), &mut ids).unwrap();
+    assert_eq!(ids, vec![GEAR.to_string()]);
+    assert_eq!(bridge.db.get_file(GEAR).unwrap().unwrap().path, "Other/gear.part");
+    let ops = bridge.db.list_operations_for_file(GEAR).unwrap();
+    assert_eq!(ops.len(), 1, "the move is sent");
+    assert_eq!(ops[0].kind, OperationKind::MoveFile);
+    assert_eq!(ops[0].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(ops[0].target_path.as_deref(), Some("gear.part"));
+    let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["name_changed"], false);
+    assert!(metadata["name_encrypted"].is_null());
+    assert!(bridge.db.has_queued_local_rename(GEAR).unwrap());
+
+    // A new item with such a name is still left out (on a Mac such a name is an ordinary one).
+    if !cfg!(target_os = "macos") {
+        let contents = dir.path().join("fresh");
+        std::fs::write(&contents, b"fresh").unwrap();
+        for name in ["fresh.part", "fresh.tmp", "fresh.crdownload", "fresh~"] {
+            let write = bridge
+                .queue_file_provider_create(finder_file_target(None, name, &contents, None))
+                .unwrap();
+            assert!(matches!(write.outcome, FinderWriteOutcome::Ignored { .. }), "{name}: never sent when new");
+        }
+    }
+    drop(server.finish());
+}

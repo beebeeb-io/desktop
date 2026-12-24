@@ -52,6 +52,21 @@ pub fn is_temporary_name(name: &str) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+/// Whether moving an online-only item's entry ends with it in sync: only when nothing of it waits to be sent.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn mark_in_sync_after_move(db: &StateDb, file_id: &str, renames_waiting: &RenamesWaiting<'_>) -> bool {
+    let Ok(Some(row)) = db.get_file(file_id) else {
+        return false;
+    };
+    if row.is_dir() || row.status != FileStatus::CloudOnly || renames_waiting.holds(file_id) {
+        return false;
+    }
+    let waiting = |asked: rusqlite::Result<bool>| asked.unwrap_or(true);
+    !waiting(db.has_finder_write(file_id))
+        && !waiting(db.sync_folder_upload_queued(file_id))
+        && !waiting(db.has_queued_local_rename(file_id))
+}
+
 /// The items whose entry was renamed or moved on this PC and is not sent yet (`EngineBridge::renames_waiting`). An item
 /// with nothing at its place is given up only when none of them can have taken its entry along.
 pub(crate) struct RenamesWaiting<'a> {

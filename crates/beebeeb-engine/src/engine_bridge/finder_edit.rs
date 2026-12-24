@@ -441,7 +441,10 @@ impl EngineBridge {
         target: &FinderWriteTarget,
         guard: crate::backup_protect::DriveGuard,
     ) -> Result<Option<(String, Option<FileContractState>)>, EngineError> {
-        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some())
+        let of_the_account = target.file_id.as_deref().is_some_and(|id| {
+            matches!(self.db.get_file(id), Ok(Some(row)) if row.status != crate::state_db::FileStatus::Trashing)
+        });
+        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some() || of_the_account)
             && is_left_out_only_when_new(&target.filename);
         if !self.is_stopping() && is_ignored_finder_name(&target.filename) && !the_items_own {
             return Ok(None);

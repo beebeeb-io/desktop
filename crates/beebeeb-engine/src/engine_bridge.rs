@@ -343,6 +343,7 @@ mod tests {
     mod finder_queue_6;
     mod finder_same_content; // dm-214: a modify with the file's own bytes queues no upload.
     mod first_list_retry; // fa2: a first list that failed is asked for again on a fast ladder (a Mac).
+    mod follow_places_marks; // W22 (a): an online-only file moved here is marked in sync only when nothing of it waits.
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
     mod ipc;
@@ -650,7 +651,8 @@ pub use landing::{
     FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
 mod ignored_names;
-use ignored_names::{is_left_out_only_when_new, wait_for_an_unfinished_file};
+use ignored_names::wait_for_an_unfinished_file;
+pub(crate) use ignored_names::is_left_out_only_when_new;
 pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 

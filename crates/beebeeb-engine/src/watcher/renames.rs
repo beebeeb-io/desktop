@@ -119,7 +119,9 @@ fn was_at(
     }
     let source = event.filter(|event| !event.by_this_process).and_then(|event| {
         let rel = crate::engine_bridge::relative_db_path(sync_root, event.source)?;
-        (rel != target_rel && !crate::engine_bridge::is_ignored_finder_name(name_of(&rel))).then_some((event.source, rel))
+        let leaf = name_of(&rel);
+        (rel != target_rel && (!crate::engine_bridge::is_ignored_finder_name(leaf) || crate::engine_bridge::is_left_out_only_when_new(leaf)))
+            .then_some((event.source, rel))
     });
     Ok(match source {
         Some((path, rel)) => {
@@ -238,7 +240,9 @@ pub(super) fn send_rename(
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
         return Rename::Known;
     };
-    if crate::engine_bridge::is_ignored_finder_name(name) || crate::follow_places::is_temporary_name(name) {
+    if crate::follow_places::is_temporary_name(name)
+        || (crate::engine_bridge::is_ignored_finder_name(name) && !crate::engine_bridge::is_left_out_only_when_new(name))
+    {
         return Rename::Known;
     }
     let there = || match live(db, file_id) {

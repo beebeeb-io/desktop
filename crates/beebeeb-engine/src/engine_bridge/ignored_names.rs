@@ -32,7 +32,7 @@ pub fn is_ignored_finder_name(name: &str) -> bool {
 
 /// A name that is never sent for a new file, only because of its ending: an item the account has keeps such a name, and
 /// its edits are sent.
-pub(super) fn is_left_out_only_when_new(name: &str) -> bool {
+pub(crate) fn is_left_out_only_when_new(name: &str) -> bool {
     left_out_only_when_new(name, ON_A_MAC)
 }
 

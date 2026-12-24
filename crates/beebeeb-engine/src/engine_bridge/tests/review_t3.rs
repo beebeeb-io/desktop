@@ -1249,3 +1249,111 @@ async fn review_p3_7_a_dangling_symlink_is_not_a_free_name() {
         "the copy lands at the next free name"
     );
 }
+
+/// W22 (d): an edit of a file request whose name is one never sent when new (`.part`, `.tmp`, `.crdownload`, `~`, or an
+/// Office lock `~$…`) is still sent: its edited copy gets a name that is sent, and the request row stays as it was.
+#[tokio::test]
+async fn review_w22_an_edit_of_a_file_request_with_an_unfinished_name_is_sent() {
+    use beebeeb_core::kdf::{MasterKey, derive_file_key};
+    let mac = cfg!(target_os = "macos");
+    for (n, name, expected) in [
+        (0u32, "report.tmp", if mac { "report (edited).tmp" } else { "report.tmp (edited)" }),
+        (
+            1,
+            "film.zip.crdownload",
+            if mac { "film.zip (edited).crdownload" } else { "film.zip.crdownload (edited)" },
+        ),
+        (2, "letter.txt~", if mac { "letter (edited).txt~" } else { "letter.txt~ (edited)" }),
+        (3, "gear.part", if mac { "gear (edited).part" } else { "gear.part (edited)" }),
+        (4, "~$budget.xlsx", "(edited) ~$budget.xlsx"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("sync");
+        std::fs::create_dir_all(sync_root.join("Inbox")).unwrap();
+        let bridge = test_bridge(&dir.path().join("state.db"));
+        seed_folder_row(&bridge, FOLDER, "Inbox");
+        seed_bridge_row(&bridge, REQUEST, &format!("Inbox/{name}"), Some(FOLDER), FileStatus::Local, 4);
+
+        let master = MasterKey::from_bytes([7; 32]);
+        let derived = derive_file_key(&master, REQUEST.as_bytes());
+        let sealed = beebeeb_core::encrypt::encrypt_name_for(
+            &derived,
+            name,
+            None,
+            beebeeb_core::chunk_stream::ExpectedChunkFormat::Unrecorded,
+        )
+        .unwrap();
+        bridge
+            .db()
+            .put_owned_key_record(&OwnedKeyRecord {
+                file_id: REQUEST.into(),
+                name_encrypted: sealed.clone(),
+                request_row: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let payload = dir.path().join("payload.bin");
+        std::fs::write(&payload, b"edit").unwrap();
+        let original_disk = sync_root.join("Inbox").join(name);
+        std::fs::write(&original_disk, b"original request bytes").unwrap();
+        let op = PendingOperation {
+            op_id: format!("op-request-unfinished-{n}"),
+            kind: OperationKind::UploadVersion,
+            file_id: Some(REQUEST.into()),
+            parent_id: Some(FOLDER.into()),
+            target_path: Some(format!("Inbox/{name}")),
+            metadata_json: Some(serde_json::json!({"name_encrypted": sealed, "content_type": "text/plain"}).to_string()),
+            payload_path: Some(payload.to_string_lossy().into_owned()),
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 25,
+            next_retry_at: 0,
+            last_error: None,
+            backup_source_key: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut errors = Vec::new();
+        let done = bridge
+            .upload_version(&op, None, &sync_root, &mut errors)
+            .await
+            .expect("a request-row edit with an unfinished name is re-planned, not refused");
+        assert!(matches!(done, OpDone::Remove { .. }), "{name}: the request op is done, not sent");
+
+        let rows = bridge.db().list_files().unwrap();
+        let created: Vec<_> = rows.iter().filter(|row| row.path == format!("Inbox/{expected}")).collect();
+        assert_eq!(created.len(), 1, "{name}: one new item named {expected}: {rows:?}");
+        let fresh = &created[0].file_id;
+        assert_ne!(fresh, REQUEST, "{name}: the request row is never the upload target");
+        assert_eq!(
+            bridge.db().get_file(REQUEST).unwrap().unwrap().path,
+            format!("Inbox/{name}"),
+            "{name}: the request row is unchanged"
+        );
+        assert!(
+            bridge.db().list_operations_for_file(REQUEST).unwrap().is_empty(),
+            "{name}: nothing goes under the request row"
+        );
+        let ops = bridge.db().list_operations_for_file(fresh).unwrap();
+        let upload = ops
+            .iter()
+            .find(|queued| queued.kind == OperationKind::UploadVersion)
+            .expect("the new item carries the version upload");
+        let metadata: serde_json::Value =
+            serde_json::from_str(upload.metadata_json.as_deref().expect("the create carries metadata")).unwrap();
+        let name_encrypted = metadata["name_encrypted"].as_str().expect("the create seals a name");
+        let key = derive_file_key(&master, fresh.as_bytes());
+        let decoded = beebeeb_core::encrypt::decrypt_name_metadata_with_key(&key, name_encrypted)
+            .expect("the copy's name opens under the fresh id's derived key");
+        assert_eq!(decoded.name, expected, "{name}: the copy's name is one that is sent");
+        let copied = std::fs::read(upload.payload_path.as_deref().expect("the create carries the copy")).unwrap();
+        assert_eq!(copied, b"edit", "{name}: the copy holds the edit");
+        assert_eq!(
+            std::fs::read(&original_disk).unwrap(),
+            b"original request bytes",
+            "{name}: the request row's bytes are never rewritten"
+        );
+    }
+}

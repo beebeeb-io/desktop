@@ -284,7 +284,9 @@ pub(crate) fn entry_found(
         return Ok(EntryFound::InPlace(row));
     }
     // A program puts the document under a name like this while it saves; that is nobody's rename.
-    if path.file_name().and_then(|name| name.to_str()).is_none_or(is_ignored_finder_name) {
+    if path.file_name().and_then(|name| name.to_str()).is_none_or(|name| {
+        is_ignored_finder_name(name) && !crate::engine_bridge::is_left_out_only_when_new(name)
+    }) {
         return Ok(EntryFound::Later);
     }
     // Windows allows no entry with this name: nothing is there, and nothing can be read there.

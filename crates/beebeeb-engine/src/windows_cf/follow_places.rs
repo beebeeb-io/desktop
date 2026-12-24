@@ -169,11 +169,12 @@ impl Disk for SyncFolder<'_> {
             Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Renamed::Gone,
             Err(_) => return Renamed::InUse,
         };
-        match self.what_is(&file, &source) {
+        let identity = match self.what_is(&file, &source) {
             Seen::Unreadable => return Renamed::InUse,
             found if !is_it(&found) => return Renamed::Gone,
-            _ => {}
-        }
+            Seen::Names(identity) => Some(identity),
+            _ => None,
+        };
         if let Err(error) = rename_handle(&file, &target) {
             // The Win32 code in the HRESULT: file or path not found; already there; a name the file system refuses
             // (its characters, its length, no such folder); anything else is someone holding it, or no access for now.
@@ -186,6 +187,16 @@ impl Disk for SyncFolder<'_> {
         }
         drop(file);
         self.keep_read_only(from, to, &target);
+        // An online-only item that was moved stays online-only, and Explorer shows it in sync once the move is done:
+        // unless something of it still waits to be sent.
+        if let Some(identity) = identity
+            && let Ok(file_id) = crate::engine_bridge::item_id_of(self.db, &identity)
+            && crate::follow_places::mark_in_sync_after_move(self.db, &file_id, &self.renames_waiting)
+        {
+            let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: `wide` is NUL-terminated, as the shell API requires.
+            unsafe { super::callbacks::mark_in_sync(&wide) };
+        }
         Renamed::Done
     }
 }
