@@ -12,10 +12,11 @@ use super::*;
 use crate::engine_host::LiveEngine;
 use crate::engine_host::open::{self, Opened};
 
-/// What the spy was asked, as (title, body) of each post, and how many prompts.
+/// What the spy was asked, as (title, body) of each post, the kind's name each went along as, and how many prompts.
 #[derive(Default)]
 struct Log {
     posted: Vec<(String, String)>,
+    kinds: Vec<&'static str>,
     prompts: usize,
 }
 
@@ -37,6 +38,9 @@ impl Spy {
     fn posted(&self) -> Vec<(String, String)> {
         self.log.lock().unwrap().posted.clone()
     }
+    fn kinds(&self) -> Vec<&'static str> {
+        self.log.lock().unwrap().kinds.clone()
+    }
 }
 
 impl Center for Spy {
@@ -50,12 +54,10 @@ impl Center for Spy {
         self.log.lock().unwrap().prompts += 1;
         done(self.grants);
     }
-    fn post(&self, words: &Words) -> bool {
-        self.log
-            .lock()
-            .unwrap()
-            .posted
-            .push((words.title.to_string(), words.body.to_string()));
+    fn post(&self, kind: Kind, words: &Words) -> bool {
+        let mut log = self.log.lock().unwrap();
+        log.posted.push((words.title.to_string(), words.body.to_string()));
+        log.kinds.push(kind.key());
         true
     }
 }
@@ -245,4 +247,132 @@ fn a_move_into_a_shared_folder_is_told_with_the_sentence_of_a_new_file() {
     let posted = spy.posted();
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].1, beebeeb_engine::owner_keys::OWNER_ONLY_NOTICE);
+}
+
+// A click on a banner: the route queue is the process's one (`CLICKS`), so the click tests run one at a time.
+static ONE_CLICK_TEST: Mutex<()> = Mutex::new(());
+
+fn click_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let one = ONE_CLICK_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    while take_route().is_some() {}
+    one
+}
+
+/// Every kind of notice: its name goes along in `userInfo`, and a click with that name opens its place. A
+/// conflict and a problem open Activity (Sync history), "only yours" opens W17's question (Shared), and
+/// everything else opens Home (Files).
+#[test]
+fn each_kind_goes_along_and_a_click_opens_its_place() {
+    use crate::shell::app::Section;
+
+    let _one = click_test_lock();
+    let spy = Spy::new(Auth::Allowed, true);
+    install(&spy);
+    let cases: Vec<(fn() -> Notice, Kind, Route)> = vec![
+        (|| Notice::SyncComplete, Kind::SyncFinished, Route::section(Section::Files)),
+        (
+            || Notice::QuotaWarning {
+                usage_bytes: 1,
+                limit_bytes: 2,
+            },
+            Kind::LocalSpace,
+            Route::section(Section::Files),
+        ),
+        (
+            || Notice::Conflict {
+                file_name: "salary-2026.xlsx".into(),
+            },
+            Kind::NeedsDecision,
+            Route::section(Section::SyncHistory),
+        ),
+        (
+            || Notice::BackupRefusal {
+                message: "/Users/anna/Private/tax.pdf was not deleted".into(),
+            },
+            Kind::ServiceFolder,
+            Route::section(Section::SyncHistory),
+        ),
+        (
+            || Notice::ServiceFolderRefused,
+            Kind::ServiceFolder,
+            Route::section(Section::SyncHistory),
+        ),
+        (
+            || Notice::DeleteRefused { shared: false },
+            Kind::DeleteRefused,
+            Route::section(Section::SyncHistory),
+        ),
+        (
+            || Notice::DeleteRefused { shared: true },
+            Kind::SomebodyElses,
+            Route::section(Section::SyncHistory),
+        ),
+        (
+            || Notice::MovedOwnerOnly,
+            Kind::MovedOwnerOnly,
+            Route::section(Section::Shared),
+        ),
+    ];
+    with_switches(|c| c.notify_allow = true, || {
+        for (notice, kind, place) in &cases {
+            drain_one(notice());
+            assert_eq!(
+                spy.kinds().last().copied(),
+                Some(kind.key()),
+                "the kind goes along for {kind:?}"
+            );
+            click_key(kind.key());
+            assert_eq!(take_route(), Some(place.clone()), "the click opens the place of {kind:?}");
+        }
+    });
+    assert!(take_route().is_none(), "one route per click");
+}
+
+/// The kinds no `Notice` raises yet: security and a sign-in request open Home; a backup that needs attention
+/// is a problem and opens Activity.
+#[test]
+fn the_kinds_no_notice_raises_yet_open_their_place_too() {
+    use crate::shell::app::Section;
+
+    let _one = click_test_lock();
+    for (kind, place) in [
+        (Kind::Security, Route::section(Section::Files)),
+        (Kind::SignInRequest, Route::section(Section::Files)),
+        (Kind::BackupAttention, Route::section(Section::SyncHistory)),
+    ] {
+        click_key(kind.key());
+        assert_eq!(take_route(), Some(place), "{kind:?}");
+    }
+    assert!(take_route().is_none());
+}
+
+#[test]
+fn a_click_on_a_notice_nobody_knows_opens_nothing() {
+    let _one = click_test_lock();
+    click_key("something-else");
+    assert!(take_route().is_none());
+}
+
+/// `userInfo` carries the kind's name and nothing a person named: the keys are the fixed names of the kinds.
+#[test]
+fn the_kinds_key_carries_no_name_or_id_of_a_file() {
+    let keys = [
+        "security",
+        "sign-in-request",
+        "sync-finished",
+        "needs-decision",
+        "local-space",
+        "backup-attention",
+        "service-folder",
+        "delete-refused",
+        "somebody-elses",
+        "moved-owner-only",
+    ];
+    for key in keys {
+        let kind = Kind::from_key(key).expect("every key names a kind");
+        assert_eq!(kind.key(), key);
+        assert!(kind.key().chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+        assert!(!format!("{}{}", KIND_KEY, kind.key()).contains("salary"));
+    }
+    assert_eq!(Kind::from_key("conflict"), None);
 }

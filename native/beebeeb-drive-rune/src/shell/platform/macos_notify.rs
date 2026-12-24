@@ -13,14 +13,24 @@
 //!
 //! The seam is [`Center`]: the real one is `UNUserNotificationCenter` (needs a signed app bundle; in a unit test
 //! binary there is none and it would abort), a test puts a spy in its place.
+//!
+//! A click on a banner: the kind of the notice went along in `userInfo` ([`KIND_KEY`], a fixed name from
+//! [`Kind::key`], nothing a person named). The delegate class ([`real`]) reads it back on macOS's main thread
+//! and puts the matching place ([`Kind::route`]) in a queue; the window's poll empties it at its next turn
+//! (`shell::host::follow_notification_clicks`), also when the window was closed.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::Notice;
 
-use super::notice_rules::{Switches, Words, to_show};
+use super::notice_rules::{Kind, Switches, Words, kind_of, to_show};
+use crate::shell::app::Route;
+
+/// The key in a notification's `userInfo` that carries the kind's name. Nothing else goes in `userInfo`.
+pub(crate) const KIND_KEY: &str = "kind";
 
 /// What macOS says of this app's notifications.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +81,32 @@ pub(crate) trait Center: Send + Sync {
     fn read_status(&self, done: Box<dyn FnOnce(Auth) + Send>);
     /// Asks for permission (a prompt only the first time), then calls `done` with the answer.
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>);
-    /// Posts one banner. `false`: macOS could not take it.
-    fn post(&self, words: &Words) -> bool;
+    /// Posts one banner of `kind`. `false`: macOS could not take it.
+    fn post(&self, kind: Kind, words: &Words) -> bool;
+}
+
+/// The places clicked notifications ask for, waiting for the window's next turn ([`take_route`]). A click can
+/// come while no window is open: the route stays here until the window's poll takes it.
+static CLICKS: Mutex<VecDeque<Route>> = Mutex::new(VecDeque::new());
+
+/// A click on a notification of `kind` (from the delegate, or a test): its place waits for the window.
+pub(crate) fn click(kind: Kind) {
+    if let Ok(mut clicks) = CLICKS.lock() {
+        clicks.push_back(kind.route());
+    }
+}
+
+/// A click read from `userInfo`'s [`KIND_KEY`]: only a kind this version knows opens anything.
+pub(crate) fn click_key(key: &str) {
+    if let Some(kind) = Kind::from_key(key) {
+        click(kind);
+    }
+}
+
+/// The next route a click asked for, or `None` when the queue is empty. The window's poll empties the queue
+/// at its next turn, also when the window was closed: the click woke it.
+pub(crate) fn take_route() -> Option<Route> {
+    CLICKS.lock().ok()?.pop_front()
 }
 
 /// What the last answer of macOS was, for [`SystemCenter::status`].
@@ -127,7 +161,7 @@ impl Center for Inert {
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>) {
         done(true);
     }
-    fn post(&self, _: &Words) -> bool {
+    fn post(&self, _: Kind, _: &Words) -> bool {
         false
     }
 }
@@ -164,8 +198,9 @@ pub(crate) fn show_with(center: Arc<dyn Center>, switches: &Switches, notice: &N
     let Some(words) = to_show(notice, switches) else {
         return;
     };
+    let kind = kind_of(notice);
     let post = move |center: &Arc<dyn Center>| {
-        if !center.post(&words) {
+        if !center.post(kind, &words) {
             tracing::warn!("notification not shown");
         }
     };
@@ -192,16 +227,113 @@ struct SystemCenter;
 
 #[cfg_attr(test, allow(dead_code))] // a test never calls the real centre: no bundle
 mod real {
+    use std::ffi::{c_char, c_void};
+    use std::sync::Once;
+    use std::sync::atomic::AtomicPtr;
+
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{class, msg_send};
     use objc2_foundation::NSString;
 
-    use super::{Auth, Words};
+    use super::{Auth, KIND_KEY, Kind, Words, click_key};
 
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {}
+
+    /// `IMP` of the delegate's click method.
+    type Imp = unsafe extern "C" fn(*mut AnyObject, *mut c_void, *mut AnyObject, *mut AnyObject, *mut c_void);
+
+    #[allow(improper_ctypes)]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_allocateClassPair(superclass: *mut c_void, name: *const c_char, extra_bytes: usize) -> *mut c_void;
+        fn class_addMethod(cls: *mut c_void, name: *mut c_void, imp: Imp, types: *const c_char) -> bool;
+        fn objc_registerClassPair(cls: *mut c_void);
+    }
+
+    /// The one delegate object, kept for the app's life: `UNUserNotificationCenter.delegate` is weak.
+    static DELEGATE: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+    static CLASS: Once = Once::new();
+
+    /// `userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:`, called on the main thread
+    /// when the person clicks one of our banners. Reads the kind from `userInfo` and leaves its route for the
+    /// window's poll; nothing of the response is kept or logged.
+    unsafe extern "C" fn clicked(
+        _this: *mut AnyObject,
+        _cmd: *mut c_void,
+        _center: *mut AnyObject,
+        response: *mut AnyObject,
+        completion: *mut c_void,
+    ) {
+        // SAFETY: macOS passes the response of our notification and a completion block that must be called.
+        unsafe {
+            let notification: *mut AnyObject = msg_send![response, notification];
+            let request: *mut AnyObject = msg_send![notification, request];
+            let content: *mut AnyObject = msg_send![request, content];
+            let info: *mut AnyObject = msg_send![content, userInfo];
+            if !info.is_null() {
+                let key = NSString::from_str(KIND_KEY);
+                let value: *mut AnyObject = msg_send![info, objectForKey: &*key];
+                if !value.is_null() {
+                    let name: &NSString = &*value.cast::<NSString>();
+                    click_key(&name.to_string());
+                }
+            }
+            call_block(completion);
+        }
+    }
+
+    /// Calls an Objective-C block that takes no arguments: its invoke pointer is the third word on arm64.
+    unsafe fn call_block(block: *mut c_void) {
+        if block.is_null() {
+            return;
+        }
+        // SAFETY: the caller hands us a block of the framework's own; the layout is the ABI's.
+        unsafe {
+            let invoke = *(block as *const *const c_void).add(2);
+            let call: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(invoke);
+            call(block);
+        }
+    }
+
+    /// Registers the delegate class once and makes `center` use its one object.
+    pub(super) fn install(center: &AnyObject) {
+        CLASS.call_once(|| {
+            // SAFETY: the runtime registers the class once; NSObject is loaded before this runs.
+            unsafe {
+                let superclass = objc_getClass(c"NSObject".as_ptr());
+                if superclass.is_null() {
+                    return;
+                }
+                let cls = objc_allocateClassPair(superclass, c"BeebeebNotificationDelegate".as_ptr(), 0);
+                if cls.is_null() {
+                    return;
+                }
+                let selector = sel_registerName(
+                    b"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:\0".as_ptr().cast(),
+                );
+                class_addMethod(cls, selector, clicked, c"v@:@@@?".as_ptr());
+                objc_registerClassPair(cls);
+                let class_object = cls as *mut AnyClass;
+                let object: *mut AnyObject = msg_send![class_object, alloc];
+                let object: *mut AnyObject = msg_send![object, init];
+                DELEGATE.store(object, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let delegate = DELEGATE.load(std::sync::atomic::Ordering::SeqCst);
+        if !delegate.is_null() {
+            // SAFETY: the centre holds its delegate weakly; [`DELEGATE`] keeps ours for the app's life.
+            unsafe {
+                let _: () = msg_send![center, setDelegate: delegate];
+            }
+        }
+    }
 
     /// The app's notification centre, or `None` outside an app bundle (the call would raise an exception there).
     fn center() -> Option<Retained<AnyObject>> {
@@ -256,7 +388,7 @@ mod real {
             unsafe { msg_send![&*center, requestAuthorizationWithOptions: options, completionHandler: &*handler] };
     }
 
-    pub(super) fn post(words: &Words) -> bool {
+    pub(super) fn post(kind: Kind, words: &Words) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let Some(center) = center() else { return false };
@@ -267,6 +399,13 @@ mod real {
             let (title, body) = (NSString::from_str(words.title), NSString::from_str(words.body));
             let _: () = msg_send![&*content, setTitle: &*title];
             let _: () = msg_send![&*content, setBody: &*body];
+            // Only the kind's name goes along: what a click reads back. No file name, no id.
+            let key = NSString::from_str(KIND_KEY);
+            let value = NSString::from_str(kind.key());
+            let info: Option<Retained<AnyObject>> = msg_send![class!(NSMutableDictionary), dictionary];
+            let Some(info) = info else { return false };
+            let _: () = msg_send![&*info, setObject: &*value, forKey: &*key];
+            let _: () = msg_send![&*content, setUserInfo: &*info];
             let id = NSString::from_str(&format!("notice-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
             let none: *const AnyObject = std::ptr::null();
             let request: Option<Retained<AnyObject>> = msg_send![
@@ -276,6 +415,7 @@ mod real {
                 trigger: none
             ];
             let Some(request) = request else { return false };
+            install(&center);
             let nothing: *const AnyObject = std::ptr::null();
             let _: () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: nothing];
         }
@@ -294,8 +434,8 @@ impl Center for SystemCenter {
     fn authorize(&self, done: Box<dyn FnOnce(bool) + Send>) {
         real::authorize(done);
     }
-    fn post(&self, words: &Words) -> bool {
-        real::post(words)
+    fn post(&self, kind: Kind, words: &Words) -> bool {
+        real::post(kind, words)
     }
 }
 

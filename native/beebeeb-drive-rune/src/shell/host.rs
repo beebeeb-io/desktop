@@ -694,6 +694,8 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = poll_screen(s, _seconds, tx);
     changed |= poll_capture(s, tx);
     changed |= a_new_day(s, chrono::Local::now().date_naive());
+    #[cfg(target_os = "macos")]
+    changed |= follow_notification_clicks(s);
     // Last, so a clear that `media::stop_all` posted above (a lock, a sign-out) reaches Windows in this same poll.
     // The poll also runs for a hidden window whenever it is woken (rune's `poll_hidden`), so the tray case is covered.
     (s.shell.media_pump)();
@@ -719,6 +721,20 @@ thread_local! {
     /// closed vault that may follow it ends them. Set at the edge, read by the polls of the lock (the window's loop runs
     /// on one thread).
     static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// macOS: a click on a Beebeeb notification leaves its route in `macos_notify`'s queue (`macos_notify::click`).
+/// The poll empties it at the window's next turn, also when the window was closed (the click woke it): `request`
+/// brings the window forward, shows the route and holds it under the wake cover and across a lock, as every ask
+/// from outside does.
+#[cfg(target_os = "macos")]
+fn follow_notification_clicks(s: &mut State) -> bool {
+    let mut changed = false;
+    while let Some(route) = super::platform::macos_notify::take_route() {
+        let _ = request(s, Intent::Go(route));
+        changed = true;
+    }
+    changed
 }
 
 /// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
