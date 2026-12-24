@@ -71,6 +71,13 @@ impl State {
             Some(page) => Previewed::Shown(page),
             None => Previewed::NoPreview,
         });
+        // A picture or a PDF: the panel draws neither, the viewer does, so Preview opens the file there (DW-0408:
+        // "Photos and videos open in the photo viewer"). Without a viewer the panel stands and says so.
+        if state == Previewed::NotYet && crate::frames::viewers::open_item(self, &item) {
+            self.actions.source.cancel_preview();
+            self.actions.dialog = None;
+            return;
+        }
         self.actions.dialog = Some(Dialog::Preview(Box::new(Panel { item, state })));
     }
 

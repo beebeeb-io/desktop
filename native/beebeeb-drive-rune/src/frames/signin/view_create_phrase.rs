@@ -18,7 +18,7 @@ use super::view_steps::{escape_first, open};
 use super::{icons, Intent, Ui};
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
-use crate::theme::tokens::Theme;
+use crate::theme::tokens::{type_, Theme};
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
 use crate::ui::au_entry::{self, type_entry, WORD_WIDTH};
 use crate::ui::kit;
@@ -101,7 +101,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("Back", 4, "Master key", t)
         .child(au::heading(
             "Your master key",
-            Some("This master key protects Drive and Pass. The same 12 words."),
+            Some("Your master key: 12 words. Your password only unlocks it on this device. Anyone with these words can open your vault; without them, a forgotten password means the data is gone. Beebeeb can't recover it."),
             false,
             t,
         ))
@@ -116,6 +116,17 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             t,
         ))
         .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).children(print))
+        .children(ui.phrase_copied().then(|| {
+            kit::label(
+                "phrase-copied",
+                "Copied. It leaves the clipboard after 60 seconds, or when your account is made.",
+                type_::CAPTION,
+                t.text_secondary,
+            )
+            .role("status")
+            .wrap()
+            .w_full()
+        }))
         .children(ui.print_failed().then(|| {
             au::banner(
                 k,
@@ -128,7 +139,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             )
         }))
         .child(
-            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key offline.", false, t)
+            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key somewhere safe, outside Beebeeb.", true, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
         .children(ui.not_recorded().then(|| {
@@ -160,7 +171,7 @@ pub fn device(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("", 6, "This device", t)
         .child(au::heading(
             concat!("Name ", beebeeb_engine::device_word!()),
-            Some("You'll see this name in Devices and sessions, and when you approve a sign-in on another device."),
+            Some("You'll see this name in Devices and sessions, and when you sign in a new device."),
             false,
             t,
         ))

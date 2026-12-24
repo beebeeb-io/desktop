@@ -534,10 +534,10 @@ impl Ui {
             self.remember_email();
         }
         if matches!(self.screen, Screen::Create(_)) {
-            let over = gate == GateState::SignedOut && self.screen == Screen::Create(create::Step::Ready);
+            // "Your account is ready" is over when its session signed out: Continue would open nothing. A sign-up
+            // still under way is not the gate's.
+            let over = gate == GateState::SignedOut && self.leave_ready();
             if over {
-                self.leave_create();
-                self.screen = Screen::SignIn;
                 self.focus = Some(PASSWORD_KEY);
             }
             return over;
@@ -807,7 +807,7 @@ pub fn start() -> Option<Ui> {
 pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
     let name = s.identity.product_name();
     match &s.signin {
-        Some(ui) => view(ui, name, cx),
+        Some(ui) => view(ui, name, s.global.update.as_ref(), cx),
         None => view::closed(name, cx),
     }
 }
@@ -840,6 +840,10 @@ pub fn on_quit(s: &mut State) {
 /// The window lost or got focus. Leaving it hides a password that was shown, so the app
 /// switcher's picture of the window holds bullets (DW-A02). For `App::on_focus` in the shell.
 pub fn on_window_focus(s: &mut State, focused: bool) {
+    // DW-0014: "Beebeeb continues here by itself". Back from the browser, the plan is asked for once; no timer.
+    if focused && s.shell.app.gate() == GateState::NoPlan {
+        s.shell.actions.check_plan_again();
+    }
     let Some(ui) = ui(s) else { return };
     if focused {
         // DW-0009: "Windows Hello starts by itself when the window opens". A focus before the first poll waits

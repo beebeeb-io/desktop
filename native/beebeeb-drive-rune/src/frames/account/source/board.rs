@@ -31,6 +31,8 @@ pub struct BoardAccount {
     passkeys: Vec<Passkey>,
     /// `true`: this PC has no passkey dialog (`can_add_passkey` is false), as a Mac has none.
     no_passkey_dialog: bool,
+    /// `true`: the account is frozen (a test's state).
+    frozen: bool,
     activity: bool,
     deletion: Deletion,
     /// A store renews the plan (`with_store_plan`).
@@ -237,6 +239,7 @@ impl BoardAccount {
                 },
             ],
             no_passkey_dialog: false,
+            frozen: false,
             activity: true,
             deletion: Deletion::None,
             store_renews: false,
@@ -278,6 +281,13 @@ impl BoardAccount {
     /// A source that answers for the three sections and for no page under them.
     pub fn sections_only(mut self) -> Self {
         self.sections_only = true;
+        self
+    }
+
+    /// An account Beebeeb has frozen.
+    #[cfg(test)]
+    pub fn frozen_account(mut self) -> Self {
+        self.frozen = true;
         self
     }
 
@@ -603,9 +613,12 @@ impl AccountSource for BoardAccount {
     fn products(&self) -> Vec<(ProductKind, ProductState)> {
         self.products.clone()
     }
+    fn frozen(&self) -> bool {
+        self.frozen
+    }
     fn plan(&self) -> Option<Plan> {
         Some(Plan {
-            title: "Drive plan · 1 TB".into(),
+            title: "Beebeeb plan · 1 TB".into(),
             used: "240 GB".into(),
             rest: "used · renews 14 Mar 2027".into(),
         })

@@ -150,7 +150,7 @@ fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     assert_eq!(
         centre(&rt, &switch_key(&rt, 1, 0)),
         aim,
-        "Sync stopped is where it was aimed at"
+        "Files need a decision is where it was aimed at"
     );
 
     let stopped = rt.state.settings.source.notifications().groups[1].1[0]
@@ -164,7 +164,7 @@ fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     click_at(&mut rt, aim);
     poll(&mut rt);
     let now = rt.state.settings.source.notifications();
-    assert_eq!(now.groups[1].1[0].on, Some(!stopped), "the press changed Sync stopped");
+    assert_eq!(now.groups[1].1[0].on, Some(!stopped), "the press changed Files need a decision");
     assert_eq!(
         now.groups[0].1.iter().map(|a| a.on).collect::<Vec<_>>(),
         account,

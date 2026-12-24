@@ -141,18 +141,23 @@ fn reset_overrides_for_test() {
 static OVERRIDES_TEST: Mutex<()> = Mutex::new(());
 
 /// The skip set for one pass: a scan made within [`REUSE`] (same overrides) is reused, else the source is walked once
-/// and kept. The bool says the walk was made now (the caller records the card's numbers). With one walk here and
+/// and kept. A scan of another place under the same key is never reused. `has_copy`: [`scan_source_with`]. The bool says the walk was made now (the caller records the card's numbers). With one walk here and
 /// core's own, a pass walks the tree twice when the window has lapsed and once when it holds.
 pub fn scan_for_pass(
     key: &str,
     source: &Path,
     home: Option<&Path>,
     left_out: &[PathBuf],
+    has_copy: &dyn Fn(&Path) -> bool,
 ) -> (Option<(SourceScan, Vec<SkippedFolder>)>, bool) {
-    if let Some(known) = recent_scan(key) {
+    if let Some(known) = recent_scan(key).filter(|(scan, _)| scan.is_of(source)) {
         return (Some(known), false);
     }
-    let scan = scan_source(source, home, left_out);
+    let scan = scan_source_with(source, home, left_out, has_copy);
+    // Nothing was looked at: what is known of the folder stays as it is.
+    if scan.not_here {
+        return (Some((scan, Vec::new())), false);
+    }
     let skipped = scan.skipped.clone();
     (skips_for_pass(key, Some((scan, skipped))), true)
 }
@@ -167,7 +172,8 @@ pub fn walks_made(source: &Path) -> u64 {
 }
 
 struct Cached {
-    at: Instant,
+    /// When it was made; `None`: it is not reused (`forget_scan`).
+    at: Option<Instant>,
     scan: SourceScan,
     skipped: Vec<SkippedFolder>,
     allowed: Vec<PathBuf>,
@@ -191,7 +197,7 @@ pub fn skips_for_pass(
             last.insert(
                 key.to_string(),
                 Cached {
-                    at: Instant::now(),
+                    at: Some(Instant::now()),
                     scan: scan.clone(),
                     skipped: skipped.clone(),
                     allowed,
@@ -207,7 +213,16 @@ pub fn skips_for_pass(
 pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
     let last = LAST.lock().ok()?;
     let c = last.get(key)?;
-    (c.at.elapsed() < REUSE && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+    (c.at.is_some_and(|at| at.elapsed() < REUSE) && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+}
+
+/// The next pass walks `key`'s folder again, whatever is kept ("Try again": what could not be read may be readable now).
+/// A scan is kept as `<account>/<key>`: every account's goes.
+pub fn forget_scan(key: &str) {
+    if let Ok(mut last) = LAST.lock() {
+        // Never dropped: a scan that fails falls back to the last known skips.
+        last.iter_mut().filter(|(kept_as, _)| kept_as.ends_with(key)).for_each(|(_, kept)| kept.at = None);
+    }
 }
 
 /// The folders under `source` a backup skips by default, as absolute paths (`source` itself is never one).
@@ -225,12 +240,62 @@ pub struct SourceScan {
     pub skipped: Vec<SkippedFolder>,
     pub files: u64,
     pub bytes: u64,
+    /// Folders the backup cannot go into, with why ([`UNREAD_FOLDER`], [`TOO_DEEP`]): nothing in them is backed up.
+    pub unread: Vec<(PathBuf, &'static str)>,
+    /// What is not on this device (online-only) and has no copy in the backup: files, and folders, each with all that is
+    /// in it.
+    pub online_files: u64,
+    pub online_folders: u64,
+    /// The folder itself is not on this device: it was not listed (that could fetch it).
+    pub not_here: bool,
+    /// The folder scanned, absolute.
+    source: PathBuf,
 }
 
+impl SourceScan {
+    /// Whether this is a scan of `source`.
+    pub fn is_of(&self, source: &Path) -> bool {
+        std::path::absolute(source).is_ok_and(|source| source == self.source)
+    }
+}
+
+/// The folder cannot be listed (no permission).
+pub const UNREAD_FOLDER: &str = "unread_folder";
+/// The folder is deeper than a backup goes.
+pub const TOO_DEEP: &str = "too_deep";
+
 /// [`default_skips`] and the counts of the same walk. `also_left_out`: folders the pass excludes anyway (the sync
-/// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
-/// be listed.
+/// root): not entered, not counted, not a skip by rule. Nothing is followed; a folder that cannot be listed is named in
+/// `unread`. A folder or file whose bytes are not on this device (OneDrive's online-only ones) is neither entered nor
+/// counted, as in core's walk: listing such a folder would fetch it.
 pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
+    scan_source_with(source, home, also_left_out, &|_| false)
+}
+
+/// The attributes of `path` from its parent's listing, as core's walk reads a backed-up folder's own: nothing is opened.
+fn is_not_here(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = beebeeb_core::backup::fold_name(&name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .find(|entry| beebeeb_core::backup::fold_name(&entry.file_name().to_string_lossy()) == name)
+        .and_then(|entry| entry.metadata().ok())
+        .is_some_and(|meta| beebeeb_backup::attrs_of(&meta).not_local)
+}
+
+/// [`scan_source`]. `has_copy`: whether something not on this device (its path inside `source`) is in the backup
+/// already; it is then not counted as missing.
+fn scan_source_with(
+    source: &Path,
+    home: Option<&Path>,
+    also_left_out: &[PathBuf],
+    has_copy: &dyn Fn(&Path) -> bool,
+) -> SourceScan {
     if let (Ok(abs), Ok(mut w)) = (std::path::absolute(source), WALKS.lock()) {
         *w.entry(abs).or_insert(0) += 1;
     }
@@ -239,45 +304,89 @@ pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]
     let Ok(source) = std::path::absolute(source) else {
         return out;
     };
+    out.source = source.clone();
+    if is_not_here(&source) {
+        out.not_here = true;
+        return out;
+    }
     let caches = home.map(|h| h.join("Library").join("Caches"));
-    scan(&source, caches.as_deref(), also_left_out, &allowed, 0, &mut out);
+    let rules = Rules {
+        caches: caches.as_deref(),
+        left_out: also_left_out,
+        allowed: &allowed,
+        has_copy,
+    };
+    scan(&source, &rules, 0, &mut out);
     out
 }
 
-fn scan(
-    dir: &Path,
-    caches: Option<&Path>,
-    left_out: &[PathBuf],
-    allowed: &[PathBuf],
-    depth: usize,
-    out: &mut SourceScan,
-) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// What one scan goes by.
+struct Rules<'a> {
+    caches: Option<&'a Path>,
+    left_out: &'a [PathBuf],
+    allowed: &'a [PathBuf],
+    has_copy: &'a dyn Fn(&Path) -> bool,
+}
+
+fn scan(dir: &Path, rules: &Rules<'_>, depth: usize, out: &mut SourceScan) {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        out.unread.push((dir.to_path_buf(), UNREAD_FOLDER));
         return;
     };
+    // Core's walk lists nothing below this depth.
+    if depth >= MAX_DEPTH {
+        if entries.next().is_some() {
+            out.unread.push((dir.to_path_buf(), TOO_DEEP));
+        }
+        return;
+    }
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
+        // The listing's own attributes on Windows: nothing is opened.
+        let meta = entry.metadata().ok();
+        let attrs = meta.as_ref().map(beebeeb_backup::attrs_of).unwrap_or_default();
+        let name = entry.file_name();
+        let skipped_by_core = beebeeb_core::backup::skip_reason(&name.to_string_lossy(), &attrs);
+        let not_here = skipped_by_core == Some(beebeeb_core::backup::SkipReason::NotLocal);
+        if attrs.not_local || not_here {
+            let path = entry.path();
+            // A folder a rule leaves out by its name is not missing. Its content is never asked: that could fetch it.
+            let by_rule = attrs.is_dir
+                && SKIPPED_NAMES.contains(&name.to_string_lossy().as_ref())
+                && !rules.allowed.contains(&path);
+            if not_here
+                && !by_rule
+                && !rules.left_out.contains(&path)
+                && !path.strip_prefix(&out.source).is_ok_and(|inside| (rules.has_copy)(inside))
+            {
+                match attrs.is_dir {
+                    true => out.online_folders += 1,
+                    false => out.online_files += 1,
+                }
+            }
+            continue;
+        }
         if ft.is_file() {
             out.files += 1;
-            out.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.bytes += meta.map(|m| m.len()).unwrap_or(0);
             continue;
         }
         if !ft.is_dir() {
             continue; // links are never followed
         }
+        if skipped_by_core.is_some() {
+            continue; // the system's own ($RECYCLE.BIN, ...): never in a backup
+        }
         let path = entry.path();
-        if left_out.contains(&path) {
+        if rules.left_out.contains(&path) {
             continue;
         }
-        match skip_rule(&path, &entry.file_name().to_string_lossy(), caches) {
-            Some((kind, rule)) if !allowed.contains(&path) => {
+        match skip_rule(&path, &name.to_string_lossy(), rules.caches) {
+            Some((kind, rule)) if !rules.allowed.contains(&path) => {
                 out.skips.push(path.clone());
                 out.skipped.push(SkippedFolder { path, kind, rule });
             }
-            _ => scan(&path, caches, left_out, allowed, depth + 1, out),
+            _ => scan(&path, rules, depth + 1, out),
         }
     }
 }
@@ -453,10 +562,10 @@ mod tests {
         let t = fixture();
         let (key, home) = ("custom:walk-count", t.path().join("home"));
         let before = walks_made(t.path());
-        let (first, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
+        let (first, fresh) = scan_for_pass(key, t.path(), Some(&home), &[], &|_| false);
         assert!(first.is_some() && fresh);
         assert_eq!(walks_made(t.path()), before + 1, "the pass's own stats walk");
-        let (second, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
+        let (second, fresh) = scan_for_pass(key, t.path(), Some(&home), &[], &|_| false);
         assert_eq!(second, first);
         assert!(!fresh);
         assert_eq!(

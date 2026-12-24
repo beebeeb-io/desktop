@@ -225,6 +225,13 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
             ))
             .with_thumb_repair(crate::engine_host::thumb_repair::ThumbRepair::new(engine.clone())),
     );
+    // What an earlier version held for the person's answer, and the folders with files that are not in Beebeeb.
+    #[cfg(target_os = "windows")]
+    {
+        s.settings.pages.sync.here.source = Some(Box::new(
+            crate::engine_host::found_while_paused::FoundWhilePausedSource::new(engine.clone()),
+        ));
+    }
     // The lock screen's Windows Hello prompt is owned by the main window.
     let hello = crate::engine_host::hello::WindowHello::new(s.shell.main_window_slot());
     s.signin = Some(crate::frames::signin::Ui::new(Box::new(
@@ -251,7 +258,7 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
     // Account and Devices and sessions read the engine; every other account pane is the shell's frame
     // (`engine_host::account`).
     // Turning app lock off asks the main window's Windows Hello prompt first; so does approving another device's
-    // sign-in, with its own line ("Approve a sign-in on another device").
+    // sign-in, with its own line ("Sign in a new device").
     s.account.source = Some(Box::new(
         crate::engine_host::account::EngineAccountSource::new(engine.clone())
             .with_hello(Box::new(crate::engine_host::hello::WindowHello::for_reason(

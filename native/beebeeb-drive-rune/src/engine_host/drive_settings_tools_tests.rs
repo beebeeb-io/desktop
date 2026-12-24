@@ -82,8 +82,8 @@ fn nothing_is_read_at_launch_and_a_pane_reads_once_when_it_opens() {
     settle(&mut source);
     assert_eq!(
         fake.after_read.passes.load(Ordering::SeqCst),
-        2,
-        "the Sync pane reads once, and opening it again while fresh asks nothing"
+        3,
+        "the Sync pane reads the sizes and the tree once, and opening it again while fresh asks nothing"
     );
 }
 

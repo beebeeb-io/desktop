@@ -8,7 +8,6 @@
 - **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **Undo of a deleted folder (Windows):** Windows keeps only downloaded files in its Recycle Bin. Files that were online only do not come back with Undo there; they are in the Trash in Beebeeb, and you can restore them in the app or on the web.
 - **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
-- **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
 - **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
 - **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
 - **Linux:** the Linux app cannot sign in yet.
@@ -77,6 +76,7 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 
 ### Bug Fixes / Hardening in 0.9.3
 
+- **Sign-out (Windows):** signing out removes your key from this PC, but files you downloaded or opened stay on it and can be opened without signing in.
 - **Names of items in the Trash:** a new file or folder with the name of one in the Trash is a new item. Before, it could stay on this computer without being sent, and deleting or renaming it could change the old one.
 - **Documents someone else saved first:** your version is kept until you choose what happens with it, also after a restart.
 - **Backups with more than one account:** the switch for Desktop, Documents and Pictures belongs to the account that turned it on. If Beebeeb cannot tell which account that was, the backup is off and its row says why: turn it on again.

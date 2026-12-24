@@ -31,6 +31,10 @@ const OFFLINE: &str = "Can't reach Beebeeb. What's shown here may be out of date
 const CANCELLED: &str =
     "Deletion cancelled. Your account is as it was. Nothing was deleted. We sent an email to say so.";
 
+/// A frozen account, named where the account is shown: what Beebeeb refuses then, and who to ask.
+const FROZEN: &str =
+    "This account is frozen, so uploads, sharing and permanent deletes are refused. Contact support@beebeeb.io.";
+
 thread_local! {
     /// Renders only (`scenes/account.rs`): draw the page as for a source that cannot reach Beebeeb, in a state that is not
     /// its content, or with the cancelled-deletion notice. Per thread, so a test that sets it cannot change another's page.
@@ -343,6 +347,17 @@ pub fn page(
                 tone: NoticeTone::Grey,
                 text: OFFLINE.into(),
                 action: Some(try_again(t)),
+            },
+            t,
+        ));
+    }
+    if source.frozen() {
+        body.push(notice(
+            "notice-account-frozen",
+            Notice {
+                tone: NoticeTone::Error,
+                text: FROZEN.into(),
+                action: None,
             },
             t,
         ));

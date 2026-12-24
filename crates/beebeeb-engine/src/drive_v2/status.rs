@@ -209,6 +209,14 @@ const NEW_FOLDER_IN_SHARE: &str = concat!(
     "."
 );
 
+/// 0.9.4: the words of a rename or move that was not sent because the item has a newer name or place (its row has the
+/// name it was given here). Its Try again puts this PC's over that one for everybody, so "Try all again" leaves it out.
+pub const RENAMED_ELSEWHERE: &str = concat!(
+    "Not sent: this item may have been renamed or moved again since. Try again uses the name and place it was given on ",
+    device_word!(),
+    "."
+);
+
 /// A delete or move of what somebody else shared was refused: said wherever such a refusal is, on every surface.
 pub const SOMEBODY_ELSES: &str = "This belongs to somebody else. Only the owner can move or delete it for now.";
 
@@ -233,6 +241,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
+        "renamed_elsewhere" => RENAMED_ELSEWHERE,
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
         "account_refused" => {
@@ -242,6 +251,9 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         // Also a new folder, a rename, a move or a delete: never "this file".
         "permission" => NO_PERMISSION,
         "locked" => "It didn’t sync. Nothing was lost.",
+        "found_while_paused" => {
+            concat!("Not sent: found while sync was paused. Choose what to do with it in Settings › Sync and ", file_manager!(), ".")
+        }
         "signed_out" | "auth" => "Waiting for you to sign in.",
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share && change.kind == "folder" => NEW_FOLDER_IN_SHARE,
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
@@ -316,11 +328,13 @@ pub fn is_problem(change: &UnsentChange) -> bool {
             "gave_up"
                 | "folder_in_trash"
                 | "waiting_for_key"
+                | "renamed_elsewhere"
                 | "not_marked_synced"
                 | "quota"
                 | "account_refused"
                 | "permission"
                 | "locked"
+                | "found_while_paused"
         )
 }
 

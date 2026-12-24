@@ -19,9 +19,17 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     )
 }
 
-/// The rows directly under one folder of the person's own files (`""` = the root), as `files` holds them.
-const CHILDREN_SQL: &str = "namespace = 'my_files'
-     AND CASE WHEN ?1 = '' THEN (parent_id IS NULL OR parent_id = '') ELSE parent_id = ?1 END";
+/// The rows directly under one folder of the person's own files (`?1`; `""` = the root), as `files` holds them. The
+/// folder's kind picks the words here, not a `CASE` in the statement: SQLite finds the rows by `idx_files_parent_id` only
+/// when `parent_id` stands alone (a `CASE` read every row of the account for each folder checked). `+namespace`
+/// keeps it from taking `idx_files_namespace` instead, which holds nearly every row under one value.
+fn children_sql(folder_id: &str) -> &'static str {
+    if folder_id.is_empty() {
+        "+namespace = 'my_files' AND (parent_id IS NULL OR parent_id = ?1)"
+    } else {
+        "+namespace = 'my_files' AND parent_id = ?1"
+    }
+}
 
 /// One mirror row under a folder, the fields the drift check compares.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +87,8 @@ impl StateDb {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT file_id, path, status, item_kind, size_bytes, current_version, current_object_version_id,
                     COALESCE(name_unreadable, 0)
-             FROM files WHERE {CHILDREN_SQL}"
+             FROM files WHERE {}",
+            children_sql(folder_id)
         ))?;
         let rows = stmt.query_map(params![folder_id], |r| {
             Ok(DriftChild {
@@ -100,15 +109,13 @@ impl StateDb {
     /// its rows, or one that creates or moves something into it. A download is not a change.
     pub fn local_op_queued_in_folder(&self, folder_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM operation_queue
-                 WHERE kind != 'hydrate_file'
-                   AND ((?1 != '' AND parent_id = ?1)
-                        OR file_id IN (SELECT file_id FROM files WHERE {CHILDREN_SQL})))"
-            ),
-            params![folder_id],
-            |r| r.get(0),
-        )
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+             WHERE kind != 'hydrate_file'
+               AND ((?1 != '' AND parent_id = ?1)
+                    OR file_id IN (SELECT file_id FROM files WHERE {})))",
+            children_sql(folder_id)
+        ))?
+        .query_row(params![folder_id], |r| r.get(0))
     }
 }

@@ -68,7 +68,8 @@ pub fn button_keyed(
     let (variant, state) = match kind {
         ButtonKind::Outline => (Variant::Secondary, ButtonState::Enabled),
         ButtonKind::Ghost => (Variant::Ghost, ButtonState::Enabled),
-        ButtonKind::GhostDanger | ButtonKind::Danger => (Variant::Danger, ButtonState::Enabled),
+        ButtonKind::GhostDanger => (Variant::GhostDanger, ButtonState::Enabled),
+        ButtonKind::Danger => (Variant::Danger, ButtonState::Enabled),
         ButtonKind::GhostOff => (Variant::Ghost, ButtonState::Disabled),
         ButtonKind::Amber => (Variant::Primary, ButtonState::Enabled),
         ButtonKind::DangerOff => (Variant::Danger, ButtonState::Disabled),

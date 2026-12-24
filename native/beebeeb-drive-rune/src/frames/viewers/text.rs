@@ -487,12 +487,7 @@ pub const READ_ONLY_HINT: &str = "Space for Preview \u{00B7} read-only here";
 pub fn status(doc: &TextDoc) -> Status {
     Status {
         dot: Dot::Green,
-        text: concat!(
-            "Decrypted on ",
-            beebeeb_engine::device_word!(),
-            " \u{00B7} the key never left it"
-        )
-        .into(),
+        text: super::details::DECRYPTED_HERE.into(),
         details: match doc.truncated {
             Some(cut) => format!(
                 "Showing the first {} of {} lines",

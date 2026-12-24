@@ -92,6 +92,9 @@ pub mod hello;
 pub mod item_preview;
 // The player's bytes: the engine's range reader for the session of the press (`media`).
 pub mod media;
+// Files only you can open in a shared folder: the one notice per batch (DW-0531) and its click.
+pub mod notifications;
+mod new_app_note;
 // An Office document's confined renderer: one helper per document, every answer checked (`office_host`).
 pub mod office_host;
 #[cfg(test)]
@@ -745,15 +748,8 @@ impl<C: CredentialStores> LiveEngine<C> {
         let mut count = 0;
         for message in messages.try_iter() {
             fold(&mut status, &message);
-            // A notice of the engine as a Windows toast (`windows_toast::show`) or a Mac notification
-            // (`macos_notify::show`): one rule (`notice_rules`), two OS calls.
-            #[cfg(windows)]
             if let HostMessage::Notice(notice) = &message {
-                crate::shell::platform::windows_toast::show(notice);
-            }
-            #[cfg(target_os = "macos")]
-            if let HostMessage::Notice(notice) = &message {
-                crate::shell::platform::macos_notify::show(notice);
+                notifications::show(notice);
             }
             count += 1;
         }
@@ -890,6 +886,19 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
             .or_else(|| self.engine.user_id())
             .unwrap_or_default();
         Session::of(gate, account)
+    }
+
+    fn plan_pending(&self) -> bool {
+        self.engine.view().plan_pending
+    }
+
+    /// On a worker: the ask waits for the server.
+    fn check_plan_again(&self) {
+        let engine = self.engine.clone();
+        on_worker("plan-check", move || {
+            engine.recheck_gate();
+            engine.wake_host();
+        });
     }
 
     /// The b's inputs: the session from the handle, the engine's state from its last report while it runs
@@ -1223,6 +1232,11 @@ fn source_error(refused: LocalStateRefused) -> SourceError {
 }
 
 impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
+    /// This PC's copy of the list holds nothing about sharing (`source_engine::item`).
+    fn knows_shares(&self) -> bool {
+        false
+    }
+
     /// The whole folder, name ascending, with its crumbs from the root. Before the first sync there is no local
     /// state: that, a folder that is gone and a database that cannot be read are errors, never an empty folder.
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
@@ -1300,6 +1314,10 @@ pub struct EngineFilesSource<C: CredentialStores> {
     edits_later: Arc<MacEditsLater>,
     /// The sidebar's figures and each folder's sort.
     facts: files_facts::Facts<C>,
+    /// When the rows' "Just now" ends.
+    just_now: files_facts::JustNow,
+    /// Something the window draws came in since `arrived` was last asked.
+    arrived: bool,
     /// The sidebar's Pinned folders.
     pins: files_pins::Pins<C>,
     /// A file's versions and the restore of one.
@@ -1340,6 +1358,8 @@ impl<C: CredentialStores> EngineFilesSource<C> {
             downloads: files_downloads::DownloadCalls::new(engine.clone()),
             links: files_link::LinkCalls::new(engine.clone()),
             facts: files_facts::Facts::new(engine.clone()),
+            just_now: files_facts::JustNow::default(),
+            arrived: false,
             pins: files_pins::Pins::new(engine.clone()),
             versions: files_versions::VersionCalls::new(engine.clone()),
             conflicts: files_conflicts::ConflictCalls::new(engine.clone()),
@@ -1750,6 +1770,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.engine.take_local_list_rebuilt_notice().map(str::to_string)
     }
 
+    fn take_new_app_notice(&mut self) -> bool {
+        new_app_note::take(crate::shell::identity::engine_identity())
+    }
+
     /// Files kept on this PC, once read (`files_facts`); the other two counts are not known here (0: no badge).
     fn counts(&self) -> Option<Counts> {
         self.facts.counts()
@@ -1785,7 +1809,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn changed_label(&self, item: &DriveItem) -> Option<String> {
-        files_facts::changed_label(item, chrono::Utc::now())
+        self.just_now.label(item, chrono::Utc::now())
     }
 
     fn can_add(&self, folder: Option<&str>) -> bool {
@@ -2392,11 +2416,24 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
                 self.uploads.ask();
             }
         }
-        // Where the rows stand in the Backups tree: an arrival redraws by its wake.
-        self.places.pump();
-        // The sidebar's figures are read again after a change (`files_facts`); an arrival redraws by its wake.
-        self.facts.pump(!changes.is_empty());
-        self.pins.pump();
+        // What these take in is drawn only if the poll says so (`arrived`): the wake of an answer draws nothing by
+        // itself. Where the rows stand in the Backups tree, then the sidebar's figures (read again after a change,
+        // `files_facts`) and its pinned folders.
+        self.arrived |= self.places.pump();
+        self.arrived |= self.facts.pump(!changes.is_empty());
+        self.arrived |= self.pins.pump();
+        // Taken in above: the rows' "Two versions", and the version list a dialog waits for.
+        self.arrived |= self.conflicts.arrived();
+        self.arrived |= self.versions.arrived();
+        let (ended, wake) = self.just_now.poll(chrono::Utc::now());
+        self.arrived |= ended;
+        if let Some(after) = wake {
+            self.copies.wake_after(after);
+        }
         changes
+    }
+
+    fn arrived(&mut self) -> bool {
+        std::mem::take(&mut self.arrived)
     }
 }

@@ -54,6 +54,14 @@ pub struct FolderChanges {
 pub trait ChangeFeed: Send {
     fn take(&mut self) -> Changes;
 
+    /// win/094: whether the last [`ChangeFeed::take`] named a path whose content or place can have changed (written,
+    /// created, renamed, deleted), not only marks on it (attributes, the Cloud Files in-sync and pin state, security).
+    /// The status says "Checking" for the first only; the scan and the placeholder passes get every path either way.
+    /// A feed that does not know says yes.
+    fn told_content(&self) -> bool {
+        true
+    }
+
     /// 0.9.4: the folder changes read by the takes so far. A feed that cannot say names none.
     fn take_folders(&mut self) -> FolderChanges {
         FolderChanges::default()
@@ -121,8 +129,9 @@ pub(super) fn set_changes_pending(pending: bool) {
 
 /// RC5-1: a feed read often, its changes held for the scan. [`Gathered::gather`] reads the inner feed and keeps what
 /// it named; [`ChangeFeed::take`] hands everything held since the last take to the scan. [`Gathered::named`] is the
-/// status signal: a take that named paths since the scan's last take. A feed that cannot say ([`Changes::Unknown`],
-/// which [`NoFeed`] always answers) names nothing, so no feed never reads as a change waiting.
+/// status signal: a take that named changed content ([`ChangeFeed::told_content`]) since the scan's last take. A feed
+/// that cannot say ([`Changes::Unknown`], which [`NoFeed`] always answers) names nothing, so no feed never reads as a
+/// change waiting.
 pub struct Gathered {
     feed: Box<dyn ChangeFeed>,
     held: Changes,
@@ -145,7 +154,7 @@ impl Gathered {
     pub fn gather(&mut self) {
         let more = self.feed.take();
         let gone = self.feed.take_deleted();
-        if matches!(more, Changes::Paths(_)) || !gone.is_empty() {
+        if matches!(more, Changes::Paths(_)) && self.feed.told_content() {
             self.named = true;
         }
         self.held = match (std::mem::replace(&mut self.held, Changes::Nothing), more) {
@@ -175,7 +184,7 @@ impl Gathered {
         }
     }
 
-    /// The feed named a change since the scan last took.
+    /// The feed named changed content since the scan last took.
     pub fn named(&self) -> bool {
         self.named
     }
@@ -230,6 +239,19 @@ mod usn {
     const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
     const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
     const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+    /// win/094: the records that can mean a new, changed, moved or removed file: data overwritten, extended or cut
+    /// (0x1, 0x2, 0x4), created (0x100), deleted, either half of a rename, a hard link (0x10000). What is left out
+    /// (basic info 0x8000, EA 0x400, security 0x800, the reparse point 0x100000, streams, a bare close) is what our own
+    /// in-sync marks, Explorer, a virus scanner and the search indexer leave on a file nobody changed: each such record
+    /// turned the status to "Checking" and back, and an idle window was drawn for two seconds each time.
+    const USN_CONTENT: u32 = 0x0000_0001
+        | 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0100
+        | USN_REASON_FILE_DELETE
+        | USN_REASON_RENAME_OLD_NAME
+        | USN_REASON_RENAME_NEW_NAME
+        | 0x0001_0000;
     /// 0.9.4: folder changes kept until they are taken; above this they are lost.
     const MAX_FOLDER_CHANGES: usize = 100_000;
     /// Reads per take before the feed gives up and asks for a full walk (64 KB each).
@@ -271,6 +293,8 @@ mod usn {
         canonical_root: PathBuf,
         /// Parent folder id to its path under the sync root (`None`: elsewhere or unreadable).
         parents: HashMap<u64, Option<PathBuf>>,
+        /// The last take named changed content ([`ChangeFeed::told_content`]).
+        told_content: bool,
         /// 0.9.4: see [`ChangeFeed::take_folders`].
         folders: FolderChanges,
         /// The last rename noted, `(folder, parent)`: the journal repeats it when the folder's handle is closed.
@@ -341,6 +365,7 @@ mod usn {
                     sync_root: sync_root.to_path_buf(),
                     canonical_root: canonical_root.clone(),
                     parents: HashMap::new(),
+                    told_content: false,
                     folders: FolderChanges::default(),
                     last_rename: None,
                     unplaced: HashMap::new(),
@@ -361,6 +386,11 @@ mod usn {
             } else {
                 "unprivileged"
             }
+        }
+
+        /// Whether a record with `reason` for `path` is changed content of the person's (not the engine's own files).
+        fn is_content(&self, reason: u32, path: &Path) -> bool {
+            reason & USN_CONTENT != 0 && !crate::engine_bridge::path_is_engine_internal(&self.sync_root, path)
         }
 
         /// One read from `next_usn`; the bytes returned (the first 8 are the next USN). `None` on error.
@@ -505,6 +535,7 @@ mod usn {
             let mut paths = BTreeSet::new();
             let mut deleted = BTreeSet::new();
             let mut forget_parents = false;
+            self.told_content = false;
             // RC2-1: nameless records by file id, so a file with many records in one take is opened once.
             let mut nameless: HashMap<u64, Option<PathBuf>> = HashMap::new();
             for _ in 0..MAX_READS_PER_TAKE {
@@ -566,6 +597,7 @@ mod usn {
                                 }
                             };
                             if let Some(path) = own.or(dir) {
+                                self.told_content |= self.is_content(reason, &path);
                                 paths.insert(path);
                             }
                         } else if name_at + name_len <= len
@@ -583,6 +615,7 @@ mod usn {
                             {
                                 deleted.insert(path.clone());
                             }
+                            self.told_content |= self.is_content(reason, &path);
                             paths.insert(path);
                         }
                     }
@@ -601,6 +634,10 @@ mod usn {
             // More records than one take reads: walk everything and start from the present end.
             self.resync();
             Changes::Unknown
+        }
+
+        fn told_content(&self) -> bool {
+            self.told_content
         }
 
         fn take_folders(&mut self) -> FolderChanges {
@@ -946,6 +983,71 @@ mod tests {
         }
         println!("RC2-1 ways of reading the journal opened here: {opened:?}");
         assert!(!opened.is_empty(), "no way of reading the journal opened");
+    }
+
+    /// win/094 on a real NTFS folder: a mark on a file (an attribute, its times) is named for the scan and the
+    /// placeholder passes, but it is no change waiting: the status stays "Up to date". Before, each of them said
+    /// "Checking" and the idle window was drawn for it. A write, a rename and a delete are a change waiting.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_mark_on_a_file_is_named_but_is_no_change_waiting() {
+        let mut opened = 0;
+        for way in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("sync-root");
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            let file = root.join("sub/kept.txt");
+            std::fs::write(&file, b"kept").unwrap();
+            let Ok(feed) = usn::UsnFeed::open_by(&root, Some(way)) else {
+                continue;
+            };
+            opened += 1;
+            let mut feed = Gathered::new(Box::new(feed));
+            let _ = feed.take();
+
+            let mut marked = std::fs::metadata(&file).unwrap().permissions();
+            marked.set_readonly(true);
+            std::fs::set_permissions(&file, marked.clone()).unwrap();
+            feed.gather();
+            assert!(!feed.named(), "way {way}: an attribute is no change waiting");
+            #[allow(clippy::permissions_set_readonly_false)]
+            marked.set_readonly(false);
+            std::fs::set_permissions(&file, marked).unwrap();
+            let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+            feed.gather();
+            assert!(!feed.named(), "way {way}: nor are its times");
+            let Changes::Paths(named) = feed.take() else {
+                panic!("way {way}: the marks are still named");
+            };
+            assert!(named.contains(&file), "way {way}: the scan gets the path: {named:?}");
+
+            std::fs::write(&file, b"changed").unwrap();
+            feed.gather();
+            assert!(feed.named(), "way {way}: a write waits for the scan");
+            let _ = feed.take();
+            std::fs::rename(&file, root.join("moved.txt")).unwrap();
+            feed.gather();
+            assert!(feed.named(), "way {way}: a rename waits for the scan");
+            let _ = feed.take();
+            std::fs::remove_file(root.join("moved.txt")).unwrap();
+            feed.gather();
+            assert!(feed.named(), "way {way}: a delete waits for the scan");
+            let _ = feed.take();
+
+            // The engine's own files are nothing the person changed.
+            std::fs::create_dir_all(root.join(".beebeeb")).unwrap();
+            let _ = feed.take();
+            std::fs::write(root.join(".beebeeb/own"), b"own").unwrap();
+            feed.gather();
+            assert!(!feed.named(), "way {way}: the engine's own file");
+        }
+        assert!(opened > 0, "no way of reading the journal opened");
     }
 
     /// RC2-1 on a real NTFS folder, journal to queue: new files in the top level and in a subfolder are

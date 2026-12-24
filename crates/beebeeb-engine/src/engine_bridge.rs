@@ -86,6 +86,8 @@ pub struct EngineBridge {
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
+    /// Which own folders are shared, for the notes of new and moved items.
+    pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::publish::MemberKeyPasses>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -111,12 +113,17 @@ pub struct EngineBridge {
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
     resume: crate::runner::ResumeTicket,
+    /// The person's pause, shared with the runner: a step that runs starts nothing more while it is set. A one-shot
+    /// bridge keeps a private one nobody sets.
+    paused: Arc<AtomicBool>,
     /// LD-0113 (spec Amendment 8): `api` for the backup pass, built on first use; every request it makes carries
     /// `X-Beebeeb-Origin: backup` ([`ApiClient::for_backup_pass`]).
     backup_api: std::sync::OnceLock<Arc<ApiClient>>,
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The changes of the log applied past the cursor on disk (`beside_pull.rs`).
+    applied_ahead: beside_pull::AppliedAhead,
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
@@ -187,6 +194,9 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+mod beside_pull; // The change log read while a long queue step sends.
+pub use beside_pull::OpsPage;
+mod send_lanes; // Several queued changes at once: which may start beside which.
 // 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
 mod release_refused;
 mod refused_deletes;
@@ -315,6 +325,9 @@ mod tests {
 
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
+    mod beside_pull;
+    mod fixture_lanes;
+    mod send_lanes; // Several changes at once, and the rules that hold while they go.
     mod conflicts;
     mod finder_move;
     mod finder_queue;

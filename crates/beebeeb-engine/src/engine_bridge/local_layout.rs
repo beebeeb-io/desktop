@@ -201,7 +201,13 @@ impl EngineBridge {
                 return None;
             }
         }
-        let folder_id = uuid::Uuid::new_v4().to_string();
+        let folder_id = match self.new_item_id_in(parent_id.as_deref()) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "ensure_local_folder: DB lookup failed; skipping");
+                return None;
+            }
+        };
 
         // Delegate the row write + contract + CreateFolder enqueue to the one
         // shared create path, carrying our pre-minted id (which the server

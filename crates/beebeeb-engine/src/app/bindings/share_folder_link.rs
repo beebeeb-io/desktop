@@ -55,8 +55,12 @@ pub(in crate::app) use super::link_session::get;
 use crate::account::SessionGeneration;
 use crate::app::share_invite_api::{canonical, own_item};
 use crate::app::share_link_api::{LinkChoices, MadeLink, ShareLinkError, key_of, web_origin};
+use crate::app::shares_api::{ShareRefused, folder_key_ids};
 use crate::app::{CredentialStores, Engine};
 use crate::state_db::StateDb;
+
+const SENT: &str = "/api/v1/shares/invites/sent";
+const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
 
 #[cfg(test)]
 #[path = "share_folder_link_tests.rs"]
@@ -159,6 +163,29 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
 
+        // A folder shared with nobody yet shares everything; one shared already leaves out what was answered
+        // "Not now" (or left out). Any answer that does not prove nobody is there counts as shared.
+        let read_shared = |path: &str| -> Option<Value> {
+            match self.link_send(&run, get(path)) {
+                Ok(resp) if resp.status == 501 && path == FOLDER_LINKS => Some(Value::Null),
+                Ok(resp) if resp.ok() && resp.body.is_object() => Some(resp.body),
+                _ => None,
+            }
+        };
+        let shared_before = match (read_shared(SENT), read_shared(FOLDER_LINKS)) {
+            (Some(sent), Some(links)) => crate::app::shares_api::shared_with_somebody(&sent, &links, id, run.key()),
+            _ => true,
+        };
+        // What is noted here, and with no change in the queue any more: forgotten when this first share hands it out.
+        let noted = if shared_before {
+            Vec::new()
+        } else {
+            state
+                .with(|db| db.owed_share_keys(id))
+                .map_err(state_refusal)?
+                .map_err(|_| FolderLinkError::Refused)?
+        };
+
         let input = FolderLinkInput {
             folder_id: id,
             app_url: &app_url,
@@ -174,9 +201,10 @@ impl<C: CredentialStores> Engine<C> {
         drop(master);
         let (mut flow, first) = started.map_err(flow_refusal)?;
         let mut step = first;
+        let mut handed_out = std::collections::HashSet::new();
         let link = loop {
             let FolderSend {
-                request,
+                mut request,
                 mark_custody_seen,
             } = match step {
                 FolderStep::Send(send) => send,
@@ -191,9 +219,28 @@ impl<C: CredentialStores> Engine<C> {
                     .map_err(state_refusal)?
                     .map_err(|_| FolderLinkError::Refused)?;
             }
+            // A folder that is shared already hands out only what its members can open already: nothing that was
+            // answered "Not now", or not asked about yet, goes to this link.
+            if shared_before {
+                self.keep_what_is_stored(session, &state, revision, id, &mut request)
+                    .map_err(|refused| match refused {
+                        ShareRefused::NotSignedIn => FolderLinkError::NotSignedIn,
+                        ShareRefused::SessionEnded => FolderLinkError::SessionEnded,
+                        ShareRefused::Offline => FolderLinkError::Offline,
+                        ShareRefused::Changed | ShareRefused::Refused => FolderLinkError::Refused,
+                    })?;
+            }
+            handed_out.extend(folder_key_ids(&request));
             let resp = self.link_send(&run, request)?;
             step = flow.on_response(resp).map_err(flow_refusal)?;
         };
+        if !noted.is_empty() {
+            let ids = noted.iter().map(|owed| owed.item.as_str()).filter(|id| handed_out.contains(*id));
+            let forgotten = state.with(|db| db.forget_owed_share_keys(id, ids));
+            if !matches!(forgotten, Ok(Ok(()))) {
+                tracing::warn!("share link: the noted keys could not be forgotten");
+            }
+        }
         self.hand_over(&run, link).map_err(FolderLinkError::from)
     }
 

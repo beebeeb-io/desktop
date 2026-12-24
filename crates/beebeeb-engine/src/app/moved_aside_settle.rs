@@ -159,7 +159,8 @@ impl<C: CredentialStores> Engine<C> {
         let keeping = self
             .keep_what_waits(db, sync_root, &aside.sealed_folder(), true, another, &[])
             .map_err(|nothing| nothing.why)?;
-        if self.note_for_the_person(&keeping.kept).is_err() {
+        let owner = db.owner().ok().flatten();
+        if self.note_for_the_person(&keeping.kept, owner.as_ref()).is_err() {
             keeping.undo();
             return Err("the settings stay");
         }
@@ -196,12 +197,13 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// `kept` in desktop.toml, before anything of it is removed: told also after a restart.
-    pub(super) fn note_for_the_person(&self, kept: &KeptFromLostFolder) -> Result<(), String> {
+    /// `whose`: the account the files are of, when that is known.
+    pub(super) fn note_for_the_person(&self, kept: &KeptFromLostFolder, whose: Option<&Identity>) -> Result<(), String> {
         let folder = kept.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
         let note = kept.to_note();
         DesktopConfig::update_for(self.identity, |config| {
-            if folder.is_some() {
-                config.kept_unsent_folder = folder;
+            if let Some(folder) = folder {
+                config.note_kept_unsent(whose, folder);
             }
             config.kept_unsent_untold = Some(note);
             (true, ())

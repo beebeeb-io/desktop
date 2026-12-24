@@ -138,15 +138,18 @@ pub fn settle(ui: &mut AccountUi, kind: CallKind, answered: Answered) -> Option<
         }
         (CallKind::BeginTwoFactor, Answered::Setup(setup)) => {
             f.setup = Some(setup);
+            f.copied = None;
             None
         }
         (CallKind::TurnOnTwoFactor, Answered::Codes(codes)) | (CallKind::NewBackupCodes, Answered::Codes(codes)) => {
             f.codes = Some(codes);
+            f.copied = None;
             ui.pane = Pane::BackupCodes;
             Some("DW-A70")
         }
         (CallKind::TurnOnTwoFactor, Answered::NewKey(setup)) => {
             f.setup = Some(setup);
+            f.copied = None;
             f.key_replaced = true;
             f.problem = Some(Problem::WrongCode);
             f.code = form::fresh_code();

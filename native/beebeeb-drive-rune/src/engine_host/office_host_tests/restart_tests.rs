@@ -441,8 +441,8 @@ fn without_a_plan_every_editor_is_sealed_and_stays_open() {
     keep_without_plan_in(registry, Duration::from_secs(3), Duration::from_millis(20), || true);
     assert!(began.elapsed() < Duration::from_millis(100), "it never waits: {:?}", began.elapsed());
     assert!(matches!(shown.state(), OfficeState::Closed(_)), "nothing is typed in a viewer");
-    assert!(wait_for(|| first.draft_sealed() && second.draft_sealed()));
-    assert!(kept.iter().all(|kept| kept.lock().unwrap().len() == 1), "one draft each");
+    let all_kept = || kept.iter().all(|kept| kept.lock().unwrap().len() == 1);
+    assert!(wait_for(|| all_kept() && first.draft_sealed() && second.draft_sealed()), "one draft each");
     for host in [&mut first, &mut second] {
         assert!(!matches!(host.state(), OfficeState::Closed(_)), "{:?}", host.state());
         host.edit(EditOp::InsertText("with a plan again".to_owned())).expect("sent");
@@ -459,7 +459,8 @@ fn a_draft_that_was_not_kept_without_a_plan_is_tried_again() {
     host.set_flush_sink(Arc::new(move |_, _| tried.fetch_add(1, SeqCst) + 1 >= 3));
     host.edit(EditOp::InsertText("last words".to_owned())).expect("sent");
     keep_without_plan_in(registry, Duration::from_secs(2), Duration::from_millis(10), || true);
-    assert!(wait_for(|| host.draft_sealed()));
+    // Until the worker took the typing, nothing counts as unsaved yet: only the third try says that it is over.
+    assert!(wait_for(|| tries.load(SeqCst) >= 3 && host.draft_sealed()));
     assert_eq!(tries.load(SeqCst), 3);
     assert!(!matches!(host.state(), OfficeState::Closed(_)), "{:?}", host.state());
 }

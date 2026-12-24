@@ -70,6 +70,7 @@ pub fn scenes(shell: &'static [Scene<State>]) -> &'static [Scene<State>] {
             tray::FRAMES,
             viewers::FRAMES,
             shared::scenes::FRAMES,
+            shared::dialogs::only_yours::FRAMES,
             office::sheets::FRAMES,
             office::slides::FRAMES,
             office::dialogs::FRAMES,

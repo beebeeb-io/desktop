@@ -158,6 +158,9 @@ fn row(key: &'static str, name: &'static str, on: bool, state: FolderState) -> B
         items: Some(214),
         last_pass_at_ms: Some(1_700_000_000_000),
         scan: None,
+        moved: None,
+        in_onedrive: false,
+        passed_before: false,
         stop_words: (state == FolderState::Stopped).then(|| "Invented-Laptop's Videos folder was removed.".to_string()),
     }
 }
@@ -192,6 +195,57 @@ fn settle<E: BackupsEngine>(source: &mut EngineBackupsSource<E>) -> Pumped {
         assert!(Instant::now() < deadline, "the worker did not finish");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// [`settle`], saying whether any pump on the way asked for a redraw.
+fn settle_changed<E: BackupsEngine>(source: &mut EngineBackupsSource<E>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut changed = false;
+    loop {
+        changed |= source.pump().changed;
+        if source.idle() {
+            return source.pump().changed || changed;
+        }
+        assert!(Instant::now() < deadline, "the worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The section's read, asked again.
+fn read_once_more(source: &mut EngineBackupsSource<Fake>) -> bool {
+    source.read_at = None;
+    source.opened();
+    settle_changed(source)
+}
+
+#[test]
+fn only_a_read_that_differs_asks_for_a_redraw() {
+    let fake = Fake::new();
+    let mut source = EngineBackupsSource::new(fake.clone());
+    // The other devices are read at the first opening, and stay fresh for the openings below.
+    source.opened();
+    assert!(settle_changed(&mut source), "the first answer is drawn");
+    assert!(!read_once_more(&mut source), "the same folders: nothing to draw");
+    let mut moved = laptop();
+    moved.folders[0].last_pass_at_ms = Some(1_700_000_100_000);
+    fake.answer(A, Ok(moved));
+    assert!(read_once_more(&mut source), "a later backup is drawn");
+    fake.answer(A, Err(BackupsError::State));
+    assert!(read_once_more(&mut source), "a failure is drawn");
+    assert!(!read_once_more(&mut source), "the same failure again is not");
+}
+
+/// The card reads whether a pass was asked for, so a change of that alone is drawn.
+#[test]
+fn a_pass_asked_for_is_drawn() {
+    let fake = Fake::new();
+    let mut source = EngineBackupsSource::new(fake.clone());
+    settle(&mut source);
+    fake.requested.store(true, Ordering::SeqCst);
+    assert!(source.pump().changed);
+    assert!(!source.pump().changed, "once");
+    fake.requested.store(false, Ordering::SeqCst);
+    assert!(source.pump().changed, "and when the runner took it");
 }
 
 fn ids(source: &dyn BackupsSource) -> Vec<String> {

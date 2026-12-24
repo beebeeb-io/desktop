@@ -29,6 +29,7 @@ fn notices() -> Vec<Notice> {
         },
         Notice::ServiceFolderRefused,
         Notice::MovedOwnerOnly,
+        Notice::NotSharedYet,
     ]
 }
 
@@ -56,6 +57,7 @@ fn toast_honours_the_switch() {
     let mut no_decision = all(true);
     no_decision.needs_decision = false;
     assert!(!wanted(Kind::NeedsDecision, &no_decision));
+    assert!(!wanted(Kind::NotSharedYet, &no_decision));
     assert!(wanted(Kind::SyncFinished, &no_decision));
     let mut no_space = all(true);
     no_space.local_space = false;

@@ -112,10 +112,22 @@ pub(super) struct OpenShare {
 /// 0.9.4: the shares the changes of a queue pass asked for, each with when. Every change asked for the share and the keys
 /// of all that is in it again. Kept only while a pass runs. An older answer can do no harm: the name Beebeeb holds is
 /// read for each change and has to open under the key, else the change waits and asks again.
+/// `folder_keys`: what a new item in a shared folder is sealed under, kept [`KEYS_KEPT_FOR`] across passes
+/// ([`EngineBridge::key_of_share`]).
 #[derive(Default)]
 pub(super) struct KeysOfPass {
     passes: usize,
     shares: HashMap<String, (Instant, Arc<OpenShare>)>,
+    folder_keys: HashMap<String, (Instant, Arc<ShareFolderKey>)>,
+}
+
+/// The key a new item in a shared folder is wrapped under and sealed with, and where it goes: the share's invite, the
+/// shared folder's id, its key, and whether the folder is under custody.
+pub(super) struct ShareFolderKey {
+    pub(super) invite_id: String,
+    pub(super) root_id: String,
+    pub(super) folder_key: Zeroizing<[u8; 32]>,
+    pub(super) custody: bool,
 }
 
 /// A queue pass runs ([`KeysOfPass`]). After the last one nothing is kept.
@@ -177,7 +189,12 @@ pub(super) fn own_key_of_shared_name(
     id: &str,
     served: &str,
 ) -> Option<(beebeeb_core::kdf::FileKey, beebeeb_core::encrypt::NameMetadata)> {
-    let (key, ..) = own_derived_material(master, id).ok()?;
+    // A new item of this member in somebody else's folder has a foreign-class id: its name is sealed under the member's
+    // key derived from that id. An own-class id keeps the own-derived rule.
+    let key = match beebeeb_core::item_id::item_class(id) {
+        Ok(beebeeb_core::item_id::ItemClass::Foreign) => file_key_for(master, id),
+        _ => own_derived_material(master, id).ok()?.0,
+    };
     let opened = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, served).ok()?;
     Some((key, opened))
 }
@@ -259,6 +276,114 @@ impl EngineBridge {
         if kept.passes > 0 {
             kept.shares.insert(share_id.to_string(), (Instant::now(), share.clone()));
         }
+    }
+
+    /// What a new item in the share `share_id` is sealed under, when it was asked for a moment ago (`key_of_share`).
+    pub(super) fn kept_share_folder_key(&self, share_id: &str) -> Option<Arc<ShareFolderKey>> {
+        let kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.folder_keys
+            .get(share_id)
+            .filter(|(at, _)| at.elapsed() < KEYS_KEPT_FOR)
+            .map(|(_, key)| key.clone())
+    }
+
+    fn keep_share_folder_key(&self, share_id: &str, key: &Arc<ShareFolderKey>) {
+        let mut kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.folder_keys.insert(share_id.to_string(), (Instant::now(), key.clone()));
+    }
+
+    /// Drops what was kept for the share `share_id`, so the next [`Self::key_of_share`] reads its custody row again.
+    pub(super) fn forget_share_folder_key(&self, share_id: &str) {
+        let mut kept = self.keys_of_pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.folder_keys.remove(share_id);
+    }
+
+    /// The shared folder's key for the share `share_id`, as a new item in it is sealed and its wrap is made — from the
+    /// invites and the folder's custody row, not the list of keys of what is in it. Kept [`KEYS_KEPT_FOR`]. The folder
+    /// must be a folder share: a direct file share has no new items in it.
+    pub(super) async fn key_of_share(&self, share_id: &str) -> Result<Arc<ShareFolderKey>, EngineError> {
+        let scope = self.owner_key_scope();
+        scope.check()?;
+        if let Some(key) = self.kept_share_folder_key(share_id) {
+            return Ok(key);
+        }
+        let invites = self.api.list_shared_roots().await?;
+        scope.check()?;
+        let invite = invites["invites"]
+            .as_array()
+            .and_then(|invites| invites.iter().find(|invite| shared_invite_id_matches(invite, share_id)))
+            .ok_or_else(|| anyhow::anyhow!("share {share_id} is not in this account's incoming invites"))?;
+        let root = shared_root_from_invite(invite)
+            .ok_or_else(|| anyhow::anyhow!("shared invite {share_id} is not approved or is malformed"))?;
+        if root.claimed {
+            return Err(anyhow::anyhow!("shared invite {share_id} is still opening: its key has not arrived").into());
+        }
+        if !root.is_folder {
+            return Err(anyhow::anyhow!("shared invite {share_id} is not a folder share").into());
+        }
+        let sender_public_key = root
+            .sender_public_key
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("folder share {} is missing sender_public_key", root.invite_id))?;
+        let encrypted_folder_key = root
+            .encrypted_folder_key
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("folder share {} is missing encrypted_folder_key", root.invite_id))?;
+        let folder_key = unwrap_folder_share_key(
+            self.api.master_key(),
+            sender_public_key,
+            &root.file_id,
+            encrypted_folder_key,
+        )?;
+        scope.check()?;
+        let custody = match self.api.get_shared_folder(&root.file_id).await {
+            Ok(row) => {
+                if !(row["folder_id"].as_str() == Some(&root.file_id)
+                    && row["key_version"].as_u64().is_some_and(|v| v > 0))
+                {
+                    return Err(anyhow::anyhow!("invalid folder custody record").into());
+                }
+                let custody_key = if row["role"] == "member" {
+                    let wrapped = row["wrapped_folder_key"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("missing member custody key"))?;
+                    unwrap_folder_share_key(self.api.master_key(), sender_public_key, &root.file_id, wrapped)?
+                } else {
+                    if !(row["role"] == "owner") {
+                        return Err(anyhow::anyhow!("invalid custody role").into());
+                    }
+                    let wrap = crate::owner_keys::normalize_wrap(&row["owner_wrapped_folder_key"])?
+                        .ok_or_else(|| anyhow::anyhow!("missing owner custody key"))?;
+                    let key = beebeeb_sync::key_resolution::unwrap_folder_custody(
+                        &beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key()),
+                        &root.file_id,
+                        &wrap,
+                    )?;
+                    Zeroizing::new(*key.as_bytes())
+                };
+                if *custody_key != *folder_key {
+                    return Err(anyhow::anyhow!("custody and invite keys differ").into());
+                }
+                scope.remember_custody(&root.file_id)?;
+                true
+            }
+            Err(error) if crate::owner_keys::custody_absent(&error) => {
+                if self.db.has_seen_folder_custody(&root.file_id)? {
+                    return Err(anyhow::anyhow!("This folder's keys are unavailable").into());
+                }
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
+        scope.check()?;
+        let key = Arc::new(ShareFolderKey {
+            invite_id: root.invite_id,
+            root_id: root.file_id,
+            folder_key,
+            custody,
+        });
+        self.keep_share_folder_key(share_id, &key);
+        Ok(key)
     }
 
     /// Which of `keys` opens the content of `version` of the file `file_id`, as far as this was asked before: `Some(None)`
@@ -565,6 +690,31 @@ impl EngineBridge {
 
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
         decrypt_shared_name_with_key(&self.name_of_shared_file(root)?.key, root.file_name_encrypted.as_deref()?)
+    }
+
+    /// The name of an approved incoming folder, from its row of the incoming list: the folder's key is in
+    /// `encrypted_folder_key`, and it opens the key the name is sealed with. The same steps as
+    /// [`Self::refresh_shared_roots`]; asks Beebeeb twice. [`KnownFolderName::Unreadable`]: Beebeeb answered and it did
+    /// not open; [`KnownFolderName::NotRead`]: not an approved folder, or its keys could not be fetched now.
+    pub(crate) async fn incoming_folder_name(&self, invite: &serde_json::Value) -> KnownFolderName {
+        let Some(root) = shared_root_from_invite(invite).filter(|root| root.is_folder && !root.claimed) else {
+            return KnownFolderName::NotRead;
+        };
+        let (folder_key, folder_keys) = match self.shared_folder_material(&root).await {
+            Ok(material) => material,
+            Err(error) => {
+                let not_fetched = anyhow::Error::from(error).chain().any(|cause| {
+                    cause.is::<crate::api_client::DesktopApiError>()
+                        || cause.is::<reqwest::Error>()
+                        || cause.is::<rusqlite::Error>()
+                });
+                return if not_fetched { KnownFolderName::NotRead } else { KnownFolderName::Unreadable };
+            }
+        };
+        self.decrypted_folder_root_name(&root, &folder_key, &folder_keys)
+            .as_deref()
+            .and_then(safe_shared_leaf_name)
+            .map_or(KnownFolderName::Unreadable, KnownFolderName::Named)
     }
 
     /// For the tests of another crate: whether [`Self::shared_folder_material`] opens the folder. That function stays

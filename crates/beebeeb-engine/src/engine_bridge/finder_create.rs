@@ -31,6 +31,7 @@ impl EngineBridge {
         let Some(start) = self.start_finder_create(&target)? else {
             return Ok(ignored_finder_item(&target.filename));
         };
+        let members = self.for_members(target.parent_id.as_deref(), target.rel_path.as_deref());
         match target.kind {
             FinderWriteItemKind::Folder => {
                 let FinderCreateStart {
@@ -38,8 +39,7 @@ impl EngineBridge {
                     file_id,
                     rel_path,
                 } = start;
-                let metadata =
-                    owned_metadata_for_name(&self.db, self.api.master_key(), &file_id, &target.filename, None)?;
+                let metadata = self.new_item_init_name(&file_id, &target.filename, None)?;
                 // Spec §7.2 (final review): an extension's create names its folder by parent
                 // only, so the row takes the full relative path under that parent, as every
                 // Finder writer does. A caller's own relative path (the watcher's) is kept.
@@ -74,24 +74,28 @@ impl EngineBridge {
                     "name_encrypted": metadata,
                 });
                 apply_shared_context(&mut payload, parent_contract.as_ref());
-                self.enqueue_finder_operation(
-                    OperationKind::CreateFolder,
-                    Some(file_id),
-                    target.parent_id.clone(),
-                    Some(rel_path),
-                    payload,
-                    None,
-                    None,
-                    None,
-                    // The row, its contract (`Folder`, under its parent) and the op in one transaction, so a
-                    // nested child dispatched later still resolves this folder as its parent, and a refused
-                    // create leaves no row.
-                    crate::state_db::QueuedRow::New {
-                        entry: &entry,
-                        parent_id: target.parent_id.as_deref(),
-                    },
-                )
-                .map_err(land_error_to_anyhow)
+                let owed = self.owe_member_keys(&members, &file_id, crate::owner_keys::publish::Added::Made);
+                let mut outcome = self
+                    .enqueue_finder_operation(
+                        OperationKind::CreateFolder,
+                        Some(file_id),
+                        target.parent_id.clone(),
+                        Some(rel_path),
+                        payload,
+                        None,
+                        None,
+                        None,
+                        // The row, its contract (`Folder`, under its parent) and the op in one transaction, so a
+                        // nested child dispatched later still resolves this folder as its parent, and a refused
+                        // create leaves no row.
+                        crate::state_db::QueuedRow::New {
+                            entry: &entry,
+                            parent_id: target.parent_id.as_deref(),
+                        },
+                    )
+                    .map_err(land_error_to_anyhow)?;
+                say_it_is_owed(owed, &mut outcome);
+                Ok(outcome)
             }
             FinderWriteItemKind::File => {
                 let PreparedFinderCreate {
@@ -103,7 +107,8 @@ impl EngineBridge {
                     payload,
                     ..
                 } = self.prepare_finder_create(&target, contents, start)?;
-                let outcome = self
+                let owed = self.owe_member_keys(&members, &file_id, crate::owner_keys::publish::Added::Made);
+                let mut outcome = self
                     .enqueue_finder_operation(
                         OperationKind::UploadVersion,
                         Some(file_id),
@@ -126,6 +131,7 @@ impl EngineBridge {
                     )
                     .map_err(land_error_to_anyhow)?;
                 staged.retain();
+                say_it_is_owed(owed, &mut outcome);
                 Ok(outcome)
             }
         }
@@ -156,11 +162,7 @@ impl EngineBridge {
         // (L13: the class tag is minted with the id, never a bare uuid).
         let file_id = match target.file_id.clone() {
             Some(id) => id,
-            None => beebeeb_core::item_id::NewItemId::owner(&beebeeb_core::kdf::MasterKey::from_bytes(
-                *self.api().master_key(),
-            ))?
-            .as_str()
-            .to_string(),
+            None => self.new_item_id_in(target.parent_id.as_deref())?,
         };
         // Full server-relative key for this item: the FULL nested path when the
         // caller supplied one (`docs/a.txt`), else the leaf filename (top-level /
@@ -205,8 +207,7 @@ impl EngineBridge {
             .content_type
             .as_deref()
             .or_else(|| beebeeb_core::media::guess_mime_type(&target.filename));
-        let name_encrypted =
-            owned_metadata_for_name(&self.db, self.api.master_key(), &file_id, &target.filename, mime)?;
+        let name_encrypted = self.new_item_init_name(&file_id, &target.filename, mime)?;
         let row = FileEntry {
             file_id: file_id.clone(),
             // FULL relative key (e.g. `docs/a.txt`), so a nested file's
@@ -276,12 +277,14 @@ impl EngineBridge {
             return Ok(Some((FpWrite::plain(ignored_finder_item(&target.filename)), None)));
         };
         let mut prepared = self.prepare_finder_create(&target, contents, start)?;
+        let members = self.for_members(target.parent_id.as_deref(), target.rel_path.as_deref());
         if retire.is_none() {
             wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
         }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);
+        let owed = self.owe_member_keys(&members, &prepared.file_id, crate::owner_keys::publish::Added::Made);
         self.seam("accept:before_tx");
         let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
@@ -327,15 +330,17 @@ impl EngineBridge {
         prepared.staged.retain();
         // L15/A14b: a create under a shared folder stays owner-only.
         let notice = self.owner_only_notice(Some(&prepared.file_id), target.parent_id.as_deref());
+        let mut outcome = FinderWriteOutcome::Queued {
+            op_id,
+            file_id: Some(prepared.file_id),
+            kind: OperationKind::UploadVersion,
+            ignored: false,
+            message: notice.unwrap_or("queued for encrypted sync").to_string(),
+        };
+        say_it_is_owed(owed, &mut outcome);
         Ok(Some((
             FpWrite {
-                outcome: FinderWriteOutcome::Queued {
-                    op_id,
-                    file_id: Some(prepared.file_id),
-                    kind: OperationKind::UploadVersion,
-                    ignored: false,
-                    message: notice.unwrap_or("queued for encrypted sync").to_string(),
-                },
+                outcome,
                 token: Some(token),
                 present_as: None,
             },
@@ -573,5 +578,13 @@ impl EngineBridge {
             return Err(anyhow::Error::new(ThumbnailNotYet));
         }
         self.fetch_thumbnail_to_memory(&file_id, variant).await
+    }
+}
+
+/// A create whose key is owed to the members of a shared folder: the answer no longer says that only the owner can
+/// open it.
+fn say_it_is_owed(owed: bool, outcome: &mut FinderWriteOutcome) {
+    if owed && let FinderWriteOutcome::Queued { message, .. } = outcome {
+        *message = "queued for encrypted sync".to_string();
     }
 }

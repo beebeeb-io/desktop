@@ -501,7 +501,7 @@ fn share(ui: &Ui, draft: &ShareDraft, t: &Theme) -> (f32, Vec<El>, Foot) {
     }
     body.push(
         note(
-            "Copy link keeps it encrypted. Send a copy decrypts it, so it leaves Beebeeb's protection.",
+            "Copy link keeps the file encrypted. Send a copy decrypts it, so it leaves Beebeeb's protection.",
             t,
         ),
     );
@@ -609,7 +609,7 @@ fn rename(draft: &Draft, t: &Theme) -> (f32, Vec<El>, Foot) {
         .child(input);
     let mut body = vec![well];
     if let Some(why) = error {
-        body.push(kit::label("ph-rename-error", why.message(), style::CAP, t.red).w_full().wrap());
+        body.push(kit::label("ph-rename-error", why.message(), style::CAP, crate::theme::tokens::red_text(t.dark)).w_full().wrap());
     }
     let foot = vec![
         foot_button("ph-dlg-btn-0", "Rename", None, Tone::Primary, t, |b| {

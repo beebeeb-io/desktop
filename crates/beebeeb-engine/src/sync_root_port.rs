@@ -169,8 +169,8 @@ mod tests {
     use super::*;
 
     /// The read half answers as `LockFile::acquire` would decide: no lock, a lock naming this process (acquire
-    /// reclaims it) or a dead process is free; another live process's lock, JSON that does not parse, or a lock that
-    /// cannot be read, is held.
+    /// reclaims it) or a dead process is free; another live process's lock, JSON that does not parse (not on Windows), or a
+    /// lock that cannot be read, is held.
     #[test]
     fn the_lock_is_held_exactly_when_acquire_would_refuse() {
         let dir = tempfile::tempdir().unwrap();
@@ -199,6 +199,8 @@ mod tests {
             "a dead process's lock is free (acquire would overwrite it)"
         );
         std::fs::write(&lock, "not json").unwrap();
+        // Windows asks which programs run instead (`lockfile::damaged_lock_is_held`).
+        #[cfg(not(windows))]
         assert!(
             os.engine_lock_held(dir.path()),
             "a corrupt lock is refused by acquire (it cannot tell who holds it)"

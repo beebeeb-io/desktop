@@ -72,7 +72,8 @@ impl<C: CredentialStores> Engine<C> {
         }
         let mut made = Made::default();
         made.kept.of_another_account = true;
-        if let Err(why) = self.keep_then_let_go(db, &copies, sync_root, made) {
+        let whose = db.owner().ok().flatten();
+        if let Err(why) = self.keep_then_let_go(db, &copies, sync_root, made, whose.as_ref()) {
             tracing::warn!(why, "account switch: staged copies could not be kept");
             return copies.iter().all(|(copy, _)| hash_of_staged(Path::new(&copy.path)).is_some());
         }
@@ -111,7 +112,8 @@ impl<C: CredentialStores> Engine<C> {
                 ..Made::default()
             };
             made.kept.of_another_account = of_another_account;
-            self.keep_then_let_go(live, &copies, sync_root, made)?;
+            let whose = if of_another_account { None } else { live.owner().ok().flatten() };
+            self.keep_then_let_go(live, &copies, sync_root, made, whose.as_ref())?;
         }
         if copies.len() < loose.len() {
             return Err("a staged copy could not be read");
@@ -126,9 +128,10 @@ impl<C: CredentialStores> Engine<C> {
         copies: &[(UnfinishedCopy, bool)],
         sync_root: &Path,
         mut made: Made,
+        whose: Option<&Identity>,
     ) -> Result<(), &'static str> {
         let kept = self.copy_each(copies, sync_root, &mut made).and_then(|()| {
-            self.note_for_the_person(&made.kept).map_err(|_| "the settings stay")
+            self.note_for_the_person(&made.kept, whose).map_err(|_| "the settings stay")
         });
         if let Err(why) = kept {
             made.undo();

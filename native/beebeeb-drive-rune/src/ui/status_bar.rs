@@ -4,7 +4,7 @@
 //! sample) call [`bar`].
 
 use crate::theme::tokens::{Theme, type_};
-use rune::{Color, El, el, row};
+use rune::{Color, El, Spring, el, row};
 
 use super::kit;
 
@@ -62,7 +62,8 @@ pub fn dot_for(state: &str) -> Dot {
     }
 }
 
-/// The bar alone, around the caller's children: key `status-bar`, role `status`.
+/// The bar alone, around the caller's children: key `status-bar`, role `status`. What it says lands in one frame: a
+/// word of another width would otherwise slide what stands around it, some forty draws of the whole window.
 pub fn frame(children: Vec<El>, t: &Theme) -> El {
     row()
         .key("status-bar")
@@ -75,6 +76,7 @@ pub fn frame(children: Vec<El>, t: &Theme) -> El {
         .px(16.0)
         .gap(7.0)
         .center_y()
+        .instant_changes()
         .children(children)
 }
 
@@ -92,6 +94,8 @@ pub fn bar(dot: Option<Dot>, state: Option<&str>, details: &str, t: &Theme) -> E
                     .size(7.0, 7.0)
                     .radius(3.5)
                     .fill(dot.color(t))
+                    // `instant_changes` leaves colours their fade; the dot's lands at once too.
+                    .motion(Spring::NONE)
                     .box_shadow(rune::Shadow {
                         x: 0.0,
                         y: 0.0,

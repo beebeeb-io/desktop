@@ -212,6 +212,9 @@ pub enum Notice {
     /// A Mac: something the person moved into a shared folder is there now, and only they can open it (the desktop shares
     /// no key on a move). Finder has no place for the words; no name, no path.
     MovedOwnerOnly,
+    /// Files only the person can open yet wait in a folder they share, and the window could not ask about them. Raised by
+    /// the window itself; no name, no path.
+    NotSharedYet,
 }
 
 /// The program around the engine. The engine holds one `Arc<dyn EngineHost>` for its lifetime.
@@ -300,6 +303,7 @@ impl std::fmt::Debug for Notice {
             Notice::ServiceFolderRefused => "Notice::ServiceFolderRefused",
             Notice::DeleteRefused { .. } => "Notice::DeleteRefused",
             Notice::MovedOwnerOnly => "Notice::MovedOwnerOnly",
+            Notice::NotSharedYet => "Notice::NotSharedYet",
         })
     }
 }

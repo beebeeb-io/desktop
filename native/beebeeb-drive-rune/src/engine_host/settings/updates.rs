@@ -899,7 +899,7 @@ impl UpdatesPart {
     /// started) or sync back (it did not, after sync was stopped for it).
     pub(crate) fn pump(&mut self) -> Pumped {
         let mut toast = self.toast_next.take();
-        let mut changed = toast.is_some();
+        let mut changed = toast.is_some() | self.presence.unsay_saved();
         while let Ok(Saved { channel, saved }) = self.saved.try_recv() {
             changed = true;
             self.saving = None;

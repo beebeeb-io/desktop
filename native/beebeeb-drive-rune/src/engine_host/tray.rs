@@ -29,7 +29,7 @@ use crate::frames::files::source::FilesSource;
 use crate::frames::tray::live::{self, Facts, Gate, Local, Progress, Report, Row, RowKind};
 use crate::frames::tray::source::{Action, MAX_ROWS, Snapshot, TraySource};
 use crate::shell::identity::AppIdentity;
-use crate::shell::tray::{EngineState, TrayInputs};
+use crate::shell::tray::{EngineState, SharePrompt, TrayInputs, share_prompt};
 use crate::source::{DriveItem, DriveSource};
 
 #[cfg(test)]
@@ -50,6 +50,10 @@ pub struct EngineTraySource<C: CredentialStores> {
     live: Arc<LiveEngine<C>>,
     /// Beebeeb is in File Explorer, as the shell's tray state says ([`TraySource::follow`]).
     explorer_ready: bool,
+    /// Files not shared yet, from the same tray state.
+    not_shared: Option<SharePrompt>,
+    /// The update on offer, as the shell's tray state says.
+    update: Option<crate::shell::update_notice::UpdateNotice>,
     storage: Arc<Mutex<StorageRead>>,
 }
 
@@ -69,6 +73,8 @@ impl<C: CredentialStores> EngineTraySource<C> {
         Self {
             live,
             explorer_ready: false,
+            not_shared: None,
+            update: None,
             storage: Arc::default(),
         }
     }
@@ -98,6 +104,8 @@ impl<C: CredentialStores> EngineTraySource<C> {
             local,
             storage: if ready { self.storage() } else { None },
             unreadable,
+            not_shared: self.not_shared.clone().filter(|_| ready),
+            update: self.update.clone(),
         }
     }
 
@@ -209,6 +217,8 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
 
     fn follow(&mut self, shell: &TrayInputs) {
         self.explorer_ready = shell.explorer_ready;
+        self.not_shared = share_prompt(shell);
+        self.update = shell.update.clone();
     }
 }
 
@@ -388,7 +398,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     // Sync history lists it. After the rows above, which are the given-up ones alone.
     if let Some(hold) = &hold {
         for group in &hold.held {
-            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked" | "folder_in_trash") {
+            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked" | "folder_in_trash" | "renamed_elsewhere" | "found_while_paused") {
                 gave_up = gave_up.saturating_add(count(group.count));
             }
         }

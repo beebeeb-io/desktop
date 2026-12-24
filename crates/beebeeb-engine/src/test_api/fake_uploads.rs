@@ -75,6 +75,13 @@ impl FakeAccount {
             .collect()
     }
 
+    /// Append one change to the log by hand, as another device's change or a server-made op arrives there.
+    pub fn log_change(&self, op_type: &'static str, payload: serde_json::Value) -> i64 {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.uploads.ops.lock().expect("ops").push((seq, op_type, payload));
+        seq
+    }
+
     /// The chunks of file `id` exactly as the server holds them. `None`: no such file or no content.
     pub fn stored_frames(&self, id: &str) -> Option<Vec<Vec<u8>>> {
         self.items.lock().expect("vault items").get(id)?.content_frames.clone()

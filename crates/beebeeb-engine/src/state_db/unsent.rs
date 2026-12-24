@@ -46,9 +46,10 @@ pub struct UnsentChange {
     pub backup: bool,
     /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `folder_in_trash`
     /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `waiting_for_key` (not sent: the
-    /// key of its item is not here yet; asked again by the engine), `not_marked_synced`, `account_refused` (the account
-    /// takes no changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`, anything else as `other`). `quota`
-    /// is also a change that waits for space and is tried again.
+    /// key of its item is not here yet; asked again by the engine), `renamed_elsewhere` (not sent: the item was renamed
+    /// or moved elsewhere since; Try again sends it), `not_marked_synced`, `account_refused` (the account takes no
+    /// changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`, anything else as `other`). `quota` is also a
+    /// change that waits for space and is tried again.
     pub group: String,
     /// Unix seconds it was queued (for `not_marked_synced`, when it was held for review; 0 = not recorded).
     pub queued_at: i64,
@@ -173,10 +174,16 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
         "{with} unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                       error_class, claimed, shared) AS (
              SELECT q.op_id, q.file_id, q.kind, q.metadata_json, q.origin,
-                    COALESCE(q.source_path, f.path, q.target_path, ''),
+                    -- A rename that lost to a newer name: the name it gives, not the one the item has.
+                    COALESCE(q.source_path,
+                             CASE WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_RENAMED_ELSEWHERE}'
+                                  THEN q.target_path END,
+                             f.path, q.target_path, ''),
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
                          WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_PARENT_TRASHED}'
                              THEN 'folder_in_trash'
+                         WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_RENAMED_ELSEWHERE}'
+                             THEN 'renamed_elsewhere'
                          WHEN q.attempts >= q.max_attempts THEN 'gave_up'
                          WHEN q.last_error = '{WAITS_FOR_ITEM_KEY}' AND q.claim_id IS NULL THEN 'waiting_for_key'
                          {held_folder_case}
@@ -224,6 +231,25 @@ fn group_label(grp: &str) -> String {
         Some(reason) => allowed_label(reason, PAUSE_REASON_LABELS),
         None => grp.to_string(),
     }
+}
+
+/// Whether `op_id` waits for its folder because a folder above it, found by walking the queued `create_folder`
+/// operations up from it, is held for its item's key: the only such wait that is new in a share.
+fn folder_waits_for_its_items_key_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.prepare_cached(&format!(
+        "WITH RECURSIVE above(folder) AS (
+             SELECT NULLIF(parent_id, '') FROM operation_queue WHERE op_id = ?1
+             UNION
+             SELECT NULLIF(o.parent_id, '')
+               FROM above
+               JOIN operation_queue AS o ON o.file_id = above.folder AND o.kind = 'create_folder'
+         )
+         SELECT EXISTS(SELECT 1 FROM above
+                         JOIN operation_queue AS o
+                           ON o.file_id = above.folder AND o.kind = 'create_folder'
+                        WHERE o.last_error = '{WAITS_FOR_ITEM_KEY}')"
+    ))?
+    .query_row(params![op_id], |row| row.get(0))
 }
 
 impl StateDb {
@@ -279,7 +305,7 @@ impl StateDb {
                     let waits = !paused && matches!(group.as_str(), "waiting" | "waiting_for_key" | "quota" | WAITS_FOR_ACCOUNT);
                     let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
-                    let failed = !claimed && (backing_off || refused || (!parked && group == "gave_up"));
+                    let failed = !claimed && (backing_off || refused || (!parked && matches!(group.as_str(), "gave_up" | "renamed_elsewhere")));
                     Ok(UnsentChange {
                         id: row.get(0)?,
                         file_id: row.get(1)?,
@@ -306,7 +332,7 @@ impl StateDb {
         for item in items.iter_mut().filter(|item| matches!(item.kind, "new_file" | "folder") && !item.parked) {
             item.new_in_share = match (item.group.as_str(), item.file_id.as_deref()) {
                 ("waiting_for_key", _) => true,
-                ("waiting_for_folder", Some(file_id)) => super::new_in_share::is_new_in_share_conn(&tx, file_id)?,
+                ("waiting_for_folder", Some(_)) => folder_waits_for_its_items_key_conn(&tx, &item.id)?,
                 _ => false,
             };
             item.retryable &= !item.new_in_share;

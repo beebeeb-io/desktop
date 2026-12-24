@@ -200,3 +200,28 @@ fn the_panel_head_draws_the_icon_of_the_file_in_its_tint() {
         ))
     );
 }
+
+/// Preview of a picture or a PDF (the source answers at once that the panel does not draw it): the file opens in the
+/// viewer, never a panel that says it is not available. From the list and from the panel's Left and Right.
+#[test]
+fn a_kind_the_panel_does_not_draw_opens_in_the_viewer() {
+    let (mut rt, spy) = window();
+    *spy.stands.lock().unwrap() = Previewed::NotYet;
+    let item = open(&mut rt, 0);
+    assert!(rt.state.actions.dialog.is_none(), "no panel: {}", drawn(&rt));
+    assert_eq!(rt.state.viewer.ui.as_ref().map(|ui| ui.file.id.clone()), Some(item.id));
+    assert!(!drawn(&rt).contains("Preview isn't available"), "{}", drawn(&rt));
+}
+
+#[test]
+fn stepping_from_a_preview_onto_such_a_file_opens_it_in_the_viewer() {
+    let (mut rt, spy) = window();
+    open(&mut rt, 0);
+    assert!(rt.state.actions.dialog.is_some());
+    *spy.stands.lock().unwrap() = Previewed::NotYet;
+    rt.update(|s, _| assert!(s.preview_step(1)));
+    settle(&mut rt);
+    assert!(rt.state.actions.dialog.is_none());
+    let next = rt.state.listing.items[1].id.clone();
+    assert_eq!(rt.state.viewer.ui.as_ref().map(|ui| ui.file.id.clone()), Some(next));
+}

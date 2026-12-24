@@ -275,6 +275,9 @@ pub trait PhotosSource {
     fn answers_later(&self) -> bool {
         false
     }
+    /// Whether Photos is on screen, said at every poll before [`Self::pump`]: a source that follows what only its
+    /// view draws does so only then.
+    fn on_screen(&mut self, _shown: bool) {}
     /// What stands in the library's place.
     fn loaded(&self) -> Loaded {
         Loaded::Ready
@@ -283,6 +286,8 @@ pub trait PhotosSource {
     fn opened(&mut self) {}
     /// What this PC knows of the account changed (a sync check finished): read the library again.
     fn refresh(&mut self) {}
+    /// The same, said just before [`Self::opened`]: what is held is not fresh, however short ago it was read.
+    fn outdated(&mut self) {}
     /// The gate or the account changed: nothing of the earlier one is kept.
     fn forget(&mut self) {}
     /// Take in what arrived since the last call (the window's poll).
@@ -383,6 +388,12 @@ pub trait PhotosSource {
     /// The decoded original of `id`, once it is here.
     fn original(&self, _id: PhotoId) -> Option<Pixels> {
         None
+    }
+    /// Whether a press on Play of the video `id` can start it here (a player, playback on this PC, the video): the
+    /// stage draws the play button only then, and says it cannot otherwise. A format the player cannot decode is
+    /// the player's to say, after the press.
+    fn can_play_video(&self, _id: PhotoId) -> bool {
+        false
     }
     /// Plays the video `id` in the shell's player and hands the player to the stage (DW-0611). `None` (the
     /// default): a photo, no player, or no playback on this PC; the stage keeps its poster and "Open in another

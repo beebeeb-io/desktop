@@ -259,7 +259,7 @@ fn shared_kept_mark_of_another_session_dropped() {
     sign_in(&engine, &fake.second, &fake.second_phrase);
 
     let kept: HashSet<String> = [OTHERS.to_string()].into_iter().collect();
-    source.take_in(super::super::Answer::Read(1, Ok(overview), kept, HashSet::new()));
+    source.take_in(super::super::Answer::Read(1, Ok(overview), kept, HashSet::new(), Default::default()));
     assert!(source.with_me().is_empty(), "nothing of the first account is drawn");
     assert!(source.held.is_none(), "and nothing is held for it");
 }

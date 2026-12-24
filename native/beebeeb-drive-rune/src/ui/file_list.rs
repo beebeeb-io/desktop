@@ -25,7 +25,7 @@ use super::view_state::{ViewState, try_again, view_state};
 pub const ROW_H: f32 = file_row::ROW_H;
 const COL_DATE_W: f32 = 132.0;
 const COL_SIZE_W: f32 = 84.0;
-const COL_SHARED_W: f32 = 92.0;
+pub const COL_SHARED_W: f32 = 92.0;
 const COL_PC_W: f32 = 34.0;
 
 /// The list's columns, in order.
@@ -83,6 +83,14 @@ impl Fit {
     /// The width of a list's `rows` (`Cx::layout_size`, the last frame's), as [`Fit::of`] reads it.
     pub fn of_list<S>(cx: &Cx<S>) -> Fit {
         Fit::of(cx.layout_size("rows").map(|[w, _]| w))
+    }
+
+    /// This fit without the Shared column where the source knows nothing about sharing.
+    pub fn sharing_known(self, known: bool) -> Fit {
+        Fit {
+            shared: self.shared && known,
+            ..self
+        }
     }
 
     /// What the Name column has in a list `list_w` wide.
@@ -253,7 +261,7 @@ impl State {
 pub fn file_list(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     let count = s.listing.items.len();
     let t = *t;
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx).sharing_known(s.source.knows_shares());
 
     col()
         .key("rows")
@@ -327,7 +335,7 @@ pub fn file_row(i: usize, item: &DriveItem, selected: bool, fit: Fit, t: &Theme)
     let mut cells = vec![
         kit::label(
             format!("{k}-date"),
-            format_date(&item.modified_at),
+            date_cell(&item.modified_at),
             type_::META_MONO,
             meta,
         )
@@ -406,6 +414,14 @@ pub fn shared_cell(k: &str, item: &DriveItem, meta: Color, surface: Color, t: &T
         cell = cell.child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta));
     }
     cell
+}
+
+/// What stands where a date is not known yet.
+pub const NO_DATE: &str = "\u{2014}";
+
+/// [`format_date`] of a row's own date, a dash while it is not known (a list of the account has not said it yet).
+pub fn date_cell(iso: &str) -> String {
+    if iso.is_empty() { NO_DATE.into() } else { format_date(iso) }
 }
 
 /// A date as the board shows it: "Today, 07:02", "Yesterday, 16:42", "Sunday" within the

@@ -22,11 +22,11 @@ use windows::core::{HRESULT, HSTRING};
 
 use super::PlatformError;
 
-/// COM on this thread for as long as the picker lives: taken back only when this call was the one that set it up.
-struct Com(bool);
+/// COM on this thread for as long as this value (the picker, `windows_preparing`'s window) lives: taken back only when this call was the one that set it up.
+pub(super) struct Com(bool);
 
 impl Com {
-    fn enter() -> Result<Com, PlatformError> {
+    pub(super) fn enter() -> Result<Com, PlatformError> {
         // SAFETY: a plain COM set-up call for the calling thread; it is paired with `CoUninitialize` in `Drop`
         // exactly when it succeeded (S_OK or S_FALSE).
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };

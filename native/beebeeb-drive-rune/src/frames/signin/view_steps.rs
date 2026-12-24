@@ -128,9 +128,9 @@ fn code_banner(k: &mut Keys, problem: TwoFactorProblem, backup: bool, t: &Theme)
 
 pub fn two_factor(ui: &Ui, backup: bool, k: &mut Keys, t: &Theme) -> El {
     let subtitle = if backup {
-        "Enter one of the 8-digit backup codes you saved when you turned on two-factor."
+        "Enter one of the 8-digit backup codes you saved when you turned on two-factor authentication."
     } else {
-        "Your account is protected with two-factor. Enter the 6-digit code from your authenticator app."
+        "Your account is protected with two-factor authentication. Enter the 6-digit code from your authenticator app."
     };
     let mut c = au::column()
         .child(if ui.lock_words().is_some() {

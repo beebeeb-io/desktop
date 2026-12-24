@@ -103,6 +103,7 @@ impl DesktopConfig {
         // A second, untyped read of the same text: only to see which keys the file really holds.
         if let Ok(raw) = toml::from_str::<toml::Table>(&s) {
             cfg.carry_old_notification_choices(&raw);
+            cfg.take_back_carried_backups(&raw);
         }
         Ok(cfg)
     }
@@ -252,7 +253,7 @@ impl DesktopConfig {
 
     /// The write itself. The caller holds the config-write lock.
     pub(super) fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
-        let toml_str = toml::to_string_pretty(self).map_err(ConfigError::Serialize)?;
+        let toml_str = toml::to_string_pretty(&self.with_carried_backups()).map_err(ConfigError::Serialize)?;
 
         // Atomic write: temp + rename. Avoids leaving a half-written
         // file if the process is killed mid-save.
@@ -282,7 +283,7 @@ impl DesktopConfig {
 
     /// The durable write. The caller holds the config-write lock.
     pub(super) fn save_to_durable(&self, path: &Path, fs_steps: &dyn ConfigFs) -> Result<(), ConfigError> {
-        let toml_str = toml::to_string_pretty(self).map_err(ConfigError::Serialize)?;
+        let toml_str = toml::to_string_pretty(&self.with_carried_backups()).map_err(ConfigError::Serialize)?;
         let tmp = path.with_extension("toml.tmp");
         fs_steps
             .write(&tmp, toml_str.as_bytes())

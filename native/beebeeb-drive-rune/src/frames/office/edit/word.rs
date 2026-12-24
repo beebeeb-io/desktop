@@ -20,14 +20,14 @@ pub const CARET: &str = "caret";
 const REVEAL_MARGIN: f32 = 24.0;
 /// The caret is at least this wide, in points.
 const CARET_MIN_W: f32 = 1.5;
-/// One blink: on for half of it, off for the other half (the window wakes ten times a second, no more, and not at
-/// all while the caret is hidden or the window is).
+/// One blink: on for half of it, off for the other half. The window is drawn once per half (each draw is of the whole
+/// window), and not at all while the caret is hidden or the window is.
 const BLINK: Cycle = Cycle {
     period: 1.06,
     phase: 0.0,
     stops: &[(0.0, 1.0), (0.499, 1.0), (0.5, 0.0), (0.999, 0.0), (1.0, 1.0)],
     still: 1.0,
-    fps: 10.0,
+    fps: 2.0 / 1.06,
 };
 /// A caret while the editor does not have the keyboard.
 const CARET_IDLE: f32 = 0.35;

@@ -23,6 +23,10 @@
 mod confirm;
 mod item_view;
 mod kit;
+#[path = "../only_yours.rs"]
+pub mod only_yours;
+pub(crate) mod only_yours_flow;
+mod only_yours_view;
 mod link_change;
 pub mod request_menus;
 #[cfg(test)]
@@ -31,6 +35,7 @@ mod safety_tests;
 mod tests;
 mod view;
 
+pub(crate) use only_yours_view::over as only_yours_over;
 pub use view::layers;
 
 use super::Tab;
@@ -69,8 +74,8 @@ pub enum Dialog {
     People { share: String, key_changed: Option<String> },
     /// One person's access and identity (DW-0512).
     Person { share: String, person: String },
-    /// "Remove <name>'s access?" (DW-0512b).
-    RemoveAccess { share: String, person: String },
+    /// "Remove <name>'s access?" (DW-0512b). `from_people`: opened from the list in People, and Cancel goes back there.
+    RemoveAccess { share: String, person: String, from_people: bool },
     /// The safety number to compare (DW-0513).
     SafetyNumber {
         share: String,
@@ -103,6 +108,8 @@ pub enum Dialog {
     ConfirmStop { id: String },
     /// Close the request with this id (stub: w17-shared-items).
     ConfirmClose { id: String },
+    /// Files only you can open yet: the question before sharing them (DW-0520 to DW-0535b).
+    OnlyYours,
 }
 
 impl Dialog {
@@ -207,6 +214,10 @@ pub struct Fields {
     pub preview: PreviewHeld,
     /// An item dialog: the gate and the account it was opened under.
     pub item_stamp: Option<ItemStamp>,
+    /// Files only you can open yet: the question, one folder at a time, and what it shows.
+    pub only_yours: only_yours::Held,
+    /// People: the person whose access menu is open (`None`: closed).
+    pub access_menu: Option<String>,
 }
 
 impl Default for Fields {
@@ -223,6 +234,8 @@ impl Default for Fields {
             unlisted: None,
             preview: PreviewHeld::default(),
             item_stamp: None,
+            only_yours: Default::default(),
+            access_menu: None,
         }
     }
 }
@@ -246,6 +259,8 @@ impl Fields {
         self.unlisted = None;
         self.preview.wipe();
         self.item_stamp = None;
+        self.only_yours = Default::default();
+        self.access_menu = None;
     }
 }
 
@@ -294,6 +309,11 @@ impl super::SharedUi {
             None => false,
             // Its row may be gone (Trash's poll closes it then): nothing here knows Trash's list.
             Some(Dialog::NewRequest | Dialog::EmptyTrash | Dialog::DeleteForever(_)) => true,
+            // Files only you can open yet: drawn while there is a question.
+            Some(Dialog::OnlyYours) => {
+                let held = &self.fields.only_yours;
+                held.current().is_some()
+            }
             // Its row is in another section's list: `frames::item::poll` closes it when the row goes, and
             // `section_keys` when it is not drawn.
             Some(Dialog::Details { .. } | Dialog::Preview { .. }) => true,
@@ -310,7 +330,7 @@ impl super::SharedUi {
             Some(Dialog::Invite { share, .. }) => self.share(share).is_some() || self.fields.unlisted.is_some(),
             Some(
                 Dialog::Person { share, person }
-                | Dialog::RemoveAccess { share, person }
+                | Dialog::RemoveAccess { share, person, .. }
                 | Dialog::SafetyNumber { share, person, .. }
                 | Dialog::Stopped { share, person, .. },
             ) => person_of(share, person),
@@ -338,7 +358,15 @@ impl super::SharedUi {
                 share,
                 key_changed: None,
             }),
-            Some(Dialog::RemoveAccess { share, person })
+            Some(Dialog::RemoveAccess {
+                share,
+                from_people: true,
+                ..
+            }) => Some(Dialog::People {
+                share,
+                key_changed: None,
+            }),
+            Some(Dialog::RemoveAccess { share, person, .. })
             | Some(Dialog::SafetyNumber { share, person, .. })
             | Some(Dialog::Stopped { share, person, .. }) => Some(Dialog::Person { share, person }),
             // Back to People, when the share has a list of people to go back to.
@@ -492,6 +520,8 @@ pub(crate) fn dismiss(s: &mut State, tx: &mut Tx) {
         Some(Dialog::Details { .. } | Dialog::Preview { .. })
     ) {
         item_view::close(s, tx);
+    } else if matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) {
+        only_yours_flow::enter(s, tx);
     } else {
         s.frames.shared.escape_dialog();
     }
@@ -515,6 +545,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = frames::plain(ev);
     match &ev.key {
         Key::Tab | Key::Escape => return false,
+        // Enter is "Not now" on the question before sharing, whatever has the keyboard: Share goes by a click or Space.
+        Key::Enter if plain && matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) => {
+            only_yours_flow::enter(s, tx);
+            return true;
+        }
         Key::Enter if plain => return false,
         _ if frames::is_space(ev) => return false,
         _ => {}
@@ -537,7 +572,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn sync(s: &mut State) {
     let routed = section_shown(s);
     let ui = &mut s.frames.shared;
-    if ui.dialog.as_ref().is_some_and(|d| Some(d.section()) != routed) {
+    // The question before sharing stands over every section.
+    if ui.dialog.as_ref().is_some_and(|d| *d != Dialog::OnlyYours && Some(d.section()) != routed) {
         ui.close_dialog();
     }
 }
@@ -583,6 +619,11 @@ pub fn on_section_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Tab => false,
+        // Enter that pressed nothing on the question before sharing is "Not now".
+        Key::Enter if frames::plain(ev) && matches!(s.frames.shared.dialog, Some(Dialog::OnlyYours)) => {
+            only_yours_flow::enter(s, tx);
+            true
+        }
         // Space opened an item's Preview from the row; Space closes it again, wherever focus is.
         _ if frames::is_space(ev) && matches!(s.frames.shared.dialog, Some(Dialog::Preview { .. })) => {
             item_view::close(s, tx);

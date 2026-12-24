@@ -18,7 +18,7 @@ fn backup_owner_key(owner: &crate::account_binding::Identity) -> Option<String> 
     })
 }
 
-fn owner_key_conn(conn: &Connection) -> Result<Option<String>> {
+pub(super) fn owner_key_conn(conn: &Connection) -> Result<Option<String>> {
     Ok(read_owner(conn)?.as_ref().and_then(backup_owner_key))
 }
 
@@ -168,6 +168,7 @@ impl StateDb {
                 OperationPauseReason::FoundWhilePaused.as_str(),
             ],
         )?;
+        super::backup_failures::queued_again_conn(&tx, &owner, up.category, up.key)?;
         tx.commit()?;
         Ok(BackupEnqueue::Queued(up.op_id.to_string()))
     }
@@ -356,6 +357,7 @@ impl StateDb {
                 seen.digest.as_ref().map(|digest| digest.as_slice()),
             ],
         )?;
+        super::backup_failures::settle_conn(&tx, account_owner, category, &record.key)?;
         tx.commit()?;
         Ok(true)
     }
@@ -397,22 +399,13 @@ impl StateDb {
         rows.collect()
     }
 
-    /// Drop the claimed backup op and its session with no record (its source changed, vanished or cannot be read
-    /// now, or it was queued for another account): the next pass plans the file again. `false`: the op moved since
-    /// the claim and nothing was written.
+    /// Drop the claimed backup op the server refused: the next pass decides again (`Self::drop_backup_op_noted`).
     pub fn drop_backup_op_claimed(&self, op_id: &str, claim_id: &str) -> Result<bool> {
-        let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;
-        let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let n = tx.execute(
-            "DELETE FROM operation_queue WHERE op_id = ?1 AND claim_id = ?2 AND origin = 'backup'",
-            params![op_id, claim.as_str()],
-        )?;
-        if n == 1 {
-            tx.execute("DELETE FROM backup_upload_resume WHERE op_id = ?1", params![op_id])?;
-        }
-        tx.commit()?;
-        Ok(n == 1)
+        let refused = BackupDropNote::Failed {
+            reason: "refused",
+            at_once: false,
+        };
+        self.drop_backup_op_noted(op_id, claim_id, refused)
     }
 
     /// The current owner's records for `category` (`BackupHost::records`). Another account's records are never
@@ -768,7 +761,9 @@ impl StateDb {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO backup_pass_marks (account_owner, category, last_pass_at_ms, setup_at_ms) VALUES (?1, ?2, NULL, ?3)
-             ON CONFLICT(account_owner, category) DO UPDATE SET last_pass_at_ms = NULL, setup_at_ms = excluded.setup_at_ms",
+             ON CONFLICT(account_owner, category) DO UPDATE SET last_pass_at_ms = NULL, finished_at_ms = NULL,
+                 left_count = NULL, not_looked_at = 0, online_files = 0, online_folders = 0,
+                 setup_at_ms = excluded.setup_at_ms",
             params![owner, category, setup_at_ms],
         )?;
         tx.execute(

@@ -251,7 +251,8 @@ pub fn button_md(index: usize, label: &str, icon: Option<&'static Icon>, kind: M
     let (variant, state) = match kind {
         Md::Plain => (Variant::Secondary, ButtonState::Enabled),
         Md::Quiet => (Variant::Ghost, ButtonState::Enabled),
-        Md::QuietRed | Md::Danger(true) => (Variant::Danger, ButtonState::Enabled),
+        Md::QuietRed => (Variant::GhostDanger, ButtonState::Enabled),
+        Md::Danger(true) => (Variant::Danger, ButtonState::Enabled),
         Md::Danger(false) => (Variant::Danger, ButtonState::Disabled),
     };
     btn::button(

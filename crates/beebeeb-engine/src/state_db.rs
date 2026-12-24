@@ -662,6 +662,9 @@ mod search_push;
 mod search_recent;
 mod share_marks;
 pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
+// The items whose key a shared folder is still owed, and the ones answered "Not now" to (W16).
+mod share_keys;
+pub use share_keys::OwedShareKey;
 // Task 2523: copies on this PC whose agreed content is behind the current version.
 mod stale_copies;
 pub use stale_copies::StaleCopy;
@@ -707,6 +710,9 @@ pub(crate) mod folder_digests;
 pub(crate) mod backup_digest_cache;
 // LD-133: each backup folder's last completed scan, kept across restarts.
 mod backup_scan_stats;
+// What waits and what could not be backed up, for the Backups page.
+mod backup_failures;
+pub use backup_failures::{BackupDropNote, BackupFailure, BackupPassEnd, BackupUploadCounts};
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;
@@ -741,6 +747,7 @@ pub use new_in_share::PlaceOfNew;
 mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
+pub use release_refused::OldStops;
 pub use release_refused::RefusedShared;
 // A refused edit in the sync folder: kept both.
 #[cfg(not(target_os = "macos"))]
@@ -762,11 +769,12 @@ pub use types::{
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NO_CONNECTION, NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
-    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
     WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
+pub use types::{SERVER_TIME_UNKNOWN, date_is_known};
 mod types_surface;
 pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 
