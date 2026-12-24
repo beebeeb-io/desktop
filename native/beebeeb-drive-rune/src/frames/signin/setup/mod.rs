@@ -247,6 +247,8 @@ pub struct Ui {
     asked: Vec<Switch>,
     /// Step 3: folders that were switched on but moved, so which folder to back up is still to be chosen.
     backup_waiting: Vec<String>,
+    /// Step 3: folders that could not be switched on, named in the note under the backup row.
+    backup_failed: Vec<String>,
     /// A size or format was chosen on step 4: the stored one no longer moves it.
     previews_chosen: bool,
     /// The account password step 1 hands to "Add a passkey" (owner ruling: a passkey change proves the password).
@@ -292,6 +294,7 @@ impl Ui {
             answered: Vec::new(),
             asked: Vec::new(),
             backup_waiting: Vec::new(),
+            backup_failed: Vec::new(),
             compare: None,
             explorer: source.explorer(),
             // Step 2 draws the switch where app lock is while the person never chose (on; off on a Mac without Touch
@@ -438,6 +441,7 @@ impl Ui {
             // The folders that really started are the ones "You're set up" names; never those that were only asked for.
             self.results.backup = outcome.started.clone();
             self.backup_waiting = outcome.waiting.clone();
+            self.backup_failed = outcome.failed.clone();
         }
         if let Some(now) = outcome.now {
             match outcome.switch {
@@ -450,7 +454,7 @@ impl Ui {
         match (outcome.done, outcome.now) {
             // Step 3 began but not every folder started: the row says how many are on now, never "Not changed".
             // When every folder started, the row names them as before.
-            _ if outcome.switch == Switch::Backup && !outcome.done && !outcome.started.is_empty() => {
+            _ if outcome.switch == Switch::Backup && !outcome.done && !(outcome.started.is_empty() && outcome.waiting.is_empty()) => {
                 self.answered.push((outcome.switch, Answered::On));
             }
             // Made (when what is set could not be read back, the value that was asked for stands).

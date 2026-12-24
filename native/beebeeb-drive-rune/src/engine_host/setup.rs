@@ -1188,7 +1188,7 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
 
     /// "Turn on backup" (step 3): each chosen folder is switched on through the engine, on a worker, for this
     /// first run's session. The answer says whether every one was; a folder that did not switch is said in "You're
-    /// set up" ("Couldn't change backup"), never drawn as on.
+    /// set up" ("Couldn't turn on backup for ..."), never drawn as on.
     fn start_backup(&mut self, folders: &[String]) {
         let keys: Vec<(String, String, Option<KnownFolderSource>)> = self
             .backups
@@ -1209,9 +1209,11 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                 // Every folder is tried: one that fails does not keep the others off.
                 let mut started = Vec::new();
                 let mut waiting = Vec::new();
+                let mut failed = Vec::new();
                 for (key, name, answer) in &keys {
                     let answered = answer.is_none_or(|choice| engine.choose_backup_source(session, key, choice));
                     if !answered || !engine.switch_backup_on(key) {
+                        failed.push(name.clone());
                         continue;
                     }
                     // OneDrive moved it a moment ago: it is on and not backed up, so it is not said to be.
@@ -1231,6 +1233,7 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                     now: None,
                     started,
                     waiting,
+                    failed,
                 })
             },
             Some(Answer::Switched(not_done)),

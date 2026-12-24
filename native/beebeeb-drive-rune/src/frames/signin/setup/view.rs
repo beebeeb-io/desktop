@@ -903,6 +903,7 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         Some(Answered::Waiting) => "Saving\u{2026}".to_string(),
         Some(Answered::Unknown | Answered::NotChanged) => "Not changed".to_string(),
         // Folders were switched on: say how many are on now ("3 folders on").
+        Some(Answered::On) if r.backup.is_empty() => "Needs a choice".to_string(),
         Some(Answered::On) => folders_on(r.backup.len()),
         _ if r.backup.is_empty() => "Off".to_string(),
         _ => r.backup.join(", "),
@@ -1037,6 +1038,13 @@ fn done(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 format!(
                     "{names} {verb} a choice of which folder to back up. You can set it in Settings."
                 ),
+            )
+        }))
+        .children((!ui.backup_failed.is_empty() && ui.answered(Switch::Backup) == Some(Answered::On)).then(|| {
+            note(
+                "backup-failed",
+                k,
+                format!("Couldn't turn on backup for {}. You can set it in Settings.", ui.backup_failed.join(" and ")),
             )
         }))
         .children((!lock_kept.is_empty()).then(|| {
