@@ -7,10 +7,10 @@
 //!
 //! From the SERVER, for the session in memory. A name is decrypted here, with the session's vault key: an incoming
 //! file's through core's member key flow (`share_flow::open_member_file_key`), one of the account's own through
-//! `owner_keys::display_name`. An approved incoming FOLDER's key is a folder key, which opens the key its name is
-//! sealed with: the name is the one the sync side read (`engine_bridge::known_shared_folder_name`, the one thing read
-//! from this computer's local state). No crypto step is built here. A name that cannot be opened is fixed words, never
-//! a field the server sent.
+//! `owner_keys::display_name`. An approved incoming FOLDER's key is a folder key (`encrypted_folder_key`), and its name
+//! is sealed under a key that one opens: the name is the one the sync side read
+//! (`engine_bridge::known_shared_folder_name`, the one thing read from this computer's local state), else it is
+//! opened with the sync side's own steps after the lists (`shared_names.rs`), which never wait for it. No crypto step is built here. A name that cannot be opened is fixed words, never a field the server sent.
 //!
 //! What is handed out ([`SharesOverview`]) carries ids, names, emails, choices and times only. The server's rows also
 //! hold link tokens, wrapped keys and sealed keys: none of them leaves this file, in an answer or in an error.
@@ -21,8 +21,10 @@
 //!
 //! Must not: log a name, an email, an id or anything the server sends.
 
+use std::time::Duration;
+
 use base64::Engine as _;
-use beebeeb_core::auth_flow::{HttpRequest, Method};
+use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method};
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_core::share_flow::{self, access, request::FILE_REQUESTS_PATH};
 use serde_json::{Value, json};
@@ -31,17 +33,28 @@ use zeroize::Zeroizing;
 use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::engine_bridge::{KnownFolderName, known_shared_folder_name};
 use crate::{auth_transport, owner_keys};
 
-const INCOMING: &str = "/api/v1/shares/invites/incoming";
+pub(super) const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
+/// The links made for a folder itself (the web app's), all of the account's: `mine` lists them as revoked.
+const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
+
+/// How long the lists wait for what the server can do; a question not answered in time is asked again by the next read.
+const ROUTES_WAIT: Duration = Duration::from_secs(5);
+/// No row's id: what [`Engine::share_routes_for`] names, so its questions can change nothing.
+pub const NO_ITEM: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The name of an incoming item whose key is here and does not open its name.
 pub const ENCRYPTED_ITEM: &str = "Encrypted item";
-/// The name of an incoming folder whose key is not sealed for this account yet, or that the sync side has not read:
-/// neutral, never a misleading label.
+/// The names of an incoming item that nobody can open yet: an invitation not answered, and one accepted whose owner
+/// has not approved it.
+pub const SHARED_FOLDER: &str = "Shared folder";
+pub const SHARED_FILE: &str = "Shared file";
+pub const FOLDER_NOT_APPROVED: &str = "Shared folder, waiting for approval";
+pub const FILE_NOT_APPROVED: &str = "Shared file, waiting for approval";
+/// The name of an approved incoming folder whose name is not read yet: neutral, never a misleading label.
 pub const OPENING_SHARED_FOLDER: &str = "Opening shared folder\u{2026}";
 /// The same for an incoming file.
 pub const OPENING_SHARED_ITEM: &str = "Opening shared item\u{2026}";
@@ -57,6 +70,8 @@ pub struct SharesOverview {
     pub owner_email: Option<String>,
     /// Invitations waiting for an answer, and the items shared with the account (accepted and approved).
     pub incoming: Vec<IncomingShare>,
+    /// Names of shared folders are still to be asked: [`Engine::shared_folder_names_for`], after the lists are drawn.
+    pub folder_names_due: bool,
     /// The items the account shares with people, in the server's order, each with its people.
     pub by_me: Vec<SentShare>,
     pub links: Vec<OwnedLink>,
@@ -73,6 +88,9 @@ pub struct IncomingShare {
     pub size_bytes: i64,
     /// `true`: an invitation waiting for this account's answer. `false`: shared with the account.
     pub waiting: bool,
+    /// Accepted, and the owner has not approved it yet: nothing opens, and leaving it is
+    /// [`ShareChange::Decline`] (the server's leave takes an approved one only).
+    pub claimed: bool,
     /// When it was approved (an invitation: when it was sent), as the server wrote it.
     pub shared_at: String,
 }
@@ -95,17 +113,56 @@ pub struct ShareMember {
     pub accepted: bool,
 }
 
-/// A live (not revoked) link of the account's. Its token and keys stay in the engine.
+/// The live (not revoked) links to one item of the account's. Their tokens and keys stay in the engine. What the row
+/// says holds for ALL of them that still open: it never says more protection than the weakest one has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedLink {
     /// The first live link's id: what the row is named by (never the item's id, which a share with people also has).
     pub share_id: String,
-    /// Every live link of the item (what taking the row off revokes), `share_id` first.
-    pub share_ids: Vec<String>,
+    /// Every live link of the item (what taking the row off revokes), `share_id` first, past their expiry too.
+    pub links: Vec<OneLink>,
     pub item_id: String,
     pub name: String,
+    /// Known to be a folder, from this computer's own list or a share with people. `false`: a file, or not known.
+    pub is_folder: bool,
+    /// Made for the folder itself: [`ShareChange::RevokeFolderLinks`] ends it, and nothing here copies or changes it.
+    /// An item with links of both kinds has a row for each.
+    pub folder_link: bool,
+    /// One link over several files (the web app's): `item_id` and `name` are its first file's. A row of its own.
+    pub bundle: bool,
+    /// When the last of the links that still open ends; `None`: one of them never does. Every link past its expiry:
+    /// the last of those dates.
+    pub expires_at: Option<String>,
+    /// Every link that still opens asks for a password. Every link past its expiry: what `share_id` asks.
+    pub has_password: bool,
+}
+
+/// One link of an [`OwnedLink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneLink {
+    pub share_id: String,
     pub expires_at: Option<String>,
     pub has_password: bool,
+}
+
+impl OwnedLink {
+    /// Works the row out over its links (see the fields).
+    fn settle(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let ends = |link: &OneLink| {
+            let at = link.expires_at.as_deref()?;
+            chrono::DateTime::parse_from_rfc3339(at).ok()
+        };
+        let open: Vec<&OneLink> = self.links.iter().filter(|link| ends(link).is_none_or(|at| at > now)).collect();
+        self.has_password = match open.is_empty() {
+            true => self.links.first().is_some_and(|link| link.has_password),
+            false => open.iter().all(|link| link.has_password),
+        };
+        let counted = if open.is_empty() { self.links.iter().collect() } else { open };
+        self.expires_at = match counted.iter().any(|link| ends(link).is_none()) {
+            true => None,
+            false => counted.iter().max_by_key(|link| ends(link)).and_then(|link| link.expires_at.clone()),
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +192,8 @@ pub enum ShareChange {
     CancelInvites { invite_ids: Vec<String> },
     /// Take links of the account's off: revoke each (one already revoked counts as done).
     RevokeLinks { share_ids: Vec<String> },
+    /// The same for links made for a folder itself ([`OwnedLink::folder_link`]), which `RevokeLinks` never reaches.
+    RevokeFolderLinks { share_ids: Vec<String> },
     /// Close a file request of the account's: no new uploads, what arrived stays.
     CloseRequest { request_id: String },
     /// Take a CLOSED file request off the account's list (`POST /file-requests/{id}/hide`): the row stays on the
@@ -143,8 +202,28 @@ pub enum ShareChange {
     /// Change when an OPEN file request of the account's stops taking uploads (`PATCH /file-requests/{id}`);
     /// `None` is never. A closed request is `Refused` (409).
     RequestExpiry { request_id: String, expires_in_secs: Option<u64> },
-    /// Leave a share that was approved for the account (`POST /shares/invites/{id}/leave`); already left is done.
+    /// Leave a share that was approved for the account (`POST /shares/invites/{id}/leave`). A 404 is
+    /// [`ShareChangeError::NotFound`], never done: a server without the route answers it too.
     Leave { invite_id: String },
+}
+
+/// Which changes this server can make: a server without the route refuses the change every time, so a host does not
+/// offer it. `None`: not known (Beebeeb was not reached, or did not say); a host offers it only on `Some(true)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareRoutes {
+    /// A live link's expiry and password (`PATCH /shares/{id}`).
+    pub link_change: Option<bool>,
+    /// An open file request's expiry (`PATCH /file-requests/{id}`).
+    pub request_expiry: Option<bool>,
+    /// Leaving a share (`POST /shares/invites/{id}/leave`).
+    pub leave: Option<bool>,
+}
+
+impl ShareRoutes {
+    /// Every question is answered: nothing is left to ask in this session.
+    pub fn complete(self) -> bool {
+        self.link_change.is_some() && self.request_expiry.is_some() && self.leave.is_some()
+    }
 }
 
 /// Why a change was not made. Fixed words only.
@@ -163,6 +242,8 @@ pub enum ShareChangeError {
     AlreadyAccepted,
     /// A file request that is still open cannot be taken off the list (409): close it first.
     RequestOpen,
+    /// A change to several links reached some of them only.
+    Partly,
 }
 
 impl ShareChangeError {
@@ -175,6 +256,7 @@ impl ShareChangeError {
             Self::Refused => "refused",
             Self::AlreadyAccepted => "already accepted",
             Self::RequestOpen => "request open",
+            Self::Partly => "partly",
         }
     }
 }
@@ -194,7 +276,7 @@ type SessionParts = (
 );
 
 impl<C: CredentialStores> Engine<C> {
-    fn share_session(&self) -> Option<SessionParts> {
+    pub(super) fn share_session(&self) -> Option<SessionParts> {
         self.person_session(|current, generation| {
             (
                 Zeroizing::new(current.token.clone()),
@@ -206,35 +288,42 @@ impl<C: CredentialStores> Engine<C> {
         .ok()
     }
 
-    /// Everything Shared shows (see [`SharesOverview`]): four reads, every name decrypted here. No session in memory,
+    /// Everything Shared shows (see [`SharesOverview`]): five reads, every name decrypted here. No session in memory,
     /// or a session that changed while the call ran: [`AccountCallError::NotSignedIn`], and the answer is dropped.
     pub fn shares_overview(&self) -> Result<SharesOverview, AccountCallError> {
         let (token, key, owner_email, session) = self.share_session().ok_or(AccountCallError::NotSignedIn)?;
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| AccountCallError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
         let read = self.runtime.block_on(async {
-            let mut bodies = Vec::with_capacity(4);
+            let mut bodies = Vec::with_capacity(5);
             for path in [INCOMING, SENT, MINE, FILE_REQUESTS_PATH] {
                 bodies.push(fetch(base, &client, &token, path).await?);
             }
+            bodies.push(fetch_folder_links(base, &client, &token).await?);
             Ok::<_, AccountCallError>(bodies)
         });
-        drop(token);
         let bodies = read?;
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
+        let (folders, folder_names_due) = self.folder_names_here(session, &bodies[0]);
+        drop(token);
         let master = MasterKey::from_bytes(*key);
         let by_me = sent_shares(&bodies[1], &key);
-        let mut incoming: Vec<_> = list(&bodies[0], "invites")
-            .filter_map(|i| incoming_share(i, &master))
-            .collect();
-        self.name_shared_folders(&mut incoming);
         let overview = SharesOverview {
             session,
             owner_email,
-            incoming,
-            links: owned_links(&bodies[2], &by_me, &key),
+            incoming: list(&bodies[0], "invites")
+                .filter_map(|i| incoming_share(i, &master))
+                .map(|mut item| {
+                    if let Some(name) = folders.get(&item.invite_id) {
+                        item.name = name.clone();
+                    }
+                    item
+                })
+                .collect(),
+            folder_names_due,
+            links: owned_links(&bodies[2], &bodies[4], &by_me, &key),
             by_me,
             requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
         };
@@ -246,25 +335,47 @@ impl<C: CredentialStores> Engine<C> {
         Ok(overview)
     }
 
-    /// The names of the folders among `incoming` that are shared with the account, as the sync side read them. One it
-    /// has not read yet, or every one while there is no local state to read, keeps its words.
-    fn name_shared_folders(&self, incoming: &mut [IncomingShare]) {
-        let mut folders = incoming.iter_mut().filter(|item| item.is_folder && !item.waiting).peekable();
-        if folders.peek().is_none() {
-            return;
-        }
-        let Ok(state) = self.local_state() else {
-            return;
+    /// Asks the server which of [`ShareRoutes`] it has, for the session `session`: only the ones `known` does not
+    /// answer, side by side. Changes nothing: each question names [`NO_ITEM`] with nothing to change, and leaving is
+    /// asked with a `GET`, which that route never takes. A host keeps the answer for the session.
+    pub fn share_routes_for(&self, session: SessionGeneration, known: ShareRoutes) -> ShareRoutes {
+        let Some((token, key, _, now)) = self.share_session() else {
+            return known;
         };
-        let _ = state.with(|db| {
-            for folder in folders {
-                match known_shared_folder_name(db, &folder.item_id) {
-                    KnownFolderName::Named(name) => folder.name = name,
-                    KnownFolderName::Unreadable => folder.name = ENCRYPTED_ITEM.to_string(),
-                    KnownFolderName::NotRead => {}
-                }
+        if known.complete() || now != session || !self.session_is_still(session, &key) {
+            return known;
+        }
+        let Ok(client) = auth_transport::client_for(&self.config.api_base) else {
+            return known;
+        };
+        let base = self.config.api_base.trim_end_matches('/');
+        let ask = async |answered: Option<bool>, req: HttpRequest, read: fn(&HttpResponse) -> Option<bool>| {
+            if answered.is_some() {
+                return answered;
             }
+            let resp = auth_transport::send_to_within(base, &client, Some(&token), req, Some(ROUTES_WAIT))
+                .await
+                .ok()?;
+            read(&resp)
+        };
+        let no_change = |path: String| {
+            let mut req = HttpRequest::session_post(path, json!({}));
+            req.method = Method::Patch;
+            req
+        };
+        let leave = request(Method::Get, format!("/api/v1/shares/invites/{NO_ITEM}/leave"));
+        let (link_change, request_expiry, leave) = self.runtime.block_on(async {
+            tokio::join!(
+                ask(known.link_change, no_change(format!("/api/v1/shares/{NO_ITEM}")), takes_the_change),
+                ask(known.request_expiry, no_change(format!("{FILE_REQUESTS_PATH}/{NO_ITEM}")), takes_the_change),
+                ask(known.leave, leave, takes_another_method),
+            )
         });
+        ShareRoutes {
+            link_change,
+            request_expiry,
+            leave,
+        }
     }
 
     /// WRITES on the server: one change, for the account of `session`. Refused before anything is sent when
@@ -279,30 +390,55 @@ impl<C: CredentialStores> Engine<C> {
         }
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareChangeError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
+        let links = matches!(change, ShareChange::RevokeLinks { .. } | ShareChange::RevokeFolderLinks { .. });
+        let mut ended = false;
         for req in reqs {
+            // Once a link of the item ended, a later refusal is never "nothing was changed".
+            let partly = links && ended;
+            let not_made = |why| if partly { ShareChangeError::Partly } else { why };
             let resp = self
                 .runtime
                 .block_on(auth_transport::send_to(base, &client, Some(&token), req))
-                .map_err(|_| ShareChangeError::Offline)?;
+                .map_err(|_| not_made(ShareChangeError::Offline))?;
             match resp.status {
-                200..=299 => {}
+                200..=299 => ended = true,
                 // Taking off a person or a link that is already off: done.
                 404 if gone_is_done => {}
-                404 => return Err(ShareChangeError::NotFound),
+                404 => return Err(not_made(ShareChangeError::NotFound)),
                 409 => {
-                    return Err(match change {
+                    return Err(not_made(match change {
                         ShareChange::Decline { .. } => ShareChangeError::AlreadyAccepted,
                         ShareChange::HideRequest { .. } => ShareChangeError::RequestOpen,
                         _ => ShareChangeError::Refused,
-                    });
+                    }));
                 }
-                401 => return Err(ShareChangeError::SessionEnded),
+                401 => return Err(not_made(ShareChangeError::SessionEnded)),
                 // A 403 (Beebeeb refusing this account the change: a frozen account, sharing paused) is `Refused`
                 // below, never a session that ended, which only a 401 is.
-                _ => return Err(ShareChangeError::Refused),
+                _ => return Err(not_made(ShareChangeError::Refused)),
             }
         }
         Ok(())
+    }
+}
+
+/// A `PATCH` that names no item: a server without the route says 405, or the bare 404 of a path it does not know. One
+/// that has it answers in JSON (its own "not found", or a refusal of this account).
+fn takes_the_change(resp: &HttpResponse) -> Option<bool> {
+    match resp.status {
+        405 => Some(false),
+        404 if !resp.body.is_object() => Some(false),
+        200..=299 | 400 | 402 | 403 | 404 | 409 | 422 if resp.body.is_object() => Some(true),
+        _ => None,
+    }
+}
+
+/// A `GET` on a route that takes only `POST`: 405 where the route is, 404 where it is not.
+fn takes_another_method(resp: &HttpResponse) -> Option<bool> {
+    match resp.status {
+        405 => Some(true),
+        404 => Some(false),
+        _ => None,
     }
 }
 
@@ -330,7 +466,7 @@ fn change_requests(change: &ShareChange) -> Result<(Vec<HttpRequest>, bool), Sha
         }
         ShareChange::Leave { invite_id } => {
             let path = format!("/api/v1/shares/invites/{}/leave", canonical(invite_id)?);
-            Ok((vec![request(Method::Post, path)], true))
+            Ok((vec![request(Method::Post, path)], false))
         }
         ShareChange::CancelInvites { invite_ids } => {
             let reqs = invite_ids
@@ -343,6 +479,13 @@ fn change_requests(change: &ShareChange) -> Result<(Vec<HttpRequest>, bool), Sha
             let reqs = share_ids
                 .iter()
                 .map(|id| share_flow::revoke_link_request(canonical(id)?).map_err(not_found))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((reqs, true))
+        }
+        ShareChange::RevokeFolderLinks { share_ids } => {
+            let reqs = share_ids
+                .iter()
+                .map(|id| share_flow::folder::revoke_folder_link_request(canonical(id)?).map_err(not_found))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((reqs, true))
         }
@@ -395,7 +538,28 @@ fn request(method: Method, path: String) -> HttpRequest {
     req
 }
 
-async fn fetch(base: &str, client: &reqwest::Client, token: &str, path: &str) -> Result<Value, AccountCallError> {
+/// The account's live links to folders. A server without them (501: not for this account, 404: no such route) has none.
+async fn fetch_folder_links(base: &str, client: &reqwest::Client, token: &str) -> Result<Value, AccountCallError> {
+    fetch_or_none(base, client, token, FOLDER_LINKS, &[404, 501]).await
+}
+
+pub(super) async fn fetch(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+) -> Result<Value, AccountCallError> {
+    fetch_or_none(base, client, token, path, &[]).await
+}
+
+/// A listing; a status of `none` answers an empty one.
+async fn fetch_or_none(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+    none: &[u16],
+) -> Result<Value, AccountCallError> {
     let resp = auth_transport::send_to(base, client, Some(token), request(Method::Get, path.to_string()))
         .await
         .map_err(|_| AccountCallError::Offline)?;
@@ -403,29 +567,31 @@ async fn fetch(base: &str, client: &reqwest::Client, token: &str, path: &str) ->
         200..=299 if resp.body.is_object() => Ok(resp.body),
         200..=299 => Err(AccountCallError::Unreadable),
         401 => Err(AccountCallError::SessionEnded),
+        status if none.contains(&status) => Ok(json!({})),
         _ => Err(AccountCallError::ServerError),
     }
 }
 
-fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-fn flag(v: &Value, k: &str) -> bool {
+pub(super) fn flag(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn list<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
+pub(super) fn list<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
     body.get(field).and_then(Value::as_array).into_iter().flatten()
 }
 
 /// An incoming invite as a row: `invited` waits for an answer, `approved` is shared with the account. A `claimed`
 /// one (accepted, the owner has not approved yet) is listed too, named by its placeholder until the sealed key arrives.
 fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
-    let waiting = match text(invite, "status")? {
-        "invited" => true,
-        // Accepted, not approved yet: no key is sealed for this account, so it reads as still opening.
-        "approved" | "claimed" => false,
+    let (waiting, claimed) = match text(invite, "status")? {
+        "invited" => (true, false),
+        "approved" => (false, false),
+        // Accepted, not approved yet: no key is sealed for this account.
+        "claimed" => (false, true),
         _ => return None,
     };
     let is_folder = flag(invite, "is_folder") || flag(invite, "is_folder_share");
@@ -437,6 +603,7 @@ fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
         from_email: text(invite, "sender_email").unwrap_or_default().to_string(),
         size_bytes: invite.get("size_bytes").and_then(Value::as_i64).unwrap_or(0),
         waiting,
+        claimed,
         shared_at: text(invite, "approved_at")
             .or_else(|| text(invite, "created_at"))
             .unwrap_or_default()
@@ -444,9 +611,16 @@ fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
     })
 }
 
-/// The words for an incoming name that did not open: while no key is sealed for this account yet it is still being
-/// opened (a placeholder); a sealed key that does not open is [`ENCRYPTED_ITEM`].
+/// The words for an incoming name that did not open: before the owner approved it, what it is; after, a sealed key
+/// that does not open is [`ENCRYPTED_ITEM`], and one that is not read yet is still being opened.
 fn unopened_name(invite: &Value, is_folder: bool) -> &'static str {
+    match (text(invite, "status"), is_folder) {
+        (Some("invited"), true) => return SHARED_FOLDER,
+        (Some("invited"), false) => return SHARED_FILE,
+        (Some("claimed"), true) => return FOLDER_NOT_APPROVED,
+        (Some("claimed"), false) => return FILE_NOT_APPROVED,
+        _ => {}
+    }
     let sealed = text(invite, "encrypted_file_key").is_some_and(|k| !k.is_empty());
     match (sealed, is_folder) {
         (true, _) => ENCRYPTED_ITEM,
@@ -516,35 +690,55 @@ fn link_name(share: &Value, item: &str, master_key: &[u8; 32]) -> String {
     }
 }
 
-/// The account's live links, one per item. An item also shared with people has the name read there, any other the
-/// name sealed on its link row, and only a name that does not open reads [`SHARED_ITEM`].
-fn owned_links(mine: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<OwnedLink> {
+/// The account's live links, one per item (and kind of link), and each link over several files by itself. An item also shared with people has the name read there, any other the
+/// name sealed on its link row (a folder link's own row in `folder_links` has none: its row in `mine` does), and only a name that does not open reads [`SHARED_ITEM`].
+fn owned_links(mine: &Value, folder_links: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<OwnedLink> {
     let mut out: Vec<OwnedLink> = Vec::new();
-    for share in list(mine, "shares") {
-        let (Some(item), Some(id)) = (text(share, "file_id"), text(share, "id")) else {
+    let links = list(mine, "shares").map(|share| (share, false));
+    for (share, folder_link) in links.chain(list(folder_links, "links").map(|share| (share, true))) {
+        let item = text(share, if folder_link { "folder_id" } else { "file_id" });
+        let (Some(item), Some(id)) = (item, text(share, "id")) else {
             continue;
         };
-        if flag(share, "revoked") {
+        if flag(share, "revoked") || text(share, "revoked_at").is_some() {
             continue;
         }
-        // One row per item; its other live links are revoked with it, or they would show again.
-        if let Some(link) = out.iter_mut().find(|link| link.item_id == item) {
-            link.share_ids.push(id.to_string());
+        let one = OneLink {
+            share_id: id.to_string(),
+            expires_at: text(share, "expires_at").map(str::to_string),
+            has_password: flag(share, if folder_link { "passphrase_protected" } else { "has_passphrase" }),
+        };
+        let bundle = !folder_link && text(share, "share_type") == Some("bundle");
+        // One row per item (and kind of link); its other live links are changed and revoked with it, or they would still open it.
+        let same = |link: &&mut OwnedLink| {
+            link.item_id == item && link.folder_link == folder_link && !bundle && !link.bundle
+        };
+        if let Some(link) = out.iter_mut().find(same) {
+            link.links.push(one);
             continue;
         }
+        let named = match folder_link {
+            true => list(mine, "shares").find(|row| text(row, "id") == Some(id)).unwrap_or(share),
+            false => share,
+        };
         out.push(OwnedLink {
             share_id: id.to_string(),
-            share_ids: vec![id.to_string()],
+            links: vec![one],
             item_id: item.to_string(),
             // The invite names it; else the link row's own sealed name (`file`); else the fixed words.
             name: by_me.iter().find(|s| s.item_id == item).map_or_else(
-                || link_name(share, item, master_key),
+                || link_name(named, item, master_key),
                 |s| s.name.clone(),
             ),
-            expires_at: text(share, "expires_at").map(str::to_string),
-            has_password: flag(share, "has_passphrase"),
+            is_folder: folder_link || by_me.iter().any(|s| s.item_id == item && s.is_folder),
+            folder_link,
+            bundle,
+            expires_at: None,
+            has_password: false,
         });
     }
+    let now = chrono::Utc::now();
+    out.iter_mut().for_each(|link| link.settle(now));
     out
 }
 

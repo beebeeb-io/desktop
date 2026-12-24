@@ -145,6 +145,7 @@ pub struct LinkShare {
     /// "Expires in 12 days", "Expired 3 Oct"
     pub line: String,
     pub expired: bool,
+    pub has_password: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +189,8 @@ pub enum Notice {
     NotAvailable,
     /// Beebeeb refused or could not be reached: the change was not made.
     ChangeRefused,
+    /// A change to an item's links reached some of them only.
+    ChangedPartly,
     /// Newer lists could not be read; what is shown may be out of date.
     RefreshFailed,
     /// Decline met an invitation that had been accepted already.
@@ -353,6 +356,22 @@ pub trait SharedSource {
     /// Leave a share someone made with the person. Default: not available.
     fn leave(&mut self, _id: &str) -> bool {
         false
+    }
+    /// Whether Leave is offered for a row of "Shared with me": `false` where Beebeeb cannot do it yet.
+    fn can_leave(&self, _id: &str) -> bool {
+        true
+    }
+    /// Whether a link row's Copy link is offered: `false` where there is no link to copy again.
+    fn can_copy_link(&self, _id: &str) -> bool {
+        true
+    }
+    /// Whether a link row's Change expiry and Password are offered.
+    fn can_change_link(&self, _id: &str) -> bool {
+        true
+    }
+    /// Whether an open request's Change expiry is offered.
+    fn can_change_request_expiry(&self) -> bool {
+        true
     }
     /// The account's top-level folders a new request can send its files to: (id, name). Default: none, so the
     /// menu offers All files only.
@@ -524,6 +543,7 @@ impl BoardShared {
             kind,
             line: line.into(),
             expired,
+            has_password: line.ends_with("with password"),
         };
         let request = |id: &str, title: &str, line: &str, state| Request {
             id: id.into(),

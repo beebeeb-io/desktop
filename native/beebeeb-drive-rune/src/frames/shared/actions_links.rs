@@ -26,9 +26,10 @@ pub fn take(s: &mut State, _tx: &mut Tx, intent: &Intent) -> bool {
             true
         }
         Intent::Do("link-password", id) => {
+            let has_password = ui.snapshot().links.iter().any(|l| l.id == *id && l.has_password);
             ui.open_dialog(Dialog::LinkPassword {
                 share_id: id.clone(),
-                has_password: false,
+                has_password,
             });
             true
         }

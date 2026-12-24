@@ -7,6 +7,8 @@ fn patches(fake: &FakeApi) -> Vec<(String, Value)> {
     fake.requests()
         .into_iter()
         .filter(|req| req.route().starts_with("PATCH /api/v1/shares/"))
+        // Not the question whether the server takes such a change.
+        .filter(|req| !req.route().contains(beebeeb_engine::app::shares_api::NO_ITEM))
         .map(|req| (req.route(), req.json()))
         .collect()
 }

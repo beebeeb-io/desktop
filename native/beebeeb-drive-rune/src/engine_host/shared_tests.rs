@@ -211,11 +211,12 @@ fn opened(source: &mut EngineSharedSource<MemoryCredentials>) -> Vec<Notice> {
     settle(source)
 }
 
-/// The share routes asked so far.
+/// The share routes asked so far, without the questions what the server can do (they name no item).
 fn asked(fake: &FakeApi) -> Vec<String> {
     fake.routes()
         .into_iter()
         .filter(|route| route.contains("/shares/") || route.contains("/file-requests"))
+        .filter(|route| !route.contains(beebeeb_engine::app::shares_api::NO_ITEM))
         .collect()
 }
 
@@ -246,13 +247,14 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
 
     assert!(opened(&mut source).is_empty());
     assert_eq!(source.loaded(), Loaded::Ready);
-    assert_eq!(asked(&fake.fake), PATHS);
+    assert_eq!(asked(&fake.fake)[..4], PATHS);
+    assert_eq!(asked(&fake.fake)[4..], ["GET /api/v1/shares/folder-links"]);
 
     let invitations = source.invitations();
     assert_eq!(invitations.len(), 1);
     assert_eq!(
         (invitations[0].id.as_str(), invitations[0].name.as_str()),
-        (INV_IN, "Opening shared folder\u{2026}")
+        (INV_IN, "Shared folder")
     );
     assert_eq!(invitations[0].kind, Kind::Folder);
     assert_eq!(invitations[0].from_line, "sender@example.eu wants to share this folder");
@@ -321,7 +323,7 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
 
     // Opening again while the lists are fresh reads nothing.
     assert!(opened(&mut source).is_empty());
-    assert_eq!(asked(&fake.fake).len(), 4);
+    assert_eq!(asked(&fake.fake).len(), 5);
 }
 
 /// A redraw of the whole window is dear: lists that say what is shown already ask for none.

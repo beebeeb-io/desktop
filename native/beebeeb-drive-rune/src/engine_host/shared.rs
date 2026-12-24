@@ -5,14 +5,14 @@
 //! - `invitations`: incoming invites waiting for an answer. `with_me`: incoming invites the owner approved.
 //! - `people_shares` / `members`: the invites the account sent, by item; a person's id is the invite's id, the
 //!   owner's row is the session's own email. A person is named by their email address (Beebeeb has no other name).
-//! - `links`: the account's live links, one per item. `requests`: its file requests.
+//! - `links`: the account's live links, one per item (a link over several files by itself). `requests`: its file requests.
 //! - `Member::compared` is the engine's trust read after each read of the lists (`shared_safety.rs`, which also holds
 //!   People's safety number, the two marks and "Share anyway").
 //!
 //! Bound changes ([`Engine::share_change`], by id, for the session the row was drawn under): `accept`, `set_access`,
 //! `remove_access` (the view confirms it, DW-0512b), `decline` (`/decline`: the sender sees it declined; 409 is "Already
 //! accepted."), `stop_sharing` (a people share: `CancelInvites` for every invite; a link row: `RevokeLinks` for every live link
-//! of the item), `close_request` (`CloseRequest`, an open request only), `remove_request` ("Remove from my list" is the server's `/hide`, never DELETE, which destroys the key;
+//! of the item, `RevokeFolderLinks` for links made for a folder itself), `close_request` (`CloseRequest`, an open request only), `remove_request` ("Remove from my list" is the server's `/hide`, never DELETE, which destroys the key;
 //! 409 is "Close the request first."). A change is never drawn before Beebeeb confirmed it: the rows
 //! are the server's, read again after the answer; one change per id at a time. NOT bound, each answers `false` and a
 //! notice the view draws ("Not available yet"): the old synchronous `invite` (it cannot wait for the server). `keep_offline` is bound (`shared_offline.rs`):
@@ -27,6 +27,11 @@
 //! When it reads: when the Shared section opens and the lists are missing or older than [`FRESH_FOR`], and after a
 //! change was answered. Never from a draw call: every accessor only reads what is here. So the sidebar's count of
 //! invitations is known only once Shared was opened.
+//!
+//! What the server can do: Change expiry, a link's Password and Leave need server routes that not every server has.
+//! The read asks which it has, once per session ([`Engine::share_routes_for`]; only what is not answered yet is asked
+//! again), and a control whose route is not there is not offered (`can_change_link`, `can_change_request_expiry`,
+//! `can_leave`). Leaving a share its owner has not approved yet is the server's decline, which every server has.
 //!
 //! Session rule: the lists carry the session they were read for; an answer of another session is dropped, and every
 //! accessor compares the lists' session with [`Engine::session_turn`] before it hands out a name. `forget` (the
@@ -44,7 +49,9 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::share_invite_api::{InviteAnswer, InviteRefused};
-use beebeeb_engine::app::shares_api::{ShareChange, ShareChangeError, ShareMember, SharesOverview};
+use beebeeb_engine::app::shares_api::{
+    ENCRYPTED_ITEM, OneLink, OPENING_SHARED_FOLDER, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
+};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::drive_v2::model::mime_for_name;
 use chrono::{DateTime, Local};
@@ -108,8 +115,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     changing: HashSet<String>,
     notice: Option<Notice>,
     /// The last change answered was refused and no read has answered since: a failed read keeps saying the change
-    /// was not made. A change Beebeeb made clears it.
-    unmade: bool,
+    /// was not made (or not everywhere). A change Beebeeb made clears it.
+    unmade: Option<Notice>,
     /// Something changed outside an answer: the next pump says so.
     dirty: bool,
     /// Changes with every change to the lists held (`SharedSource::rev`).
@@ -118,6 +125,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     inviting: HashSet<String>,
     /// The invitations' answers of the current session and account, in order, for the view.
     invite_answers: VecDeque<(String, InviteResult)>,
+    /// Which changes the server can make, and the session that asked. Comes with the lists, in one step.
+    routes: Option<(SessionGeneration, ShareRoutes)>,
     /// `shared_links.rs`: the links Copy link made, waiting for the clipboard.
     shared_links: shared_links::SharedLinkCalls,
     /// `shared_requests.rs`: the links a new request made, until the window takes them.
@@ -135,20 +144,30 @@ pub(crate) struct Held {
     pub(crate) people: Vec<PeopleShare>,
     pub(crate) members: HashMap<String, Vec<Member>>,
     pub(crate) links: Vec<LinkShare>,
-    /// A link row's id to every live link behind it (what Stop sharing revokes).
-    pub(crate) link_shares: HashMap<String, Vec<String>>,
+    /// A link row's id to every live link behind it (what Stop sharing revokes and a change goes to), each with when
+    /// it ends.
+    pub(crate) link_shares: HashMap<String, Vec<(String, Option<i64>)>>,
+    /// The link rows made for a folder itself: ended through their own route, never changed or copied here.
+    pub(crate) folder_links: HashSet<String>,
+    /// The link rows with nothing to copy: made for a folder, over several files, or past their end when read.
+    pub(crate) no_copy: HashSet<String>,
     /// A link row's id to the item it is a link to (OwnedLink.item_id).
     pub(crate) link_items: HashMap<String, String>,
     pub(crate) requests: Vec<Request>,
     /// A with-me row's item id to the invite it came with (what Leave sends).
     pub(crate) invites: HashMap<String, String>,
+    /// The with-me rows' item ids whose owner has not approved them yet (Leave is Decline for these).
+    pub(crate) claimed: HashSet<String>,
     /// A request's id to the folder its uploads land in, when it has one (what View files opens).
     pub(crate) request_folders: HashMap<String, String>,
 }
 
 enum Answer {
-    /// The read's number, the overview, and which of its with-me rows the engine says are kept on this PC.
-    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>),
+    /// The read's number, the overview, which of its with-me rows the engine says are kept on this PC, and what the
+    /// server can do.
+    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>, ShareRoutes),
+    /// Names of shared folders came after the lists; the engine holds them for the session.
+    Named,
     /// The change for this id, the session it was sent for, and what Beebeeb said.
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
@@ -173,11 +192,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             asked: false,
             changing: HashSet::new(),
             notice: None,
-            unmade: false,
+            unmade: None,
             dirty: false,
             rev: 0,
             inviting: HashSet::new(),
             invite_answers: VecDeque::new(),
+            routes: None,
             shared_links: Default::default(),
             shared_requests: Default::default(),
             safety: Default::default(),
@@ -192,6 +212,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             .filter(|held| held.session == now && self.engine.has_session())
     }
 
+    /// What the server can do, as the current session heard it (nothing known: nothing offered).
+    fn routes(&self) -> ShareRoutes {
+        let now = self.engine.session_turn();
+        self.routes.filter(|(session, _)| *session == now).map(|(_, routes)| routes).unwrap_or_default()
+    }
+
     fn read(&mut self) {
         if self.reading.is_some() {
             self.again = true;
@@ -200,6 +226,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.again = false;
         self.reads += 1;
         let (engine, answers, number) = (self.engine.clone(), self.answers.clone(), self.reads);
+        let known = self.routes();
         let started = std::thread::Builder::new().name("shared-read".into()).spawn(move || {
             // A panic in this worker must not leave `reading` set for good: send an error.
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -220,12 +247,23 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     }
                     Err(_) => HashSet::new(),
                 };
-                (overview, kept)
+                // With the lists, so the window sees a menu's items change in the same step (`frames::shared::poll`).
+                let routes = match &overview {
+                    Ok(overview) if !known.complete() => engine.share_routes_for(overview.session, known),
+                    _ => known,
+                };
+                (overview, kept, routes)
             }))
-            .unwrap_or((Err(AccountCallError::Offline), HashSet::new()));
-            let (read, kept) = read;
-            let _ = answers.send(Answer::Read(number, read, kept));
+            .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), known));
+            let (read, kept, routes) = read;
+            let unnamed = read.as_ref().ok().filter(|lists| lists.folder_names_due).map(|lists| lists.session);
+            let _ = answers.send(Answer::Read(number, read, kept, routes));
             engine.wake_host();
+            // The lists are over: the names they lack come after them, on this same worker.
+            if unnamed.is_some_and(|session| engine.shared_folder_names_for(session)) {
+                let _ = answers.send(Answer::Named);
+                engine.wake_host();
+            }
         });
         match started {
             Ok(_) => {
@@ -280,7 +318,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         }
         let now = self.engine.session_turn();
         match answer {
-            Answer::Read(number, result, kept) => {
+            Answer::Read(number, result, kept, routes) => {
                 let drawn = (self.loaded(), self.unmade);
                 let mut moved = false;
                 if self.reading == Some(number) {
@@ -295,12 +333,15 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
                     Ok(overview) => {
+                        moved |= self.routes != Some((overview.session, routes));
+                        self.routes = Some((overview.session, routes));
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
                         // The date words are part of the lists: a day that moved counts as different.
-                        moved = self.held.as_ref() != Some(&held);
+                        moved |= self.held.as_ref() != Some(&held);
                         self.held = Some(held);
-                        self.unmade = false;
+                        self.name_folders();
+                        self.unmade = None;
                         self.loaded = Loaded::Ready;
                         self.shared_safety_after_read();
                     }
@@ -321,12 +362,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             // Lists are shown: they stay, and the view says they may be old.
                             // A change Beebeeb refused keeps its own words.
                             _ if have => {
-                                let words = if self.unmade {
-                                    Notice::ChangeRefused
-                                } else {
-                                    Notice::RefreshFailed
-                                };
-                                self.notice.get_or_insert(words);
+                                self.notice.get_or_insert(self.unmade.unwrap_or(Notice::RefreshFailed));
                             }
                             AccountCallError::Offline => self.loaded = Loaded::Offline,
                             _ => self.loaded = Loaded::Failed,
@@ -342,6 +378,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // A notice is the poll's to report (`pump`).
                 return moved || drawn != (self.loaded(), self.unmade);
             }
+            Answer::Named => self.name_folders(),
             Answer::Changed(id, session, done) => {
                 self.changing.remove(&id);
                 if session != now {
@@ -349,15 +386,19 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 match done {
                     // Beebeeb made this change: an earlier refusal is no longer what a failed read is about.
-                    Ok(()) => self.unmade = false,
+                    Ok(()) => self.unmade = None,
                     Err(kind) => {
                         log(format!("shared: a change was not made ({kind})"));
                         self.notice = Some(match kind {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
+                            ShareChangeError::Partly => Notice::ChangedPartly,
                             _ => Notice::ChangeRefused,
                         });
-                        self.unmade = true;
+                        self.unmade = Some(match kind {
+                            ShareChangeError::Partly => Notice::ChangedPartly,
+                            _ => Notice::ChangeRefused,
+                        });
                     }
                 }
                 // Nothing was drawn ahead of the answer: the lists change when Beebeeb's are read again.
@@ -388,6 +429,19 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             }
         }
         true
+    }
+
+    /// Lays the folder names that came after the lists over the rows still waiting for one, or whose name did not open.
+    fn name_folders(&mut self) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let names = self.engine.shared_folder_names_known(held.session);
+        for row in held.with_me.iter_mut().filter(|row| [OPENING_SHARED_FOLDER, ENCRYPTED_ITEM].contains(&row.name.as_str())) {
+            if let Some(name) = held.invites.get(&row.id).and_then(|invite| names.get(invite)) {
+                row.name = name.clone();
+            }
+        }
     }
 
     /// The member `person` of `share` in the current lists, when it is a person and not the owner.
@@ -552,8 +606,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             }
             ShareChange::CancelInvites { invite_ids }
         } else if let Some(share_ids) = held.link_shares.get(id) {
-            ShareChange::RevokeLinks {
-                share_ids: share_ids.clone(),
+            let share_ids = share_ids.iter().map(|(id, _)| id.clone()).collect();
+            match held.folder_links.contains(id) {
+                true => ShareChange::RevokeFolderLinks { share_ids },
+                false => ShareChange::RevokeLinks { share_ids },
             }
         } else {
             return false;
@@ -564,6 +620,19 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     // `shared_leave.rs`: Leave a share someone made with the person; where a row points.
     fn leave(&mut self, id: &str) -> bool {
         self.shared_leave(id)
+    }
+
+    fn can_leave(&self, id: &str) -> bool {
+        self.routes().leave == Some(true) || self.current().is_some_and(|held| held.claimed.contains(id))
+    }
+    fn can_copy_link(&self, id: &str) -> bool {
+        self.current().is_some_and(|held| !held.no_copy.contains(id))
+    }
+    fn can_change_link(&self, id: &str) -> bool {
+        self.routes().link_change == Some(true) && self.current().is_some_and(|held| !held.folder_links.contains(id))
+    }
+    fn can_change_request_expiry(&self) -> bool {
+        self.routes().request_expiry == Some(true)
     }
 
     fn target_of(&self, id: &str) -> Option<RowTarget> {
@@ -724,13 +793,14 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.rev += 1;
         self.shared_requests_forget();
         self.shared_safety_forget();
+        self.engine.forget_shared_folder_names();
         self.held = None;
         self.again = false;
         self.asked = false;
         self.changing.clear();
         self.inviting.clear();
         self.invite_answers.clear();
-        self.unmade = false;
+        self.unmade = None;
         self.read_at = None;
         self.notice = None;
         self.loaded = Loaded::Loading;
@@ -754,7 +824,11 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
     let date = |stamp: &str| seconds_of(stamp).map(|at| when(at, now)).unwrap_or_default();
     let (mut invitations, mut with_me) = (Vec::new(), Vec::new());
     let mut invites = HashMap::new();
+    let mut claimed = HashSet::new();
     for item in overview.incoming {
+        if item.claimed {
+            claimed.insert(item.item_id.clone());
+        }
         if !item.waiting {
             invites.insert(item.item_id.clone(), item.invite_id.clone());
         }
@@ -825,14 +899,23 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
     }
     let mut link_shares = HashMap::new();
     let mut link_items = HashMap::new();
+    let mut folder_links = HashSet::new();
+    let mut no_copy = HashSet::new();
     let links = overview
         .links
         .into_iter()
         .map(|link| {
-            link_shares.insert(link.share_id.clone(), link.share_ids.clone());
+            let ends = |one: OneLink| (one.share_id, one.expires_at.as_deref().and_then(seconds_of));
+            link_shares.insert(link.share_id.clone(), link.links.into_iter().map(ends).collect());
             link_items.insert(link.share_id.clone(), link.item_id.clone());
+            if link.folder_link {
+                folder_links.insert(link.share_id.clone());
+            }
             let expiry = link.expires_at.as_deref().and_then(seconds_of);
             let expired = expiry.is_some_and(|at| at <= now.timestamp());
+            if link.folder_link || link.bundle || expired {
+                no_copy.insert(link.share_id.clone());
+            }
             let mut line = match expiry {
                 None => "No expiry".to_string(),
                 Some(at) if expired => format!("Expired {}", day(at)),
@@ -842,11 +925,12 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
                 line.push_str(", with password");
             }
             LinkShare {
-                kind: kind(false, &link.name),
+                kind: kind(link.is_folder, &link.name),
                 id: link.share_id,
                 name: link.name,
                 line,
                 expired,
+                has_password: link.has_password,
             }
         })
         .collect();
@@ -891,9 +975,12 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
         members,
         links,
         link_shares,
+        folder_links,
+        no_copy,
         link_items,
         requests,
         invites,
+        claimed,
         request_folders,
     }
 }
