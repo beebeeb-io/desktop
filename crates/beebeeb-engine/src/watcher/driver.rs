@@ -126,6 +126,17 @@ pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
     }
 }
 
+/// 0.9.5: `event` takes an entry away from its path: the scan does not handle that delete again when the change journal
+/// names it, whatever becomes of the event.
+fn note_told(sync_root: &Path, event: &NotifyEvent) {
+    let (NotifyEvent::Delete { path, .. } | NotifyEvent::Rename { source: path, .. }) = event else {
+        return;
+    };
+    // Windows can spell the sync folder in another way than the scan does.
+    let as_scanned = crate::engine_bridge::relative_db_path(sync_root, path).map(|rel| sync_root.join(rel));
+    note_delete_told(as_scanned.as_deref().unwrap_or(path));
+}
+
 /// Drain NOTIFY events: debounce close-completions per path and dispatch
 /// deletes/renames immediately. Once a close-completion path has settled, run
 /// the shared classifier and (if it survives) enqueue an encrypted upload.
@@ -153,6 +164,9 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                if let Some(event) = &maybe_event {
+                    note_told(&sync_root, event);
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(event) = &maybe_event {
                     until_it_left(&bridge, event).await;
@@ -185,6 +199,7 @@ pub(super) async fn debounce_loop(
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
+                            let _one = one_delete_at_a_time();
                             bridge.trash_hold.delete_arrived();
                             handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check);
                         }

@@ -120,7 +120,8 @@ pub(super) fn trash_waits_for_its_create_conn(tx: &Connection, op: &PendingOpera
 }
 
 /// What was in the Trash already in the folder `folder_id`, before its own delete marks the rest: each item (nothing of
-/// what is in it) and whether a trash of it was in the queue.
+/// what is in it) and whether a trash of it was in the queue. Of a folder whose trash is, also what that one lists as in
+/// the Trash before it: the folder's trash can take its place, and its list goes with it.
 pub(super) fn trashed_inside_conn(tx: &Connection, folder_id: &str) -> Result<Vec<(String, bool)>> {
     tx.prepare_cached(
         "WITH RECURSIVE inside(file_id, trashed) AS (
@@ -131,7 +132,14 @@ pub(super) fn trashed_inside_conn(tx: &Connection, folder_id: &str) -> Result<Ve
          )
          SELECT file_id, EXISTS(SELECT 1 FROM operation_queue o
                                  WHERE o.file_id = inside.file_id AND o.kind = 'trash_file')
-           FROM inside WHERE trashed = 1",
+           FROM inside WHERE trashed = 1
+         UNION
+         SELECT f.file_id, 0
+           FROM inside CROSS JOIN operation_queue o ON o.file_id = inside.file_id
+           CROSS JOIN json_each(CASE WHEN json_valid(o.metadata_json)
+                                     THEN json_extract(o.metadata_json, '$.trashed_before') END) earlier
+           CROSS JOIN files f ON f.file_id = earlier.value
+          WHERE inside.trashed = 1 AND o.kind = 'trash_file' AND f.status = 'trashing'",
     )?
     .query_map(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
@@ -243,6 +251,44 @@ fn rows_of_sent_folder_trash_conn(conn: &Connection, file_id: &str, now: i64) ->
 fn has_trash_conn(conn: &Connection, file_id: &str) -> Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file')")?
         .query_row(params![file_id], |row| row.get(0))
+}
+
+/// Whether the queue has a request of `kind` for the item `file_id` or for a folder it is in. `waiting`: only one that is
+/// still tried.
+fn is_asked_conn(conn: &Connection, file_id: &str, kind: OperationKind, waiting: bool) -> Result<bool> {
+    // `CROSS JOIN` fixes the plan: up by the key of each row.
+    conn.prepare_cached(
+        "WITH RECURSIVE above(id, depth) AS (
+             SELECT ?1, 0
+             UNION ALL
+             SELECT f.parent_id, above.depth + 1 FROM above CROSS JOIN files f ON f.file_id = above.id
+              WHERE above.depth < 512 AND COALESCE(f.parent_id, '') != ''
+         )
+         SELECT EXISTS(SELECT 1 FROM above CROSS JOIN operation_queue o ON o.file_id = above.id
+                        WHERE o.kind = ?2 AND (NOT ?3 OR o.attempts < o.max_attempts))",
+    )?
+    .query_row(params![file_id, kind.as_str(), waiting], |row| row.get(0))
+}
+
+/// Whether the item `file_id`, or a folder it is in, was put back on this PC and the account was not told yet, or refused
+/// to restore it: what is here of it can be the last copy.
+pub(super) fn is_put_back_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    is_asked_conn(conn, file_id, OperationKind::RestoreFile, false)
+}
+
+/// All items of which [`is_put_back_conn`] is true. `waiting`: only while their restore is still tried.
+pub(super) fn put_back_conn(conn: &Connection, waiting: bool) -> Result<HashSet<String>> {
+    conn.prepare_cached(
+        "WITH RECURSIVE back(id) AS (
+             SELECT file_id FROM operation_queue
+              WHERE kind = 'restore_file' AND file_id IS NOT NULL AND (NOT ?1 OR attempts < max_attempts)
+             UNION
+             SELECT f.file_id FROM back CROSS JOIN files f ON f.parent_id = back.id
+         )
+         SELECT id FROM back",
+    )?
+    .query_map(params![waiting], |row| row.get(0))?
+    .collect()
 }
 
 /// The rows in the Trash with `file_id`, itself last: not an item with a trash of its own, one of `before` (a JSON list
@@ -496,16 +542,22 @@ impl StateDb {
 
     /// 0.9.5: the folder `file_id` was put back at its place after its delete reached the account less than a day ago: it
     /// is live again with what went with that delete, but for what was in the Trash before it and what is in a folder
-    /// somebody else shared. `here`: the files whose bytes are wholly on this PC. The account is asked to restore the
-    /// folder. `None`: nothing is written; it was not such a folder, its delete was too long ago, or its trash waits.
+    /// somebody else shared. `here`: the files whose bytes are wholly on this PC. `restore`, which asks the account to
+    /// restore the folder, is queued in the same transaction: a folder that is live here only because of this is always
+    /// one the account is asked for. `None`: nothing is written; it was not such a folder, its delete was too long ago,
+    /// its trash waits, or a sign-out takes no changes any more.
     pub fn take_back_sent_folder_trash(
         &self,
         file_id: &str,
         now: i64,
         here: &HashSet<String>,
+        restore: &PendingOperation,
     ) -> Result<Option<Vec<PrunedRow>>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if finder_accepts_closed_conn(&tx)? {
+            return Ok(None);
+        }
         let Some(rows) = rows_of_sent_folder_trash_conn(&tx, file_id, now)? else {
             return Ok(None);
         };
@@ -513,6 +565,7 @@ impl StateDb {
             take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
         }
         tx.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
+        insert_operation_conn(&tx, restore)?;
         tx.commit()?;
         Ok(Some(rows))
     }
@@ -527,11 +580,26 @@ impl StateDb {
         Ok(())
     }
 
-    /// 0.9.5: the folder `file_id` is no longer in the Trash ([`Self::take_back_sent_folder_trash`] is not needed any more).
-    pub fn forget_trash_undo(&self, file_id: &str) -> Result<()> {
+    /// 0.9.5: whether it is kept what putting back the folder `file_id` needs, however long ago its delete was. Not for one
+    /// an older version deleted.
+    pub fn has_trash_undo(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
-        Ok(())
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trash_undo_folders WHERE folder_id = ?1)",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Whether a trash or a restore (`kind`) of the item `file_id`, or of a folder it is in, was asked for here and is still
+    /// tried: what the account's log says of the item is older than that.
+    pub fn is_still_asked(&self, file_id: &str, kind: OperationKind) -> Result<bool> {
+        is_asked_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id, kind, true)
+    }
+
+    /// The items that were put back on this PC and that the account did not restore yet ([`is_put_back_conn`]).
+    pub fn put_back_here(&self) -> Result<HashSet<String>> {
+        put_back_conn(&self.0.lock().expect("state_db mutex poisoned"), false)
     }
 
     /// Whether the trash of `file_id` in the queue was tried before, or was not sent because what replaces the item waits

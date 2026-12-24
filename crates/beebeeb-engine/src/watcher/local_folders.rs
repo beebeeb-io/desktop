@@ -95,42 +95,27 @@ pub(crate) fn folder_gone_here(path: &Path) -> bool {
             .is_some_and(|gone| path.ancestors().any(|above| gone.contains(above)))
 }
 
-/// What the journal said was deleted and the scan has not handled yet, and when it said so: the placeholder pass makes
-/// nothing there, or it would be back before the delete was sent.
-static PENDING_DELETE: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
-static ANY_PENDING_DELETE: AtomicBool = AtomicBool::new(false);
+/// The files the journal said were deleted and the scan has not handled yet, by [`suppression::key`]: the placeholder pass
+/// makes nothing there, or it would be back before its delete was sent.
+static DELETES_HELD: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+static ANY_DELETE_HELD: AtomicBool = AtomicBool::new(false);
 
-/// The journal says `path` was deleted and its delete is handled now.
-pub(crate) fn note_pending_delete(path: &Path) {
-    let mut pending = PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner());
-    let pending = pending.get_or_insert_default();
-    if pending.len() >= 64 && pending.len().is_power_of_two() {
-        pending.retain(|_, at| at.elapsed() < REMEMBERED);
-    }
-    pending.insert(suppression::key(path), Instant::now());
-    ANY_PENDING_DELETE.store(!pending.is_empty(), Ordering::Relaxed);
+/// These are the held ones from now on, and no others: none once the scan handled or dropped them.
+pub(super) fn hold_deletes(paths: HashSet<PathBuf>) {
+    let mut held = DELETES_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    ANY_DELETE_HELD.store(!paths.is_empty(), Ordering::Relaxed);
+    *held = Some(paths);
 }
 
-/// The delete of `path` was handled (or dropped).
-pub(crate) fn clear_pending_delete(path: &Path) {
-    if let Some(pending) = PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        pending.remove(&suppression::key(path));
-        ANY_PENDING_DELETE.store(!pending.is_empty(), Ordering::Relaxed);
-    }
-}
-
-/// Whether `path` is, or is in, a path whose delete the journal named and the scan has not handled yet.
+/// Whether `path` is a file whose delete the journal named and the scan has not handled yet.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn pending_delete_here(path: &Path) -> bool {
-    ANY_PENDING_DELETE.load(Ordering::Relaxed)
-        && PENDING_DELETE
+    ANY_DELETE_HELD.load(Ordering::Relaxed)
+        && DELETES_HELD
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|pending| {
-                path.ancestors()
-                    .any(|above| pending.get(&suppression::key(above)).is_some_and(|at| at.elapsed() < REMEMBERED))
-            })
+            .is_some_and(|held| held.contains(&suppression::key(path)))
 }
 
 /// Whether a folder's delete still waits to be judged: the trashes of what was in it wait along (`trash_hold`).
@@ -158,8 +143,7 @@ pub(super) fn set_scan_runs(runs: bool) {
 /// A scan loop starts: nothing an earlier one held counts.
 pub(super) fn start() {
     hold_back(HashSet::new());
-    *PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
-    ANY_PENDING_DELETE.store(false, Ordering::Relaxed);
+    hold_deletes(HashSet::new());
     set_scan_runs(false);
 }
 

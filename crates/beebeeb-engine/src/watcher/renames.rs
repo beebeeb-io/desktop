@@ -172,7 +172,7 @@ fn taken_back(
 
 /// Whether a move into `folder` takes an item someone shared with this person out of its share. The server always refuses
 /// that, so it is never queued: a waiting move would hold the item at the wrong place here for hours.
-fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
+pub(crate) fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
     let Ok(Some(item)) = db.get_file_contract_state(file_id) else {
         return false;
     };
@@ -195,7 +195,7 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
 
 /// Whether a move into `folder` takes an own item the account has into a folder somebody else shared. The server always
 /// refuses that too. Not an item that is not sent yet (its create follows the row), nor one that is in a share already.
-fn goes_into_a_share(db: &StateDb, row: &FileEntry, folder: Option<&str>) -> Result<bool, rusqlite::Error> {
+pub(crate) fn goes_into_a_share(db: &StateDb, row: &FileEntry, folder: Option<&str>) -> Result<bool, rusqlite::Error> {
     let in_a_share = |folder: Option<&str>| Ok::<_, rusqlite::Error>(matches!(db.place_of_new(folder)?, PlaceOfNew::Share(_)));
     Ok(in_a_share(folder)?
         && !db.get_file_contract_state(&row.file_id)?.is_some_and(|item| item.is_shared())

@@ -1207,6 +1207,24 @@ impl EngineBridge {
         let current = self.request_row_display_name(request_id).await;
         let leaf = edited_sibling_name(&current, 1);
         let mut rel = sibling_path(&entry.path, &leaf);
+        let source = match op.payload_path.as_deref().map(Path::new).filter(|path| path.is_file()) {
+            Some(staged) => staged.to_path_buf(),
+            None => {
+                // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
+                // 8.3 short name), whose bytes would be copied and uploaded.
+                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
+                crate::name_alias::refuse_conflict_below(sync_root, &source)?;
+                self.refuse_another_items(&source, request_id)?;
+                source
+            }
+        };
+        // M13: a damaged staged copy never becomes a file of its own.
+        if let Some(staged) = self.db.staged_payload_hash(&source.to_string_lossy())?
+            && sha256_file_hex(&source)? != staged
+        {
+            return Err(anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into());
+        }
+        let mut wanted: Option<String> = None;
         // P3-8 (data loss): a free DB row is not enough. A file on disk that the
         // scan has not seen yet must never be overwritten by the copy.
         for n in 2.. {
@@ -1221,19 +1239,19 @@ impl EngineBridge {
             if self.db.get_file_by_path(&rel).ok().flatten().is_none() && free {
                 break;
             }
+            // The request row keeps the version it has, so its edit is found again at a later start: one that has its copy
+            // already gets no second one.
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+                if wanted.is_none() {
+                    wanted = Some(sha256_file_hex(&source)?);
+                }
+                if wanted.as_deref().is_some_and(|wanted| self.is_a_copy_of(&rel, &candidate, wanted)) {
+                    tracing::info!(op_id = %op.op_id, "an edit of a request file has its copy already; no other is made");
+                    return Ok(OpDone::Remove { release: None });
+                }
+            }
             rel = sibling_path(&entry.path, &edited_sibling_name(&current, n));
         }
-        let source = match op.payload_path.as_deref().map(Path::new).filter(|path| path.is_file()) {
-            Some(staged) => staged.to_path_buf(),
-            None => {
-                // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
-                // 8.3 short name), whose bytes would be copied and uploaded.
-                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
-                crate::name_alias::refuse_conflict_below(sync_root, &source)?;
-                self.refuse_another_items(&source, request_id)?;
-                source
-            }
-        };
         let dest = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
         // Task 2407 (core 2404): the copy goes beside the request row, never into a different folder that a folder's
         // name reaches (a Windows 8.3 short name). It is written to an exclusive temp sibling, then published without
@@ -1249,12 +1267,6 @@ impl EngineBridge {
             }
             kind => std::io::Error::from(kind),
         };
-        // M13: a damaged staged copy never becomes a file of its own.
-        if let Some(staged) = self.db.staged_payload_hash(&source.to_string_lossy())?
-            && sha256_file_hex(&source)? != staged
-        {
-            return Err(anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into());
-        }
         let (temp, mut copy) = beebeeb_core::path_safety::TempSibling::create(&dest).map_err(nameless)?;
         std::io::copy(&mut std::fs::File::open(&source)?, &mut copy)?;
         drop(copy);
@@ -1278,6 +1290,22 @@ impl EngineBridge {
         // The edited bytes now belong to the queued create; the original op is
         // done and the request row keeps its server row and version.
         Ok(OpDone::Remove { release: None })
+    }
+
+    /// Whether the file at `place`, the item at `rel`, has the content `wanted`. One that is only online is not fetched for
+    /// it: what was last here of it says so.
+    fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        if !crate::windows_cf::placeholders::fully_on_disk(place) {
+            let known = self.db.get_file_by_path(rel).ok().flatten().and_then(|row| {
+                let agreed = self.db.get_file_contract_state(&row.file_id).ok().flatten().and_then(|item| item.local_hash);
+                agreed.or_else(|| self.db.fetched_content(&row.file_id).ok().flatten().and_then(|(_, hash)| hash))
+            });
+            return known.as_deref() == Some(wanted);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = rel;
+        sha256_file_hex(place).is_ok_and(|hash| hash == wanted)
     }
 
     /// Give up on a persisted upload session (payload changed, session gone,

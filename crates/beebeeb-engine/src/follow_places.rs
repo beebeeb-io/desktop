@@ -52,7 +52,8 @@ pub fn is_temporary_name(name: &str) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// Whether moving an online-only item's entry ends with it in sync: only when nothing of it waits to be sent.
+/// Whether moving an online-only item's entry ends with it in sync: only when nothing of it waits to be sent. What is on
+/// disk of it is not known here: the mover looks at that itself.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn mark_in_sync_after_move(db: &StateDb, file_id: &str, renames_waiting: &RenamesWaiting<'_>) -> bool {
     let Ok(Some(row)) = db.get_file(file_id) else {

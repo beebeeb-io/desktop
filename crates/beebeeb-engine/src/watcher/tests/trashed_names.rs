@@ -598,23 +598,41 @@ fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {
     assert!(sent.iter().all(|op| op.parent_id.as_deref() == Some(live.file_id.as_str())));
 }
 
+/// A change journal that names only deleted files, by their file ids.
+struct Journal(std::collections::BTreeSet<u64>);
+
+impl crate::watcher::ChangeFeed for Journal {
+    fn take(&mut self) -> crate::watcher::Changes {
+        crate::watcher::Changes::Nothing
+    }
+    fn take_deleted(&mut self) -> std::collections::BTreeSet<u64> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// The file ids of what the scan found settled.
+fn file_ids(memo: &ScanMemo) -> std::collections::BTreeSet<u64> {
+    memo.settled.values().filter_map(|(disk, _)| disk.entry_id()).collect()
+}
+
 /// 0.9.5: of 300 files deleted, one delete's event never came; the change journal names every delete, and the next
 /// scan queues the one whose event was dropped, as if it had come, and nothing twice.
 #[tokio::test]
 async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
     let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
     let id = |n: usize| format!("00000000-0000-4000-8000-0000002{n:05}");
     let rel = |n: usize| format!("Bulk/f{n:03}.txt");
-    let mut paths = std::collections::BTreeSet::new();
     for n in 0..300 {
         let bytes = format!("file-{n}");
         f.file(&id(n), &rel(n), None, FileStatus::Local, bytes.len() as i64);
         f.write(&rel(n), bytes.as_bytes());
         f.agreed(&id(n), &sha(bytes.as_bytes()));
-        paths.insert(f.root.join(rel(n)));
     }
     let mut memo = ScanMemo::default();
     scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    let all = file_ids(&memo);
+    assert_eq!(all.len(), 300);
     for n in 0..300 {
         fs::remove_file(f.root.join(rel(n))).unwrap();
     }
@@ -624,16 +642,7 @@ async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
     let queued: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
     assert_eq!(queued.len(), 299, "299 events came");
     assert_eq!(f.status(&id(299)), FileStatus::Local, "its event was dropped");
-    struct Journal(std::collections::BTreeSet<PathBuf>);
-    impl crate::watcher::ChangeFeed for Journal {
-        fn take(&mut self) -> crate::watcher::Changes {
-            crate::watcher::Changes::Nothing
-        }
-        fn take_deleted(&mut self) -> std::collections::BTreeSet<PathBuf> {
-            std::mem::take(&mut self.0)
-        }
-    }
-    let mut feed = Journal(paths);
+    let mut feed = Journal(all);
     scan_tick(&f.bridge, &f.root, &mut memo, &mut feed);
     for n in 0..300 {
         assert_eq!(f.status(&id(n)), FileStatus::Trashing, "file {n} is in the Trash");
@@ -713,4 +722,69 @@ fn an_item_whose_entry_was_deleted_does_not_wait_for_the_first_walk() {
     let only_it = std::collections::HashSet::from([NEW.to_string()]);
     assert_eq!(f.db.placeable_with(Some(i64::MAX), gone()).unwrap(), only_it);
     assert_eq!(f.db.placeable_with(None, gone()).unwrap(), only_it);
+}
+
+/// 0.9.5: a folder put back whose restore the account did not get yet: a list without it takes nothing of it away, and
+/// when it was deleted for good meanwhile its files are left on this PC, as those of an item in the Trash are.
+#[tokio::test]
+async fn a_folder_put_back_and_deleted_for_good_meanwhile_keeps_its_files_here() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/a.txt", b"hello");
+    f.deleted(&f.root.join("Reports"), None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&f.root.join("Reports"), OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &f.root.join("Reports")));
+    assert_eq!(f.status(OLD_CHILD), FileStatus::Local, "live again");
+
+    let listed = std::collections::HashSet::from([NEW.to_string()]);
+    assert!(f.db.prune_absent(&listed, i64::MAX).unwrap().is_empty(), "the account was not asked yet");
+    assert_eq!(f.status(OLD_CHILD), FileStatus::Local);
+
+    let gone = f.db.delete_file_subtree(OLD).unwrap();
+    assert_eq!(gone.len(), 2);
+    assert!(gone.iter().all(|row| row.was_trashing), "what was put back is not removed: {gone:?}");
+}
+
+/// 0.9.5: the journal names every delete, also the ones that are no wish of the person or were handled already. Only the
+/// file that is gone without a word goes to the Trash, and the item its entry named, not another one at its place.
+#[tokio::test]
+async fn a_delete_the_journal_names_trashes_nothing_that_is_not_certain() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000003{n:05}");
+    let gone = ["lost.txt", "told.txt", "engine.txt", "back.txt", "changed.txt", "named.txt"];
+    for (n, rel) in gone.iter().enumerate() {
+        f.file(&id(n), rel, None, FileStatus::Local, rel.len() as i64);
+        f.write(rel, rel.as_bytes());
+        f.agreed(&id(n), &sha(rel.as_bytes()));
+    }
+    let named = f.root.join("named.txt");
+    names(&named, &id(5));
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    let mut feed = Journal(file_ids(&memo));
+    assert_eq!(feed.0.len(), gone.len());
+    for rel in gone {
+        fs::remove_file(f.root.join(rel)).unwrap();
+    }
+    // Its event came, and was dropped or refused.
+    note_delete_told(&f.root.join("told.txt"));
+    // The engine took it away to make it again, and the event used its word up.
+    suppress_engine_delete(&f.root.join("engine.txt"));
+    assert!(take_engine_delete_suppressed(&f.root.join("engine.txt")));
+    // Something is there again.
+    f.write("back.txt", b"back.txt");
+    // The row is not the one the scan saw.
+    f.file(&id(4), "changed.txt", None, FileStatus::Local, 12);
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut feed);
+    let trashed: std::collections::BTreeSet<_> = f
+        .ops()
+        .into_iter()
+        .filter(|op| op.kind == OperationKind::TrashFile)
+        .filter_map(|op| op.file_id)
+        .collect();
+    assert_eq!(trashed, std::collections::BTreeSet::from([id(0), id(5)]), "{:?}", f.ops());
 }

@@ -67,9 +67,10 @@ pub trait ChangeFeed: Send {
         FolderChanges::default()
     }
 
-    /// 0.9.5: paths the journal says were deleted, by their name, since the last take. A feed that cannot say names
-    /// none.
-    fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+    /// 0.9.5: the files the journal says were deleted or moved into the Recycle Bin since the last take, by their file id:
+    /// read without administrator rights it carries no name. What was where is for the taker to know. A feed that cannot
+    /// say names none.
+    fn take_deleted(&mut self) -> BTreeSet<u64> {
         BTreeSet::new()
     }
 }
@@ -109,6 +110,15 @@ pub fn open(sync_root: &Path) -> Box<dyn ChangeFeed> {
 /// Above this many changed paths in one take, a full walk is cheaper than visiting them one by one.
 pub(super) const MAX_PATHS_PER_TAKE: usize = 20_000;
 
+/// 0.9.5: deleted files kept until they are taken; above this they are forgotten (a feed nobody takes them from: the
+/// placeholder pass's own).
+const MAX_DELETED: usize = 100_000;
+
+/// 0.9.5: a delete read this long after the last read is not handed over: whether its event came, or the engine made it
+/// itself, may be forgotten by then (`suppression::TOLD_FOR`, which is longer). After a very long walk, that is. The next
+/// full walk finds the file missing, and it comes back.
+const TOO_LATE: Duration = Duration::from_secs(8 * 60);
+
 /// RC5-1: how often the scan loop reads the feed between scans, so the status knows of a change long before the
 /// scan (every [`SCAN_INTERVAL`], which stays: it lets a copied file finish landing) looks at it.
 pub(super) const GATHER_INTERVAL: Duration = Duration::from_millis(500);
@@ -135,8 +145,11 @@ pub(super) fn set_changes_pending(pending: bool) {
 pub struct Gathered {
     feed: Box<dyn ChangeFeed>,
     held: Changes,
-    /// 0.9.5: the paths the inner feed said were deleted, held until the scan takes them.
-    deleted: BTreeSet<PathBuf>,
+    /// 0.9.5: the files the inner feed said were deleted, held until the scan takes them. When they are too many, or
+    /// lost with a scan that panicked, a full walk is owed: it finds those files missing, and they come back online only.
+    deleted: BTreeSet<u64>,
+    /// When the inner feed was read last.
+    read_at: Instant,
     named: bool,
 }
 
@@ -146,6 +159,7 @@ impl Gathered {
             feed,
             held: Changes::Nothing,
             deleted: BTreeSet::new(),
+            read_at: Instant::now(),
             named: false,
         }
     }
@@ -154,34 +168,38 @@ impl Gathered {
     pub fn gather(&mut self) {
         let more = self.feed.take();
         let gone = self.feed.take_deleted();
+        let too_late = std::mem::replace(&mut self.read_at, Instant::now()).elapsed() >= TOO_LATE;
         if matches!(more, Changes::Paths(_)) && self.feed.told_content() {
             self.named = true;
         }
         self.held = match (std::mem::replace(&mut self.held, Changes::Nothing), more) {
-            (Changes::Unknown, _) | (_, Changes::Unknown) => {
-                self.deleted.clear();
-                Changes::Unknown
-            }
+            (Changes::Unknown, _) | (_, Changes::Unknown) => Changes::Unknown,
             (Changes::Nothing, other) | (other, Changes::Nothing) => other,
             (Changes::Paths(mut held), Changes::Paths(more)) => {
                 held.extend(more);
                 if held.len() > MAX_PATHS_PER_TAKE {
-                    self.deleted.clear();
                     Changes::Unknown
                 } else {
                     Changes::Paths(held)
                 }
             }
         };
-        if matches!(self.held, Changes::Unknown) {
-            self.deleted.clear();
-        } else {
+        if !too_late && !matches!(self.held, Changes::Unknown) {
             self.deleted.extend(gone);
-            if self.deleted.len() > MAX_PATHS_PER_TAKE {
-                self.deleted.clear();
-                self.held = Changes::Unknown;
+            if self.deleted.len() <= MAX_DELETED {
+                return;
             }
         }
+        // Not certain any more: none of them is sent.
+        if !self.deleted.is_empty() {
+            self.deleted.clear();
+            self.held = Changes::Unknown;
+        }
+    }
+
+    /// The deleted files held now ([`ChangeFeed::take_deleted`]).
+    pub(super) fn deleted(&self) -> &BTreeSet<u64> {
+        &self.deleted
     }
 
     /// The feed named changed content since the scan last took.
@@ -201,7 +219,7 @@ impl ChangeFeed for Gathered {
         self.feed.take_folders()
     }
 
-    fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+    fn take_deleted(&mut self) -> BTreeSet<u64> {
         self.gather();
         std::mem::take(&mut self.deleted)
     }
@@ -293,6 +311,8 @@ mod usn {
         canonical_root: PathBuf,
         /// Parent folder id to its path under the sync root (`None`: elsewhere or unreadable).
         parents: HashMap<u64, Option<PathBuf>>,
+        /// 0.9.5: a folder that is not under the sync root: whether it is in the Recycle Bin (`None`: it cannot be opened).
+        outside: HashMap<u64, Option<bool>>,
         /// The last take named changed content ([`ChangeFeed::told_content`]).
         told_content: bool,
         /// 0.9.4: see [`ChangeFeed::take_folders`].
@@ -302,7 +322,9 @@ mod usn {
         /// The folders not taken yet that were renamed to a place that cannot be opened, with their index in `folders`.
         unplaced: HashMap<u64, usize>,
         /// 0.9.5: see [`ChangeFeed::take_deleted`].
-        deleted: BTreeSet<PathBuf>,
+        deleted: BTreeSet<u64>,
+        /// The files that were renamed to a place that cannot be opened.
+        unplaced_files: BTreeSet<u64>,
     }
 
     impl UsnFeed {
@@ -365,11 +387,13 @@ mod usn {
                     sync_root: sync_root.to_path_buf(),
                     canonical_root: canonical_root.clone(),
                     parents: HashMap::new(),
+                    outside: HashMap::new(),
                     told_content: false,
                     folders: FolderChanges::default(),
                     last_rename: None,
                     unplaced: HashMap::new(),
                     deleted: BTreeSet::new(),
+                    unplaced_files: BTreeSet::new(),
                 };
                 let mut buf = vec![0u8; BUF];
                 if feed.read(&mut buf).is_some() {
@@ -427,9 +451,16 @@ mod usn {
                 self.journal_id = data.id;
                 self.next_usn = data.next_usn;
             }
-            self.parents.clear();
+            self.forget_places();
             self.deleted.clear();
+            self.unplaced_files.clear();
             self.lose_folders();
+        }
+
+        /// Where the folders are is asked again.
+        fn forget_places(&mut self) {
+            self.parents.clear();
+            self.outside.clear();
         }
 
         fn lose_folders(&mut self) {
@@ -492,6 +523,55 @@ mod usn {
             self.folders.changes.push((folder, change));
         }
 
+        /// 0.9.5: keep the id of the file `file` when a record says it was deleted in the sync folder, or that it is in the
+        /// Recycle Bin now. NTFS puts a deleted file that a program still has open in a place of its own first, which
+        /// cannot be opened, as it does with a folder ([`Self::note_folder`]).
+        fn note_file(&mut self, file: u64, parent: u64, reason: u32) {
+            if reason & USN_REASON_FILE_DELETE != 0 {
+                if !self.unplaced_files.remove(&file) && self.parent_path(parent).is_none() {
+                    return;
+                }
+            } else if reason & USN_REASON_RENAME_NEW_NAME != 0 {
+                self.unplaced_files.remove(&file);
+                if self.parent_path(parent).is_some() {
+                    // Put back, or only renamed.
+                    self.deleted.remove(&file);
+                    return;
+                }
+                match self.is_in_the_bin(parent) {
+                    Some(true) => {}
+                    Some(false) => return,
+                    None => {
+                        if self.unplaced_files.len() >= MAX_DELETED {
+                            self.unplaced_files.clear();
+                        }
+                        self.unplaced_files.insert(file);
+                        return;
+                    }
+                }
+            } else {
+                return;
+            }
+            if self.deleted.len() >= MAX_DELETED {
+                self.deleted.clear();
+            }
+            self.deleted.insert(file);
+        }
+
+        /// Whether the folder `parent`, which is not under the sync root, is in the Recycle Bin, cached. `None`: it cannot
+        /// be opened.
+        fn is_in_the_bin(&mut self, parent: u64) -> Option<bool> {
+            if self.outside.len() > 100_000 {
+                self.outside.clear();
+            }
+            if let Some(known) = self.outside.get(&parent) {
+                return *known;
+            }
+            let is_bin = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS).map(|at| in_recycle_bin(&at));
+            self.outside.insert(parent, is_bin);
+            is_bin
+        }
+
         /// The path under the sync root of the folder with file id `parent`, cached.
         fn parent_path(&mut self, parent: u64) -> Option<PathBuf> {
             if self.parents.len() > 100_000 {
@@ -533,7 +613,6 @@ mod usn {
         fn take(&mut self) -> Changes {
             let mut buf = vec![0u8; BUF];
             let mut paths = BTreeSet::new();
-            let mut deleted = BTreeSet::new();
             let mut forget_parents = false;
             self.told_content = false;
             // RC2-1: nameless records by file id, so a file with many records in one take is opened once.
@@ -551,9 +630,8 @@ mod usn {
                 let next = i64::from_le_bytes(buf[0..8].try_into().unwrap());
                 if got == 8 {
                     if forget_parents {
-                        self.parents.clear();
+                        self.forget_places();
                     }
-                    self.deleted.extend(deleted);
                     return if paths.is_empty() {
                         Changes::Nothing
                     } else {
@@ -583,6 +661,8 @@ mod usn {
                             // A renamed or removed folder leaves stale paths for what is cached under it.
                             forget_parents = true;
                             self.note_folder(file, parent, reason);
+                        } else if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                            self.note_file(file, parent, reason);
                         }
                         if name_len == 0 {
                             // RC2-1: the read without administrator rights names no file. The file's own
@@ -610,11 +690,6 @@ mod usn {
                                 .map(|c| u16::from_le_bytes(*c))
                                 .collect();
                             let path = dir.join(String::from_utf16_lossy(&name));
-                            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                                && reason & USN_REASON_FILE_DELETE != 0
-                            {
-                                deleted.insert(path.clone());
-                            }
                             self.told_content |= self.is_content(reason, &path);
                             paths.insert(path);
                         }
@@ -623,10 +698,10 @@ mod usn {
                 }
                 self.next_usn = next;
                 if forget_parents {
-                    self.parents.clear();
+                    self.forget_places();
                     forget_parents = false;
                 }
-                if paths.len() > MAX_PATHS_PER_TAKE || deleted.len() > MAX_PATHS_PER_TAKE {
+                if paths.len() > MAX_PATHS_PER_TAKE {
                     self.resync();
                     return Changes::Unknown;
                 }
@@ -645,7 +720,7 @@ mod usn {
             std::mem::take(&mut self.folders)
         }
 
-        fn take_deleted(&mut self) -> BTreeSet<PathBuf> {
+        fn take_deleted(&mut self) -> BTreeSet<u64> {
             std::mem::take(&mut self.deleted)
         }
     }
@@ -980,6 +1055,7 @@ mod tests {
                 named.iter().all(|p| p.starts_with(&root)),
                 "way {way}: nothing outside the root: {named:?}"
             );
+            assert!(!feed.take_deleted().is_empty(), "way {way}: the deleted file is told by its id");
         }
         println!("RC2-1 ways of reading the journal opened here: {opened:?}");
         assert!(!opened.is_empty(), "no way of reading the journal opened");

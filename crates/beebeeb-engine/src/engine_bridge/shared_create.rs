@@ -85,6 +85,14 @@ pub(crate) fn new_item_waits_on_disk_at(
 /// under another name for as long as the document is open. What came to a place it left earlier is another file.
 const SAVED_WITHIN_SECS: i64 = 86_400;
 
+/// Whether an ordinary file is at `place` in the sync folder, for certain.
+fn an_ordinary_file_is_at(sync_root: &Path, place: &str) -> bool {
+    crate::stored_path::path_under(sync_root, place).is_some_and(|path| {
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && entry_identity_at(&path) == EntryIdentity::NotPlaceholder
+    })
+}
+
 impl EngineBridge {
     /// The id of a new item at `parent_id`: a foreign-class id when it is in a folder somebody else shared (its wrap
     /// under the folder's key derives from it there, and the owner's clients derive nothing of it), an owner-class id
@@ -145,32 +153,57 @@ impl EngineBridge {
         Ok(new_item_waits_on_disk_at(&self.db, sync_root, &place, &entry.file_id)?)
     }
 
-    /// Ends the attempt of `op`, a rename or move of a file somebody else shared, when new bytes are where it took the file
-    /// from: a program that saves renames the file away, writes the new one and deletes the old one, and its owner would be
-    /// left with the name in between. The file gone from its new place: the rename is not sent, and the new bytes are the
-    /// item's edit. Still there (its delete is to come, or the program keeps it as a copy): the rename waits.
+    /// Ends the attempt of `op`, a rename or move of a file, when new bytes are where it took the file from: a program that
+    /// saves renames the file away, writes the new one and deletes the old one, and the account would be left with the name
+    /// in between. The rename is not sent then, and the new bytes are the item's edit. Asked for a file somebody else shared,
+    /// and for any file that got a name a program puts a file aside under ([`is_set_aside`]).
+    ///
+    /// The old file still at its new place: under such a name it is the program's copy, which can stay for as long as the
+    /// document is open or for good, so nothing is waited for. Under any other name the rename waits (its delete is to
+    /// come, or the program keeps it).
+    ///
+    /// Nothing new at the old place when an own item's rename is sent for the first time: it is the person's rename, and
+    /// stays so.
     pub(super) fn a_save_is_no_rename(&self, op: &PendingOperation, sync_root: &Path) -> Result<(), EngineError> {
         // Elsewhere the bytes of a file are not in the sync folder.
         if !cfg!(any(target_os = "windows", test)) {
             return Ok(());
         }
-        let Some(file_id) = op.file_id.as_deref().filter(|id| is_shared_item(&self.db, id).unwrap_or(false)) else {
+        let (Some(file_id), Some(name)) = (op.file_id.as_deref(), op.target_path.as_deref()) else {
             return Ok(());
         };
+        let shared = is_shared_item(&self.db, file_id).unwrap_or(false);
+        if !shared && (op.attempts != 0 || !is_left_out_only_when_new(&display_name_for_path(name))) {
+            return Ok(());
+        }
         // One that gives the old name and folder back: what is at the other place says nothing of it.
         if operation_metadata(op)?["takes_back"].is_string() {
             return Ok(());
         }
-        let (mut new_item, mut new_bytes) = (false, false);
-        for place in self.db.places_a_rename_left(&op.op_id)? {
+        let places = self.db.places_a_rename_left(&op.op_id)?;
+        let set_aside = places.iter().any(|place| is_set_aside(place, name));
+        if !shared && !set_aside {
+            return Ok(());
+        }
+        // `seen`: not only a place that cannot be read now, or a sync folder that is not there.
+        let (mut new_item, mut new_bytes, mut seen) = (false, false, false);
+        for place in places {
             new_item = new_item || new_item_waits_on_disk_at(&self.db, sync_root, &place, file_id)?;
-            new_bytes = new_bytes || self.new_bytes_are_at(sync_root, &place, file_id)?;
+            if self.new_bytes_are_at(sync_root, &place, file_id)? {
+                new_bytes = true;
+                seen = seen || an_ordinary_file_is_at(sync_root, &place);
+            }
         }
         if !new_item && !new_bytes {
             return Ok(());
         }
-        let gone = |rel: &str| super::release_refused::nothing_is_at(sync_root, rel);
+        let is_a_save = set_aside && (new_item || seen);
+        let gone = |rel: &str| is_a_save || super::release_refused::nothing_is_at(sync_root, rel);
         if !self.db.take_back_a_save_rename(&op.op_id, op.attempts != 0, now_secs(), &gone)? {
+            if is_a_save && !shared {
+                // It went on from there under another name, or its new folder is gone: waiting changes nothing.
+                return Ok(());
+            }
             return Err(anyhow::Error::new(StepOfASave).into());
         }
         // A delete that waited behind it was the end of the save.

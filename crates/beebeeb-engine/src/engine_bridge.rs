@@ -665,7 +665,7 @@ pub use landing::{
 };
 mod ignored_names;
 use ignored_names::wait_for_an_unfinished_file;
-pub(crate) use ignored_names::is_left_out_only_when_new;
+pub(crate) use ignored_names::{is_left_out_only_when_new, is_set_aside};
 pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 

@@ -404,8 +404,8 @@ impl EngineBridge {
         if entry_identity_at(path) != seen {
             return false;
         }
-        let mut ask_restore: Option<String> = None;
-        let undone = (|| -> Result<bool, rusqlite::Error> {
+        let mut asked = false;
+        let undone = (|| -> Result<bool, EngineError> {
             let id = item_id_of(&self.db, &named)?;
             let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
                 return Ok(false);
@@ -431,7 +431,7 @@ impl EngineBridge {
                 // The look at a large folder takes longer than the trash waits.
                 self.trash_hold.delete_arrived();
                 let here = here_of(&rows);
-                return self.db.undo_unsent_trash(&id, &here);
+                return Ok(self.db.undo_unsent_trash(&id, &here)?);
             }
             // 0.9.5: a folder deleted here, whose delete reached the account less than a day ago, is put back with what
             // went with that delete. A file, or a folder somebody else shared, waits for the account's Trash.
@@ -446,34 +446,24 @@ impl EngineBridge {
             };
             self.trash_hold.delete_arrived();
             let here = here_of(&rows);
-            if self.db.take_back_sent_folder_trash(&id, now_secs(), &here)?.is_none() {
-                return Ok(false);
-            }
-            ask_restore = Some(id);
-            Ok(true)
+            let restore = self.finder_operation(
+                OperationKind::RestoreFile,
+                Some(id.clone()),
+                None,
+                None,
+                serde_json::json!({ "operation": "restore_file" }),
+                None,
+                None,
+                None,
+            )?;
+            // Live here and asked for in one step: with only the first, the account would keep it in the Trash unseen.
+            asked = self.db.take_back_sent_folder_trash(&id, now_secs(), &here, &restore)?.is_some();
+            Ok(asked)
         })();
         match undone {
             Ok(true) => {
-                if let Some(id) = ask_restore {
-                    let queued = self.enqueue_finder_operation(
-                        OperationKind::RestoreFile,
-                        Some(id),
-                        None,
-                        None,
-                        serde_json::json!({ "operation": "restore_file" }),
-                        None,
-                        None,
-                        None,
-                        crate::state_db::QueuedRow::Unchanged,
-                    );
-                    match queued {
-                        Ok(_) => tracing::info!(
-                            "upload driver: a deleted item was put back; the account is asked to restore it"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "upload driver: a deleted item that was put back could not be restored")
-                        }
-                    }
+                if asked {
+                    tracing::info!("upload driver: a deleted item was put back; the account is asked to restore it");
                 } else {
                     tracing::info!("upload driver: a delete was taken back before it was sent");
                 }
@@ -512,8 +502,10 @@ impl EngineBridge {
                 return Ok(None);
             }
             // 0.9.5: a folder put back after its delete reached the account is restored with what went with it by
-            // `undo_delete_at`, within a day; after that it is a new folder here and the Trash keeps it.
-            if row.is_dir() {
+            // `undo_delete_at`, within a day; after that it is a new folder here and the Trash keeps it. One of which
+            // nothing was kept (an older version deleted it) is asked for as a file is; not one in a folder somebody else
+            // shared, which is in its owner's Trash.
+            if row.is_dir() && (self.db.has_trash_undo(&id)? || self.is_in_a_share(&id)?) {
                 return Ok(None);
             }
             Ok((row.status == FileStatus::Trashing

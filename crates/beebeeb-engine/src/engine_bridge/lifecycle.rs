@@ -1048,6 +1048,25 @@ impl EngineBridge {
                 outcome.invalidated_item_ids.extend(op.file_id.clone());
                 outcome.retried_op_ids.push(op.op_id);
             }
+            // The account does not restore an item that was put back here: it was deleted for good, or the account refuses.
+            // Asked again it says the same. Its rows can be live here only because it was put back, so the account's list
+            // is asked: an item it leaves out goes here (`drop_absent_rows_with`), and its files stay as new ones.
+            Err(error) if self.is_refused_restore(&op, &error) => {
+                self.db.request_resnapshot()?;
+                if !self.db.record_attempt_claimed(
+                    &op.op_id,
+                    &claimed.claim_id,
+                    op.max_attempts,
+                    now,
+                    Some(&error.to_string()),
+                )? {
+                    log_queue_state_moved(&op.op_id, "attempt");
+                    return Ok(Settled::Moved);
+                }
+                tracing::info!(op_id = %op.op_id, "a deleted item that was put back could not be restored; the list of the account is asked for");
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.retried_op_ids.push(op.op_id);
+            }
             Err(error) => {
                 let finder_write = claimed.write.is_some()
                     && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile);
@@ -1198,6 +1217,10 @@ impl EngineBridge {
                         }
                         let next_retry_at =
                             now.saturating_add(super::retry_rule::wait_seconds(count, op.attempts, attempts));
+                        // Its last try: as for a restore the account refuses.
+                        if op.kind == OperationKind::RestoreFile && uses_up_attempts && attempts >= op.max_attempts {
+                            self.db.request_resnapshot()?;
+                        }
                         let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
                             "the server refused it (409): the folder is in the Trash".to_string()
                         } else if self.trash_never_left(&op, &error) {
@@ -1262,6 +1285,20 @@ impl EngineBridge {
             tracing::info!(op_id = %op.op_id, "a delete does not wait for a rename that waits for the key of its item");
         }
         Ok(())
+    }
+
+    /// Whether the restore `op` ends with this failure: the account has the item no more (404; not while the item itself is
+    /// still to be made there), or refuses it. What waiting cures does not end it.
+    fn is_refused_restore(&self, op: &PendingOperation, error: &anyhow::Error) -> bool {
+        if op.kind != OperationKind::RestoreFile {
+            return false;
+        }
+        let class = classify_operation_error(&error.to_string());
+        super::retry_rule::waiting_cures(op, class, error).is_none()
+            && match error_http_status(error) {
+                Some(404) => op.file_id.as_deref().is_some_and(|id| matches!(self.db.create_is_queued(id), Ok(false))),
+                _ => class == OperationFailureClass::Permission,
+            }
     }
 
     /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.
@@ -1645,8 +1682,8 @@ impl EngineBridge {
                     .file_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("restore file operation missing file_id"))?;
+                // What an undo of its delete needs went when it was put back. What is kept now is of a newer delete.
                 self.api.restore_file(file_id).await?;
-                self.db.forget_trash_undo(file_id)?;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::RestoreVersion => {

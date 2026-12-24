@@ -1107,6 +1107,14 @@ pub(super) async fn apply_ops_page(
     let mut left_out: HashSet<String> = HashSet::new();
     let mut move_left_out = false;
     let mut max_seq = cursor;
+    // Of the trashes and restores of one item in a page only the last counts: with the first of a trash and a restore, the
+    // item leaves the disk with what was downloaded of it, and comes back online-only.
+    let in_or_out = |op: &crate::api_client::SyncOp| matches!(op.op_type.as_str(), "file_trash" | "file_restore");
+    let last_in_or_out: HashMap<&str, i64> = ops
+        .iter()
+        .filter(|op| in_or_out(op))
+        .filter_map(|op| Some((op.payload["id"].as_str()?, op.seq_id)))
+        .collect();
     for original in ops {
         if bridge.applied_ahead.holds(original.seq_id) {
             if left_out.is_empty() {
@@ -1160,7 +1168,9 @@ pub(super) async fn apply_ops_page(
                 bridge.applied_ahead.add(original.seq_id);
             }
         };
-        let Some(op) = prepared else {
+        let overtaken =
+            in_or_out(original) && last_in_or_out.get(item.as_str()).is_some_and(|last| *last > original.seq_id);
+        let Some(op) = prepared.filter(|_| !overtaken) else {
             done(&mut max_seq);
             continue;
         };
@@ -1756,6 +1766,8 @@ fn apply_snapshot_rows(
         // placeholder. `prune_absent` returns rows CHILDREN-BEFORE-PARENTS (orphan
         // descendants of a pruned folder precede the folder), which is exactly the
         // order placeholder removal needs (leaf files before their directory).
+        // First: the files of what a person put back here and the account did not restore stay, as new files.
+        let left = leave_what_was_put_back(bridge.db(), sync_root, pruned.clone());
         // Never the entry of a row still here whose name differs only by case: on
         // Windows that entry is reached by the pruned row's path too (`case_place`).
         // Nor, for two server items with one name, an entry whose placeholder names
@@ -1768,13 +1780,13 @@ fn apply_snapshot_rows(
             crate::drive_v2::case_place::removable_places(
                 bridge.db(),
                 sync_root,
-                &pruned,
+                &left,
                 crate::drive_v2::case_place::CaseRule::host(),
             ),
             &crate::windows_cf::identity_at::identity_at,
         );
         #[cfg(not(target_os = "windows"))]
-        let removable = pruned.clone();
+        let removable = left;
         remove_pruned_placeholders(bridge.db(), sync_root, &removable);
         // A pruned row is a REMOTE deletion Finder must see.
         applied.extend(pruned.iter().map(|row| row.file_id.clone()));
@@ -2045,6 +2057,11 @@ pub(super) fn apply_sync_op(
         // trash view for good — the row is deleted and a `deleted` change is
         // recorded. This is the convergence path that replaced prune_absent's
         // 0802 sweep (flipped by task 1698).
+        //
+        // 0.9.5: an item that was put back here, and whose restore is still to be sent, stays as it is: this is the trash
+        // that restore takes back, mostly the echo of this PC's own delete. Should the account not restore it, its list
+        // is asked for (`is_refused_restore`).
+        "file_trash" if bridge.db().is_still_asked(id, OperationKind::RestoreFile)? => {}
         "file_trash" => match bridge.db().get_file(id)? {
             Some(entry) if entry.status == crate::state_db::FileStatus::Trashing => {
                 // the root may already be parked
@@ -2123,8 +2140,10 @@ pub(super) fn apply_sync_op(
             // directly: `CloudOnly` (placeholder re-mints; content
             // re-downloads on open), and the flip is reported so the replica
             // reparents the item out of the trash container.
+            // 0.9.5: not when it was deleted here again and that delete is still to be sent: this restore is older.
             if let Some(row) = bridge.db().get_file(id)?
                 && row.status == crate::state_db::FileStatus::Trashing
+                && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?
             {
                 // the restore must take the ENTIRE
                 // held subtree out of the trash view, not just the root row —

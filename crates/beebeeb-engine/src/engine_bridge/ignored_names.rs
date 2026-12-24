@@ -36,6 +36,15 @@ pub(crate) fn is_left_out_only_when_new(name: &str) -> bool {
     left_out_only_when_new(name, ON_A_MAC)
 }
 
+/// Whether a file that went from the path `from` to `to` may be one that a program put aside to save it: it has another name
+/// now, and one with such an ending (Word's `~WRL0001.tmp`, an editor's `notes.txt~`). Never one that only went to another
+/// folder.
+pub(crate) fn is_set_aside(from: &str, to: &str) -> bool {
+    let name = |path: &str| path.trim_matches('/').rsplit('/').next().unwrap_or_default().to_lowercase();
+    let to = name(to);
+    is_left_out_only_when_new(&to) && name(from) != to
+}
+
 fn left_out_only_when_new(name: &str, mac: bool) -> bool {
     left_out_for_its_ending(name, mac) && !made_for_itself(name, mac) && !crate::follow_places::is_temporary_name(name)
 }
