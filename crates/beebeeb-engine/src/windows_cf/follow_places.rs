@@ -204,9 +204,10 @@ impl Disk for SyncFolder<'_> {
             && let Ok(file_id) = crate::engine_bridge::item_id_of(self.db, &identity)
             && crate::follow_places::mark_in_sync_after_move(self.db, &file_id, &self.renames_waiting)
         {
-            let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-            // SAFETY: `wide` is NUL-terminated, as the shell API requires.
-            unsafe { super::callbacks::mark_in_sync(&wide) };
+            // Without a mark it only shows as waiting; the next change of it here sets it.
+            if let Err(error) = super::placeholders::mark_in_sync_without_data_access(&target) {
+                tracing::debug!(%error, "a moved file could not be marked in sync");
+            }
         }
         Renamed::Done
     }

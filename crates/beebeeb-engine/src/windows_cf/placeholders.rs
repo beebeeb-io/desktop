@@ -1480,6 +1480,16 @@ pub fn mark_not_in_sync_path(path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Desktop 0.8.15: [`mark_not_in_sync_path`] through a handle that cannot read data.
 fn mark_not_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Result<()> {
+    set_in_sync_without_data_access(path, CF_IN_SYNC_STATE_NOT_IN_SYNC)
+}
+
+/// 0.9.5: marks the placeholder at `path` in sync, and one that is only online stays so: the handle of
+/// `CfOpenFileWithOplock` opens for reading, and Windows fetches the whole file for it.
+pub(super) fn mark_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Result<()> {
+    set_in_sync_without_data_access(path, CF_IN_SYNC_STATE_IN_SYNC)
+}
+
+fn set_in_sync_without_data_access(path: &std::path::Path, state: CF_IN_SYNC_STATE) -> anyhow::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
@@ -1495,7 +1505,7 @@ fn mark_not_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Resul
     unsafe {
         CfSetInSyncState(
             HANDLE(file.as_raw_handle()),
-            CF_IN_SYNC_STATE_NOT_IN_SYNC,
+            state,
             CF_SET_IN_SYNC_FLAG_NONE,
             None,
         )

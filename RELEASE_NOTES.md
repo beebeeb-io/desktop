@@ -1,12 +1,12 @@
-# Beebeeb Desktop 0.9.5 - whole folders come back, small files go side by side
+# Beebeeb Desktop 0.9.5 - small files go side by side
 
-0.9.5 is the fifth alpha of the native Beebeeb Drive app, and a big one. Undo in File Explorer brings back the whole folder, a file dragged out of Finder's Trash comes back, and many small files no longer wait for each other. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.5 is the fifth alpha of the native Beebeeb Drive app, and a big one. Many small files no longer wait for each other, new files you put in a folder somebody else shared with you are sent, and a file dragged out of Finder's Trash comes back. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now. Moving items between your own folders and somebody else's folder is not possible yet either.
 - **New folders you move into or out of a shared folder:** when such a folder was not sent yet, it stays on your computer, with the reason beside it.
-- **Undo in a folder somebody else shared (Windows):** once the delete was sent, Undo in File Explorer does not bring back files that were online only.
+- **Undo of a deleted folder (Windows):** Windows keeps only downloaded files in its Recycle Bin. Files that were online only do not come back with Undo there; they are in the Trash in Beebeeb, and you can restore them in the app or on the web.
 - **Files that are only online in OneDrive (Windows):** a folder that OneDrive has moved can be backed up now, but files in it that are only online in OneDrive are not.
 - **With an upload limit set:** a small file still waits until the large one before it is done.
 - **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
@@ -16,7 +16,6 @@
 ### What's New
 
 - **Add to a folder somebody else shared.** With "Can edit", new files and folders you put there are sent, and the others can open them. New files and folders that 0.9.4 kept on your computer for this reason are tried again by themselves.
-- **Undo brings back the whole folder (Windows).** When you delete a folder of your own in File Explorer and undo it within a day, the files that were online only come back too.
 - **Files come back out of Finder's Trash (Mac).** Drag a file out of Finder's Trash into a Beebeeb folder and it comes back in your account too, in that folder. For a folder, use Restore in Beebeeb's own Trash.
 - **Small files go side by side.** Many small files are sent a few at a time instead of one by one, and changes from your other devices come in while a long upload runs.
 - **Backups of folders that were moved (Windows).** When OneDrive or you moved Desktop, Documents or Pictures, Beebeeb asks which copy to back up. The Backups page says what waits and names what could not be backed up.
@@ -39,7 +38,6 @@
 - **Putting back (Windows):** when a folder you put back was deleted for good on another device, its files stay on your PC and are sent as new.
 - **Put back after a rename elsewhere (Windows):** the renamed file arrives at once, and the one you put back is sent as a new file.
 - **Programs that save through a backup copy (Windows):** such a save no longer renames the file in your account or moves it to the Trash.
-- **Names Windows does not allow (Windows):** a file with such a name can be moved to another folder, and keeps its name in your account.
 - **Names such as `.tmp` and `.part`:** renaming or moving a file that is in your account already is sent, also when its name ends like that.
 - **A new file you throw away before it was sent (Mac):** it stays thrown away, also when your storage is full.
 - **A file sent into a folder that is in the Trash (Mac):** it says why it waits, and goes on when the folder is back.
@@ -57,9 +55,10 @@
 
 ### Verification
 
-- While 0.9.5 was put together, the tests of the sync engine ran on Linux: 4183 passed, 0 failed. That was before the work on shared folders, deletes and Undo was added.
-- The existing tests run once more on the finished code, and the finished build is tried once by hand on Windows 11 and on a Mac, before it is published.
-- Still not right, and no file is lost: a program that saves in a large file while it is still downloading has to wait for the download. On Windows, a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed keeps its old name in your account.
+- Tests: all existing tests of the engine, the app and the updater ran on Linux, on a Mac and for the engine on Windows. They stopped one serious fault: an app without any data counted as holding the data of another account, so signing in on a new computer was refused. It is repaired. Most of the other red ones asked for older words and rules.
+- By hand on Windows 11, with a second device on the same account: the update from 0.9.4 with 4,898 files and folders (still signed in, the same files, a change sent), and 62 steps with saves, renames, moves, deletes, undo, two devices at once, the app closed or stopped half way, no connection, a lost sync folder and a shared folder with "Can edit". 57 were right. One was repaired after it: a file that is only online, renamed on another device, was downloaded.
+- By hand on a Mac: the update from 0.9.4, signing out and in with another account, a new install, Finder's Trash, a full account and a click on a notification. All good.
+- Still not right, and no file is lost: Undo of a folder, as above. A file with a name that Windows does not allow, moved to another folder on the PC, stays where it was in your account. On Windows, a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed keeps its old name in your account.
 - Not verified: Linux on real hardware.
 
 ### Install / Update
@@ -116,7 +115,6 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 
 <!-- app-notes 0.9.5
 - New files and folders you add to a folder somebody else shared are sent.
-- Windows: Undo of a deleted folder also brings back files that were online only.
 - Mac: a file you drag out of Finder's Trash comes back in your account.
 - Many small files are sent side by side.
 - Changes from other devices come in during a long upload.
@@ -129,14 +127,13 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 -->
 
 <!-- changelog
-title: Desktop 0.9.5: whole folders come back, small files go side by side
+title: Desktop 0.9.5: small files go side by side
 date: 2026-12-25
 tags: desktop
 release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.5
-summary: The fifth alpha of the native app: add files to folders others share with you, get whole folders back with Undo, and send many small files side by side.
+summary: The fifth alpha of the native app: many small files are sent side by side, and you can add files to folders others share with you.
 new:
 - New files and folders in a folder somebody else shared are sent
-- Undo in File Explorer also brings back files that were online only
 - A file dragged out of Finder's Trash comes back
 - Folders that OneDrive moved can be backed up
 improved:
