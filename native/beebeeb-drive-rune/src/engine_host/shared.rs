@@ -114,6 +114,12 @@ pub struct EngineSharedSource<C: CredentialStores> {
     asked: bool,
     /// The ids (an invitation's, a person's) with a change on its way: one change per id at a time.
     changing: HashSet<String>,
+    /// The ids whose change Beebeeb made while the lists still say what was before it: until they were read again.
+    settling: HashSet<String>,
+    /// The ids whose last change did not end well, and whether a part of it was made.
+    failed: HashMap<String, bool>,
+    /// The person asked for the lists (`retry`): once they were read, `failed` is over.
+    by_hand: bool,
     notice: Option<Notice>,
     /// The last change answered was refused and no read has answered since: a failed read keeps saying the change
     /// was not made (or not everywhere). A change Beebeeb made clears it.
@@ -230,6 +236,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             again: false,
             asked: false,
             changing: HashSet::new(),
+            settling: HashSet::new(),
+            failed: HashMap::new(),
+            by_hand: false,
             notice: None,
             unmade: None,
             dirty: false,
@@ -289,6 +298,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.again = false;
         self.asked = false;
         self.changing.clear();
+        self.settling.clear();
+        self.failed.clear();
+        self.by_hand = false;
         self.inviting.clear();
         self.invite_answers.clear();
         self.unmade = None;
@@ -371,6 +383,10 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             Err(_) => {
                 log("shared: could not start a thread for the lists");
                 self.loaded = Loaded::Failed;
+                // No read will answer: nothing waits for one.
+                self.settling.clear();
+                self.by_hand = false;
+                self.dirty = true;
             }
         }
     }
@@ -382,6 +398,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         if self.changing.contains(id) {
             return false;
         }
+        self.failed.remove(id);
         let (engine, answers, sent_for) = (self.engine.clone(), self.answers.clone(), id.to_string());
         let started = std::thread::Builder::new().name("shared-change".into()).spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.share_change(session, &change)))
@@ -391,6 +408,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         });
         if started.is_err() {
             log("shared: could not start a thread for a change");
+            self.failed.insert(id.to_string(), false);
             return self.refuse(Notice::ChangeRefused);
         }
         self.changing.insert(id.to_string());
@@ -425,6 +443,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // again.
                 self.read_at = result.is_ok().then(Instant::now);
                 self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
+                let answered = result.as_ref().is_ok_and(|overview| overview.session == now);
                 match result {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
@@ -471,11 +490,20 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 if moved {
                     self.rev += 1;
                 }
+                let mut settled = false;
                 if again && self.engine.has_session() {
+                    // This one may have begun before a change was made: the changes settle with the read that follows.
                     self.read();
+                } else {
+                    settled = !self.settling.is_empty();
+                    self.settling.clear();
+                    if std::mem::take(&mut self.by_hand) && answered {
+                        settled |= !self.failed.is_empty();
+                        self.failed.clear();
+                    }
                 }
                 // A notice is the poll's to report (`pump`).
-                return moved || drawn != (self.loaded(), self.unmade);
+                return moved || settled || drawn != (self.loaded(), self.unmade);
             }
             Answer::Named => self.name_folders(),
             Answer::Changed(id, session, done) => {
@@ -485,9 +513,15 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 match done {
                     // Beebeeb made this change: an earlier refusal is no longer what a failed read is about.
-                    Ok(()) => self.unmade = None,
+                    Ok(()) => {
+                        self.unmade = None;
+                        self.settling.insert(id);
+                    }
                     Err(kind) => {
                         log(format!("shared: a change was not made ({kind})"));
+                        self.failed.insert(id, kind == ShareChangeError::Partly);
+                        // Lists asked for by hand before this answer are not about it.
+                        self.by_hand = false;
                         self.notice = Some(match kind {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
@@ -636,6 +670,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
     fn retry(&mut self) {
         self.read_at = None;
+        self.by_hand = self.engine.has_session();
         self.opened();
     }
     fn invitations(&self) -> Vec<Invitation> {
@@ -706,6 +741,16 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
                 can_edit: access == Access::Edit,
             },
         )
+    }
+
+    fn access_changing(&self, person: &str) -> bool {
+        self.changing.contains(person) || self.settling.contains(person)
+    }
+    fn access_failed(&self, person: &str) -> bool {
+        self.failed.contains_key(person)
+    }
+    fn access_failed_partly(&self, person: &str) -> bool {
+        self.failed.get(person) == Some(&true)
     }
 
     /// Sent once per press (the view confirmed it, DW-0512b), for a person (never the owner) of a share in the

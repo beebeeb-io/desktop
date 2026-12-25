@@ -516,6 +516,76 @@ fn a_change_beebeeb_never_made_is_never_drawn_as_made_also_when_the_refresh_fail
 }
 
 #[test]
+fn changing_until_the_lists_were_read_again() {
+    let fake = fake("settling");
+    let mut source = EngineSharedSource::new(signed_in(&fake));
+    opened(&mut source);
+    assert!(!source.access_changing(INV_B) && !source.access_failed(INV_B));
+
+    // A change that was made is still changing while the lists are read.
+    fake.delay_ms.store(150, Ordering::SeqCst);
+    assert!(source.set_access(TRIP, INV_B, Access::Edit));
+    assert!(source.access_changing(INV_B) && !source.access_changing(INV_A));
+    let began = Instant::now();
+    while source.changing.contains(INV_B) {
+        source.pump();
+        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(source.reading.is_some() && source.access_changing(INV_B));
+    assert!(settle_changed(&mut source), "the row is drawn again, also when the lists say the same");
+    assert!(!source.access_changing(INV_B));
+
+    // A read that began before the change does not end it: the one after it does.
+    source.settling.insert(INV_B.into());
+    source.read();
+    let first = source.reading;
+    source.read();
+    let began = Instant::now();
+    while source.reading == first {
+        source.pump();
+        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(source.reading.is_some() && source.access_changing(INV_B));
+    settle(&mut source);
+    assert!(!source.access_changing(INV_B));
+    fake.delay_ms.store(0, Ordering::SeqCst);
+
+    // Refused: it says so after the section opened again too, until the lists were read again by hand.
+    fake.status.store(500, Ordering::SeqCst);
+    assert!(source.set_access(TRIP, INV_B, Access::Edit));
+    settle(&mut source);
+    assert!(source.access_failed(INV_B) && !source.access_changing(INV_B));
+    assert!(!source.access_failed_partly(INV_B) && !source.access_failed(INV_A));
+    source.retry();
+    settle(&mut source);
+    assert!(source.access_failed(INV_B), "the lists were asked for and did not come");
+    fake.status.store(200, Ordering::SeqCst);
+    opened(&mut source);
+    assert!(source.access_failed(INV_B));
+    source.retry();
+    settle(&mut source);
+    assert!(!source.access_failed(INV_B));
+
+    // Or until the next change of that person.
+    fake.status.store(500, Ordering::SeqCst);
+    assert!(source.set_access(TRIP, INV_B, Access::Edit));
+    settle(&mut source);
+    assert!(source.access_failed(INV_B));
+    fake.status.store(200, Ordering::SeqCst);
+    assert!(source.set_access(TRIP, INV_B, Access::Edit));
+    assert!(source.access_changing(INV_B) && !source.access_failed(INV_B));
+    settle(&mut source);
+
+    // Nothing of it outlives the session's lists.
+    source.failed.insert(INV_A.into(), false);
+    source.settling.insert(INV_B.into());
+    source.forget();
+    assert!(!source.access_failed(INV_A) && !source.access_changing(INV_B));
+}
+
+#[test]
 fn decline_stop_sharing_and_close_request_go_out_once_by_id_and_nothing_is_drawn_before_beebeeb_answered() {
     let fake = fake("ends");
     let mut source = EngineSharedSource::new(signed_in(&fake));

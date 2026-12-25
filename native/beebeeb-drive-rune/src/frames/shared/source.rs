@@ -439,6 +439,20 @@ pub trait SharedSource {
     /// What one person may do with a share, changed at once (DW-0512). `false`: no such
     /// person on that share, or the owner.
     fn set_access(&mut self, share: &str, person: &str, access: Access) -> bool;
+    /// A change of this person's access (or their removal) is on its way, or was made and the lists were not read again
+    /// yet: the access they show is the one before it.
+    fn access_changing(&self, _person: &str) -> bool {
+        false
+    }
+    /// The last change of this person did not end well. Stays until their next change, or until the lists were read
+    /// again by hand ([`Self::retry`]).
+    fn access_failed(&self, _person: &str) -> bool {
+        false
+    }
+    /// Of a change that failed ([`Self::access_failed`]): a part of it was made.
+    fn access_failed_partly(&self, _person: &str) -> bool {
+        false
+    }
     /// Take one person off a share (DW-0512b): nothing new opens for them and the share goes
     /// from their list; copies they saved stay with them. `false`: no such person, or the owner.
     fn remove_access(&mut self, share: &str, person: &str) -> bool;
