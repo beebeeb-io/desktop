@@ -316,6 +316,7 @@ mod scope;
 
 // The keys of what the owner adds to a shared folder: noted here, sent only by the window's share (W16).
 pub(crate) mod publish;
+mod upgrade;
 
 pub use scope::{AccountScope, normalize_wrap};
 

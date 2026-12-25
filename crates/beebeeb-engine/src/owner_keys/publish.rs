@@ -14,7 +14,7 @@ use super::*;
 use crate::engine_bridge::{EngineBridge, error_http_status};
 
 /// The most folders a walk up goes through.
-const MOST_FOLDERS_UP: usize = 256;
+pub(super) const MOST_FOLDERS_UP: usize = 256;
 /// The most folders asked about in one look for shared ones.
 const MOST_ASKED: usize = 50;
 /// Between two looks for folders this account shared on another device.
@@ -31,7 +31,7 @@ pub(crate) struct MemberKeyPasses {
     looked_at: Option<i64>,
     /// The last pass that did not.
     failed_at: Option<i64>,
-    /// Folders without custody, and when they were asked.
+    /// Folders whose custody was not there or did not open, and when they were asked.
     without: HashMap<String, i64>,
     /// The engine's own tests count requests: only a test about these passes has them.
     #[cfg(test)]
@@ -179,7 +179,8 @@ impl EngineBridge {
     }
 
     /// Learns which of the account's folders were shared on another device, from the one list of the invites it sent
-    /// and of its folder links, and a folder's custody record. Reads only.
+    /// and of its folder links, and a folder's custody record. A folder without one gets it (`upgrade.rs`); that is
+    /// all this writes to the service, and nobody gets an item through it.
     pub(super) async fn look_for_own_shared_folders(&self, now: i64) {
         #[cfg(test)]
         if !self.member_keys().in_this_test {
@@ -258,7 +259,13 @@ impl EngineBridge {
                         .flatten()
                         .is_some_and(|wrap| keys::unwrap_folder_custody(&master, id, &wrap).is_ok())
                 }
-                Err(error) if custody_absent(&error) => false,
+                Err(error) if custody_absent(&error) => match self.give_folder_its_record(&scope, id, &body).await {
+                    Ok(given) => given,
+                    Err(error) => {
+                        missed.get_or_insert(error);
+                        continue;
+                    }
+                },
                 Err(error) => {
                     missed.get_or_insert(error);
                     continue;

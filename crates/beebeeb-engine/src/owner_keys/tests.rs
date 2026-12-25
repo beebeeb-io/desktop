@@ -32,5 +32,6 @@ mod owner_copy;
 mod prepare;
 mod request;
 mod review;
+mod upgrade;
 
 use harness::*;
