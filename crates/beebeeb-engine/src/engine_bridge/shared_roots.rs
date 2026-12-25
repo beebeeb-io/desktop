@@ -12,7 +12,7 @@ const LISTED_FOR: Duration = Duration::from_secs(60);
 /// Since when it named each of those items. In memory only.
 static LISTED_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
-/// How long the owner's list of a shared folder leaves an item out before what is online only of it goes here too.
+/// How long the owner's list of a shared folder leaves an item out before it goes here too.
 const LEFT_OUT_FOR: Duration = Duration::from_secs(60);
 /// Per shared folder, since when its list leaves out each item that has a row here. In memory only.
 static LEFT_OUT_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Instant>>>> =
@@ -946,13 +946,14 @@ impl EngineBridge {
         Ok(whole.then_some(named))
     }
 
-    /// What the owner of the shared folder `root` deleted or moved out of it goes here too, as far as it is online only:
-    /// its entry opens nothing any more. A file that is on this PC stays, with the folders it is in, and so does
-    /// everything with a change that is not sent. `named`: the whole list. It left the item out [`LEFT_OUT_FOR`] ago as
-    /// well: one look alone can be at a list from before the item was made or moved.
+    /// What the owner of the shared folder `root` deleted or moved out of it goes here too, also when it is
+    /// kept offline: its entry opens nothing any more. Of a file on this PC [`remove_pruned_entries`] looks at the bytes: a
+    /// copy the person changed stays, as a file of their own. What has a change that is not sent, or is open, stays where
+    /// it is. `named`: the whole list. It left the item out [`LEFT_OUT_FOR`] ago as well: one look alone can be at a list
+    /// from before the item was made or moved.
     fn drop_left_out(&self, root: &str, named: &HashSet<String>) -> Result<(), EngineError> {
         let left_out: Vec<FileEntry> =
-            self.db.shared_items_online_in(root)?.into_iter().filter(|row| !named.contains(&row.file_id)).collect();
+            self.db.shared_items_settled_in(root)?.into_iter().filter(|row| !named.contains(&row.file_id)).collect();
         let mut since = LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = since.remove(root).unwrap_or_default();
         if left_out.is_empty() {
@@ -962,8 +963,13 @@ impl EngineBridge {
         // Until the first walk ended, and while a rename made here waits, an entry may be at another place than its row says.
         let not_walked = crate::state_db::first_walk_owed();
         let renamed = self.renames_waiting();
+        // Without the sync folder no entry can go with its row.
+        let folder_is_here = sync_folder_is_here();
         let can_go = |row: &FileEntry| {
-            !not_walked && !renamed.takes_along(&row.file_id) && holds_nothing_here(&self.db, row)
+            !not_walked
+                && folder_is_here
+                && !renamed.takes_along(&row.file_id)
+                && (row.status == FileStatus::Local || holds_nothing_here(&self.db, row))
         };
         let (mut waits, mut due) = (HashMap::new(), Vec::new());
         for row in left_out {
@@ -1002,7 +1008,7 @@ impl EngineBridge {
             }
         }
         if items > 0 {
-            tracing::info!(items, "shared items their owner deleted or moved out are gone here, online only");
+            tracing::info!(items, "shared items their owner deleted or moved out are gone here");
         }
         Ok(())
     }
@@ -1161,6 +1167,10 @@ impl EngineBridge {
 
     pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
         let body = self.api.list_shared_roots().await?;
+        // An answer without the list says nothing of the shares: it is no list without shares.
+        if !body["invites"].is_array() {
+            anyhow::bail!("the answer has no list of shares");
+        }
         let roots = shared_roots_from_invite_response(&body);
         let active_shared_root_ids: Vec<String> = roots.iter().map(|root| root.file_id.clone()).collect();
         let now = now_secs();
@@ -1321,6 +1331,11 @@ impl EngineBridge {
                     "changes of items that are no longer shared with this account are kept here"
                 );
             }
+            // The rows first, then their entries. A folder with a file of the person's in it stays.
+            #[cfg(target_os = "windows")]
+            if let Some(sync_root) = crate::windows_cf::sync_root().filter(|_| !ended.entries.is_empty()) {
+                remove_pruned_placeholders(&self.db, &sync_root, &ended.entries);
+            }
             ended.removed
         };
         let mut removed_shared_file_ids = Vec::new();
@@ -1462,6 +1477,18 @@ fn entry_is_gone(db: &StateDb, row: &FileEntry) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
     false
+}
+
+/// Whether the sync folder is there, so that an entry can go with its row.
+#[cfg(target_os = "windows")]
+fn sync_folder_is_here() -> bool {
+    crate::windows_cf::sync_root().is_some_and(|sync_root| sync_root.is_dir())
+}
+
+/// The other systems keep no entries of this app's making.
+#[cfg(not(target_os = "windows"))]
+fn sync_folder_is_here() -> bool {
+    true
 }
 
 /// Whether `row`, online only or deleted here, has no bytes at its place in the sync folder: nothing is there, or an

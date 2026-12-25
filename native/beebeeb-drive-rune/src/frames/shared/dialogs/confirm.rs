@@ -12,6 +12,19 @@ use crate::theme::tokens::Theme;
 use crate::ui::settings_notice::{Tone, tile_sized};
 use rune::{El, el};
 
+/// What Leave does: on a Mac nothing of a share is in the sync folder.
+#[cfg(target_os = "macos")]
+const LEAVE_BODY: &str =
+    "It leaves your Shared list and you can no longer open it. Whoever shared it can invite you again.";
+#[cfg(not(target_os = "macos"))]
+const LEAVE_BODY: &str = concat!(
+    "It leaves your Shared list and ",
+    beebeeb_engine::device_word!(),
+    ", and you can no longer open it. A copy you changed stays on ",
+    beebeeb_engine::device_word!(),
+    ". Whoever shared it can invite you again."
+);
+
 /// The alert of a `Confirm*` dialog.
 pub(super) fn alert(dialog: &Dialog, t: &Theme) -> El {
     let (tag, id, title, body, button): (&'static str, &str, &str, &str, &str) = match dialog {
@@ -19,7 +32,7 @@ pub(super) fn alert(dialog: &Dialog, t: &Theme) -> El {
             "confirm-leave",
             id,
             "Leave this share?",
-            "It leaves your Shared list and you can no longer open it. Whoever shared it can invite you again.",
+            LEAVE_BODY,
             "Leave",
         ),
         Dialog::ConfirmStop { id } => (

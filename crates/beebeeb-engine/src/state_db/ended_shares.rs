@@ -27,6 +27,10 @@ pub struct EndedShares {
     pub removed: Vec<RevokedSharedCache>,
     /// The changes that rest from now on.
     pub kept_changes: usize,
+    /// Those of `removed` whose entries in the sync folder go too, what is in a folder before the folder. Not one with a
+    /// change in the queue: a change made in the sync folder keeps its file there. All rows of a share go at once: after a
+    /// stop before the entries are removed they stay in the sync folder without a row, and open nothing.
+    pub entries: Vec<PrunedRow>,
 }
 
 impl StateDb {
@@ -68,11 +72,13 @@ impl StateDb {
             }
         }
         ended.retain(|row| !kept.contains(&row.file_id));
+        let entries = entries_to_remove_conn(&tx, &ended)?;
         purge_shared_rows_conn(&tx, &ended)?;
         tx.commit()?;
         Ok(EndedShares {
             removed: ended,
             kept_changes,
+            entries,
         })
     }
 
@@ -103,6 +109,21 @@ impl StateDb {
         }
         Ok(found)
     }
+}
+
+/// The rows of `ended` without a change in the queue ([`EndedShares::entries`]), read before they go.
+fn entries_to_remove_conn(conn: &Connection, ended: &[RevokedSharedCache]) -> Result<Vec<PrunedRow>> {
+    let mut entries = Vec::new();
+    for row in ended {
+        let queued: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1)")?
+            .query_row(params![row.file_id], |found| found.get(0))?;
+        if !queued {
+            entries.extend(super::removals::pruned_row_conn(conn, &row.file_id)?);
+        }
+    }
+    entries.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
+    Ok(entries)
 }
 
 /// An edit from the sync folder, on an `operation_queue` row.

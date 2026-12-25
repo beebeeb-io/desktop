@@ -865,14 +865,16 @@ impl StateDb {
         tx.commit()?;
         Ok(changed)
     }
-    /// The items in the shared folder `root` that are online only, and the folders in it that are not in the Trash.
-    pub(crate) fn shared_items_online_in(&self, root: &str) -> Result<Vec<FileEntry>> {
+    /// The files in the shared folder `root` that are online only or on this PC as they are online, as far as their rows
+    /// say, and the folders in it that are not in the Trash.
+    pub(crate) fn shared_items_settled_in(&self, root: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
             "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
              FROM files
              WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me'
-               AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
+               AND (status IN ('cloud_only', 'local')
+                    OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
         )?
         .query_map(params![root], file_entry_from_path_row)?
         .collect()
@@ -889,10 +891,10 @@ impl StateDb {
         .collect()
     }
     /// `items`, which the list of the shared folder `root` does not name any more, lose their rows. Each only while it is
-    /// still one of [`Self::shared_items_online_in`], nothing of it is open ([`Self::shared_item_back_online`]'s rule),
-    /// the person does not keep it on this PC, and nothing is in it or on its way into it. What is in `deleted` does not
-    /// keep a folder: it was deleted here before, and goes with it. Returns the rows that went, what is in a folder before
-    /// the folder.
+    /// still one of [`Self::shared_items_settled_in`], nothing of it is open ([`Self::shared_item_back_online`]'s rule),
+    /// and nothing is in it or on its way into it. One that is kept offline goes too. What is in `deleted` does not keep a
+    /// folder: it was deleted here before, and goes with it. Returns the rows that went, what is in a folder before the
+    /// folder.
     pub(crate) fn forget_left_out_shared_items(
         &self,
         root: &str,
@@ -918,8 +920,9 @@ impl StateDb {
             let went = tx
                 .prepare_cached(&format!(
                     "DELETE FROM files
-                     WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me' AND pin_state != 'pinned'
-                       AND (status = 'cloud_only' OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
+                     WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me'
+                       AND (status IN ('cloud_only', 'local')
+                            OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
                        AND NOT {SHARED_ITEM_WAITS_SQL} AND NOT {SHARED_ITEM_OPEN_SQL}"
                 ))?
                 .execute(params![row.file_id, root])?;

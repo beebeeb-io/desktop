@@ -1194,3 +1194,105 @@ fn win16_the_limit_picks_the_oldest_opened_local_files_until_under() {
         "reading flips nothing"
     );
 }
+
+/// A settled row in the share `root` (the shared folder itself: `file_id` = `root`), with its contract.
+fn seed_shared_row(db: &StateDb, root: &str, file_id: &str, path: &str, kind: ItemKind, status: FileStatus) {
+    db.upsert_file_with_contract(
+        &FileEntry {
+            file_id: file_id.into(),
+            path: path.into(),
+            status,
+            size_bytes: 10,
+            modified_at: 0,
+            content_hash: None,
+            remote_updated_at: 0,
+            parent_id: None,
+            item_kind: kind.clone(),
+        },
+        |contract| {
+            contract.namespace = Namespace::SharedWithMe;
+            contract.shared_root_id = Some(root.into());
+            contract.parent_id = (file_id != root).then(|| root.to_string());
+            contract.item_kind = kind;
+        },
+    )
+    .unwrap();
+}
+
+/// A shared folder `share` with the downloaded file `file` in it.
+fn seed_share_with_a_downloaded_file(db: &StateDb) {
+    seed_shared_row(db, "share", "share", "Shared with me/Plans", ItemKind::Folder, FileStatus::CloudOnly);
+    seed_shared_row(db, "share", "file", "Shared with me/Plans/a.txt", ItemKind::File, FileStatus::Local);
+}
+
+/// The ids that go when the owner's list of `share` names nothing any more.
+fn forget_all_of_the_share(db: &StateDb) -> Vec<String> {
+    let settled = db.shared_items_settled_in("share").unwrap();
+    assert_eq!(settled.iter().map(|row| row.file_id.as_str()).collect::<Vec<_>>(), ["file"]);
+    let gone = db.forget_left_out_shared_items("share", &settled, &HashSet::new()).unwrap();
+    gone.into_iter().map(|row| row.file_id).collect()
+}
+
+#[test]
+fn a_downloaded_item_its_owner_deleted_goes() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+
+    assert_eq!(forget_all_of_the_share(&db), ["file"]);
+    assert!(db.get_file("file").unwrap().is_none());
+    assert!(db.get_file("share").unwrap().is_some(), "the share itself is still there");
+}
+
+#[test]
+fn one_kept_offline_goes_too() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+    db.set_recursive_pin("file", true, 10).unwrap();
+
+    assert_eq!(forget_all_of_the_share(&db), ["file"]);
+    assert!(db.get_file("file").unwrap().is_none());
+}
+
+#[test]
+fn one_with_a_change_not_sent_stays() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+    db.enqueue_operation(&queued("edit", OperationKind::UploadVersion, "file", Some("/staged/edit"))).unwrap();
+
+    assert!(forget_all_of_the_share(&db).is_empty());
+    assert!(db.get_file("file").unwrap().is_some());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_ended_share_names_its_entries() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+
+    let still_there = db.purge_ended_shares(&["share".to_string()], &[], 100).unwrap();
+    assert!(still_there.entries.is_empty() && still_there.removed.is_empty());
+
+    let ended = db.purge_ended_shares(&[], &[], 100).unwrap();
+    let entries: Vec<(&str, bool)> = ended.entries.iter().map(|row| (row.file_id.as_str(), row.is_dir)).collect();
+    assert_eq!(entries, [("file", false), ("share", true)], "what is in the folder first");
+    assert!(db.get_file("file").unwrap().is_none());
+    assert!(db.get_file("share").unwrap().is_none());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_ended_share_leaves_out_a_file_with_a_change() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+    db.enqueue_operation(&queued("edit", OperationKind::UploadVersion, "file", Some("/staged/edit"))).unwrap();
+
+    let ended = db.purge_ended_shares(&[], &[], 100).unwrap();
+    let entries: Vec<&str> = ended.entries.iter().map(|row| row.file_id.as_str()).collect();
+    assert_eq!(entries, ["share"], "the file with the change keeps its entry");
+    assert_eq!(ended.removed.len(), 2, "the rows of both go");
+}
