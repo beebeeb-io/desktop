@@ -544,7 +544,7 @@ fn section(
         ));
     }
 
-    // The frames have no such question (0.8 asked it): the page's own rows, above the folders.
+    // DW-U6: which place of a moved folder to back up, the page's own rows above the folders.
     let moved = if failed_read { Vec::new() } else { source.moved_folders() };
     body.extend(moved.iter().filter(|folder| folder.answer.is_none()).map(|folder| moved_question(folder, t)));
 

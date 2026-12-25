@@ -94,11 +94,11 @@ fn dismiss_rebuilt(s: &mut State, _: &mut Tx) {
     s.actions.protected.rebuilt = None;
 }
 
-/// The calm banner for a rebuilt local list, with Dismiss.
+/// The calm banner for a rebuilt local list or the new app (DW-U2), with Dismiss. Its sentence wraps in a narrow window.
 pub fn rebuilt_notice(s: &State, t: &Theme) -> Option<El> {
     let words = s.actions.protected.rebuilt.as_deref()?;
     let runs = [Run::Words(words.to_string())];
-    Some(banner::banner(
+    Some(banner::banner_paragraphs(
         &Banner {
             tone: Tone::Neutral,
             icon: &icons::CHECK_CIRCLE,
