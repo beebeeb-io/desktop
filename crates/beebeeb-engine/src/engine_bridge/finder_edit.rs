@@ -62,6 +62,16 @@ fn hash_modify_contents(path: &str, opened: Option<&std::fs::File>) -> std::io::
     }
 }
 
+/// Spec §7.2 (final review): a move is a change of parent, read against the row, so a move to the top level (no parent)
+/// is a move too, and a rename in a folder is a rename. With no row, a parent means a move, as before.
+fn kind_of(row: Option<&FileEntry>, target: &FinderWriteTarget) -> OperationKind {
+    let moved = match row {
+        Some(row) => row.parent_id != target.parent_id,
+        None => target.parent_id.is_some(),
+    };
+    if moved { OperationKind::MoveFile } else { OperationKind::RenameFile }
+}
+
 impl EngineBridge {
     /// Whether a File Provider content modify carries the bytes the file already has: nothing to send (dm-214; RC38: a
     /// reimport rewrote kept files, the system called modify, and each got a new server version with no edit).
@@ -202,7 +212,7 @@ impl EngineBridge {
         file_id: String,
         item_contract: Option<FileContractState>,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
+        let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref(), true)?;
         let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), None);
         self.owe_members_a_moved_item(moved, &file_id);
         let outcome = self
@@ -256,16 +266,18 @@ impl EngineBridge {
     }
 
     /// A metadata-only modify's kind and payload: a move is a change of parent, read against
-    /// the row BEFORE the op changes it.
+    /// the row BEFORE the op changes it. `with_name`: `false` for a change that sends no name, which is then not sealed.
     fn metadata_update_payload(
         &self,
         file_id: &str,
         target: &FinderWriteTarget,
         item_contract: Option<&crate::state_db::FileContractState>,
+        with_name: bool,
     ) -> Result<(OperationKind, serde_json::Value), EngineError> {
         // An item from a share: the name is sealed when it is sent, with the item's key from the share.
         let name_encrypted = match item_contract {
             Some(_) => None,
+            None if !with_name => None,
             None => Some(owned_metadata_for_rename(
                 &self.db,
                 self.api.master_key(),
@@ -274,18 +286,7 @@ impl EngineBridge {
                 target.content_type.as_deref(),
             )?),
         };
-        // Spec §7.2 (final review): a move is a change of parent, read against the row, so a
-        // move to the top level (no parent) is a move too, and a rename in a folder is a
-        // rename. With no row, a parent means a move, as before.
-        let moved = match self.db.get_file(file_id)? {
-            Some(row) => row.parent_id != target.parent_id,
-            None => target.parent_id.is_some(),
-        };
-        let kind = if moved {
-            OperationKind::MoveFile
-        } else {
-            OperationKind::RenameFile
-        };
+        let kind = kind_of(self.db.get_file(file_id)?.as_ref(), target);
         let mut payload = serde_json::json!({
             "operation": Op::MetadataUpdate.as_str(),
             "name_encrypted": name_encrypted,
@@ -295,10 +296,10 @@ impl EngineBridge {
         Ok((kind, payload))
     }
 
-    /// 0.9.4, not on macOS: a move that leaves the name of its item (`row`, before the move) as it is. It is sent without
-    /// one: the item may have been renamed elsewhere, which this PC did not hear yet, and the old name would undo that
-    /// for everyone. An item that is shared, someone else's, or goes into or out of a shared folder is sent with its name,
-    /// as before.
+    /// 0.9.4, on a Mac since 0.9.6: a move that leaves the name of its item (`row`, before the move) as it is. It is sent
+    /// without one: the item may have been renamed elsewhere, which this device did not hear yet, and the old name would
+    /// undo that for everyone. An item that is shared, someone else's, or goes into or out of a shared folder is sent with
+    /// its name, as before.
     fn changes_the_folder_only(
         &self,
         kind: &OperationKind,
@@ -306,7 +307,7 @@ impl EngineBridge {
         row: Option<&FileEntry>,
         item_contract: Option<&FileContractState>,
     ) -> bool {
-        if !crate::state_db::RENAME_HOLDS_THE_NAME_ONLY || *kind != OperationKind::MoveFile || item_contract.is_some() {
+        if *kind != OperationKind::MoveFile || item_contract.is_some() {
             return false;
         }
         row.is_some_and(|row| {
@@ -352,10 +353,15 @@ impl EngineBridge {
         let Some((file_id, item_contract)) = self.start_finder_modify(&target, guard)? else {
             return Ok(ignored_finder_item(&target.filename));
         };
-        let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
+        let kind = kind_of(row.as_ref(), &target);
+        // Known before the name is sealed: a move that keeps the name needs none, so an item whose name can't be given
+        // here moves too.
+        let folder_only = self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref());
+        let (kind, mut payload) =
+            self.metadata_update_payload(&file_id, &target, item_contract.as_ref(), !folder_only)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
-        if self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
+        if folder_only {
             payload["name_changed"] = false.into();
             payload["name_encrypted"] = serde_json::Value::Null;
         }
@@ -430,10 +436,16 @@ impl EngineBridge {
         new_path: &str,
         sends_name: bool,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
+        let kind = kind_of(row.as_ref(), &target);
+        // Known before the name is sealed: a move that keeps the name needs none, so an item whose name can't be given
+        // here moves too.
+        let folder_only = self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref());
+        let with_name = sends_name && !folder_only;
+        let (kind, mut payload) =
+            self.metadata_update_payload(&file_id, &target, item_contract.as_ref(), with_name)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
-        if !sends_name || self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
+        if !with_name {
             payload["name_changed"] = false.into();
             payload["name_encrypted"] = serde_json::Value::Null;
         }

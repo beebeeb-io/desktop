@@ -672,6 +672,42 @@ fn app_rename_target(file_id: &str, parent: Option<&str>, name: &str, kind: Find
     }
 }
 
+/// A move changes the folder only: a file whose name in the account is one Windows refuses moves like any other, and is
+/// sent without its name.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_file_with_a_name_windows_refuses_moves_without_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let (private, other, item) = (
+        "40000000-0000-4000-8000-0000000000d1",
+        "40000000-0000-4000-8000-0000000000d2",
+        "40000000-0000-4000-8000-0000000000d3",
+    );
+    seed_folder_row(&bridge, private, "private");
+    seed_folder_row(&bridge, other, "other");
+    seed_bridge_row(&bridge, item, "private/x: 1.txt", Some(private), FileStatus::Local, 0);
+    let outcome = bridge
+        .queue_local_rename(
+            app_rename_target(item, Some(other), "x: 1.txt", FinderWriteItemKind::File),
+            "other/x: 1.txt",
+        )
+        .unwrap();
+    let FinderWriteOutcome::Queued { kind, .. } = outcome else {
+        panic!("a queued move: {outcome:?}")
+    };
+    assert_eq!(kind, OperationKind::MoveFile);
+    let ops = bridge.db().list_operations_for_file(item).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, OperationKind::MoveFile);
+    let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["name_changed"], false, "the move sends no name");
+    assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
+    let row = bridge.db().get_file(item).unwrap().unwrap();
+    assert_eq!(row.parent_id.as_deref(), Some(other));
+    assert_eq!(row.path, "other/x: 1.txt");
+}
+
 /// Review of the Files-window rename: the queued op carries where the item was, as `queue_local_rename` does, so a move
 /// of a subtree with foreign items is judged against its old parent at send.
 #[test]

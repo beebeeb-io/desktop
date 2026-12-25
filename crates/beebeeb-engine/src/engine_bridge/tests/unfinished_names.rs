@@ -137,11 +137,8 @@ async fn a_rename_to_an_unfinished_name_and_a_move_of_such_a_file_are_sent_once_
     assert_eq!(ops[0].parent_id.as_deref(), Some(OTHER));
     assert_eq!(ops[0].target_path.as_deref(), Some("gear.part"));
     let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
-    // A Mac sends the name along with a move, as in 0.9.4.
-    if !cfg!(target_os = "macos") {
-        assert_eq!(metadata["name_changed"], false);
-        assert!(metadata["name_encrypted"].is_null());
-    }
+    assert_eq!(metadata["name_changed"], false);
+    assert!(metadata["name_encrypted"].is_null());
     assert!(bridge.db.has_queued_local_rename(GEAR).unwrap());
 
     // A new item with such a name is still left out (on a Mac such a name is an ordinary one).
