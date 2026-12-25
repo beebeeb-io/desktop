@@ -8,6 +8,7 @@ import {
   checkStableMatchesLatest,
   MAC_INSTALL_LINE,
   MACOS_NOT_IN_RELEASE_LINE,
+  validateReadyNotes,
   validateReleaseNotes,
 } from '../release-channel-checks.mjs'
 
@@ -175,12 +176,12 @@ describe('checkStableMatchesLatest', () => {
 })
 
 describe('notes CLI (what the release workflow runs)', () => {
-  function runNotesCli(version: string, channel: string, body: string) {
+  function runNotesCli(version: string, channel: string, body: string, flags: string[] = []) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-release-notes-'))
     const file = path.join(dir, 'RELEASE_NOTES.md')
     fs.writeFileSync(file, body)
     try {
-      execFileSync('node', ['scripts/release-channel-checks.mjs', 'notes', version, channel, file], {
+      execFileSync('node', ['scripts/release-channel-checks.mjs', 'notes', version, channel, file, ...flags], {
         cwd: repoRoot,
         stdio: 'pipe',
       })
@@ -196,6 +197,35 @@ describe('notes CLI (what the release workflow runs)', () => {
     expect(runNotesCli('0.8.3', 'alpha', notes('0.8.3', V083_INSTALL_UPDATE))).toBe(1)
     expect(runNotesCli('0.8.3', 'stable', notes('0.8.3', V083_INSTALL_UPDATE))).toBe(1)
     expect(runNotesCli('0.8.21', 'stable', notes('0.8.21', STABLE_INSTALL_UPDATE))).toBe(0)
+  })
+
+  const withoutCounts = notes('0.9.6', CHANNEL_AWARE_WINDOWS_INSTALL_UPDATE)
+  const withCounts = `${withoutCounts}\n### Verification\n\nEngine 12 pass / 0 fail (\`test result: ok. 34 passed\`).\n`
+
+  test('--ready refuses a lead mark', () => {
+    const marked = `${withCounts}<!-- lead: fill in -->\n`
+    const line = marked.split('\n').findIndex((l) => l.includes('<!-- lead:')) + 1
+    expect(validateReadyNotes(marked)).toEqual([`RELEASE_NOTES.md has unresolved lead markers: line ${line}`])
+    expect(runNotesCli('0.9.6', 'alpha', marked, ['--ready'])).toBe(1)
+    expect(runNotesCli('0.9.6', 'alpha', withCounts, ['--ready'])).toBe(0)
+  })
+
+  test('--ready refuses notes without test counts', () => {
+    const errors = validateReadyNotes(withoutCounts)
+    expect(errors).toHaveLength(2)
+    expect(errors.every((e) => e.includes('carries no test counts'))).toBe(true)
+    expect(validateReadyNotes('0 pass / 0 fail. test result: ok. 0 passed')).toHaveLength(2)
+    expect(validateReadyNotes('12 pass / 0 fail')).toHaveLength(1)
+    expect(runNotesCli('0.9.6', 'alpha', withoutCounts, ['--ready'])).toBe(1)
+  })
+
+  test('counts spread over two lines pass', () => {
+    expect(validateReadyNotes('Engine 12 pass /\n  0 fail, test result:\n  ok. 34 passed')).toEqual([])
+  })
+
+  test('without --ready the same notes pass', () => {
+    expect(runNotesCli('0.9.6', 'alpha', withoutCounts)).toBe(0)
+    expect(runNotesCli('0.9.6', 'alpha', `${withCounts}<!-- lead: fill in -->\n`)).toBe(0)
   })
 
   test('exits 1 when the notes file is missing', () => {

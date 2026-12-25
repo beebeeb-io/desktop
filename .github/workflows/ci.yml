@@ -73,6 +73,32 @@ jobs:
           echo "changed paths: $(wc -l < "$list")"
           python3 scripts/ci-changed-areas.py "$list" | tee -a "$GITHUB_OUTPUT"
 
+      # The checks a release does on its notes, already on the pull request that changes them. Without --ready: the
+      # test counts are written after the one test, so they may still be missing here. After the classifier, like
+      # the pin checks below.
+      - name: Release notes
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if ! grep -qxF RELEASE_NOTES.md <<<"$changed"; then
+            echo "RELEASE_NOTES.md is not changed"
+            exit 0
+          fi
+          if [[ ! -f RELEASE_NOTES.md ]]; then
+            echo "::error file=RELEASE_NOTES.md::RELEASE_NOTES.md is gone; a release cannot do without it. See docs/RELEASING.md."
+            exit 1
+          fi
+          first="$(head -n 1 RELEASE_NOTES.md)"
+          if [[ ! "$first" =~ ^#\ Beebeeb\ Desktop\ ([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]]; then
+            echo "::error file=RELEASE_NOTES.md,line=1::The first line of RELEASE_NOTES.md names no version: it must start with '# Beebeeb Desktop X.Y.Z'."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          node scripts/release-channel-checks.mjs notes "$version" alpha RELEASE_NOTES.md
+          node scripts/native-channel-manifest.mjs --check-notes RELEASE_NOTES.md --version "$version"
+
       # Moved here from the removed Frontend job (see the top of this file): this job runs on every event and
       # needs no toolchain. After the classifier, so a failing pin never leaves `macos` unset.
       - name: Core pin check self-test

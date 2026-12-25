@@ -60,7 +60,7 @@ new_repo() { # <dir>
   rm -rf "$d" "$d.git"; git init -q --bare "$d.git"
   git init -q "$d"; mkdir -p "$d/scripts/macos"
   cp "$SRC/scripts/macos/release-macos-local.sh" "$SRC/scripts/macos/notarise.sh" "$d/scripts/macos/"
-  cp "$SRC/scripts/release-blockers-check.sh" "$d/scripts/"
+  cp "$SRC/scripts/release-blockers-check.sh" "$SRC/scripts/release-channel-checks.mjs" "$SRC/scripts/native-channel-manifest.mjs" "$d/scripts/"
   cat >"$d/scripts/macos/bundle-app.sh" <<'B'
 #!/usr/bin/env bash
 echo "bundle-app $* HR=${BEEBEEB_MACOS_HARDENED_RUNTIME:-} V=${BEEBEEB_RELEASE_VERSION:-} UPK=${TAURI_SIGNING_PRIVATE_KEY:-unset}" >>"$FAKE_LOG"
@@ -75,6 +75,14 @@ B
   cat >"$d/RELEASE_NOTES.md" <<'N'
 # 0.9.0
 Verification: 12 pass / 0 fail. test result: ok. 34 passed; 0 failed
+
+### Install / Update
+
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
+
+<!-- app-notes 0.9.0
+- Small files go side by side.
+-->
 N
   printf '# Release blockers\n' >"$d/RELEASE_BLOCKERS.md"
   printf 'target/\n' >"$d/.gitignore"
@@ -144,7 +152,7 @@ PRE='echo dirty >"$R/dirty.txt"' rel dirt --; expect_fail "dirty tree" "not clea
 PRE='git -C "$R" -c user.email=t@t -c user.name=t commit -q --allow-empty -m more' rel moved --; expect_fail "HEAD is not the tag commit" "not the commit tag"
 PRE='git -C "$R" push -q origin :refs/tags/desktop-v0.9.0' rel notag --; expect_fail "tag not on origin" "does not exist on origin"
 PRE='sed "s/0.9.0/0.8.0/" "$R/RELEASE_NOTES.md" >"$R/n.tmp"; mv "$R/n.tmp" "$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel nover --
-expect_fail "notes do not name the version" "does not mention"
+expect_fail "notes do not name the version" "must mention"
 PRE='echo "<!-- lead: fill -->" >>"$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel lead --
 expect_fail "lead marker in notes" "lead markers"
 PRE='printf "# 0.9.0\nVerification: 0 pass / 0 fail\n" >"$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel zero --

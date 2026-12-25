@@ -20,7 +20,8 @@
 //    scoped to Windows.
 //
 // Usage:
-//   node scripts/release-channel-checks.mjs notes <version> <channel> [RELEASE_NOTES.md]
+//   node scripts/release-channel-checks.mjs notes <version> <channel> [RELEASE_NOTES.md] [--no-macos] [--ready]
+//     (--ready: the notes are final, so an open lead marker or missing test counts are errors too)
 //   node scripts/release-channel-checks.mjs delivery
 //     (DESKTOP_STABLE_MANIFEST_URL / DESKTOP_LATEST_RELEASE_API override the two endpoints; the tests use them)
 
@@ -164,6 +165,33 @@ export function validateReleaseNotes(notes, version, channel, options = {}) {
   return errors
 }
 
+/**
+ * What notes that are ready for a release must hold on top of validateReleaseNotes: no open lead
+ * marker, and real test counts. White space is collapsed first, so a count may span a hard wrap.
+ *
+ * @param {string} notes - File content.
+ * @returns {string[]} List of error messages; empty on success.
+ */
+export function validateReadyNotes(notes) {
+  const errors = []
+
+  notes.split('\n').forEach((line, index) => {
+    if (line.includes('<!-- lead:')) {
+      errors.push(`RELEASE_NOTES.md has unresolved lead markers: line ${index + 1}`)
+    }
+  })
+
+  const flat = collapse(notes)
+  if (!/(^|[^0-9])[1-9][0-9]* pass \/ 0 fail/.test(flat)) {
+    errors.push("RELEASE_NOTES.md carries no test counts ('<N> pass / 0 fail')")
+  }
+  if (!/test result: ok\. [1-9][0-9]* passed/.test(flat)) {
+    errors.push("RELEASE_NOTES.md carries no test counts ('test result: ok. <N> passed')")
+  }
+
+  return errors
+}
+
 export function normalizeDesktopTag(tag) {
   return String(tag ?? '').replace(/^desktop-v/, '')
 }
@@ -193,24 +221,29 @@ async function fetchJson(url) {
   return res.json()
 }
 
+const NOTES_USAGE =
+  'usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos] [--ready]'
+
 async function main(argv) {
   const [command, ...rest] = argv
 
   if (command === 'notes') {
-    // Parse flags: --no-macos (Windows+Linux-only release; macOS follows in a later version).
+    // Parse flags: --no-macos (Windows+Linux-only release; macOS follows in a later version),
+    // --ready (the notes are final: validateReadyNotes counts too).
     const flags = rest.filter((a) => a.startsWith('--'))
     const positional = rest.filter((a) => !a.startsWith('--'))
     const noMacos = flags.includes('--no-macos')
-    const unknownFlags = flags.filter((f) => f !== '--no-macos')
+    const ready = flags.includes('--ready')
+    const unknownFlags = flags.filter((f) => f !== '--no-macos' && f !== '--ready')
     if (unknownFlags.length > 0) {
       console.error(`unknown flag(s): ${unknownFlags.join(' ')}`)
-      console.error('usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos]')
+      console.error(NOTES_USAGE)
       return 2
     }
 
     const [version, channel, notesPath = 'RELEASE_NOTES.md'] = positional
     if (!version || !channel) {
-      console.error('usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos]')
+      console.error(NOTES_USAGE)
       return 2
     }
     if (!fs.existsSync(notesPath)) {
@@ -219,7 +252,9 @@ async function main(argv) {
       )
       return 1
     }
-    const errors = validateReleaseNotes(fs.readFileSync(notesPath, 'utf8'), version, channel, { noMacos })
+    const notes = fs.readFileSync(notesPath, 'utf8')
+    const errors = validateReleaseNotes(notes, version, channel, { noMacos })
+    if (ready) errors.push(...validateReadyNotes(notes))
     for (const error of errors) console.error(`::error file=${notesPath}::${error}`)
     if (errors.length === 0) console.log(`release notes OK: ${version} on ${channel}${noMacos ? ' (windows+linux only, macOS follows)' : ''}`)
     return errors.length === 0 ? 0 : 1
