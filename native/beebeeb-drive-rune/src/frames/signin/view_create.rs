@@ -24,9 +24,13 @@ const BREACH_NOTE: &str = concat!(
     beebeeb_engine::device_word!(),
     ", never the password."
 );
-/// The two lines [`BREACH_NOTE`] takes. The one-line guidance keeps the same room: the column is centred in the
-/// window, so a shorter note would move the fields while somebody types.
-const NOTE_HEIGHT: f32 = 28.0;
+/// The two lines [`BREACH_NOTE`] takes ("this computer" makes it three). The one-line guidance keeps the same room:
+/// the column is centred in the window, so a shorter note would move the fields while somebody types.
+const NOTE_HEIGHT: f32 = if cfg!(any(target_os = "windows", target_os = "macos")) {
+    28.0
+} else {
+    42.0
+};
 const BREACH_UNREACHABLE: &str = "We could not check this password against known breaches, and we do not let you continue without that check. Try again.";
 
 pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {

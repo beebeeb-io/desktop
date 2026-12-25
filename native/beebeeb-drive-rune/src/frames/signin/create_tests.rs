@@ -499,6 +499,9 @@ fn the_password_needs_its_length_its_twin_and_the_breach_check() {
 #[test]
 fn the_second_field_stays_in_its_place_while_typing() {
     let (mut rt, _) = walked_to(Step::Password, SignUpScript::default());
+    // The page before this one is gone.
+    rt.settle_all();
+    rt.frame(0.016);
     let top = info(&rt, CONFIRM_KEY).rect[1];
     type_(&mut rt, "x");
     assert_eq!(info(&rt, CONFIRM_KEY).rect[1], top, "after the first letter");
