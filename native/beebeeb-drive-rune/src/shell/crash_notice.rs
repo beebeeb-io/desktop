@@ -26,19 +26,23 @@ pub fn poll(s: &mut State) -> bool {
         // Said once: the file goes now (Send a report keeps the text in memory), so it never comes back next start.
         let _ = std::fs::remove_file(&record.path);
         s.crash = Some(record);
-        *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+        SHOWN_AT.set(None);
         return true;
     }
-    // It waits for what stands before it: its time starts when it shows.
-    if s.crash.is_some() && !shows(s) {
-        *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    // It waits for what stands before it: its time starts at the first poll that finds it shown, however long ago the
+    // poll before that was (an idle window polls seldom).
+    if !shows(s) {
+        SHOWN_AT.set(None);
         return false;
     }
     // Auto-hide: it does not stand over content for minutes.
-    let shown = *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if s.crash.is_some() && shown.is_some_and(|at| at.elapsed() >= AUTO_HIDE) {
-        s.crash = None;
-        return true;
+    match SHOWN_AT.get() {
+        None => SHOWN_AT.set(Some(std::time::Instant::now())),
+        Some(at) if at.elapsed() >= AUTO_HIDE => {
+            s.crash = None;
+            return true;
+        }
+        Some(_) => {}
     }
     false
 }
@@ -46,8 +50,10 @@ pub fn poll(s: &mut State) -> bool {
 /// How long the notice stands before it hides by itself.
 pub const AUTO_HIDE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// When the notice came into the window; while it waits, the last poll.
-static SHOWN_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// When the notice came into view; `None` while it waits or there is none (the window's loop runs on one thread).
+    static SHOWN_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
 
 /// Send a report: Report a problem opens with the record attached (deleted once a bundle holding it is saved).
 pub fn send(s: &mut State) {
