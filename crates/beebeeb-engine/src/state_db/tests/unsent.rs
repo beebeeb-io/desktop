@@ -853,14 +853,18 @@ fn an_upload_being_sent_does_not_wait_for_another_one() {
     ] {
         sql(
             &db,
-            "UPDATE operation_queue SET last_error = ?1, claim_id = NULL, next_retry_at = ?2",
+            "UPDATE operation_queue SET last_error = ?1, claim_id = NULL, claimed_at = NULL, next_retry_at = ?2",
             params![word, NOW + 60],
         );
         let change = group();
         assert_eq!((change.group.as_str(), change.retry_at), (waits, Some(NOW + 60)));
         assert!(!db.an_upload_is_being_sent().unwrap());
 
-        sql(&db, "UPDATE operation_queue SET claim_id = 'claim', next_retry_at = ?1", params![NOW]);
+        sql(
+            &db,
+            "UPDATE operation_queue SET claim_id = 'claim', claimed_at = 1, next_retry_at = ?1",
+            params![NOW],
+        );
         let change = group();
         assert_eq!((change.group.as_str(), change.retry_at), (sent, None));
         assert!(db.an_upload_is_being_sent().unwrap());
