@@ -57,7 +57,7 @@
 
 - Tests: all existing tests of the engine, the app and the updater ran on Linux, on a Mac and for the engine on Windows. They stopped one serious fault: an app without any data counted as holding the data of another account, so signing in on a new computer was refused. It is repaired. Most of the other red ones asked for older words and rules.
 - By hand on Windows 11, with a second device on the same account: the update from 0.9.4 with 4,898 files and folders (still signed in, the same files, a change sent), and 62 steps with saves, renames, moves, deletes, undo, two devices at once, the app closed or stopped half way, no connection, a lost sync folder and a shared folder with "Can edit". 57 were right. One was repaired after it: a file that is only online, renamed on another device, was downloaded.
-- By hand on a Mac: the update from 0.9.4, signing out and in with another account, a new install, Finder's Trash, a full account and a click on a notification. All good.
+- By hand on a Mac: the update from 0.9.4, signing out and in with another account, a new install, a file out of Finder's Trash, a full account and a click on a notification. No file, key or sign-in was lost. Finder has no Put Back for files from Beebeeb, and a folder can't be dragged out of its Trash. Adding files to a folder somebody else shared was tried by hand on Windows only.
 - Still not right, and no file is lost: Undo of a folder, as above. A file with a name that Windows does not allow, moved to another folder on the PC, stays where it was in your account. On Windows, a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed keeps its old name in your account.
 - Not verified: Linux on real hardware.
 
