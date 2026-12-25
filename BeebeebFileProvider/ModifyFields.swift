@@ -1,9 +1,9 @@
 import FileProvider
 import Foundation
 
-// The pure field rule of `modifyItem`, moved verbatim out of FileProviderExtension.swift (LD-0113:
-// that file is at its size ratchet, file-size-baseline.txt). Compiled into the extension
-// (scripts/build-fileprovider-extension.sh takes BeebeebFileProvider/*.swift) and the framing tests
+// The pure rules of `modifyItem`: its pending fields and its answer after a move into the Trash, kept out of
+// FileProviderExtension.swift (LD-0113: that file is at its size ratchet, file-size-baseline.txt). Compiled into the
+// extension (scripts/build-fileprovider-extension.sh takes BeebeebFileProvider/*.swift) and the framing tests
 // (scripts/test-ipc-framing.sh lists it).
 extension FileProviderExtension {
     /// The fields a modify reports as still pending (spec 2026-10-09 §7.2): a filename or
@@ -33,5 +33,22 @@ extension FileProviderExtension {
             pending.insert(.parentItemIdentifier)
         }
         return pending
+    }
+
+    /// The answer to a move into the Trash, once the delete is in the app's queue: the item as the app has it now, in
+    /// the Trash. An answer without an item takes it off the disk, so that is given only when the app does not have it
+    /// any more. When the app cannot be asked the error goes back: the system tries again, and the item is in the Trash.
+    static func answerAfterTrash(
+        _ queueError: Error?,
+        lookup: () throws -> BeebeebProviderItem
+    ) -> (item: NSFileProviderItem?, error: Error?) {
+        if let queueError { return (nil, queueError) }
+        do {
+            return (FileProviderItem(model: try lookup()), nil)
+        } catch BeebeebIPCError.daemonRejected("not found") {
+            return (nil, nil)
+        } catch {
+            return (nil, error)
+        }
     }
 }

@@ -138,9 +138,13 @@ fn file_entry_payload_from_read(
     {
         payload.parent_identifier = FP_TRASH_APPLE.to_string();
         // The person may put it back: a move out of the Trash restores it. Not what somebody shared, which is in its
-        // owner's Trash, and not what is in a folder in the Trash: that comes back with its folder.
+        // owner's Trash, and not what is in a folder in the Trash: that comes back with its folder. macOS moves a
+        // folder only when the folder itself may be written, so this one may; what is in it stays read only.
         if matches!(&read, Ok(Some(p)) if p.contract.namespace == crate::state_db::Namespace::MyFiles) {
             payload.capabilities |= CAP_REPARENT;
+            if entry.is_dir() {
+                payload.capabilities |= CAP_WRITE;
+            }
         }
     }
     // What the account never had can be deleted for good from here: nothing but this Mac has it, and an item there is no
@@ -152,6 +156,18 @@ fn file_entry_payload_from_read(
     {
         payload.capabilities |= CAP_DELETE;
     }
+    // Without this right Finder deletes at once, with words that say so. A move to the Trash arrives as a move into the
+    // Trash container.
+    if entry.status != crate::state_db::FileStatus::Trashing
+        && payload.capabilities & CAP_DELETE != 0
+        && match &read {
+            Ok(Some(p)) => p.contract.namespace == crate::state_db::Namespace::MyFiles,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    {
+        payload.capabilities |= CAP_TRASH;
+    }
     // A row outside every Backups tree is never protected: skip the per-row read of the roots.
     if known_tree.is_none_or(|tree| tree.below_root(&entry.path).is_some()) {
         crate::backup_protect::with_own_backups(|own| apply_protection(db, own, entry, &mut payload));
@@ -160,8 +176,17 @@ fn file_entry_payload_from_read(
     if matches!(&read, Ok(Some(p)) if p.name_unreadable) {
         payload.capabilities &= !CAP_REPARENT;
     }
-    // An earlier version listed these items without the right to be moved. The suffix changes their metadata version
-    // once, so the system reads the item again; the content version is untouched, so nothing is downloaded.
+    // An earlier version listed these items without the right to be moved or put in the Trash. A suffix for each right
+    // changes their metadata version once, so the system reads the item again; the content version is untouched, so
+    // nothing is downloaded. The extension takes these suffixes off to read the status (`wasInTrash`).
+    if let Some(version) = payload.metadata_version.as_mut() {
+        if payload.capabilities & CAP_TRASH != 0 {
+            version.push_str(TRASHABLE_VERSION_SUFFIX);
+        }
+        if entry.status == crate::state_db::FileStatus::Trashing && payload.capabilities & CAP_WRITE != 0 {
+            version.push_str(TRASHED_FOLDER_VERSION_SUFFIX);
+        }
+    }
     if payload.capabilities & CAP_REPARENT != 0
         && let Some(version) = payload.metadata_version.as_mut()
     {
@@ -172,6 +197,12 @@ fn file_entry_payload_from_read(
 
 /// What the metadata version of an item the person may move ends in.
 pub(super) const MOVABLE_VERSION_SUFFIX: &str = ":movable";
+
+/// What the metadata version of an item the person may put in the Trash carries, before the one above.
+pub(super) const TRASHABLE_VERSION_SUFFIX: &str = ":trashable";
+
+/// The same for a folder at the top of the Trash, which may be moved out with all that is in it.
+pub(super) const TRASHED_FOLDER_VERSION_SUFFIX: &str = ":whole";
 
 /// LD-0113 §6.3, Amendment 6 ("Protect the whole tree"): every item at or under the Backups root loses
 /// delete, trash, rename and move in Finder, and adding items (no New Folder, no drop into the tree),

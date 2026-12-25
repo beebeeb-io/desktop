@@ -181,7 +181,8 @@ struct BeebeebProviderItem: Codable {
     /// Trash; its contents come from the daemon's trash-container
     /// enumeration (Trashing rows). The container itself is a system
     /// container — answered locally, always materialized, never
-    /// created/renamed/deleted by us, so READ only.
+    /// created/renamed/deleted by us. Nothing is created in it
+    /// (`createItem` refuses that), but items are moved into and out of it.
     static func trashContainer() -> BeebeebProviderItem {
         BeebeebProviderItem(
             identifier: NSFileProviderItemIdentifier.trashContainer.rawValue,
@@ -191,7 +192,7 @@ struct BeebeebProviderItem: Codable {
             sizeBytes: 0,
             contentType: nil,
             status: "local",
-            capabilities: read,
+            capabilities: read | addSubItems,
             versionIdentifier: nil
         )
     }

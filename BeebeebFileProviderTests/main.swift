@@ -1403,7 +1403,7 @@ check("1698-T1: item(for: trashContainer) is answered locally as a system folder
     let item = try XPCBridge().item(identifier: .trashContainer)
     try expect(item.identifier == NSFileProviderItemIdentifier.trashContainer.rawValue, "the trash container identifies itself")
     try expect(item.kind == .folder, "the trash container is a folder")
-    try expect(item.capabilities == BeebeebProviderItem.read, "the system trash is read-only to us, got \(item.capabilities)")
+    try expect(item.capabilities == BeebeebProviderItem.read | BeebeebProviderItem.addSubItems, "items are moved into and out of the Trash, nothing else, got \(item.capabilities)")
 }
 
 check("1698-T2: deleteDisposition rejects a non-recursive NON-EMPTY folder with directoryNotEmpty") {

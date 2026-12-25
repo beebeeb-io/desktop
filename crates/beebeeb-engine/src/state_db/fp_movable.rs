@@ -1,9 +1,9 @@
-//! Items an earlier version listed in Finder without the right to be moved, told to the system again: once for each
-//! version that runs, a batch at a time. A version without that right may have run in between.
+//! Items an earlier version listed in Finder without the right to be moved or put in the Trash, told to the system
+//! again: once for each version that runs, a batch at a time. A version without that right may have run in between.
 //!
 //! Their metadata version changed (`ipc_socket/payloads.rs`), but the system asks for a change only when the change
-//! log names the item. Named are the items it holds: those at the top level and in a folder it has listed. A folder it
-//! lists later is read as it then is.
+//! log names the item. Named are the items it holds: those at the top level and in a folder it has listed, and the
+//! folders in the Trash. A folder it lists later is read as it then is.
 //!
 //! Owns: the place this got to, and for which version (`sync_state`).
 //! Must not: write anything but the change log and that place.
@@ -12,7 +12,7 @@
 use super::*;
 
 /// No row: not begun. A number: the last `files` row that was read. [`DONE`]: every folder was told. [`DONE_TOP`]: only
-/// the top level was, because no folder was known to be listed; it begins again once one is.
+/// the top level and the Trash were, because no folder was known to be listed; it begins again once one is.
 const KEY: &str = "fp_movable_told";
 const DONE: &str = "done";
 const DONE_TOP: &str = "done_top";
@@ -47,8 +47,10 @@ impl StateDb {
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT rowid, file_id FROM files
-                  WHERE rowid > ?1 AND status != 'trashing' AND namespace = 'my_files'
-                    AND (parent_id IS NULL OR parent_id IN (SELECT container_id FROM fp_materialized))
+                  WHERE rowid > ?1 AND namespace = 'my_files'
+                    AND ((status != 'trashing'
+                          AND (parent_id IS NULL OR parent_id IN (SELECT container_id FROM fp_materialized)))
+                      OR (status = 'trashing' AND item_kind = 'folder'))
                   ORDER BY rowid LIMIT ?2",
             )?;
             stmt.query_map(params![after, i64::try_from(most).unwrap_or(i64::MAX)], |row| {
@@ -119,6 +121,33 @@ mod tests {
         assert_eq!(db.tell_movable_items(3).unwrap(), ["in-2"]);
         assert!(db.tell_movable_items(3).unwrap().is_empty(), "once");
         assert_eq!(db.fp_change_tip().unwrap() - before, 4, "one change each");
+    }
+
+    /// A folder in the Trash is told as well, wherever it was: it may be moved out whole. A file there is not.
+    #[test]
+    fn folders_in_the_trash_are_told_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        for (id, kind) in [("trashed-folder", ItemKind::Folder), ("trashed-file", ItemKind::File)] {
+            let entry = FileEntry {
+                file_id: id.into(),
+                path: format!("/{id}"),
+                status: FileStatus::Trashing,
+                size_bytes: 0,
+                modified_at: 1,
+                content_hash: None,
+                remote_updated_at: 1,
+                parent_id: None,
+                item_kind: kind.clone(),
+            };
+            db.upsert_file_with_contract(&entry, |contract| {
+                contract.item_kind = kind;
+                contract.parent_id = Some("not-listed".into());
+            })
+            .unwrap();
+        }
+        assert_eq!(db.tell_movable_items(10).unwrap(), ["trashed-folder"]);
+        assert!(db.tell_movable_items(10).unwrap().is_empty(), "once");
     }
 
     /// With no folder known to be listed only the top level is told; the rest follows once the system names its folders.

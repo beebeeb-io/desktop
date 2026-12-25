@@ -438,12 +438,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     /// Whether the system knew the item as one in the Trash when it asked for its delete: the metadata version it hands
-    /// back ends in the status (`ipc_socket/payloads.rs`), before the marks for a kept and a movable item. Finder also
+    /// back ends in the status (`ipc_socket/payloads.rs`), before the marks for keeping, moving and trashing. Finder also
     /// calls `deleteItem` for a live item, which goes to the Trash first, as one the account has. A repeated call after a
     /// lost answer still names the live version.
     static func wasInTrash(_ version: NSFileProviderItemVersion) -> Bool {
         var known = (String(data: version.metadataVersion, encoding: .utf8) ?? "").split(separator: ":").map(String.init)
-        while let last = known.last, last == "movable" || last == "kept" {
+        while let last = known.last, ["movable", "kept", "trashable", "whole"].contains(last) {
             known.removeLast()
         }
         return known.last == "trashing"
@@ -657,11 +657,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     baseVersion: version,
                     forGood: false
                 ) { error in
-                    if let error {
-                        completionHandler(nil, [], false, error)
-                    } else {
-                        completionHandler(nil, [], true, nil)
-                    }
+                    let answer = Self.answerAfterTrash(error) { try self.ipc.item(identifier: item.itemIdentifier) }
+                    completionHandler(answer.item, [], false, answer.error)
                 }
                 return
             }
