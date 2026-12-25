@@ -100,6 +100,9 @@ pub mod office_host;
 #[cfg(test)]
 mod office_host_tests;
 pub mod open;
+// The copies Open made for other apps go after 7 days (`open_copies`); a Mac makes none.
+#[cfg(not(target_os = "macos"))]
+mod open_copies;
 // DW-1562's Open With: one lock around every process the app starts (#460 F11), and the apps Windows reports.
 pub(crate) mod launch;
 #[cfg(test)]
@@ -693,6 +696,13 @@ impl<C: CredentialStores> LiveEngine<C> {
     /// until they end ([`EngineActions::session`]).
     pub fn wire_first_run(&self) {
         self.first_run.read(&*self.engine);
+    }
+
+    /// At the app's start on Windows, once: from then on the old copies Open made for other apps are removed
+    /// (`open_copies`). A Mac makes none, so nothing starts there.
+    pub fn start_open_copies(&self) {
+        #[cfg(not(target_os = "macos"))]
+        open_copies::start();
     }
 
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
@@ -1492,7 +1502,7 @@ fn fetch_for_open<C: CredentialStores>(
 
 /// The folder below the system's temp folder where [`fetch_for_open`] puts its copies (and, on a Mac, where an
 /// older build put them: [`remove_open_copies`]).
-const OPEN_COPIES: &str = "beebeeb-open";
+pub(super) const OPEN_COPIES: &str = "beebeeb-open";
 
 /// Dm-91: at the app's start on a Mac, the folder of decrypted copies an older build's Open left in `temp` is removed
 /// (an Open on a Mac never makes one now). Nothing there is the only copy of anything: each is a download. Never logs

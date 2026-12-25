@@ -354,6 +354,7 @@ pub fn run() {
         && let Some((_, live)) = &real_engine
     {
         live.wire_first_run();
+        live.start_open_copies();
     }
     // macOS: the Finder setup starts here, once (it was only ever reached by the Windows-only first run above).
     if cfg!(target_os = "macos")
