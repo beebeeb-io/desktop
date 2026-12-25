@@ -413,8 +413,11 @@ impl super::SharedUi {
     /// Remove access (DW-0512b's answer): People shows who is left.
     pub fn remove_access(&mut self, share: &str, person: &str) -> bool {
         let done = self.source.remove_access(share, person);
-        if done {
+        if done || self.share(share).is_some() {
+            // Also when they were off it already: the list says who has access now.
             self.show_people(share);
+        } else {
+            self.close_dialog();
         }
         done
     }
