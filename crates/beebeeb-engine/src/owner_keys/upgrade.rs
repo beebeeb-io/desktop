@@ -68,7 +68,9 @@ fn folder_key(master: &MasterKey, id: &str, copies: &[Vec<u8>], rows: &[Value]) 
             master,
             id.as_bytes(),
             copy,
-            proof.iter().map(|(file_id, wrap)| (file_id.as_bytes(), wrap.as_slice())),
+            proof
+                .iter()
+                .map(|(file_id, wrap)| (file_id.as_bytes(), wrap.as_slice())),
         )
     })
 }
@@ -90,8 +92,8 @@ fn sealed_again(folder_key: &FileKey, id: &str, rows: &[Value]) -> Option<Vec<(S
 impl EngineBridge {
     /// Gives the own folder `id` its custody record. `invites`: the answer of `sent_folder_invites`. `Ok(true)`: the
     /// record is there, opens and is remembered. `Ok(false)`: not now, the caller asks again later. The one write is
-    /// all or nothing, and nothing is kept here before the record was read back, so a stop in between only means that the
-    /// next look begins again.
+    /// all or nothing, and nothing is kept here before the record was read back, so a stop in between only means that
+    /// the next look begins again.
     pub(super) async fn give_folder_its_record(
         &self,
         scope: &AccountScope<'_>,
