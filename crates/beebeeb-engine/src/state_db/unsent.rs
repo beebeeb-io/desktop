@@ -193,7 +193,7 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          {held_folder_case}
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
-                         WHEN q.last_error = '{WAITS_FOR_OTHER_UPLOAD}' THEN 'other_upload'
+                         WHEN q.last_error = '{WAITS_FOR_OTHER_UPLOAD}' AND q.claim_id IS NULL THEN 'other_upload'
                          ELSE 'waiting' END,
                     q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
                     COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
@@ -267,6 +267,19 @@ impl StateDb {
             "SELECT EXISTS(SELECT 1 FROM operation_queue
                            WHERE kind IN ('upload_file', 'upload_version') AND origin IS NOT 'backup')
                  OR EXISTS(SELECT 1 FROM upload_finalizations WHERE review IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    /// Whether an upload of the sync folder or the app is being sent now: one a step has claimed, whatever the try
+    /// before it was told. A backup's does not count.
+    pub fn an_upload_is_being_sent(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+                           WHERE claim_id IS NOT NULL AND kind IN ('upload_file', 'upload_version')
+                             AND paused_reason IS NULL AND attempts < max_attempts AND origin IS NOT 'backup')",
             [],
             |row| row.get(0),
         )

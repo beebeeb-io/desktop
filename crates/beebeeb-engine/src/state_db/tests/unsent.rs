@@ -839,3 +839,32 @@ fn a_new_file_in_the_trash_that_was_never_sent_keeps_its_staged_copy() {
     assert_eq!(db.staged_copy_of_new_file("file-new").unwrap(), Some(path), "it is still queued");
     assert!(staged.exists());
 }
+
+/// An upload behind another upload of its file says so while it waits, and is an ordinary change on its way while it is
+/// being sent. So is one the account refused before: it is being sent, whatever its last try was told.
+#[test]
+fn an_upload_being_sent_does_not_wait_for_another_one() {
+    let (_dir, db) = db();
+    queue(&db, "edit", ("upload_version", None), (None, 3, NOW + 60), None, 1);
+    let group = || db.unsent_changes(0, 10, NOW).unwrap().items.remove(0);
+    for (word, waits, sent) in [
+        (WAITS_FOR_OTHER_UPLOAD, "other_upload", "waiting"),
+        (WAITS_FOR_SPACE, "quota", "quota"),
+    ] {
+        sql(
+            &db,
+            "UPDATE operation_queue SET last_error = ?1, claim_id = NULL, next_retry_at = ?2",
+            params![word, NOW + 60],
+        );
+        let change = group();
+        assert_eq!((change.group.as_str(), change.retry_at), (waits, Some(NOW + 60)));
+        assert!(!db.an_upload_is_being_sent().unwrap());
+
+        sql(&db, "UPDATE operation_queue SET claim_id = 'claim', next_retry_at = ?1", params![NOW]);
+        let change = group();
+        assert_eq!((change.group.as_str(), change.retry_at), (sent, None));
+        assert!(db.an_upload_is_being_sent().unwrap());
+    }
+    sql(&db, "UPDATE operation_queue SET origin = 'backup'", []);
+    assert!(!db.an_upload_is_being_sent().unwrap(), "a backup's upload does not count");
+}
