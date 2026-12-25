@@ -71,6 +71,7 @@ app-local
 applied
 apply
 approved
+apps
 archived_legacy_state_dir
 are
 area
@@ -791,6 +792,7 @@ nsposixerrordomain
 nsurlerrordomain
 nsworkspace
 null
+number
 object
 of
 off
@@ -1184,6 +1186,7 @@ shard
 shards
 share
 shared
+shares
 shell
 shell_id
 show
