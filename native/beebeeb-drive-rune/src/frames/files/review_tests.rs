@@ -283,7 +283,7 @@ fn an_action_that_fails_after_it_was_accepted_says_so_too() {
 // ---- P2.4: the menu acts on the whole selection ----
 
 #[test]
-fn duplicate_keep_offline_copy_link_and_open_act_on_every_selected_item() {
+fn duplicate_keep_offline_and_open_act_on_every_selected_item() {
     let (mut rt, calls, _) = spied();
     click(&mut rt, "row-6-date");
     click_with(&mut rt, "row-8-date", CTRL);
@@ -307,10 +307,7 @@ fn duplicate_keep_offline_copy_link_and_open_act_on_every_selected_item() {
             .unwrap();
         click(rt, &key);
     };
-    pick(&mut rt, "Copy link");
-    assert_eq!(asked(&calls).last(), Some(&Call::CopyLink(both.clone())));
-
-    right_click(&mut rt, "row-6-date");
+    assert!(!menu_labels(&rt).iter().any(|l| l == "Copy link"), "a link is to one file");
     pick(&mut rt, "Make available offline");
     assert_eq!(asked(&calls).last(), Some(&Call::KeepOffline(both.clone(), true)));
     for row in [6, 8] {

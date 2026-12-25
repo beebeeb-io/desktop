@@ -95,8 +95,8 @@ fn a_folders_share_dialog_invites_and_offers_no_link() {
     let (mut rt, calls, _) = spied();
     let folder = folder_row(&rt);
     click(&mut rt, &format!("{folder}-date"));
-    assert!(find(&rt, "versions").is_none(), "no Version history button for a folder");
-    click(&mut rt, "share");
+    assert!(find(&rt, "versions-box").is_none(), "no Version history button for a folder");
+    click(&mut rt, "share-box");
     assert!(find(&rt, "btn-1").is_some(), "Invite someone");
     assert!(find(&rt, "btn-0").is_none(), "no Copy link");
     assert!(find(&rt, "item-0-0").is_none() && find(&rt, "dlg-text-0").is_none(), "no link choices");
@@ -110,8 +110,8 @@ fn several_items_offer_neither_share_nor_copy_link() {
     click(&mut rt, "row-6-date");
     click_with(&mut rt, "row-7-date", CTRL);
     assert!(find(&rt, "selbar").is_some());
-    assert!(find(&rt, "selbar-share").is_none(), "the selection bar");
-    assert!(find(&rt, "selbar-keep").is_some() && find(&rt, "selbar-move").is_some());
+    assert!(find(&rt, "selbar-share-box").is_none(), "the selection bar");
+    assert!(find(&rt, "selbar-keep-box").is_some() && find(&rt, "selbar-move-box").is_some());
     let labels = menu_on(&mut rt, "row-7");
     assert!(!has(&labels, "Share\u{2026}") && !has(&labels, "Copy link"), "{labels:?}");
     assert!(has(&labels, "Move\u{2026}"));

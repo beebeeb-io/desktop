@@ -101,9 +101,9 @@ fn switch_key(rt: &Runtime<State>, g: usize, i: usize) -> String {
     format!("{}-track", alert_key(rt, g, i))
 }
 
-/// The rows of the three groups as the pane keys them, each with its rect.
+/// The rows of the two groups as the pane keys them, each with its rect.
 fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
-    [(0, 3), (1, 4), (2, 2)]
+    [(0, 3), (1, 3)]
         .into_iter()
         .flat_map(|(group, rows)| (0..rows).map(move |i| (group, i)))
         .map(|(g, i)| alert_key(rt, g, i))
@@ -118,14 +118,14 @@ fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
 fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     let fake = fake("aim");
     let engine = signed_in(&fake);
-    // Tall: the page is longer than the default window now, and the press below is aimed at a row of its third group.
+    // Tall: the page is longer than the default window now, and the press below is aimed at a row of its second group.
     let mut rt = window_sized(&engine, (958.0, 1100.0));
     // Drawn with the read on its way (or answered and not yet taken in: the same to the pane).
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0750"));
     draw(&mut rt);
     let seen = words(&rt);
     assert!(
-        seen.contains("Shared with you"),
+        seen.contains("Share links"),
         "the account's rows are there before the read: {seen}"
     );
     assert!(seen.contains("Loading"), "and say they are loading: {seen}");

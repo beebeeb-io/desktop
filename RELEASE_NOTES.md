@@ -1,25 +1,26 @@
-# Beebeeb Desktop 0.9.5 - shared folders that work both ways
+# Beebeeb Desktop 0.9.5 - whole folders come back, small files go side by side
 
-0.9.5 is the fifth alpha of the native Beebeeb Drive app, and a big one. You can now add files and folders to a folder somebody else shared with you, and Beebeeb asks before it shares what you add to a folder of your own that others can open. Undo in File Explorer brings back the whole folder, Put Back works in Finder, and many small files no longer wait for each other. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.5 is the fifth alpha of the native Beebeeb Drive app, and a big one. Undo in File Explorer brings back the whole folder, a file dragged out of Finder's Trash comes back, and many small files no longer wait for each other. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
+- **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now. Moving items between your own folders and somebody else's folder is not possible yet either.
 - **New folders you move into or out of a shared folder:** when such a folder was not sent yet, it stays on your computer, with the reason beside it.
 - **Undo in a folder somebody else shared (Windows):** once the delete was sent, Undo in File Explorer does not bring back files that were online only.
 - **Files that are only online in OneDrive (Windows):** a folder that OneDrive has moved can be backed up now, but files in it that are only online in OneDrive are not.
 - **With an upload limit set:** a small file still waits until the large one before it is done.
 - **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
+- **Deleting in Finder (Mac):** Finder says an item is deleted immediately. It goes to the Trash in Beebeeb, where you can restore it.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
 
 - **Add to a folder somebody else shared.** With "Can edit", new files and folders you put there are sent, and the others can open them. New files and folders that 0.9.4 kept on your computer for this reason are tried again by themselves.
-- **Beebeeb asks before it shares a new file.** When you add files to a folder you share, they are yours alone until you choose. Beebeeb shows which files and which people, and you press Share or Not now. You can still share them later from the People window of that folder.
 - **Undo brings back the whole folder (Windows).** When you delete a folder of your own in File Explorer and undo it within a day, the files that were online only come back too.
-- **Put Back works (Mac).** What you put back from Finder's Trash comes back in your account too. Put it in another folder and it moves there.
+- **Files come back out of Finder's Trash (Mac).** Drag a file out of Finder's Trash into a Beebeeb folder and it comes back in your account too, in that folder. For a folder, use Restore in Beebeeb's own Trash.
 - **Small files go side by side.** Many small files are sent a few at a time instead of one by one, and changes from your other devices come in while a long upload runs.
 - **Backups of folders that were moved (Windows).** When OneDrive or you moved Desktop, Documents or Pictures, Beebeeb asks which copy to back up. The Backups page says what waits and names what could not be backed up.
-- **A click on a notification opens what it is about (Mac).** That is Activity, the question about sharing, or Home.
+- **A click on a notification opens what it is about (Mac).** That is Activity or Home.
 - **An update tells you it is there.** You see it in the window, not only in Settings, and one press installs it.
 
 ### Bug Fixes / Hardening
@@ -115,9 +116,8 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 
 <!-- app-notes 0.9.5
 - New files and folders you add to a folder somebody else shared are sent.
-- Beebeeb asks before it shares a new file in a folder you share.
 - Windows: Undo of a deleted folder also brings back files that were online only.
-- Mac: Put Back in Finder's Trash works, also into another folder.
+- Mac: a file you drag out of Finder's Trash comes back in your account.
 - Many small files are sent side by side.
 - Changes from other devices come in during a long upload.
 - Windows: folders that OneDrive moved can be backed up.
@@ -129,16 +129,15 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 -->
 
 <!-- changelog
-title: Desktop 0.9.5: shared folders that work both ways
-date: 2026-12-24
+title: Desktop 0.9.5: whole folders come back, small files go side by side
+date: 2026-12-25
 tags: desktop
 release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.5
-summary: The fifth alpha of the native app: add files to folders others share with you, choose what you share yourself, and get whole folders back with Undo.
+summary: The fifth alpha of the native app: add files to folders others share with you, get whole folders back with Undo, and send many small files side by side.
 new:
 - New files and folders in a folder somebody else shared are sent
-- Beebeeb asks before it shares a new file in a folder you share
 - Undo in File Explorer also brings back files that were online only
-- Put Back in Finder's Trash works
+- A file dragged out of Finder's Trash comes back
 - Folders that OneDrive moved can be backed up
 improved:
 - Many small files are sent side by side

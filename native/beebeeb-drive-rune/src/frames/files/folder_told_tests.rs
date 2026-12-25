@@ -119,6 +119,8 @@ fn the_end_of_the_places_wait_is_one_change() {
     let (mut rt, _) = window();
     rt.update(|s, _| s.listing.folder.id = Some("backups".into()));
     frame(&mut rt);
+    // The first poll reads the listing again, whose path names no Backups folder here.
+    rt.state.listing.path.push(crate::source::Crumb { id: Some("backups".into()), name: "Backups".into() });
     assert!(rt.state.places_wait(), "the rows wait");
     let said = |rt: &mut Runtime<State>| {
         let mut said = false;

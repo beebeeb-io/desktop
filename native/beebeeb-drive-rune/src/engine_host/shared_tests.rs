@@ -124,6 +124,8 @@ fn fake(tag: &str) -> Fake {
         }
         std::thread::sleep(Duration::from_millis(delay.load(Ordering::SeqCst)));
         let code = match (read_code.load(Ordering::SeqCst), at) {
+            // The read of the folder links belongs to the lists too, though no list here names it.
+            (read, None) if read != 0 && req.method == "GET" => read,
             (0, _) | (_, None) => code.load(Ordering::SeqCst),
             (read, Some(_)) => read,
         };
@@ -334,10 +336,11 @@ fn lists_that_say_the_same_ask_no_redraw_and_different_ones_do() {
     opened(&mut source);
     let rev = source.rev();
 
+    // The lists alone: opening the section also reads which files only the person can open, and says so while it reads.
     source.read_at = None;
-    source.opened();
+    source.read();
     assert!(!settle_changed(&mut source), "the same lists and the same marks");
-    assert_eq!(asked(&fake.fake).len(), 8, "they were read");
+    assert_eq!(asked(&fake.fake).len(), 10, "they were read");
     assert_eq!(source.rev(), rev, "the arranged rows are still good");
 
     // What is held is not what Beebeeb answers.

@@ -539,14 +539,13 @@ fn the_details_panel_is_the_selected_results_and_its_controls_ask_for_it() {
     let mut rt = scene(dw_0802);
     click(&mut rt, "row-2-date");
     assert_eq!(text(&rt, "detail-name"), "Contractors");
+    assert!(!has(&rt, "versions-box"), "a folder has no versions");
     click(&mut rt, "share-box");
-    click(&mut rt, "versions-box");
     click(&mut rt, "offline-switch");
     assert_eq!(
         rt.state.frames.intents,
         vec![
             Intent::About("DW-0407", "board-search-3".into()),
-            Intent::About("DW-0413", "board-search-3".into()),
             Intent::Do("keep-offline", "board-search-3".into()),
         ]
     );
@@ -913,11 +912,12 @@ mod acting {
         drain(&mut rt);
         assert!(matches!(rt.state.actions.dialog, Some(Dialog::Versions(_))));
         assert_eq!(*spy.versions.lock().unwrap(), vec!["board-search-1".to_string()]);
-        // A folder has no version history: no dialog, a notice.
+        // A folder has no version history: no button. Asked for all the same: no dialog, a notice.
         rt.update(|s, _| s.actions.dialog = None);
         settle(&mut rt);
         click(&mut rt, "row-2-date");
-        click(&mut rt, "versions-box");
+        assert!(!has(&rt, "versions-box"));
+        rt.update(|s, _| s.frames.intents.push(Intent::About("DW-0413", "board-search-3".into())));
         drain(&mut rt);
         assert!(rt.state.actions.dialog.is_none());
         assert!(rt.state.frames.find.notice.is_some());

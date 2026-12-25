@@ -110,7 +110,7 @@ pub fn above_the_card(slot: &Slot, t: &Theme) -> Vec<El> {
         let key = format!("notice-sync-kept-{i}");
         let (dismissed, shown) = (folder.clone(), folder.clone());
         let buttons = row()
-            .gap(8.0)
+            .gap(crate::theme::scale::space::S8)
             .child(
                 btn(&format!("{key}-dismiss"), "Dismiss", false, t)
                     .on_press(move |s: &mut State| with(s, |here| here.dismiss(&dismissed))),

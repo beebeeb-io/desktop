@@ -867,13 +867,11 @@ fn by_me(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
             if let Some(words) = ui.only_yours_pill(&p.id) {
                 // The way to what only the person can open: People, as a click on the people.
                 trailing.push(
-                    pill(&format!("{k}-only"), &words, Tone::Neutral, false, t)
-                        .role("button")
-                        .label(format!("{words}. People with access to {}", p.name))
-                        .focusable(true)
-                        .tab_index(-1)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(open_people(m)),
+                    kit::clickable(
+                        pill(&format!("{k}-only"), &words, Tone::Neutral, false, t),
+                        format!("{words}. People with access to {}", p.name),
+                    )
+                    .on_press(open_people(m)),
                 );
             }
             list::item(
