@@ -1,7 +1,7 @@
 //! The account's Trash, for a host without a UI toolkit (the native Trash window): every item in it, with its name
-//! decrypted here, in the engine, with the session's vault key, from the server only (never this computer's local
-//! state, which may belong to an earlier account), bound to the session that asked. Moved from the Tauri shell's `desktop_trash_list`
-//! (`src-tauri/src/account_commands.rs`) so the native app needs no shell code for it; the Tauri command went with
+//! decrypted here, in the engine, with the session's vault key, from the server, bound to the session that asked. Only
+//! the place an item was in comes from this computer, and only when its data is this account's. Moved from
+//! the Tauri shell's `desktop_trash_list` (`src-tauri/src/account_commands.rs`) so the native app needs no shell code for it; the Tauri command went with
 //! that shell.
 //!
 //! [`Engine::restore_items_for`] puts items back and [`Engine::trash_items_for`] moves items to Trash, each bound to
@@ -12,6 +12,8 @@
 //!
 //! Must not: log a name, an id or anything the server sends; hand the vault key to anything but the name decryption
 //! (the API client of the call gets none: listing the Trash decrypts nothing on the wire).
+
+use std::collections::{HashMap, HashSet};
 
 use zeroize::Zeroizing;
 
@@ -113,10 +115,10 @@ impl std::fmt::Debug for TrashListing {
 mod local_mark_tests;
 
 impl<C: CredentialStores> Engine<C> {
-    /// Every item in the account's Trash (`GET /api/v1/files?trashed=true`, every page), from the server only, for
-    /// the session in memory, each name decrypted with that session's vault key. Nothing is read from this
-    /// computer's local state (it may still belong to an earlier account). A name that cannot be decrypted is never
-    /// guessed from a server field: it reads "Encrypted item <id>…" (a shared item's: `blocked_name`).
+    /// Every item in the account's Trash (`GET /api/v1/files?trashed=true`, every page), from the server, for the
+    /// session in memory, each name decrypted with that session's vault key. Only the place of an item (its folder,
+    /// and that folder's name) comes from this computer, and only when its data is this account's. A name
+    /// that cannot be decrypted is never guessed from a server field: it reads "Encrypted item <id>…" (a shared item's: `blocked_name`).
     ///
     /// No session in memory (signed out, or locked): [`AccountCallError::NotSignedIn`], and nothing is asked. A
     /// session that changed while the call ran (a lock, a sign-out, another sign-in): `NotSignedIn` too, and the
@@ -139,13 +141,38 @@ impl<C: CredentialStores> Engine<C> {
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
-        let items = trash_roots(raw.iter().filter_map(|meta| trash_item_from_meta(meta, &key)).collect());
+        let mut items: Vec<DesktopTrashItem> = raw
+            .iter()
+            .filter_map(|meta| trash_item_from_meta(meta, &key))
+            .collect();
+        self.fill_places_from_here(&mut items, session);
+        let items = trash_roots(items);
         // The hand-over: only while the session in memory is the one the token and the key were copied from, asked
         // with no session change half done. A listing made for a session that is ending is dropped here.
         if !self.session_is_still(session, &key) {
             return Err(AccountCallError::NotSignedIn);
         }
         Ok(TrashListing { session, items })
+    }
+
+    /// [`fill_places`] from this computer's rows, only while they are `session`'s own ([`Engine::local_state`] proves
+    /// it, before and after the read). Refused, another session's or changed meanwhile: `items` stay as they came.
+    fn fill_places_from_here(&self, items: &mut Vec<DesktopTrashItem>, session: SessionGeneration) {
+        let Ok(state) = self.local_state() else {
+            return;
+        };
+        if state.session() != session {
+            return;
+        }
+        let mut placed = items.clone();
+        let read = state.with(|db| {
+            fill_places(&mut placed, &|id| {
+                db.get_file(id).ok().flatten().map(|row| (row.parent_id, row.path))
+            });
+        });
+        if read.is_ok() {
+            *items = placed;
+        }
     }
 
     /// How many items are in the account's Trash (`GET /api/v1/files/count`, the server's own count), for the session
@@ -663,23 +690,92 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Where each item was, by what this computer knows. `row_of`: the folder's id and the path of an item's row here.
+/// The folder the server sent stays; without one it is the row's. An empty id is no folder. Each folder is read once.
+pub fn fill_places(items: &mut [DesktopTrashItem], row_of: &dyn Fn(&str) -> Option<(Option<String>, String)>) {
+    let mut folder_names: HashMap<String, Option<String>> = HashMap::new();
+    for item in items {
+        let row = row_of(&item.id);
+        let known_here = row.is_some();
+        let is_id = |id: &String| !id.is_empty();
+        item.parent_id = item
+            .parent_id
+            .take()
+            .filter(is_id)
+            .or_else(|| row.and_then(|(parent, _)| parent).filter(is_id));
+        item.was_in = match &item.parent_id {
+            Some(folder) => folder_names
+                .entry(folder.clone())
+                .or_insert_with(|| row_of(folder).and_then(|(_, path)| last_part(&path)))
+                .clone(),
+            None => known_here.then(|| "Files".to_string()),
+        };
+    }
+}
+
+/// The last part of a row's path (`/docs/a` and `docs/a` both name `a`); `None` when it has none.
+fn last_part(path: &str) -> Option<String> {
+    path.trim_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 /// What a person trashed, as Trash lists it: each row once, and never a row whose parent folder is itself in Trash
 /// (it went with that folder, comes back with its restore and goes with its delete for good). The server's flat
 /// Trash holds every cascade-trashed row: listed as it came, a folder that holds a folder of the same name showed
 /// twice (RD-d2). A row whose parent is not in the listing (a live folder, the root, or a server that sends no
-/// parent) is kept. Order is kept.
+/// parent) is kept. Order is kept. A folder's size is that of the files it took in, so the sizes of the rows together
+/// stay the size of the whole Trash.
 pub fn trash_roots(items: Vec<DesktopTrashItem>) -> Vec<DesktopTrashItem> {
-    let folders: std::collections::HashSet<String> = items
+    let folders: HashSet<String> = items
         .iter()
         .filter(|item| item.is_folder)
         .map(|item| item.id.clone())
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let taken_in = sizes_taken_in(&items, &folders);
+    let mut seen = HashSet::new();
     items
         .into_iter()
         .filter(|item| !item.parent_id.as_ref().is_some_and(|parent| folders.contains(parent)))
         .filter(|item| seen.insert(item.id.clone()))
+        .map(|mut item| {
+            if item.is_folder {
+                item.size_bytes = taken_in.get(&item.id).copied().unwrap_or(0);
+            }
+            item
+        })
         .collect()
+}
+
+/// Per outermost folder of the listing: the bytes of every file under it, each file once.
+fn sizes_taken_in(items: &[DesktopTrashItem], folders: &HashSet<String>) -> HashMap<String, i64> {
+    let parents: HashMap<&str, &str> = items
+        .iter()
+        .filter_map(|item| Some((item.id.as_str(), item.parent_id.as_deref()?)))
+        .filter(|(_, parent)| folders.contains(*parent))
+        .collect();
+    let mut sizes: HashMap<String, i64> = HashMap::new();
+    let mut seen = HashSet::new();
+    for file in items.iter().filter(|item| !item.is_folder) {
+        if !seen.insert(file.id.as_str()) {
+            continue;
+        }
+        let mut top = file.id.as_str();
+        // No more steps than there are links: folders that name each other end the walk too.
+        for _ in 0..parents.len() {
+            let Some(parent) = parents.get(top).copied() else {
+                break;
+            };
+            top = parent;
+        }
+        if top != file.id {
+            let size = sizes.entry(top.to_string()).or_default();
+            *size = size.saturating_add(file.size_bytes.max(0));
+        }
+    }
+    sizes
 }
 
 /// The server's row with its name decrypted (`owner_keys::display_name`), without the local state.
@@ -706,6 +802,7 @@ pub fn trash_item_from_meta(meta: &serde_json::Value, master_key: &[u8; 32]) -> 
             .unwrap_or(0),
         updated_at,
         parent_id: meta.get("parent_id").and_then(|v| v.as_str()).map(str::to_string),
+        was_in: None,
         id,
         name,
     })
@@ -810,7 +907,82 @@ mod tests {
             size_bytes: 0,
             updated_at: String::new(),
             parent_id: parent.map(str::to_string),
+            was_in: None,
         }
+    }
+
+    /// This computer's rows for a test: (id, folder, path).
+    fn rows_here(
+        rows: &'static [(&'static str, Option<&'static str>, &'static str)],
+    ) -> impl Fn(&str) -> Option<(Option<String>, String)> {
+        move |id| {
+            rows.iter()
+                .find(|(row, _, _)| *row == id)
+                .map(|(_, parent, path)| (parent.map(str::to_string), path.to_string()))
+        }
+    }
+
+    #[test]
+    fn a_folder_of_the_list_takes_its_files_in_by_what_this_computer_knows() {
+        let mut items = vec![
+            listed("f", "Invented invoices", true, None),
+            listed("one", "One.pdf", false, None),
+            listed("two", "Two.pdf", false, None),
+        ];
+        items[1].size_bytes = 1_200;
+        items[2].size_bytes = 800;
+        fill_places(
+            &mut items,
+            &rows_here(&[
+                ("f", None, "Invented invoices"),
+                ("one", Some("f"), "Invented invoices/One.pdf"),
+                ("two", Some("f"), "Invented invoices/Two.pdf"),
+            ]),
+        );
+        let rows = trash_roots(items);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "f");
+        assert_eq!(rows[0].was_in.as_deref(), Some("Files"));
+        assert_eq!(rows[0].size_bytes, 2_000, "the size of the whole Trash stays the same");
+    }
+
+    #[test]
+    fn where_it_was_is_the_folders_name_or_files() {
+        let mut items = vec![
+            listed("deep", "Deep.pdf", false, None),
+            listed("top", "Top.pdf", false, None),
+            listed("empty", "Empty.pdf", false, None),
+            listed("unknown", "Unknown.pdf", false, None),
+            listed("lost", "Lost.pdf", false, None),
+        ];
+        fill_places(
+            &mut items,
+            &rows_here(&[
+                ("deep", Some("contracts"), "Documents/Contracts/Deep.pdf"),
+                ("contracts", Some("documents"), "/Documents/Contracts"),
+                ("top", None, "Top.pdf"),
+                ("empty", Some(""), "Empty.pdf"),
+                ("lost", Some("a-folder-without-a-row"), "Lost.pdf"),
+            ]),
+        );
+        let was_in: Vec<Option<&str>> = items.iter().map(|item| item.was_in.as_deref()).collect();
+        assert_eq!(was_in, [Some("Contracts"), Some("Files"), Some("Files"), None, None]);
+        assert_eq!(items[2].parent_id, None, "an empty id is no folder");
+    }
+
+    #[test]
+    fn the_servers_folder_wins() {
+        let mut items = vec![listed("a", "Note.txt", false, Some("server"))];
+        fill_places(
+            &mut items,
+            &rows_here(&[
+                ("a", Some("here"), "Here/Note.txt"),
+                ("here", None, "Here"),
+                ("server", None, "Server"),
+            ]),
+        );
+        assert_eq!(items[0].parent_id.as_deref(), Some("server"));
+        assert_eq!(items[0].was_in.as_deref(), Some("Server"));
     }
 
     /// RD-d2: a folder trashed with a same-named folder inside it ("Film (2025)/Film (2025)/film.mkv") listed the

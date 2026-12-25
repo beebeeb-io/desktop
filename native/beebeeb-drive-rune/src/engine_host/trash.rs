@@ -1,14 +1,15 @@
 //! Trash on the real engine: [`EngineTrashSource`], the `TrashSource` of the running app.
 //!
-//! Where each field comes from: the SERVER only, for the session in memory ([`Engine::trash_listing`]); nothing is
-//! read from this computer's local state, which may still belong to an earlier account.
+//! Where each field comes from: the SERVER, for the session in memory ([`Engine::trash_listing`]). Only the place an
+//! item was in comes from this computer, read by the engine and only when the data here is this account's.
 //! - name: the server row's `name_encrypted`, decrypted in the engine with the session's vault key
 //!   (`owner_keys::display_name`); a name that does not decrypt reads "Encrypted item <id>…" or the blocked label.
 //! - kind: from the name's extension (`drive_v2::model::mime_for_name`) and the row's `is_folder` / `kind`.
 //! - deleted: the row's `updated_at` (the listing has no separate trashed-at time).
-//! - size: the row's `size_bytes` (a file's; a folder's cell is empty); totals add the files' sizes.
-//! - "Where it was": left empty. The parent's name would come from the local state (`trash_entries`), which may
-//!   belong to an earlier account, so that column is not bound.
+//! - size: the row's `size_bytes` (a file's; a folder's cell is empty); totals add the files' sizes, also
+//!   of those that went with a folder.
+//! - "Where it was": "From" and the name of the folder it was in, "From Files" for the top level
+//!   (`DesktopTrashItem::was_in`); empty when this computer does not know it.
 //! - the sidebar's count: the server's own number ([`Engine::trash_count_for`], `count.rs`), read apart from the list
 //!   (counting by listing would decrypt the whole Trash for a badge); none until Beebeeb has said it.
 //! - `restore`: [`Engine::restore_items_for`], one item, for the session of the press.
@@ -685,13 +686,14 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
 }
 
 /// The server's Trash rows as the view's rows, newest deleted first, with what each was sorted by. Nothing here
-/// reads the local state (see the module's doc).
+/// reads the local state: the engine filled in where each item was (see the module's doc).
 pub(crate) fn rows_of(items: Vec<DesktopTrashItem>, now: DateTime<Local>) -> Vec<Listed> {
     let mut rows: Vec<Listed> = items
         .into_iter()
         .map(|item| {
             let at = seconds_of(&item.updated_at);
-            let bytes = if item.is_folder { 0 } else { item.size_bytes.max(0) };
+            // A folder's: the files that went with it. Only the total says it, its own cell stays empty.
+            let bytes = item.size_bytes.max(0);
             let kind = kind_of(item.is_folder, mime_for_name(&item.name));
             let size = if item.is_folder {
                 String::new()
@@ -705,8 +707,7 @@ pub(crate) fn rows_of(items: Vec<DesktopTrashItem>, now: DateTime<Local>) -> Vec
                     kind,
                     date: at.map(|at| when(at, now)).unwrap_or_default(),
                     size,
-                    // Where it was: not bound (the parent's name is local state; see the module's doc).
-                    extra: Extra::Words(String::new()),
+                    extra: Extra::Words(item.was_in.map(|folder| format!("From {folder}")).unwrap_or_default()),
                     pc: None,
                     newer_not_opened: false,
                     bytes: (!item.is_folder).then_some(bytes as u64),
