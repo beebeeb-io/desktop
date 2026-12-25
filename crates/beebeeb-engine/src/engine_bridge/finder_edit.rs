@@ -747,6 +747,10 @@ impl EngineBridge {
         let asked_parent = target.parent_id.take();
         let (parent_id, turn) = self.place_of_save(&file_id, asked_parent.clone())?;
         target.parent_id = parent_id;
+        // What the save itself leaves as it is: the folder, the name.
+        let (keeps_folder, keeps_name) = self.db.get_file(&file_id)?.map_or((false, false), |row| {
+            (row.parent_id == asked_parent, display_name_for_path(&row.path) == target.filename)
+        });
         drop(turn);
         if skip_same_content
             && sealed.is_none()
@@ -772,6 +776,25 @@ impl EngineBridge {
         let (parent_id, _turn) = self.place_of_save(&file_id, asked_parent)?;
         target.parent_id = parent_id;
         let row = self.db.get_file(&file_id)?;
+        // Renamed or moved while the bytes were copied: a save that does neither itself follows the file.
+        if let Some(row) = row.as_ref() {
+            if keeps_folder {
+                target.parent_id.clone_from(&row.parent_id);
+            }
+            let name = display_name_for_path(&row.path);
+            if keeps_name && name != target.filename {
+                target.filename = name;
+                if item_contract.is_none() {
+                    let mime = target
+                        .content_type
+                        .as_deref()
+                        .or_else(|| beebeeb_core::media::guess_mime_type(&target.filename));
+                    let sealed_name =
+                        owned_metadata_for_name(&self.db, self.api.master_key(), &file_id, &target.filename, mime)?;
+                    prepared.payload["name_encrypted"] = sealed_name.into();
+                }
+            }
+        }
         let from_parent = row.as_ref().and_then(|row| row.parent_id.clone());
         let moved = if from_parent.as_deref() != target.parent_id.as_deref() {
             let to = self.for_members(target.parent_id.as_deref(), None);

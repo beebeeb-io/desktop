@@ -428,6 +428,30 @@ fn a_file_moved_while_it_is_copied_is_saved_where_it_is_now() {
     drop(server.finish());
 }
 
+/// The file itself is renamed and moved while the bytes of its save are copied: the save follows it, and the last folder
+/// the server hears is the new one.
+#[tokio::test]
+async fn a_save_follows_its_file_that_was_moved_while_it_was_copied() {
+    let (dir, sync_root, server, bridge) = rule3_setup([180u8; 32]);
+    let bridge = Arc::new(bridge); // Shared with the competing thread.
+    seed_row_in_folder(&bridge, &server, FILE);
+    let other = Arc::clone(&bridge);
+    bridge.seams.arm("modify:copied", move || {
+        run_competing(move || {
+            move_file(&other, FILE, "renamed.txt", Some(OTHER));
+        });
+    });
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", DOCS, b"edited", "1");
+    assert_eq!(place(&bridge, FILE), at("Other/renamed.txt", Some(OTHER)));
+    let save = ops(&bridge, FILE).pop().unwrap();
+    assert_eq!(save.kind, OperationKind::UploadVersion);
+    assert_eq!(save.parent_id.as_deref(), Some(OTHER));
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, FILE).is_empty(), "both were sent");
+    let patched = patched_parents(&server.finish(), FILE);
+    assert_eq!(patched.into_iter().flatten().next_back(), Some(serde_json::json!(OTHER)));
+}
+
 /// The server refuses the move of an edit for good: the file goes back to its folder, and the edit is still to be sent,
 /// there.
 #[tokio::test]
