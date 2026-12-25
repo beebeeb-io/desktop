@@ -1473,8 +1473,8 @@ impl EngineBridge {
         if self.db.get_file(file_id)?.is_some_and(|row| row.remote_updated_at > 0) {
             return Ok(true);
         }
-        // Nothing of a new item in somebody else's folder is sent, nor asked.
-        self.wait_for_new_in_share(op)?;
+        // A new item in somebody else's folder that has to wait is not sent.
+        self.wait_for_new_in_share(op).await?;
         // A new folder in somebody else's folder under a foreign-class id: its own create in the share may be there
         // already (its answer lost), and its move to an own folder is its own op. The server is asked at every try: a
         // key write that was held leaves the attempts at 0.
@@ -1490,7 +1490,7 @@ impl EngineBridge {
                 Ok(_) => Ok(true),
                 // Not there: it was moved out before it was sent, and goes as an own folder.
                 Err(error) if error_http_status(&error) == Some(404) => {
-                    self.new_folder_gets_its_id(op).map(|()| false)
+                    self.new_folder_gets_its_id(op).await.map(|()| false)
                 }
                 Err(error) => Err(error.into()),
             };

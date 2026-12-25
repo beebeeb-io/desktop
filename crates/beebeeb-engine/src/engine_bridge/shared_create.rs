@@ -260,8 +260,8 @@ impl EngineBridge {
     /// queued (`QueueStateMoved`; the create goes where the row is now), and gives a folder in somebody else's folder
     /// that has an own-class id its id there ([`Self::new_folder_gets_its_id`]). A create queued for a share whose
     /// folders are not here (any more) is not an own item and waits for its item's key as before. Read from the rows here
-    /// alone, no request.
-    pub(super) fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
+    /// alone; only a folder that gets another id is asked for.
+    pub(super) async fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
         let queued_place = self.db.place_of_new(op.parent_id.as_deref())?;
         let queued_for_a_share = match &queued_place {
             PlaceOfNew::Share(_) => true,
@@ -310,25 +310,35 @@ impl EngineBridge {
             && let Some(file_id) = op.file_id.as_deref()
             && !matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
         {
-            return self.new_folder_gets_its_id(op);
+            return self.new_folder_gets_its_id(op).await;
         }
         Ok(())
     }
 
     /// The new folder of the create `op` was moved into a folder somebody else shared, or out of one, before it was sent:
     /// it gets the kind of id an item has where its row is now, and its create is due again at once (`QueueStateMoved`).
-    /// What is in it follows: a file gets its own id when it is sent, a folder comes past here at its turn. No request.
-    /// It waits as before when its place is not known here, or when it has the right kind of id already.
-    pub(super) fn new_folder_gets_its_id(&self, op: &PendingOperation) -> Result<(), EngineError> {
+    /// What is in it follows: a file gets its own id when it is sent, a folder comes past here at its turn.
+    /// It waits as before when its place is not known here, when it has the right kind of id already, or when the
+    /// service has it under the id it has.
+    pub(super) async fn new_folder_gets_its_id(&self, op: &PendingOperation) -> Result<(), EngineError> {
         let old = op.file_id.as_deref().ok_or_else(item_key_not_here)?;
+        let is_foreign =
+            matches!(beebeeb_core::item_id::item_class(old), Ok(beebeeb_core::item_id::ItemClass::Foreign));
+        // An own folder's create can have arrived right before the app stopped: another id would make a second folder.
+        // (The caller asked for one with a foreign-class id.) Before the row is read, so nothing changes in between.
+        if !is_foreign && is_canonical_item_id(old) {
+            match self.api.get_file(old).await {
+                Ok(_) => return Err(item_key_not_here()),
+                Err(error) if error_http_status(&error) == Some(404) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let row = self.db.get_file(old)?.ok_or_else(item_key_not_here)?;
         let into_a_share = match self.db.place_of_new(row.parent_id.as_deref())? {
             PlaceOfNew::Share(_) => true,
             PlaceOfNew::OwnDrive => false,
             PlaceOfNew::Unknown => return Err(item_key_not_here()),
         };
-        let is_foreign =
-            matches!(beebeeb_core::item_id::item_class(old), Ok(beebeeb_core::item_id::ItemClass::Foreign));
         if is_foreign == into_a_share {
             return Err(item_key_not_here());
         }

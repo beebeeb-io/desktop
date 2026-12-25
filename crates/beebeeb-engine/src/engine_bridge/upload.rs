@@ -41,7 +41,7 @@ impl EngineBridge {
                 .get_upload_resume(&op.op_id)?
                 .is_some_and(|session| session.completed_version.is_some());
             if !completed {
-                self.wait_for_new_in_share(op)?;
+                self.wait_for_new_in_share(op).await?;
             }
             match self.create_in_share_material(op, &metadata, local_file_id).await {
                 Ok(material) => material,

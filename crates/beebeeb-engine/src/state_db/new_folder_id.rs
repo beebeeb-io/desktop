@@ -59,19 +59,23 @@ impl StateDb {
         )?;
         tx.execute("UPDATE operation_queue SET file_id = ?2 WHERE file_id = ?1", params![old, new])?;
         tx.execute("UPDATE operation_queue SET parent_id = ?2 WHERE parent_id = ?1", params![old, new])?;
+        // Where a change took its item from (`vacated_parent_id`, `vacated_line`): a move out of this folder.
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = replace(metadata_json, ?1, ?2)
+              WHERE instr(metadata_json, ?1) > 0",
+            params![old, new],
+        )?;
         super::place_writes::move_place_write_conn(&tx, old, new)?;
         super::moved_places::move_place_id_conn(&tx, old, new)?;
         super::share_keys::move_share_key_notes_conn(&tx, old, new)?;
-        // Finder knows the folder by its old id, or by the one it had before that.
-        #[cfg(any(target_os = "macos", test))]
-        {
-            tx.execute("UPDATE id_aliases SET server_id = ?2 WHERE server_id = ?1", params![old, new])?;
-            tx.execute(
-                "INSERT INTO id_aliases (provisional_id, server_id, created_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(provisional_id) DO UPDATE SET server_id = excluded.server_id",
-                params![old, new, now],
-            )?;
-        }
+        // Finder, the scan of the sync folder and the moves a delete ended (`queue_ended_moves_again_conn`) can still
+        // know the folder by its old id, or by the one it had before that.
+        tx.execute("UPDATE id_aliases SET server_id = ?2 WHERE server_id = ?1", params![old, new])?;
+        tx.execute(
+            "INSERT INTO id_aliases (provisional_id, server_id, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(provisional_id) DO UPDATE SET server_id = excluded.server_id",
+            params![old, new, now],
+        )?;
         record_file_change_conn(&tx, old, FpChangeKind::Deleted, parent.clone())?;
         record_file_change_conn(&tx, new, FpChangeKind::Created, parent)?;
         tx.commit()?;
@@ -146,6 +150,14 @@ mod tests {
         folder_with_two(&db);
         queue(&db, "rename", OperationKind::RenameFile, OLD, None);
         queue(&db, "trash", OperationKind::TrashFile, OLD, None);
+        queue(&db, "left", OperationKind::MoveFile, "left-it", None);
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "UPDATE operation_queue SET metadata_json = json_object('vacated_parent_id', ?1) WHERE op_id = 'left'",
+                params![OLD],
+            )
+            .unwrap();
 
         assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", 50).unwrap());
 
@@ -165,6 +177,8 @@ mod tests {
         assert_eq!(metadata["name_encrypted"], "sealed");
         assert!(db.get_operation("rename").unwrap().is_none(), "the create sends the name");
         assert_eq!(db.get_operation("trash").unwrap().unwrap().file_id.as_deref(), Some(NEW));
+        let left = db.get_operation("left").unwrap().unwrap().metadata_json.unwrap();
+        assert!(left.contains(NEW) && !left.contains(OLD), "a move out of it started in the same folder");
         assert_eq!(db.resolve_alias(OLD).unwrap().as_deref(), Some(NEW));
         let conn = db.0.lock().unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
