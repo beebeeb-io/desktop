@@ -256,7 +256,8 @@ impl EngineBridge {
 
     /// macOS: what one step does for the kept files. Items that came into a kept folder or left one are settled and
     /// Finder is told; then the system is asked for each kept file whose bytes are not here, at most
-    /// [`FINDER_ASKS_PER_STEP`]: the ones the engine holds no copy of first, then the ones Finder let go of. `pressed`:
+    /// [`FINDER_ASKS_PER_STEP`]: the ones the engine holds no copy of first (a file the person marked before the files
+    /// of a kept folder), then the ones Finder let go of. `pressed`:
     /// a person just asked, so nothing is backed off and every copy is looked at again. `go_on()` is asked before each
     /// file. Returns how many downloads the system took. Blocks (the database, the system): a worker's.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
@@ -757,6 +758,46 @@ mod tests {
             let before = port.requested().len();
             assert_eq!(step(&KeptRefetch::default(), false), 1, "after a restart: only what is not here");
             assert_eq!(port.requested()[before..], ["b".to_string()]);
+        });
+    }
+
+    /// macOS: a file marked after a kept folder with more files than one step asks for is in the first step.
+    #[test]
+    fn on_a_mac_a_marked_file_does_not_wait_behind_a_big_folder() {
+        use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+        let (_dir, bridge) = bridge();
+        let put = |id: &str, path: &str, parent: Option<&str>, kind: ItemKind| {
+            let entry = FileEntry {
+                file_id: id.into(),
+                path: path.into(),
+                status: FileStatus::CloudOnly,
+                size_bytes: 10,
+                modified_at: 1,
+                content_hash: None,
+                remote_updated_at: 1,
+                parent_id: parent.map(str::to_string),
+                item_kind: kind.clone(),
+            };
+            bridge
+                .db
+                .upsert_file_with_contract(&entry, |contract| {
+                    contract.item_kind = kind;
+                    contract.parent_id = parent.map(str::to_string);
+                })
+                .unwrap();
+        };
+        put("d", "D", None, ItemKind::Folder);
+        for n in 0..FINDER_ASKS_PER_STEP + 6 {
+            put(&format!("in-{n:03}"), &format!("D/{n:03}.txt"), Some("d"), ItemKind::File);
+        }
+        bridge.db.set_recursive_pin("d", true, 1).unwrap();
+        kept(&bridge, "marked");
+        let port = Arc::new(FinderCopiesPort::default());
+        with_finder_copies(port.clone(), || {
+            let state = KeptRefetch::default();
+            let taken = bridge.ask_finder_for_kept(&state, false, &|| true).unwrap();
+            assert_eq!(taken, FINDER_ASKS_PER_STEP);
+            assert_eq!(port.requested()[..2], ["marked".to_string(), "in-000".to_string()]);
         });
     }
 
