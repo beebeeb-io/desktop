@@ -160,7 +160,8 @@ pub fn page_item(k: &mut Keys, icon: &'static Icon, title: &str, sub: &str, chev
 
 /// The strength meter (`.kit-strength`) under field `key`: four bars, `lit` of them coloured
 /// (one is red, two grey, three and four green), and the engine's words. Colour is never the
-/// only signal: the words are the meter's name.
+/// only signal: the words are the meter's name. Empty `words` (nothing typed yet): the bars alone, at the
+/// same height, so what stands below does not move at the first letter.
 pub fn meter(key: &str, lit: u8, words: &str, t: &Theme) -> El {
     let lit = usize::from(lit.min(4));
     let ink = match lit {
@@ -178,16 +179,24 @@ pub fn meter(key: &str, lit: u8, words: &str, t: &Theme) -> El {
                 .fill(if i < lit { ink } else { t.separator }),
         );
     }
-    row()
+    let name = if words.is_empty() {
+        "Password strength".to_string()
+    } else {
+        format!("Password strength: {words}")
+    };
+    let meter = row()
         .key(format!("{key}-meter"))
         .role("status")
-        .label(format!("Password strength: {words}"))
+        .label(name)
         .h(17.0)
         .mx(2.0)
         .gap(space::S10)
         .center_y()
-        .child(bars)
-        .child(kit::label(format!("{key}-strength"), words, type_::STATUS, t.text_tertiary).a11y_hidden())
+        .child(bars);
+    if words.is_empty() {
+        return meter;
+    }
+    meter.child(kit::label(format!("{key}-strength"), words, type_::STATUS, t.text_tertiary).a11y_hidden())
 }
 
 /// A small outline button that is as wide as its words (`.kit-btn-sm`): Copy, Save as file, Print.

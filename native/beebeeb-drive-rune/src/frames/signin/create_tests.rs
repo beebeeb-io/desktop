@@ -210,6 +210,18 @@ fn signing_out_after_a_sign_up_shows_the_form_again() {
     assert_eq!(at(&mut rt), Step::Phrase);
 }
 
+/// A window that sees its first gate has seen nobody sign out: the last page stays.
+#[test]
+fn the_first_gate_leaves_the_ready_screen_alone() {
+    use crate::shell::app::GateState;
+    let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
+    press(&mut rt, Key::Enter);
+    assert_eq!(at(&mut rt), Step::Ready);
+    ui(&mut rt).gate_seen = None;
+    assert!(!ui(&mut rt).follow_gate(GateState::SignedOut));
+    assert_eq!(at(&mut rt), Step::Ready);
+}
+
 #[test]
 fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
     let (mut rt, calls) = walked_to(Step::Device, SignUpScript::default());
@@ -431,7 +443,8 @@ fn the_password_needs_its_length_its_twin_and_the_breach_check() {
             ..SignUpScript::default()
         },
     );
-    assert!(!has(&rt, "field-0-meter"), "no verdict on an empty field");
+    assert!(has(&rt, "field-0-meter"), "the four empty bars are there from the start");
+    assert_eq!(said(&rt, "field-0-meter").as_deref(), Some("Password strength"));
     type_(&mut rt, &"x".repeat(sample::SHORT_PASSWORD_LEN));
     assert_eq!(
         said(&rt, "field-0-meter").as_deref(),
@@ -480,6 +493,17 @@ fn the_password_needs_its_length_its_twin_and_the_breach_check() {
             .unwrap_or_default()
             .starts_with("We could not check this password")
     );
+}
+
+/// The strength line and the note keep their room, so the field under them is where it was.
+#[test]
+fn the_second_field_stays_in_its_place_while_typing() {
+    let (mut rt, _) = walked_to(Step::Password, SignUpScript::default());
+    let top = info(&rt, CONFIRM_KEY).rect[1];
+    type_(&mut rt, "x");
+    assert_eq!(info(&rt, CONFIRM_KEY).rect[1], top, "after the first letter");
+    type_(&mut rt, &"x".repeat(board::PASSWORD_LEN));
+    assert_eq!(info(&rt, CONFIRM_KEY).rect[1], top, "once it is long enough");
 }
 
 /// The password is typed into the group's one secure field, and is gone from this window the

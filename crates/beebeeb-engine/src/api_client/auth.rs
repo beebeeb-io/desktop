@@ -115,6 +115,32 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Name the device this session is on: `GET /api/v1/account/devices` for its id (the one with `is_current`), then
+    /// `PATCH /api/v1/account/devices/{id}`. The server refuses (400) a name that is empty, longer than 64 characters
+    /// or has control characters. It answers 204, without a body.
+    pub async fn name_this_device(&self, name: &str) -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Device {
+            id: String,
+            #[serde(default)]
+            is_current: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Devices {
+            devices: Vec<Device>,
+        }
+        let list: Devices = self.get_typed("/api/v1/account/devices").await?;
+        let current = list
+            .devices
+            .into_iter()
+            .find(|device| device.is_current)
+            .ok_or_else(|| anyhow::anyhow!("the list of devices names none as this one"))?;
+        let url = self.url(&format!("/api/v1/account/devices/{}", encode(&current.id)));
+        let body = serde_json::json!({ "name": name });
+        self.send_with_retry(|| self.client.patch(&url).json(&body)).await?;
+        Ok(())
+    }
+
     /// `POST /api/v1/account/sessions/revoke-all-others` — revoke every
     /// session except the current one. Returns the count revoked.
     pub async fn revoke_other_sessions(&self) -> anyhow::Result<crate::account_dto::RevokeAllResult> {

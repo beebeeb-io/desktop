@@ -22,12 +22,14 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use beebeeb_core::onboarding::PasswordHint;
 use beebeeb_core::signup_flow::{SignupError, SignupFlow, SignupPolicy};
 use zeroize::Zeroizing;
 
 use super::{CredentialStores, Engine};
+use crate::api_client::ApiClient;
 use crate::auth_transport;
 use crate::keychain::SecretBytes;
 use crate::session::Session;
@@ -36,6 +38,21 @@ use crate::signin::store;
 
 /// The most of a breach answer that is read (a range answer is a few hundred lines of a few dozen bytes).
 const BREACH_BODY_CAP: usize = 4 * 1024 * 1024;
+
+/// The longest device name the server takes, in characters.
+const DEVICE_NAME_CAP: usize = 64;
+
+/// How long a sign-up that is done waits for the device's name to be set.
+const DEVICE_NAME_WAIT: Duration = Duration::from_secs(5);
+
+/// A typed device name as the server takes it: no control characters, no spaces around it, at most
+/// [`DEVICE_NAME_CAP`] characters. `None`: nothing is left, and the server keeps the name the system reports.
+fn device_name_to_send(typed: &str) -> Option<String> {
+    let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
+    let name: String = clean.trim().chars().take(DEVICE_NAME_CAP).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
 
 /// Why no code was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,18 +495,23 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Step 6: register the account (OPAQUE, in core), then sign it in on this computer: the session token, the
     /// account's key and the email go to the credential store, the session goes into memory, the terms the person
-    /// accepted are recorded. `device_name` names the computer on the screen only: no server route takes it.
+    /// accepted are recorded. `device_name` is the name the account's list of devices shows for this computer; empty,
+    /// or when it cannot be set in time, the server keeps the name the system reports. It is not tried again later.
     ///
     /// Before the server accepted the registration, every failure is `NothingStored` (or `CodeExpired`) and a retry
     /// is safe. After it, every failure is `NotFinishedHere`: the account exists, nothing is retried, and the
     /// session the server made is ended.
-    pub fn signup_create(&self, attempt: &SignupAttempt, _device_name: &str) -> Result<(), SignupCreateProblem> {
-        let result = self.runtime.block_on(self.signup_create_step(attempt));
+    pub fn signup_create(&self, attempt: &SignupAttempt, device_name: &str) -> Result<(), SignupCreateProblem> {
+        let result = self.runtime.block_on(self.signup_create_step(attempt, device_name));
         self.publish();
         result
     }
 
-    async fn signup_create_step(&self, attempt: &SignupAttempt) -> Result<(), SignupCreateProblem> {
+    async fn signup_create_step(
+        &self,
+        attempt: &SignupAttempt,
+        device_name: &str,
+    ) -> Result<(), SignupCreateProblem> {
         use SignupCreateProblem::{CodeExpired, Left, NotFinishedHere, NothingStored};
         let _step = self.transition.lock().await;
         let epoch = attempt.epoch();
@@ -548,6 +570,13 @@ impl<C: CredentialStores> Engine<C> {
                 .unwrap_or(true)
         {
             tracing::warn!("sign-up: the terms acceptance was not recorded");
+        }
+        if let Some(name) = device_name_to_send(device_name) {
+            let api = ApiClient::new(self.config.api_base.clone(), token.to_string(), [0; 32]);
+            let named = tokio::time::timeout(DEVICE_NAME_WAIT, api.name_this_device(&name)).await;
+            if !matches!(named, Ok(Ok(()))) {
+                tracing::warn!("sign-up: the device's name was not set");
+            }
         }
         // Done: nothing of the attempt is kept, and a late "leave" has nothing to wipe.
         if let Some(mut flow) = locked(&attempt.flow).take() {
