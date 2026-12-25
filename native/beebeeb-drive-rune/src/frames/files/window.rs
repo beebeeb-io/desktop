@@ -427,7 +427,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .collect();
                 select_bar::panel(&items, &t)
             } else {
-                details::details_pane(facts, s.pin_state(), &t)
+                let not_shared_yet = selected
+                    .as_ref()
+                    .is_some_and(|(item, _)| s.actions.source.not_shared_yet(&item.id));
+                details::details_pane(facts, s.pin_state(), not_shared_yet, s.offers_offline(), &t)
             };
             body = body.child(crate::ui::focus::pane(
                 col().h_full().child(details_pane),

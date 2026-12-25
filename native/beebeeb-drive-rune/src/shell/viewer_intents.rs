@@ -348,9 +348,18 @@ fn rename(s: &mut State, tx: &mut Tx, item: DriveItem) {
     s.begin_rename(tx);
 }
 
-fn why_not_edit(s: &State, item: &DriveItem) -> &'static str {
+/// Why the open file is not edited here. What the folder shown says counts only for a file it lists: an open file of
+/// another place (from Search) is not judged by it.
+pub(crate) fn why_not_edit(s: &State, item: &DriveItem) -> &'static str {
     if s.protects(std::slice::from_ref(item)) {
         return "This file is in a protected backup and can't be edited";
+    }
+    let listed = s.listing.items.iter().any(|row| row.id == item.id);
+    if listed && s.in_read_only_share() {
+        return "You can only look at this file. Its owner can let you edit it.";
+    }
+    if cfg!(target_os = "macos") && listed && s.in_a_share() {
+        return "Files others share can't be edited on a Mac yet. Open it on the web to edit it.";
     }
     match s.viewer.ui.as_ref().map(|ui| ui.origin()) {
         Some(Origin::Beebeeb | Origin::BeebeebNotThisPcs | Origin::BeebeebUnconfirmedHere) => {

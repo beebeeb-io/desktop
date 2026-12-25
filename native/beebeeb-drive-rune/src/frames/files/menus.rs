@@ -16,7 +16,9 @@ pub const SORT_MENU_W: f32 = 190.0;
 /// - a folder leaves out Copy link (a link is to one file; Share… invites people to it) and Version history…;
 /// - Make available offline reads Remove from this PC when the item already is;
 /// - Free up space follows it when something selected has a copy on this PC;
-/// - a folder shared to be looked at only leaves out what would change or share its items, as Shared's own menu does.
+/// - a folder shared to be looked at only leaves out what would change or share its items, as Shared's own menu does;
+/// - one item that is not shared with this account yet leaves out what needs its name or its content;
+/// - Make available offline is left out where nothing can be kept (`State::offers_offline`).
 ///
 /// A folder's Preview stays in the menu, dimmed: it cannot be picked ("Open goes into it and Preview is dimmed").
 pub fn file_menu(s: &State) -> Vec<Entry> {
@@ -37,15 +39,19 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
     };
     let read_only = s.in_read_only_share();
     let folder = items.iter().any(|i| i.is_folder);
-    let mut entries = vec![open, preview, Entry::Sep];
-    if !read_only && !several {
+    // One item without a name or content here: nothing that opens, copies, names or shares it.
+    let closed = !several && items.iter().any(|i| s.actions.source.not_shared_yet(&i.id));
+    let mut entries = if closed { Vec::new() } else { vec![open, preview, Entry::Sep] };
+    if !read_only && !several && !closed {
         entries.push(Entry::item("share", "Share\u{2026}"));
         if !folder {
             entries.push(Entry::item("copy-link", "Copy link"));
         }
         entries.push(Entry::Sep);
     }
-    entries.push(keep);
+    if s.offers_offline() && !closed {
+        entries.push(keep);
+    }
     // Free up space, as File Explorer offers it: where something selected has a copy on this PC
     // (downloaded, or kept). Not on the board yet (PR 305, Decision: owner request 2026-11-12).
     if s.selection_is_on_this_pc() {
@@ -67,12 +73,14 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
         super::open_with_menu::add_to(s, &mut entries);
         return entries;
     }
-    if !several {
+    if !several && !closed {
         entries.push(Entry::keyed("rename", "Rename", "F2"));
     }
     entries.push(Entry::item("move", "Move\u{2026}"));
-    entries.push(Entry::item("duplicate", "Duplicate"));
-    if !several && !folder {
+    if !closed {
+        entries.push(Entry::item("duplicate", "Duplicate"));
+    }
+    if !several && !folder && !closed {
         entries.push(Entry::item("versions", "Version history\u{2026}"));
     }
     entries.push(Entry::Sep);

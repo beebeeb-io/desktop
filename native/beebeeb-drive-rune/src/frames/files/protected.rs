@@ -222,6 +222,17 @@ impl State {
         self.list_error.is_none() && self.actions.source.read_only(self.listing.folder.id.as_deref())
     }
 
+    /// Is the folder shown one someone else shared, or in one?
+    pub fn in_a_share(&self) -> bool {
+        self.list_error.is_none() && self.actions.source.in_share(self.listing.folder.id.as_deref())
+    }
+
+    /// Can what is in the folder shown be kept on this PC? On a Mac a kept copy is Finder's, and what someone else
+    /// shares is not in Finder.
+    pub fn offers_offline(&self) -> bool {
+        !(cfg!(target_os = "macos") && self.in_a_share())
+    }
+
     /// May none of these be moved, renamed, duplicated or deleted: protected, or of a folder that is shared to be
     /// looked at only?
     pub fn keeps_unchanged(&self, items: &[DriveItem]) -> bool {
@@ -794,3 +805,6 @@ mod folder_told_tests;
 #[cfg(test)]
 #[path = "preview_panel_tests.rs"]
 mod preview_panel_tests;
+#[cfg(test)]
+#[path = "share_facts_tests.rs"]
+mod share_facts_tests;

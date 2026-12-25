@@ -1,5 +1,6 @@
 //! What the Files window says of the Backups tree on the real engine: [`Places`], the part of `EngineFilesSource`
-//! behind `folder_shown`, `protection`, `read_only` (a shared folder to look at only) and `backup_entry`.
+//! behind `folder_shown`, `protection`, `read_only` (a shared folder to look at only), `in_share`, `not_shared_yet` and
+//! `backup_entry`.
 //!
 //! - When the window shows a folder it tells the source (`folder_shown`, once per folder and per session); the
 //!   source reads, on a worker, the place of that folder and of its rows in the Backups tree
@@ -32,6 +33,11 @@ mod tests;
 struct Answer {
     pressed: Stamp,
     places: Result<BackupPlaces, LocalStateRefused>,
+}
+
+/// `folder` is the one that was read, or a row of it.
+fn holds(held: &BackupPlaces, folder: Option<&str>) -> bool {
+    folder == held.folder.as_deref() || held.rows.iter().any(|(id, _)| Some(id.as_str()) == folder)
 }
 
 /// See the module's doc.
@@ -174,10 +180,18 @@ impl<C: CredentialStores> Places<C> {
 
     /// `folder` (the one shown, or a row of it) is shared to be looked at only: nothing in it can be added or changed.
     pub fn read_only(&self, folder: Option<&str>) -> bool {
-        self.current().is_some_and(|held| {
-            held.shared_read_only
-                && (folder == held.folder.as_deref() || held.rows.iter().any(|(id, _)| Some(id.as_str()) == folder))
-        })
+        self.current()
+            .is_some_and(|held| held.shared_read_only && holds(held, folder))
+    }
+
+    /// `folder` (the one shown, or a row of it) is one somebody else shared, or is in one.
+    pub fn in_share(&self, folder: Option<&str>) -> bool {
+        self.current().is_some_and(|held| held.in_share && holds(held, folder))
+    }
+
+    /// The row with this id is somebody else's and not shared with this account yet: its name does not open here.
+    pub fn not_shared_yet(&self, id: &str) -> bool {
+        self.current().is_some_and(|held| held.not_shared_yet.contains(id))
     }
 
     /// This PC's own backup says so; another device's kind and status are not known here (they live in that

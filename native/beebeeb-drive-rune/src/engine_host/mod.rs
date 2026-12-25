@@ -1826,6 +1826,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.places.read_only(folder)
     }
 
+    fn in_share(&self, folder: Option<&str>) -> bool {
+        self.places.in_share(folder)
+    }
+
+    fn not_shared_yet(&self, id: &str) -> bool {
+        self.places.not_shared_yet(id)
+    }
+
     fn sort_of(&self, folder: Option<&str>) -> Option<crate::frames::files::Sort> {
         self.facts.sort_of(folder)
     }

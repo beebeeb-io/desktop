@@ -326,6 +326,15 @@ pub trait FilesSource: Send + 'static {
     fn read_only(&self, _folder: Option<&str>) -> bool {
         false
     }
+    /// Is the folder with this id one someone else shared, or in one? Default: no such folder.
+    fn in_share(&self, _folder: Option<&str>) -> bool {
+        false
+    }
+    /// Is the item with this id someone else's and not shared with this account yet? It has no name and no content
+    /// here. Default: no such item.
+    fn not_shared_yet(&self, _id: &str) -> bool {
+        false
+    }
     /// The sort this folder was left with (DW-0404: "Each folder remembers its own sort").
     fn sort_of(&self, folder: Option<&str>) -> Option<super::Sort>;
     fn set_sort(&mut self, folder: Option<&str>, sort: super::Sort);
