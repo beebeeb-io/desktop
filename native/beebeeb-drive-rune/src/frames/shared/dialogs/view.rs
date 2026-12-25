@@ -12,7 +12,7 @@ use crate::frames::shared::source::{Access, Member, PeopleShare, SafetyAsk, Safe
 use crate::theme::icons;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::space;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{Theme, red_text, type_};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 use crate::ui::settings_list::{self, Item, Role, Trailing};
 use crate::ui::settings_notice::{Tone, tile_sized};
@@ -254,7 +254,8 @@ fn people_row(
             .child(ui_kit::label(format!("item-{n}-{m}-sub"), &line, type_::CAPTION, t.text_tertiary).truncate());
     }
     if let Some(says) = failed {
-        cell = cell.child(ui_kit::label(format!("item-{n}-{m}-failed"), says, type_::CAPTION, t.red).wrap());
+        let red = red_text(t.dark);
+        cell = cell.child(ui_kit::label(format!("item-{n}-{m}-failed"), says, type_::CAPTION, red).wrap());
     }
     let row = row()
         .key(format!("item-{n}-{m}"))
