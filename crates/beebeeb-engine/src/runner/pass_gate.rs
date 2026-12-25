@@ -13,7 +13,8 @@
 //! one that ran because something happened (a listing that showed an attribute change late is read again before the
 //! journal record that named it is forgotten), and on the tick after a pass that left work to retry. A pass that
 //! keeps leaving work waits longer each time ([`retry_after`]): one row that can never be placed must not keep the
-//! whole drive being read.
+//! whole drive being read. When more is left than the last time, that wait starts over: a new row that failed once
+//! does not wait for the old one.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,9 +27,9 @@ pub const PASS_BACKSTOP: Duration = Duration::from_secs(60 * 60);
 /// the journal may have wrapped meanwhile.
 pub const SLEPT_GAP: Duration = Duration::from_secs(5 * 60);
 
-/// How long the passes wait after the `failed`th run in a row that left work to retry: the next tick for the first
-/// three (a folder or listing that lagged), then 1, 2, 4, ... minutes, at most [`PASS_BACKSTOP`]. A change still runs
-/// them at once.
+/// How long the passes wait after the `failed`th run in a row that left work to retry (a run that left more than the
+/// one before it counts as the first): the next tick for the first three (a folder or listing that lagged), then
+/// 1, 2, 4, ... minutes, at most [`PASS_BACKSTOP`]. A change still runs them at once.
 fn retry_after(failed: u32) -> Duration {
     match failed {
         0..=3 => Duration::ZERO,
@@ -45,12 +46,14 @@ pub struct TickWork {
     pub finished_ops: usize,
 }
 
-/// What one gated run of the passes reported back: whether something is left to retry next tick.
+/// What one gated run of the passes reported back: whether something is left to retry, and how much.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassOutcome {
     /// A row was left for the next pass (a folder that could not be made or listed, a create that failed, a
     /// name check that did not finish, a listing that lagged).
     pub retry: bool,
+    /// How many were left for the next pass.
+    pub left: usize,
 }
 
 /// Why the passes run this tick; `None` from [`PassGate::due`] when they do not.
@@ -83,8 +86,10 @@ pub struct PassGate {
     last_full: Option<Instant>,
     last_tick: Option<SystemTime>,
     owed: bool,
-    /// Runs in a row that left work to retry.
+    /// Runs in a row that left work to retry, counted from the last one that left more than the run before it.
     failed: u32,
+    /// How many the last run left.
+    last_left: usize,
     /// When that work is tried again.
     retry_at: Option<Instant>,
 }
@@ -96,6 +101,7 @@ impl Default for PassGate {
             last_tick: None,
             owed: true,
             failed: 0,
+            last_left: 0,
             retry_at: None,
         }
     }
@@ -129,15 +135,19 @@ impl PassGate {
     }
 
     /// The passes ran (for `why`) and reported `outcome`. A run that did not finish (it panicked) passes
-    /// `PassOutcome { retry: true }`.
+    /// `PassOutcome { retry: true, left: 1 }`.
     pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
         self.last_full = Some(now);
         self.owed = why.was_a_change();
-        self.failed = if outcome.retry {
-            self.failed.saturating_add(1)
-        } else {
+        self.failed = if !outcome.retry {
             0
+        } else if outcome.left > self.last_left {
+            // More than the last time: something new failed, and its wait starts at the beginning.
+            1
+        } else {
+            self.failed.saturating_add(1)
         };
+        self.last_left = outcome.left;
         self.retry_at = outcome.retry.then(|| now + retry_after(self.failed));
     }
 
