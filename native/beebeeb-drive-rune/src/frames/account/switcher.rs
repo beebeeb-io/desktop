@@ -48,6 +48,10 @@ pub trait Switcher: Send + Sync {
     fn add_another(&self) -> Result<(), String>;
     /// Sign out of `id`, which is not the current account: only it is forgotten.
     fn sign_out(&self, id: &str) -> Result<(), String>;
+    /// Unsaved changes of `id`, which is not the current account, are kept on this PC: its sign-out deletes them.
+    fn keeps_unsaved(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 static SWITCHER: OnceLock<Arc<dyn Switcher>> = OnceLock::new();
@@ -59,6 +63,12 @@ static MENU: OnceLock<Arc<Menu>> = OnceLock::new();
 const READ_WAIT: Duration = Duration::from_millis(250);
 /// What is said when a press arrives while another request still runs.
 const STILL_WORKING: &str = "Beebeeb is still working on the last request. Try again in a moment.";
+/// What the first Sign out of an account with kept unsaved changes says; the second one signs out.
+const KEPT_GO: &str = concat!(
+    "Unsaved changes of this account are kept on ",
+    beebeeb_engine::device_word!(),
+    ". Signing out deletes them. Press Sign out again to go on."
+);
 
 /// The list's state. One for the window ([`MENU`]); a test makes its own.
 #[derive(Default)]
@@ -68,6 +78,9 @@ struct Menu {
     acting: AtomicBool,
     /// The last refusal, in a person's words; cleared when the list closes.
     said: Mutex<Option<String>>,
+    /// The account whose Sign out was answered with [`KEPT_GO`]: its next one signs out. Any other press in the list
+    /// and the list's close forget it.
+    asked: Mutex<Option<String>>,
     /// The list as last read, so a frame never waits on the credential store.
     listed: Mutex<Vec<Listed>>,
 }
@@ -98,6 +111,16 @@ impl Menu {
         *self.said.lock().unwrap_or_else(PoisonError::into_inner) = words;
     }
 
+    /// The account that was asked about, which is forgotten with this.
+    fn take_asked(&self) -> Option<String> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
+        self.take_asked();
+    }
+
     fn listed(&self) -> Vec<Listed> {
         self.listed.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -125,6 +148,7 @@ impl Menu {
     fn toggle(self: &Arc<Self>, switcher: Option<Arc<dyn Switcher>>) {
         let open = !self.is_open();
         self.open.store(open, Ordering::SeqCst);
+        self.take_asked();
         self.say(None);
         if open && let Some(switcher) = switcher {
             self.refresh(switcher, READ_WAIT);
@@ -171,8 +195,24 @@ impl Menu {
 
     /// A press on an account: the list closes and the engine is asked to switch.
     fn switch_to(self: &Arc<Self>, switcher: Arc<dyn Switcher>, id: String) {
-        self.open.store(false, Ordering::SeqCst);
+        self.close();
         self.act("account-switch", switcher, move |switcher| switcher.switch_to(&id));
+    }
+
+    /// Sign out of an account that is not the current one. While this PC keeps unsaved changes of it, the first press
+    /// says so in the list ([`KEPT_GO`]) and the second one on the same account goes on.
+    fn sign_out(self: &Arc<Self>, switcher: Arc<dyn Switcher>, id: String) {
+        let menu = self.clone();
+        self.act("account-sign-out-other", switcher, move |switcher| {
+            let asked = menu.take_asked();
+            if asked.as_deref() != Some(id.as_str()) && switcher.keeps_unsaved(&id) {
+                *menu.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+                return Err(KEPT_GO.to_string());
+            }
+            // The list stays open: what an earlier press was told is over.
+            menu.say(None);
+            switcher.sign_out(&id)
+        });
     }
 }
 
@@ -219,7 +259,7 @@ fn toggle_open() {
 }
 
 fn close() {
-    menu().open.store(false, Ordering::SeqCst);
+    menu().close();
 }
 
 /// The pill's key and the last item's: `rune` sends Return on a button and the arrows outside a group to the app.
@@ -285,9 +325,7 @@ fn add_another() {
 
 fn sign_out(id: String) {
     let Some(switcher) = switcher() else { return };
-    menu().act("account-sign-out-other", switcher, move |switcher| {
-        switcher.sign_out(&id)
-    });
+    menu().sign_out(switcher, id);
 }
 
 fn initials(email: &str) -> String {
@@ -510,6 +548,69 @@ mod tests {
             menu.listed().iter().any(|account| !account.current),
             "the other account is listed"
         );
+    }
+
+    /// Unsaved changes of every account wait on this PC; the sign-outs asked of it are kept.
+    #[derive(Default)]
+    struct KeptStore {
+        signed_out: Mutex<Vec<String>>,
+    }
+
+    impl Switcher for KeptStore {
+        fn accounts(&self) -> Vec<Listed> {
+            Vec::new()
+        }
+        fn switch_to(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn add_another(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn sign_out(&self, id: &str) -> Result<(), String> {
+            self.signed_out.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+        fn keeps_unsaved(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    /// One press on Sign out of `id`, to its end.
+    fn press_sign_out(menu: &Arc<Menu>, store: &Arc<KeptStore>, id: &str) {
+        menu.sign_out(store.clone(), id.to_string());
+        assert!(until(|| !menu.acting()), "the request ended");
+    }
+
+    #[test]
+    fn a_waiting_account_with_kept_changes_is_signed_out_at_the_second_press() {
+        let (menu, store) = (Arc::new(Menu::default()), Arc::new(KeptStore::default()));
+        menu.toggle(Some(store.clone()));
+        press_sign_out(&menu, &store, "a");
+        assert!(store.signed_out.lock().unwrap().is_empty(), "the first press deletes nothing");
+        assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
+        assert!(menu.is_open(), "where the person reads it");
+
+        // Another account's Sign out is a first press of its own.
+        press_sign_out(&menu, &store, "b");
+        press_sign_out(&menu, &store, "a");
+        assert!(store.signed_out.lock().unwrap().is_empty());
+
+        press_sign_out(&menu, &store, "a");
+        assert_eq!(*store.signed_out.lock().unwrap(), vec!["a".to_string()], "once");
+        assert_eq!(menu.said(), None, "and the words are gone");
+    }
+
+    #[test]
+    fn closing_the_list_forgets_the_first_press() {
+        let (menu, store) = (Arc::new(Menu::default()), Arc::new(KeptStore::default()));
+        menu.toggle(Some(store.clone()));
+        press_sign_out(&menu, &store, "a");
+        menu.close();
+        menu.toggle(Some(store.clone()));
+        assert_eq!(menu.said(), None);
+        press_sign_out(&menu, &store, "a");
+        assert!(store.signed_out.lock().unwrap().is_empty(), "it is asked again");
+        assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
     }
 
     #[test]

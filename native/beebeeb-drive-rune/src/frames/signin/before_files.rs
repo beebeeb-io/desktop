@@ -83,6 +83,13 @@ pub const FRAMES: &[crate::frames::signin::Scene<State>] = &[
 /// What a gate button says when the engine cannot be asked (no sign-in source in this window).
 const NOT_AVAILABLE: &str = "Not available yet";
 
+/// What the first Sign out says while this computer keeps unsaved changes of closed files; the second one goes on.
+const KEPT_GO: &str = concat!(
+    "Unsaved changes kept on ",
+    beebeeb_engine::device_word!(),
+    " are deleted when you sign out. Press Sign out again to go on."
+);
+
 #[cfg(test)]
 #[path = "gates_tests.rs"]
 mod gates_tests;
@@ -111,8 +118,18 @@ fn recheck(s: &mut State) {
     ask_source(s, CHECK_PLAN, |source| source.recheck_gate());
 }
 
-/// "Sign out" on the no-plan screen: the existing sign-out of this app.
+/// "Sign out" on the no-plan screen: the existing sign-out of this app. With unsaved changes kept on this computer the
+/// first press says that they go ([`KEPT_GO`]); a press while that stands there goes on.
 fn sign_out(s: &mut State) {
+    let gate = s.shell.app.gate();
+    let told = s.frames.gate_notice.as_ref().is_some_and(|n| n.message == KEPT_GO && n.gate == gate);
+    if !told && !crate::frames::viewers::office_over::recovery_pending(s).is_empty() {
+        s.frames.gate_notice = Some(GateNotice {
+            message: KEPT_GO,
+            gate,
+        });
+        return;
+    }
     s.frames.gate_notice = None;
     // An open editor with unsaved changes asks first (Save, Discard and sign out, Cancel).
     if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::GateSignOut) {

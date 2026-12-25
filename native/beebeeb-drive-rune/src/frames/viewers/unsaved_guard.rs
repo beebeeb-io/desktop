@@ -87,8 +87,8 @@ pub(crate) struct Leave {
 /// How long an update waits for that upload; after it the update goes on, and its row says what is still uploading.
 const LANDS_WITHIN: Duration = Duration::from_secs(60);
 
-/// "Discard and continue" on an update: exactly what was unsaved at the answer may go when the app quits for the
-/// update. Kept with the open document (`Ui::consent`), so it ends when that closes; a save asked after it ends it too.
+/// "Discard and continue" on an update, or its Update after the editor stopped: exactly what was unsaved at the answer
+/// may go when the app quits for the update. Kept with the open document (`Ui::consent`), so it ends when that closes; a save asked after it ends it too.
 pub(crate) enum Consent {
     Text(Zeroizing<String>),
     Office {
@@ -106,7 +106,7 @@ impl Consent {
         if ui.dirty() {
             return ui.editor.as_ref().map(|e| Consent::Text(Zeroizing::new(e.edit.text.clone())));
         }
-        ui.office.edit.as_ref().filter(|e| !e.stopped && e.unsaved()).map(|e| Consent::Office {
+        ui.office.edit.as_ref().filter(|e| e.unsaved()).map(|e| Consent::Office {
             sent: office_host::edits_sent(),
             content: e.content,
             restored: e.restored.clone(),
@@ -330,6 +330,12 @@ fn no_save_question(title: &str, words: &str, go: bool, t: &Theme) -> El {
 fn on_go(s: &mut State, tx: &mut Tx) {
     let Some(leave) = s.viewer.leave.clone() else { return };
     if no_save_words(s, &leave).is_some_and(|(_, go)| go) {
+        // The updater's gate counts the stopped document too. What this PC kept of it stays: the question said so.
+        if leave.then == Then::Update
+            && let Some(ui) = s.viewer.ui.as_mut()
+        {
+            ui.consent = Consent::of(ui);
+        }
         proceed(s, tx, leave.then, true);
     }
 }
@@ -426,11 +432,13 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
 }
 
 /// The update is checked and waits for the app to quit. `false`: it quits now; what may go for the update is dropped
-/// for good. `true`: something else is unsaved, and that is asked, on a Mac until `by`.
+/// for good, but what this PC kept of an editor that stopped stays. `true`: something else is unsaved, and that is asked, on a Mac until `by`.
 pub(crate) fn holds_restart(s: &mut State, by: Option<Instant>) -> bool {
     // A question that is already up is newer than the consent.
     if s.viewer.leave.is_none() && consented(s) {
-        drop_for_good(s, "update prompt");
+        if !stopped(s) {
+            drop_for_good(s, "update prompt");
+        }
         return false;
     }
     let then = if by.is_some() { Then::FinishUpdate } else { Then::Quit };

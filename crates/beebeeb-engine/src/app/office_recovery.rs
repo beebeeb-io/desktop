@@ -354,6 +354,18 @@ fn wipe_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Something waits aside for `user_id`. Only the folder is looked at: no blob is opened, and none goes. A folder that
+/// is there and cannot be read counts as one that holds something.
+fn holds_aside(state_dir: &Path, user_id: &str) -> bool {
+    if user_id.trim().is_empty() {
+        return false;
+    }
+    match fs::read_dir(aside_dir(state_dir, user_id)) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl<C: CredentialStores> Engine<C> {
     fn recovery_store<T>(
         &self,
@@ -423,6 +435,12 @@ impl<C: CredentialStores> Engine<C> {
         // What an earlier switch put aside comes in first, or there is no place for these.
         let _ = self.office_snapshots_for(self.acct.session_generation());
         set_aside(&self.config.state_dir, &self.config.account_id, user_id)
+    }
+
+    /// Whether unsaved changes of `user_id`, an account that is not the current one, wait on this computer: its
+    /// sign-out deletes them ([`Self::sign_out_parked_account`]), so it is asked first. Opens and deletes nothing.
+    pub fn keeps_unsaved_aside(&self, user_id: &str) -> bool {
+        holds_aside(&self.config.state_dir, user_id)
     }
 
     /// WRITES (the disk): the blobs that wait for `user_id` go, at its sign-out. A failure is logged.
@@ -572,6 +590,31 @@ mod office_recovery_tests {
         set_aside(tmp.path(), "acct", "user-a").unwrap();
         s.take_in(&aside).unwrap();
         assert_eq!(s.list().len(), 2);
+    }
+
+    #[test]
+    fn changes_put_aside_are_seen_and_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        assert!(!holds_aside(tmp.path(), "user-a"), "no folder");
+        s.put(F1, 1, &package(MARKER)).unwrap();
+        assert!(!holds_aside(tmp.path(), "user-a"), "the current account's own are not aside");
+        set_aside(tmp.path(), "acct", "user-a").unwrap();
+        let read = || files(tmp.path()).into_iter().map(|p| (fs::read(&p).unwrap(), p)).collect::<Vec<_>>();
+        let before = read();
+        assert!(holds_aside(tmp.path(), "user-a"));
+        assert!(holds_aside(tmp.path(), " USER-A "), "the id as the folder's name takes it");
+        assert!(!holds_aside(tmp.path(), "user-b"), "another account's are not this one's");
+        assert!(!holds_aside(tmp.path(), "") && !holds_aside(tmp.path(), "  "), "no account");
+        assert!(read() == before, "every blob is as it was");
+        s.take_in(&aside_dir(tmp.path(), "user-a")).unwrap();
+        assert!(!holds_aside(tmp.path(), "user-a"), "they came back");
+        fs::create_dir_all(aside_dir(tmp.path(), "user-a")).unwrap();
+        assert!(!holds_aside(tmp.path(), "user-a"), "an empty folder");
+        // What cannot be read as a folder is asked about.
+        fs::write(aside_dir(tmp.path(), "user-c"), b"x").unwrap();
+        assert!(holds_aside(tmp.path(), "user-c"));
     }
 
     #[test]

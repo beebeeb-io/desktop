@@ -805,6 +805,10 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     fn sign_out(&self, id: &str) -> Result<(), String> {
         self.engine.sign_out_parked_account(id).map_err(|why| why.words().to_string())
     }
+
+    fn keeps_unsaved(&self, id: &str) -> bool {
+        self.engine.keeps_unsaved_aside(id)
+    }
 }
 
 impl<C: CredentialStores + 'static> LiveEngine<C> {

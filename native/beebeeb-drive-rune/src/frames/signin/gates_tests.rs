@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::super::source::{CodeKind, GateState as SourceGate, SharedSession, SignInEvent, SignInSource};
 use super::super::Ui;
 use crate::engine_host::signin::OPENED;
+use crate::frames::viewers::source::{Body, FixtureViewerSource, OpenError, OpenFile, ViewerSource};
 use crate::shell::actions::{FixtureCall, FixtureEngine};
 use crate::shell::app::{GateState, Screen};
 use crate::shell::host::{self, Shell};
@@ -129,6 +130,46 @@ fn sign_out_takes_the_existing_sign_out_path() {
     let (_, script, mut rt) = window(GateState::NoPlan);
     click(&mut rt, "gate-btn-2");
     assert_eq!(*script.calls.borrow(), vec!["sign_out"]);
+    assert!(rt.state.frames.gate_notice.is_none());
+}
+
+/// A viewer source with one file whose unsaved changes are kept on this computer.
+struct Kept(FixtureViewerSource);
+
+impl ViewerSource for Kept {
+    fn open(&mut self, id: &str) -> Result<OpenFile, OpenError> {
+        self.0.open(id)
+    }
+    fn poll(&mut self, id: &str) -> Option<Body> {
+        self.0.poll(id)
+    }
+    fn cancel(&mut self, id: &str) {
+        self.0.cancel(id)
+    }
+    fn retry(&mut self, id: &str) -> Result<OpenFile, OpenError> {
+        self.0.retry(id)
+    }
+    fn recovery_pending(&self) -> Vec<(String, String)> {
+        vec![("invented-1".to_string(), "14:32".to_string())]
+    }
+}
+
+#[test]
+fn the_no_plan_sign_out_names_kept_changes_first() {
+    let (_, script, mut rt) = window(GateState::NoPlan);
+    crate::frames::viewers::wire(&mut rt.state, Box::new(|| Box::new(Kept(FixtureViewerSource::new()))));
+    click(&mut rt, "gate-btn-2");
+    assert!(script.calls.borrow().is_empty(), "the first press signs nobody out");
+    assert_eq!(says(&rt, "gate-notice"), super::KEPT_GO);
+    // Another button's press in between: Sign out says it again.
+    click(&mut rt, "gate-btn-1");
+    assert!(rt.state.frames.gate_notice.is_none());
+    click(&mut rt, "gate-btn-2");
+    assert_eq!(*script.calls.borrow(), vec!["recheck_gate"]);
+    assert_eq!(says(&rt, "gate-notice"), super::KEPT_GO);
+
+    click(&mut rt, "gate-btn-2");
+    assert_eq!(*script.calls.borrow(), vec!["recheck_gate", "sign_out"]);
     assert!(rt.state.frames.gate_notice.is_none());
 }
 
