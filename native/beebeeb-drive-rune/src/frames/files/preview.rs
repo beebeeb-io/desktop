@@ -26,7 +26,10 @@ use rune::{col, el, row, Color, El, Key, KeyEvent, Span, TextStyle, Tx};
 /// read-only panel of an item that is not in Files' list (`frames::item`: a file in Trash, one shared with the
 /// person): none of them, only Close, and what it says after why there is no page is `tail`.
 pub(crate) enum Mode {
-    Files,
+    Files {
+        /// Can it be kept on this PC (`State::offers_offline`)? If not, that button is left out.
+        offline: bool,
+    },
     ReadOnly {
         /// After why there is no page (" Restore it to open it."), or nothing.
         tail: &'static str,
@@ -195,7 +198,7 @@ fn head(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
     }
     let close = crate::ui::toolbar::tool("pv-close", "Close preview", &icons_files::CLOSE, t);
     let close = match mode {
-        Mode::Files => banner::pressable(close, State::close_dialog),
+        Mode::Files { .. } => banner::pressable(close, State::close_dialog),
         Mode::ReadOnly { close: press, .. } => banner::pressable(close, *press),
     };
     let head = row()
@@ -275,7 +278,7 @@ fn page(p: &Page) -> El {
 /// What the panel says of a file it cannot show, and the two ways on (DW-0408b; none on a read-only panel).
 fn blank(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
     let size = match mode {
-        Mode::Files => item.size.map(format_size).unwrap_or_default(),
+        Mode::Files { .. } => item.size.map(format_size).unwrap_or_default(),
         Mode::ReadOnly { size, .. } => size.clone(),
     };
     let (title, tail) = match state {
@@ -312,6 +315,7 @@ fn blank(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
         _ => tail,
     };
     let read_only = matches!(mode, Mode::ReadOnly { .. });
+    let offline = matches!(mode, Mode::Files { offline: true });
     let words = if size.is_empty() && tail.is_empty() && read_only {
         item.name.clone()
     } else if size.is_empty() {
@@ -382,7 +386,7 @@ fn blank(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
                 button::outline_button("pv-open-with", "Open in another app\u{2026}", None, t),
                 |s: &mut State, tx: &mut Tx| s.open_with(tx),
             ))
-            .child(keep),
+            .children(offline.then_some(keep)),
     )
 }
 
@@ -421,7 +425,7 @@ pub(crate) fn card(item: &DriveItem, state: &Previewed, mode: &Mode, size: (f32,
                 .child(body),
         );
     match mode {
-        Mode::Files => card,
+        Mode::Files { .. } => card,
         Mode::ReadOnly { .. } => card.description("Read only"),
     }
 }
@@ -435,7 +439,10 @@ pub fn view(s: &State, panel: &Panel, t: &Theme) -> El {
     let top = top.min((area_h - h).max(0.0) / 2.0);
     let h = h.min((area_h - top - 8.0).max(120.0));
     let left = ((win_w - w) / 2.0 + OFF_CENTRE).max(8.0);
-    let card = card(&panel.item, &panel.state, &Mode::Files, (w, h), t).absolute(left, top);
+    let mode = Mode::Files {
+        offline: s.offers_offline(),
+    };
+    let card = card(&panel.item, &panel.state, &mode, (w, h), t).absolute(left, top);
     let scrim = el()
         .key("scrim")
         .pin(Some(0.0), Some(crate::TITLEBAR_H), Some(0.0), Some(0.0))
