@@ -256,6 +256,10 @@ pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
         .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;
+
 #[cfg(test)]
 mod about_tests {
     use super::*;
@@ -393,7 +397,3 @@ mod about_tests {
         );
     }
 }
-
-/// This page's own state (set-01's slot: a page task keeps what it holds open here).
-#[derive(Default)]
-pub struct Local;

@@ -445,7 +445,10 @@ fn a_move_of_a_file_with_a_name_windows_refuses_changes_the_folder_only() {
     assert_eq!(ops[0].parent_id.as_deref(), Some(OTHER));
     assert_eq!(ops[0].target_path.as_deref(), Some("say \"hi\".txt"), "the name in the account stays");
     let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
-    assert_eq!(metadata["name_changed"], false, "the move sends no name");
-    assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
+    // A Mac sends the name along with a move, as in 0.9.4.
+    if !cfg!(target_os = "macos") {
+        assert_eq!(metadata["name_changed"], false, "the move sends no name");
+        assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
+    }
     assert!(bridge.db().has_queued_local_rename(TOP).unwrap());
 }

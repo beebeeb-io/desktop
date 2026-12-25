@@ -59,7 +59,7 @@ pub fn latency_of(mut ms: Vec<u32>, of: u32) -> Option<SpeedFigure> {
 
 /// Megabits per second for `bytes` moved in `seconds`; `None` when no time passed.
 pub fn mbps_of(bytes: u64, seconds: f64) -> Option<f64> {
-    (seconds > 0.0).then(|| bytes as f64 * 8.0 / seconds / 1_000_000.0)
+    (seconds > 0.0).then_some(bytes as f64 * 8.0 / seconds / 1_000_000.0)
 }
 
 impl<C: CredentialStores> Engine<C> {

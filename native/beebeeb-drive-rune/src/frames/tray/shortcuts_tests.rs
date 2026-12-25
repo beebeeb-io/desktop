@@ -229,7 +229,8 @@ fn names_and_roles_are_a_dialog_with_one_list_per_menu() {
     }
     // Narrator reads each command with its key or its home.
     let rename = info(&rt, "sc-1-16");
-    assert_eq!((rename.role, rename.label.as_deref()), ("listitem", Some("Rename: F2")));
+    let says = if cfg!(target_os = "macos") { "Rename: fn F2" } else { "Rename: F2" };
+    assert_eq!((rename.role, rename.label.as_deref()), ("listitem", Some(says)));
     // The board's 22nd File command (b4ffef881) has no home: its name alone.
     let free_up = info(&rt, "sc-1-13");
     assert_eq!(
