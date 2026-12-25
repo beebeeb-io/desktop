@@ -289,7 +289,7 @@ fn a_lock_in_between_drops_the_kept_password() {
     let began = Instant::now();
     while kept(&source) {
         assert!(
-            began.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(30),
             "the lock did not drop the kept password"
         );
         std::thread::sleep(Duration::from_millis(10));

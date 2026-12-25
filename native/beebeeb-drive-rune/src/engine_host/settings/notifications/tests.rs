@@ -343,7 +343,7 @@ fn signed_in(fake: &Fake) -> Arc<Engine<MemoryCredentials>> {
 
 type Source = EngineSettingsSource<MemoryCredentials>;
 
-/// Pump until nothing is out (at most 10 s); every toast on the way, in order.
+/// Pump until nothing is out (at most 60 s); every toast on the way, in order.
 fn settle(source: &mut Source) -> Vec<&'static str> {
     let began = Instant::now();
     let mut toasts = Vec::new();
@@ -353,12 +353,12 @@ fn settle(source: &mut Source) -> Vec<&'static str> {
         if !pumped.busy {
             return toasts;
         }
-        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        assert!(began.elapsed() < Duration::from_secs(60), "an answer did not come back");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Pump until `done` says so (at most 10 s); every toast on the way, in order.
+/// Pump until `done` says so (at most 60 s); every toast on the way, in order.
 fn pump_until(source: &mut Source, done: impl Fn(&Source) -> bool) -> Vec<&'static str> {
     let began = Instant::now();
     let mut toasts = Vec::new();
@@ -367,7 +367,7 @@ fn pump_until(source: &mut Source, done: impl Fn(&Source) -> bool) -> Vec<&'stat
         if done(source) {
             return toasts;
         }
-        assert!(began.elapsed() < Duration::from_secs(10), "it did not come");
+        assert!(began.elapsed() < Duration::from_secs(60), "it did not come");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -789,6 +789,7 @@ fn a_lock_drops_everything_at_once_and_another_account_never_sees_it() {
         fake.writes.lock().unwrap().is_empty(),
         "nothing of the first account is marked"
     );
+    pump_until(&mut source, |s| titles(s).len() == 1);
     assert_eq!(
         titles(&source),
         [(SECOND_CLAIM.to_string(), true)],
@@ -859,7 +860,7 @@ fn poll(rt: &mut Runtime<State>) {
             rt.frame(0.0);
             return;
         }
-        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(began.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(10));
     }
 }

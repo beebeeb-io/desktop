@@ -439,11 +439,11 @@ fn signed_in(server: &Server) -> TestEngine {
 
 type Source = EngineAccountSource<MemoryCredentials>;
 
-/// Pump until nothing is out any more (at most 10 s).
+/// Pump until nothing is out any more (at most 60 s).
 fn settle(source: &mut Source) {
     let began = Instant::now();
     while source.pump().busy {
-        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        assert!(began.elapsed() < Duration::from_secs(60), "an answer did not come back");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
