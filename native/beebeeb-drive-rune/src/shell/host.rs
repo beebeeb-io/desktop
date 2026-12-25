@@ -793,6 +793,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
+    // The account switcher's list, when a request of it ended.
+    changed |= crate::frames::account::switcher::poll();
     // Trash: a gate or account change drops its names; the section opening reads the list; answers come in.
     changed |= crate::frames::trash::poll(s, tx);
     // Shared: the same rule (`frames::shared::poll`).

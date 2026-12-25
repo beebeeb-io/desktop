@@ -83,6 +83,8 @@ struct Menu {
     /// The account whose Sign out was answered with [`KEPT_GO`]: its next one signs out. Any other press in the list
     /// and the list's close forget it.
     asked: Mutex<Option<String>>,
+    /// A request ended since the window's last poll ([`poll`]): the list is drawn again.
+    moved: AtomicBool,
     /// The list as last read, so a frame never waits on the credential store.
     listed: Mutex<Vec<Listed>>,
 }
@@ -116,6 +118,10 @@ impl Menu {
     /// The account that was asked about, which is forgotten with this.
     fn take_asked(&self) -> Option<String> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn take_moved(&self) -> bool {
+        self.moved.swap(false, Ordering::SeqCst)
     }
 
     fn close(&self) {
@@ -187,7 +193,9 @@ impl Menu {
             let accounts = switcher.accounts();
             *menu.listed.lock().unwrap_or_else(PoisonError::into_inner) = accounts;
             // Over before the window looks: its rows take a press again.
+            let menu = acting.0.clone();
             drop(acting);
+            menu.moved.store(true, Ordering::SeqCst);
             switcher.wake_window();
         });
         if started.is_err() {
@@ -236,6 +244,12 @@ pub fn install(switcher: Arc<dyn Switcher>) {
 
 fn switcher() -> Option<Arc<dyn Switcher>> {
     SWITCHER.get().cloned()
+}
+
+/// For the window's poll: whether a request ended since the last one. The list is no part of `State`, and a wake alone
+/// draws nothing.
+pub fn poll() -> bool {
+    menu().take_moved()
 }
 
 /// Whether the list is open.
@@ -599,7 +613,8 @@ mod tests {
         assert!(store.signed_out.lock().unwrap().is_empty(), "the first press deletes nothing");
         assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
         assert!(menu.is_open(), "where the person reads it");
-        assert!(until(|| store.woken.load(Ordering::SeqCst)), "the window draws the words");
+        assert!(until(|| store.woken.load(Ordering::SeqCst)), "the window is woken");
+        assert!(menu.take_moved() && !menu.take_moved(), "and its poll draws the words, once");
 
         // Other words took their place: they are said again before anything goes.
         menu.say(Some(STILL_WORKING.to_string()));
