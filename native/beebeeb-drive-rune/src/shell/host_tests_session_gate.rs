@@ -108,11 +108,13 @@ fn app() -> App {
     app
 }
 
-/// Draws until two rounds after each other changed nothing (at most 60 s): what is read on a thread of its own, such
-/// as the list of accounts, is in the window before a test takes its starting point.
+/// Draws until two rounds after each other read nothing and changed no word (at most 60 s): what is read on a thread of
+/// its own, such as the list of accounts, is in the window before a test takes its starting point.
 fn settle_until_still(app: &mut App) {
     let began = std::time::Instant::now();
-    let (mut before, mut unchanged) = (record(app), 0);
+    // Not `record`: Search's source is asked for news at every frame of an open session.
+    let shown = |app: &App| (app.reads.load(Ordering::SeqCst), words(&app.rt));
+    let (mut before, mut unchanged) = (shown(app), 0);
     while unchanged < 2 {
         assert!(
             began.elapsed() < std::time::Duration::from_secs(60),
@@ -120,7 +122,7 @@ fn settle_until_still(app: &mut App) {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
         settle(&mut app.rt);
-        let now = record(app);
+        let now = shown(app);
         unchanged = if now == before { unchanged + 1 } else { 0 };
         before = now;
     }
