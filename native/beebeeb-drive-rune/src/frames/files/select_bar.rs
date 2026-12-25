@@ -84,13 +84,13 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
             .child(kit::label("selbar-count", words, type_::HEAD, t.text))
             .child(link)
             .child(el().key("selbar-space").grow(1.0))
-            .child(
+            .children(s.offers_offline().then(|| {
                 action_button("selbar-keep", keep_words, &icons::AVAILABLE_OFFLINE, t).on_press_tx(
                     |s: &mut State, tx: &mut Tx| {
                         s.toggle_keep_offline(tx);
                     },
-                ),
-            )
+                )
+            }))
             .children(changes.then(|| {
                 action_button("selbar-move", "Move\u{2026}", &MOVE_TO, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
                     s.begin_move(tx);
