@@ -662,7 +662,7 @@ mod tests {
             );
         }
         let mut index = super::IncrementalLocalIndex::new();
-        let mut state = super::SearchSyncState::new();
+        let mut state = super::SearchSyncState::new().small_changes_at_once();
         index.refresh(&db).unwrap();
         let first = rt.block_on(state.sync_if_due(&db, &index, &store)).unwrap().unwrap();
         assert!(first.put_count > 3);
@@ -786,7 +786,7 @@ mod tests {
         let (_dir, db, _files) = tenth_of_reference_db();
         let store = FixtureSearchStore::new([9u8; 32], "tok");
         let mut index = super::IncrementalLocalIndex::new();
-        let mut device = super::SearchSyncState::new();
+        let mut device = super::SearchSyncState::new().small_changes_at_once();
         index.refresh(&db).unwrap();
         let first = rt.block_on(device.sync_if_due(&db, &index, &store)).unwrap().unwrap();
         let gets_before = shard_page_requests(&store, "GET");

@@ -319,11 +319,12 @@ struct Device {
 }
 
 impl Device {
+    /// A device that pushes a small change on the next tick: most tests are not about the wait before it.
     fn new(clock: &Arc<ManualClock>, cap: usize) -> Self {
         let budget = RequestBudget::with_clock(cap, WINDOW, clock.clone());
         Self {
             clock: Arc::clone(clock),
-            state: SearchSyncState::resumable_with_budget(budget),
+            state: SearchSyncState::resumable_with_budget(budget).small_changes_at_once(),
         }
     }
 
@@ -842,6 +843,74 @@ fn a_bulk_change_waits_for_the_index_to_be_still_and_a_rename_does_not() {
     assert_eq!(passes.len(), 1, "{passes:?}");
     assert!(passes[0].is_ok());
     assert_eq!(on_server(&rt, &store).unwrap().file_count(), 650);
+}
+
+/// Files that change one by one are one push, two minutes after the last of them: a push reads all names.
+#[test]
+fn ten_small_changes_are_one_push() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    // Ten files that all fall in the same few buckets, before and after their rename: together still a small change.
+    let buckets = SearchIndex::new(DEFAULT_NUM_SHARDS);
+    let few = BULK_DIRTY_BUCKETS as u32 - 1;
+    let files: Vec<(String, String, String)> = (0..100_000u32)
+        .map(|i| {
+            (
+                format!("b0000006-0025-4000-8000-{i:012x}"),
+                format!("before{i:06}"),
+                format!("after{i:06}"),
+            )
+        })
+        .filter(|(id, before, after)| {
+            buckets.shard_for_file(id) < few
+                && buckets.shard_for_token(before) < few
+                && buckets.shard_for_token(after) < few
+        })
+        .take(10)
+        .collect();
+    assert_eq!(files.len(), 10);
+    let mut names: Vec<(String, String)> = files
+        .iter()
+        .map(|(id, before, _)| (id.clone(), before.clone()))
+        .collect();
+    let mut index = index_of(&db, &names);
+    let mut device = Device {
+        clock: Arc::clone(&clock),
+        state: SearchSyncState::resumable_with_budget(RequestBudget::with_clock(
+            MAX_REQUESTS_PER_WINDOW,
+            WINDOW,
+            clock.clone(),
+        )),
+    };
+    // What a start finds does not wait.
+    let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+    assert_eq!(passes.len(), 1, "{passes:?}");
+    let sent = store.requests().len();
+
+    for (i, (_, _, after)) in files.iter().enumerate() {
+        names[i].1 = after.clone();
+        apply(&mut index, &db, records(&names));
+        let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(10));
+        assert!(passes.is_empty(), "held back while files change (rename {i})");
+    }
+    let passes = device.run(&rt, &db, &index, &store, 11, Duration::from_secs(10));
+    assert!(passes.is_empty(), "not still for two minutes yet: {passes:?}");
+    assert_eq!(store.requests().len(), sent, "no request until then");
+
+    // Two minutes after the last one all ten go in one push, and nothing is left for the ticks that follow.
+    let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(10));
+    assert_eq!(passes.len(), 1);
+    assert!(passes[0].is_ok(), "{passes:?}");
+    let passes = device.run(&rt, &db, &index, &store, 30, Duration::from_secs(10));
+    assert!(passes.is_empty(), "{passes:?}");
+    let restored = on_server(&rt, &store).unwrap();
+    assert_eq!(restored.file_count(), 10);
+    for (id, before, after) in &files {
+        assert_eq!(restored.query(after), BTreeSet::from([id.clone()]));
+        assert!(restored.query(before).is_empty());
+    }
 }
 
 /// A change that never stops does not hold the push back for ever.
