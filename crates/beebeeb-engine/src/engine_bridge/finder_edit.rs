@@ -453,7 +453,7 @@ impl EngineBridge {
         // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         let vacated_parent = row.and_then(|row| row.parent_id);
-        // L15: said in the reply, and by the app once the server has the move (`owner_keys::note_owner_only_move`).
+        // L15: said in the reply; the window's question about the folder says it after that.
         let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
         let owner_only = if moved.is_some() {
             None
