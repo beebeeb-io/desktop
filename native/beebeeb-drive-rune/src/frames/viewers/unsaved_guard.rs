@@ -88,7 +88,8 @@ pub(crate) struct Leave {
 const LANDS_WITHIN: Duration = Duration::from_secs(60);
 
 /// "Discard and continue" on an update, or its Update after the editor stopped: exactly what was unsaved at the answer
-/// may go when the app quits for the update. Kept with the open document (`Ui::consent`), so it ends when that closes; a save asked after it ends it too.
+/// may go when the app quits for the update. Kept with the open document (`Ui::consent`), so it ends when that closes; a
+/// save asked after it ends it too.
 pub(crate) enum Consent {
     Text(Zeroizing<String>),
     Office {
@@ -432,7 +433,8 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
 }
 
 /// The update is checked and waits for the app to quit. `false`: it quits now; what may go for the update is dropped
-/// for good, but what this PC kept of an editor that stopped stays. `true`: something else is unsaved, and that is asked, on a Mac until `by`.
+/// for good, but what this PC kept of an editor that stopped stays. `true`: something else is unsaved, and that is
+/// asked, on a Mac until `by`.
 pub(crate) fn holds_restart(s: &mut State, by: Option<Instant>) -> bool {
     // A question that is already up is newer than the consent.
     if s.viewer.leave.is_none() && consented(s) {
