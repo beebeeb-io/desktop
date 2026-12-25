@@ -79,6 +79,32 @@ pub fn sweep_marked_now(sync_root: &Path) -> Vec<KeptPlace> {
     refetch
 }
 
+/// The person asked for `file_id` again ([`super::fill_guard::ask_for_it_again`]): its placeholder is emptied now and the
+/// whole file fetched. When it cannot be now (a program has it open, or the start-up guard is not done), the pass of the
+/// next ticks empties it, and the next open fetches it.
+pub fn empty_and_fetch(sync_root: &Path, file_id: &str) {
+    let (Some(bridge), Some(runtime)) = (super::bridge(), super::runtime()) else {
+        return;
+    };
+    if bridge.is_revoked() || bridge.is_stopping() || !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        return;
+    }
+    let marked = bridge.db().list_marked_stale_ranges(usize::MAX).unwrap_or_default();
+    let Some(stale) = marked.into_iter().find(|stale| stale.file_id == file_id) else {
+        return;
+    };
+    let Some(place) = entry_place(bridge.db(), sync_root, &stale.file_id, &stale.path) else {
+        return;
+    };
+    if matches!(wipe(bridge.db(), &stale, &place), Wiped::Emptied { .. }) {
+        runtime.spawn_blocking(move || {
+            if let Err(e) = super::placeholders::hydrate_placeholder(&place) {
+                tracing::warn!(error = %e, "discard and download again: the new download failed");
+            }
+        });
+    }
+}
+
 /// Empty `stale`'s placeholder at `path` (see the module doc).
 pub fn wipe(db: &StateDb, stale: &StaleRanges, path: &Path) -> Wiped {
     let Some(seq_before) = crate::engine_bridge::content_seq_for_wipe(db, &stale.file_id) else {

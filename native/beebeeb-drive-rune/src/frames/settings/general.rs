@@ -510,6 +510,10 @@ fn what_is_in_the_bundle(words: &str, ui: &SettingsUi, t: &Theme) -> Vec<El> {
     body
 }
 
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;
+
 #[cfg(test)]
 mod tests {
     use super::super::source::{Os, ThemeChoice};
@@ -566,7 +570,3 @@ mod tests {
         assert!(found.is_empty(), "Windows words on a Mac:\n{}", found.join("\n"));
     }
 }
-
-/// This page's own state (set-01's slot: a page task keeps what it holds open here).
-#[derive(Default)]
-pub struct Local;

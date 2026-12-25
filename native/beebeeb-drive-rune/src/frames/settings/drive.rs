@@ -294,6 +294,9 @@ pub trait DriveSettings {
     /// The engine's host says where the speed test stands now: each step as it starts, the
     /// result, or the failure (DW-0786 build note). The shell passes it on.
     fn speed_test_reported(&mut self, _now: SpeedTest) {}
+    /// Whether the window is on screen, said before every [`Self::pump`]: what reads the whole file list waits while the
+    /// window is closed to the tray.
+    fn window_shown(&mut self, _shown: bool) {}
     /// Called at the start of a frame with the window's clock, for what arrives between
     /// presses (the speed test's steps). Answers (something changed, more is coming: draw
     /// again soon).
@@ -475,7 +478,7 @@ impl BoardDrive {
             insights: Insights::Ready(Box::new(InsightsData {
                 used: "240 GB".into(),
                 total: "1 TB".into(),
-                plan: "Drive plan · 1 TB".into(),
+                plan: "Beebeeb plan · 1 TB".into(),
                 share: 0.24,
                 used_says: "24% used".into(),
                 free_says: "784 GB free".into(),

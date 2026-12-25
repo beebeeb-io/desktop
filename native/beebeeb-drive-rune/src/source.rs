@@ -11,7 +11,7 @@
 use rune::Color;
 
 /// A file or folder in a listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriveItem {
     pub id: String,
     pub parent_id: Option<String>,
@@ -27,13 +27,19 @@ pub struct DriveItem {
     /// Letter-circle badges in the Shared column.
     pub shared_badges: Vec<SharedBadge>,
     /// "on_this_pc", "online_only", "available_offline", "keeping" (kept, its bytes not here yet); "name_shared" and "name_shared_but_case" when its place on
-    /// this PC is another item's (`source_engine::NAME_SHARED*`).
+    /// this PC is another item's (`source_engine::NAME_SHARED*`); "newer_not_opened" and "newer_not_opened_kept" for a copy that is older than a version this
+    /// account can't open: read where such a file is through [`DriveItem::place`].
     pub pc_status: Option<String>,
     /// Protected folder (e.g. Backups): shows lock icon, can't be trashed.
     pub is_protected: bool,
 }
 
 impl DriveItem {
+    /// Where its bytes are, by its mark ([`place_of_mark`]).
+    pub fn place(&self) -> Option<&str> {
+        place_of_mark(self.pc_status.as_deref())
+    }
+
     /// Is it kept on this PC (Available offline is on), with its bytes here or still to come?
     pub fn is_kept(&self) -> bool {
         is_kept_mark(self.pc_status.as_deref())
@@ -47,24 +53,34 @@ impl DriveItem {
 
 /// The marks (`pc_status`) of an item that is kept.
 pub fn is_kept_mark(mark: Option<&str>) -> bool {
-    matches!(mark, Some("available_offline" | "keeping"))
+    matches!(place_of_mark(mark), Some("available_offline" | "keeping"))
 }
 
-#[derive(Debug, Clone)]
+/// The mark (`pc_status`) as where the bytes are: a copy that is older than a version this account can't open is on this
+/// PC as any other.
+pub fn place_of_mark(mark: Option<&str>) -> Option<&str> {
+    match mark {
+        Some(crate::source_engine::NEWER_NOT_OPENED) => Some("on_this_pc"),
+        Some(crate::source_engine::NEWER_NOT_OPENED_KEPT) => Some("available_offline"),
+        mark => mark,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SharedBadge {
     pub initials: String,
     pub color: Color,
 }
 
 /// A breadcrumb segment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Crumb {
     pub id: Option<String>,
     pub name: String,
 }
 
 /// A folder listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub folder: Crumb,
     pub path: Vec<Crumb>,
@@ -97,8 +113,11 @@ impl SourceError {
             SourceError::NotFound => "This folder is not here any more.",
             SourceError::Unreadable => "Your files cannot be read right now.",
             SourceError::NotThisAccounts => {
-                "The files on this PC couldn\u{2019}t be confirmed as belonging to the account you\u{2019}re signed in to, so \
-                 they are not shown."
+                concat!(
+                    "The files on ",
+                    beebeeb_engine::device_word!(),
+                    " couldn\u{2019}t be confirmed as belonging to the account you\u{2019}re signed in to, so they are not shown."
+                )
             }
         }
     }
@@ -109,6 +128,10 @@ pub trait DriveSource: Send + 'static {
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError>;
     /// `None`: this source cannot know the account's used and total bytes (they are the server's).
     fn storage(&self) -> Option<StorageSummary>;
+    /// Whether a row says who its item is shared with. `false`: the list has no Shared column.
+    fn knows_shares(&self) -> bool {
+        true
+    }
 }
 
 /// "1 item", "48 items": a folder's count, in one place.

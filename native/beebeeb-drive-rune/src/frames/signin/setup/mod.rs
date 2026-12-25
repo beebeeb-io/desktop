@@ -173,6 +173,8 @@ pub enum Answered {
     Waiting,
     /// The change did not happen, and what the switch is now is known (`results` holds it).
     NotChanged,
+    /// Step 3: folders were switched on (`results.backup` holds the ones that started); the row says how many.
+    On,
     /// The change did not happen, and what the switch is now is not known.
     Unknown,
 }
@@ -243,6 +245,10 @@ pub struct Ui {
     answered: Vec<(Switch, Answered)>,
     /// The switches that were asked of the source at all.
     asked: Vec<Switch>,
+    /// Step 3: folders that were switched on but moved, so which folder to back up is still to be chosen.
+    backup_waiting: Vec<String>,
+    /// Step 3: folders that could not be switched on, named in the note under the backup row.
+    backup_failed: Vec<String>,
     /// A size or format was chosen on step 4: the stored one no longer moves it.
     previews_chosen: bool,
     /// The account password step 1 hands to "Add a passkey" (owner ruling: a passkey change proves the password).
@@ -287,6 +293,8 @@ impl Ui {
             unsaved: source.folder_unsaved(),
             answered: Vec::new(),
             asked: Vec::new(),
+            backup_waiting: Vec::new(),
+            backup_failed: Vec::new(),
             compare: None,
             explorer: source.explorer(),
             // Step 2 draws the switch where app lock is while the person never chose (on; off on a Mac without Touch
@@ -429,6 +437,12 @@ impl Ui {
     /// The source answered a change: the value it names is the one drawn, never the one that was asked for.
     fn take_in(&mut self, outcome: Outcome) {
         self.answered.retain(|(s, _)| *s != outcome.switch);
+        if outcome.switch == Switch::Backup {
+            // The folders that really started are the ones "You're set up" names; never those that were only asked for.
+            self.results.backup = outcome.started.clone();
+            self.backup_waiting = outcome.waiting.clone();
+            self.backup_failed = outcome.failed.clone();
+        }
         if let Some(now) = outcome.now {
             match outcome.switch {
                 Switch::Notifications => self.results.notifications = now,
@@ -438,6 +452,11 @@ impl Ui {
             }
         }
         match (outcome.done, outcome.now) {
+            // Step 3 began but not every folder started: the row says how many are on now, never "Not changed".
+            // When every folder started, the row names them as before.
+            _ if outcome.switch == Switch::Backup && !outcome.done && !(outcome.started.is_empty() && outcome.waiting.is_empty()) => {
+                self.answered.push((outcome.switch, Answered::On));
+            }
             // Made (when what is set could not be read back, the value that was asked for stands).
             (true, _) => {}
             (false, None) => self.answered.push((outcome.switch, Answered::Unknown)),
@@ -451,6 +470,9 @@ impl Ui {
             .into_iter()
             .find(|step| *step > self.step)
             .unwrap_or(Step::Done);
+        if self.step == Step::Backup {
+            self.source.backups_shown();
+        }
         self.focus = Some(TITLE_KEY);
     }
 
@@ -555,8 +577,16 @@ impl Ui {
             }
             Step::Backup => {
                 let on: Vec<String> = self.folders.iter().filter(|f| f.on).map(|f| f.name.clone()).collect();
-                if on.is_empty() {
+                // A moved folder is never switched on before the person said which one to back up.
+                if on.is_empty()
+                    || self.loading(Step::Backup)
+                    || self.folders.iter().any(Folder::waits_for_an_answer)
+                {
                     return;
+                }
+                let answers = self.folders.iter().filter(|folder| folder.on);
+                for (name, now) in answers.filter_map(|f| Some((&f.name, f.moved.as_ref()?.choice?))) {
+                    self.source.answer_moved(name, now);
                 }
                 self.source.start_backup(&on);
                 self.results.backup = on;
@@ -691,6 +721,13 @@ impl Ui {
     pub fn toggle_folder(&mut self, index: usize) {
         if let Some(folder) = self.folders.get_mut(index) {
             folder.on = !folder.on;
+        }
+    }
+
+    /// Which of its two places a moved folder is backed up from.
+    pub fn answer_moved(&mut self, index: usize, where_it_is_now: bool) {
+        if let Some(moved) = self.folders.get_mut(index).and_then(|folder| folder.moved.as_mut()) {
+            moved.choice = Some(where_it_is_now);
         }
     }
 
@@ -861,6 +898,7 @@ pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
     let name = s.identity.product_name();
     match &s.setup {
         Some(ui) => view(ui, name, cx),
+        None if s.shell.actions.plan_pending() => crate::frames::signin::view::checking_plan(name, cx),
         None => crate::shell::placeholder::window(s, cx, crate::shell::registry::FrameGroup::FirstRun),
     }
 }

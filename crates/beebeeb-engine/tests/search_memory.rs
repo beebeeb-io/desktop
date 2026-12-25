@@ -241,10 +241,7 @@ fn the_search_index_of_a_large_library_does_not_live_in_memory() {
         db.file_overview_rows().unwrap().len()
     });
     measured("every row, list_tree_rows", || db.list_tree_rows().unwrap().len());
-    measured("every row, available_offline_count", || {
-        model::available_offline_count(&db)
-    });
-    measured("every row, storage_split", || model::storage_split(&db).unwrap());
+    measured("every row, sidebar_figures", || model::sidebar_figures(&db).unwrap());
 
     let within = |what: &str, bytes: isize, most: f64| {
         let mb = bytes as f64 / MB;

@@ -111,3 +111,25 @@ fn a_frame_is_asked_for_when_the_places_wait_is_over() {
     frame(&mut rt);
     assert_eq!(wakes.lock().unwrap().len(), 1, "told once, woken once");
 }
+
+/// The skeleton of a Backups folder whose places never come ends on time: that poll says so, once (nothing else would
+/// draw an idle window).
+#[test]
+fn the_end_of_the_places_wait_is_one_change() {
+    let (mut rt, _) = window();
+    rt.update(|s, _| s.listing.folder.id = Some("backups".into()));
+    frame(&mut rt);
+    // The first poll reads the listing again, whose path names no Backups folder here.
+    rt.state.listing.path.push(crate::source::Crumb { id: Some("backups".into()), name: "Backups".into() });
+    assert!(rt.state.places_wait(), "the rows wait");
+    let said = |rt: &mut Runtime<State>| {
+        let mut said = false;
+        rt.update(|s, _| said = poll(s));
+        said
+    };
+    while said(&mut rt) {}
+    let past = std::time::Instant::now().checked_sub(crate::frames::files::protected::PLACES_WAIT);
+    rt.state.actions.protected.told_at = Some(past.expect("this machine is up for longer than the wait"));
+    assert!(said(&mut rt), "the wait is over");
+    assert!(!said(&mut rt), "once");
+}

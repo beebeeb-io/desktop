@@ -4,12 +4,14 @@
 
 use super::source::Details;
 use super::Intent;
+use crate::frames::shared::dialogs::only_yours_flow::Note;
 use crate::source::DriveItem;
-use crate::theme::icons;
+use crate::theme::{icons, icons_files};
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
-use crate::ui::detail_pane::{action_button, encrypted_badge, meta_row, page_preview, pane, preview};
-use crate::ui::{file_list, kit};
+use crate::ui::button::{self, ButtonKeys, ButtonState, Size, Variant};
+use crate::ui::detail_pane::{action_button, encrypted_badge, encrypted_words, meta_row, page_preview, pane, preview};
+use crate::ui::{banner, file_list, kit};
 use crate::State;
 use rune::{col, el, row, El, Span, Tx};
 
@@ -45,18 +47,55 @@ fn offline_card(key: &str, title: &str, sub: &str, on: bool, t: &Theme) -> El {
         )
 }
 
+/// Who can open this item of a shared folder, and the button that opens its folder's question (DW-0524, DW-0535b).
+/// Keys: `only-note`, `only-note-icon`, `only-note-line`, `only-share-box`, `only-share-btn`.
+fn only_yours_note(note: Note, t: &Theme) -> El {
+    let (wash, ink) = banner::tone(banner::Tone::Neutral, t);
+    let mut words = col()
+        .key("only-note-text")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(scale::space::S8)
+        .items_start()
+        .child(kit::label("only-note-line", note.line, banner::TEXT, t.text_secondary).wrap());
+    if let Some((label, root)) = note.share {
+        let keys = ButtonKeys {
+            root: "only-share-box".into(),
+            icon: "only-share-icon".into(),
+            label: "only-share-btn".into(),
+        };
+        words = words.child(banner::pressable(
+            button::button(keys, &label, None, Variant::Secondary, Size::Sm, ButtonState::Enabled, t),
+            move |s: &mut State, _: &mut Tx| {
+                s.frames.shared.open_only_yours_of(&root);
+            },
+        ));
+    }
+    row()
+        .key("only-note")
+        .w_full()
+        .px(scale::space::S12)
+        .py(scale::space::S9)
+        .gap(scale::space::S10)
+        .items_start()
+        .radius(radius::LG)
+        .fill(wash)
+        .child(kit::glyph("only-note-icon", &icons_files::ONE_PERSON, 16.0, ink))
+        .child(words)
+}
+
 /// The width of `ui::detail_pane`'s pane, kept free while nothing is selected.
 const PANE_W_EMPTY: f32 = 284.0;
 
 /// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar.
-pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &Theme) -> El {
-    let Some((item, d)) = item else {
+pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Option<bool>, t: &Theme) -> El {
+    let Some((item, d, note)) = item else {
         // Its place stays, bare: the list must not shrink under the pointer when a click selects a row, or
         // the second click of a double-click lands on the pane that just opened and the row never opens.
         return el().key("detail-pane-empty").w(PANE_W_EMPTY).h_full();
     };
     // Free up space, under the Available offline card: where the item has a copy on this PC.
-    let on_this_pc = matches!(item.pc_status.as_deref(), Some("on_this_pc" | "available_offline"));
+    let on_this_pc = matches!(item.place(), Some("on_this_pc" | "available_offline"));
     let kind_line = if d.size.is_empty() {
         d.kind.clone()
     } else {
@@ -91,7 +130,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
     if let Some(v) = &d.versions {
         facts = facts.child(meta_row("detail-version-history", "Version history", v, true, t));
     }
-    facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    if !d.shared.is_empty() {
+        facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    }
 
     let offline = offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t);
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no
@@ -126,6 +167,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
             })
     });
 
+    let newer = super::list::newer_not_opened(item.pc_status.as_deref())
+        .map(|words| kit::label("detail-newer", words, type_::CAPTION, t.text_secondary).wrap().w_full());
+
     let pin_row = pin.map(|pinned| {
         let words = if pinned { "Unpin from sidebar" } else { "Pin to sidebar" };
         action_button("pin", words, &icons::PIN, t).on_press_tx(|s: &mut State, tx: &mut Tx| s.toggle_pin(tx))
@@ -143,7 +187,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                         .mt(2.0),
                 ),
         )
-        .child(encrypted_badge(t))
+        .child(encrypted_badge(encrypted_words(&item.name, item.is_folder), t))
+        .children(newer)
+        .children(note.map(|note| only_yours_note(note, t)))
         .child(facts)
         .child(offline)
         .children(free_up)
@@ -156,9 +202,10 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                     action_button("share", "Share\u{2026}", &icons::SHARE, t)
                         .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.ask_share(tx)),
                 )
-                .child(
+                // A folder has no versions.
+                .children((!item.is_folder).then(|| {
                     action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
-                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413"))),
-                ),
+                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413")))
+                })),
         )
 }

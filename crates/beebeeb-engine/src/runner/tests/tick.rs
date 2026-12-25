@@ -572,7 +572,7 @@ fn the_tick_runs_the_stale_copy_pass_after_the_pull_and_before_the_queue_step() 
     assert_eq!(body.matches(call).count(), 1, "`run` runs the pass once per tick");
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("`run` has {needle}"));
     assert!(
-        at(".reconcile_then_resume(") < at(call) && at(call) < at("let completed_sync_work = queue_step("),
+        at(".reconcile_then_resume(") < at(call) && at(call) < at("let step = queue_step("),
         "after the reconcile pass, before the queue step"
     );
     assert!(
@@ -595,7 +595,7 @@ fn s6_the_tick_runs_the_kept_step_after_the_stale_pass_before_the_queue_step() {
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("`run` has {needle}"));
     let pass = at("pass_bridge.refresh_stale_copies(&pass_root)");
-    let queue = at("let completed_sync_work = queue_step(");
+    let queue = at("let step = queue_step(");
     for call in [
         "crate::engine_bridge::spawn_kept_batch(",
         "crate::engine_bridge::queue_kept_step(",

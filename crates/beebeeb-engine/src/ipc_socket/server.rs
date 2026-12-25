@@ -409,7 +409,11 @@ impl Connection {
             IpcRequest::QueueFinderDelete {
                 file_id,
                 base_version_identifier,
-            } => self.queue_delete(ItemId::new(file_id), base_version_identifier).await,
+                for_good,
+            } => {
+                self.queue_delete(ItemId::new(file_id), base_version_identifier, for_good)
+                    .await
+            }
             IpcRequest::FetchThumbnail {
                 file_id,
                 dest_path,
@@ -663,14 +667,24 @@ impl Connection {
         }
     }
 
-    async fn queue_delete(&self, file_id: ItemId, base_version_identifier: Option<String>) -> IpcResponse {
+    async fn queue_delete(
+        &self,
+        file_id: ItemId,
+        base_version_identifier: Option<String>,
+        for_good: bool,
+    ) -> IpcResponse {
         let started = std::time::Instant::now();
-        let response = self.queue_delete_inner(file_id, base_version_identifier).await;
+        let response = self.queue_delete_inner(file_id, base_version_identifier, for_good).await;
         log_answered("delete", &response, false, started);
         response
     }
 
-    async fn queue_delete_inner(&self, file_id: ItemId, base_version_identifier: Option<String>) -> IpcResponse {
+    async fn queue_delete_inner(
+        &self,
+        file_id: ItemId,
+        base_version_identifier: Option<String>,
+        for_good: bool,
+    ) -> IpcResponse {
         // The user is deleting this item: no remembered create may hand
         // it back to a later request that happens to carry the same key
         // (same file copied in again). Forget BEFORE queueing, so a
@@ -680,13 +694,12 @@ impl Connection {
         forget_dedup_for_item(&self.write_dedup, &file_id);
         let (db, bridge) = (self.db.clone(), self.bridge.clone());
         on_blocking_response(move || {
-            write_outcome_response(
-                "delete",
-                &db,
-                bridge
-                    .queue_finder_delete(file_id.as_str(), base_version_identifier)
-                    .map(crate::engine_bridge::FpWrite::plain),
-            )
+            let queued = if for_good {
+                bridge.queue_finder_delete_for_good(file_id.as_str(), base_version_identifier)
+            } else {
+                bridge.queue_finder_delete(file_id.as_str(), base_version_identifier)
+            };
+            write_outcome_response("delete", &db, queued.map(crate::engine_bridge::FpWrite::plain))
         })
         .await
     }

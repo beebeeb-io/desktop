@@ -100,7 +100,8 @@ const ITS_QUEUE_STAYS: &str = "its unsent changes stay";
 impl<C: CredentialStores> Engine<C> {
     /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
     /// the local data is bound to, unless another account was used on this PC and nothing shows this one turned it on
-    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data nobody can be told. Then it is off
+    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data it is the account's
+    /// that signed out of the older version last ([`Self::signed_out_last`]), or nobody can be told. Then it is off
     /// for everybody, and the Backups page says why. All before
     /// the binding records the session's account as the owner. Data whose owner cannot be told or compared keeps it
     /// unowned, backing up nothing: the binding refuses that start, or (an owner and a session both known by the same
@@ -127,6 +128,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             Some(_) => return Ok(()),
             None if data.db.has_account_data().map_err(|_| super::SyncStartRefused::Other)? => return Ok(()),
+            None if self.signed_out_last(session) => (Some(session.clone()), true),
             None => (None, false),
         };
         let unsure = match &to {
@@ -178,6 +180,19 @@ impl<C: CredentialStores> Engine<C> {
                     Err(super::SyncStartRefused::Other)
                 }
             }
+        }
+    }
+
+    /// Whether `session` is the account that signed out of 0.8.25 last: that version wrote its email into the settings at
+    /// each sign-out, and this one never writes it. That sign-out emptied the local data, so nothing else says whose
+    /// the switches in the settings are.
+    fn signed_out_last(&self, session: &Identity) -> bool {
+        let last = DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|config| config.last_signed_in_email);
+        match (last.as_deref(), session.email.as_deref()) {
+            (Some(last), Some(now)) => session.user_id.is_some() && canonical_email(last) == canonical_email(now),
+            _ => false,
         }
     }
 
@@ -335,8 +350,10 @@ impl<C: CredentialStores> Engine<C> {
         // file that is not at rest; left there, every answered switch ended in the plain refusal. From here on the
         // previous account's rows describe only what is still in the folder.
         if answered {
-            self.forget_the_answered_work(db, sync_root)?;
+            self.forget_the_answered_work(db)?;
         }
+        // Also what an earlier switch forgot and could not delete before the app ended.
+        self.remove_the_left_copies(db, sync_root)?;
         if db.has_account_data().map_err(|_| "unreadable")? {
             port.remove_synced_items(db, sync_root, &unasked).map_err(|_| ITEMS_STAY)?;
         }
@@ -351,18 +368,25 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The previous account's waiting work goes, once nothing of it is only on this PC: an answer kept it, or there was
     /// nothing to keep. A no-op when none waits.
-    fn forget_the_answered_work(&self, db: &StateDb, sync_root: &Path) -> Result<(), &'static str> {
+    fn forget_the_answered_work(&self, db: &StateDb) -> Result<(), &'static str> {
         if db.work_waiting_for_a_person().map_err(|_| "unreadable")?.is_none() {
             return Ok(());
         }
-        let payloads = db
-            .forget_work_in_the_folder()
-            .map_err(|_| "unreadable")?
-            .ok_or("its work changed")?;
+        if !db.forget_work_in_the_folder().map_err(|_| "unreadable")? {
+            return Err("its work changed");
+        }
         tracing::info!("account switch: the previous account's answered changes were forgotten");
-        // Their staged copies hold nothing the answer did not keep. One that is not ours to delete stays.
-        let _ = self.remove_its_copies(&payloads, sync_root);
         Ok(())
+    }
+
+    /// The staged copies of the work that was forgotten go: they hold nothing the answer did not keep. One that is not
+    /// ours to delete stays. One that cannot be deleted now refuses the switch, which tries it again; until then the list
+    /// of them stays.
+    fn remove_the_left_copies(&self, db: &StateDb, sync_root: &Path) -> Result<(), &'static str> {
+        let mut left = db.copies_left_by_a_switch().map_err(|_| "unreadable")?;
+        left.retain(|path| crate::is_disposable_cache_path(self.identity, Path::new(path)));
+        self.remove_its_copies(&left, sync_root)?;
+        db.forget_copies_left_by_a_switch().map_err(|_| "unreadable")
     }
 
     /// macOS: the rows first. Until they are gone the staged copies are the previous account's to send; a copy that is
@@ -556,7 +580,7 @@ impl<C: CredentialStores> Engine<C> {
                 let _ = std::fs::remove_dir_all(&kept_in);
                 DiscardRefused::KeepFailed
             })?;
-            self.record_kept(Some(&kept_in), None)?;
+            self.record_kept(Some(&kept_in), None, &previous)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
             let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 return Err(DiscardRefused::Changed);
@@ -659,7 +683,7 @@ impl<C: CredentialStores> Engine<C> {
                 unreadable = Some(nothing.unreadable).filter(|files| !files.names.is_empty());
                 DiscardRefused::KeepFailed
             })?;
-            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept)) {
+            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept), &previous) {
                 self.take_kept_record_back(keeping.kept.folder.as_deref());
                 keeping.undo();
                 return Err(why);
@@ -741,10 +765,14 @@ impl<C: CredentialStores> Engine<C> {
     /// The answer's last step, under its locks: every byte of the waiting work is in the new folder. A failure leaves the
     /// staged copies and their rows, and the next start asks about them again.
     fn forget_what_was_kept(&self, db: &StateDb, sync_root: &Path) -> Result<(), DiscardRefused> {
-        self.forget_the_answered_work(db, sync_root).map_err(|why| {
+        self.forget_the_answered_work(db).map_err(|why| {
             tracing::warn!(why, "account switch: the copies were made; the previous account's local data stays");
             DiscardRefused::KeepFailed
-        })
+        })?;
+        // The rows are gone, so the answer stands. A copy that could not go is on the list: the start right after this
+        // tries it again.
+        let _ = self.remove_the_left_copies(db, sync_root);
+        Ok(())
     }
 
     /// The local data, when it is recorded as another account's by user id (the only proof the switch accepts).
@@ -800,17 +828,60 @@ impl<C: CredentialStores> Engine<C> {
         crate::sign_out::kept_names::kept_root_for_this_app(self.identity)
     }
 
+    /// The folders with unsent files that the signed-in account is shown, read in the session `turn`, each with whether it
+    /// is certainly this account's: its own, or one an older version kept while no other account was used on this PC.
+    /// Empty for any other session, or while its keys are not in memory. BLOCKS (the disk): a worker's.
+    pub fn kept_unsent_folders_for(&self, turn: crate::account::SessionGeneration) -> Vec<(String, bool)> {
+        let Ok(owner) = self.session_identity() else {
+            return Vec::new();
+        };
+        let mut folders = DesktopConfig::load_for(self.identity)
+            .map(|config| config.kept_unsent_for(&owner))
+            .unwrap_or_default();
+        if folders.iter().any(|(_, own)| !own) {
+            let alone = self.parked_ids().iter().all(|id| owner.user_id.as_deref() == Some(id.as_str()))
+                && self
+                    .local_state()
+                    .is_ok_and(|state| matches!(state.with(|db| db.finder_domain_gone()), Ok(Ok(false))));
+            folders.iter_mut().for_each(|(_, own)| *own |= alone);
+        }
+        if self.session_turn() != turn {
+            return Vec::new();
+        }
+        folders
+    }
+
+    /// Dismiss of the line of `folder`, shown by [`Self::kept_unsent_folders_for`] in the session `turn`: it is not named
+    /// again. Never another account's; the folder and what is in it stay. BLOCKS (the disk): a worker's.
+    pub fn forget_kept_unsent_folder_for(
+        &self,
+        turn: crate::account::SessionGeneration,
+        folder: &str,
+    ) -> Result<(), String> {
+        let owner = self.session_identity().map_err(|refused| refused.kind().to_string())?;
+        if self.session_turn() != turn {
+            return Ok(());
+        }
+        DesktopConfig::update_for(self.identity, |config| (config.forget_kept_unsent(&owner, folder), ()))
+    }
+
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.
-    /// `kept`: what the window still has to tell of it, in the same write.
-    fn record_kept(&self, kept_in: Option<&Path>, kept: Option<&KeptFromLostFolder>) -> Result<(), DiscardRefused> {
+    /// `kept`: what the window still has to tell of it, in the same write. `whose`: the account whose unsent files it
+    /// holds; one PC has one settings file, so the folder is tagged with it (`note_kept_unsent`).
+    fn record_kept(
+        &self,
+        kept_in: Option<&Path>,
+        kept: Option<&KeptFromLostFolder>,
+        whose: &Identity,
+    ) -> Result<(), DiscardRefused> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| DiscardRefused::KeepFailed)?;
         let folder = kept_in.map(|folder| folder.to_string_lossy().into_owned());
         let untold = kept.map(KeptFromLostFolder::to_note);
         DesktopConfig::update_at_durable_with(
             &path,
             |config| {
-                if folder.is_some() {
-                    config.kept_unsent_folder = folder;
+                if let Some(folder) = folder {
+                    config.note_kept_unsent(Some(whose), folder);
                 }
                 if untold.is_some() {
                     config.kept_unsent_untold = untold;
@@ -828,9 +899,14 @@ impl<C: CredentialStores> Engine<C> {
         let undone = undone.map(|folder| folder.to_string_lossy().into_owned());
         let taken = DesktopConfig::update_for(self.identity, |config| {
             let mut changed = config.kept_unsent_untold.take().is_some();
-            if undone.is_some() && config.kept_unsent_folder == undone {
-                config.kept_unsent_folder = None;
-                changed = true;
+            if let Some(undone) = undone.as_deref() {
+                let before = config.kept_unsent_of.len();
+                config.kept_unsent_of.retain(|_, folder| folder != undone);
+                changed |= config.kept_unsent_of.len() != before;
+                if config.kept_unsent_folder.as_deref() == Some(undone) {
+                    config.kept_unsent_folder = None;
+                    changed = true;
+                }
             }
             (changed, ())
         });

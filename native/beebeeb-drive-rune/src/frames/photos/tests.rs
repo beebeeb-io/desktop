@@ -475,7 +475,7 @@ fn the_open_photo_actions() {
 fn share_says_which_way_keeps_the_encryption_and_asks_for_it() {
     let mut rt = runtime("DW-0607");
     let harbour = id(board::HARBOUR);
-    assert!(text(&rt, "ph-dlg-note").starts_with("Copy link keeps it encrypted. Send a copy decrypts it"));
+    assert!(text(&rt, "ph-dlg-note").starts_with("Copy link keeps the file encrypted. Send a copy decrypts it"));
     click(&mut rt, "ph-item-0-2-switch");
     assert_eq!(text(&rt, "ph-item-0-0-pop-label"), "Can download", "a link has no Can edit");
     // Password on and none typed: no link, the dialog stays and says so.
@@ -769,4 +769,15 @@ fn the_status_line_says_the_real_sync_state() {
         assert_eq!(dot_for(words), dot, "{words}");
         assert!(has(&rt, "status-dot"), "{words} has its dot");
     }
+}
+
+#[test]
+fn share_is_offered_for_one_selected_photo_only() {
+    let mut rt = runtime("DW-0601");
+    click(&mut rt, "ph-select");
+    click(&mut rt, "ph-tile-0-0");
+    assert!(has(&rt, "ph-bulk-btn-0"), "one photo: a link to it");
+    click(&mut rt, "ph-tile-0-3");
+    assert!(!has(&rt, "ph-bulk-btn-0"), "several: there is no link to several");
+    assert!(has(&rt, "ph-bulk-btn-1") && has(&rt, "ph-bulk-btn-3"));
 }

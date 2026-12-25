@@ -90,84 +90,92 @@ pub(super) fn read_local_with<E: DriveEngine>(
     }
     // A Mac's downloaded copies are the system's materialised items; the engine's cache holds none of them.
     let system_copies = system.and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
-    let read = engine.local_state(|db| -> Result<_, String> {
-        let rows = rows(db)?;
-        let (limit_bytes, status_on_files) = engine.local_settings()?;
-        let downloaded = match &system_copies {
-            Some(copies) => crate::engine_host::macos_downloaded::bytes_of(copies),
-            None => db.cache_bytes_by_effective_pin(false).map_err(|_| "cache")?,
-        };
-        let summary = db.kept_summary().map_err(|_| "kept")?;
-        let on_pc = OnThisPc {
-            downloaded,
-            kept_items: summary.items as usize,
-            kept_bytes: summary.bytes,
-            limit_bytes,
-            status_on_files,
-            // The tray's own read of the history: its newest row is the last change.
-            last_change: crate::engine_host::tray::local_of(db, chrono::Utc::now().timestamp(), false)
-                .rows
-                .iter()
-                .map(|row| row.at)
-                .max(),
-            disk_free: engine.sync_disk_free(),
-        };
-        Ok(Some((on_pc, keep_of(&rows))))
-    });
-    // Task 2488: a local state that is not this account's reads as nothing; so does one read across a lock or a
-    // sign-out. Anything else that is not handed out could not be read.
-    let read = match read {
-        Ok(read) => read,
+    let nothing = || {
+        // Not this account's state (task 2488): nothing.
+        send(Answer::OnThisPc(None));
+        send(Answer::Keep(Keep::Failed));
+    };
+    let unreadable = || {
+        log("drive settings: the local state could not be read");
+        send(Answer::Keep(Keep::Failed));
+    };
+    // The figures and the limit first and alone: the tree reads every row, and the page does not wait for it.
+    match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
+        Ok(Some(on_pc)) => send(Answer::OnThisPc(Some(on_pc))),
+        Ok(None) => return nothing(),
+        Err(_) => return unreadable(),
+    }
+    match owned(engine.local_state(|db| Ok(keep_of(&rows(db)?)))) {
+        Ok(Some(keep)) => send(Answer::Keep(keep)),
+        Ok(None) => nothing(),
+        Err(_) => unreadable(),
+    }
+}
+
+/// The figures of [`read_local`] alone, without the folder tree, which reads every row. Not readable: what is held stays.
+pub(super) fn read_sizes<E: DriveEngine>(engine: &E, account: &str, send: &dyn Fn(Answer)) {
+    if !still_for(engine, account) {
+        return send(Answer::OnThisPc(None));
+    }
+    let system_copies = crate::engine_host::macos_downloaded::system()
+        .and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
+    match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
+        Ok(on_pc) => send(Answer::OnThisPc(on_pc)),
+        Err(_) => log("drive settings: the local state could not be read"),
+    }
+}
+
+/// Task 2488: a local state that is not this account's reads as nothing (`None`); so does one read across a lock or a
+/// sign-out. Anything else that is not handed out could not be read.
+fn owned<T>(read: Result<Result<T, String>, LocalStateRefused>) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => read.map(Some),
         Err(refused) if refused.not_this_accounts() || refused == LocalStateRefused::SessionChanged => Ok(None),
         Err(_) => Err("not handed out".to_string()),
-    };
-    match read {
-        Ok(Some((on_pc, keep))) => {
-            send(Answer::OnThisPc(Some(on_pc)));
-            send(Answer::Keep(keep));
-        }
-        Ok(None) => {
-            // Not this account's state (task 2488): nothing.
-            send(Answer::OnThisPc(None));
-            send(Answer::Keep(Keep::Failed));
-        }
-        Err(_) => {
-            log("drive settings: the local state could not be read");
-            send(Answer::Keep(Keep::Failed));
-        }
     }
 }
 
-// The contract rows `rows` has read on this thread (a test's seam: a page that needs none must read none).
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CONTRACT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// What this PC holds, and the settings beside it: sums the database works out, no list of the files.
+fn on_this_pc<E: DriveEngine>(
+    engine: &E,
+    db: &StateDb,
+    system_copies: Option<&[crate::engine_host::macos_downloaded::Item]>,
+) -> Result<OnThisPc, String> {
+    let (limit_bytes, status_on_files) = engine.local_settings()?;
+    let downloaded = match system_copies {
+        Some(copies) => crate::engine_host::macos_downloaded::bytes_of(copies),
+        None => db.cache_bytes_by_effective_pin(false).map_err(|_| "cache")?,
+    };
+    let summary = db.kept_summary().map_err(|_| "kept")?;
+    Ok(OnThisPc {
+        downloaded,
+        kept_items: summary.items as usize,
+        kept_bytes: summary.bytes,
+        limit_bytes,
+        status_on_files,
+        // The tray's own read of the history: its newest row is the last change.
+        last_change: crate::engine_host::tray::local_of(db, chrono::Utc::now().timestamp(), false)
+            .rows
+            .iter()
+            .map(|row| row.at)
+            .max(),
+        disk_free: engine.sync_disk_free(),
+    })
 }
 
-/// The live entries a page may list (never a device's manifest in Backups): no contract row is read.
+/// The live entries a page may list (never a device's manifest in Backups).
 pub(crate) fn live_entries(db: &StateDb) -> Result<Vec<FileEntry>, String> {
+    Ok(rows(db)?.into_iter().map(|(entry, _)| entry).collect())
+}
+
+/// [`live_entries`], each with whether it is kept, from the same one read: no contract row is read.
+pub(crate) fn rows(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, String> {
     let backups = BackupsTree::read(db);
-    Ok(model::live_rows(db)
+    Ok(model::live_rows_pinned(db)
         .map_err(|_| "rows")?
         .into_iter()
-        .filter(|entry| !backups.is_hidden(&entry.path))
+        .filter(|(entry, _)| !backups.is_hidden(&entry.path))
         .collect())
-}
-
-/// The live rows a page may list (never a device's manifest in Backups), each with whether it is kept.
-pub(crate) fn rows(db: &StateDb) -> Result<Vec<(FileEntry, bool, DriveItem)>, String> {
-    let mut rows = Vec::new();
-    for entry in live_entries(db)? {
-        #[cfg(test)]
-        CONTRACT_READS.with(|reads| reads.set(reads.get() + 1));
-        let contract = db.get_file_contract_state(&entry.file_id).map_err(|_| "contract")?;
-        let kept = contract
-            .as_ref()
-            .is_some_and(|c| c.effective_pin_state() == PinState::Pinned);
-        let item = model::item_from(&entry, contract.as_ref(), None);
-        rows.push((entry, kept, item));
-    }
-    Ok(rows)
 }
 
 /// Storage insights: the account's use from Beebeeb, the rest from this PC's file list.
@@ -188,7 +196,6 @@ pub(crate) fn insights<E: DriveEngine>(engine: &E, account: &str) -> (Insights, 
         }
     };
     // Task 2488: another account's local state reads as nothing for insights.
-    // The page needs each file's size and name, never its contract row: the walk reads none.
     let read = engine.local_state(|db| {
         let roots = model::backups_root_paths(db).map_err(|_| "roots")?;
         live_entries(db).map(|entries| {
@@ -313,35 +320,22 @@ pub(crate) fn cut_middle(path: &str) -> String {
     format!("{start}\u{2026}{end}")
 }
 
-/// "240 GB", "3.1 GB", "940 MB": decimal units, one decimal where it says something.
+/// "240 GB", "3.1 GB", "940 MB": the storage figure every page writes ([`crate::frames::global::source::size_words`]).
 pub(crate) fn size_words(bytes: i64) -> String {
-    let bytes = bytes.max(0) as f64;
-    let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
-        .into_iter()
-        .find(|(size, _)| bytes >= *size)
-        .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));
-    if unit == "bytes" {
-        return format!("{} bytes", value as u64);
-    }
-    let rounded = (value * 10.0).round() / 10.0;
-    if rounded.fract() == 0.0 || rounded >= 1000.0 {
-        format!("{} {unit}", rounded.round() as u64)
-    } else {
-        format!("{rounded:.1} {unit}")
-    }
+    crate::frames::global::source::size_words(u64::try_from(bytes).unwrap_or(0))
 }
 
 /// The storage-limit rows' used figure: the limit counts in GiB (written "GB"), so used counts in the same unit.
-/// "5 GB" for 5 GiB, "512 MB" for 512 MiB.
+/// "5 GB" for 5 GiB, "512 MB" for 512 MiB, "0 B".
 pub(crate) fn binary_words(bytes: i64) -> String {
     let bytes = bytes.max(0) as f64;
     const UNITS: [(f64, &str); 4] = [(1099511627776.0, "TB"), (1073741824.0, "GB"), (1048576.0, "MB"), (1024.0, "KB")];
     let (value, unit) = UNITS
         .into_iter()
         .find(|(size, _)| bytes >= *size)
-        .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));
-    if unit == "bytes" {
-        return format!("{} bytes", value as u64);
+        .map_or((bytes, "B"), |(size, unit)| (bytes / size, unit));
+    if unit == "B" {
+        return format!("{} B", value as u64);
     }
     let rounded = (value * 10.0).round() / 10.0;
     if rounded.fract() == 0.0 || rounded >= 1000.0 {
@@ -365,48 +359,59 @@ pub(crate) fn count_words(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Keep on this PC's folder tree from the live rows: by path (a live row's place is its path), each folder with
-/// what it holds, its size and whether it is kept.
-pub(crate) fn keep_of(rows: &[(FileEntry, bool, DriveItem)]) -> Keep {
-    let trim = |p: &str| p.trim_matches('/').to_string();
-    let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string()).unwrap_or_default();
-    let mut bytes: HashMap<String, i64> = HashMap::new();
-    let mut holds: HashMap<String, usize> = HashMap::new();
+/// what it holds, its size and whether it is kept. One pass over the rows, and one lookup per folder.
+pub(crate) fn keep_of(rows: &[(FileEntry, bool)]) -> Keep {
+    fn trim(path: &str) -> &str {
+        path.trim_matches('/')
+    }
+    fn parent(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(head, _)| head)
+    }
+    /// What is directly in a place.
+    #[derive(Default)]
+    struct Inside<'a> {
+        items: usize,
+        bytes: i64,
+        folders: Vec<(&'a FileEntry, bool)>,
+    }
+    let mut inside: HashMap<&str, Inside> = HashMap::new();
     let mut total: i64 = 0;
-    for (entry, _, _) in rows {
-        let path = trim(&entry.path);
-        *holds.entry(parent(&path)).or_default() += 1;
+    for (entry, kept) in rows {
+        let place = inside.entry(parent(trim(&entry.path))).or_default();
+        place.items += 1;
         if entry.is_dir() {
-            continue;
-        }
-        let size = entry.size_bytes.max(0);
-        total += size;
-        let mut up = parent(&path);
-        while !up.is_empty() {
-            *bytes.entry(up.clone()).or_default() += size;
-            up = parent(&up);
+            place.folders.push((entry, *kept));
+        } else {
+            let size = entry.size_bytes.max(0);
+            place.bytes += size;
+            total += size;
         }
     }
-    let folders: Vec<(String, &FileEntry, bool, &DriveItem)> = rows
-        .iter()
-        .filter(|(e, _, _)| e.is_dir())
-        .map(|(e, kept, item)| (trim(&e.path), e, *kept, item))
-        .collect();
-    fn level(
-        at: &str,
-        folders: &[(String, &FileEntry, bool, &DriveItem)],
-        bytes: &HashMap<String, i64>,
-        holds: &HashMap<String, usize>,
-        parent: &dyn Fn(&str) -> String,
-    ) -> Vec<Folder> {
+    // Each place's own bytes, counted for it and for every folder it is in.
+    let mut bytes: HashMap<&str, i64> = HashMap::new();
+    for (place, held) in &inside {
+        let mut up = *place;
+        while !up.is_empty() {
+            *bytes.entry(up).or_default() += held.bytes;
+            up = parent(up);
+        }
+    }
+    fn level(at: &str, inside: &HashMap<&str, Inside>, bytes: &HashMap<&str, i64>) -> Vec<Folder> {
+        let folders = inside.get(at).map_or(&[][..], |held| held.folders.as_slice());
         let mut out: Vec<Folder> = folders
             .iter()
-            .filter(|(path, _, _, _)| parent(path) == at)
-            .map(|(path, entry, kept, item)| {
-                let children = level(path, folders, bytes, holds, parent);
+            .map(|(entry, kept)| {
+                let path = trim(&entry.path);
+                // A folder without a path is in the top level under its label; nothing can be found below it.
+                let (items, children) = if path.is_empty() {
+                    (0, Vec::new())
+                } else {
+                    (inside.get(path).map_or(0, |held| held.items), level(path, inside, bytes))
+                };
                 Folder {
                     id: entry.file_id.clone(),
-                    name: item.name.clone(),
-                    count: count_words(holds.get(path).copied().unwrap_or(0), "item", "items"),
+                    name: model::leaf_name(entry),
+                    count: count_words(items, "item", "items"),
                     mb: bytes.get(path).copied().unwrap_or(0) as f32 / 1e6,
                     kept: *kept,
                     expandable: !children.is_empty(),
@@ -415,11 +420,11 @@ pub(crate) fn keep_of(rows: &[(FileEntry, bool, DriveItem)]) -> Keep {
                 }
             })
             .collect();
-        out.sort_by_key(|f| f.name.to_lowercase());
+        out.sort_by_cached_key(|f| f.name.to_lowercase());
         out
     }
     Keep::Ready {
-        folders: level("", &folders, &bytes, &holds, &parent),
+        folders: level("", &inside, &bytes),
         total_mb: total as f32 / 1e6,
     }
 }

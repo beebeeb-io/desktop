@@ -79,6 +79,12 @@ pub fn mark(key: impl Into<String>, size: f32) -> El {
         .child(layer("mark-folder", &MARK_FOLDER, amber))
 }
 
+/// `el` as something to click beside a row that the keyboard reaches by itself: a button for a screen reader, and no
+/// Tab stop. `label` is what it says and does.
+pub fn clickable(el: El, label: String) -> El {
+    el.role("button").label(label).focusable(true).tab_index(-1).cursor(rune::Cursor::Pointer)
+}
+
 /// A keyed icon: which glyph, how large, in which colour.
 pub fn glyph(key: impl Into<String>, ic: &'static Icon, size: f32, color: Color) -> El {
     let key = key.into();

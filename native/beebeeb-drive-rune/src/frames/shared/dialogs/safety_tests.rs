@@ -31,7 +31,7 @@ fn changed_key(s: &mut State) {
 #[test]
 fn a_person_s_safety_row_opens_the_engine_s_number_and_asks_no_intent() {
     let mut rt = runtime(person);
-    click(&mut rt, "item-4-0");
+    click(&mut rt, "item-3-0");
     assert!(
         rt.state.frames.intents.is_empty(),
         "the press is the source's, not a recorded intent"
@@ -51,7 +51,7 @@ fn a_person_s_safety_row_opens_the_engine_s_number_and_asks_no_intent() {
 #[test]
 fn they_match_marks_compared_and_they_dont_match_stops_sharing() {
     let mut rt = runtime(person);
-    click(&mut rt, "item-4-0");
+    click(&mut rt, "item-3-0");
     click(&mut rt, "btn-they-match");
     assert_eq!(
         rt.state.frames.shared.member(LISBON, JONAS).map(|m| m.compared),
@@ -64,7 +64,7 @@ fn they_match_marks_compared_and_they_dont_match_stops_sharing() {
     click(&mut rt, "btn-done");
     assert!(matches!(rt.state.frames.shared.dialog, Some(Dialog::Person { .. })));
     assert_eq!(
-        info(&rt, "item-4-0")
+        info(&rt, "item-3-0")
             .label
             .as_deref()
             .map(|l| l.contains("Not compared")),
@@ -72,7 +72,7 @@ fn they_match_marks_compared_and_they_dont_match_stops_sharing() {
     );
 
     let mut rt = runtime(person);
-    click(&mut rt, "item-4-0");
+    click(&mut rt, "item-3-0");
     click(&mut rt, "btn-they-don-t-match");
     // Stopped, over the same number.
     assert_eq!(info(&rt, "dlg").label.as_deref(), Some("Sharing with Jonas is stopped"));

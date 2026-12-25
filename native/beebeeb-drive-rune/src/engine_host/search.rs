@@ -57,7 +57,7 @@ use beebeeb_engine::drive_v2::model::{ROOT_NAME, mime_for_name};
 use chrono::Local;
 
 use super::log;
-use super::trash::{kind_of, when};
+use super::trash::{kind_of, seconds_of, when};
 use crate::frames::files::source::Details;
 use crate::frames::search::source::{Answer, Hit, Loading, Narrow, Pumped, SearchSource};
 use crate::ui::file_list::PcState;
@@ -150,7 +150,7 @@ pub trait SearchHost: Send + Sync + 'static {
     /// were not.
     fn clear_recent_searches(&self, turn: Self::Turn) -> Result<(), ()>;
     /// How the account shares its items, by item id ("Anyone with the link"): a network read, so a worker calls it.
-    /// Empty when it cannot be read: a line is then left unsaid, never "Only you".
+    /// Empty when it cannot be read: the details then have no Shared row.
     fn shared_words(&self) -> std::collections::HashMap<String, String> {
         std::collections::HashMap::new()
     }
@@ -252,7 +252,9 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
             };
             words.insert(share.item_id.clone(), line);
         }
-        for link in &overview.links {
+        // A link past its end opens for nobody (no date: one of the item's links never ends).
+        let ended = |at: &str| seconds_of(at).is_some_and(|at| at <= Local::now().timestamp());
+        for link in overview.links.iter().filter(|link| !link.expires_at.as_deref().is_some_and(ended)) {
             words.insert(link.item_id.clone(), "Anyone with the link".to_string());
         }
         words

@@ -40,6 +40,8 @@ fn ready() -> Facts {
         local: Some(Local::default()),
         storage: None,
         unreadable: false,
+        not_shared: None,
+        update: None,
     }
 }
 
@@ -654,4 +656,59 @@ fn a_download_under_way_says_its_percent_and_bytes() {
         }
         other => panic!("a moving row, got {other:?}"),
     }
+}
+
+/// M11: the offer is in the flyout over the quieter states and under a decision; its button follows the press.
+#[test]
+fn an_offered_update_shows_in_the_flyout_in_the_boards_order() {
+    use crate::shell::update_notice::{Stage, UpdateNotice};
+    let update = Some(UpdateNotice::sample());
+    let offered = Facts {
+        update: update.clone(),
+        ..ready()
+    };
+    let shown = snap(&offered);
+    assert_eq!(shown.status, Status::UpdateAvailable(UpdateNotice::sample()));
+    assert_eq!(shown.status.title(NAME), "Version 0.9.2 is available");
+    assert_eq!(
+        shown.button.map(|(action, _)| action.label()),
+        Some("Restart to update")
+    );
+    // Over syncing and storage almost full; under a decision, offline and paused.
+    let syncing = Facts {
+        report: Report::Syncing,
+        storage: Some((950, 1_000)),
+        ..offered.clone()
+    };
+    assert!(matches!(snap(&syncing).status, Status::UpdateAvailable(..)));
+    let decision = with_local(
+        offered.clone(),
+        Local {
+            conflicts: 1,
+            ..Local::default()
+        },
+    );
+    assert!(matches!(snap(&decision).status, Status::NeedsDecision { .. }));
+    let paused = Facts {
+        paused: true,
+        ..offered.clone()
+    };
+    assert!(matches!(snap(&paused).status, Status::Paused { .. }));
+    // Worked on: the step's words and no button.
+    let working = Facts {
+        update: Some(UpdateNotice {
+            stage: Stage::Working,
+            says: Some("Checking the download's signature\u{2026}".into()),
+            ..UpdateNotice::sample()
+        }),
+        ..ready()
+    };
+    let shown = snap(&working);
+    assert_eq!(
+        shown.status.line(NAME).as_deref(),
+        Some("Checking the download's signature\u{2026}")
+    );
+    assert_eq!(shown.button, None);
+    // Gone once nothing is offered.
+    assert!(matches!(snap(&ready()).status, Status::UpToDate { .. }));
 }

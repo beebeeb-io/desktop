@@ -196,8 +196,8 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
             && text(rt, "row-security-passkeys-value") == "2"
     });
     assert!(!has(&rt, "not-built"));
-    // What Beebeeb said: seven steps, all done; the day of the password; the passkeys.
-    assert_eq!(text(&rt, "summary-security-title"), "7 of 7 security steps done");
+    // What Beebeeb said: the five steps it answered for, all done; the day of the password; the passkeys.
+    assert_eq!(text(&rt, "summary-security-title"), "5 of 5 security steps done");
     assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
     assert_ne!(text(&rt, "summary-security-title"), "Security score not known yet");
     assert!(!says_anywhere(&rt, "Last change not known"));
@@ -264,9 +264,8 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
     // Beebeeb answers now: the button asks again, and the page says what it answered.
     server.security_answers(ANSWER);
     click(&mut rt, "toast-action");
-    wait_for(&mut rt, "the page, read", |rt| {
-        text(rt, "summary-security-title") == "5 of 7 security steps done"
-    });
+    wait_for(&mut rt, "the page, read", |rt| text(rt, "summary-security-title").ends_with("security steps done"));
+    assert_eq!(text(&rt, "summary-security-title"), "1 of 3 security steps done");
     assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
     assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
     assert_eq!(text(&rt, "row-security-passkeys-value"), "None");
@@ -542,7 +541,7 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
         let mut rt = window_on(signed_in(&server), SettingsPane::Account);
         wait_for(&mut rt, "the account", account_loaded);
         assert!(
-            text(&rt, "summary-account-plan-title").contains("Drive plan"),
+            text(&rt, "summary-account-plan-title").contains("Beebeeb plan"),
             "{mock:?}: the card is drawn"
         );
         for words in ["renews", "Renews", "2099"] {

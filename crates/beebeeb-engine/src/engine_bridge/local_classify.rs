@@ -147,9 +147,12 @@ impl EngineBridge {
             tracing::debug!("classify_local_path: rejected path with non-utf8 filename");
             return LocalPathVerdict::Skip;
         };
-        // An ending alone (`.part`, `~`) leaves out a new file, not an edit of an item that has the name.
+        // An ending alone (`.part`, `~`) leaves out a new file, not an edit or a move of an item that has the name.
         let only_an_edit = is_ignored_finder_name(&file_name);
-        if only_an_edit && !(is_left_out_only_when_new(&file_name) && self.a_file_of_the_account_is_at(sync_root, path)) {
+        if only_an_edit
+            && !(is_left_out_only_when_new(&file_name)
+                && (self.a_file_of_the_account_is_at(sync_root, path) || self.is_a_moved_file(sync_root, path, &file_name)))
+        {
             tracing::debug!("classify_local_path: rejected ignored/temp filename");
             return LocalPathVerdict::Skip;
         }
@@ -189,7 +192,8 @@ impl EngineBridge {
         });
         if let Some(waits) = vacated.unwrap_or(Some(false)) {
             // The rename of somebody else's file is not sent while a new file is here (`a_save_is_no_rename`), which can be
-            // for good: the person sees the file. Not an item's entry: that is no new file.
+            // for good (an own item's only while the file here cannot be read): the person sees the file. Not an item's
+            // entry: that is no new file.
             if waits && !matches!(entry_state(path).0, EntryIdentity::Names(_) | EntryIdentity::Nameless) {
                 *not_sent = Some(NotSentHere::NoFolder);
             }
@@ -355,6 +359,24 @@ impl EngineBridge {
         relative_db_path(sync_root, path)
             .and_then(|rel| self.db.file_rows_at_disk(&rel).ok())
             .is_some_and(|rows| rows.iter().any(|row| !row.is_dir() && row.status != FileStatus::Trashing))
+    }
+
+    /// Whether the file at `path` is an item that is called `name` in the account too, moved here while nobody watched, with
+    /// nothing at its own place. One the account calls otherwise is left alone: a program keeps a backup under such a name,
+    /// and that is no rename.
+    fn is_a_moved_file(&self, sync_root: &Path, path: &Path, name: &str) -> bool {
+        let EntryIdentity::Names(named) = crate::unknown_check::entry_identity_at(path) else {
+            return false;
+        };
+        let row = item_id_of(&self.db, &named).and_then(|id| self.db.get_file(&id));
+        row.ok().flatten().is_some_and(|row| {
+            !row.is_dir()
+                && row.status != FileStatus::Trashing
+                && same_place(&display_name_for_path(&row.path), name)
+                && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|own| {
+                    std::fs::symlink_metadata(own).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+        })
     }
 
     /// The path a new item called `name` in the folder `parent_id` (`None`: the top level) gets in the account.

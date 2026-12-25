@@ -30,6 +30,32 @@ fn mark_ranges_stale_conn(conn: &Connection, file_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `sync_state`: this and the id of a file the person asked for again ([`StateDb::ask_for_it_again`]). The value is the
+/// file's last write then. It goes with the row (`new_in_share::create_trigger`) and with the account.
+pub(super) const ASKED_AGAIN_KEY: &str = "asked_again:";
+
+/// [`StateDb::mark_unwritten_ranges_stale`], in the caller's transaction.
+fn mark_unwritten_ranges_stale_conn(tx: &Connection, file_id: &str) -> Result<Option<bool>> {
+    let marked: Option<bool> = tx
+        .query_row(
+            "SELECT minted_object_version_id IS ?2 FROM files
+             WHERE file_id = ?1 AND item_kind = 'file' AND status IN ('local', 'cloud_only', 'error')
+               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+               AND NOT EXISTS (SELECT 1 FROM cf_poison p WHERE p.file_id = files.file_id)",
+            params![file_id, STALE_RANGES],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(marked) = marked else {
+        return Ok(None);
+    };
+    if !marked {
+        mark_ranges_stale_conn(tx, file_id)?;
+    }
+    tx.execute("DELETE FROM held_edits WHERE file_id = ?1", params![file_id])?;
+    Ok(Some(!marked))
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl StateDb {
     /// What `file_id`'s row records of its placeholder's bytes; empty when there is no row.
@@ -96,25 +122,38 @@ impl StateDb {
     pub fn mark_unwritten_ranges_stale(&self, file_id: &str) -> Result<Option<bool>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let marked: Option<bool> = tx
-            .query_row(
-                "SELECT minted_object_version_id IS ?2 FROM files
-                 WHERE file_id = ?1 AND item_kind = 'file' AND status IN ('local', 'cloud_only', 'error')
-                   AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
-                   AND NOT EXISTS (SELECT 1 FROM cf_poison p WHERE p.file_id = files.file_id)",
-                params![file_id, STALE_RANGES],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(marked) = marked else {
-            return Ok(None);
-        };
-        if !marked {
-            mark_ranges_stale_conn(&tx, file_id)?;
-        }
-        tx.execute("DELETE FROM held_edits WHERE file_id = ?1", params![file_id])?;
+        let marked = mark_unwritten_ranges_stale_conn(&tx, file_id)?;
         tx.commit()?;
-        Ok(Some(!marked))
+        Ok(marked)
+    }
+
+    /// The person wants `file_id`'s partly downloaded file again, as Beebeeb has it: the part on disk, last written at
+    /// `written`, is given up. It is marked for the stale-ranges pass, and a write after this makes it a change again
+    /// ([`Self::asked_again_at`]). `false`: nothing was written, since the file is not held for that any more.
+    pub fn ask_for_it_again(&self, file_id: &str, written: u64) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !super::held_overview::download_again_conn(&tx, file_id)?
+            || mark_unwritten_ranges_stale_conn(&tx, file_id)?.is_none()
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1 || ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ASKED_AGAIN_KEY, file_id, written.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The last write of `file_id`'s file when the person asked for it again, if they did.
+    pub fn asked_again_at(&self, file_id: &str) -> Result<Option<u64>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let at: Option<String> = conn
+            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1 || ?2")?
+            .query_row(params![ASKED_AGAIN_KEY, file_id], |row| row.get(0))
+            .optional()?;
+        Ok(at.and_then(|at| at.parse().ok()))
     }
 
     /// Whether the placeholder of an online-only file may hold bytes: a fetch recorded some, or nobody can say.

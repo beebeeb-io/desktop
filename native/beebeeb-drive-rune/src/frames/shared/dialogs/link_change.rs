@@ -2,8 +2,9 @@
 //!
 //! Expiry: Day, Week, Month or Never, as Files' Share dialog words them; one press sends the change and closes the
 //! card (an answer Beebeeb refused is said over the lists, by the source's notice). Password: a secure field (set or
-//! change; Remove password takes it off). The field is wiped when the card closes, however it closes, and the window
-//! is kept out of screen captures while it shows ([`shows_secret`], checked in `shell::host`).
+//! change; Remove password, for a link that has one, takes it off; Save waits for the shortest password core takes).
+//! The field is wiped when the card closes, however it closes, and the window is kept out of screen captures while it
+//! shows ([`shows_secret`], checked in `shell::host`).
 //!
 //! Must not: draw, log or keep a typed password beyond the press that sends it.
 
@@ -12,8 +13,10 @@ use super::{Dialog, dismiss};
 use crate::State;
 use crate::frames::files::actions_data::LinkExpiry;
 use crate::frames::shared::parts::controls::{ButtonKind, ButtonSize, button_keyed, button_md};
-use crate::frames::shared::source::LinkEdit;
+use crate::frames::shared::SharedUi;
+use crate::frames::shared::source::{LinkEdit, Notice};
 use crate::theme::tokens::Theme;
+use beebeeb_engine::app::share_link_api::MIN_PASSPHRASE_LEN;
 use rune::{El, Tx, col, row};
 use zeroize::Zeroizing;
 
@@ -82,11 +85,12 @@ fn expiry_card(t: &Theme) -> El {
 fn password_card(s: &State, has_password: bool, t: &Theme) -> El {
     let title = if has_password { "Change password" } else { "Add a password" };
     let edit = &s.frames.shared.fields.link_password;
+    let hint = format!("At least {MIN_PASSPHRASE_LEN} characters");
     let field = kit::field(
         &Field {
             key: "field-0",
             label: "Password for the link",
-            placeholder: "",
+            placeholder: &hint,
             input_key: LINK_PASSWORD_INPUT,
             inner_w: WIDTH - 48.0 - 24.0,
         },
@@ -102,28 +106,33 @@ fn password_card(s: &State, has_password: bool, t: &Theme) -> El {
         t.text_secondary,
     )
     .w_full();
-    let ready = !edit.text.trim().is_empty();
+    let ready = long_enough(&edit.text);
     let save_btn = if ready {
         button_keyed("btn-save-password".into(), "Save", ButtonKind::Amber, ButtonSize::Medium, None, t)
             .on_press_tx(|s: &mut State, _tx: &mut Tx| save(s))
     } else {
         button_keyed("btn-save-password".into(), "Save", ButtonKind::Outline, ButtonSize::Medium, None, t)
     };
-    let remove = button_keyed(
-        "btn-remove-password".into(),
-        "Remove password",
-        ButtonKind::GhostDanger,
-        ButtonSize::Medium,
-        None,
-        t,
-    )
-    .on_press_tx(|s: &mut State, _tx: &mut Tx| remove(s));
-    let foot = row().center_y().justify_end().children(vec![
-        remove,
-        save_btn,
-        button_md("Cancel", ButtonKind::Outline, None, t).on_press_tx(dismiss),
-    ]);
+    let mut buttons = vec![save_btn, button_md("Cancel", ButtonKind::Outline, None, t).on_press_tx(dismiss)];
+    if has_password {
+        let remove = button_keyed(
+            "btn-remove-password".into(),
+            "Remove password",
+            ButtonKind::GhostDanger,
+            ButtonSize::Medium,
+            None,
+            t,
+        )
+        .on_press_tx(|s: &mut State, _tx: &mut Tx| remove(s));
+        buttons.insert(0, remove);
+    }
+    let foot = row().center_y().justify_end().children(buttons);
     kit::card("link-change", WIDTH, Some(kit::title(title, t)), vec![note, field], foot, t)
+}
+
+/// Whether a link takes this password.
+fn long_enough(typed: &str) -> bool {
+    typed.trim().chars().count() >= MIN_PASSPHRASE_LEN
 }
 
 /// Send what is typed as the link's password; the field is wiped at once and the card closes.
@@ -133,11 +142,11 @@ fn save(s: &mut State) {
     };
     let ui = &mut s.frames.shared;
     let typed = Zeroizing::new(ui.fields.link_password.text.clone());
-    if typed.trim().is_empty() {
+    if !long_enough(&typed) {
         return;
     }
-    ui.source.change_link(&share_id, LinkEdit::Password(Some(typed)));
-    ui.close_dialog();
+    let sent = ui.source.change_link(&share_id, LinkEdit::Password(Some(typed)));
+    done(ui, sent);
 }
 
 /// Take the password off the link.
@@ -146,8 +155,8 @@ fn remove(s: &mut State) {
         return;
     };
     let ui = &mut s.frames.shared;
-    ui.source.change_link(&share_id, LinkEdit::Password(None));
-    ui.close_dialog();
+    let sent = ui.source.change_link(&share_id, LinkEdit::Password(None));
+    done(ui, sent);
 }
 
 /// Send the new expiry for the open dialog's row, and close the card.
@@ -157,10 +166,17 @@ fn choose(s: &mut State, choice: LinkExpiry) {
     };
     let ui = &mut s.frames.shared;
     // A link row changes its link; a request row changes its request.
-    if ui.source.links().iter().any(|l| l.id == share_id) {
-        ui.source.change_link(&share_id, LinkEdit::Expiry(hours(choice)));
+    let sent = if ui.source.links().iter().any(|l| l.id == share_id) {
+        ui.source.change_link(&share_id, LinkEdit::Expiry(hours(choice)))
     } else {
-        ui.source.change_request_expiry(&share_id, hours(choice));
-    }
+        ui.source.change_request_expiry(&share_id, hours(choice))
+    };
+    done(ui, sent);
+}
+
+/// Close the card. A change that was not sent (its row went while the card was open, or its last change is still on
+/// its way) is said over the lists; one that was takes the words about an earlier change away.
+fn done(ui: &mut SharedUi, sent: bool) {
     ui.close_dialog();
+    ui.notice = (!sent).then_some(Notice::ChangeRefused);
 }

@@ -41,6 +41,66 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Whether anything is queued (due, waiting, paused or parked) for the item `id`, for an item in the folder `id`, or
+    /// into that folder. The folder is matched by path, as the removals match it.
+    pub fn has_queued_change_at(&self, id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let own: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if own {
+            return Ok(true);
+        }
+        let folder: Option<String> = conn
+            .query_row(
+                "SELECT trim(path, '/') FROM files WHERE file_id = ?1 AND item_kind = 'folder'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(folder) = folder else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM operation_queue AS op
+                WHERE op.parent_id = ?1
+                   OR EXISTS(SELECT 1 FROM files AS f
+                             WHERE f.file_id IN (op.file_id, op.parent_id) AND ?2 != ''
+                               AND substr(ltrim(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
+            params![id, folder],
+            |row| row.get(0),
+        )
+    }
+    /// The id of every queued op, due or not.
+    pub fn operation_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+    /// The ops queued since `known` was read, oldest first. A new row always gets a rowid above every row there is, so
+    /// the rows are read from the newest back to the first known one: the cost is the new rows, not the queue, and a
+    /// rowid used a second time (the newest row went) hides nothing.
+    pub fn operations_queued_since(&self, known: &HashSet<String>) -> Result<Vec<PendingOperation>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue ORDER BY rowid DESC"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut new = Vec::new();
+        while let Some(row) = rows.next()? {
+            let op = pending_operation_from_row(row)?;
+            if known.contains(&op.op_id) {
+                break;
+            }
+            new.push(op);
+        }
+        new.reverse();
+        Ok(new)
+    }
     /// Return operations that need user-visible review. This is broader
     /// than the retry worker's "due now" view: terminal failures whose
     /// attempts hit max_attempts must still appear in the conflict/version
@@ -425,6 +485,10 @@ impl StateDb {
         else {
             return Ok(ClaimOutcome::Gone);
         };
+        // A Mac: an item put back from the Trash is changed in the account only once it is restored there.
+        if cfg!(target_os = "macos") && super::put_back::waits_for_a_restore_conn(&tx, &op)? {
+            return Ok(ClaimOutcome::Wait);
+        }
         if is_content_kind(&op.kind) {
             // Uploads of one file wait for its earlier uploads that can still run. A
             // restore waits only for Finder writes (an upload with a write id), and only
@@ -478,8 +542,20 @@ impl StateDb {
         // reaches its new folder last.
         // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
         // delete may be what makes room. Nor does the rename or move itself wait behind an edit like that.
+        // On a Mac a new file moved out of a folder that went to the Trash before it was sent: its first upload stopped with
+        // that folder, and goes to the new one instead.
+        let create_stopped: bool = cfg!(target_os = "macos")
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operation_queue
+                    WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')
+                      AND attempts >= max_attempts AND last_error = ?2
+                      AND CASE WHEN json_valid(metadata_json)
+                          THEN json_extract(metadata_json, '$.operation') END = 'create_file')",
+                params![op.file_id, STOPPED_PARENT_TRASHED],
+                |row| row.get(0),
+            )?;
         let ahead = if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
-            match past_refused_save_conn(&tx, &op, false)? {
+            match past_refused_save_conn(&tx, &op, create_stopped)? {
                 PastSave::Waits => false,
                 PastSave::GoesAhead => true,
                 PastSave::Changed => {

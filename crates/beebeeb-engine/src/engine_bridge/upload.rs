@@ -31,14 +31,24 @@ impl EngineBridge {
             return self.replan_request_edit_as_new_item(local_file_id, op, sync_root).await;
         }
         // An item from a share: its key first, so a change that cannot be sealed yet leaves its row as it is.
-        let is_create = operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata));
+        let metadata = operation_metadata(op)?;
+        let is_create = is_create_file_operation(&metadata);
         let shared = if is_create {
-            // Nothing of a new item in somebody else's folder is sent: it waits with its bytes, listed as not sent. One
-            // the server has completely is only written down here.
-            if self.db.get_upload_resume(&op.op_id)?.is_none_or(|session| session.completed_version.is_none()) {
+            // A new item in somebody else's folder is sent under a foreign-class id with this member's key, and its key is
+            // written into the share right before it is complete. A move of its row since it was queued is followed first.
+            let completed = self
+                .db
+                .get_upload_resume(&op.op_id)?
+                .is_some_and(|session| session.completed_version.is_some());
+            if !completed {
                 self.wait_for_new_in_share(op)?;
             }
-            None
+            match self.create_in_share_material(op, &metadata, local_file_id).await {
+                Ok(material) => material,
+                // A finished upload whose share is gone here: its landing needs no share material.
+                Err(_) if completed => None,
+                Err(error) => return Err(error),
+            }
         } else {
             self.shared_material_of(op, local_file_id).await?
         };
@@ -222,7 +232,22 @@ impl EngineBridge {
         // A fresh replacement's record and sealed name, as the server holds them (set at its init, below).
         let mut served: Option<(crate::content_record::ContentRecord, Option<String>)> = None;
         if let Some(previous) = self.db.get_upload_resume(&op.op_id)? {
-            if previous.is_create && !previous.self_minted {
+            // A new item in somebody else's folder is sent under the foreign-class id of its share material (a session
+            // opened under another id, e.g. an owner-class one an older version proposed, is not continued).
+            let other_new_item_id = previous.is_create
+                && shared
+                    .and_then(|item| item.new_item.as_ref().map(|new_item| new_item.id != previous.server_file_id))
+                    .unwrap_or(false);
+            // A new item whose row was moved out of its share before it was sent is sent as an owner item; a session
+            // opened under the foreign-class id of its share material is not continued.
+            let foreign_own_item = previous.is_create
+                && shared.is_none()
+                && previous.completed_version.is_none()
+                && matches!(
+                    beebeeb_core::item_id::item_class(&previous.server_file_id),
+                    Ok(beebeeb_core::item_id::ItemClass::Foreign)
+                );
+            if previous.is_create && (!previous.self_minted || other_new_item_id || foreign_own_item) {
                 // SF-0001 (L13): an older version let the server mint a create's id.
                 // Such a session can never be ours again, whatever its payload: it
                 // is abandoned and this attempt starts a fresh, self-minted upload.
@@ -285,23 +310,38 @@ impl EngineBridge {
                     InitKind::Replace
                 };
                 guard_init_base(op.base_version, init_kind)?;
-                // SF-0001 (L13): this device chooses the item id. A create proposes
-                // its own id when that id is canonical; otherwise (a local-only id)
-                // it mints a fresh one for this init. A replace keeps the row's id.
-                let proposed_id = if is_create && !is_canonical_item_id(local_file_id.as_str()) {
-                    uuid::Uuid::new_v4().to_string()
-                } else {
-                    local_file_id.as_str().to_string()
+                // SF-0001 (L13): this device chooses the item id. A new item in somebody else's folder proposes the
+                // foreign-class id of its share material; otherwise a create proposes its own id when that id is
+                // canonical and mints a fresh one for a local-only id. A replace keeps the row's id.
+                let proposed_id = match shared.and_then(|item| item.new_item.as_ref()) {
+                    Some(new_item) => new_item.id.clone(),
+                    None if is_create
+                        && matches!(
+                            beebeeb_core::item_id::item_class(local_file_id.as_str()),
+                            Ok(beebeeb_core::item_id::ItemClass::Foreign)
+                        ) =>
+                    {
+                        beebeeb_core::item_id::NewItemId::owner(&beebeeb_core::kdf::MasterKey::from_bytes(
+                            *self.api.master_key(),
+                        ))?
+                        .as_str()
+                        .to_string()
+                    }
+                    None if is_create && !is_canonical_item_id(local_file_id.as_str()) => uuid::Uuid::new_v4().to_string(),
+                    None => local_file_id.as_str().to_string(),
                 };
                 // The name init carries. A create's is the row's name until `complete` publishes the
                 // one with the version commitment: sealed for the id this init proposes (the queued
                 // name was sealed for the local id). A replacement's is not stored by the server,
                 // which keeps the file's name until `complete`; it wants the file's CURRENT sealed
                 // name as the version metadata instead, when that version is protected.
-                let init_name = if is_create && proposed_id != local_file_id.as_str() {
-                    owned_metadata_for_name(
-                        &self.db,
-                        self.api.master_key(),
+                let init_name = if let Some(item) = shared.filter(|item| item.new_item.is_some()) {
+                    item.name.clone()
+                } else if is_create
+                    && (proposed_id != local_file_id.as_str()
+                        || matches!(beebeeb_core::item_id::item_class(&proposed_id), Ok(beebeeb_core::item_id::ItemClass::Foreign)))
+                {
+                    self.new_item_init_name(
                         &proposed_id,
                         metadata_display_name(&metadata, op).as_deref().unwrap_or(&proposed_id),
                         content_type.as_deref(),
@@ -356,6 +396,12 @@ impl EngineBridge {
                         "server_changed_item_id: the upload init answered with an id this device did not choose"
                     )
                     .into());
+                }
+                // An item that gets another id here is owed to the members of its shared folders under that one.
+                if is_create && shared.is_none() && proposed_id != local_file_id.as_str() {
+                    let place = self.db.get_file(local_file_id.as_str())?.map(|row| row.path);
+                    let members = self.for_members(op.parent_id.as_deref(), place.as_deref());
+                    self.owe_member_keys(&members, &proposed_id, crate::owner_keys::publish::Added::Made);
                 }
                 let session = UploadResume {
                     op_id: op.op_id.clone(),
@@ -418,7 +464,14 @@ impl EngineBridge {
             Ok(completed) => Ok(completed),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
-                if resumed && matches!(error_http_status(&error), Some(404 | 410)) && !upload_file_changed(&error) {
+                // A new item in somebody else's folder whose session the server ended: the key write is refused without
+                // an HTTP status. A version that did commit still lands.
+                let key_refused = shared.is_some_and(|item| item.new_item.is_some())
+                    && engine_cause::<upload_v2::ItemKeyNotHere>(&error).is_some();
+                if resumed
+                    && (matches!(error_http_status(&error), Some(404 | 410)) || key_refused)
+                    && !upload_file_changed(&error)
+                {
                     match self
                         .api
                         .committed_upload(&session.server_file_id, &session.object_version_id)
@@ -515,6 +568,20 @@ impl EngineBridge {
                         "upload: the file was renamed while it was uploading — abandoning the session; the next attempt starts from the renamed row"
                     );
                     self.abandon_own_session(&session).await?;
+                    return Err(error.into());
+                }
+                // A new item in somebody else's folder whose session the server ended (the key write is refused without
+                // an HTTP status): abandoned here, and a resumed session is not a counted failure.
+                let key_refused = shared.is_some_and(|item| item.new_item.is_some())
+                    && engine_cause::<upload_v2::ItemKeyNotHere>(&error).is_some();
+                if key_refused {
+                    self.abandon_upload_session(&session).await?;
+                    if resumed {
+                        return Err(anyhow::Error::new(SessionAbandoned(anyhow::anyhow!(
+                            "the upload session of a new item in a shared folder ended"
+                        )))
+                        .into());
+                    }
                     return Err(error.into());
                 }
                 // The server ended a session it does not take for this item (`SharedWriteUnsupported`), too.
@@ -694,6 +761,11 @@ impl EngineBridge {
         };
         for (successor, reason) in &landed.parked_successors {
             log_parked(successor, Some(server_file_id.as_str()), *reason);
+        }
+        // A new item in somebody else's folder: after the row was re-keyed to the server id, it is written down as an
+        // item of the share (a delete or rename right after it was sent is not sent undeclared).
+        if shared.is_some_and(|item| item.new_item.is_some()) {
+            self.mark_new_in_share(server_file_id.as_str(), op.parent_id.as_deref())?;
         }
         // Drive-complete win-04 (Windows): the copy in the sync folder is settled with this landing, not at a later
         // tick. A new version of a file this PC already had: when its place holds the bytes that landed (it held
@@ -988,6 +1060,15 @@ impl EngineBridge {
             completion_name
         };
 
+        // A new item in somebody else's folder: its key goes into the share right before `complete` (the row exists
+        // since init; the write is idempotent, so a repeated attempt writes it again). No operation is done without it.
+        if let Some((item, new_item)) = shared.and_then(|item| {
+            item.new_item
+                .as_ref()
+                .map(|new_item| (item, new_item))
+        }) {
+            self.write_item_key_in_share(&new_item.share_id, &new_item.id, new_item.kind, &item.key).await?;
+        }
         let completed = self
             .api
             .complete_upload_session_for(&session.upload_session_id, completion_name.as_deref(), whose)
@@ -1126,6 +1207,24 @@ impl EngineBridge {
         let current = self.request_row_display_name(request_id).await;
         let leaf = edited_sibling_name(&current, 1);
         let mut rel = sibling_path(&entry.path, &leaf);
+        let source = match op.payload_path.as_deref().map(Path::new).filter(|path| path.is_file()) {
+            Some(staged) => staged.to_path_buf(),
+            None => {
+                // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
+                // 8.3 short name), whose bytes would be copied and uploaded.
+                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
+                crate::name_alias::refuse_conflict_below(sync_root, &source)?;
+                self.refuse_another_items(&source, request_id)?;
+                source
+            }
+        };
+        // M13: a damaged staged copy never becomes a file of its own.
+        if let Some(staged) = self.db.staged_payload_hash(&source.to_string_lossy())?
+            && sha256_file_hex(&source)? != staged
+        {
+            return Err(anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into());
+        }
+        let mut wanted: Option<String> = None;
         // P3-8 (data loss): a free DB row is not enough. A file on disk that the
         // scan has not seen yet must never be overwritten by the copy.
         for n in 2.. {
@@ -1140,19 +1239,19 @@ impl EngineBridge {
             if self.db.get_file_by_path(&rel).ok().flatten().is_none() && free {
                 break;
             }
+            // The request row keeps the version it has, so its edit is found again at a later start: one that has its copy
+            // already gets no second one.
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+                if wanted.is_none() {
+                    wanted = Some(sha256_file_hex(&source)?);
+                }
+                if wanted.as_deref().is_some_and(|wanted| self.is_a_copy_of(&rel, &candidate, wanted)) {
+                    tracing::info!(op_id = %op.op_id, "an edit of a request file has its copy already; no other is made");
+                    return Ok(OpDone::Remove { release: None });
+                }
+            }
             rel = sibling_path(&entry.path, &edited_sibling_name(&current, n));
         }
-        let source = match op.payload_path.as_deref().map(Path::new).filter(|path| path.is_file()) {
-            Some(staged) => staged.to_path_buf(),
-            None => {
-                // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
-                // 8.3 short name), whose bytes would be copied and uploaded.
-                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
-                crate::name_alias::refuse_conflict_below(sync_root, &source)?;
-                self.refuse_another_items(&source, request_id)?;
-                source
-            }
-        };
         let dest = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
         // Task 2407 (core 2404): the copy goes beside the request row, never into a different folder that a folder's
         // name reaches (a Windows 8.3 short name). It is written to an exclusive temp sibling, then published without
@@ -1168,12 +1267,6 @@ impl EngineBridge {
             }
             kind => std::io::Error::from(kind),
         };
-        // M13: a damaged staged copy never becomes a file of its own.
-        if let Some(staged) = self.db.staged_payload_hash(&source.to_string_lossy())?
-            && sha256_file_hex(&source)? != staged
-        {
-            return Err(anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into());
-        }
         let (temp, mut copy) = beebeeb_core::path_safety::TempSibling::create(&dest).map_err(nameless)?;
         std::io::copy(&mut std::fs::File::open(&source)?, &mut copy)?;
         drop(copy);
@@ -1183,7 +1276,7 @@ impl EngineBridge {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .and_then(|metadata| metadata["content_type"].as_str().map(str::to_string));
-        self.queue_finder_create(FinderWriteTarget {
+        let copy = self.queue_finder_create(FinderWriteTarget {
             file_id: None,
             parent_id: entry.parent_id.clone(),
             filename: rel.rsplit('/').next().unwrap_or(&leaf).to_string(),
@@ -1193,9 +1286,26 @@ impl EngineBridge {
             content_type,
             base_version_identifier: None,
         })?;
+        self.owe_no_member_key(&copy);
         // The edited bytes now belong to the queued create; the original op is
         // done and the request row keeps its server row and version.
         Ok(OpDone::Remove { release: None })
+    }
+
+    /// Whether the file at `place`, the item at `rel`, has the content `wanted`. One that is only online is not fetched for
+    /// it: what was last here of it says so.
+    fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        if !crate::windows_cf::placeholders::fully_on_disk(place) {
+            let known = self.db.get_file_by_path(rel).ok().flatten().and_then(|row| {
+                let agreed = self.db.get_file_contract_state(&row.file_id).ok().flatten().and_then(|item| item.local_hash);
+                agreed.or_else(|| self.db.fetched_content(&row.file_id).ok().flatten().and_then(|(_, hash)| hash))
+            });
+            return known.as_deref() == Some(wanted);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = rel;
+        sha256_file_hex(place).is_ok_and(|hash| hash == wanted)
     }
 
     /// Give up on a persisted upload session (payload changed, session gone,
@@ -1236,18 +1346,24 @@ impl EngineBridge {
 
     async fn abandon_upload_session(&self, session: &UploadResume) -> Result<(), EngineError> {
         if session.is_create {
-            match self.api.abandon_upload(&session.server_file_id).await {
-                Ok(()) => tracing::info!(
-                    op_id = %session.op_id,
-                    file_id = %session.server_file_id,
-                    "upload: abandoned the in-progress server row of an abandoned create"
-                ),
-                Err(e) => tracing::warn!(
-                    op_id = %session.op_id,
-                    file_id = %session.server_file_id,
-                    error = %e,
-                    "upload: could not abandon the in-progress server row; the server's stale-upload sweep reaps it"
-                ),
+            if matches!(beebeeb_core::item_id::item_class(&session.server_file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign)) {
+                // Only the owner may abandon a create in somebody else's folder: the heartbeat without the capability
+                // is how this member gives it up. Its answer decides nothing here.
+                let _ = self.api.upload_session_is_live(&session.upload_session_id).await;
+            } else {
+                match self.api.abandon_upload(&session.server_file_id).await {
+                    Ok(()) => tracing::info!(
+                        op_id = %session.op_id,
+                        file_id = %session.server_file_id,
+                        "upload: abandoned the in-progress server row of an abandoned create"
+                    ),
+                    Err(e) => tracing::warn!(
+                        op_id = %session.op_id,
+                        file_id = %session.server_file_id,
+                        error = %e,
+                        "upload: could not abandon the in-progress server row; the server's stale-upload sweep reaps it"
+                    ),
+                }
             }
         }
         self.db.clear_upload_resume(&session.op_id)?;
@@ -1386,10 +1502,20 @@ fn edited_sibling_name(name: &str, n: u32) -> String {
     } else {
         format!(" (edited {n})")
     };
-    match extension {
+    let marked = match extension {
         Some(extension) => format!("{stem}{suffix}.{extension}"),
         None => format!("{stem}{suffix}"),
+    };
+    // A file request can be for a name that is never sent when new (`.part`, `.tmp`, `.crdownload`, `~`, `~$…`): the
+    // edited copy is a new file, so its name must be one that is sent.
+    if !crate::engine_bridge::is_ignored_finder_name(&marked) {
+        return marked;
     }
+    let plain = format!("{name}{suffix}");
+    if !crate::engine_bridge::is_ignored_finder_name(&plain) {
+        return plain;
+    }
+    format!("{suffix} {name}").trim_start().to_string()
 }
 
 /// `leaf` beside the row at `path`: the same parent directory, a new name.

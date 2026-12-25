@@ -161,3 +161,16 @@ fn a_settings_failure_line_reaches_the_log_file() {
         "the line is in the file: {text:?}"
     );
 }
+
+/// The settings search list finds a security row by the words people use for it: both the old and the new name
+/// of approving a sign-in on another device.
+#[test]
+fn the_settings_search_finds_both_ways_to_name_approving_a_sign_in() {
+    use crate::shell::app::SettingsPage;
+    for word in ["approve a sign-in", "sign in a new device"] {
+        assert!(
+            crate::ui::settings_shell::SearchResults::of(word).contains(&SettingsPage::Security),
+            "{word} finds Security"
+        );
+    }
+}

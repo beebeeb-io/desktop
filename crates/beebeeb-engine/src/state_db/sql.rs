@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 37] = [
+pub(super) const ACCOUNT_TABLES: [&str; 39] = [
     // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
     // and the delete of every `files` row has no name left to look for.
     "search_names",
@@ -58,6 +58,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 37] = [
     "backup_digest_cache",
     // LD-133: each backup's last scan (counts and a time): the account's.
     "backup_scan_stats",
+    // Which files could not be backed up, and why (paths inside a backed-up folder): the account's.
+    "backup_failures",
     // LD-142: "Back this up anyway" folders (source and relative path): the account's.
     "backup_skip_overrides",
     // win-04: what each write became, the save whose bytes a sync-folder copy holds, and copies the engine placed
@@ -67,6 +69,9 @@ pub(super) const ACCOUNT_TABLES: [&str; 37] = [
     "own_placements",
     // 0.9.4: where the entry of an item is while its row is somewhere else (file ids, names): the account's.
     "moved_places",
+    // 0.9.5: folders deleted here whose delete reached the account, to put back within a day (folder ids, times,
+    // ids of what was in the Trash before): the account's.
+    "trash_undo_folders",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
@@ -333,12 +338,13 @@ pub(super) const FILE_ROW_BY_PATH_SQL: &str = "SELECT * FROM files WHERE path = 
 /// every fresh connection reads, which `task_2240_ui_handles_keep_the_default_cache` checks …
 pub const PAGE_CACHE_FLOOR_KIB: i64 = 2_000;
 
-/// … nor above 128 MiB, which holds `files` and `idx_files_path` up to about 300k rows.
-pub const PAGE_CACHE_CEILING_KIB: i64 = 128 * 1024;
+/// … nor above 32 MiB, which holds a whole pass up to about 60k rows. A larger DB's pass reads the rest again from the
+/// system's own cache of the file, which gives its memory back when something else needs it; this one never does.
+pub const PAGE_CACHE_CEILING_KIB: i64 = 32 * 1024;
 
 /// Task 2240 (D2): the page cache, in KiB, for a DB of `db_bytes`: the whole DB plus an eighth, within
 /// [`PAGE_CACHE_FLOOR_KIB`, `PAGE_CACHE_CEILING_KIB`]. The scan's working set (`files` and `idx_files_path`) is part of
-/// the DB, so the DB's size always covers it. SQLite fills the cache only with pages the connection reads, so its memory
+/// the DB, so below the ceiling the DB's size covers it. SQLite fills the cache only with pages the connection reads, so its memory
 /// follows what is read, up to this limit.
 pub fn page_cache_limit_kib(db_bytes: i64) -> i64 {
     let kib = db_bytes.max(0) / 1024;
@@ -952,14 +958,15 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// custody memory (`shared_folder_custody_seen:%`, task 2279 N1). That memory is device-wide and survives every
 /// local-state wipe, so counting it would keep `has_account_data` true after a completed sign-out — permanently,
 /// because the set only grows — and the next engine start would want a reset or refuse on Windows. B05e's share
-/// rows (`share_marks::SHARE_TRUST_ROWS`) survive a sign-out for the same reason and are not counted either, nor
+/// rows (`share_marks::SHARE_TRUST_ROWS`) and the notes of owed keys (`share_keys::SHARE_KEY_NOTES`) survive a sign-out
+/// for the same reason and are not counted either, nor
 /// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
 /// in neither list (`kept_marks`).
 pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
     let mut rows: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM sync_state
-             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
+             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5, ?6) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
             super::share_marks::keep_share_trust_rows_sql(),
             super::guide_mark::keep_guide_rows_sql()
         ),
@@ -968,7 +975,8 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
             OWNER_EMAIL_KEY,
             FINDER_REMOVAL_OWED_KEY,
             FINDER_DOMAIN_GONE_KEY,
-            FINDER_ACCEPTS_CLOSED_KEY
+            FINDER_ACCEPTS_CLOSED_KEY,
+            super::new_in_share::NEW_IN_SHARE_SENDING_KEY
         ],
         |row| row.get(0),
     )?;

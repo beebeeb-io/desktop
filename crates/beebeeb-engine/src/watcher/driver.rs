@@ -110,9 +110,10 @@ pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
         }
         _ => return,
     };
-    let item = item_id_of(bridge.db(), id).ok();
     let since = Instant::now();
     while since.elapsed() < LEAVES_WITHIN {
+        // Read inside the loop: an upload that lands meanwhile changes the row's id.
+        let item = item_id_of(bridge.db(), id).ok();
         let still_there = match entry_identity_at(path) {
             EntryIdentity::Names(there) => item.is_some() && item_id_of(bridge.db(), &there).ok() == item,
             EntryIdentity::Unreadable => true,
@@ -123,6 +124,17 @@ pub(crate) async fn until_it_left(bridge: &EngineBridge, event: &NotifyEvent) {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// 0.9.5: `event` takes an entry away from its path: the scan does not handle that delete again when the change journal
+/// names it, whatever becomes of the event.
+fn note_told(sync_root: &Path, event: &NotifyEvent) {
+    let (NotifyEvent::Delete { path, .. } | NotifyEvent::Rename { source: path, .. }) = event else {
+        return;
+    };
+    // Windows can spell the sync folder in another way than the scan does.
+    let as_scanned = crate::engine_bridge::relative_db_path(sync_root, path).map(|rel| sync_root.join(rel));
+    note_delete_told(as_scanned.as_deref().unwrap_or(path));
 }
 
 /// Drain NOTIFY events: debounce close-completions per path and dispatch
@@ -152,6 +164,9 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                if let Some(event) = &maybe_event {
+                    note_told(&sync_root, event);
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(event) = &maybe_event {
                     until_it_left(&bridge, event).await;
@@ -184,8 +199,9 @@ pub(super) async fn debounce_loop(
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
+                            let _one = one_delete_at_a_time();
                             bridge.trash_hold.delete_arrived();
-                            handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
+                            handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check);
                         }
                     }
                     Some(NotifyEvent::Rename { source, target, file_id, by_this_process }) => {

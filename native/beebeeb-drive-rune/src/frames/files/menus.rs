@@ -11,7 +11,9 @@ pub const SORT_MENU_W: f32 = 190.0;
 
 /// The file menu for the selection, by the board's rules (DW-0402):
 /// - Backups and service folders offer Open, Preview, Show in File Explorer and Details only;
-/// - several selected items leave out Rename, Version history… and Details;
+/// - several selected items leave out Share…, Copy link, Rename, Version history… and Details: a link or an
+///   invitation is to one item;
+/// - a folder leaves out Copy link (a link is to one file; Share… invites people to it) and Version history…;
 /// - Make available offline reads Remove from this PC when the item already is;
 /// - Free up space follows it when something selected has a copy on this PC;
 /// - a folder shared to be looked at only leaves out what would change or share its items, as Shared's own menu does.
@@ -34,13 +36,14 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
         Entry::item("keep-offline", "Make available offline")
     };
     let read_only = s.in_read_only_share();
+    let folder = items.iter().any(|i| i.is_folder);
     let mut entries = vec![open, preview, Entry::Sep];
-    if !read_only {
-        entries.extend([
-            Entry::item("share", "Share\u{2026}"),
-            Entry::item("copy-link", "Copy link"),
-            Entry::Sep,
-        ]);
+    if !read_only && !several {
+        entries.push(Entry::item("share", "Share\u{2026}"));
+        if !folder {
+            entries.push(Entry::item("copy-link", "Copy link"));
+        }
+        entries.push(Entry::Sep);
     }
     entries.push(keep);
     // Free up space, as File Explorer offers it: where something selected has a copy on this PC
@@ -69,7 +72,7 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
     }
     entries.push(Entry::item("move", "Move\u{2026}"));
     entries.push(Entry::item("duplicate", "Duplicate"));
-    if !several {
+    if !several && !folder {
         entries.push(Entry::item("versions", "Version history\u{2026}"));
     }
     entries.push(Entry::Sep);

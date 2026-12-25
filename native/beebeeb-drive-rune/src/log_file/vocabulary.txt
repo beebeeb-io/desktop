@@ -326,6 +326,7 @@ detail
 device
 device_folder_id
 device_id
+devices
 did
 differ
 differ_by_metadata
@@ -508,6 +509,7 @@ go
 goes
 going
 gone
+got
 graceful
 grant
 guard
@@ -610,6 +612,7 @@ keeps
 kept
 kept-folder
 key
+keys
 kind
 known
 landed
@@ -700,6 +703,7 @@ may
 mb
 meanwhile
 media
+member
 menu
 merged
 message

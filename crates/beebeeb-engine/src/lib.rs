@@ -129,6 +129,8 @@ pub mod watcher;
 pub mod windows_cf;
 pub mod write_token;
 
+/// Core's decimal size formatter: the app writes storage figures with it.
+pub use beebeeb_types::format_compact;
 #[cfg(any(test, feature = "direct-state-db"))]
 pub use free_up_space::free_up_space_blocking;
 #[cfg(target_os = "windows")]

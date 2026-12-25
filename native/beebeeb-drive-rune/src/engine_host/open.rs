@@ -35,6 +35,16 @@ use url::{Host, Url};
 
 use crate::shell::instance::{API_BASE_FLAG, API_BASE_GLUED};
 
+/// What the window says while an older version's list of files gets its new form ([`open`]).
+const PREPARING_WORDS: [&str; 2] = [
+    "Preparing your files for this version.",
+    "This happens once. Beebeeb opens when it is done.",
+];
+
+/// Shown behind "Beebeeb could not open its data on this computer."
+const NO_ROOM_WORDS: &str = "There is not enough room on the disk to prepare your files for this version. Nothing was \
+                             lost. Free up space and open Beebeeb again.";
+
 /// The handle, whose it is, and what the stored session said at start.
 pub struct Opened<C: CredentialStores> {
     pub engine: Arc<Engine<C>>,
@@ -443,6 +453,22 @@ pub fn open<C: CredentialStores>(
     if !identity.is_real() {
         let entries = stored_account_entries(&stores.for_account(identity, &account_id));
         bind_to_server(&state_dir, entries, api_base)?;
+    }
+    super::new_app_note::look(identity);
+    // An older version's database gets its new form here, with a window that says so: the main one needs the engine.
+    if beebeeb_engine::local_state::state_db_has_an_older_form(&state_dir) {
+        let folder = state_dir.clone();
+        let (done, room) = mpsc::channel();
+        crate::shell::platform::current().while_preparing(
+            crate::shell::identity::AppIdentity::CURRENT.product_name(),
+            PREPARING_WORDS,
+            Box::new(move || {
+                let _ = done.send(beebeeb_engine::local_state::give_state_db_todays_form(&folder));
+            }),
+        );
+        if room.recv() == Ok(false) {
+            return Err(OpenError::Failed(NO_ROOM_WORDS.to_string()));
+        }
     }
     let (host, messages) = ChannelHost::with_file_provider(wake, crate::shell::platform::current().file_provider());
     let config = EngineConfig {

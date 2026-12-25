@@ -51,11 +51,11 @@ fn each_tone_has_its_wash_ink_and_status_role() {
 }
 
 #[test]
-fn the_dot_is_drawn_in_the_ink_only_when_asked() {
+fn the_dot_is_drawn_in_its_mark_only_when_asked() {
     let t = theme(false);
     for tone in TONES {
         let rt = render(tone, true);
         let d = find(&rt, "p-dot").expect("dot");
-        assert!(close(d.fill, colors(tone, &t).1), "{tone:?}: dot colour");
+        assert!(close(d.fill, mark(tone, &t)), "{tone:?}: dot colour");
     }
 }

@@ -99,6 +99,7 @@ fn row(id: &str, name: &str) -> Row {
         size: "1 KB".into(),
         extra: Extra::Words(String::new()),
         pc: None,
+        newer_not_opened: false,
         bytes: None,
         at: None,
     }

@@ -509,3 +509,68 @@ fn a_read_that_answers_after_the_gate_closed_is_dropped() {
         ids(&rt.state)
     );
 }
+
+/// The engine rang: whether the window is drawn for it (`redraw::engine_woke`, as the running app asks).
+fn drawn_for_a_ring(rt: &mut Runtime<State>) -> bool {
+    let drawn = rt.update_if(crate::shell::redraw::engine_woke);
+    if drawn {
+        settle(rt);
+    }
+    drawn
+}
+
+/// win/094: an idle hour of checks that find nothing, with the word going Checking and back each time: the folder is
+/// read again after each, and the window is not drawn once. On a PC without a graphics card each draw was a second of
+/// whole-window frames. What a check does find is drawn, once.
+#[test]
+fn checks_that_find_nothing_draw_nothing_and_one_that_finds_a_file_draws_it() {
+    let shelf = Elsewhere::with(&["m-1.txt", "m-2.txt"]);
+    let (engine, mut rt) = window(&shelf);
+    a_check_finishes(&engine, &mut rt);
+    drawn_for_a_ring(&mut rt);
+    let reads = shelf.reads();
+    let mut drawn = 0;
+    for _ in 0..120 {
+        engine.set_inputs(inputs(EngineState::Checking));
+        drawn += u32::from(drawn_for_a_ring(&mut rt));
+        engine.set_inputs(inputs(EngineState::Idle));
+        drawn += u32::from(drawn_for_a_ring(&mut rt));
+    }
+    assert_eq!(shelf.reads(), reads + 120, "the folder was read again after each check");
+    assert_eq!(drawn, 0, "240 rings of an idle engine drew the window");
+
+    shelf.add(&["a-1.txt"]);
+    engine.set_inputs(inputs(EngineState::Checking));
+    drawn_for_a_ring(&mut rt);
+    engine.set_inputs(inputs(EngineState::Idle));
+    assert!(drawn_for_a_ring(&mut rt), "a file that arrived is drawn");
+    assert_eq!(ids(&rt.state), ["a-1.txt", "m-1.txt", "m-2.txt"]);
+}
+
+/// The same when the running app reads on a worker: the answer that says what is shown already draws nothing.
+#[test]
+fn a_reread_on_a_worker_that_found_the_same_rows_draws_nothing() {
+    let shelf = Elsewhere::with(&["m-1.txt"]);
+    let (engine, mut rt) = window(&shelf);
+    let let_one_read = read_on_a_worker(&mut rt, &shelf);
+    for new in [false, true] {
+        if new {
+            shelf.add(&["a-1.txt"]);
+        }
+        engine.set_inputs(inputs(EngineState::Checking));
+        drawn_for_a_ring(&mut rt);
+        engine.set_inputs(inputs(EngineState::Idle));
+        drawn_for_a_ring(&mut rt);
+        assert!(rt.state.folder_reads.pending.is_some(), "the read is out");
+        let_one_read.send(()).unwrap();
+        let mut drawn = false;
+        let began = std::time::Instant::now();
+        while rt.state.folder_reads.pending.is_some() {
+            drawn |= drawn_for_a_ring(&mut rt);
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "the read never answered");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(drawn, new, "drawn only for the read that found a file");
+    }
+    assert_eq!(ids(&rt.state), ["a-1.txt", "m-1.txt"]);
+}

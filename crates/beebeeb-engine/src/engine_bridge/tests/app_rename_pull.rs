@@ -407,3 +407,48 @@ fn a_file_and_a_folder_with_a_name_windows_refuses_are_renamed_through_the_queue
     // The new name follows the same rules.
     assert!(queued::rename(&bridge, &row(TOP), "still \"wrong\".txt").is_err());
 }
+
+/// W22 (b): a move here of a file whose name in the account is one Windows refuses has no entry on disk to move, so it
+/// is sent through the queue: the folder changes, the name in the account stays (the move carries no name).
+#[test]
+fn a_move_of_a_file_with_a_name_windows_refuses_changes_the_folder_only() {
+    use crate::file_ops::{is_in_the_folder_on_disk, queued, resolve, resolve_folder};
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), "http://127.0.0.1:9".into(), KEY);
+    let snapshot = serde_json::from_value(serde_json::json!({
+        "seq_id": 7,
+        "nodes": [
+            snap_node(&KEY, OTHER, "Other", None, true, 100),
+            snap_node(&KEY, TOP, "say \"hi\".txt", None, false, 100),
+        ],
+    }))
+    .unwrap();
+    pull(&bridge, &dir, &snapshot);
+    assert_eq!(path(&bridge, TOP), "say \"hi\".txt");
+
+    let row = resolve(bridge.db(), TOP).unwrap();
+    let folder = resolve_folder(bridge.db(), Some(OTHER)).unwrap();
+    if cfg!(target_os = "windows") {
+        assert!(
+            is_in_the_folder_on_disk(bridge.db(), &row, folder.as_ref()).unwrap(),
+            "nothing of it is on disk to move: the move goes through the queue"
+        );
+    }
+    let mut ids = Vec::new();
+    queued::move_items(&bridge, &[row], folder.as_ref(), &mut ids).unwrap();
+    assert_eq!(ids, vec![TOP.to_string()]);
+    assert_eq!(path(&bridge, TOP), "Other/say \"hi\".txt", "the folder changed");
+    assert_eq!(parent(&bridge, TOP).as_deref(), Some(OTHER));
+    let ops = bridge.db().list_operations_for_file(TOP).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, OperationKind::MoveFile);
+    assert_eq!(ops[0].parent_id.as_deref(), Some(OTHER));
+    assert_eq!(ops[0].target_path.as_deref(), Some("say \"hi\".txt"), "the name in the account stays");
+    let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
+    // A Mac sends the name along with a move, as in 0.9.4.
+    if !cfg!(target_os = "macos") {
+        assert_eq!(metadata["name_changed"], false, "the move sends no name");
+        assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
+    }
+    assert!(bridge.db().has_queued_local_rename(TOP).unwrap());
+}

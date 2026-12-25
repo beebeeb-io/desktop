@@ -1192,3 +1192,19 @@ async fn one_file_to_the_recycle_bin_is_a_delete() {
     let row = bridge.db().get_file(id).unwrap().unwrap();
     assert_eq!(row.status, FileStatus::Trashing, "the account trashes it");
 }
+
+/// 0.9.5: the mark that a file moved after its rename elsewhere gets, downloads nothing of it.
+#[test]
+fn a_moved_online_only_file_is_marked_in_sync_and_not_fetched() {
+    let mut qa = QaRoot::new(OwnBackups::default());
+    qa.item("0b5ec0de-0000-4000-8000-0000000000e1", "one.txt", false);
+    qa.connect();
+    let to = qa.path("two.txt");
+    std::fs::rename(qa.path("one.txt"), &to).unwrap();
+    assert_eq!(placeholders::placeholder_in_sync(&to), Some(false), "a rename takes the mark away");
+    placeholders::mark_in_sync_without_data_access(&to).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(placeholders::placeholder_in_sync(&to), Some(true));
+    assert_eq!(qa.fx.fetches.load(Ordering::SeqCst), 0, "nothing is fetched");
+    assert!(!placeholders::fully_on_disk(&to), "it is still only online");
+}

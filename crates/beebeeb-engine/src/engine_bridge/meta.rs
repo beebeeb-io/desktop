@@ -215,6 +215,17 @@ fn stored_material(
     if is_shared_item(db, id)? {
         return Err(EngineError::from(anyhow::anyhow!("item key is unavailable")));
     }
+    if matches!(
+        beebeeb_core::item_id::item_class(id),
+        Ok(beebeeb_core::item_id::ItemClass::Foreign)
+    ) && db.create_is_queued(id)?
+    {
+        return Ok((
+            file_key_for(master, id),
+            crate::content_record::ContentRecord::UNRECORDED,
+            None,
+        ));
+    }
     own_derived_material(master, id)
 }
 

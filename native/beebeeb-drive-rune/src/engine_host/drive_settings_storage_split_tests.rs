@@ -35,7 +35,7 @@ fn storage_insights_count_backups_photos_and_the_rest_like_the_sidebar() {
     assert_eq!(says("Backups").as_deref(), Some("9 MB · 1 file"), "backup bytes are not dropped");
     assert_eq!(says("Media").as_deref(), Some("230 KB · 2 files"), "photos and videos only");
     // Audio is a file now, as in the sidebar's split.
-    assert_eq!(says("Other").as_deref(), Some("700 bytes · 1 file"));
+    assert_eq!(says("Other").as_deref(), Some("700 B · 1 file"));
     assert_eq!(data.totals, "5 files · 9.2 MB");
 }
 
@@ -47,5 +47,5 @@ fn the_limit_rows_used_figure_counts_in_the_limit_unit() {
     // At the cap the used figure equals the limit, never above it.
     assert_eq!(binary_words(20 * GIB), "20 GB");
     assert_eq!(binary_words(512 * 1024 * 1024), "512 MB");
-    assert_eq!(binary_words(0), "0 bytes");
+    assert_eq!(binary_words(0), "0 B");
 }

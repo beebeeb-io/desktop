@@ -29,6 +29,7 @@ pub struct Details {
     pub added: Option<String>,
     pub where_: String,
     pub versions: Option<String>,
+    /// How it is shared: "Anyone with the link". Empty when that is not known: the panel then has no such row.
     pub shared: String,
     /// The Available offline card's second line: "Online only now · 1.2 MB".
     pub offline_note: String,
@@ -105,6 +106,9 @@ pub enum ActionError {
     OutOfReach,
     /// Undo of a move to Trash left it: its delete was sent, and it is in the Trash of who shared it.
     OwnersTrash,
+    /// Move to Trash left it: it goes for everybody and Undo could not bring it back, so the window asks first
+    /// (`shared_delete.rs`). Nothing was sent.
+    AskFirst,
 }
 
 /// What a person asked for, in the words the failure message uses (DW-0109: "Couldn't rename.").
@@ -332,6 +336,9 @@ pub trait FilesSource: Send + 'static {
     fn can_restore(&self, _id: &str) -> bool {
         true
     }
+    /// The person agreed that a delete in somebody else's folder is for everybody: `trash` does not answer
+    /// [`ActionError::AskFirst`] again in this session. A source that never does has nothing to remember.
+    fn agree_to_shared_deletes(&mut self) {}
     /// Copies of these, each next to its original; they arrive through [`FilesSource::changes`].
     /// `taken`: the folder's names as the window shows them.
     fn duplicate(&mut self, items: &[DriveItem], taken: &[&str]) -> Result<(), ActionError>;
@@ -366,6 +373,11 @@ pub trait FilesSource: Send + 'static {
     fn open_in_file_explorer(&mut self, folder: Option<&str>) -> Result<(), ActionError>;
     /// What accepted actions changed since the last call, oldest first.
     fn changes(&mut self) -> Vec<Change>;
+    /// Did something the sidebar or the rows draw come in since this was last asked? A source that answers later
+    /// says so once per arrival: the window draws only when it is told something changed. Default: never.
+    fn arrived(&mut self) -> bool {
+        false
+    }
     /// Does this source answer `keep_offline`, `free_up_space`, `trash`, `restore`, `copy_link` and `share_link`
     /// LATER (`Ok` is "accepted"; what happened arrives through [`FilesSource::changes`])? Then the window draws
     /// nothing of the change before that, and asks `changes` every frame. Default: answered in the call.
@@ -483,7 +495,7 @@ pub trait FilesSource: Send + 'static {
     /// Is this file kept on this PC AND are its bytes here, now? Open With hands only such a copy to another app. The
     /// engine answers from its own facts; the default, for a source with no engine, is the row's mark.
     fn kept_here(&self, item: &DriveItem) -> bool {
-        item.pc_status.as_deref() == Some("available_offline")
+        item.place() == Some("available_offline")
     }
     /// A session ended (a lock, a sign-out, another account): what it asked to start and has not begun goes.
     fn forget_starts(&mut self) {}
@@ -556,6 +568,10 @@ pub trait FilesSource: Send + 'static {
     /// (144b); `None` every call after, and for a source with no engine.
     fn take_rebuilt_notice(&mut self) -> Option<String> {
         None
+    }
+    /// Whether this start is the first after 0.8.x was updated to this app: true once.
+    fn take_new_app_notice(&mut self) -> bool {
+        false
     }
     /// The note over a folder a service manages (DW-0424).
     fn folder_notice(&self, _folder: Option<&str>) -> Option<super::protected::FolderNotice> {
@@ -1132,7 +1148,7 @@ impl FilesSource for FilesFixture {
     }
 
     fn kept_here(&self, item: &DriveItem) -> bool {
-        !self.not_here.contains(&item.id) && item.pc_status.as_deref() == Some("available_offline")
+        !self.not_here.contains(&item.id) && item.place() == Some("available_offline")
     }
 
     fn forget_starts(&mut self) {

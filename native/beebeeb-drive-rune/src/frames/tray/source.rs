@@ -10,6 +10,9 @@
 //! runs without an engine draw it. The running app's flyout reads the engine instead
 //! (`engine_host::EngineTraySource`, the words in `live.rs`); `FRAMES.md` lists what is wired.
 
+use crate::shell::tray::{SharePrompt, share_prompt};
+use crate::shell::update_notice::UpdateNotice;
+
 /// The states of the status block, in the board's order of frames, then the states of the
 /// running app that the board draws no frame for (`FRAMES.md`, "States the board does not
 /// draw").
@@ -50,7 +53,7 @@ pub enum Status {
     /// DW-1209.
     StorageFull { waiting: u32 },
     /// DW-1210.
-    UpdateAvailable { version: String },
+    UpdateAvailable(UpdateNotice),
     /// DW-1214: this version is too old to connect.
     UpdateRequired,
     /// DW-1211.
@@ -73,6 +76,8 @@ pub enum Status {
     KeysUnreadable,
     /// Signed in and unlocked, and sync is not running on this PC.
     NotSyncing,
+    /// DW-0532: up to date, and files only the person can open yet wait in folders they share.
+    NotShared(SharePrompt),
 }
 
 /// Why Recent changes shows no rows while there may be some (DW-1211: no file names while
@@ -109,10 +114,16 @@ pub enum Action {
     Resume,
     SyncAnyway,
     Review,
+    /// The question about files not shared yet.
+    ReviewShares,
     TryAgain,
     ShowProblems,
     AddStorage,
     RestartToUpdate,
+    /// The update's press after a step of it failed.
+    RetryUpdate,
+    /// The update cannot install here: its button opens the download page.
+    DownloadPage,
     Unlock,
     ChoosePlan,
     RetryExplorer,
@@ -125,11 +136,13 @@ impl Action {
             Action::Pause => "Pause",
             Action::Resume => "Resume",
             Action::SyncAnyway => "Sync anyway",
-            Action::Review => "Review\u{2026}",
+            Action::Review | Action::ReviewShares => "Review\u{2026}",
             Action::TryAgain | Action::RetryExplorer => "Try again",
             Action::ShowProblems => "Show",
             Action::AddStorage => "Add storage",
             Action::RestartToUpdate => "Restart to update",
+            Action::RetryUpdate => "Try again",
+            Action::DownloadPage => "Open download page",
             Action::Unlock => concat!("Unlock with ", beebeeb_engine::unlock_name!()),
             Action::ChoosePlan => "Choose a plan on beebeeb.io",
             Action::SignIn => "Sign in",
@@ -165,7 +178,7 @@ impl Status {
             Status::Stopped { .. } => "Sync stopped".into(),
             Status::StorageAlmostFull { .. } => "Storage almost full".into(),
             Status::StorageFull { .. } => "Your storage is full".into(),
-            Status::UpdateAvailable { version } => format!("Version {version} is available"),
+            Status::UpdateAvailable(update) => update.title(),
             Status::UpdateRequired => format!("Update {name}"),
             Status::Locked | Status::LockedSyncOff => format!("{name} is locked"),
             Status::NoPlan { .. } => "Choose a plan".into(),
@@ -175,6 +188,7 @@ impl Status {
             Status::NeedsRecoveryPhrase => "Master key needed".into(),
             Status::KeysUnreadable => "Can't read your keys".into(),
             Status::NotSyncing => "Sync isn't running".into(),
+            Status::NotShared(prompt) => prompt.title.clone(),
         }
     }
 
@@ -219,7 +233,7 @@ impl Status {
                 plural(*waiting, "change", "changes"),
                 os = beebeeb_engine::device_word!()
             ),
-            Status::UpdateAvailable { .. } => "Restart to apply the update.".into(),
+            Status::UpdateAvailable(update) => update.line(),
             Status::UpdateRequired => format!("This version of {name} is too old to connect. Update to continue."),
             Status::Locked => "Sync keeps running while it's locked.".into(),
             Status::LockedSyncOff => "Nothing syncs while it's locked.".into(),
@@ -232,6 +246,7 @@ impl Status {
                 )
             }
             Status::NoPlan { waiting: true } => "Waiting for your plan.".into(),
+            Status::NotShared(prompt) => prompt.line.clone(),
             Status::AddingToExplorer => format!("{name} adds itself to File Explorer after sign-in."),
             Status::ExplorerFailed { .. } => format!("Windows didn't finish adding {name} to File Explorer."),
             Status::SignedOut => "Enter your password to keep syncing. Nothing has been lost.".into(),
@@ -277,11 +292,16 @@ impl Status {
             Status::Paused { .. } => (Action::Resume, true),
             Status::WaitingMetered => (Action::SyncAnyway, false),
             Status::NeedsDecision { .. } => (Action::Review, true),
+            Status::NotShared(_) => (Action::ReviewShares, true),
             Status::Offline => (Action::TryAgain, false),
             Status::NeedsChoice { .. } | Status::Stopped { .. } => (Action::ShowProblems, true),
             Status::StorageAlmostFull { .. } => (Action::AddStorage, false),
             Status::StorageFull { .. } => (Action::AddStorage, true),
-            Status::UpdateAvailable { .. } => (Action::RestartToUpdate, false),
+            Status::UpdateAvailable(update) => match update.button()? {
+                "Try again" => (Action::RetryUpdate, false),
+                "Open download page" => (Action::DownloadPage, false),
+                _ => (Action::RestartToUpdate, false),
+            },
             Status::UpdateRequired => (Action::RestartToUpdate, true),
             Status::Locked | Status::LockedSyncOff => (Action::Unlock, true),
             Status::NoPlan { .. } => (Action::ChoosePlan, true),
@@ -303,7 +323,7 @@ impl Status {
             Status::Stopped { .. } => "stopped",
             Status::StorageAlmostFull { .. } => "storage almost full",
             Status::StorageFull { .. } => "storage full",
-            Status::UpdateAvailable { .. } => "update available",
+            Status::UpdateAvailable(..) => "update available",
             Status::UpdateRequired => "update required",
             Status::Locked | Status::LockedSyncOff => "locked",
             Status::NoPlan { .. } => "no plan yet",
@@ -313,6 +333,7 @@ impl Status {
             Status::NeedsRecoveryPhrase => "needs the master key",
             Status::KeysUnreadable => "can't read the keys",
             Status::NotSyncing => "not syncing",
+            Status::NotShared(_) => "files not shared yet",
         }
     }
 }
@@ -444,6 +465,8 @@ pub struct BoardFixture {
     frame: &'static str,
     /// The plans page was opened from DW-1213: the line reads "Waiting for your plan."
     plan_opened: bool,
+    /// Files not shared yet, as the shell's tray state says: in place of "Up to date" (DW-0532).
+    not_shared: Option<SharePrompt>,
     /// What was asked of it, for tests: the engine calls a real source would make.
     pub asked: Vec<String>,
 }
@@ -461,6 +484,7 @@ impl BoardFixture {
         Some(BoardFixture {
             frame,
             plan_opened: false,
+            not_shared: None,
             asked: Vec::new(),
         })
     }
@@ -478,6 +502,9 @@ impl TraySource for BoardFixture {
         let (mut status, changes) = frame_content(self.frame);
         if let Status::NoPlan { waiting } = &mut status {
             *waiting = self.plan_opened;
+        }
+        if let (Status::UpToDate { .. }, Some(prompt)) = (&status, &self.not_shared) {
+            status = Status::NotShared(prompt.clone());
         }
         Snapshot {
             button: status.action(),
@@ -509,6 +536,7 @@ impl TraySource for BoardFixture {
 
     fn follow(&mut self, shell: &crate::shell::tray::TrayInputs) {
         self.show(super::frame_for(shell));
+        self.not_shared = share_prompt(shell);
     }
 }
 
@@ -689,9 +717,7 @@ fn frame_content(frame: &str) -> (Status, Changes) {
         ),
         "DW-1209" => (Status::StorageFull { waiting: 9 }, rows(recent())),
         "DW-1210" => (
-            Status::UpdateAvailable {
-                version: "0.9.2".into(),
-            },
+            Status::UpdateAvailable(UpdateNotice::sample()),
             rows(recent()),
         ),
         "DW-1211" => (Status::Locked, Changes::Hidden(Hidden::Locked)),

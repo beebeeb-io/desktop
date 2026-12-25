@@ -206,6 +206,9 @@ fn handler(server: Arc<Mutex<Server>>, probe: Arc<StateDb>) -> Handler {
                     None => Reply::error(404, "not_found"),
                 }
             }
+            "GET" if path.starts_with("/api/v1/shared-folders/") && path.ends_with("/keys") => {
+                Reply::ok(json!({ "keys": [] }))
+            }
             "GET" if route.starts_with(CUSTODY) => match custody_of(&s, path.rsplit('/').next().unwrap_or_default()) {
                 Some(record) => Reply::ok(json!({ "owner_wrapped_folder_key": record, "key_version": 1 })),
                 None => Reply::error(404, "not_found"),
@@ -703,8 +706,8 @@ fn a_rebuilt_folder_link_read_for_a_session_that_ended_meanwhile_is_not_handed_o
     assert_eq!(f.count(MAKE_FOLDER_LINK), 1, "none was made");
     assert_eq!(
         f.count(LINKS),
-        2,
-        "the links were read under the old session, then nothing"
+        3,
+        "making the first link read them twice (also whether the folder is shared); then under the old session, then nothing"
     );
 }
 

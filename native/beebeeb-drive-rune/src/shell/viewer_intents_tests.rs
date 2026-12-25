@@ -300,13 +300,6 @@ fn links_that_are_not_in_drive_are_refused() {
     assert_eq!(resolve_in_folder("/Trips/notes.md", &here).as_deref(), Some("notes.md"));
 }
 
-#[test]
-fn office_commands_keep_the_routers_toast() {
-    let mut rt = runtime();
-    press(&mut rt, Intent::EditInSheets);
-    assert_eq!(toast(&mut rt).as_deref(), Some("Not built yet: Edit in Sheets"));
-}
-
 /// A command of the office editor that its source did not take: with an editor running on the open document it is a
 /// refusal, said as one; with none (the board's sample document) the router's toast stays.
 #[test]

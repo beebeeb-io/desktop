@@ -508,6 +508,10 @@ pub fn show(s: &mut State, setup: FinderSetup, reason: Option<FinderFailureReaso
 #[path = "finder_tests.rs"]
 mod tests;
 
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;
+
 /// dm-98: Settings "Turn off" keeps its result. A failed removal shows its error with Try again, and the folder macOS
 /// kept reaches the row and the settings file without the pane being opened again.
 #[cfg(test)]
@@ -653,7 +657,3 @@ mod turn_off_tests {
         );
     }
 }
-
-/// This page's own state (set-01's slot: a page task keeps what it holds open here).
-#[derive(Default)]
-pub struct Local;

@@ -6,9 +6,8 @@
 //! Counts only: the card never shows a name, a path or an id. Nothing here decides anything: every press is one ask of
 //! the engine (`engine_host::found_while_paused`), which refuses another account's data and a session that moved, and
 //! Upload and Keep carry only the ids the last review returned. A shipped build draws no sample card: the card exists
-//! only once the engine's review answered with held changes ([`Card::visible`]).
-
-#![allow(dead_code)] // lint is wrong here: built and tested ahead of its caller; nothing in a shipped build draws the card yet.
+//! only once the engine's review answered with held changes ([`Card::visible`]). Settings, Sync and File Explorer draws
+//! it (`frames/settings/kept_here.rs`), where the 0.8 app had it.
 
 use rune::{El, col, el, row};
 
@@ -182,6 +181,7 @@ pub fn view(card: &Card, press: fn(&mut State, Action), t: &Theme) -> Option<El>
             type_::BODY,
             if red { icons::red_text(t) } else { t.text_secondary },
         )
+        .wrap()
         .w_full()
     };
     let mut words = col().key("fwp-words").grow(1.0).min_w(0.0).gap(space::S4).child(kit::label(

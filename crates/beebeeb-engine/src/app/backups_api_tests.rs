@@ -50,6 +50,7 @@ fn the_six_known_folders_read_their_switch_their_stop_and_their_last_pass() {
             reason: "unknown".into(),
             at_ms: 5,
         }],
+        ..StateRead::default()
     };
     let enabled = vec!["documents".to_string(), "desktop".to_string()];
     let counted = std::cell::RefCell::new(Vec::new());
@@ -150,6 +151,8 @@ fn read_state_reads_the_layout_the_stops_and_the_marks_of_the_owner() {
         acknowledged: Vec::new(),
     })
     .unwrap();
+    assert!(read_state(&db).unwrap().last_pass.is_empty(), "a pass that only began is no last backup");
+    db.finish_backup_pass("documents", 1_700_000_000_000, 0).unwrap();
     let read = read_state(&db).unwrap();
     assert_eq!(
         read.root,

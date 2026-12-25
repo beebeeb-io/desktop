@@ -40,6 +40,8 @@ pub enum Dialog {
     Versions(Box<DriveItem>),
     /// Preview in the window (DW-0408, DW-0408b).
     Preview(Box<super::preview::Panel>),
+    /// The question before a delete in somebody else's folder that Undo cannot bring back.
+    SharedDelete(super::shared_delete::Asked),
 }
 
 /// New folder (DW-0417): where it goes. The name is `Actions::name_edit`.
@@ -267,7 +269,7 @@ impl State {
 
     /// A dialog that was open when the shell's session gate closed (New folder, Move to): it
     /// closes through the wiping path and its source is not asked. `true`: refused.
-    fn refused_in_a_dialog(&mut self) -> bool {
+    pub(super) fn refused_in_a_dialog(&mut self) -> bool {
         if !self.refused_without_session() {
             return false;
         }
@@ -661,7 +663,7 @@ fn sheet_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body:
 }
 
 /// The scrim and its card as the window's modal layer.
-fn layered(name: &str, scrim: El) -> El {
+pub(super) fn layered(name: &str, scrim: El) -> El {
     // The modal layer has the dialog's own key: one dialog opened from another (New folder from
     // Move to) is a new modal, so the keyboard goes to ITS first field. A modal's keys are heard
     // on the modal itself, not on the window under it.
@@ -918,5 +920,6 @@ pub fn layer(s: &State, t: &Theme) -> Option<El> {
         Dialog::Details(item) => super::facts::details(s, item, t),
         Dialog::Versions(item) => super::facts::versions(s, item, t),
         Dialog::Preview(panel) => super::preview::view(s, panel, t),
+        Dialog::SharedDelete(asked) => super::shared_delete::view(asked, t),
     })
 }

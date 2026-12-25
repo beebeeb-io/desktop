@@ -203,20 +203,56 @@ impl EngineBridge {
         item_contract: Option<FileContractState>,
     ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
-        self.enqueue_finder_operation(
-            kind,
-            Some(file_id),
-            target.parent_id,
-            Some(target.filename),
-            payload,
-            None,
-            None,
-            item_contract
-                .as_ref()
-                .and_then(|contract| contract.current_object_version_id.clone()),
-            crate::state_db::QueuedRow::Unchanged,
-        )
-        .map_err(land_error_to_anyhow)
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), None);
+        self.owe_members_a_moved_item(moved, &file_id);
+        let outcome = self
+            .enqueue_finder_operation(
+                kind,
+                Some(file_id.clone()),
+                target.parent_id,
+                Some(target.filename),
+                payload,
+                None,
+                None,
+                item_contract
+                    .as_ref()
+                    .and_then(|contract| contract.current_object_version_id.clone()),
+                crate::state_db::QueuedRow::Unchanged,
+            )
+            .map_err(land_error_to_anyhow)?;
+        Ok(outcome)
+    }
+
+    /// A move of `file_id` to the folder `parent`, before it is queued: the shared folders it goes into and the folder it
+    /// comes from. `None`: a rename, or into no shared folder. `place` as [`Self::for_members`] takes it.
+    fn move_for_members(
+        &self,
+        kind: &OperationKind,
+        file_id: &str,
+        parent: Option<&str>,
+        place: Option<&str>,
+    ) -> Option<(crate::owner_keys::publish::ForMembers, Option<String>)> {
+        if *kind != OperationKind::MoveFile {
+            return None;
+        }
+        let to = self.for_members(parent, place);
+        if to.is_empty() {
+            return None;
+        }
+        let from = self.db.get_file(file_id).ok().flatten().and_then(|row| row.parent_id);
+        Some((to, from))
+    }
+
+    /// The move is about to be queued: the keys of the item, and of all in it, are owed to those members.
+    fn owe_members_a_moved_item(
+        &self,
+        moved: Option<(crate::owner_keys::publish::ForMembers, Option<String>)>,
+        file_id: &str,
+    ) {
+        if let Some((to, from)) = moved {
+            let from = from.as_deref();
+            self.owe_member_keys(&to, file_id, crate::owner_keys::publish::Added::Moved { from });
+        }
     }
 
     /// A metadata-only modify's kind and payload: a move is a change of parent, read against
@@ -330,6 +366,7 @@ impl EngineBridge {
         if let Some((folder, name)) = was_at {
             payload["vacated_line"] = serde_json::json!({ "parent_id": folder, "name": name });
         }
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
         let mut op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -343,6 +380,7 @@ impl EngineBridge {
         // S0.4: a safe save's rename, new file and delete arrive within this; until then the
         // rename is not sent, and a file at the vacated path waits.
         op.next_retry_at = now_secs() + RENAME_SETTLE_SECS;
+        self.owe_members_a_moved_item(moved, &file_id);
         // L15/A14b: a rename or move of an existing item never claims the
         // owner-only copy (it may be foreign or already wrapped).
         match self
@@ -350,13 +388,15 @@ impl EngineBridge {
             .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref(), entry_at)?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: "queued for encrypted sync".to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: "queued for encrypted sync".to_string(),
+                })
+            }
         }
     }
 
@@ -402,7 +442,12 @@ impl EngineBridge {
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         let vacated_parent = row.and_then(|row| row.parent_id);
         // L15: said in the reply, and by the app once the server has the move (`owner_keys::note_owner_only_move`).
-        let owner_only = self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref());
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
+        let owner_only = if moved.is_some() {
+            None
+        } else {
+            self.owner_only_move_notice(&file_id, vacated_parent.as_deref(), target.parent_id.as_deref())
+        };
         if owner_only.is_some() {
             payload["owner_only"] = serde_json::Value::Bool(true);
             payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
@@ -418,18 +463,21 @@ impl EngineBridge {
             None,
             item_contract.and_then(|contract| contract.current_object_version_id),
         )?;
+        self.owe_members_a_moved_item(moved, &file_id);
         match self
             .db
             .enqueue_app_rename(&op, &file_id, old_path, new_path, target.parent_id.as_deref())?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
+                })
+            }
         }
     }
 
@@ -441,7 +489,10 @@ impl EngineBridge {
         target: &FinderWriteTarget,
         guard: crate::backup_protect::DriveGuard,
     ) -> Result<Option<(String, Option<FileContractState>)>, EngineError> {
-        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some())
+        let of_the_account = target.file_id.as_deref().is_some_and(|id| {
+            matches!(self.db.get_file(id), Ok(Some(row)) if row.status != crate::state_db::FileStatus::Trashing)
+        });
+        let the_items_own = (cfg!(target_os = "macos") || target.contents_path.is_some() || of_the_account)
             && is_left_out_only_when_new(&target.filename);
         if !self.is_stopping() && is_ignored_finder_name(&target.filename) && !the_items_own {
             return Ok(None);
@@ -701,10 +752,19 @@ impl EngineBridge {
         }
         let mut prepared =
             self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed, skip_same_content)?;
-        let owner_only = self
-            .db
-            .get_file(&file_id)?
-            .and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()));
+        let row = self.db.get_file(&file_id)?;
+        let from_parent = row.as_ref().and_then(|row| row.parent_id.clone());
+        let moved = if from_parent.as_deref() != target.parent_id.as_deref() {
+            let to = self.for_members(target.parent_id.as_deref(), None);
+            (!to.is_empty()).then(|| (to, from_parent.clone()))
+        } else {
+            None
+        };
+        let owner_only = if moved.is_some() {
+            None
+        } else {
+            row.and_then(|row| self.owner_only_move_notice(&file_id, row.parent_id.as_deref(), target.parent_id.as_deref()))
+        };
         if owner_only.is_some() {
             prepared.payload["owner_only"] = serde_json::Value::Bool(true);
             prepared.payload["owner_only_in"] = crate::owner_keys::owner_only_in(target.parent_id.as_deref(), &file_id);
@@ -716,6 +776,7 @@ impl EngineBridge {
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&target.filename);
+        self.owe_members_a_moved_item(moved, &file_id);
         self.seam("accept:before_tx");
         let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
@@ -798,13 +859,30 @@ impl EngineBridge {
             file_id,
             base_version_identifier,
             crate::backup_protect::DriveGuard::Check,
+            false,
+        )
+    }
+
+    /// [`Self::queue_finder_delete`] of an item that is deleted for good in Finder, out of the Trash. Only then does a file the account never had go with its last copy (`drop_never_sent_conn`).
+    pub fn queue_finder_delete_for_good(
+        &self,
+        file_id: &str,
+        base_version_identifier: Option<String>,
+    ) -> anyhow::Result<FinderWriteOutcome> {
+        self.queue_finder_delete_guarded(
+            file_id,
+            base_version_identifier,
+            crate::backup_protect::DriveGuard::Check,
+            true,
         )
     }
 
     /// [`Self::queue_finder_delete`] for the Windows watcher, which applied the drive rule itself. It queues the trash
     /// and marks the row, with everything in it, in one transaction: the watcher marks nothing itself.
     pub(crate) fn queue_finder_delete_decided(&self, file_id: &str) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_delete_guarded(file_id, None, crate::backup_protect::DriveGuard::Decided)
+        // The watcher saw it leave the disk: no Trash of the system's holds it for this account.
+        let for_good = cfg!(target_os = "macos");
+        self.queue_finder_delete_guarded(file_id, None, crate::backup_protect::DriveGuard::Decided, for_good)
     }
 
     fn queue_finder_delete_guarded(
@@ -812,6 +890,7 @@ impl EngineBridge {
         file_id: &str,
         base_version_identifier: Option<String>,
         guard: crate::backup_protect::DriveGuard,
+        for_good: bool,
     ) -> anyhow::Result<FinderWriteOutcome> {
         // see `queue_finder_create`'s identical guard.
         if self.is_stopping() {
@@ -830,7 +909,7 @@ impl EngineBridge {
                 .map(|held| held.token());
             if held.is_some() && held == base_version_identifier {
                 log_alias_resolved("delete", file_id, &server_id);
-                return self.queue_finder_delete_guarded(&server_id, base_version_identifier, guard);
+                return self.queue_finder_delete_guarded(&server_id, base_version_identifier, guard, for_good);
             }
             log_alias_delete_kept(file_id, &server_id);
             return Ok(FinderWriteOutcome::Ignored {
@@ -864,10 +943,30 @@ impl EngineBridge {
         {
             return Err(anyhow::Error::new(crate::backup_protect::DriveChangeRefused { message }));
         }
+        // Deleted for good with its folder: a file the account never had gets a delete that says so too. Else it goes up at
+        // the top level once the account lets go of the folder.
+        if for_good && cfg!(target_os = "macos") {
+            for inside in self.db.never_sent_inside(file_id)? {
+                self.queue_finder_delete_guarded(&inside, None, guard, true)?;
+            }
+        }
+        // A Mac: it is in the Trash already (the system asks again when an answer was lost, or the Trash is emptied). The
+        // first delete stays the only one: it alone knows what was in the Trash in a folder before it.
+        if cfg!(target_os = "macos")
+            && matches!(self.db.get_file(file_id)?, Some(row) if row.status == FileStatus::Trashing)
+            && !(for_good && self.db.unsent_trash_is_for_good(file_id, now_secs())?)
+        {
+            return Ok(FinderWriteOutcome::Ignored {
+                message: "the item is in the Trash already".to_string(),
+            });
+        }
         let mut payload = serde_json::json!({
             "operation": Op::Trash.as_str(),
             "base_version_identifier": base_version_identifier,
         });
+        if for_good {
+            payload[crate::state_db::FOR_GOOD_KEY] = serde_json::Value::Bool(true);
+        }
         apply_shared_context(&mut payload, item_contract.as_ref());
         // The row is `Trashing` in the transaction that queues the trash (audit L4), so
         // the change feed immediately presents the item under the trash

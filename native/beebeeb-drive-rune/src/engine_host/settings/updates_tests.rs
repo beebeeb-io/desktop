@@ -177,10 +177,9 @@ impl Rig {
 /// "a stop was not confirmed", so the download was never said (win-30). The fence's part of the check is
 /// `unconfirmed_by`'s own test.
 pub(crate) fn presence_of(engine: &Arc<Engine<MemoryCredentials>>) -> Arc<Presence> {
-    use beebeeb_engine::app::lock_api::LockState;
     let (now, steps, stops) = (engine.clone(), engine.clone(), engine.clone());
     Presence::from_fns(
-        move || (Some(now.session_turn()), now.lock_state() == LockState::Open),
+        move || (Some(now.session_turn()), super::presence::takes_presses(now.lock_state())),
         move || steps.session_steps_asked(),
         move || {
             stops.accounts().accounts.lock().map_or(true, |accounts| {
@@ -880,6 +879,9 @@ fn engine() -> Arc<Engine<MemoryCredentials>> {
     engine.restore();
     Arc::new(engine)
 }
+
+#[path = "updates_notice_tests.rs"]
+mod notice;
 
 /// The source's three methods and About on the part: without one (every test build, macOS, Linux) nothing of the
 /// updater is offered; with one, Check now and the channel go to it and About draws what it answered.

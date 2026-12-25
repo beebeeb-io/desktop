@@ -1,5 +1,6 @@
 //! Trashing, pruning, removed folders and the kept copies of a conflict (split out of `state_db.rs`).
 
+use super::trash_fold::{is_put_back_conn, put_back_conn};
 use super::*;
 
 /// A `files` row as a [`PrunedRow`]: these columns, through [`pruned_row`].
@@ -40,7 +41,7 @@ pub(super) fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Res
 
 /// Which rows in a folder [`subtree_conn`] gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Inside {
+pub(super) enum Inside {
     OfItsKind,
     /// The folder is gone for good: nothing in it has a place any more.
     All,
@@ -57,7 +58,7 @@ enum Inside {
 ///
 /// [`Inside::OfItsKind`]: what went to the Trash or comes back with the folder, so the person's own files in an own folder,
 /// and in a shared one the files of that share. A row found by its path alone is always of the folder's kind.
-fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) -> rusqlite::Result<Vec<PrunedRow>> {
+pub(super) fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) -> rusqlite::Result<Vec<PrunedRow>> {
     let root_path = root.path.trim_matches('/');
     if root_path.is_empty() {
         return Ok(Vec::new());
@@ -131,7 +132,7 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
 }
 
 /// `row` is live again, with its change-log row. `false`: it was not `Trashing`.
-fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
+pub(super) fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
     // Flip only Trashing rows: the restore must not touch live rows
     // that happen to sit in the subtree (e.g. a child the local
     // flow never parked), and a no-op must not mint a change row.
@@ -163,8 +164,29 @@ fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
     )?;
     // Moved to the Trash again it is a new trash, not one of an older version.
     conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
-    record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
+    super::files::record_out_of_trash_conn(conn, &row.file_id)?;
     Ok(true)
+}
+
+/// The folder `file_id` is live again, and something in it stays in the Trash. That is an item at the top of the Trash now,
+/// no longer in the folder: a change-log row each, or Finder keeps the ones it knew and shows them in the live folder.
+pub(super) fn log_what_stays_in_trash_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let stay: Vec<String> = conn
+        .prepare_cached(
+            "WITH RECURSIVE live(id) AS (
+                 SELECT file_id FROM files WHERE file_id = ?1 AND status != 'trashing'
+                 UNION
+                 SELECT f.file_id FROM live CROSS JOIN files f ON f.parent_id = live.id WHERE f.status != 'trashing'
+             )
+             SELECT f.file_id FROM live CROSS JOIN files f ON f.parent_id = live.id WHERE f.status = 'trashing'",
+        )?
+        .query_map(params![file_id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    for id in stay {
+        record_file_change_conn(&conn, &id, FpChangeKind::Modified, None)?;
+    }
+    Ok(())
 }
 
 /// 0.9.4: the folder `file_id` did not go to the Trash after all: it and what went with it are live again, but for what
@@ -230,7 +252,7 @@ impl StateDb {
     /// can never repair the descendants). Flips every `Trashing` row in the
     /// subtree (the row itself plus, for a folder, everything in it, found by
     /// `subtree_conn` as `mark_subtree_trashing` does) to `CloudOnly`,
-    /// records a `Modified` change per actual flip, and returns the flipped
+    /// records a change per actual flip (`files::record_out_of_trash_conn`), and returns the flipped
     /// rows deepest-first (children before parent). Rows not in `Trashing`
     /// are left untouched; a no-op flip records no change row. Same subtree
     /// matching contract as `mark_subtree_trashing` (children always stored
@@ -333,7 +355,7 @@ impl StateDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Look up the row to delete (its path + kind drives the subtree prune).
-        let Some(root) = pruned_row_conn(&tx, file_id)? else {
+        let Some(mut root) = pruned_row_conn(&tx, file_id)? else {
             tx.rollback()?;
             return Ok(SubtreeDelete::Done(Vec::new()));
         };
@@ -351,6 +373,15 @@ impl StateDb {
                 return Ok(SubtreeDelete::Unsent(unsent));
             }
         }
+
+        // 0.9.5: a folder put back here is live before the account restored it. Its rows are returned as items of the Trash,
+        // so its files stay on this PC, as new ones: they can be the last copies. Read before the queue forgets it.
+        let all_put_back = is_put_back_conn(&tx, &root.file_id)?;
+        let put_back = if root.is_dir && !all_put_back {
+            put_back_conn(&tx, false)?
+        } else {
+            HashSet::new()
+        };
 
         let mut removed: Vec<PrunedRow> = Vec::new();
         // Task 1697: capture each removed row's parent BEFORE its delete —
@@ -378,7 +409,7 @@ impl StateDb {
             tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
             Ok(())
         };
-        for d in inside {
+        for mut d in inside {
             // Spec §7.2 (final review): a row with a queued or parked Finder write is
             // kept; it is re-homed below only if its own folder is gone.
             if has_finder_write_conn(&tx, &d.file_id)? {
@@ -388,6 +419,7 @@ impl StateDb {
             tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
             drop_ops(&tx, &d.file_id)?;
             record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
+            d.was_trashing = d.was_trashing || all_put_back || put_back.contains(&d.file_id);
             removed.push(d);
         }
 
@@ -398,6 +430,7 @@ impl StateDb {
             tx.execute("DELETE FROM files WHERE file_id = ?1", params![root.file_id])?;
             drop_ops(&tx, &root.file_id)?;
             record_file_change_conn(&tx, &root.file_id, FpChangeKind::Deleted, root_old_parent)?;
+            root.was_trashing = root.was_trashing || all_put_back;
             removed.push(root);
         }
         rehome_orphaned_writes_conn(&tx)?;
@@ -682,6 +715,10 @@ impl StateDb {
     ///    UUID and removed by `process_due_operations`), so guards (2)/(3) miss
     ///    it — this freshness cutoff is what protects it.
     ///
+    /// 5. **Rows in a folder that was put back here** while the account still has to restore it (0.9.5): the snapshot
+    ///    leaves them out because the folder is in the Trash there. Once that restore is given up they go like any other,
+    ///    and are returned as rows of the Trash (`was_trashing`), so their files stay on this PC.
+    ///
     /// ## Empty-snapshot safety
     ///
     /// An EMPTY `seen` set against a NON-empty prunable own-tree is treated as a
@@ -747,8 +784,13 @@ impl StateDb {
         let mut removed_ids: HashSet<String> = HashSet::new();
         let mut pruned: Vec<PrunedRow> = Vec::new();
 
-        let absent = candidates.into_iter().filter(|row| !seen_file_ids.contains(&row.file_id)).collect();
-        for row in with_places_conn(&tx, absent)? {
+        let to_restore = put_back_conn(&tx, true)?;
+        let put_back = put_back_conn(&tx, false)?;
+        let absent = candidates
+            .into_iter()
+            .filter(|row| !seen_file_ids.contains(&row.file_id) && !to_restore.contains(&row.file_id))
+            .collect();
+        for mut row in with_places_conn(&tx, absent)? {
             if !removed_ids.insert(row.file_id.clone()) {
                 continue; // already removed as a descendant of an earlier folder
             }
@@ -769,7 +811,7 @@ impl StateDb {
                 // the server trash's content (recoverable), not dead rows; deleting them
                 // would erase the trash view's folder contents. 0.9.3: found by their parent
                 // (`subtree_conn`), so another folder at the same path keeps what is in it.
-                for d in subtree_conn(&tx, &row, Inside::OfItsKind)? {
+                for mut d in subtree_conn(&tx, &row, Inside::OfItsKind)? {
                     if d.was_trashing {
                         continue;
                     }
@@ -791,6 +833,7 @@ impl StateDb {
                             .flatten();
                         tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
                         record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
+                        d.was_trashing = put_back.contains(&d.file_id);
                         pruned.push(d);
                     }
                 }
@@ -808,6 +851,7 @@ impl StateDb {
                 .flatten();
             tx.execute("DELETE FROM files WHERE file_id = ?1", params![row.file_id])?;
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, old_parent)?;
+            row.was_trashing = put_back.contains(&row.file_id);
             pruned.push(row);
         }
         rehome_orphaned_writes_conn(&tx)?;

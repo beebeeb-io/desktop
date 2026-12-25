@@ -64,9 +64,16 @@ impl EngineBridge {
         self.db.set_unsent_keeping(&keeping)?;
         // Until then it is what it was: an item in the Trash. One that was not there yet goes there now.
         let _landing = trash_landing();
-        let marked = self.db.mark_subtree_trashing(file_id)?;
+        let put_back = self.db.put_back_here()?;
+        let mut marked = self.db.mark_subtree_trashing(file_id)?;
+        let ids = marked.iter().map(|row| row.file_id.clone()).collect();
+        // One that was put back here is in the Trash again: its files stay, as after the delete itself.
+        for row in &mut marked {
+            row.was_trashing = put_back.contains(&row.file_id);
+        }
+        let marked = leave_what_was_put_back(&self.db, sync_root, marked);
         remove_pruned_placeholders(&self.db, sync_root, &marked);
-        Ok(marked.into_iter().map(|row| row.file_id).collect())
+        Ok(ids)
     }
 
     /// The deletes that wait for a file that could not be kept, once their time is over. One row is read when there is none.

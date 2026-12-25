@@ -650,6 +650,12 @@ mod removals;
 mod unsent_before_delete;
 pub use unsent_before_delete::{SubtreeDelete, UnsentCopy, UnsentFile, UnsentKeeping};
 mod trash_fold;
+// 0.9.5: an item taken out of the Trash, with what went there with it.
+mod put_back;
+#[cfg(target_os = "macos")]
+pub(crate) use put_back::{ASK_WHAT_STAYS_KEY, ids_of_listed};
+pub(crate) use trash_fold::FOR_GOOD_KEY;
+pub use put_back::PutBack;
 // 0.9.4: the deletes that were not done, listed for the person.
 mod refused_deletes;
 pub use refused_deletes::{DeleteEnd, RefusedDelete};
@@ -662,6 +668,9 @@ mod search_push;
 mod search_recent;
 mod share_marks;
 pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
+// The items whose key a shared folder is still owed, and the ones answered "Not now" to (W16).
+mod share_keys;
+pub use share_keys::OwedShareKey;
 // Task 2523: copies on this PC whose agreed content is behind the current version.
 mod stale_copies;
 pub use stale_copies::StaleCopy;
@@ -677,7 +686,7 @@ pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 mod moved_places;
 mod shared_container;
 pub use moved_places::{
-    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_places_freed,
+    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_entry_gone, note_places_freed,
     take_places_freed,
 };
 // dc-103c: placeholders holding ranges of a version the server moved past.
@@ -707,6 +716,9 @@ pub(crate) mod folder_digests;
 pub(crate) mod backup_digest_cache;
 // LD-133: each backup folder's last completed scan, kept across restarts.
 mod backup_scan_stats;
+// What waits and what could not be backed up, for the Backups page.
+mod backup_failures;
+pub use backup_failures::{BackupDropNote, BackupFailure, BackupPassEnd, BackupUploadCounts};
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;
@@ -727,7 +739,7 @@ mod ended_shares;
 pub use ended_shares::EndedShares;
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;
-pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
+pub use held_overview::{DOWNLOAD_AGAIN, HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 // What the Uploads panel cancels: a NEW file never in Beebeeb (its change, its row), and the sizes it shows.
 mod unsent_cancel;
 // The saves of a file an app is still writing: sent once it rests.
@@ -741,6 +753,7 @@ pub use new_in_share::PlaceOfNew;
 mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
+pub use release_refused::OldStops;
 pub use release_refused::RefusedShared;
 // A refused edit in the sync folder: kept both.
 #[cfg(not(target_os = "macos"))]
@@ -762,11 +775,12 @@ pub use types::{
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NO_CONNECTION, NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
-    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
     WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
+pub use types::{SERVER_TIME_UNKNOWN, date_is_known};
 mod types_surface;
 pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 

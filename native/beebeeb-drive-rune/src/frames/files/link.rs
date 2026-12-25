@@ -162,6 +162,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             Ok(link) => {
                 // The one place a link leaves for: the clipboard. Dropped (and wiped) right after.
                 tx.copy(link.expose());
+                // The item has a link now: the lists of Shared, which say who can open it, are read again.
+                s.frames.shared.reread_due = true;
                 s.show_toast(Toast::LinkCopied, tx);
             }
             Err(why) => {

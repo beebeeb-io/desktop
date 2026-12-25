@@ -54,6 +54,7 @@ pub mod scenes_waveb;
 pub mod select_bar;
 pub mod session;
 pub mod share;
+pub mod shared_delete;
 pub mod sorting;
 pub mod source;
 pub mod to_trash;
@@ -61,6 +62,8 @@ pub mod toolbar;
 pub mod uploads;
 pub mod window;
 
+#[cfg(test)]
+mod offer_tests;
 #[cfg(test)]
 mod actions_tests;
 #[cfg(test)]
@@ -191,6 +194,9 @@ pub enum Toast {
     /// "Unsaved changes to 2 files were kept on this PC.": the office editor's notice after unlock, for that many
     /// files (`frames::office::edit::recovery`).
     KeptEdits(u16),
+    /// What the question before sharing ended in ("5 files shared with ...", "Not shared. ..."): its line is
+    /// `SharedUi::waiting`.
+    OnlyYours,
 }
 
 impl Toast {
@@ -199,6 +205,7 @@ impl Toast {
         std::time::Duration::from_secs(match self {
             Toast::Trashed => 6,
             Toast::Failed(..) | Toast::ReadOneAtATime | Toast::UploadCancelled | Toast::KeptEdits(_) => 8,
+            Toast::OnlyYours => 6,
             _ => 3,
         })
     }
@@ -835,7 +842,7 @@ impl State {
     ) -> Option<f32> {
         let opening = self.folder_reads.opening.take();
         if opening.is_some_and(|o| o.cached) && listing.folder.id == self.listing.folder.id {
-            return self.take_reread(listing, error);
+            return self.take_reread(listing, error).1;
         }
         let reveal = self.actions.reveal.take();
         (self.listing, self.list_error) = match error {

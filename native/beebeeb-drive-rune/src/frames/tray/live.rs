@@ -22,6 +22,8 @@ use chrono::{DateTime, Datelike, Local as LocalTime, TimeZone, Weekday};
 
 use super::source::{Action, Change, Changes, Hidden, MAX_ROWS, Origin, Snapshot, Status, Tile, What};
 use crate::frames::global::source::size_words;
+use crate::shell::tray::SharePrompt;
+use crate::shell::update_notice::UpdateNotice;
 
 /// The session gate, as the engine says it (`signin::gate::GateState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +145,11 @@ pub struct Facts {
     /// The state database exists and could not be read (not "nothing has synced yet"): the list says so
     /// and offers Try again, never an empty list.
     pub unreadable: bool,
+    /// Files only the person can open yet wait in folders they share (`shell::tray::share_prompt` of the shell's tray
+    /// state).
+    pub not_shared: Option<SharePrompt>,
+    /// The update on offer (`shell::update_notice`).
+    pub update: Option<UpdateNotice>,
 }
 
 /// "Open in Finder" is on when the shell says Beebeeb is in the file manager or the macOS Finder setup is `Ready`
@@ -224,6 +231,10 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
     if local.conflicts > 0 {
         return Status::NeedsDecision { files: local.conflicts };
     }
+    // DW-1201: "needs a decision and update available over any of the quieter states".
+    if let Some(update) = &facts.update {
+        return Status::UpdateAvailable(update.clone());
+    }
     // DW-1208: "At 90% of the plan, warn once, plainly".
     if let Some((used, quota)) = facts.storage
         && quota > 0
@@ -252,6 +263,10 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
         };
     }
     if facts.report == Report::Idle {
+        // DW-0532: after everything about sync itself, before "Up to date".
+        if let Some(prompt) = &facts.not_shared {
+            return Status::NotShared(prompt.clone());
+        }
         return Status::UpToDate {
             files: local.files,
             last_change: newest(Some(local)).map(|at| last_change(at, now)),
@@ -273,11 +288,14 @@ fn offered(action: Action, gate: Gate) -> bool {
         Action::Pause
         | Action::Resume
         | Action::Review
+        | Action::ReviewShares
         | Action::ShowProblems
         | Action::TryAgain
         | Action::AddStorage
         | Action::ChoosePlan
         | Action::RestartToUpdate
+        | Action::RetryUpdate
+        | Action::DownloadPage
         | Action::SyncAnyway => true,
         Action::SignIn => gate == Gate::SignedOut,
         Action::Unlock => gate == Gate::Locked,
@@ -462,6 +480,9 @@ fn weekday(day: Weekday) -> &'static str {
 /// A row's time as the board writes it (DW-1201): now, 2 min, 44 min, 2 h, Yesterday, a weekday
 /// within 7 days, then 26 Oct (and the year, when it is another year's). Days are this PC's.
 pub fn when(at: i64, now: DateTime<LocalTime>) -> String {
+    if !beebeeb_engine::state_db::date_is_known(at) {
+        return String::new();
+    }
     let Some(then) = LocalTime.timestamp_opt(at, 0).single() else {
         return String::new();
     };

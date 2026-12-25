@@ -176,7 +176,7 @@ fn signin_device_qr_has_no_code() {
     }
     assert_eq!(
         asking_as(),
-        device_request_name().unwrap_or_else(|| THIS_COMPUTER.to_string())
+        device_request_name(crate::shell::identity::engine_identity()).unwrap_or_else(|| THIS_COMPUTER.to_string())
     );
     assert_eq!(
         on_event(DeviceRequestEvent::Tick { seconds_left: 9 }, "Invented-PC", &shown),

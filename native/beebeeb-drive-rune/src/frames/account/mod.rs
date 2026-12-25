@@ -92,7 +92,7 @@ pub enum Pane {
     DeleteLink,
     DeleteScheduled,
     DeleteUndone,
-    /// Security › Approve a sign-in: the code (DW-A12).
+    /// Security › Sign in a new device: the code (DW-A12).
     ApproveCode,
     /// The request under review and how it ended (DW-A13 to DW-A17), over Sign-in and security.
     ApproveReview,
@@ -1079,6 +1079,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (pane_el, overlay) = match pane {
         // Nothing answers for it: said inside the settings shell, where the sidebar leads back.
         _ if state == source::PaneState::Unwired => (unbuilt_pane(pane, &t), None),
+        // Account's failed page keeps its sign-out rows, so the question they open is drawn over it.
+        Pane::Account if state == source::PaneState::Failed => {
+            overview::failed(source, dialog, &ui.signing_out, &ui.unsaved_name, &t)
+        }
         _ if state != source::PaneState::Ready => (state_page(pane, state, source, form, &t), None),
         Pane::Account => overview::page(source, dialog, &ui.signing_out, &ui.unsaved_name, &ui.pages.overview, &t),
         Pane::Security => {

@@ -30,10 +30,9 @@
 //! - **Unix:** `libc::kill(pid, 0)` — returns success if the process
 //!   exists (even if owned by another user, in which case errno is
 //!   `EPERM`, not `ESRCH`).
-//! - **Windows:** conservatively returns `true` (lock is not broken).
-//!   A user with a stale lock from a crashed process must delete the
-//!   file by hand. TODO: switch to `OpenProcess` + `GetExitCodeProcess`
-//!   once we ship the Windows installer.
+//! - **Windows:** `OpenProcess` + `GetExitCodeProcess`. A lock that does
+//!   not parse (0.8.x wrote it in place) is held only while another
+//!   Beebeeb program runs.
 
 use std::fs;
 use std::path::PathBuf;
@@ -77,7 +76,7 @@ impl LockFile {
     fn acquire_at(path: PathBuf, agent: &str) -> Result<Self, String> {
         // If a prior lock exists, decide whether to break it.
         if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|e| format!("read existing lock {}: {e}", path.display()))?;
+            let raw = read_settled(&path).map_err(|e| format!("read existing lock {}: {e}", path.display()))?;
             match serde_json::from_str::<LockContents>(&raw) {
                 // An empty or all-NUL lock is a write cut short by a crash or power loss: nobody holds it.
                 Err(_) if is_blank(&raw) => {
@@ -102,6 +101,11 @@ impl LockFile {
                         prior_agent = prior.agent,
                         "stale .beebeeb-sync.lock found; previous agent crashed — overwriting"
                     );
+                }
+                // 0.8.x wrote its lock in place, so a power cut can leave half of one. Nobody holds it when no
+                // Beebeeb program runs.
+                Err(_) if !damaged_lock_is_held() => {
+                    tracing::warn!("damaged .beebeeb-sync.lock found and no other agent runs; overwriting");
                 }
                 Err(e) => {
                     // We cannot tell who holds an unreadable lock, so it is held, not free: refuse and say so.
@@ -130,15 +134,77 @@ impl LockFile {
     }
 }
 
-/// Whether [`LockFile::acquire`] would refuse now: the lock in `state_dir` names a live process, or it is there and
-/// cannot be read. Reads only: it never writes and never breaks a stale lock (`sync_root_port`, step 4 of a start).
+/// Whether [`LockFile::acquire`] would refuse now: the lock in `state_dir` names a live process, or it is there,
+/// cannot be read and may be somebody's ([`damaged_lock_is_held`]). Reads only: it never writes and never breaks a stale lock (`sync_root_port`, step 4 of a start).
 pub fn held_by_a_live_process(state_dir: &std::path::Path) -> bool {
-    match fs::read_to_string(state_dir.join(crate::state_paths::LOCK_FILENAME)) {
-        // An unparseable lock is held (as `acquire` refuses it); a lock naming this process is our own, not held.
-        Ok(raw) => serde_json::from_str::<LockContents>(&raw).map_or(!is_blank(&raw), |prior| {
-            prior.pid != process::id() && pid_alive(prior.pid)
-        }),
+    match read_settled(&state_dir.join(crate::state_paths::LOCK_FILENAME)) {
+        // An unparseable lock is held where `acquire` refuses it; a lock naming this process is our own, not held.
+        Ok(raw) => serde_json::from_str::<LockContents>(&raw).map_or_else(
+            |_| !is_blank(&raw) && damaged_lock_is_held(),
+            |prior| prior.pid != process::id() && pid_alive(prior.pid),
+        ),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The lock's text, read again for a moment while it does not parse: an older program writes it in place, so a read
+/// can fall in the middle of that write. Bytes that are no text are damage too, not a file that cannot be read.
+fn read_settled(path: &std::path::Path) -> std::io::Result<String> {
+    let mut tries = 0;
+    loop {
+        let raw = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+        tries += 1;
+        if tries == 4 || is_blank(&raw) || serde_json::from_str::<LockContents>(&raw).is_ok() {
+            return Ok(raw);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Whether a lock that does not parse may still be somebody's. Windows: only while another process of this app's own
+/// program name (the 0.8.x app had the same one), or `bb`, runs for this user. Elsewhere nothing can tell: held.
+#[cfg(not(windows))]
+fn damaged_lock_is_held() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn damaged_lock_is_held() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+
+    let Some(own) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned()))
+    else {
+        return true;
+    };
+    // SAFETY: the snapshot handle is ours and closed below; `entry` is a stack local with its size set, as the calls
+    // ask, and they write into it only.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return true;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let first = Process32FirstW(snapshot, &mut entry);
+        let mut held = first.is_err();
+        let mut more = first.is_ok();
+        while more && !held {
+            let end = entry.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            // `pid_alive` also leaves out another person's process: this one may not open it.
+            held = entry.th32ProcessID != process::id()
+                && (name.eq_ignore_ascii_case(&own) || name.eq_ignore_ascii_case("bb.exe"))
+                && pid_alive(entry.th32ProcessID);
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        held
     }
 }
 
@@ -256,6 +322,8 @@ mod tests {
         }
     }
 
+    /// Windows asks which programs run instead (`damaged_lock_is_held`).
+    #[cfg(not(windows))]
     #[test]
     fn unparseable_lock_is_held_and_acquire_says_so() {
         let d = dir();

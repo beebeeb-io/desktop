@@ -25,6 +25,11 @@ pub fn iso(secs: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// [`iso`] of a row's date; empty while it is not known ([`state_db::date_is_known`]).
+fn row_date(secs: i64) -> String {
+    if state_db::date_is_known(secs) { iso(secs) } else { String::new() }
+}
+
 pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -158,12 +163,29 @@ pub fn with_queue(mut local: Option<LocalState>, upload_queued: bool) -> Option<
     local
 }
 
+/// The copy on this device is older than the version in Beebeeb, which this account can't open: it never looks up to date.
+fn with_newer(local: Option<LocalState>, newer: bool) -> Option<LocalState> {
+    match local {
+        Some(LocalState::Downloaded) if newer => Some(LocalState::NewerNotOpened),
+        Some(LocalState::AvailableOffline) if newer => Some(LocalState::NewerNotOpenedKept),
+        local => local,
+    }
+}
+
+/// [`with_newer`] for one file's item, asked of the state database.
+pub fn mark_newer_not_opened(db: &StateDb, item: &mut DriveItem) {
+    if !item.is_folder && matches!(item.local, Some(LocalState::Downloaded | LocalState::AvailableOffline)) {
+        item.local = with_newer(item.local.take(), db.newer_not_opened(&item.id).unwrap_or(false));
+    }
+}
+
 fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     // dc-136b: the honest state of a row whose newest server name did not decrypt.
     item.name_unreadable = db.name_unreadable(&entry.file_id).unwrap_or(false).then_some(true);
     if !entry.is_dir() && entry.status == FileStatus::Local {
         let queued = db.sync_folder_upload_queued(&entry.file_id).unwrap_or(false);
         item.local = with_queue(item.local.take(), queued);
+        mark_newer_not_opened(db, item);
     }
     kept_folder_mark(db, entry, item);
 }
@@ -190,11 +212,12 @@ fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     }
 }
 
-/// `queued_local` for a whole listing: the two marks are read once for the folder (`unreadable_name_ids_in_folder`,
-/// `sync_folder_upload_queued_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
+/// `queued_local` for a whole listing: the marks are read once for the folder (`unreadable_name_ids_in_folder`,
+/// `sync_folder_upload_queued_ids_in_folder`, `newer_not_opened_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
 struct RowMarks {
     unreadable: std::collections::HashSet<String>,
     queued: std::collections::HashSet<String>,
+    newer: std::collections::HashSet<String>,
 }
 
 impl RowMarks {
@@ -202,6 +225,7 @@ impl RowMarks {
         Self {
             unreadable: db.unreadable_name_ids_in_folder(parent_id).unwrap_or_default(),
             queued: db.sync_folder_upload_queued_ids_in_folder(parent_id).unwrap_or_default(),
+            newer: db.newer_not_opened_ids_in_folder(parent_id).unwrap_or_default(),
         }
     }
 
@@ -209,6 +233,7 @@ impl RowMarks {
         item.name_unreadable = self.unreadable.contains(&entry.file_id).then_some(true);
         if !entry.is_dir() && entry.status == FileStatus::Local {
             item.local = with_queue(item.local.take(), self.queued.contains(&entry.file_id));
+            item.local = with_newer(item.local.take(), self.newer.contains(&entry.file_id));
         }
     }
 }
@@ -250,7 +275,7 @@ pub fn item_from(entry: &FileEntry, contract: Option<&FileContractState>, child_
         is_folder,
         size: (!is_folder).then_some(entry.size_bytes.max(0)),
         child_count: if is_folder { child_count } else { None },
-        modified_at: iso(entry.modified_at),
+        modified_at: row_date(entry.modified_at),
         mime,
         shared,
         // What another person shares is not in Finder, so a Mac never says it is kept (`app::kept_api`).
@@ -387,7 +412,11 @@ pub fn live_rows_pinned(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, DriveErr
 /// [`live_rows_pinned`] with each row's `server_created_at` (the server's creation time, `None` while no list carried
 /// it), from the same read: Photos dates a photo by it.
 pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>)>, DriveError> {
-    let rows = db.file_overview_rows_dated().map_err(DriveError::db)?;
+    Ok(live_of(db.file_overview_rows_dated().map_err(DriveError::db)?))
+}
+
+/// The live ones of all rows (see [`live_rows`]).
+fn live_of(rows: Vec<(FileEntry, bool, Option<i64>)>) -> Vec<(FileEntry, bool, Option<i64>)> {
     let mut kept = Vec::new();
     // Per (kind, path): the best row the server has not confirmed, kept only when no server row shares the path.
     let mut unsent: HashMap<(bool, String), (FileEntry, bool, Option<i64>)> = HashMap::new();
@@ -420,7 +449,7 @@ pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>
             .filter(|(key, _)| !served.contains(key))
             .map(|(_, e)| e),
     );
-    Ok(kept)
+    kept
 }
 
 /// Whether `a` should stay at a shared path instead of `b` (rows the server has not confirmed; a confirmed row never
@@ -468,8 +497,11 @@ pub fn drop_absent_rows_with(
         if seen.contains(&file_id) {
             continue;
         }
-        if ops.iter().any(|op| op.paused || op.attempts < op.max_attempts) {
-            continue; // still in flight: the snapshot cannot contradict it
+        if ops
+            .iter()
+            .any(|op| op.paused || op.attempts < op.max_attempts || op.waits_for_folder)
+        {
+            continue; // still in flight, or it goes on now that its folder is live: the snapshot cannot contradict it
         }
         let Some(entry) = db.get_file(&file_id)? else {
             continue;
@@ -734,7 +766,7 @@ pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveErro
     for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: iso(date),
+            taken_at: row_date(date),
             item,
         });
     }
@@ -913,15 +945,18 @@ pub fn storage_category(path: &str, name: &str, backups: &[String]) -> StorageCa
     }
 }
 
-/// Files, Photos and Backups bytes from the mirror (the meter's split), over the same rows Insights counts
-/// (never a device's manifest in Backups). The three add up to Insights' local total.
-pub fn storage_split(db: &StateDb) -> Result<(i64, i64, i64), DriveError> {
+/// The sidebar's two figures, from one read of every row, so asked for only after a change: the files kept on this device
+/// (pinned, own or inherited), and the Files, Photos and Backups bytes (the meter's split), over the same rows
+/// Insights counts (never a device's manifest in Backups). The three add up to Insights' local total.
+pub fn sidebar_figures(db: &StateDb) -> Result<(u32, (i64, i64, i64)), DriveError> {
     let backups = backups_root_paths(db)?;
     let tree = crate::backup_protect::BackupsTree::read(db);
+    let rows = db.file_overview_rows_dated().map_err(DriveError::db)?;
+    let kept = rows.iter().filter(|(e, pinned, _)| *pinned && e.item_kind == ItemKind::File).count() as u32;
     let (mut files, mut photos, mut backup_bytes) = (0i64, 0i64, 0i64);
-    for row in live_rows(db)?
+    for (row, _, _) in live_of(rows)
         .iter()
-        .filter(|r| !r.is_dir() && !tree.is_hidden(&r.path))
+        .filter(|(r, _, _)| !r.is_dir() && !tree.is_hidden(&r.path))
     {
         let size = row.size_bytes.max(0);
         match storage_category(&row.path, &leaf_name(row), &backups) {
@@ -930,7 +965,7 @@ pub fn storage_split(db: &StateDb) -> Result<(i64, i64, i64), DriveError> {
             StorageCategory::Files => files += size,
         }
     }
-    Ok((files, photos, backup_bytes))
+    Ok((kept, (files, photos, backup_bytes)))
 }
 
 /// The counts the status line shows, read through indexed counts.
@@ -954,18 +989,6 @@ pub fn sync_counts(db: &StateDb) -> SyncCounts {
         conflicts: count(FileStatus::Conflict),
         on_hold: db.count_operations_on_hold().unwrap_or(0),
     }
-}
-
-/// Files kept on this device (pinned, own or inherited). Reads every row, so the emitter asks only
-/// after a change.
-pub fn available_offline_count(db: &StateDb) -> u32 {
-    db.file_overview_rows()
-        .map(|rows| {
-            rows.iter()
-                .filter(|(e, pinned)| *pinned && e.item_kind == ItemKind::File)
-                .count() as u32
-        })
-        .unwrap_or(0)
 }
 
 /// `drive_sync_summary`'s phase, from the engine's mirrored state and the counts.

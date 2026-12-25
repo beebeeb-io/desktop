@@ -443,8 +443,8 @@ fn unreadable_files(files: &UnreadableFiles, product: &str) -> (String, String, 
         listed = format!("{listed} and {last}");
     }
     let title = match count {
-        1 => "1 file can\u{2019}t be read".to_string(),
-        n => format!("{n} files can\u{2019}t be read"),
+        1 => "1 file can’t be read".to_string(),
+        n => format!("{n} files can’t be read"),
     };
     let go_on = if files.other_files {
         format!(
@@ -494,8 +494,8 @@ fn stays_in_place(files: usize, folder: Option<&str>) -> Option<String> {
     let place = folder.map(|name| format!(", in the folder \u{201c}{name}\u{201d}")).unwrap_or_default();
     some(
         files,
-        &format!("1 file can\u{2019}t be read. It stays on {HERE}{place}."),
-        &format!("{{n}} files can\u{2019}t be read. They stay on {HERE}{place}."),
+        &format!("1 file can’t be read. It stays on {HERE}{place}."),
+        &format!("{{n}} files can’t be read. They stay on {HERE}{place}."),
     )
 }
 

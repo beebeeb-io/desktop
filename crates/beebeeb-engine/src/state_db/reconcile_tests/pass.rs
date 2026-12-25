@@ -1059,7 +1059,7 @@ fn the_waiting_for_folder_group_reads_indexes_not_the_changes() {
         ]
     );
     assert!(
-        reads <= 100,
+        reads <= 110, // 0.9.5 has two tables and four indexes more for the open to read about
         "the hold summary (the open and its reads) read {reads} pages from disk"
     );
 }

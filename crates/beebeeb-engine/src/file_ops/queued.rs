@@ -29,6 +29,7 @@ use crate::engine_bridge::{
 };
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{entry_identity_at, ownership, EntryIdentity, Ownership};
+use crate::watcher::{goes_into_a_share, leaves_its_share};
 
 /// The label the staged copy of a window's bytes is journaled under (never a path, never opened).
 const LABEL: &str = "files-window";
@@ -350,6 +351,12 @@ pub fn move_items(
             return Err(DriveError::Conflict);
         }
         refuse_somebody_elses(db, entry)?;
+        // The server refuses both, always, as in the sync folder: a queued one would show the item at the wrong place.
+        if leaves_its_share(db, &entry.file_id, target_id)
+            || goes_into_a_share(db, entry, target_id).map_err(DriveError::db)?
+        {
+            return Err(DriveError::ReadOnly);
+        }
         let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
         let new_rel = join_rel(&target_rel, &name);
         let own = backup_protect::own_backups();

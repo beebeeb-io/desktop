@@ -39,6 +39,8 @@ const SAFE_NAMES: &[&str] = &[
 const REVIEWED: &[(&str, &str)] = &[
     // The engine's `AppLockRefused`, `PasskeyProblem`: enums whose payloads are counts and flags.
     ("setup_app_lock.rs", "refused:?"),
+    // `ShareRefused`: an enum without payloads.
+    ("shared.rs", "kind:?"),
     ("setup_passkey.rs", "problem:?"),
     // `OriginalFailed::Download(&'static str)`: a fixed word.
     ("photos.rs", "why"),

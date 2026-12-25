@@ -251,11 +251,18 @@ impl<C: CredentialStores> EngineTrashSource<C> {
         }
     }
 
-    fn take_in(&mut self, answer: Answer) {
-        self.rev += 1;
+    /// `true`: something the view draws may differ now. A read or a count that says what is held already is no
+    /// change (a redraw of the whole window is dear on a PC without a graphics card).
+    fn take_in(&mut self, answer: Answer) -> bool {
+        // The rows' revision: a read moves it only when the rows differ, a count never.
+        if !matches!(answer, Answer::Listed(..) | Answer::Counted(..)) {
+            self.rev += 1;
+        }
         let now = self.engine.session_turn();
         match answer {
             Answer::Listed(number, result) => {
+                let drawn = self.loaded();
+                let mut moved = false;
                 if self.reading == Some(number) {
                     self.reading = None;
                 }
@@ -274,6 +281,10 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                         });
                         // A read that began after a restore answered is the truth about it.
                         self.restored.retain(|_, before| number <= *before);
+                        moved = !self
+                            .listing
+                            .as_ref()
+                            .is_some_and(|held| held.session == session && held.rows == rows);
                         self.listing = Some(Listing { session, rows });
                         self.loaded = Loaded::Ready;
                     }
@@ -284,11 +295,11 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                         let have = self.current().is_some();
                         match kind {
                             AccountCallError::NotSignedIn => {
-                                self.listing = None;
+                                moved = self.listing.take().is_some();
                                 self.loaded = Loaded::SignedOut;
                             }
                             AccountCallError::SessionEnded => {
-                                self.listing = None;
+                                moved = self.listing.take().is_some();
                                 self.loaded = Loaded::SessionEnded;
                             }
                             // A list is shown: it stays (no row comes back), and the view says it may be old.
@@ -298,10 +309,15 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                         }
                     }
                 }
+                if moved {
+                    self.rev += 1;
+                }
                 // A change was answered while this read was on its way: read what Beebeeb has now.
                 if again && self.engine.has_session() {
                     self.read();
                 }
+                // A notice is the poll's to report (`pump`).
+                return moved || self.loaded() != drawn;
             }
             Answer::Restored(id, pressed, result) => {
                 // The count moved (or may have): asked again, under whoever is here now.
@@ -316,7 +332,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                 // so a stamp that is current now was current for the whole call.
                 if !(self.engine.has_session() && pressed == stamp(&self.engine)) {
                     self.answered_late(id, pressed, result);
-                    return;
+                    return true;
                 }
                 match result {
                     Ok(()) => {
@@ -343,8 +359,15 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                 self.bulk_purge_ended(pressed, result);
                 self.count_moved();
             }
-            Answer::Counted(number, asked, result) => self.take_count(number, asked, result),
+            Answer::Counted(number, asked, result) => {
+                // The number held with whose it is, not `badge()`: a session that moved on hides the old number
+                // from `badge()` while it may still be drawn.
+                let held = self.counted.held();
+                self.take_count(number, asked, result);
+                return self.counted.held() != held;
+            }
         }
+        true
     }
 }
 
@@ -587,8 +610,7 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
             changed = true;
         }
         while let Ok(answer) = self.inbox.try_recv() {
-            self.take_in(answer);
-            changed = true;
+            changed |= self.take_in(answer);
         }
         // The badge is read from every section: a session without one of its own asks for it.
         self.count_if_missing();
@@ -686,6 +708,7 @@ pub(crate) fn rows_of(items: Vec<DesktopTrashItem>, now: DateTime<Local>) -> Vec
                     // Where it was: not bound (the parent's name is local state; see the module's doc).
                     extra: Extra::Words(String::new()),
                     pc: None,
+                    newer_not_opened: false,
                     bytes: (!item.is_folder).then_some(bytes as u64),
                     at,
                 },
@@ -719,6 +742,9 @@ pub(crate) fn seconds_of(stamp: &str) -> Option<i64> {
 
 /// A time as the board shows it, on this computer's clock: "Today, 07:02", "Yesterday, 16:42", else "2 Nov 2026".
 pub(crate) fn when(seconds: i64, now: DateTime<Local>) -> String {
+    if !beebeeb_engine::state_db::date_is_known(seconds) {
+        return crate::ui::file_list::NO_DATE.into();
+    }
     let Some(at) = Local.timestamp_opt(seconds, 0).single() else {
         return String::new();
     };

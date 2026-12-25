@@ -108,6 +108,8 @@ pub mod support_bundle_api;
 pub mod share_link_api;
 // What the account shares and what is shared with it, for the native Shared window.
 pub mod shares_api;
+// The names of shared folders the sync side has not read, asked apart from the lists.
+mod shared_names;
 // Invite someone (DW-0514): share an own item with a person, for the native Shared window.
 pub mod share_invite_api;
 pub mod signin_api;
@@ -323,6 +325,8 @@ pub struct Engine<C: CredentialStores> {
     shared_trashes: trash_api::SharedTrashes,
     /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
     no_thumbnail: photos_api::NoThumbnailSeen,
+    /// The names of shared folders asked for in this session (`shared_names`).
+    shared_names: shared_names::SharedNames,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
     lock_flow: Mutex<beebeeb_api::flows::LockFlow>,
     /// How a Mac's host is asked whether Touch ID can confirm the person now, for the app lock's default
@@ -445,6 +449,7 @@ impl<C: CredentialStores> Engine<C> {
             trash_moves: AtomicU64::new(0),
             shared_trashes: trash_api::SharedTrashes::default(),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
+            shared_names: shared_names::SharedNames::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
             mac_touch: std::sync::RwLock::new(None),
             touch_seen: std::sync::atomic::AtomicBool::new(false),
@@ -481,7 +486,11 @@ impl<C: CredentialStores> Engine<C> {
     fn publish(&self) {
         self.ask_plan(false);
         let gate = self.gate();
-        self.view.write(|view| view.gate = gate);
+        let now = self.acct.session_generation();
+        self.view.write(|view| {
+            view.gate = gate;
+            view.plan_pending = self.plan_waits(now);
+        });
         self.host.wake();
     }
 
@@ -1003,6 +1012,8 @@ impl<C: CredentialStores> Engine<C> {
             })?;
             crate::app::bindings::backup_folders::retag_at_start(self.identity, &identity); // P3-5: re-tag to the id.
             self.settle_moved_aside(&data.db, &identity, &sync_root, thrown_away);
+            // Going back to 0.8.25 keeps this account's folder backups on (`config/backup_accounts.rs`).
+            let _ = crate::config::DesktopConfig::update_for(self.identity, |c| (c.set_backup_current(&identity), ()));
             self.settle_an_interrupted_keep(data, &sync_root, &slot);
             // (8) The folder exists.
             crate::config::ensure_directory(&sync_root).map_err(|_| SyncStartRefused::Other)?;

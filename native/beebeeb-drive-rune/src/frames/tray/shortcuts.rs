@@ -254,7 +254,8 @@ fn mac_home(board: &str) -> Option<&'static str> {
         "Alt+\u{2191}" => "\u{2318}\u{2191}",
         // Move to Trash.
         "Delete" => crate::frames::files::key_label("Delete"),
-        _ => return None,
+        // The keys a menu shows too, in the menu's words.
+        _ => return crate::ui::menu::mac_keys(board),
     })
 }
 

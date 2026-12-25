@@ -41,9 +41,9 @@ const REPAIR_SUB: &str = concat!(
 );
 const REPAIR_ASK: &str = concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?");
 const REPAIR_BODY: &str = concat!(
-    "Beebeeb takes itself out of ",
+    "Beebeeb stops syncing, connects to ",
     beebeeb_engine::file_manager!(),
-    " and adds itself back. Files waiting to upload are kept."
+    " again and starts syncing. Files waiting to upload are kept."
 );
 const REPAIR_FAILED: &str = concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!());
 const RESTART_ROW: &str = "Restart syncing";
@@ -64,6 +64,9 @@ const METERED_FOOT: &str = "Sync resumes by itself on a connection that isn't me
 #[derive(Default)]
 pub struct Local {
     pub restart: bool,
+    /// What waits for the person's answer here, and where kept files are (`kept_here.rs`).
+    #[cfg(any(target_os = "windows", test))]
+    pub here: super::kept_here::Slot,
 }
 
 /// What the card's button does.
@@ -104,7 +107,10 @@ impl Act {
                 s.settings.drive.sync_anyway();
                 s.settings.ask(Intent::Show("DW-1203"));
             }
-            Act::Review => super::go(s, "DW-0791"),
+            Act::Review => {
+                s.settings.reset();
+                crate::frames::this_pc::open_history(s, true);
+            }
             Act::Fix => crate::shell::host::reopen_sync_refusal(s),
             Act::None => {}
         }
@@ -171,8 +177,10 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     act: Act::TryAgain,
                 }
             } else if head == SYNC_STOPPED {
+                // The engine says a check failed, never which file: no file is blamed. Nor that nothing changed: a
+                // check that failed halfway has applied what came before.
                 let line = if tail.is_empty() {
-                    "Some files couldn't upload. They are still on this Mac.".into()
+                    "Beebeeb ran into a problem while syncing.".into()
                 } else {
                     tail
                 };
@@ -227,21 +235,7 @@ fn left_words(p: SyncProgress) -> String {
     } else {
         format!("{} files", p.files)
     };
-    let b = p.bytes_left as f64;
-    let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
-        .into_iter()
-        .find(|(size, _)| b >= *size)
-        .map_or((b, "bytes"), |(size, unit)| (b / size, unit));
-    let size = if unit == "bytes" {
-        format!("{} bytes", value as u64)
-    } else {
-        let r = (value * 10.0).round() / 10.0;
-        if r.fract() == 0.0 || r >= 1000.0 {
-            format!("{} {unit}", r.round() as u64)
-        } else {
-            format!("{r:.1} {unit}")
-        }
-    };
+    let size = crate::frames::global::source::size_words(p.bytes_left);
     format!("{files} \u{b7} {size} left")
 }
 
@@ -271,7 +265,7 @@ fn progress_bar(p: SyncProgress, t: &Theme) -> El {
 }
 
 /// A 28-high button (the notice's and the card's).
-fn btn(key: &str, label: &str, primary: bool, t: &Theme) -> El {
+pub(super) fn btn(key: &str, label: &str, primary: bool, t: &Theme) -> El {
     button::button(
         button::keys(key),
         label,
@@ -447,6 +441,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             t,
         ));
     }
+
+    #[cfg(any(target_os = "windows", test))]
+    body.extend(super::kept_here::above_the_card(&ui.pages.sync.here, t));
 
     // The sync card.
     let progress = sy

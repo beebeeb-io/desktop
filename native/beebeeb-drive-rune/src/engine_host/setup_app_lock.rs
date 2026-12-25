@@ -30,17 +30,9 @@ use super::{Answer, EngineSetupSource, SetupEngine, log};
 use crate::engine_host::hello::{HelloCancel, HelloDone, HelloPrompter, HelloResult};
 use crate::frames::signin::setup::source::{LockAfter, Outcome, Switch};
 
-const NOT_DONE: Outcome = Outcome {
-    switch: Switch::AppLock,
-    done: false,
-    now: None,
-};
+const NOT_DONE: Outcome = Outcome::switched(Switch::AppLock, false, None);
 
-const AFTER_NOT_DONE: Outcome = Outcome {
-    switch: Switch::LockAfter,
-    done: false,
-    now: None,
-};
+const AFTER_NOT_DONE: Outcome = Outcome::switched(Switch::LockAfter, false, None);
 
 /// The prompt that is up: its number, and its cancel.
 type Up = Arc<Mutex<Option<(u64, HelloCancel)>>>;
@@ -151,11 +143,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
                 |engine, session| match engine.app_lock_now(session) {
                     Some(false) => {
                         log("first run: app lock stays off (this computer's default; nothing asked, nothing written)");
-                        Answer::Switched(Outcome {
-                            done: true,
-                            now: Some(false),
-                            ..NOT_DONE
-                        })
+                        Answer::Switched(Outcome::switched(Switch::AppLock, true, Some(false)))
                     }
                     Some(true) | None => Answer::LockNeedsProof,
                 },
@@ -236,10 +224,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
         self.ask(
             "first-run-lock-after",
             move |engine, session| match engine.set_lock_after_for(session, after, proof) {
-                Ok(()) => Answer::Switched(Outcome {
-                    done: true,
-                    ..AFTER_NOT_DONE
-                }),
+                Ok(()) => Answer::Switched(Outcome::switched(Switch::LockAfter, true, None)),
                 // Longer than what the engine has stored, and asked without a proof: the prompt, once.
                 Err(AppLockRefused::ProofNeeded) if !proved => Answer::AfterNeedsProof(after),
                 Err(refused) => {
@@ -255,11 +240,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
         self.ask(
             "first-run-app-lock",
             move |engine, session| match engine.set_app_lock_for(session, on, proof) {
-                Ok(()) => Answer::Switched(Outcome {
-                    done: true,
-                    now: Some(on),
-                    ..NOT_DONE
-                }),
+                Ok(()) => Answer::Switched(Outcome::switched(Switch::AppLock, true, Some(on))),
                 Err(refused) => {
                     log(format!("first run: app lock was not changed ({refused:?})"));
                     Answer::Switched(NOT_DONE)

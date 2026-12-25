@@ -914,11 +914,10 @@ mod live_ribbon {
     }
 
     #[test]
-    fn layout_and_review_keep_only_what_the_web_editor_has() {
+    fn layout_is_not_offered_and_review_keeps_only_what_the_web_editor_has() {
         let (mut rt, _, _) = editing(true);
-        operate(&mut rt, "rib-tab-2-cell");
-        assert_eq!(words(&rt, "rt-0-label"), "Page layout\u{2026}");
-        assert!(!has(&rt, "rt-1"));
+        // Page layout was Layout's one tool and nothing answers it: neither it nor its tab is offered.
+        assert!(!has(&rt, "rib-tab-2-cell"));
         operate(&mut rt, "rib-tab-3-cell");
         assert_eq!(words(&rt, "rt-0-label"), "Word count\u{2026}");
         operate(&mut rt, "rt-0");

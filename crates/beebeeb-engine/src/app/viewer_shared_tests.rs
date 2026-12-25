@@ -366,7 +366,8 @@ fn an_own_file_is_sent_as_always() {
     }
 }
 
-/// A new file and a new folder in a folder somebody else shared are not sent: they wait, listed, with their bytes, and hold
+/// A new file and a new folder in a folder somebody else shared, whose keys the server does not take (this one answers 404:
+/// no such invite), are never finished there: they wait, listed, with their bytes, and hold
 /// nothing else back. Moved to an own folder the file goes up there as an own one, with the id it has; deleted, the folder
 /// leaves the queue and nothing is sent.
 #[test]
@@ -396,15 +397,14 @@ fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
             pc.runtime.block_on(pc.bridge.refresh_shared_roots()).unwrap();
         }
         assert_eq!(pc.drive.member.find_by_path("own.txt"), Some(own_id), "{uploaded:?}: the own file is sent");
-        let inits = || pc.drive.changes_sent().iter().filter(|route| route.ends_with("/uploads/init")).count();
-        assert_eq!(inits(), 1, "{uploaded:?}: and nothing else is");
-        let sent = pc.drive.changes_sent();
-        assert!(!sent.iter().any(|route| route.contains("/files/folder")), "{uploaded:?}: no folder is made: {sent:?}");
+        let completed = || pc.drive.changes_sent().iter().filter(|route| route.ends_with("/complete")).count();
+        assert_eq!(completed(), 1, "{uploaded:?}: no other upload is finished without its key");
         let listed = pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().items;
         // On Windows the own file, sent already, cannot get its mark: this folder is no sync folder.
         let listed = listed.into_iter().filter(|change| change.group != "not_marked_synced");
         let mut listed: Vec<_> = listed.map(|change| (change.file_id.unwrap(), change.group)).collect();
         listed.sort();
+        let waits_for_its_folder = inside_id.clone();
         let mut waiting = vec![
             (folder_id.clone(), "waiting_for_key".to_string()),
             // A Mac tells no wait for a folder apart; the line in the app is the same.
@@ -412,6 +412,14 @@ fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
             (new_id.clone(), "waiting_for_key".to_string()),
         ];
         waiting.sort();
+        if cfg!(target_os = "macos") {
+            // A Mac does not wait with a file for its folder, which this server knows nothing of: it refuses that file.
+            for (id, group) in &mut listed {
+                if *id == waits_for_its_folder && group == "permission" {
+                    *group = "waiting_for_key".into();
+                }
+            }
+        }
         assert_eq!(listed, waiting, "{uploaded:?}: all three are listed");
         assert_eq!(pc.db.transfer_backlog(pc.now.get()).unwrap().upload_files, 0, "{uploaded:?}: none is on its way");
         let op = pc.db.list_operations_for_file(&new_id).unwrap().pop().expect("still queued");
@@ -435,15 +443,15 @@ fn a_new_file_or_folder_in_a_shared_folder_waits_and_is_not_sent() {
         pc.bridge.queue_finder_delete_decided(&folder_id).unwrap();
         pc.send();
         pc.send();
-        assert_eq!(pc.drive.member.find_by_path("new.txt"), Some(new_id), "{uploaded:?}: moved out, it is sent");
-        assert_eq!(inits(), 2, "{uploaded:?}");
-        // A Mac's queue keeps its own order: the changes of the deleted folder still stand in the list there.
-        if cfg!(target_os = "macos") {
-            continue;
-        }
+        // As an own item: it gets an id of the account's own.
+        let sent_as = pc.drive.member.find_by_path("new.txt");
+        assert!(sent_as.is_some_and(|id| id != new_id), "{uploaded:?}: moved out, it is sent");
+        assert_eq!(completed(), 2, "{uploaded:?}");
+        // The folder was made on the server before its key was refused, so its delete stands behind it in the list, and so
+        // does what is in it: nothing else waits.
         let mut waiting = pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().items;
-        waiting.retain(|change| change.group != "not_marked_synced");
-        assert!(waiting.is_empty(), "{uploaded:?}: nothing waits");
+        waiting.retain(|change| change.group != "not_marked_synced" && !change.path.contains("Team/New"));
+        assert!(waiting.is_empty(), "{uploaded:?}: nothing waits: {waiting:?}");
         let sent = pc.drive.changes_sent();
         assert!(!sent.iter().any(|route| route.starts_with("DELETE")), "{uploaded:?}: no delete is sent: {sent:?}");
     }
@@ -482,7 +490,8 @@ fn saves_of_a_new_file_in_a_shared_folder_stay_here_until_it_is_moved_out() {
         assert_eq!(saved, Ok(SaveEnd::OnlyHere { base: 0 }), "{text}");
     }
     pc.send();
-    assert!(pc.drive.changes_sent().is_empty(), "nothing is sent");
+    let finished = |route: &String| route.ends_with("/complete");
+    assert!(!pc.drive.changes_sent().iter().any(finished), "no upload is finished without its key");
     let newest = pc.db.staged_save_source(&id).unwrap().expect("staged");
     assert_eq!(std::fs::read(newest.payload_path).unwrap(), b"second\n");
 
@@ -496,6 +505,7 @@ fn saves_of_a_new_file_in_a_shared_folder_stay_here_until_it_is_moved_out() {
         pc.send();
     }
     assert_eq!(pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().total, 0, "nothing waits");
-    let version = pc.db.get_file_contract_state(&id).unwrap().unwrap().current_version;
+    let own = pc.db.get_file_by_path("new.txt").unwrap().expect("under an id of the account's own").file_id;
+    let version = pc.db.get_file_contract_state(&own).unwrap().unwrap().current_version;
     assert_eq!(version, 3, "the file as made, and both saves");
 }

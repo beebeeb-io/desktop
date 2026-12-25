@@ -1086,3 +1086,38 @@ fn closing_to_the_tray_with_immediately_locks_and_the_reopened_window_shows_it()
 // what the locked window and a progress burst ask to be drawn.
 #[path = "redraw_tests.rs"]
 mod redraw;
+
+/// win/094: the look that comes at least once a minute and locks nothing changes nothing on screen, so the window is not
+/// drawn for its answer. One that locks is drawn.
+#[test]
+fn a_look_that_locks_nothing_draws_nothing_and_one_that_locks_is_drawn() {
+    let mut live = live();
+    thirty_minutes(&live);
+    for (idle, locks) in [(60, false), (120, false), (30 * 60, true)] {
+        idle_for(&mut live, Duration::from_secs(idle));
+        let before = away(&mut live.rt).answered;
+        let (mut said, began) = (false, Instant::now());
+        while away(&mut live.rt).answered == before {
+            said |= poll_said(&mut live);
+            assert!(began.elapsed() < Duration::from_secs(10), "the look did not answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(said, locks, "idle for {idle} s");
+    }
+}
+
+/// A cover whose look failed for good gets the sign-in path while the cover itself stays: that is drawn.
+#[test]
+fn the_sign_in_path_that_comes_under_a_standing_cover_is_drawn() {
+    let mut live = live();
+    idle_for(&mut live, Duration::from_secs(1));
+    looked(&mut live);
+    let lock = away(&mut live.rt);
+    lock.cover = Cover::Failed;
+    lock.due = Some(Instant::now() + Duration::from_secs(60));
+    assert!(poll_said(&mut live), "the cover went on");
+    assert!(!poll_said(&mut live), "and stays: nothing new");
+    away(&mut live.rt).no_check = true;
+    assert!(poll_said(&mut live), "the sign-in path came");
+    assert!(!poll_said(&mut live));
+}

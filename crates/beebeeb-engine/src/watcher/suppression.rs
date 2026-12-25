@@ -49,6 +49,7 @@ pub fn suppress_engine_delete(path: &Path) {
     if let Ok(mut set) = engine_delete_suppress().lock() {
         set.insert(key(path), Instant::now());
     }
+    note_delete_told(path);
 }
 
 /// If `path` was registered by [`suppress_engine_delete`], CONSUME the entry and
@@ -63,7 +64,8 @@ pub(super) fn take_engine_delete_suppressed(path: &Path) -> bool {
 }
 
 /// Task 1640 (review-151d P3-1): the engine's own remove registered for `path` did not happen (it
-/// failed): drop its registration, so a later delete by the person is honoured.
+/// failed): drop its registration, so a later delete by the person is honoured. It stays told ([`note_delete_told`]):
+/// only the event of a delete there counts for a while, not the journal's word alone.
 pub fn cancel_engine_delete_suppression(path: &Path) {
     let _ = take_engine_delete_suppressed(path);
 }
@@ -81,4 +83,83 @@ pub(super) fn prune_stale_engine_suppressions() {
         let now = Instant::now();
         set.retain(|_, registered| now.duration_since(*registered) < ENGINE_SUPPRESS_TTL);
     }
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(told) = told.as_mut().filter(|told| told.swept.elapsed() >= Duration::from_secs(60)) {
+        told.at.retain(|_, at| at.elapsed() < TOLD_FOR);
+        told.swept = Instant::now();
+    }
+}
+
+// ── 0.9.5: the deletes that were told already ──────────────────────────────────
+//
+// The change journal names every delete, and the scan handles the ones whose event never came (`scan::handle_deleted`).
+// So each event that takes an entry away from a path is noted here, also one that is dropped as the engine's own, and so
+// is each remove by the engine: its event can still be on its way. Nothing uses a note up; it ends by its time.
+
+/// How long a delete stays told. Longer than one the journal named may wait for the scan (`change_feed::TOO_LATE`).
+pub(super) const TOLD_FOR: Duration = Duration::from_secs(10 * 60);
+/// Above this many, every delete counts as told for [`TOLD_FOR`]: then the scan sends none.
+const MAX_TOLD: usize = 100_000;
+
+struct Told {
+    at: HashMap<PathBuf, Instant>,
+    /// When there were too many to keep.
+    all: Option<Instant>,
+    swept: Instant,
+}
+
+impl Told {
+    fn knows(&self, key: &Path) -> bool {
+        [self.all.as_ref(), self.at.get(key)].into_iter().flatten().any(|at| at.elapsed() < TOLD_FOR)
+    }
+
+    fn note(&mut self, key: PathBuf) {
+        if self.at.len() >= MAX_TOLD {
+            self.at.clear();
+            self.all = Some(Instant::now());
+        }
+        self.at.insert(key, Instant::now());
+    }
+}
+
+static TOLD: Mutex<Option<Told>> = Mutex::new(None);
+
+fn with_told<T>(ask: impl FnOnce(&mut Told) -> T) -> T {
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    ask(told.get_or_insert_with(|| Told {
+        at: HashMap::new(),
+        all: None,
+        swept: Instant::now(),
+    }))
+}
+
+/// An event says that the entry at `path` went, or the engine is about to remove it.
+pub(super) fn note_delete_told(path: &Path) {
+    let key = key(path);
+    with_told(|told| told.note(key));
+}
+
+/// Whether a delete at `path` was told a moment ago ([`note_delete_told`]).
+pub(super) fn delete_was_told(path: &Path) -> bool {
+    let key = key(path);
+    with_told(|told| told.knows(&key))
+}
+
+/// `true` when no delete at `path` was told a moment ago: it is now, and the caller handles it.
+pub(super) fn claim_delete(path: &Path) -> bool {
+    let key = key(path);
+    with_told(|told| {
+        let first = !told.knows(&key);
+        if first {
+            told.note(key);
+        }
+        first
+    })
+}
+
+/// Held while a delete is handled: its event can come while the scan handles it. The second one then finds the item in
+/// the Trash, and queues nothing.
+pub(super) fn one_delete_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static HANDLED: Mutex<()> = Mutex::new(());
+    HANDLED.lock().unwrap_or_else(|e| e.into_inner())
 }

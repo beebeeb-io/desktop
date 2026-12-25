@@ -199,6 +199,7 @@ pub fn arrive(ui: &mut AccountUi) {
     f.key_replaced = false;
     f.renaming = None;
     f.saved = None;
+    f.copied = None;
     focus(f, None);
     match late {
         Some(Ok(())) => {

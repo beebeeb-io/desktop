@@ -24,7 +24,7 @@ use crate::shell::registry::{self, FrameGroup};
 mod tests;
 
 /// Is the Files window what the route shows? (Backups shows its folder in it: `protected.rs`.)
-fn on_files_route(s: &State) -> bool {
+pub(super) fn on_files_route(s: &State) -> bool {
     matches!(
         registry::group_for(&s.shell.app),
         FrameGroup::Section(Section::Files | Section::Backups)

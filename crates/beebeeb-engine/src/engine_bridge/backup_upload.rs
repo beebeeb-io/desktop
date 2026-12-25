@@ -12,7 +12,7 @@
 //! Logs carry ids, counts and categories, never a name or a path.
 
 use super::*;
-use crate::state_db::{BackupContentSeen, BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
+use crate::state_db::{BackupContentSeen, BackupDropNote, BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
 
 /// Why a backup op was dropped without a record. The next pass plans the file again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,20 @@ impl BackupDrop {
             BackupDrop::OtherAccount => "other_account",
             BackupDrop::SessionNotResumable => "session_not_resumable",
             BackupDrop::RemoteRefused => "remote_refused",
+        }
+    }
+
+    /// What the Backups page says of it (`crate::backup::failures`): a file that cannot be read is said at once; one
+    /// that changed while it was sent, or that the server did not take now, only when that keeps happening.
+    fn note(self) -> BackupDropNote {
+        let failed = |reason, at_once| BackupDropNote::Failed { reason, at_once };
+        match self {
+            BackupDrop::SourceChanged => failed("changing", false),
+            BackupDrop::SourceUnreadable => failed("unreadable", true),
+            BackupDrop::SessionNotResumable => failed("again", false),
+            BackupDrop::RemoteRefused => failed("refused", false),
+            BackupDrop::SourceGone | BackupDrop::SourceNotLocal => BackupDropNote::Settled,
+            BackupDrop::OtherAccount => BackupDropNote::Nothing,
         }
     }
 }
@@ -547,7 +561,10 @@ impl EngineBridge {
         if let Some(session) = session {
             self.abandon_backup_session(session).await?;
         }
-        if !self.db.drop_backup_op_claimed(&claimed.op.op_id, &claimed.claim_id)? {
+        if !self
+            .db
+            .drop_backup_op_noted(&claimed.op.op_id, &claimed.claim_id, reason.note())?
+        {
             log_queue_state_moved(&claimed.op.op_id, "backup_drop");
             return Err(QueueStateMoved.into());
         }

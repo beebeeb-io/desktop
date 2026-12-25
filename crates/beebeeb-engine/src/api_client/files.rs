@@ -411,6 +411,19 @@ impl ApiClient {
         parent_id: Option<&str>,
         folder_id: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
+        self.create_folder_for(name_encrypted, parent_id, folder_id, SealedFor::ThisAccount)
+            .await
+    }
+
+    /// `POST /api/v1/files/folder`: a new folder. `whose`: with which key `name_encrypted` is sealed (a folder made in
+    /// somebody else's folder declares `shared-write-v1`).
+    pub async fn create_folder_for(
+        &self,
+        name_encrypted: &str,
+        parent_id: Option<&str>,
+        folder_id: Option<&str>,
+        whose: SealedFor,
+    ) -> anyhow::Result<serde_json::Value> {
         let mut body = serde_json::json!({ "name_encrypted": name_encrypted });
         if let Some(parent_id) = parent_id {
             body["parent_id"] = serde_json::json!(parent_id);
@@ -420,7 +433,12 @@ impl ApiClient {
         }
         let url = self.url("/api/v1/files/folder");
         let resp = self
-            .send_paced(&self.client, || self.client.post(&url).json(&body))
+            .send_paced(&self.client, || {
+                self.client
+                    .post(&url)
+                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
+                    .json(&body)
+            })
             .await?;
         Ok(typed_refusal_response(resp).await?.json().await?)
     }

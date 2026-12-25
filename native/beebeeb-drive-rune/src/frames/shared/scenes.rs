@@ -105,6 +105,7 @@ pub fn dw_0512b(s: &mut State) {
     s.frames.shared.open_dialog(Dialog::RemoveAccess {
         share: LISBON.into(),
         person: JONAS.into(),
+        from_people: false,
     });
 }
 

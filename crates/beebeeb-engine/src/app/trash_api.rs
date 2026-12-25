@@ -38,6 +38,9 @@ pub enum NotTrashed {
     Protected,
     /// Somebody else shared this item itself, and only they can delete it. Asking again changes nothing.
     SomebodyElses,
+    /// An item in a folder somebody else shared, whose delete could not be taken back: nothing is sent before the person
+    /// agreed ([`Engine::agree_to_shared_deletes`]).
+    AskFirst,
     /// An item in a folder somebody else shared, and the server refused it. Asking again changes nothing.
     Refused,
     /// The call failed, by its kind. `NotSignedIn`: the session of the press is gone, and nothing was sent.
@@ -68,18 +71,30 @@ enum SharedTrash {
 /// The deletes of somebody else's items made in the app, by item, with the session of the press. Kept beside the item's
 /// row, which goes soon after its delete is sent.
 #[derive(Default)]
-pub(super) struct SharedTrashes(std::sync::Mutex<std::collections::HashMap<String, (SessionGeneration, SharedTrash)>>);
+pub(super) struct SharedTrashes {
+    made: std::sync::Mutex<std::collections::HashMap<String, (SessionGeneration, SharedTrash)>>,
+    /// The session in which the person agreed that such a delete is for everybody. Asked again in the next one.
+    agreed: std::sync::Mutex<Option<SessionGeneration>>,
+}
 
 impl SharedTrashes {
     fn note(&self, session: SessionGeneration, id: &str, trash: SharedTrash) {
-        let mut trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut trashes = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         trashes.retain(|_, (made_in, _)| *made_in == session);
         trashes.insert(id.to_string(), (session, trash));
     }
 
     fn of(&self, session: SessionGeneration, id: &str) -> Option<SharedTrash> {
-        let trashes = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let trashes = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         trashes.get(id).filter(|(made_in, _)| *made_in == session).map(|(_, trash)| *trash)
+    }
+
+    fn agree(&self, session: SessionGeneration) {
+        *self.agreed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+    }
+
+    fn agreed(&self, session: SessionGeneration) -> bool {
+        *self.agreed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(session)
     }
 }
 
@@ -242,7 +257,7 @@ impl<C: CredentialStores> Engine<C> {
             // re-snapshot below.
             #[cfg(target_os = "macos")]
             {
-                self.mark_restored_locally(&kept_id);
+                self.mark_restored_locally(session, &kept_id);
                 put_back.push(kept_id);
             }
             // 0.9.3 (Windows): the same, in the list and in Explorer.
@@ -268,7 +283,8 @@ impl<C: CredentialStores> Engine<C> {
     /// fails: the ones before it are in Trash. Any 2xx is a trash that was made: the body is not read.
     ///
     /// 0.9.4 (Windows): an item in a folder somebody else shared is queued instead, while sync runs, and waits as a
-    /// delete in File Explorer does, so that Undo can take it back ([`Engine::undo_trash_for`]).
+    /// delete in File Explorer does, so that Undo can take it back ([`Engine::undo_trash_for`]). 0.9.5: one that is not
+    /// queued cannot be taken back, so the first of a session is refused with [`NotTrashed::AskFirst`].
     ///
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn trash_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotTrashed> {
@@ -288,6 +304,10 @@ impl<C: CredentialStores> Engine<C> {
             #[cfg(target_os = "windows")]
             if matches!(whose, SealedFor::ItsOwner) && self.queue_shared_trash(session, id_str) {
                 continue;
+            }
+            if matches!(whose, SealedFor::ItsOwner) && !self.shared_trashes.agreed(session) {
+                outcome = Err(NotTrashed::AskFirst);
+                break;
             }
             // The server still has something in it that was taken out here: nothing is sent until its move is.
             if self.waits_for_a_stopped_move(session, id_str) {
@@ -336,6 +356,12 @@ impl<C: CredentialStores> Engine<C> {
         #[cfg(target_os = "macos")]
         self.tell_finder_of_the_trash(moved);
         outcome
+    }
+
+    /// The person agreed that a delete in a folder somebody else shared is for everybody: in this session
+    /// [`Engine::trash_items_for`] no longer answers [`NotTrashed::AskFirst`]. Never waits, sends nothing.
+    pub fn agree_to_shared_deletes(&self) {
+        self.shared_trashes.agree(self.session_turn());
     }
 
     /// Whether a save that stopped moved its file out of the folder `id`, and the server has not heard of that. The move
@@ -499,12 +525,39 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Fix-all 2, item 12 (a Mac): after the server accepted a restore, the item (and a folder's subtree) is out of the
     /// trash view in this account's local state at once, as the server's `file_restore` op does it when the row is held
-    /// `Trashing`: the window shows it back and the working-set log has the change. Best effort: no local state, no
-    /// row: nothing (the re-snapshot a restore asks for settles it).
+    /// `Trashing`: the window shows it back and the working-set log has the change. 0.9.5: only what the server restored;
+    /// what was deleted on its own in a folder stays in the Trash. Best effort: no local state, no row: nothing (the
+    /// re-snapshot a restore asks for settles it).
     #[cfg(target_os = "macos")]
-    fn mark_restored_locally(&self, id: &str) {
+    fn mark_restored_locally(&self, session: SessionGeneration, id: &str) {
+        let still_trashed = self.still_trashed(session, id);
         if let Ok(state) = self.local_state_for_changes() {
-            let _ = state.with(|db| db.untrash_subtree(id));
+            let _ = state.with(|db| db.untrash_what_came_back(id, &still_trashed));
+        }
+    }
+
+    /// What the account's Trash lists after `id` was restored, when `id` is a folder of which it is not known here what
+    /// in it was deleted on its own; else nothing. Best effort: a list that cannot be read is an empty one.
+    #[cfg(target_os = "macos")]
+    fn still_trashed(&self, session: SessionGeneration, id: &str) -> std::collections::HashSet<String> {
+        let asks = self
+            .local_state()
+            .and_then(|state| {
+                state.with(|db| {
+                    matches!(db.get_file(id), Ok(Some(row)) if row.is_dir())
+                        && matches!(db.has_trash_undo(id), Ok(false))
+                })
+            })
+            .unwrap_or(false);
+        if !asks {
+            return std::collections::HashSet::new();
+        }
+        match self.account_call_for(session, |api| async move { api.list_trashed_files_all().await }) {
+            Ok(listed) => crate::state_db::ids_of_listed(&listed),
+            Err(_) => {
+                tracing::warn!("what stays in the Trash of a restored folder could not be read");
+                std::collections::HashSet::new()
+            }
         }
     }
 

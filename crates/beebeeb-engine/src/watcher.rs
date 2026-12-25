@@ -133,7 +133,7 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 
 mod local_folders;
 #[cfg(target_os = "windows")]
-pub(crate) use local_folders::{folder_gone_here, scan_runs};
+pub(crate) use local_folders::{folder_gone_here, pending_delete_here, scan_runs};
 pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, in_a_folder_in_doubt, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 /// What the driver does with a delete or a move into the Recycle Bin that Windows tells of.
@@ -141,12 +141,13 @@ pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_re
 pub(crate) async fn take_delete_for_tests(bridge: &EngineBridge, sync_root: &std::path::Path, event: NotifyEvent) {
     driver::until_it_left(bridge, &event).await;
     if let Some(NotifyEvent::Delete { path, file_id, .. }) = local_folders::as_delete(bridge, sync_root, event) {
-        handle_delete_with(bridge, sync_root, &path, file_id.as_deref(), ProtectionCheck::Check).await;
+        handle_delete_with(bridge, sync_root, &path, file_id.as_deref(), ProtectionCheck::Check);
     }
 }
 
 mod renames;
 use renames::*;
+pub(crate) use renames::{goes_into_a_share, leaves_its_share};
 
 mod suppression;
 use suppression::*;
@@ -156,6 +157,7 @@ mod tuning;
 use tuning::*;
 
 mod missing_files;
+mod put_back;
 mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
@@ -419,6 +421,7 @@ pub(crate) fn run_scan(
             (ScanDispatch::Settled, Some(row)) => {
                 memo.retry.remove(file_path);
                 memo.settled.insert(file_path.to_path_buf(), (disk, row));
+                memo.entries.saw(file_path, &disk, row);
             }
             (verdict, _) => {
                 memo.settled.remove(file_path);
@@ -725,7 +728,7 @@ pub fn dispatch_local_create_verdict(
 /// to propagate.
 #[cfg(test)]
 pub(crate) async fn handle_delete(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
-    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check).await;
+    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check);
 }
 
 /// LD-0113: whether a delete or rename that already happened is checked against the protection rule.
@@ -743,7 +746,7 @@ impl ProtectionCheck {
 }
 
 /// [`handle_delete`], with the LD-0113 check as told.
-pub(crate) async fn handle_delete_with(
+pub(crate) fn handle_delete_with(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
     path: &std::path::Path,
@@ -770,6 +773,10 @@ pub(crate) async fn handle_delete_with(
     let share = identity.and_then(|id| item_id_of(bridge.db(), id).ok()).filter(|id| is_a_share(bridge.db(), id));
     if let Some(share) = &share {
         keep_a_share(bridge, sync_root, share);
+    }
+    // 0.9.5: Ctrl+Z or a restore from the Recycle Bin was faster than this event.
+    if identity.is_some_and(|id| put_back::is_put_back(bridge, sync_root, path, id)) {
+        return;
     }
     let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
@@ -880,7 +887,8 @@ fn keep_for_what_is_outside(
 /// 0.9.4: the new bytes are where the entry was on disk. `at_old_place`: the deleted entry was not where the account has
 /// the item. Its delete trashes nothing, so the save folds back whatever is known of its content: what cannot be sent is
 /// held and listed. The same goes for an item somebody else shared: its delete would go to the owner while the new bytes
-/// wait here.
+/// wait here. And for one that got a name programs put a file aside under: the item keeps its versions, its share and its
+/// link, whatever is known of its content.
 fn fold_a_safe_save(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -901,8 +909,9 @@ fn fold_a_safe_save(
     if !new_bytes.is_file() {
         return false;
     }
+    let set_aside = crate::engine_bridge::is_set_aside(&vacated.on_disk, &entry.path);
     // The file there is a new item of this PC (under other capitals): its bytes are not this item's.
-    if is_somebody_elses(db, &entry.file_id) {
+    if set_aside || is_somebody_elses(db, &entry.file_id) {
         match crate::engine_bridge::new_item_waits_on_disk_at(db, sync_root, &vacated.on_disk, &entry.file_id) {
             Ok(false) => {}
             Ok(true) => return fold_beside_a_new_item(db, &entry.file_id, &vacated.path),
@@ -930,6 +939,15 @@ fn fold_a_safe_save(
     // base, and the new bytes are looked at again then.
     let takes_the_bytes = match entry.status {
         FileStatus::Trashing => false,
+        // Not when another item's entry was put there: that is a swap of two names.
+        _ if set_aside
+            && !matches!(
+                crate::unknown_check::entry_identity_at(&new_bytes),
+                crate::unknown_check::EntryIdentity::Names(_) | crate::unknown_check::EntryIdentity::Nameless
+            ) =>
+        {
+            true
+        }
         // Online only: a program wrote over it without opening it.
         FileStatus::CloudOnly => {
             (at_old_place && vacated.had_line)
@@ -951,8 +969,8 @@ fn fold_a_safe_save(
         return false;
     }
     // The new bytes were put over the placeholder of an online-only file: its version is what they are a change of.
-    if entry.status == FileStatus::CloudOnly
-        && is_somebody_elses(db, &entry.file_id)
+    if ((set_aside && !vacated.had_line)
+        || (entry.status == FileStatus::CloudOnly && is_somebody_elses(db, &entry.file_id)))
         && let Err(e) = db.placeholder_came_along(&entry.file_id)
     {
         tracing::warn!(error = %e, "upload driver: the version under a safe save could not be recorded");
@@ -962,7 +980,7 @@ fn fold_a_safe_save(
     true
 }
 
-/// The rename of `file_id`, a file somebody else shared, is not sent and its delete is none: the new file at `vacated` is an
+/// The rename of `file_id`, a step of a save, is not sent and its delete is none: the new file at `vacated` is an
 /// item of its own. This one has no entry then: it is online only, and gets one once the place is free. `false`: the rename
 /// was not taken back, and the delete is one as before.
 fn fold_beside_a_new_item(db: &crate::state_db::StateDb, file_id: &str, vacated: &str) -> bool {
@@ -1097,6 +1115,10 @@ fn event_row(
             None => {
                 if !fold_a_safe_save(bridge, sync_root, &row, true) && !a_save_is_at(sync_root, rel, &row) {
                     came_from_an_old_place(bridge, sync_root, &row)?;
+                    // 0.9.5: the entry named the item, so it is certain that it has none now.
+                    if !row.is_dir() && identity.is_some_and(|id| item_id_of(db, id).is_ok_and(|id| id == row.file_id)) {
+                        crate::state_db::note_entry_gone(&row.file_id);
+                    }
                 }
                 None
             }
@@ -1174,7 +1196,7 @@ fn event_row(
     // A walk was here first, and the line says already where this rename took the entry. Not by this process, so it is
     // the person's all the same; a program that puts its document back from a temporary name changed nothing.
     if check == ProtectionCheck::Check
-        && !crate::engine_bridge::is_ignored_finder_name(name)
+        && (!crate::engine_bridge::is_ignored_finder_name(name) || crate::engine_bridge::is_left_out_only_when_new(name))
         && let Some(to) = renamed_to.and_then(|to| crate::engine_bridge::relative_db_path(sync_root, to))
         && same_place(&own_place, &to)
         && !same_place(&row.path, &to)
@@ -1182,12 +1204,16 @@ fn event_row(
     {
         return Ok(Some(row));
     }
-    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
+    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) && !crate::engine_bridge::is_left_out_only_when_new(name) {
         renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
     } else {
         // Or where the last event about it took it: renamed, and changed again before that was handled.
         (moved_here_to(db, &row, rel)? || bridge.last_seen_at(&row.file_id, rel))
             && !names_it(entry_place(db, sync_root, &row.file_id, &row.path))
+            // The file a program put aside is deleted, and what it saved is at the item's own place.
+            && !(renamed_to.is_none()
+                && crate::engine_bridge::is_left_out_only_when_new(name)
+                && a_save_is_at(sync_root, &own_place, &row))
     };
     if !is_the_item {
         tracing::debug!("upload driver: a change of a leftover entry; its item is at another place already");
@@ -1342,7 +1368,7 @@ pub async fn handle_rename_with(
     // Explorer's delete is a move into the Recycle Bin. Windows reports it as a delete too: the second one finds the
     // item in the Trash already.
     if target_rel.is_none() && mutation == beebeeb_core::backup::Mutation::Trash {
-        handle_delete_with(bridge, sync_root, source, identity, ProtectionCheck::Skip).await;
+        handle_delete_with(bridge, sync_root, source, identity, ProtectionCheck::Skip);
         return;
     }
     let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {

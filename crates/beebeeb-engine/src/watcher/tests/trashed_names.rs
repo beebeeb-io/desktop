@@ -134,7 +134,7 @@ impl Fixture {
     }
 
     async fn deleted(&self, path: &Path, identity: Option<&str>) {
-        handle_delete_with(&self.bridge, &self.root, path, identity, ProtectionCheck::Check).await;
+        handle_delete_with(&self.bridge, &self.root, path, identity, ProtectionCheck::Check);
     }
 
     async fn renamed(&self, from: &Path, to: &Path, identity: Option<&str>) {
@@ -261,6 +261,48 @@ fn a_folder_put_back_while_its_trash_waits_goes_up_once_it_landed() {
     scan_tick(&f.bridge, &f.root, &mut memo, &mut Quiet);
     let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
     assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+}
+
+/// 0.9.5: a folder of 40, 9 downloaded, deleted and put back after its delete reached the account: all 40 are live again.
+#[tokio::test]
+async fn a_folder_of_forty_put_back_after_its_delete_landed_is_all_live() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000000{0:03}{n:04}", 1);
+    let mut downloaded = Vec::new();
+    for n in 0..40 {
+        let (rel, status, size) = (format!("Reports/f{n:02}.txt"), if n < 9 { FileStatus::Local } else { FileStatus::CloudOnly }, if n < 9 { 4 } else { 0 });
+        f.file(&id(n), &rel, Some(OLD), status, size);
+        if n < 9 {
+            let bytes = format!("f{n:02}");
+            let place = f.write(&rel, bytes.as_bytes());
+            f.agreed(&id(n), &sha(bytes.as_bytes()));
+            downloaded.push((id(n), rel, place, bytes));
+        }
+    }
+    f.deleted(&f.root.join("Reports"), None).await;
+    assert_eq!(f.status(OLD), FileStatus::Trashing);
+    assert_eq!(f.ops().len(), 1, "one trash, the folder's: {:?}", f.ops());
+    // The delete reached the account: the op is gone, the folder is still in the Trash.
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    // It is put back: the folder and the 9 downloaded files are on disk again.
+    for (_, rel, _, bytes) in &downloaded {
+        f.write(rel, bytes.as_bytes());
+    }
+    names(&f.root.join("Reports"), OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &f.root.join("Reports")));
+    assert_eq!(f.status(OLD), FileStatus::CloudOnly, "live again");
+    for n in 0..40 {
+        let status = f.status(&id(n));
+        if n < 9 {
+            assert_eq!(status, FileStatus::Local, "downloaded file {n} is live again");
+        } else {
+            assert_eq!(status, FileStatus::CloudOnly, "online-only file {n} is live again");
+        }
+    }
+    let restore: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::RestoreFile).collect();
+    assert_eq!(restore.len(), 1, "{:?}", f.ops());
+    assert_eq!(restore[0].file_id.as_deref(), Some(OLD));
 }
 
 /// The leftover placeholder of a trashed file is not an edit of the new file that has its name.
@@ -554,4 +596,246 @@ fn hundreds_of_trashed_rows_do_not_hold_up_a_remade_folder() {
     let sent: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::UploadVersion).collect();
     assert_eq!(sent.len(), 20);
     assert!(sent.iter().all(|op| op.parent_id.as_deref() == Some(live.file_id.as_str())));
+}
+
+/// A change journal that names only deleted files, by their file ids.
+struct Journal(std::collections::BTreeSet<u64>);
+
+impl crate::watcher::ChangeFeed for Journal {
+    fn take(&mut self) -> crate::watcher::Changes {
+        crate::watcher::Changes::Nothing
+    }
+    fn take_deleted(&mut self) -> std::collections::BTreeSet<u64> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// The file ids of what the scan found settled.
+fn file_ids(memo: &ScanMemo) -> std::collections::BTreeSet<u64> {
+    memo.settled.values().filter_map(|(disk, _)| disk.entry_id()).collect()
+}
+
+/// 0.9.5: of 300 files deleted, one delete's event never came; the change journal names every delete, and the next
+/// scan queues the one whose event was dropped, as if it had come, and nothing twice.
+#[tokio::test]
+async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000002{n:05}");
+    let rel = |n: usize| format!("Bulk/f{n:03}.txt");
+    for n in 0..300 {
+        let bytes = format!("file-{n}");
+        f.file(&id(n), &rel(n), None, FileStatus::Local, bytes.len() as i64);
+        f.write(&rel(n), bytes.as_bytes());
+        f.agreed(&id(n), &sha(bytes.as_bytes()));
+    }
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    let all = file_ids(&memo);
+    assert_eq!(all.len(), 300);
+    for n in 0..300 {
+        fs::remove_file(f.root.join(rel(n))).unwrap();
+    }
+    for n in 0..299 {
+        f.deleted(&f.root.join(rel(n)), None).await;
+    }
+    let queued: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(queued.len(), 299, "299 events came");
+    assert_eq!(f.status(&id(299)), FileStatus::Local, "its event was dropped");
+    let mut feed = Journal(all);
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut feed);
+    for n in 0..300 {
+        assert_eq!(f.status(&id(n)), FileStatus::Trashing, "file {n} is in the Trash");
+    }
+    let queued: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(queued.len(), 300, "300 trashes, none twice");
+    let ids: std::collections::BTreeSet<_> = queued.iter().filter_map(|op| op.file_id.clone()).collect();
+    assert_eq!(ids.len(), 300);
+}
+
+/// What Windows tells of a Delete in Explorer: a move into the Recycle Bin of the drive.
+fn to_the_bin(path: &Path, id: &str) -> crate::watcher::driver::NotifyEvent {
+    crate::watcher::driver::NotifyEvent::Rename {
+        source: path.to_path_buf(),
+        target: PathBuf::from("$Recycle.Bin").join("S-1").join("$RABC.txt"),
+        file_id: Some(id.into()),
+        by_this_process: false,
+    }
+}
+
+/// 0.9.5: a file renamed elsewhere, deleted here at its old name and put back at once. The item gets its entry at the new
+/// name at the next tick, and the ordinary file Windows gave back is a new file at the old one. Both ways Windows tells
+/// of the delete, and the one that comes before the file is back.
+#[tokio::test]
+async fn a_file_put_back_while_it_was_renamed_elsewhere_is_a_new_file_beside_its_item() {
+    for told in ["delete", "move", "early"] {
+        let f = Fixture::new();
+        f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+        f.file(NEW, "b.txt", None, FileStatus::Local, 6);
+        f.agreed(NEW, &sha(b"second"));
+        assert_eq!(f.db.disk_path_of(NEW, "b.txt").unwrap(), "a.txt", "{told}: its entry is not moved yet");
+        let path = f.root.join("a.txt");
+        if told == "early" {
+            f.deleted(&path, Some(NEW)).await;
+            f.write("a.txt", b"second");
+            f.scan();
+        } else {
+            f.write("a.txt", b"second");
+            if told == "delete" {
+                f.deleted(&path, Some(NEW)).await;
+            } else {
+                assert!(crate::watcher::local_folders::as_delete(&f.bridge, &f.root, to_the_bin(&path, NEW)).is_none());
+            }
+        }
+
+        assert_eq!(f.status(NEW), FileStatus::CloudOnly, "{told}: the next placeholder pass makes it");
+        assert_eq!(f.path_of(NEW), "b.txt", "{told}");
+        assert!(f.db.moved_place(NEW).unwrap().is_none(), "{told}: nothing holds that up");
+        let sent = f.at("a.txt");
+        assert_eq!(sent.len(), 1, "{told}: the file is sent once: {:?}", f.ops());
+        assert_ne!(sent[0].file_id.as_deref(), Some(NEW), "{told}: as a new one");
+        assert_eq!(f.ops().len(), 1, "{told}: nothing is trashed");
+    }
+}
+
+/// Other bytes at the old place are a program's save: they stay the item's, and nothing is made beside it.
+#[tokio::test]
+async fn a_save_at_the_old_place_of_a_file_renamed_elsewhere_is_no_file_put_back() {
+    let f = Fixture::new();
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.file(NEW, "b.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    let path = f.write("a.txt", b"second, and more");
+    f.deleted(&path, Some(NEW)).await;
+    assert_eq!(f.status(NEW), FileStatus::Local);
+    assert!(f.db.moved_place(NEW).unwrap().is_some());
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// Until the first walk of a run ended only new items get an entry, and the ones whose own entry was deleted since.
+#[test]
+fn an_item_whose_entry_was_deleted_does_not_wait_for_the_first_walk() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::CloudOnly, 5);
+    f.file(NEW, "b.txt", None, FileStatus::CloudOnly, 6);
+    let gone = || std::collections::BTreeSet::from([NEW.to_string()]);
+    let only_it = std::collections::HashSet::from([NEW.to_string()]);
+    assert_eq!(f.db.placeable_with(Some(i64::MAX), gone()).unwrap(), only_it);
+    assert_eq!(f.db.placeable_with(None, gone()).unwrap(), only_it);
+}
+
+/// 0.9.5: a folder put back whose restore the account did not get yet: a list without it takes nothing of it away, and
+/// when it was deleted for good meanwhile its files are left on this PC, as those of an item in the Trash are.
+#[tokio::test]
+async fn a_folder_put_back_and_deleted_for_good_meanwhile_keeps_its_files_here() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/a.txt", b"hello");
+    f.deleted(&f.root.join("Reports"), None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&f.root.join("Reports"), OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &f.root.join("Reports")));
+    assert_eq!(f.status(OLD_CHILD), FileStatus::Local, "live again");
+
+    let listed = std::collections::HashSet::from([NEW.to_string()]);
+    assert!(f.db.prune_absent(&listed, i64::MAX).unwrap().is_empty(), "the account was not asked yet");
+    assert_eq!(f.status(OLD_CHILD), FileStatus::Local);
+
+    let gone = f.db.delete_file_subtree(OLD).unwrap();
+    assert_eq!(gone.len(), 2);
+    assert!(gone.iter().all(|row| row.was_trashing), "what was put back is not removed: {gone:?}");
+}
+
+/// 0.9.5: the journal names every delete, also the ones that are no wish of the person or were handled already. Only the
+/// file that is gone without a word goes to the Trash, and the item its entry named, not another one at its place.
+#[tokio::test]
+async fn a_delete_the_journal_names_trashes_nothing_that_is_not_certain() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000003{n:05}");
+    let gone = ["lost.txt", "told.txt", "engine.txt", "back.txt", "changed.txt", "named.txt"];
+    for (n, rel) in gone.iter().enumerate() {
+        f.file(&id(n), rel, None, FileStatus::Local, rel.len() as i64);
+        f.write(rel, rel.as_bytes());
+        f.agreed(&id(n), &sha(rel.as_bytes()));
+    }
+    let named = f.root.join("named.txt");
+    names(&named, &id(5));
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    let mut feed = Journal(file_ids(&memo));
+    assert_eq!(feed.0.len(), gone.len());
+    for rel in gone {
+        fs::remove_file(f.root.join(rel)).unwrap();
+    }
+    // Its event came, and was dropped or refused.
+    note_delete_told(&f.root.join("told.txt"));
+    // The engine took it away to make it again, and the event used its word up.
+    suppress_engine_delete(&f.root.join("engine.txt"));
+    assert!(take_engine_delete_suppressed(&f.root.join("engine.txt")));
+    // Something is there again.
+    f.write("back.txt", b"back.txt");
+    // The row is not the one the scan saw.
+    f.file(&id(4), "changed.txt", None, FileStatus::Local, 12);
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut feed);
+    let trashed: std::collections::BTreeSet<_> = f
+        .ops()
+        .into_iter()
+        .filter(|op| op.kind == OperationKind::TrashFile)
+        .filter_map(|op| op.file_id)
+        .collect();
+    assert_eq!(trashed, std::collections::BTreeSet::from([id(0), id(5)]), "{:?}", f.ops());
+}
+
+/// 0.9.5: a folder is put back after its delete reached the account, deleted again and put back again before anything
+/// was sent: the account still has it in the Trash from the first delete, so it is asked for the folder all the same.
+#[tokio::test]
+async fn a_folder_put_back_twice_is_still_asked_for() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/a.txt", b"hello");
+    let reports = f.root.join("Reports");
+    f.deleted(&reports, None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&reports, OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    assert_eq!(f.ops()[0].kind, OperationKind::RestoreFile);
+    f.deleted(&reports, None).await;
+    assert!(f.ops().iter().all(|op| op.kind == OperationKind::TrashFile), "{:?}", f.ops());
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::RestoreFile, Some(OLD)));
+}
+
+/// 0.9.5: a folder in another was put back after its delete was sent, and before the account was asked for it the folder
+/// around it is deleted, that is sent, and it is put back too: the account is asked for both, the outer one first.
+#[tokio::test]
+async fn a_folder_put_back_inside_one_put_back_later_is_still_asked_for() {
+    let f = Fixture::new();
+    const INNER: &str = "0a950000-0000-4000-8000-00000000000a";
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.folder(INNER, "Reports/May", Some(OLD), FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/May/a.txt", Some(INNER), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/May/a.txt", b"hello");
+    let (reports, may) = (f.root.join("Reports"), f.root.join("Reports/May"));
+    f.deleted(&may, None).await;
+    f.db.remove_operation(&f.ops()[0].op_id).unwrap();
+    names(&may, INNER);
+    assert!(f.bridge.undo_delete_at(&f.root, &may));
+    f.deleted(&reports, None).await;
+    let ops = f.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!((ops[0].kind.clone(), ops[0].file_id.as_deref()), (OperationKind::TrashFile, Some(OLD)));
+    f.db.remove_operation(&ops[0].op_id).unwrap();
+    names(&reports, OLD);
+    assert!(f.bridge.undo_delete_at(&f.root, &reports));
+    let ops = f.ops();
+    let asked: Vec<_> = ops.iter().map(|op| (op.kind.clone(), op.file_id.as_deref())).collect();
+    assert_eq!(asked, [(OperationKind::RestoreFile, Some(OLD)), (OperationKind::RestoreFile, Some(INNER))]);
 }

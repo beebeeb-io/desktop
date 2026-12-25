@@ -36,7 +36,7 @@
 //! the table stays empty and every question here gives back the path it was asked with, after one lookup.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -67,6 +67,9 @@ static FIRST_WALK_OWED: Mutex<Option<FirstWalk>> = Mutex::new(None);
 /// the sync folder for longer than this. An entry the walk has not found by then gets a second one at its row's place;
 /// the older one is then a leftover, which nothing deletes.
 const FIRST_WALK_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// 0.9.5: the items whose own entry was deleted at an old place while the first walk is owed ([`note_entry_gone`]).
+static ENTRY_GONE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Something the placeholder pass was waiting for ended outside a tick ([`take_places_freed`]).
 static PLACES_FREED: AtomicBool = AtomicBool::new(false);
@@ -699,6 +702,7 @@ impl StateDb {
             since: (!matches!(cursor, Ok(None))).then(Instant::now),
             last_known,
         });
+        entry_gone().clear();
         PLACES_FREED.store(false, Ordering::SeqCst);
     }
     fn last_row(&self) -> Result<i64> {
@@ -706,19 +710,27 @@ impl StateDb {
         conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM files", [], |row| row.get(0))
     }
     /// The items that are only online and may get an entry though the first walk is still owed: the ones that came in since
-    /// this run began. `None`: it is not owed, so every one may.
+    /// this run began, and the ones whose entry was deleted in it ([`note_entry_gone`]). `None`: it is not owed, so every one may.
     pub fn placeable_before_the_walk(&self) -> Result<Option<HashSet<String>>> {
         let Some(walk) = (*first_walk()).filter(FirstWalk::is_owed) else {
+            entry_gone().clear();
             return Ok(None);
         };
-        let Some(last_known) = walk.last_known else {
-            return Ok(Some(HashSet::new()));
+        let gone = entry_gone().clone();
+        self.placeable_with(walk.last_known, gone).map(Some)
+    }
+    /// The online-only items after the row `last_known` (`None`: not known, so none of them), with `gone`.
+    pub(crate) fn placeable_with(&self, last_known: Option<i64>, gone: BTreeSet<String>) -> Result<HashSet<String>> {
+        let mut placeable: HashSet<String> = gone.into_iter().collect();
+        let Some(last_known) = last_known else {
+            return Ok(placeable);
         };
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached("SELECT file_id FROM files WHERE rowid > ?1 AND +status = 'cloud_only'")?
-            .query_map(params![last_known], |row| row.get(0))?
-            .collect::<Result<_>>()
-            .map(Some)
+        let mut new = conn.prepare_cached("SELECT file_id FROM files WHERE rowid > ?1 AND +status = 'cloud_only'")?;
+        for id in new.query_map(params![last_known], |row| row.get(0))? {
+            placeable.insert(id?);
+        }
+        Ok(placeable)
     }
 }
 
@@ -731,6 +743,19 @@ impl FirstWalk {
 /// Rows became online only outside a tick: the placeholder pass is due.
 pub fn note_places_freed() {
     PLACES_FREED.store(true, Ordering::SeqCst);
+}
+
+/// The entry of `file_id` named the item and was deleted at a place the account does not have it any more: the walk has
+/// none to find, so the item need not wait for it. The caller made the row online only.
+pub fn note_entry_gone(file_id: &str) {
+    if first_walk_owed() {
+        entry_gone().insert(file_id.to_string());
+    }
+    note_places_freed();
+}
+
+fn entry_gone() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    ENTRY_GONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn first_walk() -> std::sync::MutexGuard<'static, Option<FirstWalk>> {

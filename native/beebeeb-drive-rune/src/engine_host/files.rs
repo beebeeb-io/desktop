@@ -124,7 +124,7 @@ impl<C: CredentialStores> FilesEngine for Engine<C> {
 /// Only then: a kept file that is uploading, in conflict or in error reads the listing's own mark of that state,
 /// never "available_offline" over it (review of 2468, L256.4). On a Mac the listing has the word ("keeping").
 /// A row whose place on this PC (below `sync_root`) is another item's reads the listing's mark of that
-/// (`case_place::mark_shared_places`), kept or not.
+/// (`case_place::mark_shared_places`), kept or not; so does one whose newer version this account can't open.
 /// `None`: no such row, or it could not be read.
 fn marks_in(
     db: &beebeeb_engine::state_db::StateDb,
@@ -152,16 +152,22 @@ fn marks_in(
             } else {
                 beebeeb_engine::drive_v2::model::item_from(&entry, contract.as_ref(), None)
             };
+            beebeeb_engine::drive_v2::model::mark_newer_not_opened(db, &mut row);
             if let Some(sync_root) = sync_root {
                 beebeeb_engine::drive_v2::case_place::mark_shared_places(db, sync_root, std::slice::from_mut(&mut row));
             }
-            let shared = matches!(
+            let marked = matches!(
                 row.local,
-                Some(LocalState::NameShared | LocalState::NameSharedButCase | LocalState::NameNotAllowed)
+                Some(
+                    LocalState::NameShared
+                        | LocalState::NameSharedButCase
+                        | LocalState::NameNotAllowed
+                        | LocalState::NewerNotOpenedKept
+                )
             );
             let mark = crate::source_engine::item(row).pc_status;
             // A Mac's mark already says the file is kept, and whether its bytes are here.
-            if kept && nothing_unsent && !entry.is_dir() && !shared && !in_finder {
+            if kept && nothing_unsent && !entry.is_dir() && !marked && !in_finder {
                 return Some(Some("available_offline".to_string()));
             }
             Some(mark)

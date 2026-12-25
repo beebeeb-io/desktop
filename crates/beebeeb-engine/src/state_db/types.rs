@@ -252,6 +252,10 @@ impl FpChangeKind {
 /// both). A plain `None` still means "no parent known": a new row is logged before its parent is written.
 pub const FP_LOG_TOP: &str = "NSFileProviderRootContainerItemIdentifier";
 
+/// How the change log names the Trash as the folder an item left: the File Provider's own name for its Trash container,
+/// which is always held too.
+pub(super) const FP_LOG_TRASH: &str = "NSFileProviderTrashContainerItemIdentifier";
+
 /// One change-log row returned by [`StateDb::list_file_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
@@ -271,6 +275,11 @@ pub struct FileChange {
 /// 0.9.3: the `last_error` of a change that stopped because its folder is in the Trash here. Written only then, so a
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
+
+/// 0.9.4: the `last_error` of a rename or move an older version could not send, of an item that was renamed or moved
+/// elsewhere since: it was not sent, and the account keeps the newer name or place. Also of one that is given up and no
+/// longer says where the item is on this PC.
+pub const STOPPED_RENAMED_ELSEWHERE: &str = "renamed_elsewhere";
 
 /// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
 /// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
@@ -319,6 +328,15 @@ impl PrunedRow {
     pub fn entry_path(&self) -> &str {
         self.disk.as_deref().unwrap_or(&self.path)
     }
+}
+
+/// `remote_updated_at` of a row the account has while its time is not known (an older version could not read it): above
+/// 0, which means that the account does not have the row, and below every real time.
+pub const SERVER_TIME_UNKNOWN: i64 = 1;
+
+/// Whether `secs` is a real date: not 0 and not [`SERVER_TIME_UNKNOWN`], which are never shown as 1 January 1970.
+pub fn date_is_known(secs: i64) -> bool {
+    secs > SERVER_TIME_UNKNOWN
 }
 
 /// One row in the `files` table.
@@ -900,6 +918,8 @@ pub struct WaitingRow {
     pub paused: bool,
     /// `upload_resume.completed_version` is set: the server has these bytes (§8 item 3).
     pub completed: bool,
+    /// It stopped because its folder was in the Trash, and goes on once that is live again: the account refused nothing.
+    pub waits_for_folder: bool,
 }
 
 /// Spec 2026-10-10 §5.2 step 8: what the purge guard read. `unkept`: waiting changes the keep step did not keep or

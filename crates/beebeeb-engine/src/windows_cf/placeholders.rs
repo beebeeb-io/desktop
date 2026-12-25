@@ -1164,6 +1164,25 @@ pub fn promote_fetched_content(
 /// ever reached that path. Under the same handle and the same checks it becomes the row's placeholder, in sync, and
 /// kept on this PC when the row says so (the pin went with the old file).
 pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> anyhow::Result<bool> {
+    stamp_agreed(db, file_id, path, false)
+}
+
+/// 0.9.5: an ordinary file put back from the Recycle Bin at its item's place was an item of the account, with its
+/// bytes agreed and its delete taken back. It is the item's placeholder again even before the first walk of a run.
+pub fn stamp_if_agreed_put_back(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+) -> anyhow::Result<bool> {
+    stamp_agreed(db, file_id, path, true)
+}
+
+fn stamp_agreed(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+    put_back: bool,
+) -> anyhow::Result<bool> {
     super::refuse_alias(path)?;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -1176,7 +1195,7 @@ pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std:
     }
     // 0.9.4: an ordinary file waits for the first walk of a run: its item may be under another name here, renamed while the
     // app was closed, and this is then a copy put at the old name.
-    if state.is_none() && crate::state_db::first_walk_owed() {
+    if state.is_none() && !put_back && crate::state_db::first_walk_owed() {
         return Ok(false);
     }
     if db.sync_folder_upload_queued(file_id)? {
@@ -1461,6 +1480,16 @@ pub fn mark_not_in_sync_path(path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Desktop 0.8.15: [`mark_not_in_sync_path`] through a handle that cannot read data.
 fn mark_not_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Result<()> {
+    set_in_sync_without_data_access(path, CF_IN_SYNC_STATE_NOT_IN_SYNC)
+}
+
+/// 0.9.5: marks the placeholder at `path` in sync, and one that is only online stays so: the handle of
+/// `CfOpenFileWithOplock` opens for reading, and Windows fetches the whole file for it.
+pub(super) fn mark_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Result<()> {
+    set_in_sync_without_data_access(path, CF_IN_SYNC_STATE_IN_SYNC)
+}
+
+fn set_in_sync_without_data_access(path: &std::path::Path, state: CF_IN_SYNC_STATE) -> anyhow::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
@@ -1476,7 +1505,7 @@ fn mark_not_in_sync_without_data_access(path: &std::path::Path) -> anyhow::Resul
     unsafe {
         CfSetInSyncState(
             HANDLE(file.as_raw_handle()),
-            CF_IN_SYNC_STATE_NOT_IN_SYNC,
+            state,
             CF_SET_IN_SYNC_FLAG_NONE,
             None,
         )

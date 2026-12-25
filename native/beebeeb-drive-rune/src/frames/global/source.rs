@@ -5,6 +5,8 @@
 //! is ready, the app lock. The shell asks for it; the window draws at most one banner from it
 //! (`super::banner_for`), in the board's order.
 
+use crate::shell::update_notice::UpdateNotice;
+
 /// When the list on this PC was last brought up to date: "today at 09:12".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedAt {
@@ -48,25 +50,10 @@ impl Storage {
     }
 }
 
-/// A size as the board writes it: whole units, decimal ("950 GB", "1 TB", "0 B").
+/// A storage figure, the one way it is written on every page (the Account card, Storage, Insights, the sidebar, the
+/// tray): core's decimal form with one decimal, rounded, and no ".0" ("239.9 GB", "240 GB", "1 TB", "0 B").
 pub fn size_words(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 4] = [
-        ("TB", 1_000_000_000_000),
-        ("GB", 1_000_000_000),
-        ("MB", 1_000_000),
-        ("KB", 1_000),
-    ];
-    for (unit, size) in UNITS {
-        if bytes >= size {
-            let tenths = bytes.saturating_mul(10) / size;
-            return if tenths.is_multiple_of(10) || tenths >= 100 {
-                format!("{} {unit}", tenths / 10)
-            } else {
-                format!("{}.{} {unit}", tenths / 10, tenths % 10)
-            };
-        }
-    }
-    format!("{bytes} B")
+    beebeeb_engine::format_compact(i64::try_from(bytes).unwrap_or(i64::MAX), 1).replacen(".0 ", " ", 1)
 }
 
 /// A step of the first load (DW-0118: "File list: In progress · Thumbnails: Waiting for the file list").
@@ -121,6 +108,8 @@ pub struct GlobalStatus {
     pub sync_problems: u32,
     /// Backup items that failed.
     pub backup_problems: u32,
+    /// Folders that were moved and are not backed up until the person says which one to back up.
+    pub backup_unanswered: u32,
     /// `Some`: there is no connection, and this is how old the list is.
     pub offline: Option<ListedAt>,
     pub loading: Option<Loading>,
@@ -134,9 +123,12 @@ pub struct GlobalStatus {
     /// Settings (`finder_off`). Never while Finder is still being set up or not known, never on another system
     /// (`engine_host::finder_prompt::turned_off`).
     pub finder_off: bool,
-    /// An update is downloaded and waits for a restart: its version. The window draws nothing
-    /// for it (the board puts it in the b's flyout, DW-1210); the shell reads it from here.
-    pub update_ready: Option<String>,
+    /// Files wait in a folder the person shares until they answer who may open them (DW-0533): the banner's sentence.
+    /// The window fills it in (`State::banner`); a source leaves it out.
+    pub not_shared: Option<String>,
+    /// The update on offer (`shell::update_notice`). No source of the engine knows it: [`super::Ui`] puts it here
+    /// for its own banner.
+    pub update: Option<UpdateNotice>,
     /// The app lock is on. The lock screen is the sign-in group's (DW-0009); a banner never
     /// shows over it.
     pub locked: bool,

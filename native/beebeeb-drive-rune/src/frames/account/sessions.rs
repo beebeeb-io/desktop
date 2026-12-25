@@ -337,7 +337,7 @@ fn device_confirm(session: &Session, n: usize, t: &Theme) -> El {
         440.0,
         &format!("Sign out {}?", session.name),
         &format!(
-            "{apps} on that device are signed out the next time they contact Beebeeb. Their encrypted data stays on that device until it is removed there."
+            "{apps} on that device are signed out the next time they contact Beebeeb. Files already downloaded on that device can stay readable there until they are removed."
         ),
         Vec::new(),
         foot("Sign out", format!("Sign out {}", session.name), t, move |s: &mut State| {
@@ -359,7 +359,7 @@ fn elsewhere_confirm(t: &Theme) -> El {
         "Sign out everywhere else?",
         440.0,
         "Sign out everywhere else?",
-        "The Beebeeb apps on your other devices are signed out the next time they contact Beebeeb. Their encrypted data stays on those devices until it is removed there.",
+        "The Beebeeb apps on your other devices are signed out the next time they contact Beebeeb. Files already downloaded on those devices can stay readable there until they are removed.",
         Vec::new(),
         foot("Sign out", "Sign out everywhere else".into(), t, |s: &mut State| {
             if let Some(source) = s.account.source.as_mut() {

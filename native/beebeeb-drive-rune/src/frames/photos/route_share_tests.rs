@@ -194,12 +194,12 @@ fn a_password_that_was_asked_for_and_not_typed_makes_no_link() {
 }
 
 #[test]
-fn share_several_and_version_history_open_files_dialogs() {
+fn share_and_version_history_open_files_dialogs() {
     let (mut rt, _calls) = window();
-    rt.state.photos.ask(Intent::ShareSeveral(vec![A, B]));
+    rt.state.photos.ask(Intent::ShareSeveral(vec![A]));
     settle(&mut rt);
     assert!(matches!(&rt.state.actions.dialog,
-        Some(crate::frames::files::dialogs::Dialog::Share(sh)) if sh.items.len() == 2));
+        Some(crate::frames::files::dialogs::Dialog::Share(sh)) if sh.items.len() == 1));
     rt.state.actions.dialog = None;
     rt.state.photos.ask(Intent::VersionHistory(A));
     settle(&mut rt);

@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// How many times one pass of `process_due_operations` may list its due work. Spec D7 (tasks 1888, 2226): on Windows
-/// and Linux a change in a folder made here is not due until that folder's create landed, so a pass that lands a
-/// folder create lists again for what the landing made due; a new tree up to this many levels deep goes up in one
-/// pass. macOS has no gate and lists once, as before.
-#[cfg(target_os = "macos")]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
-
-#[cfg(not(target_os = "macos"))]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
-
-/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
-/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
-pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
-
 pub fn sync_folder_content(
     db: &StateDb,
     file_id: &str,
@@ -1065,10 +1051,7 @@ async fn sync_tick_pull(
             Ok(mut snap) if snap.seq_id < cursor => {
                 snap.nodes = bridge
                     .prepare_owned_rows_reporting(std::mem::take(&mut snap.nodes), &mut |_| {})
-                    .await?
-                    .into_iter()
-                    .map(|p| p.row)
-                    .collect();
+                    .await?;
                 tracing::warn!(
                     cursor,
                     server_seq = snap.seq_id,
@@ -1091,7 +1074,8 @@ async fn sync_tick_pull(
         });
     }
 
-    apply_ops_in_order(bridge, sync_root, cursor, &ops.ops, now_secs, &mut conflicts, &mut applied_item_ids).await?;
+    applied_item_ids
+        .extend(apply_ops_page(bridge, sync_root, &ops.ops, cursor, now_secs, false, &mut conflicts).await?);
     Ok(SyncTickOutcome {
         conflicts,
         applied_item_ids: dedupe(applied_item_ids),
@@ -1101,24 +1085,43 @@ async fn sync_tick_pull(
     })
 }
 
-/// Applies `ops`, which follow `cursor`, and stores the cursor they bring it to, which is returned: that of the last one,
-/// or the one before an op that failed and waits for its retry.
-async fn apply_ops_in_order(
+/// Apply a page of the change log in order, advancing the cursor to the last op that
+/// landed. Task 2272: an op that fails to apply holds the cursor just before
+/// it (the ops after it wait too, so order is kept) and is tried again after a
+/// back-off; one that keeps failing is parked with words and a re-snapshot
+/// brings its item level. It is never stepped over silently.
+///
+/// `beside` (the pull beside a queue step, `beside_pull.rs`): an op whose item still has something to send is left
+/// out, with every later op of that item; the cursor stays before the first of them, and what is applied past it is
+/// remembered, so no pull applies it a second time. Only the ids whose item changed are returned then.
+pub(super) async fn apply_ops_page(
     bridge: &EngineBridge,
     sync_root: &Path,
-    cursor: i64,
     ops: &[crate::api_client::SyncOp],
+    cursor: i64,
     now_secs: i64,
+    beside: bool,
     conflicts: &mut Vec<ConflictDetected>,
-    applied_item_ids: &mut Vec<String>,
-) -> Result<i64, EngineError> {
-    // Apply the delta ops in order, advancing the cursor to the last op that
-    // landed. Task 2272: an op that fails to apply holds the cursor just before
-    // it (the ops after it wait too, so order is kept) and is tried again after a
-    // back-off; one that keeps failing is parked with words and a re-snapshot
-    // brings its item level. It is never stepped over silently.
+) -> anyhow::Result<Vec<String>> {
+    let mut applied_item_ids: Vec<String> = Vec::new();
+    let mut left_out: HashSet<String> = HashSet::new();
+    let mut move_left_out = false;
     let mut max_seq = cursor;
+    // Of the trashes and restores of one item in a page only the last counts: with the first of a trash and a restore, the
+    // item leaves the disk with what was downloaded of it, and comes back online-only.
+    let in_or_out = |op: &crate::api_client::SyncOp| matches!(op.op_type.as_str(), "file_trash" | "file_restore");
+    let last_in_or_out: HashMap<&str, i64> = ops
+        .iter()
+        .filter(|op| in_or_out(op))
+        .filter_map(|op| Some((op.payload["id"].as_str()?, op.seq_id)))
+        .collect();
     for original in ops {
+        if bridge.applied_ahead.holds(original.seq_id) {
+            if left_out.is_empty() {
+                max_seq = max_seq.max(original.seq_id);
+            }
+            continue;
+        }
         if let Some(retry_at) = op_retry_pending(sync_root, original.seq_id, now_secs) {
             tracing::info!(
                 seq_id = original.seq_id,
@@ -1127,17 +1130,58 @@ async fn apply_ops_in_order(
             );
             break;
         }
-        let prepared = prepare_owned_sync_op(bridge, original).await?;
+        let item = original.payload["id"].as_str().unwrap_or_default().to_string();
+        // The trash of a folder takes along what is in it, and a move that was left out may be one into it: it waits too.
+        let after_a_move = beside
+            && move_left_out
+            && matches!(original.op_type.as_str(), "file_trash" | "file_delete")
+            && bridge.db().get_file(&item)?.is_some_and(|row| row.is_dir());
+        if beside && (after_a_move || left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+            move_left_out |= bridge.moves_its_item(original)?;
+            left_out.insert(item);
+            continue;
+        }
+        let prepared = match prepare_owned_sync_op(bridge, original).await {
+            Ok(prepared) => prepared,
+            // What was applied before it is told now: the next pull beside finds those items as they are and names none.
+            Err(error) if beside && !applied_item_ids.is_empty() => {
+                tracing::warn!(
+                    reason = error_category(&error),
+                    seq_id = original.seq_id,
+                    "a change could not be read; the next pull beside the step retries it"
+                );
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
         bridge.owner_key_scope().check()?;
-        let Some(op) = prepared else {
-            max_seq = max_seq.max(original.seq_id);
+        // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
+        if beside && bridge.waits_for_the_queue(original)? {
+            move_left_out |= bridge.moves_its_item(original)?;
+            left_out.insert(item);
+            continue;
+        }
+        let done = |max_seq: &mut i64| {
+            if left_out.is_empty() {
+                *max_seq = (*max_seq).max(original.seq_id);
+            } else {
+                bridge.applied_ahead.add(original.seq_id);
+            }
+        };
+        let overtaken =
+            in_or_out(original) && last_in_or_out.get(item.as_str()).is_some_and(|last| *last > original.seq_id);
+        let Some(op) = prepared.filter(|_| !overtaken) else {
+            done(&mut max_seq);
             continue;
         };
+        let before = if beside { bridge.item_as_listed(&item)? } else { None };
         match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
                 // A failed op applied nothing, so only a landed one contributes ids.
-                applied_item_ids.extend(applied);
-                max_seq = max_seq.max(original.seq_id);
+                if !beside || bridge.item_as_listed(&item)? != before {
+                    applied_item_ids.extend(applied);
+                }
+                done(&mut max_seq);
             }
             Err(e) => match note_op_apply_failure(sync_root, &op, &e, now_secs) {
                 OpFailure::Retry { attempts, retry_at } => {
@@ -1163,21 +1207,22 @@ async fn apply_ops_in_order(
                     // The snapshot is authoritative: it carries the item's state, so the
                     // change the op described still reaches this PC.
                     bridge.db().request_resnapshot()?;
-                    max_seq = max_seq.max(original.seq_id);
+                    done(&mut max_seq);
                 }
             },
         }
     }
     if max_seq > cursor {
         bridge.db().set_sync_cursor(max_seq)?;
+        bridge.applied_ahead.forget_through(max_seq);
         forget_op_failures_through(sync_root, max_seq);
     }
-    Ok(max_seq)
+    Ok(applied_item_ids)
 }
 
 /// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
-/// them and says nothing of an item in the Trash, so while a file here waits to be sent they are applied first: a delete
-/// for good keeps the files in its folder that were never sent. A change that cannot be read or applied now fails the
+/// them and says nothing of an item in the Trash, so while a file here waits to be sent, or (a Mac) something is in the
+/// Trash, they are applied first: a delete for good keeps the files in its folder that were never sent. A change that cannot be read or applied now fails the
 /// list; until the next one the tick pulls the changes as always.
 async fn apply_ops_before_list(
     bridge: &EngineBridge,
@@ -1190,7 +1235,10 @@ async fn apply_ops_before_list(
     let Some(mut cursor) = bridge.db().get_sync_cursor()? else {
         return Ok(applied);
     };
-    if cursor >= through || !bridge.db().has_unsent_uploads()? {
+    // A Mac keeps what is in the Trash as rows, and a list leaves those alone: a restore it moves the cursor past would
+    // never come here.
+    let owed = bridge.db().has_unsent_uploads()? || (cfg!(target_os = "macos") && bridge.db().has_trashed_rows()?);
+    if cursor >= through || !owed {
         return Ok(applied);
     }
     // The server answers in pages.
@@ -1200,7 +1248,12 @@ async fn apply_ops_before_list(
         let Some(last) = ops.last().map(|op| op.seq_id) else {
             break;
         };
-        cursor = apply_ops_in_order(bridge, sync_root, cursor, &ops, now_secs, conflicts, &mut applied).await?;
+        applied.extend(
+            apply_ops_page(bridge, sync_root, &ops, cursor, now_secs, false, conflicts)
+                .await
+                .map_err(EngineError::from)?,
+        );
+        cursor = bridge.db().get_sync_cursor()?.unwrap_or(cursor);
         if cursor < last {
             return Err(anyhow::anyhow!("a change from before the list waits for its retry").into());
         }
@@ -1497,8 +1550,8 @@ pub(crate) async fn ingest_snapshot(
     let prepared = bridge
         .prepare_owned_rows_reporting(std::mem::take(&mut snapshot.nodes), &mut |done| progress.decrypted(done))
         .await;
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
+    snapshot.nodes = match prepared {
+        Ok(rows) => rows,
         Err(error) => {
             // RE-a: one row's canonical fetch failing (a 401) failed the whole list, which the next tick fetched
             // again, with nothing in the log. Its status and category only, never its text.
@@ -1510,7 +1563,6 @@ pub(crate) async fn ingest_snapshot(
             return Err(error.into());
         }
     };
-    snapshot.nodes = prepared.into_iter().map(|p| p.row).collect();
     progress.phase("ingest");
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut applied =
@@ -1717,6 +1769,8 @@ fn apply_snapshot_rows(
         // placeholder. `prune_absent` returns rows CHILDREN-BEFORE-PARENTS (orphan
         // descendants of a pruned folder precede the folder), which is exactly the
         // order placeholder removal needs (leaf files before their directory).
+        // First: the files of what a person put back here and the account did not restore stay, as new files.
+        let left = leave_what_was_put_back(bridge.db(), sync_root, pruned.clone());
         // Never the entry of a row still here whose name differs only by case: on
         // Windows that entry is reached by the pruned row's path too (`case_place`).
         // Nor, for two server items with one name, an entry whose placeholder names
@@ -1729,18 +1783,21 @@ fn apply_snapshot_rows(
             crate::drive_v2::case_place::removable_places(
                 bridge.db(),
                 sync_root,
-                &pruned,
+                &left,
                 crate::drive_v2::case_place::CaseRule::host(),
             ),
             &crate::windows_cf::identity_at::identity_at,
         );
         #[cfg(not(target_os = "windows"))]
-        let removable = pruned.clone();
+        let removable = left;
         remove_pruned_placeholders(bridge.db(), sync_root, &removable);
         // A pruned row is a REMOTE deletion Finder must see.
         applied.extend(pruned.iter().map(|row| row.file_id.clone()));
     }
 
+    // Forgotten before the cursor moves: a pull beside a step asks without the lock, and must not take the new cursor with
+    // what was noted for the old one.
+    bridge.applied_ahead.forget_all();
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
     bridge.set_not_placed(under_unplaced);
     #[cfg(target_os = "windows")]
@@ -2003,6 +2060,11 @@ pub(super) fn apply_sync_op(
         // trash view for good — the row is deleted and a `deleted` change is
         // recorded. This is the convergence path that replaced prune_absent's
         // 0802 sweep (flipped by task 1698).
+        //
+        // 0.9.5: an item that was put back here, and whose restore is still to be sent, stays as it is: this is the trash
+        // that restore takes back, mostly the echo of this PC's own delete. Should the account not restore it, its list
+        // is asked for (`is_refused_restore`).
+        "file_trash" if bridge.db().is_still_asked(id, OperationKind::RestoreFile)? => {}
         "file_trash" => match bridge.db().get_file(id)? {
             Some(entry) if entry.status == crate::state_db::FileStatus::Trashing => {
                 // the root may already be parked
@@ -2025,10 +2087,16 @@ pub(super) fn apply_sync_op(
                 // item is hidden locally — that part of 0802 stands), and
                 // report the ids so the working-set signal fires.
                 let _landing = trash_landing();
-                let marked = bridge.db().mark_subtree_trashing(id)?;
-                remove_pruned_placeholders(bridge.db(), sync_root, &marked);
+                let put_back = bridge.db().put_back_here()?;
+                let mut marked = bridge.db().mark_subtree_trashing(id)?;
                 applied.push(id.to_string());
                 applied.extend(marked.iter().map(|row| row.file_id.clone()));
+                // Put back here, and the account refused to restore it: what is on this PC can be the last copy.
+                for row in &mut marked {
+                    row.was_trashing = put_back.contains(&row.file_id);
+                }
+                let marked = leave_what_was_put_back(bridge.db(), sync_root, marked);
+                remove_pruned_placeholders(bridge.db(), sync_root, &marked);
             }
             None => {
                 let orphans = bridge.db().delete_orphaned_children_of_absent_folder(id)?;
@@ -2081,8 +2149,10 @@ pub(super) fn apply_sync_op(
             // directly: `CloudOnly` (placeholder re-mints; content
             // re-downloads on open), and the flip is reported so the replica
             // reparents the item out of the trash container.
+            // 0.9.5: not when it was deleted here again and that delete is still to be sent: this restore is older.
             if let Some(row) = bridge.db().get_file(id)?
                 && row.status == crate::state_db::FileStatus::Trashing
+                && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?
             {
                 // the restore must take the ENTIRE
                 // held subtree out of the trash view, not just the root row —
@@ -2301,7 +2371,14 @@ pub(super) fn rebase_folder_descendants(
     now: i64,
     applied: &mut Vec<String>,
 ) -> Result<(), EngineError> {
-    let rows = bridge.db().list_files()?;
+    // One read of what is in the folder, sorted per parent: not every row of the account per subfolder.
+    let rows = bridge.db().rows_inside(folder_id)?;
+    let mut children_of: HashMap<&str, Vec<&FileEntry>> = HashMap::new();
+    for row in &rows {
+        if let Some(parent) = row.parent_id.as_deref() {
+            children_of.entry(parent).or_default().push(row);
+        }
+    }
     let mut parents = vec![folder_id.to_string()];
     let mut visited = std::collections::HashSet::new();
     while let Some(parent_id) = parents.pop() {
@@ -2311,7 +2388,7 @@ pub(super) fn rebase_folder_descendants(
         let Some(parent) = bridge.db().get_file(&parent_id)? else {
             continue;
         };
-        for child in rows.iter().filter(|row| row.parent_id.as_deref() == Some(&parent_id)) {
+        for child in children_of.remove(parent_id.as_str()).unwrap_or_default() {
             let Some(contract) = bridge.db().get_file_contract_state(&child.file_id)? else {
                 continue;
             };
@@ -2479,7 +2556,7 @@ pub(super) fn synthesize_op_row(
     // — see [`RowSource::Op`].
     let versionless = payload["version_number"].as_i64().is_none() && !op.op_type.ends_with("_create");
     let kept_server_time = if versionless {
-        existing.as_ref().map(|e| e.remote_updated_at).filter(|secs| *secs > 0)
+        existing.as_ref().map(|e| e.remote_updated_at).filter(|secs| crate::state_db::date_is_known(*secs))
     } else {
         None
     };

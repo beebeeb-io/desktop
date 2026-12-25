@@ -3,8 +3,9 @@
 
 use super::*;
 
-/// Whether this build stops and repairs such changes: Windows. Elsewhere the queue keeps its rules.
-pub(super) const STOPS_UNDER_A_TRASHED_FOLDER: bool = cfg!(any(target_os = "windows", test));
+/// Whether this build stops such changes: Windows, which also repairs them ([`EngineBridge::repair_ops_under_trashed`]),
+/// and (0.9.5) a Mac, where they go on once the folder is live again. Elsewhere the queue keeps its rules.
+pub(super) const STOPS_UNDER_A_TRASHED_FOLDER: bool = cfg!(any(target_os = "windows", target_os = "macos", test));
 
 /// A change that is not sent: the state DB says that its folder is in the Trash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,17 +47,51 @@ pub(super) fn is_shared(op: &PendingOperation) -> bool {
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl EngineBridge {
-    /// Whether `op` must not be sent now: the folder it goes into is in the Trash here.
-    pub(super) fn stops_under_trashed(&self, op: &PendingOperation) -> Result<bool, EngineError> {
-        Ok(STOPS_UNDER_A_TRASHED_FOLDER
-            && matches!(
+    /// Whether the claimed change must not be sent now: the folder it goes into is in the Trash here.
+    pub(super) fn stops_under_trashed(&self, claimed: &ClaimedOp) -> Result<bool, EngineError> {
+        let op = &claimed.op;
+        if !STOPS_UNDER_A_TRASHED_FOLDER
+            || !matches!(
                 op.kind,
                 OperationKind::CreateFolder
                     | OperationKind::UploadVersion
                     | OperationKind::UploadFile
                     | OperationKind::MoveFile
             )
-            && self.db.folder_of_op_is_trashed(op)?)
+        {
+            return Ok(false);
+        }
+        if claimed.write.is_none() && !cfg!(target_os = "macos") {
+            return Ok(self.db.folder_of_op_is_trashed(op)?);
+        }
+        // A Mac sends a move all the same, alone or in a save: the server refuses it, and the item is put back where the
+        // server has it (`put_back_refused_rename`, `put_back_move_of_save`). Stopped, it would stay in the Trash here
+        // while it is live in the account.
+        if op.kind == OperationKind::MoveFile {
+            return Ok(false);
+        }
+        let resume = self.db.get_upload_resume(&op.op_id)?;
+        // The server has these bytes: only the landing here is left, and that never stops.
+        if resume.as_ref().is_some_and(|resume| resume.completed_version.is_some()) {
+            return Ok(false);
+        }
+        let makes_an_item = makes_an_item(op);
+        let move_unsent = !makes_an_item
+            && !resume.is_some_and(|resume| resume.metadata_applied)
+            && operation_metadata(op).is_ok_and(|metadata| metadata["parent_changed"].as_bool() == Some(true));
+        Ok(!move_unsent && self.db.finder_send_is_under_trashed(op, makes_an_item)?)
+    }
+
+    /// A Mac's part of [`Self::repair_ops_under_trashed`], at the start of a queue step: what stopped goes on once its
+    /// folder is live again, restored here, on another device, or by a new list. An error leaves it for the next step.
+    pub(super) fn send_on_in_restored_folders(&self, now: i64) {
+        match self.db.rearm_ops_of_restored_folders(now) {
+            Ok(0) => {}
+            Ok(rearmed) => tracing::info!(rearmed, "queued changes go on: their folder is out of the Trash"),
+            Err(error) => {
+                tracing::warn!(%error, "queued changes whose folder was in the Trash: not looked at; the next step does");
+            }
+        }
     }
 
     /// The queued changes whose folder is in the Trash, set right where that is possible; run after a pull and before

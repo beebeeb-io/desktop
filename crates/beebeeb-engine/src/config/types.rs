@@ -202,6 +202,13 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub backup_owner_unsure: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// The owner tag of the account whose known-folder switches and answers the FILE also holds in the two fields 0.8.25
+    /// reads (`known_folder_backup`, `known_folder_source`), so going back to that version keeps the backups on
+    /// (`config/backup_accounts.rs`, "Going back"). 0.9.3 and older drop this key when they save: a file without it was
+    /// written by an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_current: Option<String>,
+
     /// DW-0737/DW-0738: the folders the person chose to back up beside the six known folders, each with its core
     /// custom name and where it is on this PC. Whether each is backed up now is its key (`custom:<name>`) in
     /// `known_folder_backup`. Missing or empty: none (a file without the key reads and writes as before).
@@ -275,6 +282,7 @@ pub struct DesktopConfig {
     /// uploads/downloads while the OS reports the connection as metered
     /// (`power::decide`) and resumes when it is not. Unreadable OS state
     /// never pauses.
+    /// 0.8.0 to 0.8.5 stored the opposite; a read tells them apart (`config/backup_accounts.rs`).
     #[serde(default)]
     pub metered: Option<bool>,
     /// Files On-Demand: when `Some(true)` (or unset), new remote files are
@@ -346,6 +354,9 @@ pub struct DesktopConfig {
     /// Saved with `kept_unsent_folder`, in the same write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_unsent_untold: Option<KeptUnsentNote>,
+    /// Each account's own kept folder, by its owner tag (`config/kept_unsent.rs`): nobody else is shown it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kept_unsent_of: std::collections::BTreeMap<String, String>,
 
     /// Spec 2026-10-10 W13 (task 1887): every folder whose sign-out was interrupted after its keep step, oldest first.
     /// Saved with `kept_unsent_folder` in one durable write before the purge's first deletion; a later keep adds to
@@ -507,6 +518,7 @@ impl Default for DesktopConfig {
             known_folder_source: std::collections::BTreeMap::new(),
             backup_accounts: std::collections::BTreeMap::new(),
             backup_owner_unsure: std::collections::BTreeMap::new(),
+            backup_current: None,
             backup_chosen_folders: Vec::new(),
             known_folder_onboarding_seen: false,
             native_setup_done: None,
@@ -528,6 +540,7 @@ impl Default for DesktopConfig {
             kept_unsynced_untold: false,
             kept_unsent_folder: None,
             kept_unsent_untold: None,
+            kept_unsent_of: std::collections::BTreeMap::new(),
             kept_unsent_unfinished: Vec::new(),
             kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,

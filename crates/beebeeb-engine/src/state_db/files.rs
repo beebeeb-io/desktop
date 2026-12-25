@@ -139,6 +139,23 @@ fn waiting_renames_follow_conn(
     Ok(())
 }
 
+/// The row `file_id` was just made live again: its change says it left the Trash (the system's Trash container is the
+/// folder it was shown in), so Finder takes it out of there whatever folder it goes to. Not for what is in a folder that is
+/// in the Trash itself (a folder's rows leave after what is in it): that is shown in its folder all along.
+pub(super) fn record_out_of_trash_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let in_a_trashed_folder: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
+                            WHERE f.file_id = ?1 AND p.status = 'trashing')",
+        )?
+        .query_row(params![file_id], |row| row.get(0))?;
+    if in_a_trashed_folder {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)
+    } else {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Reparented, Some(FP_LOG_TRASH.to_string()))
+    }
+}
+
 impl StateDb {
     /// dc-163: open a write batch on this thread: the rows written on it commit together, every
     /// `every` rows (see [`super::WriteBatch`]). Other threads wait while a batch is open, so keep
@@ -781,6 +798,25 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(&format!("SELECT {SHARED_ITEM_WAITS_SQL}"))?
             .query_row(params![file_id], |row| row.get(0))
+    }
+    /// Every item at any depth in the folder `folder` by `parent_id`, not the folder itself, in the order of
+    /// [`Self::list_files`]. Read through `idx_files_parent_id`: a small folder of a large account is a short read.
+    pub(crate) fn rows_inside(&self, folder: &str) -> Result<Vec<FileEntry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(file_id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+             )
+             SELECT f.file_id, f.path, f.status, f.size_bytes, f.modified_at, f.content_hash, f.remote_updated_at,
+                    f.parent_id, f.item_kind
+             FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+             WHERE f.file_id != ?1
+             ORDER BY f.path ASC",
+        )?
+        .query_map(params![folder], file_entry_from_path_row)?
+        .collect()
     }
     /// The items at any depth in the shared folder `folder` that are on this PC by their rows.
     pub(crate) fn shared_items_here_in(&self, folder: &str) -> Result<Vec<FileEntry>> {

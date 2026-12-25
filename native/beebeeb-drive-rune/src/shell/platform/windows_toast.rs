@@ -64,9 +64,46 @@ fn show_kind(identity: AppIdentity, kind: Kind) -> Result<(), String> {
     let document = XmlDocument::new().map_err(|e| e.to_string())?;
     document.LoadXml(&HSTRING::from(xml)).map_err(|e| e.to_string())?;
     let toast = ToastNotification::CreateToastNotification(&document).map_err(|e| e.to_string())?;
+    if kind == Kind::NotSharedYet {
+        open_the_question_on_click(&toast).map_err(|e| e.to_string())?;
+    }
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid(identity)))
         .map_err(|e| e.to_string())?;
     notifier.Show(&toast).map_err(|e| e.to_string())
+}
+
+/// A click on `toast` opens the question about files not shared yet, also later, from the notification centre. Windows
+/// calls the handler, on a thread of its own, only while the toast object lives: it is kept here until the next one,
+/// which takes its place in the notification centre too (the same tag).
+fn open_the_question_on_click(toast: &windows::UI::Notifications::ToastNotification) -> windows::core::Result<()> {
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::ToastNotification;
+    use windows::core::HSTRING;
+
+    static SHOWN: std::sync::Mutex<Option<ToastNotification>> = std::sync::Mutex::new(None);
+
+    toast.SetTag(&HSTRING::from("not-shared-yet"))?;
+    toast.Activated(&TypedEventHandler::new(|_, _| {
+        crate::engine_host::notifications::clicked();
+        Ok(())
+    }))?;
+    *SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(toast.clone());
+    Ok(())
+}
+
+/// Whether Windows shows this app's toasts (`ToastNotifier.Setting`: off for this app, for everyone, or by a
+/// policy). Not known (no identity yet, or Windows has nothing on an app that never showed one) is yes: never a
+/// warning that may not be so.
+pub(crate) fn allowed() -> bool {
+    use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let Some(identity) = KEPT_IDENTITY.get().copied() else {
+        return true;
+    };
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid(identity)))
+        .and_then(|notifier| notifier.Setting())
+        .map_or(true, |setting| setting == NotificationSetting::Enabled)
 }
 
 /// The identity `start` was handed by the shell; `show` reads it. Unset: no toast.

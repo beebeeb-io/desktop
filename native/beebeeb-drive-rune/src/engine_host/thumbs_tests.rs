@@ -302,6 +302,23 @@ fn a_fetch_that_failed_for_a_passing_reason_owes_one_redraw_and_no_more() {
     assert!(inner.arrived);
 }
 
+/// win/094: the open photo says "Loading preview" until it is drawn again, so its first "there is none" is an arrival.
+/// Only its first (a later ask must not make the window draw and ask on and on), and never a tile's.
+#[test]
+fn the_open_photos_first_no_is_told_once_and_a_tiles_is_not() {
+    let mut inner = Inner {
+        first: Some(key(1).0),
+        ..Inner::default()
+    };
+    let t = Instant::now();
+    inner.take_in(key(2), Err(ThumbRefused::NoThumbnail), t);
+    assert!(!inner.arrived, "a tile");
+    inner.take_in(key(1), Err(ThumbRefused::NoThumbnail), t);
+    assert!(std::mem::take(&mut inner.arrived), "the open photo");
+    inner.take_in(key(1), Err(ThumbRefused::NoThumbnail), t + ASK_AGAIN_AFTER);
+    assert!(!inner.arrived, "asked again: told already");
+}
+
 #[test]
 fn what_cannot_get_better_by_waiting_owes_no_redraw() {
     let mut inner = Inner::default();

@@ -26,6 +26,8 @@ struct Spy {
     /// The next change of what this PC holds is refused at once with this.
     refuse: Arc<Mutex<Option<ActionError>>>,
     wakes: Arc<Mutex<Vec<Duration>>>,
+    /// Something the source read by itself came in.
+    arrived: Arc<Mutex<bool>>,
     uploads: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     /// The source's words for why an item cannot change, once it has them.
     words: Arc<Mutex<Option<super::super::protected::Words>>>,
@@ -95,6 +97,7 @@ impl FilesSource for Later {
     fn open_in_file_explorer(&mut self, _: Option<&str>) -> R { Ok(()) }
     fn changes(&mut self) -> Vec<Change> { std::mem::take(&mut self.spy.later.lock().unwrap()) }
     fn answers_later(&self) -> bool { true }
+    fn arrived(&mut self) -> bool { std::mem::take(&mut *self.spy.arrived.lock().unwrap()) }
     fn wake_after(&mut self, after: Duration) { self.spy.wakes.lock().unwrap().push(after); }
     fn protection(&self, _: Option<&str>, item: Option<&DriveItem>) -> Option<super::super::protected::Protection> {
         let words = self.spy.words.lock().unwrap().clone()?;
@@ -650,4 +653,16 @@ fn a_kept_file_still_to_come_is_kept_and_not_here() {
     assert!(facts.kept_offline && facts.offline_note.starts_with(not_yet));
     let state = PcState::of(item.pc_status.as_deref()).unwrap();
     assert_eq!((state.id(), state.name()), ("downloading", not_yet));
+}
+
+/// The window draws only when its poll says so: what the source read by itself (the sidebar's figures, pins, the
+/// Backups marks) is one such change, once.
+#[test]
+fn an_arrival_of_the_source_is_one_change_of_the_poll() {
+    let (mut rt, spy, _, _) = window(None, 1, "on_this_pc");
+    frame(&mut rt);
+    assert!(!frame(&mut rt), "at rest");
+    *spy.arrived.lock().unwrap() = true;
+    assert!(frame(&mut rt), "the arrival is drawn");
+    assert!(!frame(&mut rt), "once");
 }

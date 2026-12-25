@@ -86,6 +86,8 @@ pub struct EngineBridge {
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
+    /// Which own folders are shared, for the notes of new and moved items.
+    pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::publish::MemberKeyPasses>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -111,12 +113,17 @@ pub struct EngineBridge {
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
     resume: crate::runner::ResumeTicket,
+    /// The person's pause, shared with the runner: a step that runs starts nothing more while it is set. A one-shot
+    /// bridge keeps a private one nobody sets.
+    paused: Arc<AtomicBool>,
     /// LD-0113 (spec Amendment 8): `api` for the backup pass, built on first use; every request it makes carries
     /// `X-Beebeeb-Origin: backup` ([`ApiClient::for_backup_pass`]).
     backup_api: std::sync::OnceLock<Arc<ApiClient>>,
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The changes of the log applied past the cursor on disk (`beside_pull.rs`).
+    applied_ahead: beside_pull::AppliedAhead,
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
@@ -150,6 +157,7 @@ mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in or
 mod finder_create;
 mod finder_edit;
 mod finder_move;
+mod put_back; // 0.9.5: a move out of the system's Trash.
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::{is_sealed_office, sealed_office_metadata};
 use finder_move::SaveMovePutBack;
@@ -187,6 +195,9 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+mod beside_pull; // The change log read while a long queue step sends.
+pub use beside_pull::OpsPage;
+mod send_lanes; // Several queued changes at once: which may start beside which.
 // 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
 mod release_refused;
 mod refused_deletes;
@@ -315,8 +326,18 @@ mod tests {
 
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
+    mod beside_pull;
+    mod fixture_lanes;
+    mod send_lanes; // Several changes at once, and the rules that hold while they go.
     mod conflicts;
+    mod cancelled_create; // 0.9.5: a new file deleted before the account has it stays deleted.
     mod finder_move;
+    #[cfg(target_os = "macos")]
+    mod put_back; // 0.9.5: an item put back from Finder's Trash.
+    #[cfg(target_os = "macos")]
+    mod refused_folder; // 0.9.5: a move into a folder the account refuses waits as long as the folder does.
+    #[cfg(unix)] // `fp_create_in`
+    mod waits_in_trash; // 0.9.5: what Finder makes in a folder that is in the Trash waits until it is live again.
     mod finder_queue;
     mod heal_2446;
     mod hydration;
@@ -343,6 +364,7 @@ mod tests {
     mod finder_queue_6;
     mod finder_same_content; // dm-214: a modify with the file's own bytes queues no upload.
     mod first_list_retry; // fa2: a first list that failed is asked for again on a fast ladder (a Mac).
+    mod follow_places_marks; // W22 (a): an online-only file moved here is marked in sync only when nothing of it waits.
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
     mod ipc;
@@ -650,7 +672,8 @@ pub use landing::{
     FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
 mod ignored_names;
-use ignored_names::{is_left_out_only_when_new, wait_for_an_unfinished_file};
+use ignored_names::wait_for_an_unfinished_file;
+pub(crate) use ignored_names::{is_left_out_only_when_new, is_set_aside};
 pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 

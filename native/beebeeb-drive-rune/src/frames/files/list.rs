@@ -10,11 +10,12 @@
 use std::borrow::Cow;
 
 use super::SortBy;
+use crate::frames::shared::dialogs::only_yours::MARK as ONLY_YOU;
 use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{type_, Theme};
-use crate::ui::file_list::{file_tile, format_date, pc_glyph, shared_cell, Fit, PcState, ROW_H};
+use crate::ui::file_list::{date_cell, file_tile, pc_glyph, shared_cell, Fit, PcState, COL_SHARED_W, ROW_H};
 use crate::ui::file_row::{self, RowLook};
 use crate::ui::kit;
 use crate::State;
@@ -28,7 +29,7 @@ const COL_GAP: f32 = 12.0;
 /// The rows, virtualised. Keys as `ui::file_list`: `rows`, `file-list`, `row-<i>` and its parts.
 pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx).sharing_known(s.source.knows_shares());
     if s.skeleton() {
         let columns = super::protected::columns_of(s).unwrap_or_else(|| fit.columns());
         return skeleton_rows(&columns, s.skeleton_known(), t);
@@ -122,7 +123,10 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                                     let k = format!("row-{shown}");
                                     let tile = super::long_list::picture_tile(s, &k, item, &t);
                                     let lit = s.is_selected(i) || dropping;
-                                    file_row_full(shown, item, lit, date, field, tile, uploading, downloading, fit, &t)
+                                    let only_you = s.frames.shared.is_only_yours(&item.id);
+                                    file_row_full(
+                                        shown, item, lit, date, field, tile, uploading, downloading, only_you, fit, &t,
+                                    )
                                 }
                             };
                             if dropping {
@@ -245,13 +249,16 @@ pub fn row_name(item: &DriveItem, date: &str, size: &str) -> String {
     if !size.is_empty() {
         parts.push(size.to_string());
     }
-    parts.push(match (item.shared_badges.len(), item.shared_type.as_deref()) {
-        (0, Some("Link")) => "shared by link".to_string(),
-        (0, _) => "not shared".to_string(),
-        (1, _) => "shared with 1 person".to_string(),
-        (n, _) => format!("shared with {n} people"),
-    });
-    if let Some(words) = name_shared(item.pc_status.as_deref()) {
+    // Only a share that is known: "not shared" is never said of a row that does not know it.
+    match (item.shared_badges.len(), item.shared_type.as_deref()) {
+        (0, Some("Link")) => parts.push("shared by link".to_string()),
+        (0, _) => {}
+        (1, _) => parts.push("shared with 1 person".to_string()),
+        (n, _) => parts.push(format!("shared with {n} people")),
+    }
+    if let Some(words) = newer_not_opened(item.pc_status.as_deref()) {
+        parts.push(words.trim_end_matches('.').to_string());
+    } else if let Some(words) = name_shared(item.pc_status.as_deref()) {
         parts.push(words.to_lowercase());
     } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {
         parts.push(
@@ -315,7 +322,7 @@ pub fn file_row(
     uploading: Option<super::uploads::UploadState>,
     t: &Theme,
 ) -> El {
-    file_row_full(i, item, selected, date, renaming, None, uploading, None, Fit::ALL, t)
+    file_row_full(i, item, selected, date, renaming, None, uploading, None, false, Fit::ALL, t)
 }
 
 /// [`file_row`], with the tile to draw in place of the kind's own (a fixture's picture).
@@ -329,7 +336,19 @@ pub fn file_row_with(
     tile: Option<El>,
     t: &Theme,
 ) -> El {
-    file_row_full(i, item, selected, date, renaming, tile, None, None, Fit::ALL, t)
+    file_row_full(i, item, selected, date, renaming, tile, None, None, false, Fit::ALL, t)
+}
+
+/// "Only you" in the Shared column (DW-0524): in a shared folder, and its members cannot open it.
+fn only_you_cell(k: &str, t: &Theme) -> El {
+    rune::row()
+        .key("shared-cell")
+        .w(COL_SHARED_W)
+        .min_w(0.0)
+        .center_y()
+        .gap(scale::space::S4)
+        .child(kit::glyph(format!("{k}-only-icon"), &crate::theme::icons_files::ONE_PERSON, 12.0, t.text_secondary))
+        .child(kit::label(format!("{k}-only"), ONLY_YOU, type_::STATUS_STRONG.lh(14.0), t.text_secondary))
 }
 
 /// The row with everything it can show: `tile` in place of the kind's own, and `uploading`,
@@ -344,11 +363,12 @@ fn file_row_full(
     tile: Option<El>,
     uploading: Option<super::uploads::UploadState>,
     downloading: Option<super::keeping::Download>,
+    only_you: bool,
     fit: Fit,
     t: &Theme,
 ) -> El {
     let k = format!("row-{i}");
-    let date = date.unwrap_or_else(|| format_date(&item.modified_at));
+    let date = date.unwrap_or_else(|| date_cell(&item.modified_at));
     let meta = if selected { t.text_secondary } else { t.text_tertiary };
     let surface = t.bg;
 
@@ -424,21 +444,12 @@ fn file_row_full(
                             .w(COL_PC_W)
                             .h(14.0),
                     );
+            } else if let Some(words) = newer_not_opened(item.pc_status.as_deref()) {
+                pc = pc.child(notice_glyph(format!("{k}-pc"), "newer-not-opened", words, t));
             } else if let Some(words) = name_shared(item.pc_status.as_deref()) {
                 // Its place on this PC is another item's: its presses on disk are refused. The neutral glyph of the
                 // column, never Amber.
-                pc = pc.child(
-                    kit::state_glyph(
-                        format!("{k}-pc"),
-                        &crate::theme::icons_files::ALERT,
-                        None,
-                        "name-shared",
-                        15.0,
-                        t.text_tertiary,
-                    )
-                    .role("image")
-                    .label(words),
-                );
+                pc = pc.child(notice_glyph(format!("{k}-pc"), "name-shared", words, t));
             } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {
                 pc = pc.child(pc_glyph(format!("{k}-pc"), state, surface, t));
             }
@@ -505,7 +516,7 @@ fn file_row_full(
         }
     }
     if fit.shared {
-        cells.push(shared_cell(&k, item, meta, surface, t));
+        cells.push(if only_you { only_you_cell(&k, t) } else { shared_cell(&k, item, meta, surface, t) });
     }
     if fit.pc {
         cells.push(pc);
@@ -516,10 +527,14 @@ fn file_row_full(
         ..RowLook::default()
     };
     let shown = if marks_has_field { "" } else { item.name.as_str() };
+    let mut name = row_name(item, &date, &size_text);
+    if only_you {
+        name.push_str(", only you can open it");
+    }
     // The list's one Tab stop is the table (`rows`): a row takes no focus of its own.
     file_row::row_with(
         &k,
-        &row_name(item, &date, &size_text),
+        &name,
         tile,
         shown,
         marks,
@@ -528,6 +543,22 @@ fn file_row_full(
         t,
     )
     .focusable(false)
+}
+
+/// What a file somebody else shares says while its copy on this PC is older than a version in Beebeeb that this account
+/// can't open: in the PC column, the details and Shared. `None`: any other file.
+pub(crate) fn newer_not_opened(pc_status: Option<&str>) -> Option<&'static str> {
+    use crate::source_engine::{NEWER_NOT_OPENED, NEWER_NOT_OPENED_KEPT};
+    matches!(pc_status, Some(NEWER_NOT_OPENED | NEWER_NOT_OPENED_KEPT)).then_some(NEWER_WORDS)
+}
+
+pub(crate) const NEWER_WORDS: &str = "A newer version is in Beebeeb that this account can't open.";
+
+/// The PC column's glyph for a row that has something to say instead of where it is.
+pub(crate) fn notice_glyph(key: String, state: &'static str, words: &'static str, t: &Theme) -> El {
+    kit::state_glyph(key, &crate::theme::icons_files::ALERT, None, state, 15.0, t.text_tertiary)
+        .role("image")
+        .label(words)
 }
 
 /// What the PC column says of a row whose place on this PC is another item's (`case_place`, the engine's mark): its

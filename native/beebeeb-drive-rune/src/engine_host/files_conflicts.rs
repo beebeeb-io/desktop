@@ -119,6 +119,8 @@ pub struct ConflictCalls<E: ConflictEngine> {
     resolving: HashMap<String, SessionGeneration>,
     /// What failed and the window has not taken yet.
     changes: Vec<Change>,
+    /// The files that wait are not the ones a draw was last handed ([`Self::arrived`]).
+    moved: bool,
 }
 
 impl<E: ConflictEngine> ConflictCalls<E> {
@@ -138,6 +140,7 @@ impl<E: ConflictEngine> ConflictCalls<E> {
             epoch: 0,
             resolving: HashMap::new(),
             changes: Vec::new(),
+            moved: false,
         }
     }
 
@@ -236,6 +239,7 @@ impl<E: ConflictEngine> ConflictCalls<E> {
                 Answer::List { pressed, epoch, list } => {
                     if epoch == self.epoch && here && pressed == now {
                         self.reading = false;
+                        let before = self.held.take().map(|(list, _)| list).unwrap_or_default();
                         // A failed read holds nothing: a list that cannot be trusted is not drawn, and the next
                         // read waits (said once: not on every frame).
                         match list {
@@ -251,6 +255,7 @@ impl<E: ConflictEngine> ConflictCalls<E> {
                                 self.failed_at = Some(Instant::now());
                             }
                         }
+                        self.moved |= self.held.as_ref().map_or(&[][..], |(list, _)| list.as_slice()) != before.as_slice();
                         self.due = false;
                     } else if pressed == now {
                         // Older than an answer applied since: read again.
@@ -268,6 +273,7 @@ impl<E: ConflictEngine> ConflictCalls<E> {
                     self.epoch += 1;
                     // Whatever happened, the engine's rows decide what waits: read again.
                     self.due = true;
+                    self.moved = true;
                     match result {
                         Ok(()) | Err(ResolveRefused::NotWaiting) => {
                             if let Some((list, _)) = &mut self.held {
@@ -290,6 +296,12 @@ impl<E: ConflictEngine> ConflictCalls<E> {
         std::mem::take(&mut self.changes)
     }
 
+    /// Did the files that wait move since this was last asked? The rows' "Two versions" are drawn from them, and an
+    /// idle window draws only when its poll says so.
+    pub fn arrived(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
+    }
+
     fn read(&mut self, pressed: Stamp) {
         let (engine, answers, epoch) = (self.engine.clone(), self.answers.clone(), self.epoch);
         // A list that was drawn and is now gone changes the screen; a failure with nothing drawn changes nothing.
@@ -304,11 +316,11 @@ impl<E: ConflictEngine> ConflictCalls<E> {
                     })
                     .map(|read| read.files.iter().map(shown).collect::<Vec<Conflict>>());
                 let changed = match &list {
-                    Ok(list) => !list.is_empty(),
+                    Ok(list) => had_list || !list.is_empty(),
                     Err(_) => had_list,
                 };
                 let _ = answers.send(Answer::List { pressed, epoch, list });
-                // An empty answer, and a failed read with nothing drawn, change nothing on the screen: no redraw.
+                // An empty answer or a failed read, with nothing drawn, change nothing on the screen: no redraw.
                 if changed {
                     engine.wake();
                 }

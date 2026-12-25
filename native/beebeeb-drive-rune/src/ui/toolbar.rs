@@ -6,6 +6,7 @@ use crate::theme::icons;
 use crate::theme::tokens::{Theme, radius, type_};
 use rune::{Color, El, Icon, col, el, row, text_input};
 
+use super::button::{ButtonKeys, ButtonState, Size, Variant, button};
 use super::kit;
 
 /// A press on a side of the view switch; the flag is "the grid".
@@ -538,36 +539,34 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         .mx(2.0)
         .fill(t.separator);
 
-    let new_btn = row()
-        .key("new-btn")
+    // The shared main button, with the caret of its menu.
+    let new_keys = ButtonKeys {
+        root: "new-btn".into(),
+        icon: "plus-icon".into(),
+        label: "new-label".into(),
+    };
+    let new_state = if bar.new == New::Off {
+        ButtonState::Disabled
+    } else {
+        ButtonState::Enabled
+    };
+    let new_btn = button(new_keys, "New", Some(&icons::PLUS), Variant::Primary, Size::Md, new_state, t)
+        // Tighter than a dialog's button: the bar is narrow and the caret closes it.
+        .pl(8.0)
+        .pr(9.0)
+        .gap(5.0)
         .expanded(bar.new == New::Open)
         // Ringed while its menu is open (DW-0414: `box-shadow: 0 0 0 3px` amber at 32 %).
         .box_shadow(kit::ring(
             if bar.new == New::Open { 3.0 } else { 0.0 },
             t.accent.alpha(0.32),
         ))
-        .role("button")
-        .label("New")
-        .h(28.0)
-        .pl(8.0)
-        .pr(9.0)
-        .gap(5.0)
-        .center_y()
-        .radius(radius::CONTROL)
-        .fill(t.accent)
-        .child(kit::glyph("plus-icon", &icons::PLUS, 14.0, t.accent_text_on))
-        .child(kit::label("new-label", "New", type_::LABEL, t.accent_text_on))
         .child(kit::glyph("new-caret", &icons::CHEVRON_DOWN, 11.0, t.accent_text_on));
     let new_btn = match (bar.new, bar.on_new) {
         // `.mk-new.is-off`: 40 %, out of reach.
-        (New::Off, _) => new_btn.opacity(0.4).disabled(true),
-        (_, on_new) => {
-            let live = new_btn.hover(t.press).press(t.press).focusable(true);
-            match on_new {
-                Some(press) => live.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx)),
-                None => live,
-            }
-        }
+        (New::Off, _) => new_btn.opacity(0.4),
+        (_, Some(press)) => new_btn.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx)),
+        (_, None) => new_btn,
     };
 
     let out = row()

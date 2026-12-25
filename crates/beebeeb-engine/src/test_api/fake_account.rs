@@ -257,6 +257,31 @@ impl FakeAccount {
         self.items.lock().expect("vault items").insert(id.to_string(), item);
     }
 
+    /// Store a folder the client named (`folder_id`), with the sealed name it sent.
+    pub fn keep_folder(&self, id: &str, parent_id: Option<&str>, name_encrypted: &str) {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes(self.master_key);
+        let file_key = beebeeb_core::kdf::derive_file_key(&master, id.as_bytes());
+        let name_plaintext = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&file_key, name_encrypted)
+            .map(|opened| opened.name)
+            .unwrap_or_default();
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let item = VaultItem {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            is_folder: true,
+            name_encrypted: name_encrypted.to_string(),
+            name_plaintext,
+            size_bytes: 0,
+            updated_at: 1_700_000_000 + seq,
+            is_trashed: false,
+            version_number: 1,
+            content_hash: None,
+            content_frames: None,
+            object_version_id: None,
+        };
+        self.items.lock().expect("vault items").insert(id.to_string(), item);
+    }
+
     /// Add a FILE with content: [`Self::add_item`], and `content` encrypted chunk by chunk with core's chunk
     /// encryptor under the account's own key for `id` (a UUID), as an upload of this account would have stored it.
     /// The fake then serves the row with its chunk count and each chunk (`GET /api/v1/files/{id}/chunks/{n}`), so a
@@ -867,7 +892,18 @@ pub fn account_handler(account: Arc<FakeAccount>) -> Handler {
                     return Reply::error(401, "unauthorized");
                 }
                 let body = req.json();
-                let id = format!("folder-{}", uuid::Uuid::new_v4());
+                let id = match body.get("folder_id").and_then(|v| v.as_str()) {
+                    Some(folder) => {
+                        let name_encrypted = body.get("name_encrypted").and_then(|v| v.as_str()).unwrap_or_default();
+                        account.keep_folder(
+                            folder,
+                            body.get("parent_id").and_then(|v| v.as_str()),
+                            name_encrypted,
+                        );
+                        folder.to_string()
+                    }
+                    None => format!("folder-{}", uuid::Uuid::new_v4()),
+                };
                 Reply::ok(json!({
                     "id": id,
                     "parent_id": body.get("parent_id"),

@@ -14,6 +14,7 @@ fn row(name: &str, size_words: &str, bytes: Option<u64>, at: Option<i64>) -> Row
         size: size_words.into(),
         extra: Extra::Words(String::new()),
         pc: None,
+        newer_not_opened: false,
         bytes,
         at,
     }

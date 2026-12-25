@@ -116,7 +116,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
         ),
         (
             "engine_bridge/upload.rs",
-            "self.queue_finder_create(FinderWriteTarget {",
+            "let copy = self.queue_finder_create(FinderWriteTarget {",
             "async fn replan_request_edit_as_new_item(",
             &[],
             "P1-1: a request-row edit is saved as a new O item, never sealed in place",

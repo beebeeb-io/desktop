@@ -119,7 +119,9 @@ fn was_at(
     }
     let source = event.filter(|event| !event.by_this_process).and_then(|event| {
         let rel = crate::engine_bridge::relative_db_path(sync_root, event.source)?;
-        (rel != target_rel && !crate::engine_bridge::is_ignored_finder_name(name_of(&rel))).then_some((event.source, rel))
+        let leaf = name_of(&rel);
+        (rel != target_rel && (!crate::engine_bridge::is_ignored_finder_name(leaf) || crate::engine_bridge::is_left_out_only_when_new(leaf)))
+            .then_some((event.source, rel))
     });
     Ok(match source {
         Some((path, rel)) => {
@@ -170,7 +172,7 @@ fn taken_back(
 
 /// Whether a move into `folder` takes an item someone shared with this person out of its share. The server always refuses
 /// that, so it is never queued: a waiting move would hold the item at the wrong place here for hours.
-fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
+pub(crate) fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
     let Ok(Some(item)) = db.get_file_contract_state(file_id) else {
         return false;
     };
@@ -193,7 +195,7 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
 
 /// Whether a move into `folder` takes an own item the account has into a folder somebody else shared. The server always
 /// refuses that too. Not an item that is not sent yet (its create follows the row), nor one that is in a share already.
-fn goes_into_a_share(db: &StateDb, row: &FileEntry, folder: Option<&str>) -> Result<bool, rusqlite::Error> {
+pub(crate) fn goes_into_a_share(db: &StateDb, row: &FileEntry, folder: Option<&str>) -> Result<bool, rusqlite::Error> {
     let in_a_share = |folder: Option<&str>| Ok::<_, rusqlite::Error>(matches!(db.place_of_new(folder)?, PlaceOfNew::Share(_)));
     Ok(in_a_share(folder)?
         && !db.get_file_contract_state(&row.file_id)?.is_some_and(|item| item.is_shared())
@@ -238,7 +240,9 @@ pub(super) fn send_rename(
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
         return Rename::Known;
     };
-    if crate::engine_bridge::is_ignored_finder_name(name) || crate::follow_places::is_temporary_name(name) {
+    if crate::follow_places::is_temporary_name(name)
+        || (crate::engine_bridge::is_ignored_finder_name(name) && !crate::engine_bridge::is_left_out_only_when_new(name))
+    {
         return Rename::Known;
     }
     let there = || match live(db, file_id) {

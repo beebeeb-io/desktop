@@ -474,7 +474,7 @@ fn device_request_init_frame_carries_the_key_and_no_code() {
     let mut fields: Vec<&str> = init.as_object().unwrap().keys().map(String::as_str).collect();
     fields.sort_unstable();
     let mut expected = vec!["client", "client_version", "ecdh_public_key_b64", "os"];
-    if device_request_name().is_some() {
+    if device_request_name(&crate::identity::TEST).is_some() {
         expected.push("device_name");
         expected.sort_unstable();
     }

@@ -445,7 +445,7 @@ fn status_cell(k: &str, item: &Kept, copy: &Option<CopyState>, meta: rune::Color
                 .w(COL_STATUS_W)
                 .center_y()
                 .gap(space::S6)
-                .child(kit::label(format!("{k}-date"), "Download failed", type_::META_MONO, t.red).truncate())
+                .child(kit::label(format!("{k}-date"), "Download failed", type_::META_MONO, icons::red_text(t)).truncate())
                 .child(
                     button::button(
                         button::keys(&format!("{k}-retry")),

@@ -52,7 +52,7 @@ engine: `BackupsSource::trash_needs_password`). The engine moves a backed-up fol
 delete of a backup, which proves the password to Beebeeb (core's step-up, one single-use token); the board draws no
 password field. The dialog's second step is drawn from the kit as "Delete this backup?" (DW-0742) draws its password:
 - "Move the backup of <folder> to Trash?" · "The <size> backed up from <folder> will be moved to Trash. It leaves every
-  device and is deleted for good when Trash empties. Nothing on this PC is touched." (without a size: "What is backed
+  device and is deleted for good after 30 days. Nothing on this PC is touched." (without a size: "What is backed
   up from <folder> will be …") · the field "Account password" · Move to Trash (red, off until a password is typed;
   "Moving…" while it is on its way) · Cancel.
 - A refused password stays in the step, under the field ("That password isn't right. Nothing was changed."); the folder

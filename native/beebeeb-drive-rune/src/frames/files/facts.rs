@@ -97,7 +97,7 @@ impl State {
 
 /// "Yes", "No": is there a copy on this PC?
 fn on_this_pc(item: &DriveItem) -> &'static str {
-    match item.pc_status.as_deref() {
+    match item.place() {
         Some("on_this_pc" | "available_offline") => "Yes",
         _ => "No",
     }
@@ -138,7 +138,15 @@ pub fn details(s: &State, item: &DriveItem, t: &Theme) -> El {
         &mut rows,
     );
     // Every item is: there is no other kind of file in Beebeeb.
-    add("Encrypted", Trailing::Value("Yes, end to end".to_string()), &mut rows);
+    // The words name what the line is about: the file itself, or the files in a folder.
+    let encrypted = if item.is_folder {
+        "The files in it, end to end"
+    } else if crate::ui::detail_pane::is_picture(&item.name) {
+        "The file, end to end"
+    } else {
+        "Yes, end to end"
+    };
+    add("Encrypted", Trailing::Value(encrypted.to_string()), &mut rows);
     // The versions, counted from the source's own list; else what its details say.
     let count = if versions.is_empty() {
         d.versions.clone()

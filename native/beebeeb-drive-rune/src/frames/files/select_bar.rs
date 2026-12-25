@@ -5,7 +5,7 @@ use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
-use crate::ui::detail_pane::{action_button, encrypted_badge, meta_row, pane, preview};
+use crate::ui::detail_pane::{FILES_ENCRYPTED, action_button, encrypted_badge, meta_row, pane, preview};
 use crate::ui::{button, kit};
 use crate::State;
 use rune::{col, el, row, Color, El, Icon, Span, TextStyle, Tx};
@@ -40,14 +40,9 @@ impl State {
     fn trash_from_bar(&mut self, tx: &mut Tx) {
         self.trash_selection(tx);
     }
-
-    /// The bar's Share…: the link dialog for the rows, as the menu opens it.
-    fn share_from_bar(&mut self, tx: &mut Tx) {
-        self.ask_share(tx);
-    }
 }
 
-/// The bar. `None` while fewer than two rows are selected.
+/// The bar. It has no Share: a link or an invitation is to one item. `None` while fewer than two rows are selected.
 pub fn bar(s: &State, t: &Theme) -> Option<El> {
     if !s.selects_several() {
         return None;
@@ -89,10 +84,6 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
             .child(kit::label("selbar-count", words, type_::HEAD, t.text))
             .child(link)
             .child(el().key("selbar-space").grow(1.0))
-            .children(changes.then(|| {
-                action_button("selbar-share", "Share\u{2026}", &icons::SHARE, t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_from_bar(tx))
-            }))
             .child(
                 action_button("selbar-keep", keep_words, &icons::AVAILABLE_OFFLINE, t).on_press_tx(
                     |s: &mut State, tx: &mut Tx| {
@@ -188,7 +179,7 @@ pub fn panel(items: &[&DriveItem], t: &Theme) -> El {
     let names = items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ");
     let on_pc = items
         .iter()
-        .filter(|i| matches!(i.pc_status.as_deref(), Some("on_this_pc" | "available_offline")))
+        .filter(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
         .count();
     let _ = meta_row;
     pane(t)
@@ -211,7 +202,7 @@ pub fn panel(items: &[&DriveItem], t: &Theme) -> El {
                         .mt(2.0)
                 }),
         )
-        .child(encrypted_badge(t))
+        .child(encrypted_badge(FILES_ENCRYPTED, t))
         .child(
             col()
                 .key("detail-meta")

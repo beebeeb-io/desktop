@@ -460,6 +460,9 @@ pub(super) fn apply_shared_metadata_file_row(
         contract.last_sync_at = now;
     })?;
     record_name_readability(db, file_id, unreadable, false, &entry.path)?;
+    if let Some(version) = version.filter(|version| kept.is_some() && *version > held_version) {
+        db.note_newer_not_opened(file_id, version)?;
+    }
     new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
     row_and_contract.finish()?;
     Ok(Some(entry))
@@ -978,6 +981,34 @@ pub(super) fn process_metadata_row(
     Ok(placed)
 }
 
+/// `f` with this PC's own version, size and time in place of the older ones it names; `None`: it names no older version.
+fn older_than_held(
+    db: &StateDb,
+    f: &serde_json::Value,
+    source: RowSource,
+) -> Result<Option<serde_json::Value>, EngineError> {
+    let (Some(id), Some(named)) = (f["id"].as_str(), f["version_number"].as_i64()) else {
+        return Ok(None);
+    };
+    if source != RowSource::Op {
+        return Ok(None);
+    }
+    let (Some(row), Some(held)) = (db.get_file(id)?, db.get_file_contract_state(id)?) else {
+        return Ok(None);
+    };
+    if row.is_dir() || named >= held.current_version {
+        return Ok(None);
+    }
+    let mut kept = f.clone();
+    kept["version_number"] = held.current_version.into();
+    kept["size_bytes"] = row.size_bytes.into();
+    kept["updated_at"] = row.remote_updated_at.into();
+    if let Some(fields) = kept.as_object_mut() {
+        fields.remove("current_object_version_id");
+    }
+    Ok(Some(kept))
+}
+
 fn process_metadata_row_decided(
     bridge: &EngineBridge,
     f: &serde_json::Value,
@@ -992,6 +1023,17 @@ fn process_metadata_row_decided(
     if file_id.is_empty() {
         return Ok(None);
     }
+    // A page of the change log can be older than the row: a save lands here between the page and its apply, or the page
+    // is applied again. An op that names an earlier version than this PC holds then says nothing about the content;
+    // written, it would lower the row's version, and the next save would go up on a base the server refuses.
+    let kept_content;
+    let f = match older_than_held(bridge.db(), f, source)? {
+        Some(row) => {
+            kept_content = row;
+            &kept_content
+        }
+        None => f,
+    };
     let size = f["size_bytes"].as_i64().unwrap_or(0);
     let remote_updated = json_timestamp_secs(f, &["updated_at"]).unwrap_or(0);
 

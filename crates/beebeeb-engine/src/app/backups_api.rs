@@ -11,8 +11,11 @@
 //! The folders a person chose beside the six (DW-0737 "chosen by you") are rows too, after the six: added and removed
 //! in `app/bindings/backup_folders.rs`, switched like a known folder ("Back up again" after a stop).
 //!
-//! Not here (no engine function for them yet): other devices' backups, the items that could not back up, the
-//! running pass's progress, and a "back up now" trigger (the scheduler is the runner's own).
+//! What waits and what could not be backed up ([`Engine::backups_uploads`]) is a read of its own, counts from two
+//! small indexes and no disk: a page may ask it every few seconds while files wait.
+//!
+//! Not here (no engine function for them yet): other devices' backups, the running pass's progress, and a "back up
+//! now" trigger (the scheduler is the runner's own).
 //!
 //! Must not: log a folder's path or a name; walk a folder on the caller's thread for the switch; hold the state
 //! database while a folder is counted.
@@ -63,7 +66,8 @@ pub struct BackupFolderRow {
     /// A bounded count of its files, when it is read from its default location (never inside OneDrive's folder:
     /// listing an online-only one can fetch it). `None`: not counted.
     pub items: Option<u64>,
-    /// When its last pass ran (server clock, milliseconds); `None` before its first.
+    /// When its last pass that was through began (server clock, milliseconds): what changed until then was read.
+    /// `None` before its first.
     pub last_pass_at_ms: Option<i64>,
     /// Why the backup is off when the person did not switch it off: core's words (`backup_stop_words`) while it is
     /// stopped, or [`OWNER_UNSURE`] while it is `Off` for that reason. `None` otherwise.
@@ -71,9 +75,88 @@ pub struct BackupFolderRow {
     /// Files, bytes and skipped folders from its last completed scan (LD-130); `None` before the first pass since
     /// the app started.
     pub scan: Option<crate::backup::stats::FolderScan>,
+    /// OneDrive (or the person) moved this folder: its two places and which one the person said to back up. Also while
+    /// it is off: switched on, it is asked first.
+    pub moved: Option<MovedQuestion>,
+    /// It is read from one of OneDrive's folders.
+    pub in_onedrive: bool,
+    /// It was passed before, by a version that did not keep how that ended.
+    pub passed_before: bool,
 }
 
+/// The two places of a known folder that was moved, and which one is backed up (`Engine::choose_backup_source_for`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MovedQuestion {
+    /// It is in OneDrive's folder; else the person or a policy moved it.
+    pub by_onedrive: bool,
+    /// Where the folder is now, where its files are.
+    pub now: String,
+    /// Where Windows keeps it by default.
+    pub default: String,
+    /// The person's answer. `None`: not given yet, and the folder is not backed up until then.
+    pub answer: Option<KnownFolderSource>,
+}
+
+/// Never a path.
+impl std::fmt::Debug for MovedQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MovedQuestion")
+            .field("by_onedrive", &self.by_onedrive)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One backup's files that are not in Beebeeb yet, and how its last pass ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderUploads {
+    /// Queued, or left for the next pass.
+    pub waiting: u64,
+    pub failed: u64,
+    /// Not on this computer (online-only) and not in the backup: files, and folders with all that is in them. They are
+    /// never read, so never backed up.
+    pub online_files: u64,
+    pub online_folders: u64,
+    /// The last pass could not look at the folder: changes in it may not be backed up.
+    pub not_looked_at: bool,
+}
+
+/// One file or folder that could not be backed up.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NotBackedUpRow {
+    /// The backup it belongs to ([`BackupFolderRow::key`]).
+    pub folder: String,
+    /// Its path inside that folder, `/`-joined.
+    pub path: String,
+    /// Why, in words, to follow the folder's name.
+    pub why: &'static str,
+    /// It is a folder with all that is in it, not one file.
+    pub is_folder: bool,
+}
+
+/// Never a name.
+impl std::fmt::Debug for NotBackedUpRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotBackedUpRow").field("why", &self.why).finish_non_exhaustive()
+    }
+}
+
+/// What still has to be backed up on this computer, and what could not be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupsUploads {
+    pub folders: BTreeMap<String, FolderUploads>,
+    /// The first [`FAILURES_LISTED`] of them; `folders` has the whole count.
+    pub not_backed_up: Vec<NotBackedUpRow>,
+}
+
+/// How many files that could not be backed up are named at once.
+pub const FAILURES_LISTED: u32 = 200;
+
 impl BackupFolderRow {
+    /// It was moved and the person has not said which one to back up: nothing of it is backed up until then.
+    pub fn asks_which(&self) -> bool {
+        self.moved.as_ref().is_some_and(|moved| moved.answer.is_none())
+    }
+
     /// A folder the person chose (DW-0737 "chosen by you"): removed, never switched off.
     pub fn chosen_by_you(&self) -> bool {
         matches!(
@@ -129,8 +212,10 @@ pub struct StateRead {
     pub root: Option<BackupsRootRow>,
     /// The known folders the backup turned off itself.
     pub stopped: Vec<String>,
-    /// Each known folder's last pass (server clock, milliseconds).
+    /// Each known folder's last pass that was through (server clock, milliseconds).
     pub last_pass: BTreeMap<String, i64>,
+    /// The folders an older version passed, before their first pass in this one.
+    pub passed_before: std::collections::BTreeSet<String>,
     /// The stop rows themselves (reason and time), for the words of a stopped folder.
     pub stops: Vec<crate::state_db::BackupStop>,
 }
@@ -148,17 +233,14 @@ pub fn read_state(db: &StateDb) -> Result<StateRead, BackupsError> {
         });
     let stops = db.backup_stops().map_err(|_| BackupsError::State)?;
     let stopped = stops.iter().map(|stop| stop.category.clone()).collect();
-    let mut last_pass = BTreeMap::new();
-    for folder in KNOWN_FOLDERS {
-        let mark = db.backup_pass_mark(folder.key).map_err(|_| BackupsError::State)?;
-        if let Some(at) = mark.last_pass_at_ms {
-            last_pass.insert(folder.key.to_string(), at);
-        }
-    }
+    let mut last_pass = db.backup_finished_at().map_err(|_| BackupsError::State)?;
+    last_pass.retain(|key, _| known_folder_by_key(key).is_some());
+    let passed_before = db.backups_passed_before().map_err(|_| BackupsError::State)?;
     Ok(StateRead {
         root,
         stopped,
         last_pass,
+        passed_before,
         stops,
     })
 }
@@ -177,8 +259,18 @@ pub fn overview_from(
         .map(|folder| {
             let on = enabled.iter().any(|key| key == folder.key);
             let both = paths(folder.key);
-            let resolution = kfm::resolve(&both, choices.get(folder.key).copied());
+            let answer = choices.get(folder.key).copied();
+            let resolution = kfm::resolve(&both, answer);
             let stopped = state.stopped.iter().any(|key| key == folder.key);
+            let moved = match (&both.default, &both.current) {
+                (Some(default), Some(now)) if kfm::is_moved(&both) => Some(MovedQuestion {
+                    by_onedrive: kfm::moved_by_onedrive(now),
+                    now: now.to_string_lossy().into_owned(),
+                    default: default.to_string_lossy().into_owned(),
+                    answer,
+                }),
+                _ => None,
+            };
             let (folder_state, read_from) = match resolution {
                 SourceResolution::Unavailable => (FolderState::Unavailable, None),
                 SourceResolution::Waiting { .. } if on => (FolderState::Waiting, None),
@@ -200,6 +292,7 @@ pub fn overview_from(
                 }
             };
             let reads_default = read_from.is_some() && read_from == both.default;
+            let in_onedrive = read_from.as_deref().is_some_and(kfm::moved_by_onedrive);
             BackupFolderRow {
                 key: folder.key.to_string(),
                 name: folder.display_name.to_string(),
@@ -211,6 +304,9 @@ pub fn overview_from(
                 stop_words: (folder_state == FolderState::Stopped)
                     .then(|| crate::backup::stop::stop_view(&state.stops, folder.key, folder.display_name, false))
                     .and_then(|view| view.stop_words),
+                moved,
+                in_onedrive,
+                passed_before: state.passed_before.contains(folder.key),
             }
         })
         .collect();
@@ -223,14 +319,48 @@ pub fn overview_from(
 /// [`read_state`], and the last pass of each folder the person chose.
 pub fn read_state_with(db: &StateDb, chosen: &[ChosenFolder]) -> Result<StateRead, BackupsError> {
     let mut state = read_state(db)?;
+    let mut finished = db.backup_finished_at().map_err(|_| BackupsError::State)?;
     for folder in chosen {
         let key = folder.key();
-        let mark = db.backup_pass_mark(&key).map_err(|_| BackupsError::State)?;
-        if let Some(at) = mark.last_pass_at_ms {
+        if let Some(at) = finished.remove(&key) {
             state.last_pass.insert(key, at);
         }
     }
     Ok(state)
+}
+
+/// What waits and what could not be backed up, from the queue and the last passes. No file and no operation is read.
+pub fn read_uploads(db: &StateDb) -> rusqlite::Result<BackupsUploads> {
+    let mut folders: BTreeMap<String, FolderUploads> = db
+        .backup_upload_counts()?
+        .into_iter()
+        .map(|(key, counts)| {
+            let uploads = FolderUploads {
+                waiting: counts.waiting,
+                failed: counts.failed,
+                ..FolderUploads::default()
+            };
+            (key, uploads)
+        })
+        .collect();
+    for (key, end) in db.backup_pass_ends()? {
+        let uploads = folders.entry(key).or_default();
+        uploads.waiting += end.left;
+        uploads.not_looked_at = end.not_looked_at;
+        uploads.online_files = end.online_files;
+        uploads.online_folders = end.online_folders;
+    }
+    let not_backed_up = db
+        .backup_failures(FAILURES_LISTED)?
+        .into_iter()
+        .map(|failure| NotBackedUpRow {
+            why: crate::backup::failures::words(&failure.reason, failure.detail.as_deref()),
+            is_folder: crate::backup::failures::is_folder(&failure.reason),
+            folder: failure.category,
+            path: failure.key,
+        })
+        .collect();
+    Ok(BackupsUploads { folders, not_backed_up })
 }
 
 /// The rows of the folders the person chose, after the six, in the order they were added. On while its key is in the
@@ -260,6 +390,8 @@ pub fn chosen_rows(
             BackupFolderRow {
                 items: on.then(|| count(&folder.path)).flatten(),
                 last_pass_at_ms: state.last_pass.get(&key).copied(),
+                in_onedrive: kfm::moved_by_onedrive(&folder.path),
+                passed_before: state.passed_before.contains(&key),
                 scan: crate::backup::stats::last_scan(&key),
                 stop_words: (folder_state == FolderState::Stopped)
                     .then(|| crate::backup::stop::stop_view(&state.stops, &key, &folder.name, false))
@@ -268,6 +400,7 @@ pub fn chosen_rows(
                 name: folder.name.clone(),
                 on,
                 state: folder_state,
+                moved: None,
             }
         })
         .collect()
@@ -283,6 +416,8 @@ pub fn apply_switch(
     on: bool,
 ) -> Result<(), BackupsError> {
     crate::backup_protect::refresh_own_backups(identity, db);
+    // Off: nothing of it waits or failed any more. On: no pass of it is through yet.
+    db.forget_backup_outcome(key).map_err(|_| BackupsError::State)?;
     if on {
         crate::backup::stop::restart(db, key).map_err(|_| BackupsError::State)
     } else {
@@ -345,6 +480,44 @@ impl<C: CredentialStores> Engine<C> {
             .folders
             .extend(chosen_rows(&chosen, &on, &state, count));
         Ok(overview)
+    }
+
+    /// What waits to be backed up and what could not be, for the signed-in account: counts, and the first files that
+    /// could not be. Nothing has synced yet: nothing waits. Asks no disk and no server; BLOCKS on the local state.
+    pub fn backups_uploads(&self) -> Result<BackupsUploads, BackupsError> {
+        match self.local_state() {
+            Ok(handle) => handle
+                .with(read_uploads)
+                .map_err(BackupsError::Refused)?
+                .map_err(|_| BackupsError::State),
+            Err(LocalStateRefused::NothingSynced) => Ok(BackupsUploads::default()),
+            Err(refused) => Err(BackupsError::Refused(refused)),
+        }
+    }
+
+    /// "Try again" on one file that could not be backed up (`(folder, path)` as [`NotBackedUpRow`] has them), or on
+    /// all of them (`None`), for the session of the press. The next pass reads the file again; the caller asks for it.
+    /// No file on this computer is touched. BLOCKS on the local state.
+    pub fn retry_not_backed_up_for(
+        &self,
+        session: crate::account::SessionGeneration,
+        only: Option<(&str, &str)>,
+    ) -> Result<(), BackupsError> {
+        let handle = self.local_state_for_changes().map_err(BackupsError::Refused)?;
+        if handle.session() != session {
+            return Err(BackupsError::Refused(LocalStateRefused::SessionChanged));
+        }
+        let again = handle
+            .with(|db| {
+                let folders = match only {
+                    Some((folder, _)) => vec![folder.to_string()],
+                    None => db.backup_upload_counts()?.into_keys().collect(),
+                };
+                folders.iter().for_each(|key| crate::backup::skips::forget_scan(key));
+                db.retry_backup_failures(only)
+            })
+            .map_err(BackupsError::Refused)?;
+        again.map_err(|_| BackupsError::State)
     }
 
     /// Start or stop backing up one known folder, or a folder the person chose ("Back up again" after its stop).

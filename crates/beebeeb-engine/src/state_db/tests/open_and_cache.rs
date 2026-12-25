@@ -146,15 +146,15 @@ fn a_windows_sign_out_empties_every_account_table() {
     assert!(!db.has_account_data().unwrap(), "no account data is left");
 }
 
-/// Task 2240 (D2, T1): the limit is the DB's size plus an eighth, within [2,000 KiB, 128 MiB].
+/// Task 2240 (D2, T1): the limit is the DB's size plus an eighth, within [2,000 KiB, 32 MiB].
 #[test]
 fn task_2240_the_page_cache_limit_follows_the_db_size() {
     for (db_bytes, kib) in [
         (0, 2_000),
         (1 << 20, 2_000),
-        (30_707_712, 33_736),
-        (120 << 20, 131_072),
-        (2_i64 << 30, 131_072),
+        (24 << 20, 27_648),
+        (30_707_712, 32_768),
+        (2_i64 << 30, 32_768),
     ] {
         assert_eq!(page_cache_limit_kib(db_bytes), kib, "{db_bytes} bytes");
     }

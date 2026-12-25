@@ -930,11 +930,11 @@ fn a_session_the_server_ended_shows_no_tip_and_takes_no_step() {
 
 #[test]
 fn tip_1s_ring_stands_where_the_board_places_it() {
-    // The board's ring: left 964, top 37, 88 x 36 (right 1052, bottom 73). Its four edges, as numbers: nothing
-    // here is derived from where New stands.
+    // The board's ring: top 37, right 1052, bottom 73, and 2 wider than its 88 for the shared main button (left 962).
+    // Its four edges, as numbers: nothing here is derived from where New stands.
     let rt = at_scene("DW-0301");
     let ring = rect(&rt, RING_KEY).expect("the ring is drawn");
-    assert!((ring[0] - 964.0).abs() < 0.01, "left {ring:?}");
+    assert!((ring[0] - 962.0).abs() < 0.01, "left {ring:?}");
     assert!((ring[1] - 37.0).abs() < 0.01, "top {ring:?}");
     assert!((ring[0] + ring[2] - 1052.0).abs() < 0.01, "right {ring:?}");
     assert!((ring[1] + ring[3] - 73.0).abs() < 0.01, "bottom {ring:?}");

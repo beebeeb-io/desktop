@@ -271,6 +271,10 @@ impl<C: CredentialStores> Engine<C> {
                     self.set_lost_folder_word(Some(LostFolderWord::NotKept));
                     LostFolderRefused::NotKept
                 })?;
+            // Whose they are: only the list says so, and it goes aside now.
+            let whose = Some(crate::state_paths::state_db_path_from_state_dir(&self.config.state_dir))
+                .filter(|path| path.exists())
+                .and_then(|path| crate::state_db::StateDb::open(&path).ok()?.owner().ok()?);
             if let Err(error) = move_state_db_aside(&self.config.state_dir, &aside.path) {
                 tracing::warn!(error, "the local list of the lost folder was not moved aside");
                 keeping.undo();
@@ -291,8 +295,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             let saved = DesktopConfig::update_for(self.identity, |config| {
                 config.sync_root = None;
-                if kept_in.is_some() {
-                    config.kept_unsent_folder = kept_in;
+                if let Some(folder) = kept_in {
+                    config.note_kept_unsent(whose.as_ref(), folder);
                 }
                 if untold.is_some() {
                     config.kept_unsent_untold = untold;

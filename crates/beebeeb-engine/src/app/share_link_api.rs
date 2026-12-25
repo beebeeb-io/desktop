@@ -29,8 +29,10 @@ use beebeeb_core::item_id::{ItemClass, item_class};
 use beebeeb_core::kdf::{FileKey, MasterKey};
 use beebeeb_core::auth_flow::Method;
 use beebeeb_core::share_flow::link::{
-    CreateLink, LinkOptions, LinkStep, MAX_EXPIRES_IN_HOURS, MIN_PASSPHRASE_LEN, open_link_file_key, rebuild_link,
+    CreateLink, LinkOptions, LinkStep, MAX_EXPIRES_IN_HOURS, open_link_file_key, rebuild_link,
 };
+/// The shortest password a link takes, in characters after trim (core's).
+pub use beebeeb_core::share_flow::link::MIN_PASSPHRASE_LEN;
 use beebeeb_core::share_flow::{self, ShareFlowError};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -186,6 +188,22 @@ impl<C: CredentialStores> Engine<C> {
         file_id: &str,
         choices: Option<&LinkChoices>,
     ) -> Result<MadeLink, ShareLinkError> {
+        self.share_link(session, file_id, choices, true)
+    }
+
+    /// The live link the file `file_id` already has, for a row that shows it. Never makes one: when no link to it
+    /// opens any more (it ended, was stopped or is used up) the answer is [`ShareLinkError::NotFound`].
+    pub fn share_link_again_for(&self, session: SessionGeneration, file_id: &str) -> Result<MadeLink, ShareLinkError> {
+        self.share_link(session, file_id, None, false)
+    }
+
+    fn share_link(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        choices: Option<&LinkChoices>,
+        make: bool,
+    ) -> Result<MadeLink, ShareLinkError> {
         let id = canonical(file_id)?;
         let app_url = web_origin(&self.config.api_base).ok_or(ShareLinkError::Refused)?;
         // A password that was asked for and is only spaces: core would drop it and make a link that asks for
@@ -244,6 +262,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let link = match link {
             Some(link) => link,
+            None if !make => return Err(ShareLinkError::NotFound),
             None => {
                 let options = LinkOptions {
                     expires_in_hours: choices.and_then(|c| c.expires_in_hours),
@@ -298,7 +317,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             body.insert(
                 "passphrase".into(),
-                passphrase.as_ref().map_or(Value::Null, |typed| Value::String(typed.to_string())),
+                // Trimmed, as core sends a new link's.
+                passphrase.as_ref().map_or(Value::Null, |typed| Value::String(typed.trim().to_string())),
             );
         }
         if body.is_empty() {

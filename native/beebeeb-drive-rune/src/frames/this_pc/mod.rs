@@ -106,13 +106,21 @@ pub struct Asking {
 }
 
 /// The order the two-versions question draws its answers in: Keep both, the default, first.
-const ANSWER_ORDER: [Exit; 5] = [
+const ANSWER_ORDER: [Exit; 6] = [
     Exit::KeepBoth,
     Exit::KeepOther,
     Exit::KeepThisPcs,
     Exit::UploadAsNew,
+    Exit::DownloadAgain,
     Exit::RemoveFromList,
 ];
+
+/// Sync history, as another section opens it ([`Ui::start_on`]).
+pub fn open_history(s: &mut State, problems: bool) {
+    s.this_pc.start_on(problems);
+    use crate::shell::app::{Event, Route};
+    crate::shell::host::dispatch(s, Event::Navigate(Route::section(Section::SyncHistory)));
+}
 
 pub struct Ui {
     source: Box<dyn ThisPcSource>,
@@ -201,9 +209,9 @@ impl Ui {
         self.source.problems().len()
     }
 
-    /// The problems Try again applies to (task 2524: a held edit has no action).
+    /// The problems "Try all again" applies to (task 2524: a held edit has no action).
     pub fn retryable_problem_count(&self) -> usize {
-        self.source.problems().iter().filter(|c| c.can_retry()).count()
+        self.source.problems().iter().filter(|c| c.can_retry_with_all()).count()
     }
 
     pub fn kept_count(&self) -> usize {
@@ -257,6 +265,17 @@ impl Ui {
     /// The history has nothing at all (DW-1305), whatever the filter and the search say.
     pub fn no_history(&self) -> bool {
         self.source.history().is_empty() && self.source.problems().is_empty()
+    }
+
+    /// The filter Sync history opens on: Problems (DW-0428) when that is asked and there is a problem to list, else All.
+    /// Without an earlier search, which could hide it.
+    pub fn start_on(&mut self, problems: bool) {
+        self.search.clear();
+        self.filter = if problems && self.problem_count() > 0 {
+            Filter::Problems
+        } else {
+            Filter::All
+        };
     }
 
     pub fn set_filter(&mut self, filter: Filter) {
@@ -544,6 +563,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.source.opened();
     }
     ui.was_open = here;
+    ui.source.on_screen(open);
     // The selected kept ITEM and the one a menu is open for, before the lists change under them: a read lands between
     // polls, and an index would then name another item (the menu would act on it).
     let kept_ids: Vec<String> = if ui.selected.is_some() || ui.menu.is_some() {
@@ -586,6 +606,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     if pumped.busy || ui.refusal.is_some() || ui.said.is_some() {
         tx.wake_after(POLL_EVERY);
+    } else if let Some(later) = pumped.later {
+        tx.wake_after(later.max(POLL_EVERY));
     }
     changed
 }

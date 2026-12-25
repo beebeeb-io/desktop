@@ -15,7 +15,8 @@ use rune::{El, Tx, col};
 use super::source::{Answered, Kind, Left, Loaded, OriginalAnswer, PhotoId, Shape, Viewing};
 use super::{Intent, Original, Toast, Ui, Viewer, icons};
 use crate::State;
-use crate::frames::files::dialogs::Purpose;
+use crate::frames::files::dialogs::{Dialog, Purpose};
+use crate::frames::files::shared_delete::Asked;
 use crate::frames::files::source::ActionError;
 use crate::shell::app::GateState;
 use crate::source::DriveItem;
@@ -64,9 +65,12 @@ pub struct Later {
     /// The photos whose move to Trash was accepted and is not answered yet: Move… on one of them is refused, as in
     /// Files (the file is renamed on this PC while the request runs).
     trashing: Vec<PhotoId>,
+    /// The photos a move to Trash was left for until the person said yes: the poll opens Files' question for them.
+    ask: Vec<PhotoId>,
     /// How many answers of a selection's Keep are still to come: their failures are ONE message with a count.
     several: usize,
-    /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open.
+    /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open, and while
+    /// Photos is not on screen.
     reread_due: bool,
 }
 
@@ -196,6 +200,16 @@ impl Ui {
         self.end_selecting();
         self.toast = Some(Toast::Trashed(ids));
         self.relayout();
+    }
+
+    /// Delete, in the question before a delete in somebody else's folder: as the press that was left for it.
+    pub(crate) fn trash_agreed(&mut self, ids: &[PhotoId]) {
+        match self.viewer.as_ref().filter(|viewer| viewer.gone.is_none()) {
+            Some(viewer) if ids == [viewer.id] => self.trash_open(),
+            _ => {
+                self.ask_trash(ids);
+            }
+        }
     }
 
     /// Undo, Ctrl+Z: brings back what the message is about.
@@ -381,7 +395,11 @@ impl Ui {
         match answer {
             Answered::Trashed(items) => {
                 self.later.trashing.retain(|id| !items.iter().any(|item| item.0 == *id));
-                let (done, left) = split(&items);
+                let (done, mut left) = split(&items);
+                // Asked about first: not a failure, its question says it.
+                self.later
+                    .ask
+                    .extend(left.extract_if(.., |item| item.1 == Left::AskFirst).map(|item| item.0));
                 let open = self
                     .later
                     .open_trash
@@ -594,6 +612,7 @@ impl Ui {
         self.filter = None;
         self.later.open_trash = None;
         self.later.trashing.clear();
+        self.later.ask.clear();
         self.later.undo.clear();
         self.later.several = 0;
         self.relayout();
@@ -638,7 +657,7 @@ impl Toast {
             Left::Offline => " \u{00B7} you\u{2019}re offline",
             Left::Protected => " \u{00B7} backups can\u{2019}t be changed here",
             Left::Unavailable => " \u{00B7} not available right now",
-            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses => "",
+            Left::Failed | Left::InFlight | Left::ForGood | Left::OwnersTrash | Left::SomebodyElses | Left::AskFirst => "",
         };
         base + reason
     }
@@ -649,11 +668,25 @@ impl Toast {
     }
 }
 
-/// The status line's words for an open item. A video on a source that answers later: playing it here is not
-/// connected in this build, and the line says so instead of "Streaming".
+/// The status line's words for an open item. A video that cannot be played here (no player or no playback on this
+/// PC) says so instead of "Streaming"; one not started yet, or refused by the player (its bar says why),
+/// is only a video.
 pub(super) fn status(ui: &Ui, viewing: &Viewing) -> String {
     if ui.source.answers_later() && matches!(viewing.kind, super::source::Kind::Video(_)) {
-        return "Video \u{00B7} playing it here is not available in this version yet".into();
+        let started = ui.playing.as_ref().filter(|(id, _)| Some(*id) == ui.viewer.as_ref().map(|v| v.id));
+        let refused = started.is_some_and(|(_, handle)| {
+            let state = ui.playing_file.as_deref().and_then(|file| handle.state_of(file));
+            state.is_some_and(|state| state.refused.is_some())
+        });
+        if refused {
+            return "Video".into();
+        }
+        if !ui.viewer.as_ref().is_some_and(|v| ui.source.can_play_video(v.id)) {
+            return "Video \u{00B7} playing it here is not available in this version yet".into();
+        }
+        if started.is_none() {
+            return "Video".into();
+        }
     }
     super::viewer::status(viewing)
 }
@@ -672,12 +705,14 @@ pub fn after_a_check(s: &mut State) {
     reread_if_free(s);
 }
 
-/// The read a finished check asked for, when nothing is open over the library: no menu, no dialog (`after_a_check`,
-/// and every poll: a read that waited runs on the first poll after it closed).
+/// The read a finished check asked for, when the library is on screen and nothing is open over it: no menu, no dialog
+/// (`after_a_check`, and every poll: a read that waited runs on the first poll after it closed). It reads every row of
+/// the account, so with another section or no window on screen it waits: for the window to show, or for Photos to open.
 fn reread_if_free(s: &mut State) {
     let ready = s.shell.app.gate() == GateState::Ready;
+    let shown = s.sidebar_section == crate::ui::sidebar::SidebarSection::Photos && s.shell.main_is_shown();
     let ui = &mut s.photos;
-    if ui.later.reread_due && ready && ui.menu.is_none() && ui.dialog.is_none() {
+    if ui.later.reread_due && ready && shown && ui.later.was_open && ui.menu.is_none() && ui.dialog.is_none() {
         ui.later.reread_due = false;
         ui.source.refresh();
     }
@@ -749,6 +784,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.later.seen = Some(gate);
     }
     if open && !ui.later.was_open {
+        if std::mem::take(&mut ui.later.reread_due) {
+            ui.source.outdated();
+        }
         ui.source.opened();
         changed = true;
     }
@@ -769,6 +807,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         .cursor
         .and_then(|(day, index)| ui.source.photo(ui.filter, day, index))
         .map(|p| p.id);
+    ui.source.on_screen(open);
     let pumped = ui.source.pump();
     // A folder change the engine refused (it answers after the press): said, not only logged.
     if later && ui.source.folder_refused() {
@@ -835,6 +874,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             Pick::Folder => s.open_move_for(Vec::new(), Purpose::PhotosFolder),
             Pick::Move(items) => s.open_move_for(items, Purpose::PhotosMove),
         }
+        changed = true;
+    }
+    // The question before a delete in somebody else's folder: not over something else that is open.
+    if open
+        && !s.photos.later.ask.is_empty()
+        && s.free_for_a_question()
+        && s.photos.dialog.is_none()
+        && s.photos.menu.is_none()
+    {
+        let ids = std::mem::take(&mut s.photos.later.ask);
+        s.actions.dialog = Some(Dialog::SharedDelete(Asked::Photos(ids)));
         changed = true;
     }
     changed

@@ -196,9 +196,24 @@ fn leaf(path: &str) -> (String, String) {
 
 const WILL_TRY_AGAIN: &str = "It didn’t finish. Nothing was lost; Beebeeb will try again.";
 
-/// A new item in a folder somebody else shared ([`UnsentChange::new_in_share`]): nothing sends it, so nothing says so.
+/// A new item in a folder somebody else shared that is not there yet ([`UnsentChange::new_in_share`]): this one waits for
+/// a key or a folder, while others there may well be sent. Whether it ever is sent is not known, so nothing says so.
 const NEW_IN_SHARE: &str = concat!(
-    "This version can’t add files to a folder somebody else shared. The file is only on ",
+    "This file wasn’t added to the folder somebody else shared. It is only on ",
+    device_word!(),
+    "."
+);
+/// The same for a new folder.
+const NEW_FOLDER_IN_SHARE: &str = concat!(
+    "This folder wasn’t added to the folder somebody else shared. It is only on ",
+    device_word!(),
+    "."
+);
+
+/// 0.9.4: the words of a rename or move that was not sent because the item has a newer name or place (its row has the
+/// name it was given here). Its Try again puts this PC's over that one for everybody, so "Try all again" leaves it out.
+pub const RENAMED_ELSEWHERE: &str = concat!(
+    "Not sent: this item may have been renamed or moved again since. Try again uses the name and place it was given on ",
     device_word!(),
     "."
 );
@@ -227,6 +242,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
+        "renamed_elsewhere" => RENAMED_ELSEWHERE,
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
         "account_refused" => {
@@ -236,7 +252,11 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         // Also a new folder, a rename, a move or a delete: never "this file".
         "permission" => NO_PERMISSION,
         "locked" => "It didn’t sync. Nothing was lost.",
+        "found_while_paused" => {
+            concat!("Not sent: found while sync was paused. Choose what to do with it in Settings › Sync and ", file_manager!(), ".")
+        }
         "signed_out" | "auth" => "Waiting for you to sign in.",
+        "waiting_for_key" | "waiting_for_folder" if change.new_in_share && change.kind == "folder" => NEW_FOLDER_IN_SHARE,
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
@@ -299,7 +319,7 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 
 /// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
 /// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
-/// shared, also one that waits for its folder: nothing sends that folder.
+/// shared that could not go, also one that waits for its folder.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
@@ -309,11 +329,13 @@ pub fn is_problem(change: &UnsentChange) -> bool {
             "gave_up"
                 | "folder_in_trash"
                 | "waiting_for_key"
+                | "renamed_elsewhere"
                 | "not_marked_synced"
                 | "quota"
                 | "account_refused"
                 | "permission"
                 | "locked"
+                | "found_while_paused"
         )
 }
 
@@ -471,6 +493,11 @@ fn held_reason(reason: &str, keep_both: bool) -> &'static str {
             )
         }
         "read_only_share" => NO_PERMISSION,
+        crate::state_db::DOWNLOAD_AGAIN => concat!(
+            "This file doesn’t open: only a part of it is on ",
+            device_word!(),
+            ", and Beebeeb can’t tell whether that part was changed. Download again replaces it with the file in Beebeeb."
+        ),
         _ => concat!("Not sent: ", device_word!(), " is holding this change back."),
     }
 }
@@ -481,7 +508,8 @@ const UNCHECKED_WORDS: &str = concat!("Not sent until they are checked: ", devic
 /// Task 2524: what the engine holds and does not send, as problems so it never looks synced: one per held edit whose
 /// base is unknown (id `held:<file id>`), and ONE summary row for the `content_unknown` files (id
 /// `held:content_unknown`: the count and the first names). None can be tried again (`retryable` is false). 0.9.4: one
-/// whose base is unknown offers Keep both where the engine can do it (`engine_bridge/held_exits.rs`).
+/// whose base is unknown offers Keep both where the engine can do it (`engine_bridge/held_exits.rs`). 0.9.5: a partly
+/// downloaded file that never opens by itself has a row of its own, with Download again.
 pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
     let at = |t: i64| (t > 0).then(|| super::model::iso(t));
     let mut out: Vec<SyncProblem> = held
@@ -498,7 +526,11 @@ pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
                 retryable: false,
                 backup: false,
                 at: at(*detected_at),
-                exits: version.iter().map(|_| Exit::KeepBoth).collect(),
+                exits: if reason == crate::state_db::DOWNLOAD_AGAIN {
+                    vec![Exit::DownloadAgain]
+                } else {
+                    version.iter().map(|_| Exit::KeepBoth).collect()
+                },
                 version: *version,
                 still_called: None,
                 is_folder: false,

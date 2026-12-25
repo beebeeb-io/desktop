@@ -1,6 +1,6 @@
 //! About's updates: whether the person who pressed "Restart to update" is still the one in front of Beebeeb
 //! ([`Presence`]). The press runs on by itself (download, check, hand-off), and the person may lock Beebeeb, sign out,
-//! or walk away meanwhile: the hand-off only runs for the session the press was taken in, with its lock open.
+//! or walk away meanwhile: the hand-off only runs for the session the press was taken in, never behind a locked screen.
 //!
 //! The mark is the engine's session turn (`Engine::session_turn`, read in the engine at this head): it moves on at a
 //! screen lock (by hand or away), a vault lock, a session the server ended, a sign-out, and every sign-in write
@@ -24,9 +24,17 @@ use beebeeb_engine::app::lock_api::LockState;
 
 use super::*;
 
-/// The session turn now (`None`: no session to speak of), whether its lock is open, and how many session-ending steps
+/// The session turn now (`None`: no session to speak of), whether a press may be taken in it, and how many session-ending steps
 /// were asked so far.
 type Now = Box<dyn Fn() -> (Option<SessionGeneration>, bool, u64) + Send + Sync>;
+
+/// Whether a press may be taken under this lock. Signed out, a person can still update (a build that breaks sign-in is
+/// repaired that way), and a sign-in after the press moves the turn, so the hand-off waits. A closed vault is the same:
+/// only a password the server accepts opens it, and its screen has no way to Settings or to a sign-out (after a restart
+/// it also no longer says that the server ended the session). A locked screen takes none.
+pub(super) fn takes_presses(lock: LockState) -> bool {
+    lock != LockState::ScreenLocked
+}
 
 /// What a press was taken in: the session turn, and the count of session-ending steps asked at that moment.
 #[derive(Clone, Copy)]
@@ -70,7 +78,7 @@ impl Presence {
             now: Box::new(move || {
                 (
                     Some(engine.session_turn()),
-                    engine.lock_state() == LockState::Open,
+                    takes_presses(engine.lock_state()),
                     engine.session_steps_asked(),
                 )
             }),
@@ -130,7 +138,7 @@ impl Presence {
         })
     }
 
-    /// The lock is open now: a press may be taken (and is offered).
+    /// A press may be taken now (and is offered): see [`takes_presses`].
     pub(crate) fn lock_open(&self) -> bool {
         (self.now)().1
     }
@@ -242,6 +250,15 @@ impl Presence {
 
     pub(crate) fn unsay(&self) {
         *self.said.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Nothing is unsaved any more: the word that something was goes with it. `true`: it was said until now.
+    pub(crate) fn unsay_saved(&self) -> bool {
+        if self.said() != Some(UNSAVED) || self.unsaved.get().is_none_or(|unsaved| unsaved()) {
+            return false;
+        }
+        self.unsay();
+        true
     }
 
     pub(crate) fn said(&self) -> Option<&'static str> {

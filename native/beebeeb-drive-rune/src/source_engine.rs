@@ -98,6 +98,11 @@ pub const NAME_SHARED_BUT_CASE: &str = "name_shared_but_case";
 /// `pc_status` of a row whose name this system allows no file to have.
 pub const NAME_NOT_ALLOWED: &str = "name_not_allowed";
 
+/// `pc_status` of a downloaded file somebody else shares, of which Beebeeb has a newer version that this account can't open.
+pub const NEWER_NOT_OPENED: &str = "newer_not_opened";
+/// The same of a file that is kept on this PC.
+pub const NEWER_NOT_OPENED_KEPT: &str = "newer_not_opened_kept";
+
 /// Dm-75: on a Mac a file's mark is Finder's real state (dataless or not, by the system's list of materialised
 /// items: `engine_host::macos_downloaded::finder_state`), not the engine's own record of a copy. A kept folder is
 /// available offline only while Beebeeb is in Finder: its files' copies are Finder's. Elsewhere the engine's mark stands.
@@ -132,6 +137,8 @@ pub(crate) fn item(item: dto::DriveItem) -> DriveItem {
         dto::LocalState::NameShared => Some(NAME_SHARED.to_string()),
         dto::LocalState::NameSharedButCase => Some(NAME_SHARED_BUT_CASE.to_string()),
         dto::LocalState::NameNotAllowed => Some(NAME_NOT_ALLOWED.to_string()),
+        dto::LocalState::NewerNotOpened => Some(NEWER_NOT_OPENED.to_string()),
+        dto::LocalState::NewerNotOpenedKept => Some(NEWER_NOT_OPENED_KEPT.to_string()),
         // Syncing and failed have no mark in this column yet.
         dto::LocalState::Syncing | dto::LocalState::Failed => None,
     }));
@@ -170,6 +177,11 @@ impl DriveSource for EngineSource {
             path: page.path,
             items: page.items,
         })
+    }
+
+    /// See [`item`]: this PC's copy of the list holds nothing about sharing.
+    fn knows_shares(&self) -> bool {
+        false
     }
 
     /// Used and total bytes are the account's, from the server. A state.db does not hold them.

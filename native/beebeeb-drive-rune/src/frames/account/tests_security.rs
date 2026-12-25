@@ -559,21 +559,44 @@ fn a_pane_without_an_answer_is_loading_empty_or_failed_with_a_retry() {
 /// Fix-all 2, item 15a (run-2 row "12-session | sign out"): the confirm said "This signs out Drive on this Mac only.
 /// Drive, VPN, Chat and Mail stay signed in. ... signing in again opens it." The Mac app is Drive alone, and a
 /// sign-in after a sign-out asks for the master key again (the sign-out removes the key this computer kept). It now
-/// says: this computer only, the other devices stay, the data stays, and the key is asked for again.
+/// says: this computer only, the other devices stay, and the key is asked for again. It also said the data "stays
+/// encrypted" (M5): downloaded files are ordinary files and stay readable, and the confirm says that. A Mac's
+/// sign-out removes the Finder location and macOS keeps only what was not sent yet.
 #[test]
 fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() {
     let rt = sign_out_page(SignOutMode::Refused);
     let words = says(&rt, "dlg-text-0");
     assert_eq!(
         words,
-        beebeeb_engine::os_words::for_this_os(
-            "This signs out this PC only. Your other devices stay signed in. Your data stays encrypted on this PC; \
-             to open it again, sign in and enter your master key (12 words)."
-        )
+        beebeeb_engine::os_words::for_this_os(&format!(
+            "This signs out this PC only. Your other devices stay signed in. {STAYS_READABLE} To use Beebeeb here \
+             again, sign in and enter your master key (12 words)."
+        ))
     );
+    assert!(!words.contains("encrypted"), "{words}");
     for product in ["VPN", "Chat", "Mail", "Pass", "Drive"] {
         assert!(!words.contains(product), "the confirm names {product}: {words}");
     }
+}
+
+/// What a sign-out leaves readable, as both confirms say it.
+const STAYS_READABLE: &str = if cfg!(target_os = "macos") {
+    "Changes that were not sent yet stay on this Mac and can be opened without signing in."
+} else {
+    "Files you downloaded or opened stay on this PC and can be opened without signing in."
+};
+
+/// M5, the other device's side: a remote sign-out removes no file there, and the confirm does not call what stays
+/// encrypted.
+#[test]
+fn the_device_sign_out_confirm_says_downloaded_files_can_stay_readable_there() {
+    let rt = super::tests::runtime("DW-A56");
+    let words = says(&rt, "dlg-text-0");
+    assert!(
+        words.ends_with("Files already downloaded on that device can stay readable there until they are removed."),
+        "{words}"
+    );
+    assert!(!words.contains("encrypted"), "{words}");
 }
 
 /// The "all apps" confirm (drawn only where a source can do it) promises Drive and Pass alone, and the same key rule.
@@ -593,6 +616,11 @@ fn the_all_apps_confirm_promises_no_app_this_one_does_not_have() {
         )
         .collect();
     assert!(named.len() > 1, "the board has another app signed in: {products:?}");
+    assert!(
+        words.contains(&beebeeb_engine::os_words::for_this_os(STAYS_READABLE)),
+        "{words}"
+    );
+    assert!(!words.contains("encrypted"), "{words}");
     assert!(
         words.starts_with(&format!("{} on ", named.join(" and "))),
         "it names the apps that are signed in: {words}"
@@ -683,7 +711,7 @@ fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
 #[test]
 fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
     let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
-    assert_eq!(says(&rt, "summary-security-title"), "5 of 7 security steps done");
+    assert_eq!(says(&rt, "summary-security-title"), "1 of 3 security steps done");
     assert_eq!(says(&rt, "summary-security-line"), "Two things left to do.");
     assert_eq!(
         says(&rt, "row-security-todo-two-factor-title"),
@@ -712,6 +740,30 @@ fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passk
     assert_eq!(rt.state.account.pane, Pane::TwoFactorSetup);
 }
 
+/// M7: Beebeeb leaves a step out when it cannot vouch for it (an unconfirmed master key, a device it does not
+/// recognize, and the password it never sees). The page counts only the steps it was told: none of the others is
+/// drawn as done or counted as done.
+#[test]
+fn a_step_beebeeb_left_out_is_not_counted_as_done() {
+    fn three_of_three(all: SecurityFacts) -> SecurityFacts {
+        let mut facts = a_verified_mailbox_and_nothing_else(all);
+        for step in facts.factors.iter_mut().flatten() {
+            step.done = true;
+        }
+        facts
+    }
+    let rt = page_knowing(three_of_three, false);
+    assert_eq!(says(&rt, "summary-security-title"), "3 of 3 security steps done");
+    assert_eq!(
+        says(&rt, "summary-security-line"),
+        "Nothing left of the steps Beebeeb can check."
+    );
+    let text = every_text(&rt);
+    for never in ["of 7", "Every device is recognized"] {
+        assert!(!text.contains(never), "says {never:?}");
+    }
+}
+
 /// A PC that cannot add a passkey (a Mac) draws no row and no button for it; the score line still counts the step
 /// (n of N done adds up with what is left) and says that one cannot be done here.
 #[test]
@@ -724,7 +776,7 @@ fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
             .without_passkey_dialog(),
     ));
     let rt = window(state);
-    // Two steps are left (the title says 5 of 7 done); only one can be done here, and the line says so.
+    // Two steps are left (the title says 1 of 3 done); only one can be done here, and the line says so.
     assert_eq!(
         says(&rt, "summary-security-line"),
         "Two things left to do. One can't be done in this app."
@@ -963,4 +1015,28 @@ fn the_delete_row_opens_the_page_for_where_the_deletion_stands() {
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.account.pane, pane, "{deletion:?}");
     }
+}
+
+// ---- A frozen account ----
+
+/// 0.8.25 named a frozen account; the native app read the profile's `frozen_at` and showed nothing, so what
+/// Beebeeb refused had no reason. The Account page names it, on the shared notice line.
+#[test]
+fn a_frozen_account_is_named_on_the_account_page() {
+    let page = |source: BoardAccount| {
+        let mut state = init();
+        assert!(super::scene("DW-A51", &mut state));
+        state.account.source = Some(Box::new(source));
+        window(state)
+    };
+    let frozen = page(BoardAccount::new().frozen_account());
+    let text = every_text(&frozen);
+    assert!(find(&frozen, "notice-account-frozen").is_some(), "{text}");
+    assert!(
+        text.contains(
+            "This account is frozen, so uploads, sharing and permanent deletes are refused. Contact support@beebeeb.io."
+        ),
+        "{text}"
+    );
+    assert!(find(&page(BoardAccount::new()), "notice-account-frozen").is_none());
 }

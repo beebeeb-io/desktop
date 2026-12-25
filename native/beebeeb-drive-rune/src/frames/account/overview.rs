@@ -31,6 +31,10 @@ const OFFLINE: &str = "Can't reach Beebeeb. What's shown here may be out of date
 const CANCELLED: &str =
     "Deletion cancelled. Your account is as it was. Nothing was deleted. We sent an email to say so.";
 
+/// A frozen account, named where the account is shown: what Beebeeb refuses then, and who to ask.
+const FROZEN: &str =
+    "This account is frozen, so uploads, sharing and permanent deletes are refused. Contact support@beebeeb.io.";
+
 thread_local! {
     /// Renders only (`scenes/account.rs`): draw the page as for a source that cannot reach Beebeeb, in a state that is not
     /// its content, or with the cancelled-deletion notice. Per thread, so a test that sets it cannot change another's page.
@@ -307,6 +311,44 @@ fn try_again(t: &Theme) -> El {
     })
 }
 
+/// The sign-out confirm, when one is open.
+fn sign_out_question(
+    source: &dyn AccountSource,
+    products: &[(ProductKind, ProductState)],
+    dialog: Option<&Dialog>,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> Option<El> {
+    let apps_signed_in: Vec<&str> = products
+        .iter()
+        .filter(|(_, state)| *state != ProductState::NotSignedIn)
+        .map(|(kind, _)| kind.label())
+        .collect();
+    sign_out::over_for(
+        &source.security_facts(),
+        &apps_signed_in,
+        dialog,
+        signing,
+        unsaved_name,
+        t,
+    )
+}
+
+/// The page when the read failed, and the confirm over it: signing out stays there, so its question does too.
+pub fn failed(
+    source: &dyn AccountSource,
+    dialog: Option<&Dialog>,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> (El, Option<El>) {
+    (
+        state(source, PaneState::Failed, t),
+        sign_out_question(source, &source.products(), dialog, signing, unsaved_name, t),
+    )
+}
+
 /// The page, and the confirm over it when one is open. `signing`: where a sign-out asked from a confirm stands.
 pub fn page(
     source: &dyn AccountSource,
@@ -322,19 +364,7 @@ pub fn page(
         return (state(source, forced, t), None);
     }
     let products = source.products();
-    let apps_signed_in: Vec<&str> = products
-        .iter()
-        .filter(|(_, state)| *state != ProductState::NotSignedIn)
-        .map(|(kind, _)| kind.label())
-        .collect();
-    let over = sign_out::over_for(
-        &source.security_facts(),
-        &apps_signed_in,
-        dialog,
-        signing,
-        unsaved_name,
-        t,
-    );
+    let over = sign_out_question(source, &products, dialog, signing, unsaved_name, t);
     let mut body = Vec::new();
     if source.offline() || render.offline {
         body.push(notice(
@@ -343,6 +373,17 @@ pub fn page(
                 tone: NoticeTone::Grey,
                 text: OFFLINE.into(),
                 action: Some(try_again(t)),
+            },
+            t,
+        ));
+    }
+    if source.frozen() {
+        body.push(notice(
+            "notice-account-frozen",
+            Notice {
+                tone: NoticeTone::Error,
+                text: FROZEN.into(),
+                action: None,
             },
             t,
         ));

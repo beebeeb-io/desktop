@@ -111,7 +111,7 @@ impl State {
     pub fn selection_is_on_this_pc(&self) -> bool {
         self.selected_items()
             .iter()
-            .any(|i| matches!(i.pc_status.as_deref(), Some("on_this_pc" | "available_offline")))
+            .any(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
     }
 
     /// Free up space: the copies of the selection on this PC go; the items stay in Beebeeb and
@@ -123,7 +123,7 @@ impl State {
         let items: Vec<DriveItem> = self
             .selected_items()
             .into_iter()
-            .filter(|i| matches!(i.pc_status.as_deref(), Some("on_this_pc" | "available_offline")))
+            .filter(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
             .collect();
         if items.is_empty() {
             return false;
@@ -223,8 +223,9 @@ impl State {
     ///
     /// A message that still offers Try again is not taken away by an answer nobody pressed for: a failure and
     /// "Moved to Trash" wait until it went, a plain "done" is not said at all (the rows show it).
+    /// The question before a delete in somebody else's folder opens here too.
     pub(super) fn say_late(&mut self) -> bool {
-        let mut said = false;
+        let mut said = self.ask_shared_delete();
         while let Some(next) = self.actions.local.unsaid.first() {
             let busy =
                 matches!(self.live_toast(), Some(Toast::Failed(action, why)) if self.offers_try_again(action, why));

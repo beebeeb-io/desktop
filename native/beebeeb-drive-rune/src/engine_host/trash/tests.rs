@@ -230,6 +230,21 @@ fn settle(source: &mut EngineTrashSource<MemoryCredentials>) -> Vec<Notice> {
     }
 }
 
+/// [`settle`], saying whether any poll on the way asked for a redraw.
+fn settle_changed(source: &mut EngineTrashSource<MemoryCredentials>) -> bool {
+    let began = Instant::now();
+    let mut changed = false;
+    loop {
+        let pumped = source.pump();
+        changed |= pumped.changed;
+        if !pumped.busy && !source.busy() {
+            return changed;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn opened(source: &mut EngineTrashSource<MemoryCredentials>) -> Vec<Notice> {
     source.opened();
     settle(source)
@@ -297,6 +312,38 @@ fn the_trash_is_the_accounts_newest_deleted_first_with_names_decrypted_in_the_en
     // Opening again while the list is fresh reads nothing.
     assert!(opened(&mut source).is_empty());
     assert_eq!(listings(&fake.fake), 1);
+}
+
+/// A redraw of the whole window is dear: a list or a count that says what is shown already asks for none.
+#[test]
+fn a_list_and_a_count_that_say_the_same_ask_no_redraw_and_different_ones_do() {
+    let fake = fake("same");
+    let mut source = EngineTrashSource::new(signed_in(&fake));
+    opened(&mut source);
+    let rev = source.rev();
+
+    source.expire();
+    source.opened();
+    assert!(!settle_changed(&mut source), "the same rows and the same count");
+    assert_eq!(listings(&fake.fake), 2, "it was read");
+    assert_eq!(source.rev(), rev, "the arranged rows are still good");
+
+    // Another device took one out of Trash.
+    fake.first.restore_item(CONTRACT);
+    source.expire();
+    source.opened();
+    assert!(settle_changed(&mut source), "a row and the count went");
+    assert_ne!(source.rev(), rev);
+    assert_eq!(source.count(), Some(2));
+    assert_eq!(source.items().len(), 2);
+
+    // The count alone, with no list read.
+    source.count_moved();
+    assert!(!settle_changed(&mut source), "the same number");
+    fake.first.restore_item(PHOTO);
+    source.count_moved();
+    assert!(settle_changed(&mut source), "another number");
+    assert_eq!(source.count(), Some(1));
 }
 
 #[test]

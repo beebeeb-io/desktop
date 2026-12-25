@@ -52,6 +52,8 @@ use crate::account::SessionGeneration;
 use crate::account_binding::{self, Binding, BindingKind, Identity};
 use crate::account_dto::AccountProfile;
 use crate::app::{CredentialStores, Engine};
+use crate::backup::device::device_name_for;
+use crate::identity::EngineIdentity;
 use crate::state_db::{ReadOnlyOpenError, StateDb};
 use crate::state_paths;
 
@@ -173,12 +175,11 @@ struct IssuedCode {
     expires_in: u64,
 }
 
-/// This PC's name as the init frame reports it (and as a host shows it, "asking as"): the machine's host name, trimmed.
-/// `None` when it has none; the frame then carries no name.
-pub fn device_request_name() -> Option<String> {
-    hostname::get()
-        .ok()
-        .and_then(|name| name.into_string().ok())
+/// This device's name as the init frame reports it (and as a host shows it, "asking as"): the one its backups go by
+/// ([`device_name_for`]: on a Mac the computer name the person set), trimmed. `None` when it has none; the frame then
+/// carries no name.
+pub fn device_request_name(identity: &EngineIdentity) -> Option<String> {
+    device_name_for(identity)
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
 }
@@ -228,7 +229,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(DeviceRequestRefused::Stopped);
         }
         let secret = CliEphemeralKey::generate();
-        let received = self.runtime.block_on(handoff(url, &secret, events, stop));
+        let received = self.runtime.block_on(handoff(url, &secret, device_request_name(self.identity), events, stop));
         // The ephemeral key has done its work (it opened the payload, or nothing arrived): it goes now.
         drop(secret);
         let received = received?;
@@ -344,6 +345,7 @@ impl<C: CredentialStores> Engine<C> {
 async fn handoff(
     url: &str,
     secret: &CliEphemeralKey,
+    device_name: Option<String>,
     events: &dyn Fn(DeviceRequestEvent),
     stop: &AtomicBool,
 ) -> Result<Received, DeviceRequestRefused> {
@@ -354,7 +356,7 @@ async fn handoff(
         Ok(Ok((ws, _response))) => ws,
         Ok(Err(_)) | Err(_) => return Err(DeviceRequestRefused::Offline),
     };
-    let init = init_frame(&ephemeral_public_b64(secret), device_request_name());
+    let init = init_frame(&ephemeral_public_b64(secret), device_name);
     let first = async {
         ws.send(Message::Text(init.to_string()))
             .await

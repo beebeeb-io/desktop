@@ -2,7 +2,7 @@
 
 use super::source::Details;
 use crate::source::{format_size, DriveItem};
-use crate::ui::file_list::format_date;
+use crate::ui::file_list::date_cell;
 
 /// What a row itself says about the item, for a source that knows no more.
 pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
@@ -12,7 +12,7 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
         item.size.map(format_size).unwrap_or_default()
     };
     let kept = item.is_kept();
-    let place = match item.pc_status.as_deref() {
+    let place = match item.place() {
         Some("online_only") => "Online only now",
         Some("on_this_pc") => "Downloaded",
         Some("available_offline") => concat!("Kept on ", beebeeb_engine::device_word!()),
@@ -27,7 +27,8 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
     let shared = if item.shared_type.is_some() {
         "Anyone with the link".to_string()
     } else if item.shared_badges.is_empty() {
-        "Only you".to_string()
+        // Not known here: the panel then has no Shared row, never "Only you".
+        String::new()
     } else {
         item.shared_badges
             .iter()
@@ -38,7 +39,7 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
     Details {
         kind: kind_of(item).to_string(),
         size,
-        changed: format_date(&item.modified_at),
+        changed: date_cell(&item.modified_at),
         changed_on: None,
         added: None,
         where_: folder.to_string(),

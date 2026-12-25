@@ -95,6 +95,29 @@ pub(crate) fn folder_gone_here(path: &Path) -> bool {
             .is_some_and(|gone| path.ancestors().any(|above| gone.contains(above)))
 }
 
+/// The files the journal said were deleted and the scan has not handled yet, by [`suppression::key`]: the placeholder pass
+/// makes nothing there, or it would be back before its delete was sent.
+static DELETES_HELD: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+static ANY_DELETE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// These are the held ones from now on, and no others: none once the scan handled or dropped them.
+pub(super) fn hold_deletes(paths: HashSet<PathBuf>) {
+    let mut held = DELETES_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    ANY_DELETE_HELD.store(!paths.is_empty(), Ordering::Relaxed);
+    *held = Some(paths);
+}
+
+/// Whether `path` is a file whose delete the journal named and the scan has not handled yet.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn pending_delete_here(path: &Path) -> bool {
+    ANY_DELETE_HELD.load(Ordering::Relaxed)
+        && DELETES_HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|held| held.contains(&suppression::key(path)))
+}
+
 /// Whether a folder's delete still waits to be judged: the trashes of what was in it wait along (`trash_hold`).
 pub(super) fn a_folder_waits() -> bool {
     ANY_GONE_HERE.load(Ordering::Relaxed)
@@ -120,6 +143,7 @@ pub(super) fn set_scan_runs(runs: bool) {
 /// A scan loop starts: nothing an earlier one held counts.
 pub(super) fn start() {
     hold_back(HashSet::new());
+    hold_deletes(HashSet::new());
     set_scan_runs(false);
 }
 
@@ -457,6 +481,10 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
             if gone && may_hold_a_moved_one(bridge, &file_id) {
                 withhold(bridge, source, file_id);
                 return None;
+            }
+            // 0.9.5: put back as an ordinary file, which names no item: settled now, while the event still does.
+            if !gone {
+                put_back::is_put_back(bridge, sync_root, &source, &file_id);
             }
             gone.then_some(NotifyEvent::Delete {
                 path: source,

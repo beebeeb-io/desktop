@@ -11,7 +11,7 @@ pub struct QueueHold {
     /// held folder either (spec D7: those are `held`'s `waiting_for_folder`).
     pub waiting: i64,
     /// Not paused, but out of attempts: nothing retries them. Not one whose folder is in the Trash (`held`'s
-    /// `folder_in_trash`).
+    /// `folder_in_trash`), nor a rename of an item renamed elsewhere since (`renamed_elsewhere`).
     pub gave_up: i64,
     /// Paused, one group per reason (`PAUSE_REASON_LABELS`, anything else as `other`), ordered by reason. On Windows
     /// and Linux it also holds the computed `waiting_for_folder` group (spec D7), and `folder_in_trash`: the changes that

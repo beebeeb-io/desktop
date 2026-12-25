@@ -581,26 +581,14 @@ fn an_answered_switch_draws_what_the_answer_says_not_what_was_asked() {
     ui.results.open_at_login = true;
     ui.results.notifications = true;
     // Asked on, and the entry is off: the change did not happen, and the row says what is set.
-    ui.take_in(Outcome {
-        switch: Switch::OpenAtLogin,
-        done: false,
-        now: Some(false),
-    });
+    ui.take_in(Outcome::switched(Switch::OpenAtLogin, false, Some(false)));
     assert!(!ui.results.open_at_login, "what the answer names");
     assert_eq!(ui.answered(Switch::OpenAtLogin), Some(Answered::NotChanged));
     // Not done, and what is set is not known: the asked value is not claimed either way.
-    ui.take_in(Outcome {
-        switch: Switch::Notifications,
-        done: false,
-        now: None,
-    });
+    ui.take_in(Outcome::switched(Switch::Notifications, false, None));
     assert_eq!(ui.answered(Switch::Notifications), Some(Answered::Unknown));
     // The next answer for the same switch replaces the last: made, so nothing is left to say.
-    ui.take_in(Outcome {
-        switch: Switch::OpenAtLogin,
-        done: true,
-        now: Some(true),
-    });
+    ui.take_in(Outcome::switched(Switch::OpenAtLogin, true, Some(true)));
     assert!(ui.results.open_at_login);
     assert_eq!(ui.answered(Switch::OpenAtLogin), None);
     assert_eq!(
@@ -610,11 +598,7 @@ fn an_answered_switch_draws_what_the_answer_says_not_what_was_asked() {
     );
     // Made, and what is set could not be read back: it was made (the value that was asked for stands).
     ui.results.notifications = true;
-    ui.take_in(Outcome {
-        switch: Switch::Notifications,
-        done: true,
-        now: None,
-    });
+    ui.take_in(Outcome::switched(Switch::Notifications, true, None));
     assert!(ui.results.notifications);
     assert_eq!(ui.answered(Switch::Notifications), None);
     // The fixture's changes are made at once: nothing waits, every step is answered for, and no folder is

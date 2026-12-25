@@ -1,7 +1,7 @@
 //! What the open viewer asked of the shell (`frames::viewers::Intent`), taken by the poll. SaveCopy and DownloadTo go
 //! to `viewer_save`. Every press here acts on the OPEN file only; the Files window's own selection is not read.
 //! Office(..) is taken while an editor runs on the open document (a refusal, said as one) and NewDocument opens the
-//! New document dialog in the folder shown; EditInSheets, OpenInAnotherApp and CreateFile are not this file's (`false`).
+//! New document dialog in the folder shown; OpenInAnotherApp and CreateFile are not this file's (`false`).
 //!
 //! The failed-open route (dm-73) is here too: a file a list handed to another app that did not open gets its page
 //! (the reason, Open with, Show in Finder), never a toast alone ([`open_failed`], [`open_failed_later`]). Files
@@ -35,7 +35,6 @@ pub fn take(s: &mut State, tx: &mut Tx, intent: Intent) -> bool {
             crate::frames::office::edit::new_document::open(s, tx, Some(kind), folder);
             return true;
         }
-        Intent::EditInSheets => return false,
         // Not this file's: a dialog of the viewer's own, or a thing the viewer's source already did.
         Intent::OpenInAnotherApp | Intent::CreateFile { .. } => return false,
         _ => {}

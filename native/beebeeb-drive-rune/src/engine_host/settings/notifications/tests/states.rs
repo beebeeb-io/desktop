@@ -101,9 +101,9 @@ fn switch_key(rt: &Runtime<State>, g: usize, i: usize) -> String {
     format!("{}-track", alert_key(rt, g, i))
 }
 
-/// The rows of the three groups as the pane keys them, each with its rect.
+/// The rows of the two groups as the pane keys them, each with its rect.
 fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
-    [(0, 3), (1, 4), (2, 2)]
+    [(0, 3), (1, 3)]
         .into_iter()
         .flat_map(|(group, rows)| (0..rows).map(move |i| (group, i)))
         .map(|(g, i)| alert_key(rt, g, i))
@@ -118,14 +118,14 @@ fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
 fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     let fake = fake("aim");
     let engine = signed_in(&fake);
-    // Tall: the page is longer than the default window now, and the press below is aimed at a row of its third group.
+    // Tall: the page is longer than the default window now, and the press below is aimed at a row of its second group.
     let mut rt = window_sized(&engine, (958.0, 1100.0));
     // Drawn with the read on its way (or answered and not yet taken in: the same to the pane).
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0750"));
     draw(&mut rt);
     let seen = words(&rt);
     assert!(
-        seen.contains("Shared with you"),
+        seen.contains("Share links"),
         "the account's rows are there before the read: {seen}"
     );
     assert!(seen.contains("Loading"), "and say they are loading: {seen}");
@@ -150,7 +150,7 @@ fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     assert_eq!(
         centre(&rt, &switch_key(&rt, 1, 0)),
         aim,
-        "Sync stopped is where it was aimed at"
+        "Files need a decision is where it was aimed at"
     );
 
     let stopped = rt.state.settings.source.notifications().groups[1].1[0]
@@ -164,7 +164,7 @@ fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     click_at(&mut rt, aim);
     poll(&mut rt);
     let now = rt.state.settings.source.notifications();
-    assert_eq!(now.groups[1].1[0].on, Some(!stopped), "the press changed Sync stopped");
+    assert_eq!(now.groups[1].1[0].on, Some(!stopped), "the press changed Files need a decision");
     assert_eq!(
         now.groups[0].1.iter().map(|a| a.on).collect::<Vec<_>>(),
         account,

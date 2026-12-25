@@ -137,6 +137,20 @@ fn file_entry_payload_from_read(
         && !known_parent_trashing.unwrap_or_else(|| parent_row_is_trashing(db, entry))
     {
         payload.parent_identifier = FP_TRASH_APPLE.to_string();
+        // The person may put it back: a move out of the Trash restores it. Not what somebody shared, which is in its
+        // owner's Trash, and not what is in a folder in the Trash: that comes back with its folder.
+        if matches!(&read, Ok(Some(p)) if p.contract.namespace == crate::state_db::Namespace::MyFiles) {
+            payload.capabilities |= CAP_REPARENT;
+        }
+    }
+    // What the account never had can be deleted for good from here: nothing but this Mac has it, and an item there is no
+    // room for would otherwise stay in the Trash.
+    if entry.status == crate::state_db::FileStatus::Trashing
+        && entry.remote_updated_at <= 0
+        && matches!(&read, Ok(Some(p)) if p.contract.namespace == crate::state_db::Namespace::MyFiles
+            && p.contract.current_version <= 0)
+    {
+        payload.capabilities |= CAP_DELETE;
     }
     // A row outside every Backups tree is never protected: skip the per-row read of the roots.
     if known_tree.is_none_or(|tree| tree.below_root(&entry.path).is_some()) {
@@ -225,7 +239,6 @@ pub(super) fn file_entry_payload(
             // A drag into another folder moves, as in any folder; without this bit Finder makes a copy. Files and
             // folders, on this Mac or online only. Not while two versions wait for the person's choice (the choice
             // acts on the item where it is), and not an item of someone else's share.
-            // `CAP_TRASH` stays off: putting an item back from Finder's Trash is not built yet.
             if entry.status != crate::state_db::FileStatus::Conflict
                 && contract.namespace == crate::state_db::Namespace::MyFiles
             {
@@ -358,16 +371,15 @@ pub(super) fn file_entry_payload_without_contract(
 
 pub(super) fn capabilities_for_status(status: &crate::state_db::FileStatus) -> u32 {
     match status {
-        // `Trashing` (a locally-deleted file whose server-trash is pending) gets
-        // no write/rename/delete caps — the item is on its way out; it is grouped
-        // with the other read-only terminal states.
+        // `Trashing` (an item in the Trash) gets no write/rename/delete caps; it is
+        // grouped with the other read-only terminal states. One at the top of the
+        // Trash may be moved out: `file_entry_payload_from_read` adds that.
         crate::state_db::FileStatus::CloudOnly
         | crate::state_db::FileStatus::Downloading
         | crate::state_db::FileStatus::Error
         | crate::state_db::FileStatus::Trashing => CAP_READ,
         crate::state_db::FileStatus::Conflict => CAP_READ | CAP_RENAME,
-        // Live items may be reparented (drag-move). `CAP_TRASH` stays off: putting an item back from
-        // Finder's Trash is not built yet.
+        // Live items may be reparented (drag-move).
         crate::state_db::FileStatus::Local | crate::state_db::FileStatus::Uploading => {
             CAP_READ | CAP_WRITE | CAP_RENAME | CAP_DELETE | CAP_REPARENT
         }

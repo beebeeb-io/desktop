@@ -169,11 +169,20 @@ impl Disk for SyncFolder<'_> {
             Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Renamed::Gone,
             Err(_) => return Renamed::InUse,
         };
-        match self.what_is(&file, &source) {
+        let identity = match self.what_is(&file, &source) {
             Seen::Unreadable => return Renamed::InUse,
             found if !is_it(&found) => return Renamed::Gone,
-            _ => {}
-        }
+            Seen::Names(identity) => Some(identity),
+            _ => None,
+        };
+        // Whether what is on this PC may be marked as the account's afterwards: nothing is, or it was marked so already. Any
+        // other bytes can hold a change that was not sent yet, and the mark is what would end the only sign of it.
+        let on_disk = |file: &std::fs::File| match super::placeholders::read_standard_info(HANDLE(file.as_raw_handle())) {
+            Ok(Some((_, bytes))) => Some(bytes),
+            _ => None,
+        };
+        let held = on_disk(&file)
+            .filter(|bytes| *bytes == 0 || super::placeholders::placeholder_in_sync(&source) == Some(true));
         if let Err(error) = rename_handle(&file, &target) {
             // The Win32 code in the HRESULT: file or path not found; already there; a name the file system refuses
             // (its characters, its length, no such folder); anything else is someone holding it, or no access for now.
@@ -184,8 +193,22 @@ impl Disk for SyncFolder<'_> {
                 _ => Renamed::InUse,
             };
         }
+        // Nor when a program wrote into it meanwhile.
+        let may_be_marked = held.is_some() && on_disk(&file) == held;
         drop(file);
         self.keep_read_only(from, to, &target);
+        // An online-only item that was moved stays online-only, and Explorer shows it in sync once the move is done:
+        // unless something of it still waits to be sent, or a part of it on this PC may be changed.
+        if may_be_marked
+            && let Some(identity) = identity
+            && let Ok(file_id) = crate::engine_bridge::item_id_of(self.db, &identity)
+            && crate::follow_places::mark_in_sync_after_move(self.db, &file_id, &self.renames_waiting)
+        {
+            // Without a mark it only shows as waiting; the next change of it here sets it.
+            if let Err(error) = super::placeholders::mark_in_sync_without_data_access(&target) {
+                tracing::debug!(%error, "a moved file could not be marked in sync");
+            }
+        }
         Renamed::Done
     }
 }
