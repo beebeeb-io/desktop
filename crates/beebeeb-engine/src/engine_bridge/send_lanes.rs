@@ -340,8 +340,11 @@ impl SendQueue {
                 .in_flight
                 .iter()
                 .any(|(entry, lane)| *lane == Lane::Small && is_upload(&entry.op));
-        let large_upload_free =
-            !self.limited || (self.used(Lane::Large) == 0 && self.used(Lane::BackupLarge) == 0);
+        let large_upload_free = !self.limited
+            || !self
+                .in_flight
+                .iter()
+                .any(|(entry, lane)| matches!(lane, Lane::Large | Lane::BackupLarge) && is_upload(&entry.op));
         if !for_a_save && !small_free && !large_free {
             return Ok(None);
         }
@@ -370,7 +373,7 @@ impl SendQueue {
             } else if for_a_save {
                 entry.save.then_some(Lane::Save)
             } else if entry.is_large(db) {
-                (large_free && large_upload_free).then_some(large_lane)
+                (large_free && (large_upload_free || !is_upload(&entry.op))).then_some(large_lane)
             } else {
                 (small_free && (small_upload_free || !is_upload(&entry.op))).then_some(Lane::Small)
             };
