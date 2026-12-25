@@ -838,6 +838,19 @@ pub(super) fn kept_copy_dir(db: &StateDb, sync_root: &Path, path: &Path, removed
     sync_root.to_path_buf()
 }
 
+/// Where the changed copy of the deleted entry at `path` goes: [`kept_copy_dir`]. One of something in "Shared with me"
+/// goes to the top of the sync folder: it is a file of the person's own from then on, and the share gets nothing new.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+fn deleted_copy_dir(db: &StateDb, sync_root: &Path, path: &Path, removed_dirs: &HashSet<PathBuf>) -> PathBuf {
+    let was_shared = relative_db_path(sync_root, path)
+        .is_some_and(|rel| crate::shared_container::shared_item_of(&rel).is_some());
+    if was_shared {
+        sync_root.to_path_buf()
+    } else {
+        kept_copy_dir(db, sync_root, path, removed_dirs)
+    }
+}
+
 /// Record a kept copy (review N9, N13): one review entry until it is dismissed, a tray activity
 /// row, and, while its original could not be removed, the retry's record. `copy: None` is a file
 /// kept where it is (`reason`, review F5); `copied_hash` is then its agreed content, if any, for
@@ -999,7 +1012,7 @@ pub(super) fn remove_pruned_entries(
         } else {
             local(&path, agreed.is_some())
         };
-        let copy_dir = kept_copy_dir(db, sync_root, &path, &removed_dirs);
+        let copy_dir = deleted_copy_dir(db, sync_root, &path, &removed_dirs);
         let kind = if row.is_dir {
             RemovedKind::Dir
         } else {
@@ -1166,7 +1179,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
             }
             Ownership::Unknown => continue,
         }
-        let copy_dir = kept_copy_dir(db, sync_root, &original, &removed_dirs);
+        let copy_dir = deleted_copy_dir(db, sync_root, &original, &removed_dirs);
         let agreed = Some(copy.copied_hash.as_str()).filter(|hash| !hash.is_empty());
         // Review F2: the engine's own remove queues no trash (`engine_remove` registers it).
         // Task 2191 (review-114 F-P1-4): an entry with no agreed content never trusts in sync.
