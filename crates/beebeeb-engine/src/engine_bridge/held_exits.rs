@@ -140,7 +140,7 @@ impl EngineBridge {
         let _ = self.classify_local_path_verdict(sync_root, &place);
         if !matches!(
             not_sent_here::listed_why(&place),
-            Some(NotSentHere::LeftBehind | NotSentHere::NoItem)
+            Some(NotSentHere::LeftBehind | NotSentHere::NoItem | NotSentHere::UnfinishedName)
         ) {
             return Ok(HeldSettled::Moved);
         }

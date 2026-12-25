@@ -93,6 +93,34 @@ async fn an_edit_of_an_item_with_an_unfinished_name_is_sent_and_a_new_file_is_no
     }
 }
 
+/// An item that got an unfinished name while the app was closed is listed for the person and nothing of it is sent. With a
+/// file at its own place it is a program's backup, and not listed.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_file_renamed_to_an_unfinished_name_while_closed_is_listed() {
+    for (n, name) in ["notes.txt.tmp", "notes.part", "notes.txt~"].into_iter().enumerate() {
+        let file = format!("16400000-0000-4000-8000-0000000002{n:02}");
+        let (_dir, sync_root, server, bridge) = rule3_setup([168u8; 32]);
+        seed_bridge_row(&bridge, &file, "notes.txt", None, FileStatus::Local, 11);
+        let renamed = sync_root.join(name);
+        std::fs::write(&renamed, b"version one").unwrap();
+        crate::unknown_check::identity_for_tests::names(&renamed, &file);
+
+        let verdict = bridge.classify_local_path_verdict(&sync_root, &renamed);
+        assert!(matches!(verdict, LocalPathVerdict::Skip), "{name}");
+        assert_eq!(not_sent_here::listed_why(&renamed), Some(NotSentHere::UnfinishedName), "{name}");
+
+        std::fs::write(sync_root.join("notes.txt"), b"version two").unwrap();
+        let verdict = bridge.classify_local_path_verdict(&sync_root, &renamed);
+        assert!(matches!(verdict, LocalPathVerdict::Skip), "{name}");
+        assert_eq!(not_sent_here::listed_why(&renamed), None, "{name}: a file is at the old place");
+
+        assert!(bridge.db.list_due_operations(i64::MAX).unwrap().is_empty(), "{name}: nothing is queued");
+        assert_eq!(bridge.db.get_file(&file).unwrap().unwrap().path, "notes.txt", "{name}: the item keeps its name");
+        drop(server.finish());
+    }
+}
+
 #[tokio::test]
 async fn regression_1640_a_hydrate_into_the_sync_folder_records_the_agreed_content() {
     let file = "16400000-0000-4000-8000-000000000001";

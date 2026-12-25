@@ -153,6 +153,15 @@ impl EngineBridge {
             && !(is_left_out_only_when_new(&file_name)
                 && (self.a_file_of_the_account_is_at(sync_root, path) || self.is_a_moved_file(sync_root, path, &file_name)))
         {
+            // An item that got such a name while nobody watched: it is not sent, and the person hears of it. Not an original
+            // whose copy is made already, nor one of which that cannot be read.
+            if is_left_out_only_when_new(&file_name)
+                && self.item_without_its_entry(sync_root, path).is_some()
+                && relative_db_path(sync_root, path)
+                    .is_some_and(|rel| matches!(self.db.is_kept_original_pending(&rel), Ok(false)))
+            {
+                *not_sent = Some(NotSentHere::UnfinishedName);
+            }
             tracing::debug!("classify_local_path: rejected ignored/temp filename");
             return LocalPathVerdict::Skip;
         }
@@ -362,17 +371,23 @@ impl EngineBridge {
     }
 
     /// Whether the file at `path` is an item that is called `name` in the account too, moved here while nobody watched, with
-    /// nothing at its own place. One the account calls otherwise is left alone: a program keeps a backup under such a name,
-    /// and that is no rename.
+    /// nothing at its own place. One the account calls otherwise is not sent: a program keeps a backup under such a name,
+    /// and that is no rename. It is listed ([`NotSentHere::UnfinishedName`]).
     fn is_a_moved_file(&self, sync_root: &Path, path: &Path, name: &str) -> bool {
+        self.item_without_its_entry(sync_root, path)
+            .is_some_and(|row| same_place(&display_name_for_path(&row.path), name))
+    }
+
+    /// The live file of the account that the entry at `path` names, when nothing is at that item's own place. What cannot be
+    /// read counts as none.
+    fn item_without_its_entry(&self, sync_root: &Path, path: &Path) -> Option<FileEntry> {
         let EntryIdentity::Names(named) = crate::unknown_check::entry_identity_at(path) else {
-            return false;
+            return None;
         };
         let row = item_id_of(&self.db, &named).and_then(|id| self.db.get_file(&id));
-        row.ok().flatten().is_some_and(|row| {
+        row.ok().flatten().filter(|row| {
             !row.is_dir()
                 && row.status != FileStatus::Trashing
-                && same_place(&display_name_for_path(&row.path), name)
                 && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|own| {
                     std::fs::symlink_metadata(own).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 })

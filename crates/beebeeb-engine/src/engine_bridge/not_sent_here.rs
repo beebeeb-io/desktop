@@ -18,6 +18,8 @@ pub enum NotSentHere {
     NoItem,
     /// A new file in a folder somebody else shared to be looked at only.
     ReadOnlyShare,
+    /// An item of the account that got a name for unfinished files while nobody watched.
+    UnfinishedName,
 }
 
 /// One such file: `seq` is its stable id in this run, `rel` its place in the sync folder, `since` Unix seconds.
@@ -60,8 +62,8 @@ pub(super) fn looked_at(path: &Path, rel: &str, why: Option<NotSentHere>, now: i
     }
 }
 
-/// How long a file's folder may be unknown before the person hears of it: a folder made a moment ago is not one yet, and
-/// a program that saves has not ended.
+/// How long a file's folder may be unknown, or a file may have a name for unfinished files, before the person hears of it:
+/// a folder made a moment ago is not one yet, and a program that saves has not ended.
 const FOLDER_SETTLES: i64 = 60;
 
 /// The files that are still there, oldest first, at most `limit`.
@@ -72,7 +74,7 @@ pub fn files_not_sent(limit: usize) -> Vec<FileNotSent> {
     let mut files: Vec<FileNotSent> = listed
         .1
         .values()
-        .filter(|file| file.why != NotSentHere::NoFolder || file.since <= settled)
+        .filter(|file| !matches!(file.why, NotSentHere::NoFolder | NotSentHere::UnfinishedName) || file.since <= settled)
         .cloned()
         .collect();
     drop(listed);
