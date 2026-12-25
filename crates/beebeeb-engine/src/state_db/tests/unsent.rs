@@ -869,6 +869,6 @@ fn an_upload_being_sent_does_not_wait_for_another_one() {
         assert_eq!((change.group.as_str(), change.retry_at), (sent, None));
         assert!(db.an_upload_is_being_sent().unwrap());
     }
-    sql(&db, "UPDATE operation_queue SET origin = 'backup'", []);
+    sql(&db, "UPDATE operation_queue SET origin = 'backup', source_path = '/docs/edit.txt'", []);
     assert!(!db.an_upload_is_being_sent().unwrap(), "a backup's upload does not count");
 }
