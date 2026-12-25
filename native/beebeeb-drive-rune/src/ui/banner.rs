@@ -149,8 +149,9 @@ pub fn paragraphs_label(runs: &[Run]) -> String {
 }
 
 /// [`banner`] for a notice with more to say than one sentence (what is wrong, what it means, what to do): each
-/// run is a paragraph of its own, one under another, and wraps at the banner's width instead of being cut. The
-/// glyph and the button stand at the top, beside the first paragraph. Same wash, glyph, button and cross.
+/// run is a paragraph of its own, one under another, and wraps at the banner's width instead of being cut. From two
+/// paragraphs the glyph and the button stand at the top, beside the first; beside one they stand in the middle
+/// (DW-U2, DW-U2b). Same wash, glyph, button and cross.
 /// Keys: as [`banner`], with `banner-text-<i>` for paragraph `i`.
 pub fn banner_paragraphs(b: &Banner, t: &Theme) -> El {
     let label = paragraphs_label(b.runs);
@@ -175,11 +176,11 @@ pub fn banner_paragraphs(b: &Banner, t: &Theme) -> El {
                 .a11y_hidden(),
         );
     }
-    frame(b, label, text, true, t)
+    frame(b, label, text, b.runs.len() > 1, t)
 }
 
 /// The banner's wash, glyph, button and cross around `text`. `label` is what assistive technology reads; `top`:
-/// the glyph and the button stand at the top of a text of several lines, not in the middle of it.
+/// the glyph and the button stand at the top of a text of several paragraphs, not in the middle of it.
 fn frame(b: &Banner, label: String, text: El, top: bool, t: &Theme) -> El {
     let (wash, mark) = tone(b.tone, t);
     let mut out = row()
