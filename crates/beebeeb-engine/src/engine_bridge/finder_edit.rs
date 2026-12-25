@@ -742,8 +742,12 @@ impl EngineBridge {
         let (file_id, item_contract) =
             self.start_item_modify(&target, crate::backup_protect::DriveGuard::Check)?;
         // A folder that takes no items does not cost the edit: the file stays where it is, and the reply says so.
-        let (parent_id, _turn) = self.place_of_save(&file_id, target.parent_id.take())?;
+        // The bytes are read and copied without the turn: a file of many gigabytes would hold up every other rename and
+        // save. The place is looked at again after it.
+        let asked_parent = target.parent_id.take();
+        let (parent_id, turn) = self.place_of_save(&file_id, asked_parent.clone())?;
         target.parent_id = parent_id;
+        drop(turn);
         if skip_same_content
             && sealed.is_none()
             && self.modify_changes_nothing(&file_id, &target, &contents_path, contents)
@@ -764,6 +768,9 @@ impl EngineBridge {
         }
         let mut prepared =
             self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed, skip_same_content)?;
+        self.seam("modify:copied");
+        let (parent_id, _turn) = self.place_of_save(&file_id, asked_parent)?;
+        target.parent_id = parent_id;
         let row = self.db.get_file(&file_id)?;
         let from_parent = row.as_ref().and_then(|row| row.parent_id.clone());
         let moved = if from_parent.as_deref() != target.parent_id.as_deref() {
