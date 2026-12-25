@@ -1318,10 +1318,6 @@ async fn run(
                         if should_notify_sync_complete && let Err(e) = app.notify(Notice::SyncComplete) {
                             tracing::warn!(error = %e, "notify_sync_complete failed");
                         }
-                        #[cfg(target_os = "macos")]
-                        if crate::owner_keys::take_owner_only_move() && let Err(e) = app.notify(Notice::MovedOwnerOnly) {
-                            tracing::warn!(error = %e, "the notice of a move into a shared folder failed");
-                        }
                     }
                     Err(e) => {
                         // Network blips and 401s during token rotation

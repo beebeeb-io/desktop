@@ -1222,13 +1222,11 @@ mod tests;
 /// server field, says someone else added it.
 pub const ADDED_BY_SOMEONE_ELSE: &str = "Added by someone else";
 
-/// L15 (option A): the desktop never publishes an owner key, so an owner
-/// write into a shared folder stays owner-only. The exact copy both clients
-/// owe the person (A14b).
-pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the web or the app.";
+/// The answer after a new file in a shared folder, or a move into one: it stays the person's own until they share it. The
+/// window asks, and only the person's answer shares.
+pub const OWNER_ONLY_NOTICE: &str = "Only you can open this until you share it. Open Beebeeb to share it.";
 
-/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
-/// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
+/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server ([`take_owner_only_move`]).
 static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves::NONE);
 
 struct OwnerOnlyMoves {
@@ -1237,7 +1235,7 @@ struct OwnerOnlyMoves {
     last: Option<std::time::Instant>,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 impl OwnerOnlyMoves {
     const NONE: Self = Self { untold: false, last: None };
 
@@ -1271,7 +1269,7 @@ pub(crate) fn owner_only_in(folder: Option<&str>, item: &str) -> serde_json::Val
 
 /// The item of `metadata` (an op's) moved into a shared folder and only the person can open it. Nothing when the server
 /// said that nobody else has the folder any more, or that the others there can open the item.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
     let into = &metadata["owner_only_in"];
     if metadata["owner_only"] != serde_json::Value::Bool(true)
@@ -1284,8 +1282,9 @@ pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
     owner_only_moves().landed(std::time::Instant::now());
 }
 
-/// Whether such a move landed that nobody was told of yet; the caller tells it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Whether such a move landed that nobody was told of yet. Nobody is told of it any more: the question about the folder
+/// says it.
+#[allow(dead_code)]
 pub(crate) fn take_owner_only_move() -> bool {
     owner_only_moves().take(std::time::Instant::now())
 }
