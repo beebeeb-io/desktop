@@ -95,7 +95,7 @@ impl Ask {
         let (kept, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shown.items)
             .into_iter()
             .partition(|i| ids.contains(&i.id));
-        self.left_out.extend(out.into_iter().filter(|i| i.can_share != Err(WhyNot::Uploading)).map(|i| i.id));
+        self.left_out.extend(out.into_iter().filter(|i| i.can_share.is_ok()).map(|i| i.id));
         self.shown.items = kept;
         self.chosen = ids.iter().cloned().collect();
     }
@@ -645,6 +645,7 @@ fn item(id: &str, name: &str, rel: &str, folder: bool, can: bool) -> OnlyYoursIt
         can_share: if can { Ok(()) } else { Err(WhyNot::NameUnreadable) },
         not_now: false,
         moved: false,
+        found: false,
         size_bytes: 0,
         added_at: None,
     }

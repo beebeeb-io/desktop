@@ -324,8 +324,10 @@ pub struct OnlyYoursItem {
     pub can_share: Result<(), WhyNot>,
     /// The person answered "Not now" to it, or left it out: only the window People lists it.
     pub not_now: bool,
-    /// It was moved in, not made there.
+    /// It was moved in on this computer, not made there.
     pub moved: bool,
+    /// It was in the folder already, or came from another device.
+    pub found: bool,
     pub size_bytes: i64,
     /// When it came in, in seconds. `None`: not known.
     pub added_at: Option<i64>,
@@ -940,11 +942,11 @@ impl<C: CredentialStores> Engine<C> {
         }
         if pending.is_empty() && unknown.is_empty() {
             incomplete = false;
-            // What was shown and left out is answered too: not asked about again. What still uploads was no choice.
+            // What was shown and left out is answered too: not asked about again. What could not be shared was no choice.
             let left_out: Vec<&str> = shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !item_ids.contains(&item.id))
+                .filter(|item| item.can_share.is_ok() && !item_ids.contains(&item.id))
                 .map(|item| item.id.as_str())
                 .collect();
             if !left_out.is_empty()
@@ -1255,9 +1257,11 @@ fn only_yours_for(
             is_folder,
             can_share,
             not_now: owed.not_now,
-            moved: !owed.made_here,
+            moved: !owed.made_here && !owed.found,
+            found: owed.found,
             size_bytes: entry.size_bytes,
-            added_at: owed.noted_at,
+            // The time of such a note is when it was found, not when it came in.
+            added_at: owed.noted_at.filter(|_| !owed.found),
         });
     }
     // A folder that was answered "Not now" is asked about again with what came into it later: without its key the
