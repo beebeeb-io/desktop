@@ -116,6 +116,19 @@ fn account_switch_three_switches_never_ask_for_the_twelve_words() {
     assert_eq!(pc.kept_key(B), Some(B_KEY.to_vec()), "B's key in B's slot");
 }
 
+/// A left this PC's working place for another account and signs in again: its own kept key is there to be asked about
+/// before anything of the new session is stored, and only under A's id.
+#[test]
+fn an_account_that_comes_back_has_its_key_read_before_its_session_is_stored() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+
+    assert_eq!(pc.token(), None, "no session is stored yet");
+    assert_eq!(pc.engine.read_own_kept_key(A).map(|key| *key), Some(A_KEY));
+    assert!(pc.engine.read_own_kept_key(B).is_none());
+}
+
 /// Sign out of A while B is current: A's slot and parked session are gone; B's session and key stay.
 #[test]
 fn account_switch_signing_out_of_a_parked_account_keeps_the_other() {
