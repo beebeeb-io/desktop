@@ -118,8 +118,8 @@ pub enum RetryOutcome {
     AlreadyQueued,
     /// No such change in the queue (sent meanwhile, or never there), or a download.
     Unknown,
-    /// Paused for a sign-in, a key or a decision: it keeps its own action. Or [`UnsentChange::in_trash`]. Or an old delete of a shared item, which the
-    /// engine takes back at its start.
+    /// Paused for a sign-in, a key or a decision: it keeps its own action. Or [`UnsentChange::in_trash`]. Or
+    /// an old delete of a shared item, which the engine takes back at its start.
     Held,
     /// Parked: trying it again sends nothing new.
     Parked,
