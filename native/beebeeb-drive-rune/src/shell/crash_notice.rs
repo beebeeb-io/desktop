@@ -29,6 +29,11 @@ pub fn poll(s: &mut State) -> bool {
         *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
         return true;
     }
+    // It waits for what stands before it: its time starts when it shows.
+    if s.crash.is_some() && !shows(s) {
+        *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+        return false;
+    }
     // Auto-hide: it does not stand over content for minutes.
     let shown = *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if s.crash.is_some() && shown.is_some_and(|at| at.elapsed() >= AUTO_HIDE) {
@@ -41,7 +46,7 @@ pub fn poll(s: &mut State) -> bool {
 /// How long the notice stands before it hides by itself.
 pub const AUTO_HIDE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// When the notice came into the window.
+/// When the notice came into the window; while it waits, the last poll.
 static SHOWN_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// Send a report: Report a problem opens with the record attached (deleted once a bundle holding it is saved).
@@ -59,11 +64,20 @@ pub fn dismiss(s: &mut State) {
     }
 }
 
+/// Whether the notice is drawn now: there is one, the vault is open, and neither a toast nor a late password answer
+/// shows. It waits for them, so two of these never stand over the lowest rows together.
+fn shows(s: &State) -> bool {
+    s.crash.is_some()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        && s.live_toast().is_none()
+        && !crate::frames::account::late::shows(s)
+}
+
 /// Over the window, whatever it shows, while the vault is open. One parent whether it shows or not, so the frame
 /// behind keeps its identity when the notice comes and goes.
 pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let window = el().key("window-with-crash-notice").w_full().h_full().child(behind);
-    if s.crash.is_none() || s.shell.app.gate() != crate::shell::app::GateState::Ready {
+    if !shows(s) {
         return window;
     }
     let t = tokens::theme(crate::theme::dark(cx));
@@ -108,13 +122,14 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .child(banner::pressable(send_button, |s: &mut State, _: &mut Tx| send(s)))
         .child(banner::pressable(dismiss_button, |s: &mut State, _: &mut Tx| dismiss(s)));
     window.child(
-        // Two toast lines above a toast's own place: it stands until pressed, above the late-password notice's line.
+        // One toast line above a toast's own place, where the late password answer stands: the two never show together
+        // (`shows`).
         row()
             .key("crash-notice-layer")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pb(126.0)
+            .pb(84.0)
             .justify_center()
             .items_end()
             .child(toast::toast_with("crash-notice", WORDS, Lead::None, Some(action), &t)),

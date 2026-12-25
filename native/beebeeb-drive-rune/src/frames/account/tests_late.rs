@@ -342,3 +342,20 @@ fn the_set_up_page_says_it_waits_for_a_key_still_on_its_way() {
         "never that it failed while it waits"
     );
 }
+
+/// Files' toast goes first (it may hold Undo): the late answer waits for it and is said after it.
+#[test]
+fn the_late_answer_waits_for_a_toast() {
+    let mut r = change_password(HeldCalls::default());
+    click(&mut r.rt, "btn-0");
+    r.rt.update(|s, _| {
+        s.actions.toast = Some(crate::frames::files::Toast::LinkCopied);
+        s.actions.toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    });
+    r.answer(Answered::Done);
+    assert!(super::tests::find(&r.rt, "late-change-text").is_none(), "the toast shows");
+    assert!(r.rt.state.account.late_change.is_some(), "the answer is kept");
+    r.rt.update(|s, _| s.actions.toast_until = Some(std::time::Instant::now()));
+    settle(&mut r.rt);
+    assert_eq!(says(&r.rt, "late-change-text"), "Your password was changed");
+}

@@ -86,3 +86,34 @@ fn dismissing_the_crash_notice_deletes_the_record() {
     assert!(crash::take_pending(&dir).is_none(), "deleted");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One message at a time over the lowest rows: the toast, then the late password answer, then the crash notice.
+#[test]
+fn the_crash_notice_waits_for_a_toast_and_for_the_late_answer() {
+    fn draw(rt: &mut Runtime<State>) {
+        for _ in 0..30 {
+            rt.frame(0.05);
+        }
+    }
+    let (mut rt, dir) = runtime_after_crash("waits");
+    // The poll drops a late answer that has no call.
+    rt.poll = None;
+    let says = |rt: &Runtime<State>| texts(rt).contains(super::crash_notice::WORDS);
+    rt.update(|s, _| {
+        s.actions.toast = Some(crate::frames::files::Toast::LinkCopied);
+        s.actions.toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    });
+    draw(&mut rt);
+    assert!(!says(&rt), "it waits for the toast");
+    assert!(rt.state.crash.is_some(), "and is kept");
+    rt.update(|s, _| s.actions.toast_until = Some(std::time::Instant::now()));
+    draw(&mut rt);
+    assert!(says(&rt), "the toast is over");
+    rt.update(|s, _| s.account.late_change = Some(crate::frames::account::late::for_test()));
+    draw(&mut rt);
+    assert!(!says(&rt), "it waits for the late answer");
+    rt.update(|s, _| s.account.late_change = None);
+    draw(&mut rt);
+    assert!(says(&rt), "the answer is said");
+    let _ = std::fs::remove_dir_all(&dir);
+}

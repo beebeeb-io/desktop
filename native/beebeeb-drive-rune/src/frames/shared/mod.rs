@@ -1063,20 +1063,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (None, Tab::ByMe) => by_me(ui, &t),
         (None, Tab::Requests) => requests(ui, &t),
     };
+    // Under a message the list gets the height that is left (`chrome::window` does it without one).
     let body = match ui.notice {
         // A refresh that failed with the lists on screen: Failed with Try again over them.
         Some(Notice::RefreshFailed) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(refresh_failed(&t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         Some(notice) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(notice_note(notice, &t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         None => body,
     };
     let sub = match (ui.tab, count) {
