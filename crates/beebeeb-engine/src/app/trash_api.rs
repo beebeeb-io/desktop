@@ -392,6 +392,21 @@ impl<C: CredentialStores> Engine<C> {
         self.shared_trashes.agree(self.session_turn());
     }
 
+    /// Before a delete of the folder `id` is checked: what was moved out of it and waits for something that does not come
+    /// by itself (a new file there is no room for) is set right, as a delete in the queue does. A move that is on its way
+    /// is not touched, and `file_ops::check_trashable` still refuses the folder for it. Best effort, sends nothing.
+    pub fn settle_moves_out_of(&self, session: SessionGeneration, id: &str) {
+        let Ok(state) = self.local_state_for_changes() else {
+            return;
+        };
+        if state.session() != session {
+            return;
+        }
+        if let Ok(Err(error)) = state.with(|db| db.settle_waiting_moves_out_of(id)) {
+            tracing::warn!(%error, "the moves out of a folder could not be looked at before it is deleted");
+        }
+    }
+
     /// Whether a save that stopped moved its file out of the folder `id`, and the server has not heard of that. The move
     /// is sent by itself then, so the same press works once it landed. Best effort without a local state, as a trash.
     fn waits_for_a_stopped_move(&self, session: SessionGeneration, id: &str) -> bool {

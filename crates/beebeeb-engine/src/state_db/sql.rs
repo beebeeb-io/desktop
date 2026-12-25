@@ -491,6 +491,17 @@ pub(super) fn stopped_moves_out_sql() -> String {
     )
 }
 
+/// The moves out of the folder `?1` that are still to be sent ([`MOVE_OUT_BEFORE_TRASH_SQL`]), when its trash does not go
+/// through the queue.
+pub(super) fn waiting_moves_out_sql() -> String {
+    format!(
+        "SELECT earlier.op_id
+           FROM (SELECT ?1 AS file_id) AS this CROSS JOIN {EARLIER_MOVES_IN_QUEUE}
+          WHERE EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+            AND {MOVE_OUT_BEFORE_TRASH_SQL}"
+    )
+}
+
 /// Task 2190: [`StateDb::list_held_edits`]'s read, kept in one place for its query-plan test.
 pub(super) const LIST_HELD_EDITS_SQL: &str = "SELECT held.file_id, file.path, held.reason, held.detected_at
      FROM held_edits AS held INDEXED BY idx_held_edits_detected
