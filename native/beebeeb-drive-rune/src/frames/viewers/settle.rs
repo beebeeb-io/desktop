@@ -14,6 +14,22 @@ const STILL_HERE: &str = "Your text is still here: you typed after that choice";
 const NOT_SAVED_BEHIND: &str = "Not saved: another version came first";
 const NOT_SAVED_BEHIND_KEPT: &str = "Not saved: another version came first. Your save is kept in Sync history.";
 
+/// `file` with the size its text has now, in its head and its details (as `engine_host::viewer` writes both).
+fn sized(mut file: OpenFile, bytes: usize) -> OpenFile {
+    let size = crate::source::format_size(i64::try_from(bytes).unwrap_or(i64::MAX));
+    file.facts = format!("{} \u{00B7} {size}", file.details.kind);
+    file.details.size = size;
+    file
+}
+
+/// [`sized`] by the text a save sent; an Office document sends none, and its texts stay.
+fn sized_as_sent(file: OpenFile, sent: Option<usize>) -> OpenFile {
+    match sent {
+        Some(bytes) => sized(file, bytes),
+        None => file,
+    }
+}
+
 impl Ui {
     /// What a save, a keep or its answer came to, applied.
     pub(super) fn outcome(&mut self, outcome: SaveOutcome) {
@@ -113,6 +129,8 @@ impl Ui {
 
     /// What a change that left the window's thread became.
     pub(super) fn settle(&mut self, settled: Settled) {
+        // How long the text of the save on its way is: the file's size once that save is the file.
+        let sent = self.editor.as_ref().and_then(|editor| editor.sent.as_ref()).map(|text| text.len());
         match settled {
             Settled::Offline { on, done } => {
                 if done {
@@ -142,6 +160,7 @@ impl Ui {
                     newer: None,
                     ..self.file.clone()
                 };
+                let file = sized_as_sent(file, sent);
                 self.office_answer(Seen::Landed);
                 if only_here {
                     // A Keep both copy that is not sent: another file, with no version to name.
@@ -162,6 +181,7 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
+                let file = sized_as_sent(file, sent);
                 // mac-263: a live document stays as it is (page, zoom, caret); only the version changes.
                 if let Err(file) = self.keep_live_office(file) {
                     self.show_saved(file, true);
@@ -175,6 +195,7 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
+                let file = sized_as_sent(file, sent);
                 if let Err(file) = self.keep_live_office(file) {
                     self.show_saved(file, true);
                 }
@@ -187,6 +208,7 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
+                let file = sized_as_sent(file, sent);
                 if let Err(file) = self.keep_live_office(file) {
                     self.show_saved(file, true);
                 }
@@ -358,6 +380,56 @@ mod tests {
         edit.content = 1;
         ui.office.edit = Some(edit);
         (ui, settled, asked)
+    }
+
+    /// A note open in the editor, with a save of 2,048 bytes on its way.
+    fn text_on_its_way() -> (Ui, Answers) {
+        let settled = Answers::default();
+        let source = Later {
+            inner: FixtureViewerSource::new(),
+            settled: settled.clone(),
+            asked: Rc::default(),
+        };
+        let mut ui = Ui::open(Box::new(source), board::NOTES).expect("the fixture opens it");
+        let text = "a".repeat(2048);
+        let mut editor = crate::frames::viewers::Editor::new(text.clone(), String::new());
+        editor.sent = Some(zeroize::Zeroizing::new(text));
+        ui.editor = Some(editor);
+        (ui, settled)
+    }
+
+    /// The head and the details both say 2,048 bytes.
+    fn assert_new_size(ui: &Ui) {
+        let size = crate::source::format_size(2048);
+        assert!(ui.editor.is_none(), "nothing was typed since: the reader is back");
+        assert!(ui.file.facts.ends_with(&size), "{}", ui.file.facts);
+        assert_eq!(ui.file.details.size, size);
+    }
+
+    #[test]
+    fn a_saved_text_has_its_new_size() {
+        let (mut ui, settled) = text_on_its_way();
+        settled.borrow_mut().push_back(Settled::Saved {
+            id: ui.file.id.clone(),
+            name: ui.file.name.clone(),
+            body: ui.file.body.clone(),
+            version: ui.file.version + 1,
+            at: "09:41".into(),
+            only_here: false,
+        });
+        assert!(ui.pump());
+        assert_new_size(&ui);
+    }
+
+    #[test]
+    fn a_text_that_waits_to_be_sent_has_its_new_size() {
+        let (mut ui, settled) = text_on_its_way();
+        settled.borrow_mut().push_back(Settled::Queued {
+            body: ui.file.body.clone(),
+            version: ui.file.version,
+        });
+        assert!(ui.pump());
+        assert_new_size(&ui);
     }
 
     /// The question names the refused save, so a dropped edit drops that one; a question asked before anything was

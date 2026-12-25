@@ -662,3 +662,22 @@ fn raw_and_heic_names_get_the_mime_the_thumbnail_decoder_matches_and_count_as_ph
         "other extensions unchanged"
     );
 }
+
+#[test]
+fn a_version_shows_the_size_of_the_file_and_not_of_the_encrypted_one() {
+    let body = serde_json::json!({
+        "current_version": 4,
+        "versions": [
+            { "id": "v4", "version_number": 4, "size_bytes": 1056, "chunk_count": 2 },
+            { "id": "v3", "version_number": 3, "size_bytes": 1056 },
+            { "id": "v2", "version_number": 2, "size_bytes": 10, "chunk_count": 1 },
+            { "id": "v1", "version_number": 1, "size_bytes": 1056, "chunk_count": -1 },
+        ],
+    });
+    let sizes: Vec<i64> = model::versions_from_payload(&body)
+        .expect("a list")
+        .iter()
+        .map(|version| version.size)
+        .collect();
+    assert_eq!(sizes, [1000, 1056, 0, 1056]);
+}

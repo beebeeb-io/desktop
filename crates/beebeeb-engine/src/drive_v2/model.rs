@@ -881,6 +881,15 @@ pub fn shared_by_me(db: &StateDb, sent: &serde_json::Value) -> Result<Vec<ShareE
     Ok(out)
 }
 
+/// How large the file of a version is: the stored bytes less what encryption adds to each chunk. A row without its
+/// chunk count keeps the stored size.
+fn version_size(row: &serde_json::Value) -> i64 {
+    let number = |key: &str| row.get(key).and_then(|x| x.as_i64()).unwrap_or(0);
+    let overhead = i64::try_from(beebeeb_core::chunk_stream::CHUNK_OVERHEAD).unwrap_or(0);
+    let added = number("chunk_count").max(0).saturating_mul(overhead);
+    number("size_bytes").saturating_sub(added).max(0)
+}
+
 /// `drive_versions`: the server's version list (`list_file_versions`'s payload) as the window shows it.
 pub fn versions_from_payload(body: &serde_json::Value) -> Result<Vec<VersionEntry>, DriveError> {
     let list = body
@@ -900,7 +909,7 @@ pub fn versions_from_payload(body: &serde_json::Value) -> Result<Vec<VersionEntr
                     .and_then(|x| x.as_str())
                     .unwrap_or_default()
                     .to_string(),
-                size: v.get("size_bytes").and_then(|x| x.as_i64()).unwrap_or(0),
+                size: version_size(v),
                 current: number.is_some() && number == current,
             })
         })
