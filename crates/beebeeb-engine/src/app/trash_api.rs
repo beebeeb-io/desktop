@@ -706,9 +706,12 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Where each item was, by what this computer knows. `row_of`: the folder's id and the path of an item's row here.
+/// What this computer's row of an item says of its place: its folder's id and its own path.
+pub type RowPlace = (Option<String>, String);
+
+/// Where each item was, by what this computer knows. `row_of`: the place an item's row here gives, if it has a row.
 /// The folder the server sent stays; without one it is the row's. An empty id is no folder. Each folder is read once.
-pub fn fill_places(items: &mut [DesktopTrashItem], row_of: &dyn Fn(&str) -> Option<(Option<String>, String)>) {
+pub fn fill_places(items: &mut [DesktopTrashItem], row_of: &dyn Fn(&str) -> Option<RowPlace>) {
     let mut folder_names: HashMap<String, Option<String>> = HashMap::new();
     for item in items {
         let row = row_of(&item.id);
