@@ -584,6 +584,17 @@ impl EngineBridge {
                     }
                     return Err(error.into());
                 }
+                // The limit of the number of files is only met at the first chunk, so nothing of this new item is there:
+                // its upload is ended, and the next attempt opens one. Any other refusal of the account keeps the
+                // session, so a large file goes on where it was.
+                if session.is_create
+                    && shared.is_none()
+                    && super::retry_rule::refusal_code(&error)
+                        == Some(crate::api_client::UploadRefusalCode::ObjectBudgetExceeded)
+                {
+                    self.abandon_upload_session(&session).await?;
+                    return Err(error.into());
+                }
                 // The server ended a session it does not take for this item (`SharedWriteUnsupported`), too.
                 if upload_session_is_gone(&error)
                     || engine_cause::<crate::api_client::SharedWriteUnsupported>(&error).is_some()
@@ -1309,8 +1320,10 @@ impl EngineBridge {
     /// it is this client's own row, not something the user deleted
     /// (best-effort: the server's stale-upload sweep still reaps it after 7
     /// days if this fails). A REPLACE targets the user's existing file and its
-    /// session is only dropped locally. The resume row is always dropped so the
-    /// next attempt starts a fresh session.
+    /// session is only dropped locally. The resume row is dropped so the next
+    /// attempt starts a fresh session, except when the server gave no answer to
+    /// the abandon of a create: then the row stays, and the next attempt ends or
+    /// continues that upload.
     /// Abandon a session this attempt will not continue, so the fresh init is not refused as "in
     /// progress" for the rest of the old session's lease (an hour by default). The server's abandon
     /// is keyed by FILE, not by session: for a replacement it would discard whatever upload of the
@@ -1351,6 +1364,15 @@ impl EngineBridge {
                         file_id = %session.server_file_id,
                         "upload: abandoned the in-progress server row of an abandoned create"
                     ),
+                    Err(e) if error_http_status(&e).is_none() => {
+                        tracing::warn!(
+                            op_id = %session.op_id,
+                            file_id = %session.server_file_id,
+                            error = %e,
+                            "upload: could not abandon the in-progress server row; it is ended at the next try"
+                        );
+                        return Err(e.into());
+                    }
                     Err(e) => tracing::warn!(
                         op_id = %session.op_id,
                         file_id = %session.server_file_id,

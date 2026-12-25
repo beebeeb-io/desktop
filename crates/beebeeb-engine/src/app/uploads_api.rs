@@ -188,8 +188,10 @@ impl<C: CredentialStores> Engine<C> {
                 new_file: change.kind == "new_file",
                 stands: UploadStands::Waiting,
             };
-            // Its folder does not go up by itself, so this file is not on its way either.
-            if is_problem(change) || change.group == "waiting_for_folder" {
+            // Its folder does not go up by itself, so this file is not on its way either. Nor is one the server has
+            // another upload of, unless it is being sent now.
+            let behind_another = change.group == "other_upload" && !moving.contains_key(file_id.as_str());
+            if is_problem(change) || change.group == "waiting_for_folder" || behind_another {
                 row.stands = UploadStands::Stopped {
                     words: reason_for(change)
                         .unwrap_or("It didn\u{2019}t sync. Nothing was lost.")

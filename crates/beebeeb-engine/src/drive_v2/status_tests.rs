@@ -116,6 +116,12 @@ fn reasons_are_plain_words_and_only_problems_have_one() {
     let waiting = change("3", None, "new_file", "waiting");
     assert_eq!(reason_for(&waiting), None);
     assert!(!is_problem(&waiting));
+    let other_upload = change("9", None, "edit", "other_upload");
+    assert_eq!(
+        reason_for(&other_upload),
+        Some("Another upload of this file isn’t finished yet. Beebeeb tries again by itself.")
+    );
+    assert!(!is_problem(&other_upload), "it goes by itself");
     let rows = sync_problems(&[change("1", Some("f1"), "edit", "gave_up"), waiting]);
     assert_eq!(rows.len(), 1);
     assert_eq!(

@@ -288,6 +288,8 @@ pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
 /// The `last_error` of a change that was not sent because the key of its item is not on this device yet. It is asked
 /// again on the queue's backoff.
 pub const WAITS_FOR_ITEM_KEY: &str = "item_key_not_here";
+/// The `last_error` of an upload the server did not open because another upload of the file is not finished.
+pub const WAITS_FOR_OTHER_UPLOAD: &str = "upload_in_progress";
 /// 0.9.4: the `last_error` of a trash of an item somebody else shared of which no try reached the server: each one met
 /// no connection. It can be taken back as one that was never tried. The next failure of another kind takes its place.
 pub const NO_CONNECTION: &str = "no_connection";

@@ -1166,6 +1166,8 @@ impl EngineBridge {
                         // fault: the file stays queued and never uses up its attempts. Say the country.
                         outcome.refused_for_now |= engine_cause::<crate::api_client::DesktopApiError>(&error)
                             .is_some_and(ApiClient::is_refused_for_now);
+                        let other_upload_open =
+                            init_conflict_class(&error) == Some(crate::api_client::InitConflictClass::InProgress);
                         let count = if let Some(refused) = engine_cause::<StorageCountryRefused>(&error) {
                             outcome.storage_country_refusals.push(StorageCountryRefusal {
                                 op_id: op.op_id.clone(),
@@ -1178,6 +1180,9 @@ impl EngineBridge {
                             AttemptCount::UpToTheBackoffCap
                         } else if engine_cause::<super::shared_create::KeyWriteBusy>(&error).is_some() {
                             // Another sharing change of the folder runs, perhaps the key of a file sent beside this one.
+                            AttemptCount::UpToTheBackoffCap
+                        } else if other_upload_open {
+                            // Another upload of the file is not finished: this one goes when that one ends.
                             AttemptCount::UpToTheBackoffCap
                         } else {
                             count
@@ -1232,6 +1237,8 @@ impl EngineBridge {
                             "the server refused it (409): the folder is in the Trash".to_string()
                         } else if self.trash_never_left(&op, &error) {
                             crate::state_db::NO_CONNECTION.to_string()
+                        } else if other_upload_open {
+                            crate::state_db::WAITS_FOR_OTHER_UPLOAD.to_string()
                         } else {
                             super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                         };

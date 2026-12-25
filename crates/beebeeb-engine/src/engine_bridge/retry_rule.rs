@@ -79,7 +79,7 @@ fn account_refusal(class: OperationFailureClass, error: &anyhow::Error) -> Optio
 }
 
 /// The server's code of a refusal the person cures, wherever the request that met it keeps it.
-fn refusal_code(error: &anyhow::Error) -> Option<UploadRefusalCode> {
+pub(super) fn refusal_code(error: &anyhow::Error) -> Option<UploadRefusalCode> {
     error.chain().find_map(|cause| {
         if let Some(refused) = cause.downcast_ref::<AccountRefused>() {
             return Some(refused.code);

@@ -778,7 +778,7 @@ pub use types::{
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
-    WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
+    WAITS_FOR_OTHER_UPLOAD, WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
 pub use types::{SERVER_TIME_UNKNOWN, date_is_known};

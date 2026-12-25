@@ -263,6 +263,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
+        "other_upload" => "Another upload of this file isn’t finished yet. Beebeeb tries again by itself.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
         _ => return None,
     })

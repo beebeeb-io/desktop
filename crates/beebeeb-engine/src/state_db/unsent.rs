@@ -193,6 +193,7 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          {held_folder_case}
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
+                         WHEN q.last_error = '{WAITS_FOR_OTHER_UPLOAD}' THEN 'other_upload'
                          ELSE 'waiting' END,
                     q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
                     COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
@@ -283,7 +284,8 @@ impl StateDb {
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                         error_class, claimed, shared
                  FROM unsent
-                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
+                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'other_upload' THEN 3
+                                   WHEN 'waiting_for_folder' THEN 2
                                    WHEN 'paused:waiting_for_folder' THEN 2
                                    WHEN 'quota' THEN 1 WHEN 'account_refused' THEN 1 ELSE 0 END,
                           queued_at, id
@@ -306,7 +308,11 @@ impl StateDb {
                     let claimed: bool = row.get(11)?;
                     // Spec D8: any class is a park, as the reconcile pass reads it; a held row keeps its own action.
                     let parked = !paused && error_class.is_some();
-                    let waits = !paused && matches!(group.as_str(), "waiting" | "waiting_for_key" | "quota" | WAITS_FOR_ACCOUNT);
+                    let waits = !paused
+                        && matches!(
+                            group.as_str(),
+                            "waiting" | "waiting_for_key" | "other_upload" | "quota" | WAITS_FOR_ACCOUNT
+                        );
                     let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
                     let failed = !claimed && (backing_off || refused || (!parked && matches!(group.as_str(), "gave_up" | "renamed_elsewhere")));
