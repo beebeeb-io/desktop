@@ -706,6 +706,20 @@ fn a_file_with_a_name_windows_refuses_moves_without_its_name() {
     let row = bridge.db().get_file(item).unwrap().unwrap();
     assert_eq!(row.parent_id.as_deref(), Some(other));
     assert_eq!(row.path, "other/x: 1.txt");
+
+    // The same from the top level, where the name is the whole path.
+    let top = "40000000-0000-4000-8000-0000000000d4";
+    seed_bridge_row(&bridge, top, "x: 2.txt", None, FileStatus::Local, 0);
+    let outcome = bridge
+        .queue_local_rename(
+            app_rename_target(top, Some(other), "x: 2.txt", FinderWriteItemKind::File),
+            "other/x: 2.txt",
+        )
+        .unwrap();
+    assert!(matches!(outcome, FinderWriteOutcome::Queued { .. }), "{outcome:?}");
+    let ops = bridge.db().list_operations_for_file(top).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["name_changed"], false, "the move sends no name");
 }
 
 /// Review of the Files-window rename: the queued op carries where the item was, as `queue_local_rename` does, so a move

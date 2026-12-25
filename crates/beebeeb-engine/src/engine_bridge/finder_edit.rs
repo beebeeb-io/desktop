@@ -311,7 +311,8 @@ impl EngineBridge {
             return false;
         }
         row.is_some_and(|row| {
-            display_name_for_path(&row.path) == target.filename
+            // Read from the text: on Windows a `Path` takes the start of a name like `x: 1.txt` for a drive.
+            row.path.trim_matches('/').rsplit('/').next() == Some(target.filename.as_str())
                 && matches!(beebeeb_core::item_id::is_foreign_item_id(&row.file_id), Ok(false))
                 && self.shared_folder_root_of(row.parent_id.as_deref()).is_none()
                 && self.shared_folder_root_of(target.parent_id.as_deref()).is_none()
