@@ -1481,7 +1481,10 @@ impl EngineBridge {
         ) {
             return match self.api.get_file(file_id).await {
                 Ok(_) => Ok(true),
-                Err(error) if error_http_status(&error) == Some(404) => Err(upload_v2::item_key_not_here()),
+                // Not there: it was moved out before it was sent, and goes as an own folder.
+                Err(error) if error_http_status(&error) == Some(404) => {
+                    self.new_folder_gets_its_id(op).map(|()| false)
+                }
                 Err(error) => Err(error.into()),
             };
         }

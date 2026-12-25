@@ -2,10 +2,11 @@
 //! with this member's key, and its key is written into the share right before it is complete (a folder: after the folder
 //! exists). What is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item is sent yet (a folder an older version queued under an own-class id is held),
+//! Owns: whether the create of a new item is sent yet, the other id a new folder gets when it was moved in or out,
 //! the member's key write, and whether what replaces a deleted or renamed item does. Must not: decide to retry (the queue
-//! does). Where an item is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests:
-//! `app/viewer_shared_tests.rs`.
+//! does). Where an item is, and what a move of it does to its create: `state_db/new_in_share.rs`; the change of a
+//! folder's id in the local state: `state_db/new_folder_id.rs`. Tests: `app/viewer_shared_tests.rs`,
+//! `engine_bridge/tests/shared_2.rs`.
 
 use super::*;
 use crate::api_client::FolderKeysError;
@@ -256,8 +257,8 @@ impl EngineBridge {
     }
 
     /// Checks the create of a new item before it is sent: follows its row when the row was moved since the create was
-    /// queued (`QueueStateMoved`; the create goes where the row is now), and holds a folder an older version queued in
-    /// somebody else's folder under an own-class id as one whose key is not here. A create queued for a share whose
+    /// queued (`QueueStateMoved`; the create goes where the row is now), and gives a folder in somebody else's folder
+    /// that has an own-class id its id there ([`Self::new_folder_gets_its_id`]). A create queued for a share whose
     /// folders are not here (any more) is not an own item and waits for its item's key as before. Read from the rows here
     /// alone, no request.
     pub(super) fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
@@ -309,9 +310,48 @@ impl EngineBridge {
             && let Some(file_id) = op.file_id.as_deref()
             && !matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
         {
-            return Err(item_key_not_here());
+            return self.new_folder_gets_its_id(op);
         }
         Ok(())
+    }
+
+    /// The new folder of the create `op` was moved into a folder somebody else shared, or out of one, before it was sent:
+    /// it gets the kind of id an item has where its row is now, and its create is due again at once (`QueueStateMoved`).
+    /// What is in it follows: a file gets its own id when it is sent, a folder comes past here at its turn. No request.
+    /// It waits as before when its place is not known here, or when it has the right kind of id already.
+    pub(super) fn new_folder_gets_its_id(&self, op: &PendingOperation) -> Result<(), EngineError> {
+        let old = op.file_id.as_deref().ok_or_else(item_key_not_here)?;
+        let row = self.db.get_file(old)?.ok_or_else(item_key_not_here)?;
+        let into_a_share = match self.db.place_of_new(row.parent_id.as_deref())? {
+            PlaceOfNew::Share(_) => true,
+            PlaceOfNew::OwnDrive => false,
+            PlaceOfNew::Unknown => return Err(item_key_not_here()),
+        };
+        let is_foreign =
+            matches!(beebeeb_core::item_id::item_class(old), Ok(beebeeb_core::item_id::ItemClass::Foreign));
+        if is_foreign == into_a_share {
+            return Err(item_key_not_here());
+        }
+        let name = row
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(item_key_not_here)?;
+        let new = self.new_item_id_in(row.parent_id.as_deref())?;
+        let sealed = self.new_item_init_name(&new, name, None)?;
+        if !self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, now_secs())? {
+            return Err(item_key_not_here());
+        }
+        // The folder on disk is this item from now on, also when it is renamed before it is sent.
+        #[cfg(target_os = "windows")]
+        if let Some(path) =
+            crate::windows_cf::sync_root().and_then(|root| Self::placeholder_path_under(&root, &row.path))
+        {
+            crate::watcher::folder_made_here(self, &path, &new);
+        }
+        tracing::info!("a new folder that was moved is sent under another id");
+        Err(anyhow::Error::new(QueueStateMoved).into())
     }
 
     /// Writes the key of a new item `item_id` (1 file, 2 folder) into the share `share_id`, wrapped under the shared
