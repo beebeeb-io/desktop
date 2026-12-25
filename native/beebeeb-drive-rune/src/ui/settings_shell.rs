@@ -504,27 +504,30 @@ fn holds(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Account => {
             "name|sign-in email|plan|subscription|export my data|privacy|sign out of drive|log out|delete your beebeeb \
-             account"
+             account|email|sign out|delete account|remove account"
         }
         SettingsPage::Security => {
             "password|two-factor authentication|2fa|authenticator|backup codes|passkeys|windows hello|touch id|sign-in \
              activity|devices and sessions|approve a sign-in|sign in a new device|lock beebeeb|app lock|screen \
-             capture"
+             capture|master key|recovery phrase|recovery|12 words|twelve words|sessions|signed-in devices"
         }
         SettingsPage::General => {
             "theme|appearance|dark|light|open beebeeb when you log in|startup|check for updates|version|release \
              channel|beta|release notes|about beebeeb|licences|source code|terms and privacy policy|help and report a \
-             problem|guide|diagnostics|support bundle|log file"
+             problem|guide|diagnostics|support bundle|log file|update"
         }
         SettingsPage::Notifications => "allow notifications|recent notifications|alerts|sync finished",
         SettingsPage::Sync => {
             "available offline|downloaded files|free up space|bandwidth|upload limit|download limit|speed|metered \
-             connections|pause|resume|restart syncing|repair|file explorer|finder|turn off"
+             connections|pause|resume|restart syncing|repair|file explorer|finder|turn off|offline|onedrive|disk \
+             space"
         }
         SettingsPage::Storage => {
             "what uses your space|storage insights|largest files|storage location|trash|thumbnails|photo previews|plan"
         }
-        SettingsPage::Backups => "desktop|documents|pictures|folders|other devices|skipped folders",
+        SettingsPage::Backups => {
+            "desktop|documents|pictures|folders|other devices|skipped folders|backup|onedrive|moved folder"
+        }
     }
 }
 

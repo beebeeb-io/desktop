@@ -174,3 +174,23 @@ fn the_settings_search_finds_both_ways_to_name_approving_a_sign_in() {
         );
     }
 }
+
+/// The settings search finds a page by the everyday words for its rows: the master key by each of its names, an
+/// update, and a folder that moved.
+#[test]
+fn the_settings_search_finds_the_master_key() {
+    use crate::shell::app::SettingsPage;
+    for (word, page) in [
+        ("master key", SettingsPage::Security),
+        ("recovery", SettingsPage::Security),
+        ("12 words", SettingsPage::Security),
+        ("update", SettingsPage::General),
+        ("moved folder", SettingsPage::Backups),
+    ] {
+        assert!(
+            crate::ui::settings_shell::SearchResults::of(word).contains(&page),
+            "{word} finds {}",
+            page.label()
+        );
+    }
+}
