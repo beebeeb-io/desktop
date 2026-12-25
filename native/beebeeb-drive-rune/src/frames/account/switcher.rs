@@ -52,6 +52,8 @@ pub trait Switcher: Send + Sync {
     fn keeps_unsaved(&self, _id: &str) -> bool {
         false
     }
+    /// A request ended: the window draws the list as it is now (its words, its buttons).
+    fn wake_window(&self) {}
 }
 
 static SWITCHER: OnceLock<Arc<dyn Switcher>> = OnceLock::new();
@@ -184,6 +186,9 @@ impl Menu {
             }
             let accounts = switcher.accounts();
             *menu.listed.lock().unwrap_or_else(PoisonError::into_inner) = accounts;
+            // Over before the window looks: its rows take a press again.
+            drop(acting);
+            switcher.wake_window();
         });
         if started.is_err() {
             self.acting.store(false, Ordering::SeqCst);
@@ -200,12 +205,13 @@ impl Menu {
     }
 
     /// Sign out of an account that is not the current one. While this PC keeps unsaved changes of it, the first press
-    /// says so in the list ([`KEPT_GO`]) and the second one on the same account goes on.
+    /// says so in the list ([`KEPT_GO`]) and the second one on the same account goes on, while those words stand there.
     fn sign_out(self: &Arc<Self>, switcher: Arc<dyn Switcher>, id: String) {
         let menu = self.clone();
         self.act("account-sign-out-other", switcher, move |switcher| {
             let asked = menu.take_asked();
-            if asked.as_deref() != Some(id.as_str()) && switcher.keeps_unsaved(&id) {
+            let told = asked.as_deref() == Some(id.as_str()) && menu.said().as_deref() == Some(KEPT_GO);
+            if !told && switcher.keeps_unsaved(&id) {
                 *menu.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
                 return Err(KEPT_GO.to_string());
             }
@@ -554,6 +560,7 @@ mod tests {
     #[derive(Default)]
     struct KeptStore {
         signed_out: Mutex<Vec<String>>,
+        woken: AtomicBool,
     }
 
     impl Switcher for KeptStore {
@@ -573,6 +580,9 @@ mod tests {
         fn keeps_unsaved(&self, _: &str) -> bool {
             true
         }
+        fn wake_window(&self) {
+            self.woken.store(true, Ordering::SeqCst);
+        }
     }
 
     /// One press on Sign out of `id`, to its end.
@@ -589,6 +599,13 @@ mod tests {
         assert!(store.signed_out.lock().unwrap().is_empty(), "the first press deletes nothing");
         assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
         assert!(menu.is_open(), "where the person reads it");
+        assert!(until(|| store.woken.load(Ordering::SeqCst)), "the window draws the words");
+
+        // Other words took their place: they are said again before anything goes.
+        menu.say(Some(STILL_WORKING.to_string()));
+        press_sign_out(&menu, &store, "a");
+        assert!(store.signed_out.lock().unwrap().is_empty());
+        assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
 
         // Another account's Sign out is a first press of its own.
         press_sign_out(&menu, &store, "b");

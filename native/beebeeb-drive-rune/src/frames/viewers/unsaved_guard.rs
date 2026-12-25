@@ -390,7 +390,9 @@ pub(crate) fn words(name: &str, saving: bool) -> String {
 /// An end of the editor was asked for. `true`: there are unsaved changes, so the question is up over the window and
 /// the caller stops; `false`: nothing is unsaved, the caller goes on.
 pub(crate) fn ask(s: &mut State, then: Then) -> bool {
-    if !holds(s) && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
+    // The updater counts the document of an editor that stopped, so its Update asks about that one too.
+    let update_over_stopped = then == Then::Update && !holds(s) && stopped(s);
+    if !holds(s) && !update_over_stopped && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
         return false;
     }
     if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
@@ -423,6 +425,9 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             stopped: None,
             landing: None,
         });
+    }
+    if update_over_stopped {
+        say_stopped(s);
     }
     // An open dialog would be drawn over the question.
     if s.shell.app.dialog().is_some() {

@@ -819,6 +819,10 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
     fn keeps_unsaved(&self, id: &str) -> bool {
         self.engine.keeps_unsaved_aside(id)
     }
+
+    fn wake_window(&self) {
+        self.engine.wake_host();
+    }
 }
 
 impl<C: CredentialStores + 'static> LiveEngine<C> {
