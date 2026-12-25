@@ -147,18 +147,23 @@ impl EngineBridge {
         Ok(false)
     }
 
-    /// Whether a folder above `id` has custody: its record covers what is in it. A way up longer than
-    /// [`MOST_FOLDERS_UP`] counts as one that has.
+    /// Whether a folder above `id` has custody: its record covers what is in it. A way up that is not here as a whole,
+    /// or longer than [`MOST_FOLDERS_UP`], counts as one that has.
     fn is_under_a_custody_folder(&self, id: &str) -> anyhow::Result<bool> {
         let mut above = self.db().get_file(id)?.and_then(|row| row.parent_id);
         for _ in 0..MOST_FOLDERS_UP {
-            let Some(folder) = above else { break };
+            let Some(folder) = above.filter(|folder| !folder.is_empty()) else {
+                return Ok(false);
+            };
             if self.db().has_seen_folder_custody(&folder)? {
                 return Ok(true);
             }
-            above = self.db().get_file(&folder)?.and_then(|row| row.parent_id);
+            let Some(row) = self.db().get_file(&folder)? else {
+                return Ok(true);
+            };
+            above = row.parent_id;
         }
-        Ok(above.is_some())
+        Ok(above.is_some_and(|folder| !folder.is_empty()))
     }
 
     /// Reads the record back, and remembers it only when it opens.
