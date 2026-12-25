@@ -70,15 +70,21 @@ fn inside(folder: &OnlyYoursItem, item: &OnlyYoursItem) -> bool {
     folder.is_folder && item.rel_path.starts_with(&format!("{}/", folder.rel_path))
 }
 
+/// Whether all of `items` that can be shared were moved in, whether all were in the folder already, and whether only
+/// some were.
+fn how_they_came(items: &[OnlyYoursItem]) -> (bool, bool, bool) {
+    let able: Vec<&OnlyYoursItem> = items.iter().filter(|i| i.can_share.is_ok()).collect();
+    let moved = !able.is_empty() && able.iter().all(|i| i.moved);
+    let found = !able.is_empty() && able.iter().all(|i| i.found);
+    (moved, found, !found && able.iter().any(|i| i.found))
+}
+
 impl Ask {
     /// The question about every shareable item ticked, in path order.
     pub fn all_ticked(mut shown: OnlyYours) -> Self {
         shown.items.sort_by(|a, b| a.rel_path.split('/').cmp(b.rel_path.split('/')));
-        let able: Vec<&OnlyYoursItem> = shown.items.iter().filter(|i| i.can_share.is_ok()).collect();
-        let moved = !able.is_empty() && able.iter().all(|i| i.moved);
-        let found = !able.is_empty() && able.iter().all(|i| i.found);
-        let mixed = !found && able.iter().any(|i| i.found);
-        let chosen = able.iter().map(|i| i.id.clone()).collect();
+        let (moved, found, mixed) = how_they_came(&shown.items);
+        let chosen = shown.items.iter().filter(|i| i.can_share.is_ok()).map(|i| i.id.clone()).collect();
         Ask {
             shown,
             chosen,
@@ -313,6 +319,7 @@ impl Held {
             .filter(|i| i.can_share.is_ok() && chosen.contains(&i.id))
             .map(|i| i.id.clone())
             .collect();
+        (old.moved, old.found, old.mixed) = how_they_came(&fresh.items);
         old.shown = fresh;
     }
 }
@@ -1077,6 +1084,21 @@ mod tests {
                 "Share this file?".into(),
                 "It is in Lisbon trip, a folder you share. The others can't open it yet.".into()
             )
+        );
+    }
+
+    #[test]
+    fn a_list_read_again_says_how_its_items_came() {
+        let mut found = held(five_files(), &["f1", "f2", "f3", "f4", "f5"]);
+        let mut fresh = found.asks[0].shown.clone();
+        fresh.items.push(item("f6", "New.pdf", "New.pdf", false, true));
+        found.take_fresh(fresh);
+        let ask = &found.asks[0];
+        assert!(ask.mixed && !ask.found);
+        assert!(!ask.chosen.contains("f6"), "nothing new is ticked");
+        assert_eq!(
+            says(&found).1,
+            "These are in Lisbon trip, a folder you share. The others can't open them yet."
         );
     }
 

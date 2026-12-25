@@ -391,13 +391,14 @@ impl SharedUi {
                 .chosen_ids()
                 .into_iter()
                 .partition(|id| folder.items.iter().any(|item| &item.id == id));
-            // The engine did not get to write down what was left out, since it did not know the answer.
+            // The engine did not get to write down what was left out, since it did not know the answer. What could not
+            // be shared was no choice.
             let chosen = ask.chosen_ids();
             let left_out: Vec<String> = ask
                 .shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !chosen.contains(&item.id))
+                .filter(|item| item.can_share.is_ok() && !chosen.contains(&item.id))
                 .map(|item| item.id.clone())
                 .collect();
             held.screen = Screen::Ask;
@@ -476,7 +477,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         return s.frames.shared.open_only_yours() | changed;
     }
     let ui = &mut s.frames.shared;
-    let untold: Vec<(String, i64)> = ui
+    let untold: Vec<(String, Option<i64>)> = ui
         .source
         .only_yours()
         .iter()
@@ -485,7 +486,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 .items
                 .iter()
                 .filter(|item| askable(item))
-                .map(|item| (told_key(&folder.root_id, item), item.added_at.unwrap_or(0)))
+                .map(|item| (told_key(&folder.root_id, item), item.added_at))
         })
         .filter(|(key, _)| !ui.waiting.told.contains(key))
         .collect();
@@ -495,7 +496,8 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-    let added: Vec<i64> = untold.iter().map(|(_, at)| *at).collect();
+    // What was in the folder already has no time to wait for: what is still coming in sets it.
+    let added: Vec<i64> = untold.iter().filter_map(|(_, at)| *at).collect();
     if let Some(secs) = batch_waits(&added, now) {
         tx.wake_after(std::time::Duration::from_secs(secs.unsigned_abs()));
         return changed;
@@ -520,5 +522,6 @@ mod tests {
         assert_eq!(batch_waits(&[100, 699], 700), None);
         assert_eq!(batch_waits(&[0], 700), None);
         assert_eq!(batch_waits(&[900], 700), None);
+        assert_eq!(batch_waits(&[], 700), None);
     }
 }
