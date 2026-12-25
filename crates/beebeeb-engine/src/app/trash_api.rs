@@ -1,8 +1,8 @@
 //! The account's Trash, for a host without a UI toolkit (the native Trash window): every item in it, with its name
 //! decrypted here, in the engine, with the session's vault key, from the server, bound to the session that asked. Only
 //! the place an item was in comes from this computer, and only when its data is this account's. Moved from
-//! the Tauri shell's `desktop_trash_list` (`src-tauri/src/account_commands.rs`) so the native app needs no shell code for it; the Tauri command went with
-//! that shell.
+//! the Tauri shell's `desktop_trash_list` (`src-tauri/src/account_commands.rs`) so the native app needs
+//! no shell code for it; the Tauri command went with that shell.
 //!
 //! [`Engine::restore_items_for`] puts items back and [`Engine::trash_items_for`] moves items to Trash, each bound to
 //! the session of the press (nothing is sent under another). There is no unbound form of either.
@@ -118,7 +118,8 @@ impl<C: CredentialStores> Engine<C> {
     /// Every item in the account's Trash (`GET /api/v1/files?trashed=true`, every page), from the server, for the
     /// session in memory, each name decrypted with that session's vault key. Only the place of an item (its folder,
     /// and that folder's name) comes from this computer, and only when its data is this account's. A name
-    /// that cannot be decrypted is never guessed from a server field: it reads "Encrypted item <id>…" (a shared item's: `blocked_name`).
+    /// that cannot be decrypted is never guessed from a server field: it reads "Encrypted item <id>…" (a shared
+    /// item's: `blocked_name`).
     ///
     /// No session in memory (signed out, or locked): [`AccountCallError::NotSignedIn`], and nothing is asked. A
     /// session that changed while the call ran (a lock, a sign-out, another sign-in): `NotSignedIn` too, and the
