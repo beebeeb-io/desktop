@@ -889,6 +889,17 @@ fn ten_small_changes_are_one_push() {
     assert_eq!(passes.len(), 1, "{passes:?}");
     let sent = store.requests().len();
 
+    // A name that changes and changes back owes nothing, and an hour later it takes nothing from the wait.
+    let before = names[0].1.clone();
+    for name in [files[0].2.clone(), before] {
+        names[0].1 = name;
+        apply(&mut index, &db, records(&names));
+        let passes = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(10));
+        assert!(passes.is_empty(), "{passes:?}");
+    }
+    let passes = device.run(&rt, &db, &index, &store, 60, Duration::from_secs(60));
+    assert!(passes.is_empty(), "{passes:?}");
+
     for (i, (_, _, after)) in files.iter().enumerate() {
         names[i].1 = after.clone();
         apply(&mut index, &db, records(&names));

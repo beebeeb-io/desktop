@@ -1077,6 +1077,9 @@ impl SearchSyncState {
             .fresh_at
             .is_none_or(|at| now.saturating_duration_since(at) >= FRESHNESS_EVERY);
         if to_write == 0 && !fresh_due {
+            // A name changed and changed back: nothing is owed, and the next change counts its wait from itself.
+            self.last_change_at = None;
+            self.first_change_at = None;
             return None;
         }
         // Emptied, or being made again: what is in it is not the library.
