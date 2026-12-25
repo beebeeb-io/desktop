@@ -161,6 +161,7 @@ mod put_back;
 mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
+pub(crate) use trash_hold::HELD_SECS as TRASH_HELD_SECS;
 #[cfg(target_os = "windows")]
 pub(crate) use trash_hold::{HELD_BY_A_PRESS_SECS, QUIET as TRASH_WAITS};
 

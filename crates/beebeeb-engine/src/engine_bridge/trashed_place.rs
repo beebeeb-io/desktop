@@ -386,6 +386,62 @@ impl EngineBridge {
         })
     }
 
+    /// The files of `rows` whose bytes are wholly on this PC, at their own place. Read once per undo: they are looked at
+    /// for edits again.
+    fn wholly_here_of(&self, sync_root: &Path, rows: &[crate::state_db::PrunedRow]) -> HashSet<String> {
+        rows.iter()
+            .filter(|row| {
+                !row.is_dir
+                    && EngineBridge::placeholder_path_under(sync_root, row.entry_path())
+                        .is_some_and(|place| wholly_here(&place) && is_items_own(&self.db, &place, &row.file_id))
+            })
+            .map(|row| row.file_id.clone())
+            .collect()
+    }
+
+    /// 0.9.6: the folder at `path` is the live item `item`, and it came back as an ordinary folder: it was deleted and put
+    /// back before its own delete was handled. The deletes of what is in it that still wait are taken back. Removes no file,
+    /// row or entry.
+    pub(crate) fn folder_is_back(&self, sync_root: &Path, path: &Path, item: &str) {
+        let taken_back = (|| -> Result<usize, EngineError> {
+            let id = item_id_of(&self.db, item)?;
+            let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
+                return Ok(0);
+            };
+            if !row.is_dir()
+                || row.status == FileStatus::Trashing
+                || !same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
+            {
+                return Ok(0);
+            }
+            // The look at a large folder takes longer than the trashes wait.
+            self.trash_hold.delete_arrived();
+            let _landing = trash_landing();
+            let longest = crate::watcher::TRASH_HELD_SECS;
+            let rows = self.db.rows_of_held_trashes_inside(&id, now_secs(), longest)?;
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            let here = self.wholly_here_of(sync_root, &rows);
+            Ok(self.db.take_back_held_trashes_inside(&id, now_secs(), longest, &here)?)
+        })();
+        match taken_back {
+            Ok(0) => {}
+            Ok(count) => {
+                // What did not come back with it is made again.
+                crate::state_db::note_places_freed();
+                tracing::info!(
+                    files = count,
+                    "sync folder: a deleted folder was put back; the deletes in it are not sent"
+                );
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "sync folder: the deletes in a folder that was put back could not be taken back"
+            ),
+        }
+    }
+
     /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here,
     /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a
     /// folder's with what went with it. `true`: it is.
@@ -416,21 +472,10 @@ impl EngineBridge {
             {
                 return Ok(false);
             }
-            // Read once per undo: what is wholly on this PC is looked at for edits again.
-            let here_of = |rows: &[crate::state_db::PrunedRow]| -> HashSet<String> {
-                rows.iter()
-                    .filter(|row| {
-                        !row.is_dir
-                            && EngineBridge::placeholder_path_under(sync_root, row.entry_path())
-                                .is_some_and(|place| wholly_here(&place) && is_items_own(&self.db, &place, &row.file_id))
-                    })
-                    .map(|row| row.file_id.clone())
-                    .collect()
-            };
             if let Some(rows) = self.db.rows_of_unsent_trash(&id)? {
                 // The look at a large folder takes longer than the trash waits.
                 self.trash_hold.delete_arrived();
-                let here = here_of(&rows);
+                let here = self.wholly_here_of(sync_root, &rows);
                 return Ok(self.db.undo_unsent_trash(&id, &here)?);
             }
             // 0.9.5: a folder deleted here, whose delete reached the account less than a day ago, is put back with what
@@ -445,7 +490,7 @@ impl EngineBridge {
                 return Ok(false);
             };
             self.trash_hold.delete_arrived();
-            let here = here_of(&rows);
+            let here = self.wholly_here_of(sync_root, &rows);
             let restore = self.finder_operation(
                 OperationKind::RestoreFile,
                 Some(id.clone()),

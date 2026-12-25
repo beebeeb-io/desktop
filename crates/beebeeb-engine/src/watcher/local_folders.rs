@@ -158,8 +158,11 @@ pub(crate) struct PlainFolders(Mutex<PlainIds>);
 struct PlainIds {
     item_of: HashMap<u64, String>,
     folder_of: HashMap<String, u64>,
-    /// The ones that were deleted in this run: put back, such a folder has its file id again.
+    /// The folders that were deleted in this run, placeholders too: put back, such a folder is a plain one with its file
+    /// id again. One folder for each item, the last ([`Self::note_deleted`]).
     deleted: HashMap<u64, String>,
+    /// `deleted` by item.
+    deleted_folder_of: HashMap<String, u64>,
     /// Deletes Windows reported that the scan has to judge first ([`withhold`]): where the folder was, and its item.
     withheld: Vec<(PathBuf, String)>,
     /// The folder each item's placeholder was last seen as: a rename keeps the id, so a plain folder with another one at
@@ -175,6 +178,25 @@ impl PlainIds {
             && self.folder_of.get(&item) == Some(&folder)
         {
             self.folder_of.remove(&item);
+        }
+    }
+
+    /// The folder `folder` was deleted while it was `item`; an older number of that item no longer counts. Windows only, as
+    /// all file ids here.
+    fn note_deleted(&mut self, folder: u64, item: &str) {
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        self.forget_deleted(folder);
+        if let Some(before) = self.deleted_folder_of.insert(item.to_string(), folder) {
+            self.deleted.remove(&before);
+        }
+        self.deleted.insert(folder, item.to_string());
+    }
+
+    fn forget_deleted(&mut self, folder: u64) {
+        if let Some(item) = self.deleted.remove(&folder) {
+            self.deleted_folder_of.remove(&item);
         }
     }
 }
@@ -208,7 +230,7 @@ impl PlainFolders {
         }
         let mut ids = self.ids();
         ids.forget(folder);
-        ids.deleted.remove(&folder);
+        ids.forget_deleted(folder);
         ids.item_of.insert(folder, item.to_string());
         ids.folder_of.insert(item.to_string(), folder);
     }
@@ -268,16 +290,32 @@ pub(crate) fn folder_made_here(bridge: &EngineBridge, path: &Path, item: &str) {
     }
 }
 
-/// The item the plain folder at `path` was when it was deleted in this run, and its file id: it was put back.
+/// The item the plain folder at `path` was when it was deleted, in this run or less than a day ago in an earlier one, and
+/// its file id: it was put back.
 pub(crate) fn deleted_plain_folder(bridge: &EngineBridge, path: &Path) -> Option<(u64, String)> {
-    if bridge.plain_folders.ids().deleted.is_empty() {
-        return None;
-    }
     let (folder, EntryIdentity::NotPlaceholder) = folder_at(path)? else {
         return None;
     };
-    let item = bridge.plain_folders.ids().deleted.get(&folder).cloned()?;
+    let in_this_run = bridge.plain_folders.ids().deleted.get(&folder).cloned();
+    let item = in_this_run.or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+        bridge.db().folder_of_trash_disk_id(folder, now).ok().flatten()
+    })?;
     Some((folder, item))
+}
+
+/// The deleted folder of `item` leaves [`Folders::judge_gone`]: when the item is in the Trash, its number is kept with the
+/// delete, so that the folder is known when it is put back after a restart.
+fn keep_number(bridge: &EngineBridge, item: &str) {
+    if !is_trashed(bridge, item) {
+        return;
+    }
+    let number = bridge.plain_folders.ids().deleted_folder_of.get(item).copied();
+    let Some(number) = number else { return };
+    let db = bridge.db();
+    if let Err(e) = item_id_of(db, item).and_then(|id| db.note_trash_folder_disk_id(&id, number)) {
+        tracing::debug!(error = %e, "sync folder: the number of a deleted folder could not be kept");
+    }
 }
 
 /// [`deleted_plain_folder`]'s delete was taken back: it is that item again.
@@ -651,6 +689,14 @@ impl Folders {
         }
         let now = Instant::now();
         let paths: HashSet<&Path> = withheld.iter().map(|(path, _)| path.as_path()).collect();
+        {
+            let mut ids = bridge.plain_folders.ids();
+            for (folder, known) in self.known.iter().filter(|(_, known)| paths.contains(known.path.as_path())) {
+                if let Some(item) = &known.item {
+                    ids.note_deleted(*folder, item);
+                }
+            }
+        }
         self.known.retain(|_, known| !paths.contains(known.path.as_path()));
         let named: HashSet<String> = self.gone.values().map(|gone| gone.folder.item.clone()).collect();
         // No folder has such a file id.
@@ -681,8 +727,8 @@ impl Folders {
             let mut plain = bridge.plain_folders.ids();
             for (id, _) in folders.changes.iter().filter(|(_, change)| *change == FolderChange::Gone) {
                 if let Some(item) = plain.item_of.get(id).cloned() {
-                    plain_gone.insert(*id, item.clone());
-                    plain.deleted.insert(*id, item);
+                    plain.note_deleted(*id, &item);
+                    plain_gone.insert(*id, item);
                 }
                 plain.forget(*id);
             }
@@ -713,6 +759,9 @@ impl Folders {
                 }
                 FolderChange::Gone if in_moved => {}
                 FolderChange::Gone => {
+                    if let Some(item) = &known.item {
+                        bridge.plain_folders.ids().note_deleted(id, item);
+                    }
                     if let (Some(item), Some(root_id)) = (known.item, self.root_id) {
                         self.last_gone = Some(now);
                         self.gone.insert(
@@ -808,6 +857,8 @@ impl Folders {
     }
 
     fn ask_some(&mut self, bridge: &EngineBridge, sync_root: &Path) {
+        // The folders that had a placeholder and are plain ones now, the same folders: deleted and put back.
+        let mut back: Vec<(PathBuf, String)> = Vec::new();
         for _ in 0..ASKS_PER_TICK {
             if bridge.is_stopping() {
                 break;
@@ -833,6 +884,11 @@ impl Folders {
                     let row = self.row_of_plain(bridge, sync_root, &path, id);
                     if let Some(row) = &row {
                         bridge.plain_folders.remember(id, &row.file_id);
+                        let mut ids = bridge.plain_folders.ids();
+                        if ids.placeholder_of.get(&row.file_id) == Some(&id) {
+                            ids.placeholder_of.remove(&row.file_id);
+                            back.push((path.clone(), row.file_id.clone()));
+                        }
                     }
                     self.plain.insert(path.clone(), due_now(id));
                     (row.map(|row| row.file_id), true)
@@ -844,6 +900,9 @@ impl Folders {
             };
             let walk = self.walk;
             self.known.insert(id, Known { path, item, plain, walk });
+        }
+        for (path, item) in back {
+            bridge.folder_is_back(sync_root, &path, &item);
         }
     }
 
@@ -965,6 +1024,9 @@ impl Folders {
             .map(|folder| folder.path.clone())
             .collect();
         if !over.is_empty() {
+            for gone in self.gone.values().filter(|gone| over.contains(&gone.folder.path)) {
+                keep_number(bridge, &gone.folder.item);
+            }
             self.gone.retain(|_, gone| {
                 let path = &gone.folder.path;
                 !(over.contains(path)
@@ -1021,6 +1083,7 @@ impl Folders {
             gone.looked = Some(now);
             match look {
                 Look::No => {
+                    keep_number(bridge, &gone.folder.item);
                     self.gone.remove(&id);
                 }
                 Look::Later => {}
@@ -1095,7 +1158,14 @@ fn create_landed(bridge: &EngineBridge, row: &FileEntry) -> bool {
 fn folder_at(path: &Path) -> Option<(u64, EntryIdentity)> {
     #[cfg(target_os = "windows")]
     {
-        crate::windows_cf::placeholders::folder_at(path)
+        let (folder, identity) = crate::windows_cf::placeholders::folder_at(path)?;
+        // A test's folder is in no sync folder, and Windows does not say what it is: what the test says of it counts.
+        #[cfg(test)]
+        let identity = match identity {
+            EntryIdentity::Unreadable => crate::unknown_check::entry_identity_at(path),
+            read => read,
+        };
+        Some((folder, identity))
     }
     #[cfg(unix)]
     {
