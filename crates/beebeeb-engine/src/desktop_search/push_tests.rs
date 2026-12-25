@@ -15,6 +15,7 @@ use beebeeb_core::encrypt::decrypt_chunk_raw;
 use beebeeb_core::kdf::{MasterKey, derive_search_index_key};
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex};
 
+use super::push::BULK_DIRTY_BUCKETS;
 use super::*;
 use crate::api_client::{DesktopApiError, SearchShardRef};
 use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};

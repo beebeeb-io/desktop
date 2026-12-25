@@ -63,7 +63,7 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 const FRESHNESS_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// A push with this many buckets to write (a first sync, an import: the new names fall in every bucket) waits until the
 /// local index has been still for [`QUIET_BEFORE_A_BULK_PUSH`], so it is not made again for every tick of the change.
-const BULK_DIRTY_BUCKETS: usize = 16;
+pub(super) const BULK_DIRTY_BUCKETS: usize = 16;
 const QUIET_BEFORE_A_BULK_PUSH: Duration = Duration::from_secs(20);
 /// A rename or a new file dirties a handful of buckets, and it waits too: a push reads all the names of the library, so
 /// ten saves one after the other are one read. The search on this computer reads its own list and does not wait.
