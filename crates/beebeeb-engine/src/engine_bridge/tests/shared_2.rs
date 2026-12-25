@@ -339,6 +339,33 @@ async fn a_new_folder_moved_into_a_share_is_sent() {
     assert!(bridge.db.get_file(own).unwrap().is_none());
 }
 
+/// The folder was made in an own folder, and its answer was lost, before it was moved into the share: no second folder is
+/// made, and the create ends.
+#[tokio::test]
+async fn a_new_folder_that_is_online_already_is_not_made_again() {
+    let (_dir, sync_root, _server, bridge) = rule3_setup([63u8; 32]);
+    let shared = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    let own = "7abab15f-3dc4-52fd-a52f-57e1ca48b22d";
+    seed_bridge_entry(&bridge, shared, "/Shared with me/Team", None, FileStatus::Local, true, 100);
+    let mut contract = bridge.db.get_file_contract_state(shared).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    contract.shared_root_id = Some(shared.into());
+    contract.share_id = Some("invite-1".into());
+    contract.permission_bits = PERMISSION_READ | PERMISSION_WRITE;
+    bridge.db.set_file_contract_state(&contract).unwrap();
+    // The account's list named it, at the top level.
+    seed_bridge_entry(&bridge, own, "/Plans", None, FileStatus::Local, true, 100);
+    queue_new_folder(&bridge, "make", own, Some(shared));
+
+    for _ in 0..2 {
+        bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    }
+
+    assert!(bridge.db.get_operation("make").unwrap().is_none(), "the create is over");
+    let contract = bridge.db.get_file_contract_state(own).unwrap().unwrap();
+    assert_eq!(contract.namespace, Namespace::MyFiles);
+}
+
 #[tokio::test]
 async fn a_new_folder_moved_out_is_sent_as_an_own_one() {
     let master_key = [62u8; 32];

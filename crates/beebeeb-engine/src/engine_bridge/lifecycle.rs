@@ -1470,7 +1470,8 @@ impl EngineBridge {
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);
         };
-        if self.db.get_file(file_id)?.is_some_and(|row| row.remote_updated_at > 0) {
+        if let Some(row) = self.db.get_file(file_id)?.filter(|row| row.remote_updated_at > 0) {
+            self.own_folder_landed(op, row.parent_id.as_deref())?;
             return Ok(true);
         }
         // A new item in somebody else's folder that has to wait is not sent.

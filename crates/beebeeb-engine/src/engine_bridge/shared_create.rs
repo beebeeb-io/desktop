@@ -318,8 +318,8 @@ impl EngineBridge {
     /// The new folder of the create `op` was moved into a folder somebody else shared, or out of one, before it was sent:
     /// it gets the kind of id an item has where its row is now, and its create is due again at once (`QueueStateMoved`).
     /// What is in it follows: a file gets its own id when it is sent, a folder comes past here at its turn.
-    /// It waits as before when its place is not known here, when it has the right kind of id already, or when the
-    /// service has it under the id it has.
+    /// It waits as before when its place is not known here, or when it has the right kind of id already. One the service
+    /// has under the id it has keeps it ([`Self::own_folder_landed`]).
     pub(super) async fn new_folder_gets_its_id(&self, op: &PendingOperation) -> Result<(), EngineError> {
         let old = op.file_id.as_deref().ok_or_else(item_key_not_here)?;
         let is_foreign =
@@ -328,7 +328,10 @@ impl EngineBridge {
         // (The caller asked for one with a foreign-class id.) Before the row is read, so nothing changes in between.
         if !is_foreign && is_canonical_item_id(old) {
             match self.api.get_file(old).await {
-                Ok(_) => return Err(item_key_not_here()),
+                Ok(served) => {
+                    self.own_folder_landed(op, served["parent_id"].as_str())?;
+                    return Err(item_key_not_here());
+                }
                 Err(error) if error_http_status(&error) == Some(404) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -361,6 +364,24 @@ impl EngineBridge {
             crate::watcher::folder_made_here(self, &path, &new);
         }
         tracing::info!("a new folder that was moved is sent under another id");
+        Err(anyhow::Error::new(QueueStateMoved).into())
+    }
+
+    /// The service has the folder of the create `op`, in `parent_id`. When that is an own folder and the create names a
+    /// share by now, the create was sent before the folder was moved here: it ends where the folder is
+    /// (`QueueStateMoved`, due again at once), and the folder is shown there with the next list. Else nothing is written.
+    pub(super) fn own_folder_landed(&self, op: &PendingOperation, parent_id: Option<&str>) -> Result<(), EngineError> {
+        let is_foreign = op.file_id.as_deref().is_some_and(|id| {
+            matches!(beebeeb_core::item_id::item_class(id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
+        });
+        if is_foreign
+            || !matches!(self.db.place_of_new(op.parent_id.as_deref())?, PlaceOfNew::Share(_))
+            || self.db.place_of_new(parent_id)? != PlaceOfNew::OwnDrive
+        {
+            return Ok(());
+        }
+        self.db.new_folder_landed_in(&op.op_id, parent_id, now_secs())?;
+        tracing::info!("a new folder that was moved is online already; it stays where it is there");
         Err(anyhow::Error::new(QueueStateMoved).into())
     }
 

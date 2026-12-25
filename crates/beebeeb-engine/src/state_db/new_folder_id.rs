@@ -81,6 +81,23 @@ impl StateDb {
         tx.commit()?;
         Ok(true)
     }
+
+    /// The service has the new folder of the create `op_id` already, in the own folder `parent_id`: the create names that
+    /// folder, counts as tried and is due at `now`, so the next attempt finds the folder there and ends. The row follows
+    /// with the account's own list.
+    pub fn new_folder_landed_in(&self, op_id: &str, parent_id: Option<&str>, now: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // Without its claim, as above. Tried: a create that was tried does not go to another folder with its row.
+        conn.execute(
+            "UPDATE operation_queue
+                SET parent_id = NULLIF(?2, ''), attempts = MAX(attempts, 1), next_retry_at = ?3, last_error = NULL,
+                    metadata_json = json_remove(metadata_json, '$.shared_root_id', '$.share_id', '$.permission_bits'),
+                    last_error_class = NULL, claim_id = NULL, claimed_at = NULL, updated_at = ?3
+              WHERE op_id = ?1 AND kind = 'create_folder'",
+            params![op_id, parent_id, now],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
