@@ -17,9 +17,9 @@ use super::*;
 pub(super) const SMALL_LANES: usize = 4;
 /// How many of the [`SMALL_LANES`] the backup may hold, so a change always finds one.
 pub(super) const SMALL_BACKUP_LANES: usize = SMALL_LANES - 1;
-/// The largest file that goes up beside others: one chunk. A larger one has a lane to itself (and sends up to four
-/// chunks at once in it), so the bytes held for uploads stay bounded: [`SMALL_LANES`] chunks, and four for each of
-/// the three large lanes (a change, a backup, a save).
+/// The largest file that goes up beside others: two chunks. A larger one has a lane to itself (and sends up to four
+/// chunks at once in it), so the bytes held for uploads stay bounded: two chunks for each of the [`SMALL_LANES`], and
+/// four for each of the three large lanes (a change, a backup, a save).
 pub(super) const SMALL_FILE_MAX: u64 = 8 * 1024 * 1024;
 
 /// The lane a change is sent in.
@@ -207,18 +207,19 @@ pub(super) struct SendQueue {
     backups: VecDeque<Entry>,
     in_flight: Vec<(Entry, Lane)>,
     chains: HashMap<String, Arc<Chain>>,
-    /// A bandwidth limit is paced per upload, so with one set a single upload runs at a time (and a save beside it).
-    one_at_a_time: bool,
+    /// An upload limit is set. It is one count for every upload together, so few share it: one small upload, one large
+    /// one and one save at a time.
+    limited: bool,
 }
 
 impl SendQueue {
-    pub(super) fn new(one_at_a_time: bool) -> Self {
+    pub(super) fn new(limited: bool) -> Self {
         Self {
             changes: VecDeque::new(),
             backups: VecDeque::new(),
             in_flight: Vec::new(),
             chains: HashMap::new(),
-            one_at_a_time,
+            limited,
         }
     }
 
@@ -334,11 +335,13 @@ impl SendQueue {
         let large_lane = if backups { Lane::BackupLarge } else { Lane::Large };
         let small_free = small < SMALL_LANES && (!backups || small_backups < SMALL_BACKUP_LANES);
         let large_free = self.used(large_lane) == 0;
-        let upload_free = !self.one_at_a_time
+        let small_upload_free = !self.limited
             || !self
                 .in_flight
                 .iter()
-                .any(|(entry, lane)| *lane != Lane::Save && is_upload(&entry.op));
+                .any(|(entry, lane)| *lane == Lane::Small && is_upload(&entry.op));
+        let large_upload_free =
+            !self.limited || (self.used(Lane::Large) == 0 && self.used(Lane::BackupLarge) == 0);
         if !for_a_save && !small_free && !large_free {
             return Ok(None);
         }
@@ -366,12 +369,10 @@ impl SendQueue {
                 None
             } else if for_a_save {
                 entry.save.then_some(Lane::Save)
-            } else if is_upload(&entry.op) && !upload_free {
-                None
             } else if entry.is_large(db) {
-                large_free.then_some(large_lane)
+                (large_free && large_upload_free).then_some(large_lane)
             } else {
-                small_free.then_some(Lane::Small)
+                (small_free && (small_upload_free || !is_upload(&entry.op))).then_some(Lane::Small)
             };
             if let Some(lane) = lane {
                 match start(&mut entry.op) {

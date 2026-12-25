@@ -519,16 +519,11 @@ impl EngineBridge {
                 Ok(encrypted.data)
             },
             |chunk_index, frame| async move {
-                let chunk_start = std::time::Instant::now();
-                let len = frame.len();
+                // One count for every upload together; the chunks before this one are acknowledged and on disk.
+                super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
                 api.upload_session_chunk_shared(upload_session_id, chunk_index as u32, frame)
                     .await?;
-                // The lanes sleep this after the ack is persisted.
-                Ok(super::chunk_lanes::pacing_wait(
-                    len,
-                    upload_kbps_limit,
-                    chunk_start.elapsed(),
-                ))
+                Ok(Duration::ZERO)
             },
             |acked| {
                 self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;

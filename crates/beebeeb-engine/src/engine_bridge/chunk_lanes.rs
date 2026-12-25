@@ -16,12 +16,14 @@
 //! - A timed-out chunk says the lanes overrun the uplink: the upload drops to one lane for the rest of its
 //!   chunks, and the timed-out chunks are sent again one at a time, in order, once the others in flight are done.
 //! - The frame is one shared buffer (`Bytes`): every attempt sends it as the body without a copy.
-//! - Pacing: `send` returns the wait it owes (a bandwidth cap); it is taken after the ack is persisted.
+//! - The upload limit is one count for every upload together ([`pace_upload`]): `send` waits for its turn before the
+//!   chunk goes out, when the chunks before it are acknowledged and on disk.
+//! - A wait that `send` returns is taken after the ack is persisted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -57,21 +59,51 @@ pub(super) struct LanePeak {
     pub(super) in_flight_bytes: usize,
 }
 
-/// Lanes for an upload: one when a bandwidth limit is set (its pacing is per chunk), else [`UPLOAD_LANES`].
+/// Lanes for an upload: one when an upload limit is set (one chunk of it waits for its turn at a time), else
+/// [`UPLOAD_LANES`].
 pub(super) fn lanes_for(upload_kbps_limit: u64) -> usize {
     if upload_kbps_limit > 0 { 1 } else { UPLOAD_LANES }
 }
 
-/// The wait a bandwidth cap owes after a chunk of `frame_len` bytes took `elapsed`: what the cap's budget for its
-/// plaintext has left (zero with no cap). The lanes take it after the ack is persisted.
-pub(super) fn pacing_wait(frame_len: usize, upload_kbps_limit: u64, elapsed: Duration) -> Duration {
-    if upload_kbps_limit == 0 {
-        return Duration::ZERO;
+/// The upload limit as one count: the wait before a chunk is what every chunk before it, of any upload, still costs.
+/// Time that passed unused is no credit: after a quiet time the first chunk goes at once and the next one waits.
+pub(super) struct UploadPace {
+    /// The moment every chunk counted so far is paid for.
+    paid_until: std::sync::Mutex<Option<Instant>>,
+}
+
+impl UploadPace {
+    pub(super) const fn new() -> Self {
+        UploadPace {
+            paid_until: std::sync::Mutex::new(None),
+        }
     }
-    let read = frame_len.saturating_sub(28);
-    let budget = Duration::from_secs_f64(read as f64 / (upload_kbps_limit as f64 * 1024.0));
-    // Whole milliseconds, as before.
-    Duration::from_millis(budget.saturating_sub(elapsed).as_millis() as u64)
+
+    /// A chunk whose frame is `frame_len` bytes is about to be sent at `now` under a limit of `kbps` (0: none): how
+    /// long it waits first. It is counted by its plaintext, 1 KB = 1024 bytes.
+    pub(super) fn before(&self, frame_len: usize, kbps: u64, now: Instant) -> Duration {
+        if kbps == 0 {
+            return Duration::ZERO;
+        }
+        let cost = Duration::from_secs_f64(frame_len.saturating_sub(28) as f64 / (kbps as f64 * 1024.0));
+        let mut paid = self
+            .paid_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = paid.map_or(now, |at| at.max(now));
+        *paid = Some(start + cost);
+        start - now
+    }
+}
+
+/// Wait until a chunk of `frame_len` bytes may be sent under the limit (0: none). One count for every upload of the
+/// program together; a chunk that is sent again is counted again.
+pub(super) async fn pace_upload(frame_len: usize, kbps: u64) {
+    static PACE: UploadPace = UploadPace::new();
+    let wait = PACE.before(frame_len, kbps, Instant::now());
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// Whether a failed chunk PUT is sent again by its lane.
@@ -135,7 +167,7 @@ enum LaneEnd {
 /// Send `chunk_count` chunks over up to `lanes` lanes.
 ///
 /// `seal(index)` seals chunk `index` (called in order 0, 1, 2…, once each, only when a lane is free).
-/// `send(index, frame)` sends one chunk once and returns the wait it owes (a bandwidth cap's pacing, else zero);
+/// `send(index, frame)` sends one chunk once and returns the wait it owes after it (zero for none);
 /// a transient failure is sent again. `acked(report)` runs after each acknowledgement, before the owed wait and
 /// before the next chunk is sealed: persist `report.committed` there. Returns the peak the lanes held.
 pub(super) async fn send_in_lanes<Seal, SendFn, SendFut, Acked>(
@@ -236,7 +268,7 @@ where
             done,
             committed,
         })?;
-        // The pacing wait comes after the ack is on disk: a cut during it loses no acknowledged chunk.
+        // The owed wait comes after the ack is on disk: a cut during it loses no acknowledged chunk.
         if !pause.is_zero() {
             tokio::time::sleep(pause).await;
         }

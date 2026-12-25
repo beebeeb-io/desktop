@@ -3,7 +3,7 @@
 
 use super::uploads_3::{ResumableUploadMock, ResumeMockMode};
 use super::*;
-use crate::engine_bridge::chunk_lanes::{ChunkAcked, UPLOAD_LANES, send_in_lanes};
+use crate::engine_bridge::chunk_lanes::{ChunkAcked, UPLOAD_LANES, UploadPace, send_in_lanes};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{Read, Write};
@@ -456,7 +456,7 @@ async fn chunk_lanes_a_timed_out_chunk_drops_the_upload_to_one_lane() {
     assert_eq!(acks.last().map(|a| (a.committed, a.done)), Some((10, 10)));
 }
 
-/// A bandwidth cap's wait is taken after the ack is persisted: a cut during the wait loses no acknowledged chunk.
+/// A wait that `send` owes is taken after the ack is persisted: a cut during the wait loses no acknowledged chunk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chunk_lanes_the_pacing_wait_comes_after_the_ack_is_persisted() {
     const PAUSE: Duration = Duration::from_secs(1);
@@ -497,4 +497,20 @@ async fn chunk_lanes_the_pacing_wait_comes_after_the_ack_is_persisted() {
             "the wait comes before the next chunk"
         );
     }
+}
+
+/// The upload limit is one count for every upload together, and a quiet time is no credit.
+#[test]
+fn two_uploads_share_one_limit() {
+    const FRAME: usize = 1024 * 1024 + 28;
+    let pace = UploadPace::new();
+    let t0 = std::time::Instant::now();
+    assert_eq!(pace.before(FRAME, 0, t0), Duration::ZERO, "no limit");
+    assert_eq!(pace.before(FRAME, 1024, t0), Duration::ZERO, "the first goes at once");
+    assert_eq!(pace.before(FRAME, 1024, t0), Duration::from_secs(1), "the other upload waits for it");
+    assert_eq!(pace.before(FRAME, 1024, t0), Duration::from_secs(2));
+    assert_eq!(pace.before(FRAME, 0, t0), Duration::ZERO, "no limit: no wait, whatever is counted");
+    let later = t0 + Duration::from_secs(60);
+    assert_eq!(pace.before(FRAME, 1024, later), Duration::ZERO, "all of it is paid for");
+    assert_eq!(pace.before(FRAME, 1024, later), Duration::from_secs(1), "the quiet time is no credit");
 }
