@@ -857,7 +857,7 @@ impl Folders {
     }
 
     fn ask_some(&mut self, bridge: &EngineBridge, sync_root: &Path) {
-        // The folders that had a placeholder and are plain ones now, the same folders: deleted and put back.
+        // The plain folders that had a placeholder, or were deleted in this run, the same folders: deleted and put back.
         let mut back: Vec<(PathBuf, String)> = Vec::new();
         for _ in 0..ASKS_PER_TICK {
             if bridge.is_stopping() {
@@ -883,10 +883,15 @@ impl Folders {
                 EntryIdentity::NotPlaceholder => {
                     let row = self.row_of_plain(bridge, sync_root, &path, id);
                     if let Some(row) = &row {
+                        // Asked first: remembered again, it is no deleted one any more.
+                        let was_deleted = bridge.plain_folders.ids().deleted.get(&id) == Some(&row.file_id);
                         bridge.plain_folders.remember(id, &row.file_id);
                         let mut ids = bridge.plain_folders.ids();
-                        if ids.placeholder_of.get(&row.file_id) == Some(&id) {
+                        let had_placeholder = ids.placeholder_of.get(&row.file_id) == Some(&id);
+                        if had_placeholder {
                             ids.placeholder_of.remove(&row.file_id);
+                        }
+                        if had_placeholder || was_deleted {
                             back.push((path.clone(), row.file_id.clone()));
                         }
                     }
