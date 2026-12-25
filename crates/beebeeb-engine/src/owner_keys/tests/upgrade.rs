@@ -162,6 +162,16 @@ fn one_row_that_does_not_open_sends_nothing() {
 }
 
 #[test]
+fn a_row_without_its_kind_sends_nothing() {
+    let mut unnamed = row(&shared_key(), SUBFOLDER, true);
+    unnamed.as_object_mut().unwrap().remove("is_folder");
+    let rows = json!({"keys": [row(&shared_key(), FILE, false), unnamed]});
+    let world = World::new(vec![(200, rows)], vec![(200, json!({}))]);
+    assert!(!world.give(&approved()).unwrap());
+    assert!(world.puts().is_empty());
+}
+
+#[test]
 fn a_row_added_in_between_is_read_again_once() {
     let first = json!({"keys": [row(&shared_key(), FILE, false)]});
     let second = json!({"keys": [row(&shared_key(), FILE, false), row(&shared_key(), ADDED, false)]});

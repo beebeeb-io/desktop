@@ -82,7 +82,8 @@ fn sealed_again(folder_key: &FileKey, id: &str, rows: &[Value]) -> Option<Vec<(S
             let file_id = row["file_id"].as_str()?;
             let frame = normalize_wrap(&row["encrypted_file_key"]).ok().flatten()?;
             let item_key = beebeeb_core::kdf::open_legacy_child_key(folder_key, &frame)?;
-            let kind = if folder(row) { 2 } else { 1 };
+            // The kind is part of the new seal, so it is taken from the row and never assumed.
+            let kind = if row["is_folder"].as_bool()? { 2 } else { 1 };
             let wrap = keys::wrap_child_key(folder_key, id, file_id, kind, &item_key).ok()?;
             Some((file_id.to_string(), STANDARD.encode(wrap)))
         })
@@ -146,7 +147,8 @@ impl EngineBridge {
         Ok(false)
     }
 
-    /// Whether a folder above `id` has custody: its record covers what is in it.
+    /// Whether a folder above `id` has custody: its record covers what is in it. A way up longer than
+    /// [`MOST_FOLDERS_UP`] counts as one that has.
     fn is_under_a_custody_folder(&self, id: &str) -> anyhow::Result<bool> {
         let mut above = self.db().get_file(id)?.and_then(|row| row.parent_id);
         for _ in 0..MOST_FOLDERS_UP {
@@ -156,7 +158,7 @@ impl EngineBridge {
             }
             above = self.db().get_file(&folder)?.and_then(|row| row.parent_id);
         }
-        Ok(false)
+        Ok(above.is_some())
     }
 
     /// Reads the record back, and remembers it only when it opens.
