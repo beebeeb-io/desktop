@@ -273,9 +273,7 @@ fn paused_folder(t: &Theme) -> El {
         col().key("paused-actions").mt(8.0).items_center().child(
             button::outline_button("paused-resume", "Resume", None, t)
                 .expanded(false)
-                .on_press(|s: &mut State| {
-                    let _ = s.shell.actions.resume_sync();
-                }),
+                .on_press(crate::ui::sync::press_resume),
         ),
     );
     el().key("paused-area")
