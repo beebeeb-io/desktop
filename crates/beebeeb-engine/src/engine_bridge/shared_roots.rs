@@ -174,7 +174,7 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
     };
     if leaf == shared_claimed_name(&ItemKind::Folder) {
         KnownFolderName::NotRead
-    } else if leaf == shared_placeholder_name(&ItemKind::Folder) {
+    } else if is_placeholder_name(&leaf) {
         KnownFolderName::Unreadable
     } else {
         KnownFolderName::Named(leaf)
@@ -858,7 +858,7 @@ impl EngineBridge {
         decrypted
             .as_deref()
             .and_then(safe_shared_leaf_name)
-            .unwrap_or_else(|| shared_placeholder_name(&item_kind).to_string())
+            .unwrap_or_else(|| crate::shared_container::beside(shared_placeholder_name(&item_kind), &root.file_id))
     }
 
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.

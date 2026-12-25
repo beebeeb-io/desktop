@@ -307,6 +307,20 @@ pub(super) fn shared_placeholder_name(item_kind: &ItemKind) -> &'static str {
     }
 }
 
+/// Whether `name` only stands in for one that does not open here: [`shared_placeholder_name`], alone or with the end of
+/// the item's id as [`crate::shared_container::beside`] writes it.
+pub(super) fn is_placeholder_name(name: &str) -> bool {
+    [ItemKind::File, ItemKind::Folder].iter().any(|kind| {
+        name.strip_prefix(shared_placeholder_name(kind)).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix(" (")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(|end| end.len() == 4 && end.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        })
+    })
+}
+
 pub(super) fn safe_shared_leaf_name(name: &str) -> Option<String> {
     let leaf = name.trim();
     if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains(['/', '\\', '\0']) {
@@ -327,6 +341,8 @@ pub(crate) fn decrypt_shared_name_with_key(
         .map(|m| m.name)
 }
 
+/// The name of the shared item `f` here. One that does not open gets a name that stands in for it, with the end of the
+/// item's id, so that two of them in one folder have two places.
 pub(super) fn shared_name_from_metadata(
     f: &serde_json::Value,
     item_kind: &ItemKind,
@@ -338,14 +354,18 @@ pub(super) fn shared_name_from_metadata(
                 return leaf;
             }
 
-    shared_placeholder_name(item_kind).to_string()
+    let stands_in = shared_placeholder_name(item_kind);
+    match f["id"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => crate::shared_container::beside(stands_in, id),
+        None => stands_in.to_string(),
+    }
 }
 
 /// The last name in the path `row` has here, for a shared file whose served name does not open now. `None`: it has none,
-/// or one that only stood in until the share's key came.
+/// or one that only stood in until the share's key came, or that stands in without the end of the item's id.
 pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     let leaf = row.path.trim_matches('/').rsplit('/').next().and_then(safe_shared_leaf_name)?;
-    (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
+    (leaf != shared_claimed_name(&ItemKind::File) && leaf != shared_placeholder_name(&ItemKind::File)).then_some(leaf)
 }
 
 /// The path the row of the folder `folder_id` has now. A refresh wrote the path down before it listed the folder, and the
@@ -398,6 +418,8 @@ pub(super) fn apply_shared_metadata_file_row(
     let mut modified_at = remote_updated;
     let item_kind = item_kind_from_metadata(f);
     let unreadable = item_kind == ItemKind::File && file_key.is_none();
+    // A folder has no version to keep: only its name is marked.
+    let closed_folder = item_kind == ItemKind::Folder && file_key.is_none() && f["name_encrypted"].is_string();
     let kept = existing.as_ref().filter(|_| unreadable);
     // A list from before a save of this device landed: the version, the size and the times stay the landed ones.
     let older = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version));
@@ -459,7 +481,7 @@ pub(super) fn apply_shared_metadata_file_row(
         }
         contract.last_sync_at = now;
     })?;
-    record_name_readability(db, file_id, unreadable, false, &entry.path)?;
+    record_name_readability(db, file_id, unreadable || closed_folder, false, &entry.path)?;
     if let Some(version) = version.filter(|version| kept.is_some() && *version > held_version) {
         db.note_newer_not_opened(file_id, version)?;
     }
