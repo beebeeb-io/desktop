@@ -543,6 +543,7 @@ fn change(id: &str, file: &str, group: &str, retry_at: Option<i64>) -> UnsentCha
         exits: Vec::new(),
         shared: false,
         new_in_share: false,
+        in_trash: false,
         version: None,
     }
 }

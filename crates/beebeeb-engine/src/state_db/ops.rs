@@ -489,6 +489,11 @@ impl StateDb {
         if cfg!(target_os = "macos") && super::put_back::waits_for_a_restore_conn(&tx, &op)? {
             return Ok(ClaimOutcome::Wait);
         }
+        // A Mac: a new file there was no room for, in the Trash now, is only here. It is sent when it is put back, and
+        // goes when the Trash is emptied.
+        if cfg!(target_os = "macos") && super::trash_fold::is_refused_new_file_in_trash_conn(&tx, op_id)? {
+            return Ok(ClaimOutcome::Wait);
+        }
         if is_content_kind(&op.kind) {
             // Uploads of one file wait for its earlier uploads that can still run. A
             // restore waits only for Finder writes (an upload with a write id), and only
