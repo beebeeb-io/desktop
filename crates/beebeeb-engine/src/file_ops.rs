@@ -32,18 +32,24 @@ const WINDOWS_RESERVED: [&str; 22] = [
     "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// A name the user typed: one path segment that Windows, macOS and Linux all accept.
+/// A name the user typed, or the one a file that is added has: one path segment. A Mac takes what Finder takes in the
+/// Beebeeb folder (`Really?.pdf`; Finder shows `12:3.pdf` as `12/3.pdf`), or a file dropped on the window would be left out
+/// without a word; a PC marks an item whose name it doesn't allow (`drive_v2::case_place`). Elsewhere: a name that
+/// Windows, macOS and Linux all accept.
 pub fn validate_name(name: &str) -> Result<String, DriveError> {
     let name = name.trim();
-    let bad_char = |c: char| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*');
+    let mac = cfg!(target_os = "macos");
+    let bad_char = |c: char| {
+        c.is_control() || matches!(c, '/' | '\\') || (!mac && matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    };
     let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let windows_refuses = name.ends_with('.') || WINDOWS_RESERVED.contains(&stem.as_str());
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.len() > 255
         || name.chars().any(bad_char)
-        || name.ends_with('.')
-        || WINDOWS_RESERVED.contains(&stem.as_str())
+        || (!mac && windows_refuses)
     {
         return Err(DriveError::InvalidName);
     }
@@ -1109,7 +1115,8 @@ mod tests {
         assert!(validate_name("a&calc.exe").is_ok());
         assert!(validate_name("x^y%PATH%.txt").is_ok());
         assert!(validate_name("file with spaces.txt").is_ok());
-        assert!(validate_name("file\"quotes.txt").is_err(), "quotes are a bad char");
+        // A Mac takes them, as Finder does.
+        assert_eq!(validate_name("file\"quotes.txt").is_ok(), cfg!(target_os = "macos"));
     }
 
     #[test]
@@ -1120,6 +1127,7 @@ mod tests {
         assert!(validate_name("..\\..\\evil.txt").is_err(), "contains \\");
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn reserved_windows_names_are_rejected() {
         assert!(validate_name("CON").is_err());
