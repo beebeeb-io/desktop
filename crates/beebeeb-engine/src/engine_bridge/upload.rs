@@ -357,6 +357,7 @@ impl EngineBridge {
                     plaintext_size,
                     op.base_version,
                 );
+                super::chunk_lanes::plan_for_lanes(&mut init_request);
                 if !is_create {
                     // From the row as the server holds it now, as core's client does: the counter
                     // of the new version must follow the SERVED one (`row_material` remembers it),
@@ -1056,7 +1057,7 @@ impl EngineBridge {
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
                     progress.update(crate::transfer_progress::uploaded_bytes(
-                        acked.committed,
+                        acked.done,
                         chunk_size as u64,
                         payload_total,
                     ));

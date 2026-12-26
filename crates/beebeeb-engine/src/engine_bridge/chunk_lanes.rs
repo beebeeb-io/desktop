@@ -1,8 +1,8 @@
 //! Chunk lanes: the chunk PUTs of one upload session, up to [`UPLOAD_LANES`] at a time.
 //!
 //! Owns: the order chunks are sealed in (one after another, from the one writer), how many are in flight,
-//! the in-order record of what the server holds, and the retry of one chunk by its own lane. Must not: plan
-//! chunks (`plan_chunks`), seal frames (core's writer) or choose the session (`upload`, `backup_upload`).
+//! the in-order record of what the server holds, the largest piece ([`plan_for_lanes`]) and the retry of one chunk by
+//! its own lane. Must not: seal frames (core's writer) or choose the session (`upload`, `backup_upload`).
 //!
 //! - Byte budget: a chunk is sealed only when a lane is free, so at most `lanes` sealed buffers are in flight
 //!   and one more is being sealed: within (`lanes` + 1) × the frame size.
@@ -75,6 +75,16 @@ pub(super) struct LanePeak {
 /// [`UPLOAD_LANES`].
 pub(super) fn lanes_for(upload_kbps_limit: u64) -> usize {
     if upload_kbps_limit > 0 { 1 } else { UPLOAD_LANES }
+}
+
+/// The pieces an upload is sent in: core's plan with no piece above 32 MiB, as the web app sends them. The lanes hold
+/// one each, one more is being sealed and one read; of the plan's own 128 MiB that was most of a gigabyte for one large
+/// file, a progress that stood still for minutes, and as much to fetch for the first second of a film.
+pub(super) fn plan_for_lanes(request: &mut crate::api_client::DesktopUploadInitRequest) {
+    let plan =
+        beebeeb_types::plan_chunks_concurrent(request.file_size_bytes, beebeeb_types::ChunkProfile::Desktop, 8);
+    request.chunk_size_bytes = Some(plan.chunk_size_bytes);
+    request.chunk_count = Some(plan.chunk_count);
 }
 
 /// The upload limit as one count: the wait before a chunk is what every chunk before it, of any upload, still costs.
