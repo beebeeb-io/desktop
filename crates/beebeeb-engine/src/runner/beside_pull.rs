@@ -63,6 +63,7 @@ impl BesidePull {
     async fn pulls(&self, every: Duration, lock: PullLock, mut ended: tokio::sync::watch::Receiver<bool>) {
         #[cfg(target_os = "windows")]
         let mut places = Places::default();
+        let mut told_down = false;
         loop {
             tokio::select! {
                 biased;
@@ -77,12 +78,22 @@ impl BesidePull {
             }
             // Only the request is given up when the step ends (the tick that follows asks again), never an apply: that
             // one is short, and it is dropped by a stop alone.
+            let asked_at = now_secs();
             let asked = tokio::select! {
                 biased;
                 _ = ended.wait_for(|over| *over) => break,
                 () = self.stopping() => break,
                 asked = self.bridge.ask_ops_beside() => asked,
             };
+            // A step can wait long for a line that is gone, and the tick says how it is only at its end: the windows hear
+            // here that it went, and that it is back.
+            match &asked {
+                Err(error) if self.bridge.api().link().snapshot().failure.is_some() => {
+                    told_down = self.tell(Pull::Failed(error), asked_at);
+                }
+                Ok(_) if told_down => told_down = self.tell(Pull::Reached, asked_at),
+                _ => {}
+            }
             let ids = match asked {
                 Ok(None) => Vec::new(),
                 Ok(Some(page)) => {
@@ -126,6 +137,23 @@ impl BesidePull {
             #[cfg(target_os = "windows")]
             places.after_a_pull(&self.sync_root, !ids.is_empty()).await;
         }
+    }
+
+    /// The windows hear how a pull ended, in the words of a tick's own. `true`: that it did not get through.
+    fn tell(&self, pull: Pull<'_>, asked_at: i64) -> bool {
+        use crate::engine_status::State;
+        let link = self.bridge.api().link();
+        let status = finish_pulled_tick_payload(
+            &self.tracker,
+            pull,
+            &link,
+            asked_at,
+            self.bridge.db(),
+            self.bridge.transfers(),
+        );
+        let is_down = matches!(status.state, State::Offline | State::Error);
+        emit_payload(&self.app, status);
+        is_down
     }
 
     async fn stopping(&self) {
