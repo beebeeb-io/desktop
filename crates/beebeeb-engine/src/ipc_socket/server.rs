@@ -839,6 +839,8 @@ async fn on_blocking_response(work: impl FnOnce() -> IpcResponse + Send + 'stati
     on_blocking_pool(work).await.unwrap_or_else(engine_busy)
 }
 
+/// The state could not be read just now. The Finder extension knows it by these words (`BeebeebIPCError.answered`) and has
+/// the system ask again; after any other `Error` it would not.
 pub(super) fn engine_busy() -> IpcResponse {
     IpcResponse::Error {
         message: "the engine could not answer; try again".into(),
