@@ -464,6 +464,21 @@ fn own_card_follows_the_session() {
     assert_eq!(rig.shelf.removed.load(Ordering::SeqCst), 0, "the other app's card stands");
 }
 
+/// A switch to another account can end behind the lock of that account: the card of the one before goes at once. A lock
+/// of the account itself leaves its card.
+#[test]
+fn own_card_goes_when_another_account_is_behind_the_lock() {
+    let rig = rig("continue-own-switched");
+    rig.continue_as(&ContinueStop::default()).expect("signed in");
+    rig.wait_for("the card", |shelf| locked(&shelf.own).is_some());
+    rig.engine.lock_screen().expect("locked");
+    assert!(rig.engine.wanted_card().is_none(), "the card of this account stays");
+    rig.engine.remember_session_user_id(Some(Uuid::new_v4().to_string()));
+    rig.engine.publish();
+    rig.wait_for("the card to go", |shelf| locked(&shelf.own).is_none());
+    assert!(rig.engine.wanted_card().is_none(), "asked for once");
+}
+
 /// A session the server ended takes the card away, also when the stored token still stands.
 #[test]
 fn own_card_goes_when_the_server_ends_the_session() {

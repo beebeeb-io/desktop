@@ -5,7 +5,8 @@
 //! **Leaving** ([`Engine::settle_shared_card`], with every `publish`). The card follows the session:
 //! - a session and its key in memory, and its account known: its card stands, in the place of what stood there;
 //! - signed out, or a session Beebeeb no longer accepts: the card goes;
-//! - locked: nothing changes. What stands there stays, behind its own question of macOS.
+//! - locked: what stands there stays, behind its own question of macOS. Only the card of another account goes: a switch
+//!   of account can end behind the lock of the one it came to, whose own card comes with the unlock.
 //!
 //! The Keychain is only touched by one thread of its own, which does the newest task and drops the ones it overtook. A
 //! task holds no token and no key: both are read from the session in memory right before the write, and only while that
@@ -403,6 +404,8 @@ struct LookedUp {
 struct Desk {
     /// What was asked for last. `None`: nothing in this run of the app yet, or it did not come about.
     wanted: Option<Wanted>,
+    /// The account of the last card that was asked for, until it is to go.
+    card_of: Option<String>,
     /// The newest task that has not begun.
     next: Option<Task>,
     /// The thread runs.
@@ -623,7 +626,9 @@ impl<C: CredentialStores> Engine<C> {
         }
         match self.lock_state() {
             LockState::SignedOut => return Some(Wanted::NoCard),
-            LockState::ScreenLocked | LockState::VaultClosed => return None,
+            LockState::ScreenLocked | LockState::VaultClosed => {
+                return self.card_is_of_another_account().then_some(Wanted::NoCard);
+            }
             LockState::Open => {}
         }
         let (token, email) = locked(&self.acct.session)
@@ -636,16 +641,23 @@ impl<C: CredentialStores> Engine<C> {
         }))
     }
 
+    /// From memory, not from the Keychain: a read that fails while the Mac is locked says nothing about the card.
+    fn card_is_of_another_account(&self) -> bool {
+        let now = locked(&self.session_user_id).clone();
+        let card_of = locked(&self.shared_card.desk).card_of.clone();
+        now.is_some() && card_of.is_some() && now != card_of
+    }
+
     fn want_card(&self, shelf: Arc<dyn Shelf>, wanted: Wanted) {
         let start = {
             let mut desk = locked(&self.shared_card.desk);
             if desk.wanted.as_ref() == Some(&wanted) {
                 return;
             }
-            desk.next = Some(match &wanted {
-                Wanted::CardOf(whose) => Task::Leave(whose.clone()),
-                Wanted::NoCard => Task::Withdraw,
-            });
+            (desk.next, desk.card_of) = match &wanted {
+                Wanted::CardOf(whose) => (Some(Task::Leave(whose.clone())), Some(whose.user_id.clone())),
+                Wanted::NoCard => (Some(Task::Withdraw), None),
+            };
             desk.wanted = Some(wanted);
             !std::mem::replace(&mut desk.at_work, true)
         };
