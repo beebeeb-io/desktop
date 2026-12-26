@@ -19,7 +19,7 @@
 //! DW-0009 shows no file name anywhere, and it is in the capture-exclusion decision as a whole
 //! (`FrameGroup::Locked`, `shell::registry`).
 
-use crate::frames::GateNotice;
+use crate::frames::{GateNotice, SECOND_PRESS_AFTER};
 use crate::shell::app::{Event, GateState, Screen};
 use crate::shell::host;
 use crate::shell::registry::{FeedbackPolicy, Frame, FrameGroup};
@@ -119,18 +119,25 @@ fn recheck(s: &mut State) {
 }
 
 /// "Sign out" on the no-plan screen: the existing sign-out of this app. With unsaved changes kept on this computer the
-/// first press says that they go ([`KEPT_GO`]); a press while that stands there goes on.
+/// first press says that they go ([`KEPT_GO`]); a press while that stands there goes on, but not in the first
+/// [`SECOND_PRESS_AFTER`].
 fn sign_out(s: &mut State) {
     let gate = s.shell.app.gate();
     let told = s.frames.gate_notice.as_ref().is_some_and(|n| n.message == KEPT_GO && n.gate == gate);
+    // The second half of a double click is no answer: the words were not read yet.
+    if told && s.frames.kept_told.is_some_and(|at| at.elapsed() < SECOND_PRESS_AFTER) {
+        return;
+    }
     if !told && !crate::frames::viewers::office_over::recovery_pending(s).is_empty() {
         s.frames.gate_notice = Some(GateNotice {
             message: KEPT_GO,
             gate,
         });
+        s.frames.kept_told = Some(std::time::Instant::now());
         return;
     }
     s.frames.gate_notice = None;
+    s.frames.kept_told = None;
     // An open editor with unsaved changes asks first (Save, Discard and sign out, Cancel).
     if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::GateSignOut) {
         return;

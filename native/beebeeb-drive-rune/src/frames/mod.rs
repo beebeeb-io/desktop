@@ -159,6 +159,10 @@ pub fn pc_summary(s: &State) -> String {
     if own.is_empty() { files::window::pc_summary(s) } else { own }
 }
 
+/// How long the words that ask for a second press on Sign out stand before that press counts as the answer: the second
+/// half of a double click is no answer.
+pub const SECOND_PRESS_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the lane's groups keep on `State` (ONE field: `State::frames`).
 pub struct Ui {
     pub shared: shared::SharedUi,
@@ -181,6 +185,8 @@ pub struct Ui {
     /// yet. Set by `on_press`, drawn under the buttons, stamped with the gate it was raised
     /// under so a gate change clears it.
     pub gate_notice: Option<GateNotice>,
+    /// When the gate's Sign out said that kept changes go (`signin::before_files`).
+    pub kept_told: Option<std::time::Instant>,
 }
 
 impl Default for Ui {
@@ -195,6 +201,7 @@ impl Default for Ui {
             pc: Box::new(BoardPc),
             first_place: false,
             gate_notice: None,
+            kept_told: None,
         }
     }
 }

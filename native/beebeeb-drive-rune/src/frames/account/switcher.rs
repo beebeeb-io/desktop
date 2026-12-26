@@ -20,9 +20,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::State;
+use crate::frames::SECOND_PRESS_AFTER;
 use crate::theme::tokens::{self, Theme, radius, type_};
 use crate::ui::button::{self, ButtonState, Size, Variant};
 use crate::ui::kit;
@@ -81,8 +82,8 @@ struct Menu {
     /// The last refusal, in a person's words; cleared when the list closes.
     said: Mutex<Option<String>>,
     /// The account whose Sign out was answered with [`KEPT_GO`]: its next one signs out. Any other press in the list
-    /// and the list's close forget it.
-    asked: Mutex<Option<String>>,
+    /// and the list's close forget it. With the time it was asked.
+    asked: Mutex<Option<(String, Instant)>>,
     /// A request ended since the window's last poll ([`poll`]): the list is drawn again.
     moved: AtomicBool,
     /// The list as last read, so a frame never waits on the credential store.
@@ -116,8 +117,20 @@ impl Menu {
     }
 
     /// The account that was asked about, which is forgotten with this.
-    fn take_asked(&self) -> Option<String> {
+    fn take_asked(&self) -> Option<(String, Instant)> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// [`KEPT_GO`] was put up a moment ago: no press in the list counts yet. It may be the second half of the double
+    /// click that asked, and the words move the rows up, so it can land on any row.
+    fn just_asked(&self) -> bool {
+        let fresh = self
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < SECOND_PRESS_AFTER);
+        fresh && self.said().as_deref() == Some(KEPT_GO)
     }
 
     fn take_moved(&self) -> bool {
@@ -208,19 +221,27 @@ impl Menu {
 
     /// A press on an account: the list closes and the engine is asked to switch.
     fn switch_to(self: &Arc<Self>, switcher: Arc<dyn Switcher>, id: String) {
+        if self.just_asked() {
+            return;
+        }
         self.close();
         self.act("account-switch", switcher, move |switcher| switcher.switch_to(&id));
     }
 
     /// Sign out of an account that is not the current one. While this PC keeps unsaved changes of it, the first press
-    /// says so in the list ([`KEPT_GO`]) and the second one on the same account goes on, while those words stand there.
+    /// says so in the list ([`KEPT_GO`]) and the second one on the same account goes on, while those words stand there
+    /// and not in the first [`SECOND_PRESS_AFTER`].
     fn sign_out(self: &Arc<Self>, switcher: Arc<dyn Switcher>, id: String) {
+        if self.just_asked() {
+            return;
+        }
         let menu = self.clone();
         self.act("account-sign-out-other", switcher, move |switcher| {
             let asked = menu.take_asked();
-            let told = asked.as_deref() == Some(id.as_str()) && menu.said().as_deref() == Some(KEPT_GO);
+            let told = menu.said().as_deref() == Some(KEPT_GO)
+                && asked.is_some_and(|(who, at)| who == id && at.elapsed() >= SECOND_PRESS_AFTER);
             if !told && switcher.keeps_unsaved(&id) {
-                *menu.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+                *menu.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, Instant::now()));
                 return Err(KEPT_GO.to_string());
             }
             // The list stays open: what an earlier press was told is over.
@@ -339,6 +360,9 @@ fn switch_to(id: String) {
 
 fn add_another() {
     let Some(switcher) = switcher() else { return };
+    if menu().just_asked() {
+        return;
+    }
     close();
     menu().act("account-add", switcher, |switcher| switcher.add_another());
 }
@@ -605,6 +629,13 @@ mod tests {
         assert!(until(|| !menu.acting()), "the request ended");
     }
 
+    /// The words stood in the list long enough to be read.
+    fn read_it(menu: &Menu) {
+        if let Some((_, at)) = menu.asked.lock().unwrap().as_mut() {
+            *at = at.checked_sub(SECOND_PRESS_AFTER).expect("a clock older than a second");
+        }
+    }
+
     #[test]
     fn a_waiting_account_with_kept_changes_is_signed_out_at_the_second_press() {
         let (menu, store) = (Arc::new(Menu::default()), Arc::new(KeptStore::default()));
@@ -623,10 +654,19 @@ mod tests {
         assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
 
         // Another account's Sign out is a first press of its own.
+        read_it(&menu);
         press_sign_out(&menu, &store, "b");
+        read_it(&menu);
         press_sign_out(&menu, &store, "a");
         assert!(store.signed_out.lock().unwrap().is_empty());
 
+        // The second half of a double click is no answer, on whichever row it lands.
+        press_sign_out(&menu, &store, "a");
+        press_sign_out(&menu, &store, "b");
+        assert!(store.signed_out.lock().unwrap().is_empty(), "a double click is one press");
+        assert_eq!(menu.said().as_deref(), Some(KEPT_GO));
+
+        read_it(&menu);
         press_sign_out(&menu, &store, "a");
         assert_eq!(*store.signed_out.lock().unwrap(), vec!["a".to_string()], "once");
         assert_eq!(menu.said(), None, "and the words are gone");

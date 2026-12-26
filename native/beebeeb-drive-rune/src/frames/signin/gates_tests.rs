@@ -169,6 +169,11 @@ fn the_no_plan_sign_out_names_kept_changes_first() {
     assert_eq!(says(&rt, "gate-notice"), super::KEPT_GO);
 
     click(&mut rt, "gate-btn-2");
+    assert_eq!(*script.calls.borrow(), vec!["recheck_gate"], "the second half of a double click signs nobody out");
+    assert_eq!(says(&rt, "gate-notice"), super::KEPT_GO);
+    // The words stood there long enough.
+    rt.state.frames.kept_told = std::time::Instant::now().checked_sub(crate::frames::SECOND_PRESS_AFTER);
+    click(&mut rt, "gate-btn-2");
     assert_eq!(*script.calls.borrow(), vec!["recheck_gate", "sign_out"]);
     assert!(rt.state.frames.gate_notice.is_none());
 }
