@@ -455,6 +455,7 @@ impl AwayLock {
             // D-B2-3: the content is covered from this frame, until a look said this wake.
             if self.wake_covers() {
                 self.cover = Cover::Held;
+                super::biometrics::ask_ahead();
             }
         }
         self.seen = Some(Seen { at: now, wall, idle });

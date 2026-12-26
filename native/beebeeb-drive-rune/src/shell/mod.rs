@@ -348,6 +348,13 @@ pub fn run() {
     } else {
         None
     };
+    // A start behind the lock screen: whether this Mac can ask for a finger is known by the time that screen does.
+    if real_engine
+        .as_ref()
+        .is_some_and(|(opened, _)| opened.gate == beebeeb_engine::signin::gate::GateState::ScreenLocked)
+    {
+        biometrics::ask_ahead();
+    }
     // What the window opens on is read while the window itself is still being made.
     let first_reads = real_engine
         .as_ref()
