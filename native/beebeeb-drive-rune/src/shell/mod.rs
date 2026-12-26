@@ -528,11 +528,6 @@ pub fn run() {
         tray_tip_app = tray_tip_app.windowless();
         if !show_window {
             main_app = main_app.windowless();
-            // A start with no window has no Dock icon (menu-bar-and-windows.md §3 rule 5).
-            #[cfg(target_os = "macos")]
-            {
-                main_app = main_app.accessory();
-            }
         }
     }
     let (main, flyout_handle, tray_tip_handle) = (main_app.handle(), flyout_app.handle(), tray_tip_app.handle());
@@ -644,6 +639,15 @@ pub fn run() {
     }
 
     rune::run_windows(move |displays| {
+        // A Mac says only here that the login started the app: the b in the menu bar and nothing else, so no window and no
+        // Dock icon (menu-bar-and-windows.md §3 rule 5).
+        #[cfg(target_os = "macos")]
+        let main_app = if !tooling && (!show_window || instance::started_at_login()) {
+            main.set_dock_icon(false);
+            main_app.windowless()
+        } else {
+            main_app
+        };
         // The displays as the window may use them: the taskbar's room and the frame left out.
         let work_areas = work_area::os_work_areas();
         let monitors = work_area::usable(&surfaces::monitors(displays), &work_areas);
