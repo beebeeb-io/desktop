@@ -133,6 +133,7 @@ pub fn go(s: &mut State, tx: &mut Tx, step: Step) -> bool {
     match (group, step) {
         (FrameGroup::Section(Section::Photos), Step::Back) => {
             s.photos.close_viewer();
+            s.photos.come_back(tx);
             true
         }
         (FrameGroup::Viewer, Step::Back) => {
