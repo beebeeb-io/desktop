@@ -569,7 +569,8 @@ impl<C: CredentialStores> Engine<C> {
 /// entry per engine (its `AccountRuntime`), valid only for the session generation, the state path and the file (its
 /// identity on disk) it was opened for, and the session's identity. Any other ask, and every refusal, drops it, so a
 /// lock, a sign-out, a switch or a replaced file never gets a handle made before. The owner is still proven on it
-/// at every ask (`owned_state_open`).
+/// at every ask (`owned_state_open`). One read has it at a time: a read that comes meanwhile opens its own, so none
+/// waits for a long one.
 mod read_handles {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, Weak};
@@ -588,6 +589,13 @@ mod read_handles {
         stamp: FileStamp,
         session: Identity,
         db: Arc<StateDb>,
+    }
+
+    impl Kept {
+        /// Whether it was made for exactly this session, path, file and identity.
+        fn is_for(&self, generation: SessionGeneration, path: &Path, stamp: FileStamp, session: &Identity) -> bool {
+            self.generation == generation && self.path == path && self.stamp == stamp && self.session == *session
+        }
     }
 
     static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -618,8 +626,8 @@ mod read_handles {
         lock().retain(|kept| kept.engine.strong_count() > 0 && !Weak::ptr_eq(&kept.engine, &weak));
     }
 
-    /// The engine's kept handle when it was made for exactly this session, path, file and identity; otherwise
-    /// none, and whatever was kept for the engine is dropped.
+    /// The engine's kept handle when it was made for exactly this session, path, file and identity and no read is using
+    /// it: one that is in use stays kept. Otherwise none, and whatever was kept for the engine is dropped.
     pub(super) fn take(
         engine: &Arc<AccountRuntime>,
         generation: SessionGeneration,
@@ -631,8 +639,9 @@ mod read_handles {
         let mut all = lock();
         let at = all.iter().position(|kept| Weak::ptr_eq(&kept.engine, &weak))?;
         let kept = &all[at];
-        if kept.generation == generation && kept.path == path && kept.stamp == stamp && kept.session == *session {
-            return Some(kept.db.clone());
+        if kept.is_for(generation, path, stamp, session) {
+            // Handed out under this lock alone: with no reference but the entry's own, no read has it.
+            return (Arc::strong_count(&kept.db) == 1).then(|| kept.db.clone());
         }
         all.swap_remove(at);
         None
@@ -653,6 +662,13 @@ mod read_handles {
         }
         let weak = Arc::downgrade(engine);
         let mut all = lock();
+        // The one another read is using is still there: that one stays, and this read's own goes when it is done.
+        if all
+            .iter()
+            .any(|kept| Weak::ptr_eq(&kept.engine, &weak) && kept.is_for(generation, path, stamp, session))
+        {
+            return;
+        }
         all.retain(|kept| kept.engine.strong_count() > 0 && !Weak::ptr_eq(&kept.engine, &weak));
         all.push(Kept {
             engine: weak,
