@@ -128,6 +128,22 @@ fn a_replayed_create_finds_the_item_or_is_refused() {
     assert_refused(&daemon.find("team", "other.txt", "file"), WAS_SHARED);
 }
 
+/// Before the first list nobody knows whose the folder of that name is, so nothing is made and the system asks again.
+#[test]
+fn a_replayed_folder_of_that_name_waits_for_the_first_list() {
+    let daemon = Daemon::start();
+    for id in ["plan", "deep", "team", "loose", "id-3f2a"] {
+        daemon.db.delete_file(id).unwrap();
+    }
+    daemon.db.test_execute("DELETE FROM sync_state WHERE key = 'fp_shared'").unwrap();
+    assert!(daemon.db.get_sync_cursor().unwrap().is_none());
+    let find = || daemon.find(FP_ROOT_APPLE, "Shared with me", "folder");
+    assert_refused(&find(), "the engine could not answer; try again");
+    daemon.db.set_sync_cursor(0).unwrap();
+    let own = find();
+    assert!(own["FileProviderChild"]["item"].is_null() && own.get("Error").is_none(), "{own}");
+}
+
 /// The rename in the same change is done.
 #[test]
 fn an_own_item_is_not_moved_to_where_others_share() {

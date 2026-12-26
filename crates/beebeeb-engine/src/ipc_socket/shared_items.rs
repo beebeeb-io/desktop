@@ -309,8 +309,16 @@ pub(super) fn refuses_replay(
     kind: &str,
 ) -> rusqlite::Result<Option<&'static str>> {
     if is_file_provider_root(container_id) {
-        let was_it = IN_FINDER && kind == "folder" && crate::shared_container::is_container(filename);
-        return Ok((was_it && db.fp_shared()? == FpShared::Gone).then_some(WAS_SHARED));
+        if !(IN_FINDER && kind == "folder" && crate::shared_container::is_container(filename)) {
+            return Ok(None);
+        }
+        return Ok(match db.fp_shared()? {
+            FpShared::Gone => Some(WAS_SHARED),
+            // A state made anew does not know yet whether Finder had the folder: the shares are read in the tick of the
+            // first list. Until then the system asks again.
+            FpShared::Never if db.get_sync_cursor()?.is_none() => Some(super::server::ENGINE_BUSY),
+            FpShared::Never | FpShared::Shown => None,
+        });
     }
     refuses_new(db, Some(container_id))
 }
