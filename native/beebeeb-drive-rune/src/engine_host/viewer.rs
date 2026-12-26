@@ -491,9 +491,16 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
     /// macOS: Finder with the file selected, on the launch worker.
     #[cfg(target_os = "macos")]
     fn mac_reveal(&self, file_id: &str) -> Elsewhere {
-        // dm-100: the same checks as Open with, so a shared file is shown only while "Shared with me" is in
-        // Finder; else the press is refused before Finder is asked anything.
-        let path = match Self::mac_open_with_checks(&self.engine, file_id) {
+        // As the Files list: a kind that is not opened for safety is shown too, showing a file runs nothing. A shared file
+        // is shown only while "Shared with me" is in Finder; else the press is refused before Finder is asked anything.
+        let found = Self::file_path_of(&self.engine, file_id, |db, sync_root| {
+            let entry = file_ops::resolve(db, file_id).ok()?;
+            file_ops::item_path_for(db, sync_root, &entry).ok()
+        });
+        if found.is_err() {
+            tracing::warn!("finder: refused, the file has no place to show");
+        }
+        let path = match finder_hand_over(found, file_id, |id| Self::item_is_in_finder(&self.engine, id)) {
             Ok(path) => path,
             Err(why) => return why,
         };
@@ -552,7 +559,17 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
     }
 
-    /// The checks a Mac's Open with and Show in Finder pass before anything is asked of Finder:
+    /// Whether Finder has the item ([`beebeeb_engine::finder_show::item_in_finder`]), under the account-bound handle.
+    #[cfg(target_os = "macos")]
+    fn item_is_in_finder(engine: &Engine<C>, id: &str) -> Result<Option<bool>, String> {
+        engine
+            .local_state_for_changes()
+            .and_then(|state| state.with(|db| beebeeb_engine::finder_show::item_in_finder(db, id)))
+            .map_err(|_| "read item: no local state".to_string())
+            .and_then(|in_finder| in_finder)
+    }
+
+    /// The checks a Mac's Open with passes before anything is asked of Finder:
     /// [`Self::elsewhere_path_of`]'s, and the file is one Finder has ([`finder_hand_over`]). The path the
     /// file opens from, or why not. Each refusal is logged by its kind.
     #[cfg(target_os = "macos")]
@@ -563,18 +580,12 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             Err(_) => tracing::warn!("finder: refused, the file has no place to open from"),
             Ok(_) => {}
         }
-        finder_hand_over(path, file_id, |id| {
-            engine
-                .local_state_for_changes()
-                .and_then(|state| state.with(|db| beebeeb_engine::finder_show::item_in_finder(db, id)))
-                .map_err(|_| "read item: no local state".to_string())
-                .and_then(|in_finder| in_finder)
-        })
+        finder_hand_over(path, file_id, |id| Self::item_is_in_finder(engine, id))
     }
 }
 
-/// The rule for every hand-over of a viewer's file to Finder (Show in Finder and Open with alike): the place the file
-/// opens from (`found`, its own refusal passed on as it is), and only for a file Finder has (`in_finder` reads it,
+/// The rule for every hand-over of a viewer's file to Finder (Show in Finder and Open with alike): the place of the
+/// file (`found`, its own refusal passed on as it is), and only for a file Finder has (`in_finder` reads it,
 /// [`beebeeb_engine::finder_show::finder_may_show`]). A shared file while "Shared with me" is not in Finder, a row that
 /// is not known and a read that failed are refused, so Finder is never asked about them.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS hands a file to Finder
