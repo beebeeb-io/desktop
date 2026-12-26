@@ -46,6 +46,21 @@ impl fmt::Debug for OpenFile {
 }
 
 impl OpenFile {
+    /// This file with `body` in it: what is on screen now is not copied along (a long text is many pieces, and that
+    /// copy would be dropped without being overwritten).
+    pub fn with_body(&self, body: Body) -> Self {
+        Self {
+            id: self.id.clone(),
+            path: self.path.clone(),
+            name: self.name.clone(),
+            facts: self.facts.clone(),
+            version: self.version,
+            body,
+            details: self.details.clone(),
+            newer: self.newer.clone(),
+        }
+    }
+
     /// Overwrite what this file holds that was decrypted (the note, the lines, the name, the folders above it,
     /// the details' values) before it is dropped: the file was closed, the route left it, or its session ended.
     /// Pictures are the source's to release.
