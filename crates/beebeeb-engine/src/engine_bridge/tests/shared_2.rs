@@ -385,6 +385,27 @@ async fn a_new_folder_moved_out_is_sent_as_an_own_one() {
     assert!(bridge.db.get_file(&foreign).unwrap().is_none());
 }
 
+/// Moved out of the share and then on to another own folder before anything was sent: it goes to the last one, at once.
+#[tokio::test]
+async fn a_new_folder_moved_out_and_on_is_sent_to_the_last_folder() {
+    let master_key = [64u8; 32];
+    let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
+    let master = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
+    let foreign = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+    let first = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    let last = "7abab15f-3dc4-52fd-a52f-57e1ca48b22d";
+    seed_bridge_entry(&bridge, first, "/First", None, FileStatus::Local, true, 1);
+    seed_bridge_entry(&bridge, last, "/Last", None, FileStatus::Local, true, 1);
+    seed_bridge_entry(&bridge, &foreign, "/Last/Plans", Some(last), FileStatus::Local, true, 0);
+    queue_new_folder(&bridge, "make", &foreign, Some(first));
+
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+
+    let id = id_of_waiting_create(&bridge, "make");
+    assert_eq!(beebeeb_core::item_id::item_class(&id).ok(), Some(beebeeb_core::item_id::ItemClass::Owner));
+    assert_eq!(bridge.db.get_operation("make").unwrap().unwrap().parent_id.as_deref(), Some(last));
+}
+
 // ------------------------------------------------------------------
 // the remote ingestion path must collect the
 // item ids it APPLIED so the runner can signal the File Provider working

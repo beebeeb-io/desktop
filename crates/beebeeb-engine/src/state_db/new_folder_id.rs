@@ -10,19 +10,26 @@ use super::*;
 impl StateDb {
     /// The new folder `old`, whose create is `op_id`, is `new` from now on: its row, what is in it, its changes in the
     /// queue and the notes about it. The create carries `name_encrypted` and is due at `now`.
-    /// `false`, and nothing is written: the create is gone or names another folder than the row is in, the row is gone,
-    /// is no folder or is one the service has, or `new` is taken.
+    /// `row_parent` is the folder the caller read the row in. `own`: that is an own folder; then the create takes the
+    /// folder of the row, wherever the row went since the create was queued.
+    /// `false`, and nothing is written: the create is gone, the row is gone or in another folder than `row_parent`, in a
+    /// share the create names another folder than the row is in, the row is no folder or is one the service has, or `new`
+    /// is taken.
+    #[allow(clippy::too_many_arguments)] // one call site
     pub fn give_new_folder_its_id(
         &self,
         op_id: &str,
         old: &str,
         new: &str,
         name_encrypted: &str,
+        row_parent: Option<&str>,
+        own: bool,
         now: i64,
     ) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // The create's folder is compared too: a move made a moment ago is not lost with the moves below.
+        // The row's folder is compared with the one the caller read: a move made a moment ago is not lost with the moves
+        // below. In a share the create has to name that folder too.
         let row: Option<Option<String>> = tx
             .prepare_cached(
                 "SELECT NULLIF(f.parent_id, '') FROM files f
@@ -30,10 +37,11 @@ impl StateDb {
                   WHERE f.file_id = ?1 AND f.item_kind = 'folder'
                     AND NOT (f.current_version > 0 OR f.remote_updated_at > 0)
                     AND o.op_id = ?2 AND o.kind = 'create_folder'
-                    AND NULLIF(o.parent_id, '') IS NULLIF(f.parent_id, '')
+                    AND NULLIF(f.parent_id, '') IS NULLIF(?4, '')
+                    AND (?5 OR NULLIF(o.parent_id, '') IS NULLIF(f.parent_id, ''))
                     AND NOT EXISTS (SELECT 1 FROM files taken WHERE taken.file_id = ?3)",
             )?
-            .query_row(params![old, op_id, new], |row| row.get(0))
+            .query_row(params![old, op_id, new, row_parent, own], |row| row.get(0))
             .optional()?;
         let Some(parent) = row else {
             return Ok(false);
@@ -45,11 +53,12 @@ impl StateDb {
         // Without its claim: the attempt that asked for this writes nothing over it.
         tx.execute(
             "UPDATE operation_queue
-                SET file_id = ?2, metadata_json = json_set(metadata_json, '$.name_encrypted', ?3), attempts = 0,
+                SET file_id = ?2, parent_id = ?5,
+                    metadata_json = json_set(metadata_json, '$.name_encrypted', ?3), attempts = 0,
                     next_retry_at = ?4, last_error = NULL, last_error_class = NULL, claim_id = NULL, claimed_at = NULL,
                     updated_at = ?4
               WHERE op_id = ?1",
-            params![op_id, new, name_encrypted, now],
+            params![op_id, new, name_encrypted, now, parent],
         )?;
         // The create sends the name and the place the row has now.
         tx.execute(
@@ -176,7 +185,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", 50).unwrap());
+        assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", None, true, 50).unwrap());
 
         assert!(db.get_file(OLD).unwrap().is_none());
         let folder = db.get_file(NEW).unwrap().unwrap();
@@ -210,7 +219,7 @@ mod tests {
         seed(&db, OLD, "/Plans", None, ItemKind::Folder, 7);
         queue(&db, "make", OperationKind::CreateFolder, OLD, None);
 
-        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed", 50).unwrap());
+        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed", None, true, 50).unwrap());
 
         assert!(db.get_file(OLD).unwrap().is_some());
         assert!(db.get_file(NEW).unwrap().is_none());
@@ -218,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_moved_since_its_create_was_queued_waits_for_that_move() {
+    fn a_folder_moved_since_its_create_was_queued_goes_where_it_is_now() {
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(dir.path().join("state.db")).unwrap();
         seed(&db, "other", "/Other", None, ItemKind::Folder, 7);
@@ -226,9 +235,15 @@ mod tests {
         queue(&db, "make", OperationKind::CreateFolder, OLD, None);
         queue(&db, "move", OperationKind::MoveFile, OLD, Some("other"));
 
-        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed", 50).unwrap());
-
+        // In a share the create has to name the row's folder; and a row that moved a moment ago is read again.
+        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed", Some("other"), false, 50).unwrap());
+        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed", None, true, 50).unwrap());
         assert!(db.get_operation("move").unwrap().is_some());
+
+        assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", Some("other"), true, 50).unwrap());
+        let make = db.get_operation("make").unwrap().unwrap();
+        assert_eq!((make.file_id.as_deref(), make.parent_id.as_deref()), (Some(NEW), Some("other")));
+        assert!(db.get_operation("move").unwrap().is_none(), "the create sends the place");
     }
 
     #[test]
@@ -237,8 +252,8 @@ mod tests {
         let db = StateDb::open(dir.path().join("state.db")).unwrap();
         folder_with_two(&db);
 
-        assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", 50).unwrap());
-        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed again", 60).unwrap());
+        assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", None, true, 50).unwrap());
+        assert!(!db.give_new_folder_its_id("make", OLD, NEW, "sealed again", None, true, 60).unwrap());
 
         let make = db.get_operation("make").unwrap().unwrap();
         assert_eq!((make.file_id.as_deref(), make.next_retry_at), (Some(NEW), 50));

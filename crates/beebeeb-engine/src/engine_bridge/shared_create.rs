@@ -353,7 +353,8 @@ impl EngineBridge {
             .ok_or_else(item_key_not_here)?;
         let new = self.new_item_id_in(row.parent_id.as_deref())?;
         let sealed = self.new_item_init_name(&new, name, None)?;
-        if !self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, now_secs())? {
+        let parent = row.parent_id.as_deref();
+        if !self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, parent, !into_a_share, now_secs())? {
             return Err(item_key_not_here());
         }
         // The folder on disk is this item from now on, also when it is renamed before it is sent.
