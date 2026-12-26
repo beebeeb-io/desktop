@@ -245,8 +245,7 @@ impl EngineBridge {
         &self.db
     }
 
-    /// LD-0105 W2: the database for a range session's identity recorder, which outlives one call.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The database for work that outlives one call: a range session's identity recorder, a read on the blocking pool.
     pub fn db_arc(&self) -> Arc<StateDb> {
         self.db.clone()
     }

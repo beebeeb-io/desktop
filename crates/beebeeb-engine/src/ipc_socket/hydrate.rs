@@ -209,7 +209,7 @@ pub(super) async fn hydrate_over_ipc(
                 Err(e) => {
                     let category = hydrate_failure_category(&e);
                     let reply = hydrate_failure_reply(file_id.as_str(), e);
-                    HydrateOutcome::Reply(match shared_open_words(&bridge.db, file_id, category).await {
+                    HydrateOutcome::Reply(match shared_open_words(&bridge.db_arc(), file_id, category).await {
                         Some(words) => IpcResponse::Error { message: words.into() },
                         None => reply,
                     })
