@@ -5,7 +5,7 @@
 //! ([`StateDb::clear_search_recent`]), and an engine start with nobody signed in deletes every account's
 //! ([`StateDb::clear_every_search_recent`], lead ruling 23:03). The purge of an account's rows (`clear_account_data`) wipes the
 //! rows of every account too: `sign_out_sync_state_purge` keeps only the rows it names, and these are not among them.
-//! Unlike the guide mark they count as account data (`sql::holds_account_rows`): they are only ever written into a state
+//! Unlike the guide mark they count as account data (`sql::account_rows`): they are only ever written into a state
 //! proven the account's own, so they never make a state nobody owns read as somebody's.
 //!
 //! The key holds the user id and nothing else: never an email. Who may read or write which row is the engine handle's
