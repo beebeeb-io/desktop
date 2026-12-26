@@ -632,8 +632,9 @@ pub fn slide(depth_from: usize, depth_to: usize) -> Option<Transition> {
     }
 }
 
-/// The search field (`.mk-search`): 28 high, a magnifier, "Search settings", the shortcut hint at the right.
-fn search_box(search: SearchField<'_>, t: &Theme) -> El {
+/// The search field (`.mk-search`): 28 high, a magnifier, "Search settings", the shortcut hint at the right. Return opens
+/// the first page the words name, as a press on it does.
+fn search_box(search: SearchField<'_>, go: Go, t: &Theme) -> El {
     let ring = if search.focused { t.accent_deep } else { t.separator };
     let mut field = row()
         .key("settings-search")
@@ -655,6 +656,12 @@ fn search_box(search: SearchField<'_>, t: &Theme) -> El {
         .color(t.text)
         .caret(t.accent_deep, t.accent.alpha(0.30))
         .on_edit(|s: &mut State| search_edit(s))
+        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+            let words = search_edit(s).text.trim().to_string();
+            if let Some(page) = SearchResults::of(&words).first().filter(|_| !words.is_empty()) {
+                go(s, frame_of(*page));
+            }
+        })
         .grow(1.0)
         .min_w(0.0);
     let mut main = row().key("settings-search-main").grow(1.0).min_w(0.0).h_full().center_y();
@@ -773,7 +780,7 @@ pub fn app_sidebar(selected: SettingsPage, head: AccountHead, search: SearchFiel
         .pb(10.0)
         .child(back)
         .child(el().h(8.0))
-        .child(search_box(search, t))
+        .child(search_box(search, go, t))
         .child(el().h(12.0))
         .child(account_head(head, on_account, go, t))
         .child(el().h(14.0))
