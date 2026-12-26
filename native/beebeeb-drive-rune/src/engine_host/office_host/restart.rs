@@ -133,6 +133,12 @@ impl<S: Starter> Worker<S> {
         self.rs.last_input = now;
     }
 
+    /// The caret or the selection moved: nothing to snapshot, but a snapshot that waits for a pause waits for this one
+    /// too.
+    pub(super) fn note_move(&mut self) {
+        self.rs.last_input = Instant::now();
+    }
+
     /// A save was asked: what it will hold is every edit counted so far.
     pub(super) fn note_save_asked(&mut self) {
         self.rs.save_started = self.rs.edit_seq;

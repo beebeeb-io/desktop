@@ -894,6 +894,9 @@ pub(crate) struct OfficeView {
     copies: Vec<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// An earlier editing of the file, kept on this PC, is offered over the document and not answered yet: the document
+    /// takes no change, because the draft of one would take that one's place. `None`: not looked at yet.
+    offer: Cell<Option<bool>>,
     /// The content id of what a helper restart reopens: the last bytes the helper handed over (a snapshot or a save,
     /// the worker holds the newest), else the opened document (0). `None`: not known.
     held: Option<u64>,
@@ -1114,6 +1117,7 @@ impl OfficeView {
             failed: Vec::new(),
             copies: Vec::new(),
             tap: None,
+            offer: Cell::new(None),
             held: Some(0),
             wake: None,
             stats: Arc::default(),
@@ -1146,6 +1150,8 @@ impl OfficeView {
     /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
     pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         self.set_recovery(recovery, file_id, base);
+        // The offer is answered with this session.
+        self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
             tap.not_clean();
             // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
@@ -1174,8 +1180,22 @@ impl OfficeView {
         self.tap = Some(tap);
     }
 
+    /// This PC was asked for an earlier draft of the file; `offered`: there is one, and the window offers it. Until it is
+    /// answered (Restore opens another session, Discard is [`OfficeView::recovery_discarded`]) the document takes no
+    /// change. Only the first look counts, as the editor starts: a later one finds this session's own draft.
+    pub(crate) fn draft_looked_at(&self, offered: bool) {
+        if self.offer.get().is_none() {
+            self.offer.set(Some(offered));
+        }
+    }
+
+    fn offer_waits(&self) -> bool {
+        self.offer.get() == Some(true)
+    }
+
     /// Discard was chosen: this session writes no draft until an edit is sent after it.
     pub(crate) fn recovery_discarded(&mut self) {
+        self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
             tap.discarded();
         }
@@ -1511,7 +1531,8 @@ impl OfficeView {
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
         // An edit ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and only those
         // are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
-        if !self.can_edit() {
+        let change = office_host::can_change(&op);
+        if !self.can_edit() || (change && self.offer_waits()) {
             return false;
         }
         let Some(host) = self.host.get_mut().as_mut() else {
@@ -1527,7 +1548,9 @@ impl OfficeView {
         if !matches!(self.kind, OfficeKind::Xlsx | OfficeKind::Xls) && self.keys.len() < 256 {
             self.keys.push_back(now);
         }
-        self.edit_sent();
+        if change {
+            self.edit_sent();
+        }
         true
     }
 
@@ -1573,7 +1596,7 @@ impl OfficeView {
     }
 
     pub(crate) fn insert_image(&mut self, bytes: Zeroizing<Vec<u8>>, png: bool) -> bool {
-        if !self.can_edit() {
+        if !self.can_edit() || self.offer_waits() {
             return false;
         }
         let host = self.host.get_mut().as_mut();

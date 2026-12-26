@@ -423,7 +423,11 @@ fn send(s: &mut State, op: EditOp) -> bool {
     let Some(ui) = viewers::ui(s) else { return false };
     let (source, id) = ui.edit_source();
     let id = id.to_string();
-    source.edit(&id, op)
+    let taken = source.edit(&id, op);
+    if !taken {
+        super::recovery::answer_first(ui);
+    }
+    taken
 }
 
 fn say(s: &mut State, words: &str) {
@@ -454,6 +458,10 @@ pub enum Begin {
 
 /// Open the editor on the current cell. `false`: no sheet is open.
 pub fn begin(s: &mut State, tx: &mut Tx, how: Begin) -> bool {
+    // A kept editing waits for its answer: said now, not after the words are typed.
+    if viewers::ui(s).is_some_and(super::recovery::answer_first) {
+        return true;
+    }
     let room = with(s, |g| g.room);
     let Some((sheet, cell, held_text)) = with_sheet(s, |v| {
         reveal(v, v.current, room);

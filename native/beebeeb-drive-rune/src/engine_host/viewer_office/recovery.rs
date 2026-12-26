@@ -284,7 +284,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .as_ref()
             .filter(|shown| shown.file_id == file_id && !shown.ended)
             .map(|shown| (shown.base, 0u64));
-        self.office_recovery_store()?.offer_against(file_id, opened)
+        let offer = self.office_recovery_store()?.offer_against(file_id, opened);
+        if let Some(view) = self.office_view(file_id) {
+            view.draft_looked_at(offer.is_some());
+        }
+        offer
     }
 
     /// The account's kept editings, newest first, for the notice after unlock (the shell's hook calls this).
@@ -407,6 +411,19 @@ pub(super) fn seal_soon(mut seal: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// A look at the store as a document opens: a refusal can be the engine's lock held for a moment, as in [`seal_soon`], and
+/// a draft that is not seen is not offered. `None`: nothing there, or not to be had.
+fn look_soon<T>(mut look: impl FnMut() -> Result<T, RecoveryRefused>) -> Option<T> {
+    for _ in 0..10 {
+        match look() {
+            Ok(seen) => return Some(seen),
+            Err(RecoveryRefused::NotSignedIn) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// A file with a blob, as the notice after unlock names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -504,9 +521,9 @@ impl Recovery {
     /// taken at that same content (same base version, same content id) is the opened document, so it is dropped and
     /// nothing is offered. A blob without a content id (an old one) is always offered.
     pub(crate) fn offer_against(&self, file_id: &str, opened: Option<(i64, u64)>) -> Option<RecoveryOffer> {
-        let entries = self.blobs.list(self.session()).ok()?;
+        let entries = look_soon(|| self.blobs.list(self.session()))?;
         let entry = entries.iter().find(|entry| entry.file_id == file_id)?;
-        let kept = self.blobs.take(self.session(), file_id).ok();
+        let kept = look_soon(|| self.blobs.take(self.session(), file_id));
         // A text's draft (the file was a text when it was typed) is not this editor's to open or to drop.
         if kept.as_ref().is_some_and(|plain| text_of(plain).is_some()) {
             return None;

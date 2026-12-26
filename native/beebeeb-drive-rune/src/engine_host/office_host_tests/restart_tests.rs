@@ -635,13 +635,13 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
 }
 
-/// An edit that left the content as it was (a click in a cell, an Undo) counts until its answer is in and the window says
-/// the content is the saved one; never while an edit is on its way, and again from the next edit on.
+/// An edit that left the content as it was (an Undo) counts until its answer is in and the window says the content is the
+/// saved one; never while an edit is on its way, and again from the next edit on.
 #[test]
 fn an_answered_edit_that_changed_nothing_no_longer_counts_at_a_sign_out() {
     let registry = Registry::new();
     let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), &registry);
-    for (round, op) in [EditOp::SelectAll, EditOp::Undo].into_iter().enumerate() {
+    for (round, op) in [EditOp::Undo, EditOp::Redo].into_iter().enumerate() {
         let id = host.edit(op).expect("sent");
         let until = std::time::Instant::now() + WITHIN;
         while unsaved_count_in(&registry) != 1 && std::time::Instant::now() < until {
