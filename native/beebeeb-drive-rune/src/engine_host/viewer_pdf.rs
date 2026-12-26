@@ -285,8 +285,9 @@ impl<E: super::ViewerEngine> super::EngineViewerSource<E> {
 
     /// Dm-84 (RC15): the helper was asked to draw the PDF and could not start (or stopped before the document
     /// opened). Quick Look shows it then, as when there is no helper (80(c)), with one line in the log; never the page
-    /// that says the viewer stopped. `None`: Quick Look does not show it here (the caller keeps its own page).
-    pub(super) fn pdf_mac_start_failed(
+    /// that says the viewer stopped. The same for a HEIC or a RAW the confined service did not decode. `None`: Quick
+    /// Look does not show it here (the caller keeps its own page).
+    pub(super) fn mac_shows_instead(
         &mut self,
         session: beebeeb_engine::account::SessionGeneration,
         account: Option<String>,

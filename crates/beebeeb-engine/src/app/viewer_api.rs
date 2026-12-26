@@ -100,6 +100,77 @@ pub(super) fn wipe_opened_copies() {
 /// How often a download under way asks whether it was cancelled or its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
 
+/// The still picture `encoded` (JPEG, PNG, GIF, WebP), upright, at HALF its width and height as RGBA: what a window
+/// draws of a photo far larger than itself, for a quarter of the memory. Each pixel is the mean of four, in linear
+/// light. `None`: it does not decode, a side is over `max_side`, or it has see-through parts. A worker's: it takes as
+/// long as the decode.
+pub fn picture_at_half(encoded: &[u8], max_side: u32) -> Option<(u32, u32, Zeroizing<Vec<u8>>)> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(u64::from(max_side) * u64::from(max_side) * 4);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let turned = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let whole = image::DynamicImage::from_decoder(decoder).ok()?;
+    let (width, height) = (whole.width(), whole.height());
+    if whole.color().has_alpha() || width < 2 || height < 2 {
+        return None;
+    }
+    let rgb = Zeroizing::new(whole.into_rgb8().into_raw());
+    // An 8-bit value as light (0 to 65,535), and the light of four of them back as a value.
+    let light: Vec<u32> = (0..256u32)
+        .map(|value| {
+            let value = value as f32 / 255.0;
+            let light = if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            };
+            (light * 65_535.0 + 0.5) as u32
+        })
+        .collect();
+    let value: Vec<u8> = (0..4_096u32)
+        .map(|light| {
+            let light = (light as f32 + 0.5) / 4_096.0;
+            let value = if light <= 0.003_130_8 {
+                light * 12.92
+            } else {
+                1.055 * light.powf(1.0 / 2.4) - 0.055
+            };
+            (value * 255.0 + 0.5) as u8
+        })
+        .collect();
+    let (half_width, half_height) = (width / 2, height / 2);
+    let row = width as usize * 3;
+    let mut half = Vec::with_capacity(half_width as usize * half_height as usize * 4);
+    for two in rgb.chunks_exact(row * 2) {
+        let (upper, lower) = two.split_at(row);
+        for (above, below) in upper.chunks_exact(6).zip(lower.chunks_exact(6)) {
+            let mean = |c: usize| {
+                let sum = light[above[c] as usize]
+                    + light[above[c + 3] as usize]
+                    + light[below[c] as usize]
+                    + light[below[c + 3] as usize];
+                value[(sum >> 6) as usize]
+            };
+            half.extend_from_slice(&[mean(0), mean(1), mean(2), 255]);
+        }
+    }
+    drop(rgb);
+    let mut upright = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(half_width, half_height, half)?);
+    upright.apply_orientation(turned);
+    let upright = upright.into_rgba8();
+    let (width, height) = upright.dimensions();
+    Some((width, height, Zeroizing::new(upright.into_raw())))
+}
+
 /// What the local state says about a file, and the session it was read for.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenFileFacts {

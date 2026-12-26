@@ -137,10 +137,18 @@ pub(crate) fn this_pc() -> String {
 }
 
 impl Opening {
+    /// The photo grid's picture is on screen: the file itself is still on its way, and takes its place.
+    pub(super) fn show_first(&mut self, first: rune::Pixels) {
+        self.first = None;
+        self.picture = Some(first);
+        self.holds = true;
+    }
+
     /// Stop everything of this opening: the download is cancelled, the picture released, an answer on its way
     /// dropped (its text overwritten).
     pub(super) fn end(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.first = None;
         self.picture = None;
         // The worker that holds the document ends when nobody asks any more: the document and its bytes go.
         self.pages = None;
