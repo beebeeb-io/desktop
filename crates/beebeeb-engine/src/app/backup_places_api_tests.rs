@@ -306,6 +306,7 @@ fn a_folder_in_a_share_says_so_and_names_what_is_not_shared_yet() {
     const OPENS: &str = "b0000000-0000-4000-8000-0000000000b2";
     const CLOSED: &str = "b0000000-0000-4000-8000-0000000000b3";
     const CLOSED_FOLDER: &str = "b0000000-0000-4000-8000-0000000000b4";
+    const HELD: &str = "b0000000-0000-4000-8000-0000000000b5";
     let rig = rigged(true);
     let db = StateDb::open(&rig.path).unwrap();
     let inside = Some(SHARED);
@@ -315,6 +316,11 @@ fn a_folder_in_a_share_says_so_and_names_what_is_not_shared_yet() {
     put_shared(&db, CLOSED_FOLDER, "/Shared with me/Trip/b4", inside, ItemKind::Folder, true);
     // An own file whose name does not open is not somebody else's to share.
     db.set_name_unreadable(PLAIN_FILE, true).unwrap();
+    // A copy is here, and only a newer version does not open.
+    put_shared(&db, HELD, "/Shared with me/Trip/held.txt", inside, ItemKind::File, true);
+    let mut held = db.get_file_contract_state(HELD).unwrap().unwrap();
+    held.local_hash = Some("h".into());
+    db.set_file_contract_state(&held).unwrap();
     drop(db);
 
     let shared = rig.engine.backup_places_for(rig.session, inside).unwrap();
