@@ -357,13 +357,11 @@ impl State {
         let target = m.target();
         // What the target already holds, where it can be read.
         if let Ok(there) = self.source.list(target.id.as_deref()) {
-            for item in &m.items {
-                let others = there.items.iter().map(|o| (o.name.as_str(), o.is_folder));
-                if let Some(taken) = names::taken(&item.name, others) {
-                    m.error = Some(taken.message());
-                    self.actions.dialog = Some(Dialog::Move(m));
-                    return;
-                }
+            let others = there.items.iter().map(|o| (o.name.as_str(), o.is_folder));
+            if let Some(taken) = names::first_taken(m.items.iter().map(|item| item.name.as_str()), others) {
+                m.error = Some(taken.message());
+                self.actions.dialog = Some(Dialog::Move(m));
+                return;
             }
         }
         let for_photos = m.purpose == Purpose::PhotosMove;
@@ -373,7 +371,8 @@ impl State {
             Ok(()) => {
                 self.forget_undo();
                 if self.listing.folder.id != target.id {
-                    self.listing.items.retain(|row| !m.items.iter().any(|i| i.id == row.id));
+                    let moved: std::collections::HashSet<&str> = m.items.iter().map(|i| i.id.as_str()).collect();
+                    self.listing.items.retain(|row| !moved.contains(row.id.as_str()));
                     self.clear_selection();
                 }
                 self.focus_list(tx);
@@ -465,11 +464,14 @@ impl State {
             return;
         }
         let typed = self.actions.name_edit.text.clone();
-        let there = self.source.list(new.parent.as_deref()).ok();
-        let others = there
-            .iter()
-            .flat_map(|l| l.items.iter())
-            .map(|i| (i.name.as_str(), i.is_folder));
+        // The rows of the folder shown are here; another folder (asked from Move) is read. A name neither knows of is
+        // refused by the source.
+        let read = (self.listing.folder.id != new.parent).then(|| self.source.list(new.parent.as_deref()).ok());
+        let there = match &read {
+            None => &self.listing.items[..],
+            Some(there) => there.as_ref().map_or(&[][..], |there| &there.items[..]),
+        };
+        let others = there.iter().map(|i| (i.name.as_str(), i.is_folder));
         let name = match names::check_on(self.actions.host, &typed, others) {
             Ok(name) => name,
             Err(why) => {
