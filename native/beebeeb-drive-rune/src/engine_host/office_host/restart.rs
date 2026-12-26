@@ -341,8 +341,12 @@ impl<S: Starter> Worker<S> {
         true
     }
 
-    /// The restarted helper has opened: said once.
+    /// The document is open. An editing session needs its section no more: it has no Try again, and a restart opens
+    /// what [`Held`] keeps. A restarted helper: said once.
     pub(super) fn opened_after_restart(&mut self) {
+        if !matches!(self.mode, Mode::View) {
+            self.doc = Doc::Gone;
+        }
         self.rs.restarting = false;
         self.rs.open_fails = 0;
         if let Some((at, from_snapshot)) = self.rs.restored.take() {
