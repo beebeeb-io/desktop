@@ -498,7 +498,6 @@ pub(super) async fn sweep_auto_resolutions(app: &Host, bridge: &Arc<EngineBridge
 
         tracing::info!(
             file_id = %entry.file_id,
-            path = %entry.path,
             elapsed_secs = now.saturating_sub(detected),
             "auto-resolving conflict (24h elapsed) via Keep Both"
         );

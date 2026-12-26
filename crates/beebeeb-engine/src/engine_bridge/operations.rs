@@ -8,6 +8,8 @@ const RESTS_SECS: i64 = 2;
 /// How often a queue step is asked for the contents of one file, in seconds. What is saved in between goes with the next
 /// tick, so a program that saves every few seconds does not make a version each time.
 const SAVED_AGAIN_SECS: i64 = 30;
+/// The files whose last save is remembered for it, at most.
+const SAVED_KEPT: usize = 1_000;
 
 /// The changes made here that no queue step was asked for yet. In memory only: the ticks send them as well.
 #[derive(Default)]
@@ -22,21 +24,35 @@ static NEW_CHANGES: std::sync::LazyLock<std::sync::Mutex<NewChanges>> = std::syn
 
 /// A change made here is being queued: the runner sends it once it rested, not at its next tick.
 fn note_new_change(op: &PendingOperation) {
-    let now = now_secs();
-    let mut new = NEW_CHANGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if op.kind == OperationKind::UploadVersion
         && let Some(file_id) = &op.file_id
     {
-        new.saved.retain(|_, at| (now - *at).abs() < SAVED_AGAIN_SECS);
-        if new.saved.contains_key(file_id) {
-            return;
-        }
-        new.saved.insert(file_id.clone(), now);
+        return note_new_contents(file_id, op.next_retry_at);
     }
     // A rename in the sync folder on Windows waits for what a safe save still does (`queue_local_rename_guarded`).
     let is_a_place = matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile);
     let rests = if cfg!(target_os = "windows") && is_a_place { RENAME_SETTLE_SECS + 1 } else { RESTS_SECS };
-    new.due.insert(op.next_retry_at.max(now) + rests);
+    let mut new = NEW_CHANGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    new.due.insert(op.next_retry_at.max(now_secs()) + rests);
+}
+
+/// [`note_new_change`] for the contents of the file `file_id`, due at `due_at`. A file made or saved in Finder on a Mac is
+/// queued without an op of its own here (`StateDb::accept_finder_write`), and is told by this alone.
+pub(super) fn note_new_contents(file_id: &str, due_at: i64) {
+    let now = now_secs();
+    let mut new = NEW_CHANGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if new.saved.get(file_id).is_some_and(|at| (now - *at).abs() < SAVED_AGAIN_SECS) {
+        return;
+    }
+    // Let go of now and then only: a large folder that is copied in comes here for each of its files.
+    if new.saved.len() >= SAVED_KEPT {
+        new.saved.retain(|_, at| (now - *at).abs() < SAVED_AGAIN_SECS);
+        if new.saved.len() >= SAVED_KEPT {
+            new.saved.clear();
+        }
+    }
+    new.saved.insert(file_id.to_string(), now);
+    new.due.insert(due_at.max(now) + RESTS_SECS);
 }
 
 /// Whether a change made here may be sent since this was last asked. The runner's look every second (`runner/soon.rs`).
