@@ -406,7 +406,11 @@ extension BeebeebProviderItem {
         } else {
             words = item.protectedWriteReason ?? deleteWords
         }
-        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: shown(words))
+        // Definitive, as every other refusal here (`BeebeebIPCError.daemonRejected`): an error the system does not list is
+        // retried without end.
+        return NSError(
+            domain: NSFileProviderErrorDomain, code: NSFileProviderError.cannotSynchronize.rawValue, userInfo: shown(words)
+        )
     }
 }
 

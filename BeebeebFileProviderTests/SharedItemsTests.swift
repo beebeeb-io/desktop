@@ -120,9 +120,9 @@ func runSharedItemsChecks() {
         for field: NSFileProviderItemFields in [.filename, .parentItemIdentifier, .contents] {
             let refusal = BeebeebProviderItem.protectedRefusal(changedFields: field, newParent: .rootContainer, model: { folder })
             try expect(
-                refusal?.domain == NSCocoaErrorDomain && refusal?.code == NSFileWriteNoPermissionError
+                refusal?.domain == NSFileProviderErrorDomain && refusal?.code == NSFileProviderError.cannotSynchronize.rawValue
                     && refusal?.localizedDescription == folderWords,
-                "no permission with the words for \(field.rawValue), got \(String(describing: refusal))"
+                "refused for good with the words for \(field.rawValue), got \(String(describing: refusal))"
             )
         }
         try expect(BeebeebProviderItem.protectedRefusal(changedFields: .tagData, model: { folder }) == nil, "a tag goes ahead")
