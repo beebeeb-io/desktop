@@ -21,7 +21,7 @@ describe('release-native-macos workflow', () => {
   })
 
   test('one set of notes for Windows and macOS: the Windows workflow never asks for the "not in this release" line', () => {
-    expect(windowsText).toContain('release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md\n')
+    expect(windowsText).toContain('release-channel-checks.mjs notes "$RELEASE_VERSION" "$RELEASE_CHANNEL" RELEASE_NOTES.md --ready\n')
     expect(windowsText).not.toContain('--no-macos')
   })
 
