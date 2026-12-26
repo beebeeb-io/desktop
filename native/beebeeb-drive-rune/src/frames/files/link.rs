@@ -140,6 +140,11 @@ impl State {
 /// clipboard and is said; a link that was not made is said, with what its Try again asks for. `true`: something
 /// was said.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    // A folder opened where no `Tx` was at hand (the sidebar, a link), or whose rows waited for their places in the
+    // Backups tree: its list is put where it is to stand.
+    if super::reset::on_files_route(s) && !crate::frames::search::holds_back(s) {
+        s.place_list(tx);
+    }
     let landed = std::mem::take(&mut s.actions.link.landed);
     let any = !landed.is_empty();
     // Nothing landed and the source has no link on its way any more: the answer of that press was dropped with

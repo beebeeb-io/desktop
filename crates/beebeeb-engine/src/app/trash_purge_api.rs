@@ -9,7 +9,8 @@
 //! person's call (`person_session`, under the session-write lock); a session that moved on since (a lock, a sign-out,
 //! another sign-in), or a locked screen (also for a turn read while it was locked), is [`PurgeError::NotSignedIn`],
 //! and nothing (more) is sent. Stops at the first item that fails: the ones before it are
-//! gone for good, and [`Purged::done`] says how many.
+//! gone for good, and [`Purged::done`] says how many. What is gone leaves this computer's rows with the account's
+//! changes, which name each item, as for one deleted elsewhere: the whole list is not asked for.
 //!
 //! [`Engine::purge_trash_for`] BLOCKS on the handle's runtime: call it from a worker thread, never the UI thread.
 //!
@@ -148,7 +149,10 @@ impl<C: CredentialStores> Engine<C> {
                 .flatten()
             };
             let Some(token) = token else {
-                return self.purged(done, Some(PurgeError::NotSignedIn));
+                return Purged {
+                    done,
+                    error: Some(PurgeError::NotSignedIn),
+                };
             };
             let base = self.config.api_base.trim_end_matches('/').to_string();
             let sent = self
@@ -159,19 +163,15 @@ impl<C: CredentialStores> Engine<C> {
                     done += 1;
                     progress(done);
                 }
-                Err(error) => return self.purged(done, Some(error)),
+                Err(error) => {
+                    return Purged {
+                        done,
+                        error: Some(error),
+                    };
+                }
             }
         }
-        self.purged(done, None)
-    }
-
-    /// Ask the sync engine to take the server's list again when anything was deleted (also when a later item failed),
-    /// and when the last delete is not confirmed (it may have gone through).
-    fn purged(&self, done: usize, error: Option<PurgeError>) -> Purged {
-        if done > 0 || error == Some(PurgeError::NotConfirmed) {
-            self.request_resnapshot();
-        }
-        Purged { done, error }
+        Purged { done, error: None }
     }
 }
 

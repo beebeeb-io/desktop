@@ -97,7 +97,7 @@ mod tests;
 #[cfg(test)]
 mod uploads_tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use crate::State;
@@ -422,6 +422,21 @@ impl State {
         rows.into_iter().filter(|&i| i < self.listing.items.len()).collect()
     }
 
+    /// The items of the selection, in no order and without a copy: what a frame or an open menu asks of a selection of
+    /// thousands of rows.
+    pub(super) fn selected_here(&self) -> impl Iterator<Item = &DriveItem> {
+        let lead = self.selected.filter(|row| !self.actions.selection.contains(row));
+        let rows = self.actions.selection.iter().copied().chain(lead);
+        rows.filter_map(|row| self.listing.items.get(row))
+    }
+
+    /// The one selected item, when exactly one is. For a draw and a menu: at most two rows are looked at.
+    pub(super) fn only_selected(&self) -> Option<&DriveItem> {
+        let mut items = self.selected_here();
+        let only = items.next()?;
+        items.next().is_none().then_some(only)
+    }
+
     /// A plain click, or an arrow: this row alone.
     pub fn select_only(&mut self, row: usize) {
         if row >= self.listing.items.len() {
@@ -683,12 +698,13 @@ impl State {
 
     /// Select the rows with these ids; the keyboard is on the last of them.
     pub(super) fn select_ids(&mut self, ids: &[String]) {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let rows: BTreeSet<usize> = self
             .listing
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| ids.contains(&item.id))
+            .filter(|(_, item)| ids.contains(item.id.as_str()))
             .map(|(i, _)| i)
             .collect();
         self.selected = rows.iter().next_back().copied();
@@ -723,8 +739,8 @@ impl State {
         if self.refused_without_session() {
             return;
         }
-        // An open still out never showed: the folder Back returns to is the one shown, once.
-        if !self.folder_reads.opening() {
+        // An open still out that showed nothing: the folder Back returns to is the one shown, once.
+        if !self.folder_reads.unseen() {
             self.files.back.push(self.listing.folder.id.clone());
         }
         self.actions.forward.clear();
@@ -751,13 +767,28 @@ impl State {
     /// Shows the folder with this id: read on the worker when the running app wired one, at once otherwise. With a
     /// worker the route changes on the press (title, path, selection): the folder's last rows from this session's
     /// cache show at once and the read merges into them; without them the list is skeleton rows until the answer
-    /// ([`State::take_opened`]).
+    /// ([`State::take_opened`]). The list stands at its top.
     fn show_folder(&mut self, id: Option<String>) {
+        self.show_folder_at(id, 0.0);
+    }
+
+    /// [`State::show_folder`] for Back and Forward: the list stands where the folder was left.
+    fn return_to_folder(&mut self, id: Option<String>) {
+        let place = self.folder_reads.places.get(&id).copied().unwrap_or(0.0);
+        self.show_folder_at(id, place);
+    }
+
+    fn show_folder_at(&mut self, id: Option<String>, place: f32) {
         let account = self.shell.app.account().map(str::to_owned);
+        let (stood, waited) = (self.list_place(), self.skeleton());
+        let read = self.list_error.is_none() && !self.folder_reads.unseen();
         if self.folder_reads.ask(id.clone(), account.clone(), reread::ReadFor::Open) {
+            if !waited {
+                self.folder_reads.places.insert(self.listing.folder.id.clone(), stood);
+            }
+            self.folder_reads.place = Some(place);
             // A reveal asked before this open is the folder left's.
             self.actions.reveal = None;
-            let cached = self.folder_reads.cache.get(account.as_deref(), id.as_deref());
             // The pressed folder's own row says how many items it holds: the skeleton draws that many (dm-173).
             let known = self
                 .listing
@@ -766,16 +797,54 @@ impl State {
                 .find(|i| Some(&i.id) == id.as_ref())
                 .and_then(|i| i.child_count)
                 .and_then(|n| usize::try_from(n).ok());
-            self.folder_reads.opening = Some(reread::Opening { cached: cached.is_some(), known });
-            self.listing = cached.unwrap_or_else(|| self.route_of(&id));
+            // The rows left wait in the cache for the next open of their folder, as they stand; the ones that wait there
+            // for this folder show now. Moved, never copied: a folder can hold tens of thousands.
+            let route = self.route_of(&id);
+            let left = std::mem::replace(&mut self.listing, route);
+            if read {
+                self.folder_reads.cache.put(account.as_deref(), left);
+            }
+            let rows = self.folder_reads.cache.take(account.as_deref(), id.as_deref());
+            let cached = rows.is_some();
+            self.folder_reads.opening = Some(reread::Opening { cached, known });
+            if let Some(rows) = rows {
+                self.listing = rows;
+            }
             self.list_error = None;
             self.entered();
             // The places of a Backups folder are read beside the folder (never plain rows, then protected).
             self.tell_folder_shown();
+            // Most folders are read well within a frame: their rows show with the press, and no skeleton before them.
+            if !cached && let Some((asked, read, error)) = self.folder_reads.take_within(reread::SOON) {
+                asked.log_shown(read.items.len(), error.is_none());
+                if let Some(y) = self.take_opened(read, error) {
+                    self.folder_reads.place = Some(y);
+                }
+            }
             return;
         }
         (self.listing, self.list_error) = crate::load(self.source.as_ref(), id.as_deref());
         self.entered();
+    }
+
+    /// The list of a folder just opened, put in its place in the frame of the press when its rows show already. One that
+    /// is still read is put there with its rows ([`State::take_opened`]).
+    pub(crate) fn place_list(&mut self, tx: &mut Tx) {
+        if self.skeleton() {
+            return;
+        }
+        let Some(y) = self.folder_reads.place.take() else {
+            return;
+        };
+        if !crate::frames::global::grid::on(self) {
+            self.actions.list_scroll.set(y);
+            return tx.scroll_to_y("rows", y);
+        }
+        // A grid is put at the line of the folder Back came from, else at its top.
+        match self.selected.and_then(|row| self.listing.items.get(row - row % self.global.grid.columns.max(1))) {
+            Some(first) => tx.scroll_into_view(format!("grid-line-{}", first.id)),
+            None => tx.scroll_to_y("grid", 0.0),
+        }
     }
 
     /// The route of a folder not read yet: its title and path, with no rows.
@@ -824,14 +893,6 @@ impl State {
         self.folder_reads.opening.and_then(|o| o.known)
     }
 
-    /// Keeps the folder shown for the next open of it (the last 32 of this session).
-    pub(crate) fn remember_listing(&mut self) {
-        if self.list_error.is_none() {
-            let account = self.shell.app.account().map(str::to_owned);
-            self.folder_reads.cache.put(account.as_deref(), self.listing.clone());
-        }
-    }
-
     /// The answer of a folder opened on the worker: it replaces the rows, as an open made at once does (or merges
     /// into the cached rows shown from the press). An item to reveal that was asked for while it was out is selected
     /// in it. Returns the scroll that puts it in view.
@@ -842,7 +903,8 @@ impl State {
     ) -> Option<f32> {
         let opening = self.folder_reads.opening.take();
         if opening.is_some_and(|o| o.cached) && listing.folder.id == self.listing.folder.id {
-            return self.take_reread(listing, error).1;
+            let scroll = self.take_reread(listing, error).1;
+            return self.place_opened(scroll);
         }
         let reveal = self.actions.reveal.take();
         (self.listing, self.list_error) = match error {
@@ -850,9 +912,21 @@ impl State {
             None => (listing, None),
         };
         self.entered();
-        self.remember_listing();
         self.actions.reveal = reveal;
-        self.apply_reveal()
+        let scroll = self.apply_reveal();
+        self.place_opened(scroll)
+    }
+
+    /// Where the list of the folder opened is to stand: `scroll`, else what the open asked for. The shell puts it there
+    /// when Files draws its rows now; it waits for [`State::place_list`] while skeleton rows stand in for them, in a grid
+    /// and in Backups.
+    fn place_opened(&mut self, scroll: Option<f32>) -> Option<f32> {
+        use crate::shell::app::{Screen, Section};
+        let place = scroll.or(self.folder_reads.place);
+        let files = matches!(self.shell.app.screen(), Screen::Drive(route) if route.section == Section::Files);
+        let drawn = files && !self.skeleton() && !crate::frames::global::grid::on(self);
+        self.folder_reads.place = place.filter(|_| !drawn);
+        place.filter(|_| drawn)
     }
 
     /// Back, leaving the folder shown to Forward.
@@ -866,11 +940,13 @@ impl State {
                 return false;
             };
             self.actions.forward.push(here.clone());
-            self.show_folder(parent);
+            self.return_to_folder(parent);
             // The folder left is the row selected in the one Back returns to: once the read on the worker lands
             // (`take_opened`), or at once when it is already there.
             self.actions.reveal = here;
-            self.apply_reveal();
+            if let Some(y) = self.apply_reveal() {
+                self.folder_reads.place = Some(y);
+            }
             return true;
         }
         if !self.go_back() {
@@ -895,10 +971,10 @@ impl State {
         let Some(id) = self.actions.forward.pop() else {
             return false;
         };
-        if !self.folder_reads.opening() {
+        if !self.folder_reads.unseen() {
             self.files.back.push(self.listing.folder.id.clone());
         }
-        self.show_folder(id);
+        self.return_to_folder(id);
         true
     }
 
@@ -942,6 +1018,7 @@ impl State {
         };
         if let Some(id) = folder {
             self.open_folder(Some(id));
+            self.place_list(tx);
             return true;
         }
         if files.is_empty() {

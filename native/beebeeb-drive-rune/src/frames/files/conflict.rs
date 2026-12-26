@@ -62,8 +62,8 @@ impl State {
     /// Opening a file that waits for a choice opens the choice instead. `false`: the selection
     /// is not one such file.
     pub fn review_selected_conflict(&mut self) -> bool {
-        let id = match &self.selected_items()[..] {
-            [only] if !only.is_folder && waits(self, &only.id) => only.id.clone(),
+        let id = match self.only_selected() {
+            Some(only) if !only.is_folder && waits(self, &only.id) => only.id.clone(),
             _ => return false,
         };
         self.actions.conflicts_done = 0;

@@ -94,22 +94,16 @@ pub fn status_words(s: &State) -> Option<String> {
     if !offline(s) || s.listing.items.is_empty() {
         return None;
     }
-    let count = |status: &str| {
-        s.listing
-            .items
-            .iter()
-            .filter(|i| i.place() == Some(status))
-            .count()
-    };
+    let (on_this_pc, kept, online) = super::window::places_of(s);
     Some(format!(
         concat!(
             "{} on ",
             beebeeb_engine::device_word!(),
             " \u{00B7} {} available offline \u{00B7} {} need a connection"
         ),
-        count("on_this_pc"),
-        count("available_offline"),
-        s.listing.items.iter().filter(|i| i.is_online_only()).count()
+        on_this_pc,
+        kept,
+        online
     ))
 }
 

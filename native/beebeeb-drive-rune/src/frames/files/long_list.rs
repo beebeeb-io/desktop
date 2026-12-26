@@ -56,6 +56,11 @@ pub fn sort_key(name: &str) -> String {
     sort_chars(name).collect()
 }
 
+/// The order of two names by their [`sort_key`]s, without building either.
+pub(super) fn compare_names(a: &str, b: &str) -> std::cmp::Ordering {
+    sort_chars(a).cmp(sort_chars(b))
+}
+
 /// Whether `name` starts with `wanted` (a [`sort_key`]), by what [`sort_key`] would say, without building the key of a
 /// name: a key typed in a folder of thousands of rows asks this of each row up to the one it stops at.
 pub(super) fn starts_with_key(name: &str, wanted: &str) -> bool {
