@@ -5,6 +5,8 @@
 //! entry of that name. A folder of the person's own that is called the same in the account keeps its name there and gets
 //! another place here ([`own_leaf`]).
 
+use std::collections::HashMap;
+
 /// Its name, in the sync folder and in front of the path of every shared row.
 pub(crate) const NAME: &str = "Shared with me";
 
@@ -50,7 +52,58 @@ pub(crate) fn beside(name: &str, file_id: &str) -> String {
     format!("{} ({})", name.trim_matches('/'), end.to_ascii_lowercase())
 }
 
+/// The name on this PC of the shared folder `file_id`, which its owner calls `name`. Two shares can have one name, and what
+/// is put in a folder goes to the people of that folder, so each has a place of its own: the second one gets
+/// [`beside`]'s name and keeps it. `places`: where the shared items are now, by id, each as [`place_of`] gives it.
+pub(crate) fn shared_leaf(name: String, file_id: &str, places: &HashMap<String, String>) -> String {
+    if !ON_DISK {
+        return name;
+    }
+    let (here, other_name) = (place_of(&name), beside(&name, file_id));
+    let own = places.get(file_id);
+    if own == Some(&here) {
+        return name;
+    }
+    let taken = places.iter().any(|(id, place)| id != file_id && *place == here);
+    if taken || own == Some(&place_of(&other_name)) { other_name } else { name }
+}
+
+/// The place of the shared item called `leaf`, whatever its case.
+pub(crate) fn place_of(leaf: &str) -> String {
+    format!("{NAME}/{}", leaf.trim_matches('/')).to_lowercase()
+}
+
 /// Whether nothing of the person's own can get the name `name` in the folder `parent_id` here.
 pub(crate) fn has_the_name(parent_id: Option<&str>, name: &str) -> bool {
     ON_DISK && parent_id.is_none() && is_container(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: &str = "4a823d35-3ae2-4fc7-8266-76209640a001";
+    const SECOND: &str = "4a823d35-3ae2-4fc7-8266-76209640a002";
+
+    #[test]
+    fn two_shared_folders_with_one_name_have_two_places_and_keep_them() {
+        let mut places = HashMap::new();
+        let mut look = |name: &str, id: &str| {
+            let leaf = shared_leaf(name.to_string(), id, &places);
+            places.insert(id.to_string(), place_of(&leaf));
+            leaf
+        };
+        assert_eq!(look("Budget", FIRST), "Budget");
+        assert_eq!(look("budget", SECOND), "budget (a002)");
+        // In whatever order the next list names them, and by the name the folder has here.
+        assert_eq!(look("budget", SECOND), "budget (a002)");
+        assert_eq!(look("budget (a002)", SECOND), "budget (a002)");
+        assert_eq!(look("Budget", FIRST), "Budget");
+        // Another name of its owner's is free.
+        assert_eq!(look("Plans", SECOND), "Plans");
+
+        // The first share ended: the second one stays where it is.
+        let alone = HashMap::from([(SECOND.to_string(), place_of("Budget (a002)"))]);
+        assert_eq!(shared_leaf("Budget".into(), SECOND, &alone), "Budget (a002)");
+    }
 }

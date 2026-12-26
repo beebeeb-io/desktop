@@ -1262,6 +1262,13 @@ impl EngineBridge {
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
         let mut accepted = false;
         let mut back = 0;
+        // Where each share is now: two folders with one name do not become one here.
+        let mut places = HashMap::new();
+        for root in &roots {
+            if let Some(leaf) = self.db.get_file(&root.file_id)?.and_then(|row| kept_shared_leaf(&row)) {
+                places.insert(root.file_id.clone(), crate::shared_container::place_of(&leaf));
+            }
+        }
 
         for root in &roots {
             accepted |= self.db.get_file(&root.file_id)?.is_none();
@@ -1321,6 +1328,10 @@ impl EngineBridge {
             if unreadable && let Some(name) = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf) {
                 display_name = name;
             }
+            if root.is_folder && !root.claimed {
+                display_name = crate::shared_container::shared_leaf(display_name, &root.file_id, &places);
+            }
+            places.insert(root.file_id.clone(), crate::shared_container::place_of(&display_name));
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
