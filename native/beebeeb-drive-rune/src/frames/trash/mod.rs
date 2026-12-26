@@ -638,7 +638,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             }),
                         None => el().key("empty"),
                     },
-                ),
+                )
+                // Its keys are the places: the same for as many rows.
+                .virtual_rows_version(items.len()),
         );
         let mut body = col().key("list-body");
         if let Some(e) = emptying {
