@@ -14,7 +14,14 @@ fn is_word(c: char) -> bool {
 }
 
 fn same(a: char, b: char, match_case: bool) -> bool {
-    a == b || (!match_case && a.to_lowercase().eq(b.to_lowercase()))
+    if a == b || match_case {
+        return a == b;
+    }
+    // Every place of the text is asked, at every draw with the find bar open: two plain letters need no look-up.
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    a.to_lowercase().eq(b.to_lowercase())
 }
 
 /// Match ranges: ascending, non-overlapping, on char boundaries. An empty needle matches nothing.
