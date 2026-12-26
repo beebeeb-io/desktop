@@ -2105,7 +2105,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     /// has none). The same check as every hand-over of a file to another app.
     fn kept_path(&self, id: PhotoId) -> Option<std::path::PathBuf> {
         let file_id = self.file_of(id)?.id.clone();
-        if !self.engine.is_syncing() {
+        // As the published view says it: `Engine::is_syncing` waits for a start or a stop that is under way.
+        if self.engine.view().start != beebeeb_engine::sync_view::Start::Running {
             return None;
         }
         let root = self.engine.sync_root().ok()?;
