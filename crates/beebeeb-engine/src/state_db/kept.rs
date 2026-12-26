@@ -2,16 +2,12 @@
 //! size for a line that only needs the numbers (the native Sync pane). Never one query per row over the whole file
 //! list (review of desktop#377, P2-2). Pure reads.
 
+use super::fp_shared::IN_FINDER_SQL;
 use super::*;
 
 /// A row is kept when its own pin says so, or it inherits one (`FileContractState::effective_pin_state`).
 const KEPT_SQL: &str = "(pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
      AND status != 'trashing'";
-
-/// On a Mac Finder holds a file another person shares only while it has the folder "Shared with me": while the mark of
-/// `fp_shared.rs` names a version.
-const IN_FINDER_SQL: &str = "(namespace != 'shared_with_me'
-     OR EXISTS(SELECT 1 FROM sync_state WHERE key = 'fp_shared' AND value != 'gone'))";
 
 /// How much this PC keeps: the top-most kept items (a kept folder counts once, not its contents) and the bytes of
 /// every kept file.

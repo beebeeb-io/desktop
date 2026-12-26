@@ -959,8 +959,7 @@ mod tests {
                     assert_eq!(bridge.ask_finder_for_kept(&state, false, &|| true).unwrap(), 0);
                 });
             });
-            let asked = port.0.lock().unwrap().clone();
-            asked
+            port.0.lock().unwrap().clone()
         };
         assert_eq!(asked_for("in"), ["in", FP_SHARED_WITH_ME, "share"]);
         assert_eq!(asked_for("alone"), ["alone", FP_SHARED_WITH_ME, "alone"]);

@@ -17,6 +17,10 @@ pub const FP_SHARED_WITH_ME: &str = "namespace:shared_with_me";
 const KEY: &str = "fp_shared";
 const GONE: &str = "gone";
 
+/// Whether Finder has a row: every own one, and somebody else's while the mark ([`KEY`], not [`GONE`]) names a version.
+pub(super) const IN_FINDER_SQL: &str = "(namespace != 'shared_with_me'
+     OR EXISTS(SELECT 1 FROM sync_state WHERE key = 'fp_shared' AND value != 'gone'))";
+
 const LIVE: &str = "namespace = 'shared_with_me' AND status != 'trashing' AND TRIM(path, '/') != ''";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

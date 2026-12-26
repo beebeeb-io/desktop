@@ -10,7 +10,7 @@ impl EngineBridge {
         let Some(parent_id) = parent_id else {
             return Ok(None);
         };
-        if parent_id == "namespace:shared_with_me" {
+        if parent_id == crate::state_db::fp_shared::FP_SHARED_WITH_ME {
             return Err(anyhow::anyhow!(
                 "Shared with me is read-only at the namespace root; open an editable shared folder first"
             )
@@ -292,7 +292,8 @@ impl EngineBridge {
                     // Route it through the same status flip as every other
                     // failure in this function.
                     set_failed();
-                    return Err(anyhow::anyhow!("create dest dir {}: {e}", parent.display()));
+                    let said = format!("create dest dir {}: {e}", parent.display());
+                    return Err(anyhow::Error::new(e).context(said));
                 }
                 // Write via an O_NOFOLLOW handle (task 1247): the containment
                 // guard at the top of this fn is a check-then-use, and there is
@@ -350,7 +351,8 @@ impl EngineBridge {
                 buf.zeroize();
                 if let Err(e) = write_result {
                     set_failed();
-                    return Err(anyhow::anyhow!("write {}: {e}", dest_path.display()));
+                    let said = format!("write {}: {e}", dest_path.display());
+                    return Err(anyhow::Error::new(e).context(said));
                 }
                 // Task 1640: the bytes just written (one atomic rename: the whole file) are the
                 // content this device agrees with the server on, at the version the download
