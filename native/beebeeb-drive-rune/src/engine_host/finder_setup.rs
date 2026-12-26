@@ -322,6 +322,10 @@ fn remove_on(
     config: Option<&Path>,
     trigger: Trigger,
 ) -> Result<(), String> {
+    // Owed from the start: the app can be quit while the removal still runs, and the next start then does it first.
+    if matches!(trigger, Trigger::SignOut) {
+        set_removal_owed(config, true);
+    }
     match wait(handle.remove(trigger, REMOVE_WAIT)) {
         Ok(removal) => {
             set_removal_owed(config, false);
@@ -330,9 +334,6 @@ fn remove_on(
         }
         Err(failure) => {
             let message = failure.message.clone();
-            if matches!(trigger, Trigger::SignOut) {
-                set_removal_owed(config, true);
-            }
             note_kept(config, failure.kept_location("finder setup removal"));
             Err(message)
         }
