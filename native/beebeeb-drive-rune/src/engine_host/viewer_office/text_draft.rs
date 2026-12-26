@@ -290,6 +290,7 @@ pub(crate) fn on_session_end(ending: SessionEnding) {
                 let _tap = lock(&draft.tap);
                 lock(&draft.typed).ended = true;
             }
+            super::recovery::end_drafts();
         }
     }
     office_host::on_session_end(ending);

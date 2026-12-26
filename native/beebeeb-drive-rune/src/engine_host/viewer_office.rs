@@ -894,6 +894,9 @@ pub(crate) struct OfficeView {
     copies: Vec<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
+    /// it at once.
+    drafts_soon: bool,
     /// An earlier editing of the file, kept on this PC, is offered over the document and not answered yet: the document
     /// takes no change, because the draft of one would take that one's place. `None`: not looked at yet.
     offer: Cell<Option<bool>>,
@@ -1059,9 +1062,10 @@ impl OfficeView {
         let host = Box::new(Live::new(OfficeHost::open_edit_scratch(
             helper, kind, bytes, wake, scratch,
         ))) as Box<dyn Host>;
-        let view = OfficeView::editing_on(host, kind);
+        let mut view = OfficeView::editing_on(host, kind);
         // The app's editing session has a window to draw the answer to a key once its pixels are in.
         view.set_hold(Some(HOLD_FOR_PIXELS));
+        view.drafts_soon = true;
         view
     }
 
@@ -1117,6 +1121,7 @@ impl OfficeView {
             failed: Vec::new(),
             copies: Vec::new(),
             tap: None,
+            drafts_soon: false,
             offer: Cell::new(None),
             held: Some(0),
             wake: None,
@@ -1719,7 +1724,11 @@ impl OfficeView {
                 } => {
                     self.held = Some(content);
                     if let Some(tap) = &mut self.tap {
-                        tap.keep(&bytes);
+                        if self.drafts_soon {
+                            tap.keep_soon(bytes);
+                        } else {
+                            tap.keep(&bytes);
+                        }
                     }
                 }
                 HostEdit::Saved {
