@@ -350,6 +350,19 @@ impl DesktopBackupHost {
         }
     }
 
+    /// Whether this device has records of `c`, from one row where that says it: a folder of 300,000 files has as many.
+    /// That read leaves out a record whose file was found changed, so only when it finds none are they all read.
+    pub fn has_records(&self, c: &Category) -> Result<bool, HostError> {
+        let (db, key) = (self.bridge.db(), c.key());
+        if let Some(owner) = db.backup_owner_key().map_err(db_error("records"))? {
+            let first = db.backup_change_rows(&owner, &key, "", 1).map_err(db_error("records"))?;
+            if !first.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(!db.backup_records(&key).map_err(db_error("records"))?.is_empty())
+    }
+
     /// fd-12: the regular pass lists only the folders whose digest changed, the rest from `cache` (the scheduler's,
     /// for this engine run).
     pub fn with_digest_cache(mut self, cache: SharedDigestCache) -> Self {

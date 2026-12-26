@@ -476,10 +476,7 @@ pub async fn run_passes_with_digests(
             // One tree per pass: the stop decision, the records' rebuild and (cached) the pass all read it. RE3-a: it is
             // the kept listing of an earlier pass (one `/sync/ops` read, no listing) unless the records are to be
             // rebuilt or the kept one cannot be used; a full listing is one snapshot, never one request per folder.
-            let records_empty = bridge
-                .db()
-                .backup_records(&category.key())
-                .map_or(true, |records| records.is_empty());
+            let records_empty = host.has_records(&category).map_or(true, |has| !has);
             let rebuild = records_empty && !folder_id().is_some_and(|id| super::tree_cache::rebuilt(&id.to_string()));
             let (tree, clock) = match host.device_tree_for_pass(&category, rebuild).await {
                 Ok(listed) => listed,
@@ -722,8 +719,7 @@ pub async fn rebuild_records_if_empty(
     tree: &beebeeb_backup::DeviceTree,
     clock: beebeeb_core::backup::RebuildClock,
 ) -> Result<usize, beebeeb_backup::HostError> {
-    use beebeeb_backup::BackupHost;
-    if !host.records(category).await?.is_empty() {
+    if host.has_records(category)? {
         return Ok(0);
     }
     // RE3-a: rebuilt once per backup and process. Records that stay empty (nothing on the server matches the folder
