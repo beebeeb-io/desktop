@@ -123,7 +123,7 @@ impl State {
         self.close_dialog(tx);
         // A Mac's chooser is the viewer's: the file's page says how far Finder's copy is and what became of the press.
         if cfg!(all(target_os = "macos", not(test))) && crate::frames::viewers::open_item(self, &panel.item) {
-            if let Some(ui) = crate::frames::viewers::ui(self) {
+            if let Some(ui) = crate::frames::viewers::ui(self).filter(|ui| ui.file.id == panel.item.id) {
                 ui.intent(crate::frames::viewers::Intent::ChooseApp);
             }
             return;
