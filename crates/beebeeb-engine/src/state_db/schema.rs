@@ -133,8 +133,9 @@ impl StateDb {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| ReadOnlyOpenError::classify(&e))?;
         let db = Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0));
-        // The listing statement itself, for no rows: it names every column a listing reads.
-        db.children_paged(None, 0, 0)
+        // The listing statement itself, for no rows: it names every column a listing reads. Of a folder no row is in: at
+        // the top it counted what is in every folder there first.
+        db.children_paged(Some(""), 0, 0)
             .map_err(|e| ReadOnlyOpenError::classify(&e))?;
         Ok(db)
     }
