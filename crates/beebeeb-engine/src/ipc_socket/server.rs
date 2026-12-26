@@ -800,14 +800,13 @@ impl Connection {
 
     async fn sync_anchor(&self) -> IpcResponse {
         let db = self.db.clone();
-        on_blocking_response(move || IpcResponse::FileProviderSyncAnchor {
+        on_blocking_response(move || match db.fp_last_anchor() {
             // The persistent cursor survives extension process death (it
             // lives in state.db); nil only when nothing ever changed.
-            anchor: db
-                .fp_last_anchor()
-                .ok()
-                .flatten()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(anchor) => IpcResponse::FileProviderSyncAnchor {
+                anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            },
+            Err(_) => engine_busy(),
         })
         .await
     }
