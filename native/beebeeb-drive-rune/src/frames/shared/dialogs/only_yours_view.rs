@@ -2,7 +2,7 @@
 //! that says what it ended in, and the same files in the window People.
 
 use super::kit;
-use super::only_yours::{self, Held, Screen};
+use super::only_yours::{self, Ask, Held, Screen};
 use super::view::{cap, leading, standard, trailing};
 use super::{Dialog, close, dismiss, on_key};
 use crate::State;
@@ -14,12 +14,18 @@ use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::{kit as ui_kit, toast};
 use beebeeb_engine::app::shares_api::{OnlyYours, OnlyYoursItem};
 use rune::{Cx, El, col, el, row};
+use std::borrow::Cow;
+use std::rc::Rc;
 
 /// The key of the Share button on the question.
 const SHARE_KEY: &str = "only-share";
 /// The rows of files are at least this high, however low the window is; the people take at most this much.
 const FILES_MIN: f32 = 152.0;
 const PEOPLE_MAX: f32 = 262.0;
+/// From more items than this only the rows in view are built, so that a folder with thousands of files opens, scrolls and
+/// ticks at once. About a row's height: its name, its second line and the room around them.
+const LONG: usize = 100;
+const ITEM_ROW: f32 = 49.0;
 /// About what a person's row takes, and all that is not a list: the caption bar, the title and its line, the banner, the
 /// headings, the line above the buttons, the buttons and the room around the card.
 const PERSON_ROW: f32 = 44.0;
@@ -54,6 +60,30 @@ fn scrolls(key: &str, rows: El, max_h: f32) -> El {
         .max_h(max_h)
         .scroll(rune::ScrollSpec { stick_bottom: false })
         .child(rows)
+}
+
+/// The folder whose question shows.
+fn asked(s: &State) -> Option<&Ask> {
+    s.frames.shared.fields.only_yours.current()
+}
+
+/// The rows of a long list, built as they come into view (`virtual_rows`). `key` and `build`: of the row at this place,
+/// from the state as it is then.
+fn long_rows(
+    n: usize,
+    name: &str,
+    count: usize,
+    key: impl Fn(&State, usize) -> Option<String> + 'static,
+    build: impl Fn(&State, usize) -> Option<El> + 'static,
+) -> El {
+    kit::rows(n, name, Vec::new()).child(
+        col().key(format!("list-{n}-long")).w_full().growth(rune::GrowthSpec::default()).virtual_rows(
+            count,
+            ITEM_ROW,
+            move |s: &State, i| Cow::Owned(key(s, i).unwrap_or_else(|| format!("row-oob-{i}"))),
+            move |s: &State, i| build(s, i).unwrap_or_else(|| el().key("empty")),
+        ),
+    )
 }
 
 /// One tickable row of the question: a checkbox with the item's name and its second line.
@@ -205,21 +235,42 @@ fn card(s: &State, t: &Theme) -> El {
             body.push(ui_kit::label("only-banner-sub", &line, kit::NOTE, t.text_tertiary).wrap());
         }
     }
-    let mut rows = Vec::new();
-    if let Some(words) = only_yours::all_row(a) {
-        rows.push(all_row(&words, a.all_chosen(), busy, t));
-    }
-    for item in &a.shown.items {
-        rows.push(only_row(
-            item,
-            &only_yours::item_sub(a, item),
-            a.chosen.contains(&item.id),
-            a.folders_above(item),
-            a.left_out_above(item),
-            busy,
-            t,
-        ));
-    }
+    let all = only_yours::all_row(a).map(|words| (words, a.all_chosen()));
+    let places = a.places();
+    let rows = if a.shown.items.len() > LONG {
+        // The All row stands before the items.
+        let (first, t) = (usize::from(all.is_some()), *t);
+        long_rows(
+            5,
+            NAME,
+            a.shown.items.len() + first,
+            move |s, i| match i.checked_sub(first) {
+                None => Some("only-all".to_string()),
+                Some(at) => Some(format!("only-{}", asked(s)?.shown.items.get(at)?.id)),
+            },
+            move |s, i| {
+                let Some(at) = i.checked_sub(first) else {
+                    let (words, checked) = all.as_ref()?;
+                    return Some(all_row(words, *checked, busy, &t));
+                };
+                let a = asked(s)?;
+                let item = a.shown.items.get(at)?;
+                let (depth, left_out) = places.get(at).copied()?;
+                let checked = a.chosen.contains(&item.id);
+                Some(only_row(item, &only_yours::item_sub(a, item), checked, depth, left_out, busy, &t))
+            },
+        )
+    } else {
+        let mut rows = Vec::new();
+        if let Some((words, checked)) = &all {
+            rows.push(all_row(words, *checked, busy, t));
+        }
+        for (item, (depth, left_out)) in a.shown.items.iter().zip(places) {
+            let checked = a.chosen.contains(&item.id);
+            rows.push(only_row(item, &only_yours::item_sub(a, item), checked, depth, left_out, busy, t));
+        }
+        kit::rows(5, NAME, rows)
+    };
     let who = who_rows(held, &a.shown, t);
     let people_h = (who.len() as f32 * PERSON_ROW).min(PEOPLE_MAX);
     let files_h = (s.actions.window.1 - FIXED - people_h).max(FILES_MIN);
@@ -227,7 +278,7 @@ fn card(s: &State, t: &Theme) -> El {
         5,
         NAME,
         Some(only_yours::heading(a)),
-        scrolls("only-files", kit::rows(5, NAME, rows), files_h),
+        scrolls("only-files", rows, files_h),
         only_yours::total(a).as_deref(),
         t,
     ));
@@ -271,43 +322,52 @@ fn card(s: &State, t: &Theme) -> El {
     standard(NAME, 480.0, &title, Some(&line), body, leading(vec![not_now, share]), t)
 }
 
+/// The folder `share` with the files in it only the person can open; `None`: there are none.
+fn only_in<'a>(s: &'a State, share: &str) -> Option<&'a OnlyYours> {
+    let folders = s.frames.shared.source.only_yours();
+    folders.iter().find(|folder| folder.root_id == share).filter(|folder| !folder.items.is_empty())
+}
+
+/// One of those files: its name, and its size and day or why it can't be shared.
+fn only_file(item: &OnlyYoursItem, t: &Theme) -> El {
+    let detail = match &item.can_share {
+        Ok(()) => only_yours::size_and_day(item),
+        Err(why) => only_yours::why_not(why),
+    };
+    let id = &item.id;
+    col()
+        .key(format!("only-file-{id}"))
+        .role("listitem")
+        .label(format!("{}, {detail}", item.name))
+        .w_full()
+        .gap(space::S2)
+        .px(space::S12)
+        .py(space::S8)
+        .child(ui_kit::label(format!("only-file-{id}-title"), &item.name, type_::ITEM_TITLE, t.text).wrap())
+        .child(ui_kit::label(format!("only-file-{id}-sub"), &detail, type_::CAPTION, t.text_tertiary).wrap())
+}
+
 /// "Only you can open" in the window People of the folder `share`: its files, and the button that opens the question
 /// about them.
 pub(super) fn in_people(s: &State, n: usize, share: &str, t: &Theme) -> Vec<El> {
     const NAME: &str = "Only you can open";
-    let Some(folder) = s.frames.shared.source.only_yours_of(share).filter(|folder| !folder.items.is_empty()) else {
+    let Some(folder) = only_in(s, share) else {
         return Vec::new();
     };
-    let rows: Vec<El> = folder
-        .items
-        .iter()
-        .map(|item| {
-            let detail = match &item.can_share {
-                Ok(()) => only_yours::size_and_day(item),
-                Err(why) => only_yours::why_not(why),
-            };
-            let id = &item.id;
-            col()
-                .key(format!("only-file-{id}"))
-                .role("listitem")
-                .label(format!("{}, {detail}", item.name))
-                .w_full()
-                .gap(space::S2)
-                .px(space::S12)
-                .py(space::S8)
-                .child(ui_kit::label(format!("only-file-{id}-title"), &item.name, type_::ITEM_TITLE, t.text).wrap())
-                .child(ui_kit::label(format!("only-file-{id}-sub"), &detail, type_::CAPTION, t.text_tertiary).wrap())
-        })
-        .collect();
+    let rows = if folder.items.len() > LONG {
+        let (keyed, built, t) = (share.to_string(), share.to_string(), *t);
+        long_rows(
+            n,
+            NAME,
+            folder.items.len(),
+            move |s, i| Some(format!("only-file-{}", only_in(s, &keyed)?.items.get(i)?.id)),
+            move |s, i| Some(only_file(only_in(s, &built)?.items.get(i)?, &t)),
+        )
+    } else {
+        kit::rows(n, NAME, folder.items.iter().map(|item| only_file(item, t)).collect())
+    };
     let able: Vec<&OnlyYoursItem> = folder.items.iter().filter(|item| item.can_share.is_ok()).collect();
-    let mut out = vec![kit::list(
-        n,
-        NAME,
-        Some(NAME),
-        scrolls("only-files", kit::rows(n, NAME, rows), PEOPLE_MAX),
-        None,
-        t,
-    )];
+    let mut out = vec![kit::list(n, NAME, Some(NAME), scrolls("only-files", rows, PEOPLE_MAX), None, t)];
     if !able.is_empty() {
         let words = only_yours::people_share_words(able.len(), able.iter().all(|item| item.is_folder));
         let root = share.to_string();
