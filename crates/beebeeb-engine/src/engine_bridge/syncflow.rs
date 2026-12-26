@@ -1076,6 +1076,12 @@ async fn sync_tick_pull(
 
     applied_item_ids
         .extend(apply_ops_page(bridge, sync_root, &ops.ops, cursor, now_secs, false, &mut conflicts).await?);
+    // One answer holds 1,000 changes. When more wait, the next tick comes right after this one, not after 30 s: the
+    // copy of a large folder on another device is here in a minute, not in half an hour.
+    let reached = bridge.db().get_sync_cursor()?.unwrap_or(cursor);
+    if reached > cursor && ops.head_seq.is_some_and(|head| head > reached) {
+        bridge.transfers().ask_pull_now();
+    }
     Ok(SyncTickOutcome {
         conflicts,
         applied_item_ids: dedupe(applied_item_ids),
@@ -1086,14 +1092,15 @@ async fn sync_tick_pull(
 }
 
 /// Apply a page of the change log in order, advancing the cursor to the last op that
-/// landed. Task 2272: an op that fails to apply holds the cursor just before
-/// it (the ops after it wait too, so order is kept) and is tried again after a
-/// back-off; one that keeps failing is parked with words and a re-snapshot
-/// brings its item level. It is never stepped over silently.
+/// landed. Task 2272: an op that fails to apply is tried again after a back-off; one that
+/// keeps failing is parked with words and a re-snapshot brings its item level. It is never
+/// stepped over silently. 0.9.6: until then it is left out with what hangs on it, and the
+/// changes of other items go on.
 ///
 /// `beside` (the pull beside a queue step, `beside_pull.rs`): an op whose item still has something to send is left
-/// out, with every later op of that item; the cursor stays before the first of them, and what is applied past it is
-/// remembered, so no pull applies it a second time. Only the ids whose item changed are returned then.
+/// out as well. With an op that is left out goes every later op of that item, and of what it puts in a folder that is
+/// left out; the cursor stays before the first of them, and what is applied past it is remembered, so no pull applies it
+/// a second time. Beside a step only the ids whose item changed are returned.
 pub(super) async fn apply_ops_page(
     bridge: &EngineBridge,
     sync_root: &Path,
@@ -1105,6 +1112,8 @@ pub(super) async fn apply_ops_page(
 ) -> anyhow::Result<Vec<String>> {
     let mut applied_item_ids: Vec<String> = Vec::new();
     let mut left_out: HashSet<String> = HashSet::new();
+    // Those of them whose op did not apply: what goes into such a folder has no place yet.
+    let mut failed: HashSet<String> = HashSet::new();
     let mut move_left_out = false;
     let mut max_seq = cursor;
     // Of the trashes and restores of one item in a page only the last counts: with the first of a trash and a restore, the
@@ -1115,6 +1124,7 @@ pub(super) async fn apply_ops_page(
         .filter(|op| in_or_out(op))
         .filter_map(|op| Some((op.payload["id"].as_str()?, op.seq_id)))
         .collect();
+    let few_restores = ops.iter().filter(|op| op.op_type == "file_restore").count() <= RESTORES_ASKED_EACH;
     for original in ops {
         if bridge.applied_ahead.holds(original.seq_id) {
             if left_out.is_empty() {
@@ -1122,27 +1132,51 @@ pub(super) async fn apply_ops_page(
             }
             continue;
         }
-        if let Some(retry_at) = op_retry_pending(sync_root, original.seq_id, now_secs) {
+        let item = original.payload["id"].as_str().unwrap_or_default().to_string();
+        let waits_for_its_retry = op_retry_pending(sync_root, original.seq_id, now_secs);
+        if let Some(retry_at) = waits_for_its_retry {
             tracing::info!(
                 seq_id = original.seq_id,
                 retry_in_secs = retry_at - now_secs,
                 "sync_tick: an op that failed to apply is waiting for its retry; the cursor stays before it"
             );
-            break;
         }
-        let item = original.payload["id"].as_str().unwrap_or_default().to_string();
         // The trash of a folder takes along what is in it, and a move that was left out may be one into it: it waits too.
-        let after_a_move = beside
-            && move_left_out
+        let after_a_move = move_left_out
             && matches!(original.op_type.as_str(), "file_trash" | "file_delete")
             && bridge.db().get_file(&item)?.is_some_and(|row| row.is_dir());
-        if beside && (after_a_move || left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+        let into_a_failed = ["parent_id", "new_parent_id"]
+            .iter()
+            .filter_map(|parent| original.payload[*parent].as_str())
+            .any(|parent| failed.contains(parent));
+        if waits_for_its_retry.is_some() || into_a_failed {
+            failed.insert(item.clone());
+        }
+        if failed.contains(&item)
+            || after_a_move
+            || left_out.contains(&item)
+            || (beside && bridge.waits_for_the_queue(original)?)
+        {
             move_left_out |= bridge.moves_its_item(original)?;
             left_out.insert(item);
             continue;
         }
         let prepared = match prepare_owned_sync_op(bridge, original).await {
             Ok(prepared) => prepared,
+            // The server says this one item is wrong, and it answers for the others: as an op that does not apply.
+            Err(error) if is_about_its_item(&error) => {
+                bridge.owner_key_scope().check()?;
+                if waits_for_another_try(bridge, sync_root, original, &error, now_secs)? {
+                    move_left_out |= bridge.moves_its_item(original)?;
+                    failed.insert(item.clone());
+                    left_out.insert(item);
+                } else if left_out.is_empty() {
+                    max_seq = max_seq.max(original.seq_id);
+                } else {
+                    bridge.applied_ahead.add(original.seq_id);
+                }
+                continue;
+            }
             // What was applied before it is told now: the next pull beside finds those items as they are and names none.
             Err(error) if beside && !applied_item_ids.is_empty() => {
                 tracing::warn!(
@@ -1153,6 +1187,14 @@ pub(super) async fn apply_ops_page(
                 break;
             }
             Err(error) => return Err(error.into()),
+        };
+        let restored = if few_restores
+            && original.op_type == "file_restore"
+            && last_in_or_out.get(item.as_str()) == Some(&original.seq_id)
+        {
+            restored_file(bridge, &item).await
+        } else {
+            None
         };
         bridge.owner_key_scope().check()?;
         // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
@@ -1170,10 +1212,13 @@ pub(super) async fn apply_ops_page(
         };
         let overtaken =
             in_or_out(original) && last_in_or_out.get(item.as_str()).is_some_and(|last| *last > original.seq_id);
-        let Some(op) = prepared.filter(|_| !overtaken) else {
+        let Some(mut op) = prepared.filter(|_| !overtaken) else {
             done(&mut max_seq);
             continue;
         };
+        if let Some(row) = restored {
+            op.payload = row;
+        }
         let before = if beside { bridge.item_as_listed(&item)? } else { None };
         match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
@@ -1183,33 +1228,15 @@ pub(super) async fn apply_ops_page(
                 }
                 done(&mut max_seq);
             }
-            Err(e) => match note_op_apply_failure(sync_root, &op, &e, now_secs) {
-                OpFailure::Retry { attempts, retry_at } => {
-                    tracing::warn!(
-                        error = %e,
-                        op_type = %op.op_type,
-                        seq_id = op.seq_id,
-                        attempts,
-                        retry_in_secs = retry_at - now_secs,
-                        "sync_tick: op apply error; the cursor stays before it and it is tried again"
-                    );
-                    break;
-                }
-                OpFailure::Parked(parked) => {
-                    tracing::error!(
-                        op_type = %parked.op_type,
-                        seq_id = parked.seq_id,
-                        item_id = %parked.item_id,
-                        attempts = parked.attempts,
-                        "sync_tick: {}",
-                        parked.words
-                    );
-                    // The snapshot is authoritative: it carries the item's state, so the
-                    // change the op described still reaches this PC.
-                    bridge.db().request_resnapshot()?;
+            Err(e) => {
+                if waits_for_another_try(bridge, sync_root, &op, &e, now_secs)? {
+                    move_left_out |= bridge.moves_its_item(original)?;
+                    failed.insert(item.clone());
+                    left_out.insert(item);
+                } else {
                     done(&mut max_seq);
                 }
-            },
+            }
         }
     }
     if max_seq > cursor {
@@ -1218,6 +1245,75 @@ pub(super) async fn apply_ops_page(
         forget_op_failures_through(sync_root, max_seq);
     }
     Ok(applied_item_ids)
+}
+
+/// An op that did not apply, or whose item the server would not say. `true`: it is tried again later. `false`: it failed
+/// too often and is parked.
+fn waits_for_another_try(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    op: &crate::api_client::SyncOp,
+    error: &EngineError,
+    now_secs: i64,
+) -> anyhow::Result<bool> {
+    match note_op_apply_failure(sync_root, op, error, now_secs) {
+        OpFailure::Retry { attempts, retry_at } => {
+            tracing::warn!(
+                error = %error,
+                op_type = %op.op_type,
+                seq_id = op.seq_id,
+                attempts,
+                retry_in_secs = retry_at - now_secs,
+                "sync_tick: op apply error; the cursor stays before it and it is tried again"
+            );
+            Ok(true)
+        }
+        OpFailure::Parked(parked) => {
+            tracing::error!(
+                op_type = %parked.op_type,
+                seq_id = parked.seq_id,
+                item_id = %parked.item_id,
+                attempts = parked.attempts,
+                "sync_tick: {}",
+                parked.words
+            );
+            // The snapshot is authoritative: it carries the item's state, so the
+            // change the op described still reaches this PC.
+            bridge.db().request_resnapshot()?;
+            Ok(false)
+        }
+    }
+}
+
+/// Whether the server refused to say what one item is, or cannot: the line is good and it answers for the others.
+fn is_about_its_item(error: &EngineError) -> bool {
+    let EngineError::Api(error) = error else {
+        return false;
+    };
+    error_http_status(error)
+        .is_some_and(|status| status == 500 || ((400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429)))
+}
+
+/// How many restores of one page are looked up one by one. With more of them a list of the whole account is asked for.
+const RESTORES_ASKED_EACH: usize = 20;
+
+/// A restore names its item and nothing else. This is the restored file `id` as the account has it now, so that one file
+/// needs no list of the whole account. `None` (the list is asked for, as always): this PC holds no row of it, it is a
+/// folder, it is in the Trash again or not whole, or the server did not say.
+async fn restored_file(bridge: &EngineBridge, id: &str) -> Option<serde_json::Value> {
+    if bridge.db().get_file(id).ok().flatten()?.is_dir() {
+        return None;
+    }
+    let asked = [serde_json::json!({ "id": id })];
+    let prepared = bridge.prepare_owned_rows(&asked).await.ok()?.pop().filter(|prepared| prepared.readable)?;
+    let mut row = prepared.row;
+    let version = row["download_version"]["version_number"].as_i64()?;
+    let whole = row["is_folder"].as_bool() == Some(false)
+        && row["is_trashed"].as_bool() == Some(false)
+        && row["is_uploading"].as_bool() != Some(true)
+        && row["name_encrypted"].is_string();
+    row["version_number"] = version.into();
+    whole.then_some(row)
 }
 
 /// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
@@ -1998,8 +2094,9 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
 ///   * `file_rename` / `folder_rename` → update the leaf name (re-derives path),
 ///   * `file_move`   / `folder_move`   → re-parent the row,
 ///   * `file_trash`  / `file_delete`   → remove the local mirror row,
-///   * `file_restore`                  → request a re-snapshot ({id}-only payload
-///     can't rebuild the row; the authoritative snapshot re-materialises it).
+///   * `file_restore`                  → out of the Trash; a file with its row as the account
+///     has it (`restored_file`), else a re-snapshot is requested ({id}-only payload can't
+///     rebuild the row; the authoritative snapshot re-materialises it).
 ///
 /// Each op payload is `{ id, … }`. For create/update/rename/move we synthesise a
 /// `serde_json::Value` row and feed it through the SAME `process_metadata_row`
@@ -2167,11 +2264,24 @@ pub(super) fn apply_sync_op(
                 put_back_unsent(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
-            bridge.db().request_resnapshot()?;
-            tracing::info!(
-                file_id = %id,
-                "sync_tick: file_restore op — scheduling re-snapshot to re-materialise the row"
-            );
+            // 0.9.6: the file itself came with the op (`restored_file`): it says all a list would say of it.
+            let is_live = bridge
+                .db()
+                .get_file(id)?
+                .is_some_and(|row| row.status != crate::state_db::FileStatus::Trashing);
+            if is_live && payload["name_encrypted"].is_string() {
+                if let ParentPath::At(parent_rel) = parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?
+                    && process_metadata_row(bridge, payload, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()
+                {
+                    applied.push(id.to_string());
+                }
+            } else {
+                bridge.db().request_resnapshot()?;
+                tracing::info!(
+                    file_id = %id,
+                    "sync_tick: file_restore op — scheduling re-snapshot to re-materialise the row"
+                );
+            }
         }
         "file_rename" | "folder_rename" => {
             // Re-key the leaf name. Build a row carrying the NEW name_encrypted so

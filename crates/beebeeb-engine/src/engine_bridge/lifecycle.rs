@@ -401,8 +401,8 @@ impl EngineBridge {
 
     /// The due work of one step: listed for its scope, in the queue's order.
     fn list_due(&self, scope: StepScope<'_>, at: i64) -> anyhow::Result<Vec<PendingOperation>> {
-        let mut due = self.db.list_due_operations(at)?;
-        due.retain(|op| scope.takes(op));
+        let mut due = self.db.list_due_operations(at.saturating_add(super::line_waits::look_ahead_secs()))?;
+        due.retain(|op| scope.takes(op) && super::line_waits::is_due(op, at));
         // A Mac's list has no parent gate (`DUE_PARENT_GATE_SQL`), and the folder's create is not in the list of one
         // file: a change in a folder that is not made yet, and every later change of that file, is left to the runner's
         // step, which makes the folder first.
@@ -699,14 +699,14 @@ impl EngineBridge {
         // Read again under the guard: the list may be minutes old, and another step may have sent this op since and
         // recorded a failure. Its backoff holds here too.
         match self.db.get_operation(&op.op_id)? {
-            Some(fresh) if fresh.next_retry_at <= clock.present() => *op = fresh,
+            Some(fresh) if super::line_waits::is_due(&fresh, clock.present()) => *op = fresh,
             _ => return Ok(Start::Skip),
         }
         // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
         // read. Asked under the guard above, which is held until that time is set.
         if op.kind == OperationKind::TrashFile
             && let Some(trash) = self.db.get_operation(&op.op_id)?
-            && trash.next_retry_at > clock.present()
+            && !super::line_waits::is_due(&trash, clock.present())
         {
             return Ok(Start::Skip);
         }
@@ -1252,6 +1252,7 @@ impl EngineBridge {
                             log_queue_state_moved(&op.op_id, "attempt");
                             return Ok(Settled::Moved);
                         }
+                        super::line_waits::note_failed_try(&op.op_id, &error, next_retry_at);
                         if uses_up_attempts && attempts >= op.max_attempts {
                             // A File Provider write parked by the queue's rule: its line, once,
                             // after the record committed. A 409 says so on its own line above.
