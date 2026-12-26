@@ -342,6 +342,39 @@ async fn a_folder_of_forty_back_before_its_own_delete_is_all_live() {
     assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
 }
 
+/// 0.9.6: a folder is back while the deletes in it still come in: those handled after the first look at it are taken back
+/// at the second one, and a delete after that counts.
+#[tokio::test]
+async fn deletes_handled_after_the_folder_was_seen_back_are_taken_back_too() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000005{n:05}");
+    let rel = |n: usize| format!("Reports/f{n}.txt");
+    for n in 0..6 {
+        f.file(&id(n), &rel(n), Some(OLD), FileStatus::CloudOnly, 3);
+    }
+    let folder = f.root.join("Reports");
+    fs::create_dir_all(&folder).unwrap();
+    f.bridge.trash_hold.delete_arrived();
+    for n in 0..3 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    f.bridge.folder_is_back(&f.root, &folder, OLD);
+    for n in 3..5 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    f.bridge.folder_is_back(&f.root, &folder, OLD);
+    for n in 0..5 {
+        assert_ne!(f.status(&id(n)), FileStatus::Trashing, "file {n} is live again");
+    }
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+
+    f.deleted(&f.root.join(rel(5)), Some(&id(5))).await;
+    assert_eq!(f.status(&id(5)), FileStatus::Trashing);
+    assert_eq!(f.ops().iter().filter(|op| op.kind == OperationKind::TrashFile).count(), 1);
+}
+
 /// 0.9.6: three files deleted in a folder that stays, one of them put back: only that one is live again.
 #[tokio::test]
 async fn one_file_put_back_brings_only_itself() {

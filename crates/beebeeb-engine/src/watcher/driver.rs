@@ -32,6 +32,8 @@ pub enum NotifyEvent {
     /// 0.9.4: the change journal says that a folder of the account is gone ([`local_folders`]). Not from a callback;
     /// judged once more here, then handled as a `Delete`.
     FolderGone(GoneFolder),
+    /// 0.9.6: the folder at `path` is the item `item` again (it was put back). It stands behind the deletes told before it.
+    FolderBack { path: PathBuf, item: String },
 }
 
 /// Owned handle to the running upload driver. Dropping it signals BOTH the
@@ -181,6 +183,12 @@ pub(super) async fn debounce_loop(
                 match maybe_event {
                     // `as_delete` gives none.
                     Some(NotifyEvent::FolderGone(_)) => {}
+                    // The deletes told before it that were handled after the scan saw the folder back.
+                    Some(NotifyEvent::FolderBack { path, item }) => {
+                        if path.is_dir() {
+                            bridge.folder_is_back(&sync_root, &path, &item);
+                        }
+                    }
                     Some(NotifyEvent::CloseCompletion(path)) => {
                         // Debounce: record/refresh the settle timer for this path.
                         pending.insert(path, Instant::now());

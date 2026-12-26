@@ -908,6 +908,7 @@ impl Folders {
         }
         for (path, item) in back {
             bridge.folder_is_back(sync_root, &path, &item);
+            tell_back(path, item);
         }
     }
 
@@ -1202,4 +1203,15 @@ fn tell(folders: Vec<GoneFolder>) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = folders;
+}
+
+/// Queue the folder that came back behind the deletes already told: those in it that are handled after the look at it are
+/// taken back too.
+fn tell_back(path: PathBuf, item: String) {
+    #[cfg(target_os = "windows")]
+    if let Some(events) = crate::windows_cf::notify_sender() {
+        let _ = events.send(NotifyEvent::FolderBack { path, item });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (path, item);
 }
