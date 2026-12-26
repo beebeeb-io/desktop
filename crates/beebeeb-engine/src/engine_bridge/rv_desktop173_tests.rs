@@ -230,7 +230,9 @@ async fn rv173_canonical_auth_and_server_errors_still_retry() {
             .unwrap()
             .rv_routes
             .insert(format!("/api/v1/files/{ID}"), (status, b"{}".to_vec()));
-        assert!(sync_tick_outcome(&f.bridge, &f.root).await.is_err());
+        // A refused sign-in stops the pull. What the server refuses to say of one item leaves that item for a later try,
+        // and the changes of other items go on (0.9.6).
+        assert_eq!(sync_tick_outcome(&f.bridge, &f.root).await.is_err(), status == 401);
         assert_eq!(
             f.bridge.db.get_sync_cursor().unwrap(),
             cursor,
@@ -243,6 +245,7 @@ async fn rv173_canonical_auth_and_server_errors_still_retry() {
             .unwrap()
             .rv_routes
             .insert(format!("/api/v1/files/{ID}"), (404, b"{}".to_vec()));
+        crate::engine_bridge::syncflow::expire_sync_op_backoff_for_test(&f.root);
         sync_tick_outcome(&f.bridge, &f.root).await.unwrap();
         assert_eq!(f.bridge.db.get_sync_cursor().unwrap(), cursor.map(|n| n + 2));
         assert!(f.bridge.db.get_file(ID).unwrap().is_none());
