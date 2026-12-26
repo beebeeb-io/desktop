@@ -119,9 +119,10 @@ pub enum OpsVerdict {
     FolderTouched,
 }
 
-/// Op types that only add (a create, a new version): our own uploads, which a kept listing need not see.
-fn adds_only(op_type: &str) -> bool {
-    matches!(op_type, "file_create" | "folder_create" | "file_update")
+/// Op types that leave a kept listing right: what only adds (a create, a new version: our own uploads), and the dates of
+/// a photo, which a listing does not have.
+fn leaves_the_listing(op_type: &str) -> bool {
+    matches!(op_type, "file_create" | "folder_create" | "file_update" | "file_dates")
 }
 
 /// Judge `ops` against `listing` (and the device folder `device`).
@@ -136,7 +137,7 @@ pub fn verdict(listing: &KeptListing, device: &str, ops: &[crate::api_client::Sy
     let files: HashSet<String> = listing.tree.files.iter().map(|f| f.remote_id.to_string()).collect();
     let mut verdict = OpsVerdict::Quiet;
     for op in ops {
-        if adds_only(&op.op_type) {
+        if leaves_the_listing(&op.op_type) {
             continue;
         }
         let ids = ["id", "file_id", "folder_id"].map(|field| op.payload[field].as_str());
@@ -187,7 +188,11 @@ mod tests {
             verdict(
                 &listing,
                 "dev",
-                &[op("file_create", &other), op("file_update", &file.to_string())]
+                &[
+                    op("file_create", &other),
+                    op("file_update", &file.to_string()),
+                    op("file_dates", &file.to_string())
+                ]
             ),
             OpsVerdict::Quiet
         );

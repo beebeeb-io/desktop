@@ -49,6 +49,14 @@ impl ContentRecord {
         }
     }
 
+    /// This record with its own day, else `day`: a seal never loses the day to a record without one.
+    pub fn or_day(self, day: Option<i64>) -> Self {
+        Self {
+            taken_ms: self.taken_ms.or(day),
+            ..self
+        }
+    }
+
     fn metadata(&self) -> NameMetadata {
         NameMetadata {
             name: String::new(),

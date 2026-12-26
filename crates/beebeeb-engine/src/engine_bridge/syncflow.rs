@@ -2605,6 +2605,12 @@ pub(super) fn synthesize_op_row(
             .unwrap_or(false);
 
     let mut row = serde_json::json!({ "id": id, "is_folder": is_folder });
+    // What the prepare pass opened of a request row goes along; that pass drops these two when the server sends them.
+    for field in [crate::owner_keys::OPENED_NAME, crate::owner_keys::OPENED_DAY] {
+        if let Some(value) = payload.get(field).filter(|value| !value.is_null()) {
+            row[field] = value.clone();
+        }
+    }
 
     // name_encrypted: op-provided wins (create/rename carry it). A MOVE op carries
     // NO name blob, and the `files` table does NOT persist `name_encrypted`, so it

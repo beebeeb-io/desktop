@@ -171,7 +171,7 @@ pub(super) fn newest_material(
         && let Some(version) = opened.version
         && stored.version.is_none_or(|current| version.counter > current.counter)
     {
-        return Ok((key, ContentRecord::of(&opened), Some(published)));
+        return Ok((key, ContentRecord::of(&opened).or_day(stored.taken_ms), Some(published)));
     }
     Ok((key, stored, stored_name))
 }

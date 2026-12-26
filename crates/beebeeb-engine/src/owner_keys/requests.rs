@@ -21,6 +21,10 @@ use crate::api_client::ApiClient;
 use beebeeb_core::encrypt::NameMetadata;
 use beebeeb_core::kdf::{FileKey, MasterKey};
 
+/// Fields the prepare pass adds in memory to a request row whose name core opened; never taken from the server.
+pub(crate) const OPENED_NAME: &str = "opened_request_name";
+pub(crate) const OPENED_DAY: &str = "opened_request_day_ms";
+
 /// A 2236 request upload row's envelope fields (L12). The row is an owner-class
 /// item whose content key is the request key `C`, not a derived key.
 pub struct RequestUploadFields {
@@ -66,13 +70,12 @@ pub(crate) struct RequestKeys {
 }
 
 impl RequestKeys {
-    /// Build from `GET /api/v1/file-requests`; a failure is an empty set, so a
-    /// request row stays unavailable rather than failing the pass.
-    pub(crate) async fn load(api: &ApiClient) -> Self {
+    /// Build from `GET /api/v1/file-requests`. A failure is an error; the prepare
+    /// pass reads it as an empty set, so a request row stays unavailable there
+    /// rather than failing the pass.
+    pub(crate) async fn load(api: &ApiClient) -> anyhow::Result<Self> {
         let mut keys = Self::default();
-        let Ok(body) = api.list_file_requests().await else {
-            return keys;
-        };
+        let body = api.list_file_requests().await?;
         for row in body["file_requests"].as_array().cloned().unwrap_or_default() {
             let (Some(id), Some(wrapped), Some(nonce)) = (
                 row["id"].as_str(),
@@ -85,7 +88,7 @@ impl RequestKeys {
                 keys.wrapped.insert(id.to_string(), (wrapped, nonce));
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// A request row's keys through core (§15): the class and encrypted-name
@@ -144,7 +147,7 @@ impl crate::engine_bridge::EngineBridge {
             return Ok(EnvelopeOutcome::Absent);
         };
         if cached.is_none() {
-            *cached = Some(RequestKeys::load(self.api()).await);
+            *cached = Some(RequestKeys::load(self.api()).await.unwrap_or_default());
         }
         let Some(found) = cached.as_mut().and_then(|keys| keys.row_keys(master, row)) else {
             return Ok(EnvelopeOutcome::Unresolved);

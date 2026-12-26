@@ -548,7 +548,7 @@ fn temp_beside(edit: &RefusedEdit, place: &Path) -> Result<PathBuf, &'static str
 }
 
 /// This PC's name in the copy's; a name that no file may have, or none, is "this PC".
-fn device_in_name() -> String {
+pub(super) fn device_in_name() -> String {
     crate::runner::device_name()
         .map(|name| name.trim().to_string())
         .filter(|name| {
