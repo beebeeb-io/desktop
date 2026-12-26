@@ -39,6 +39,8 @@ pub struct State {
     pub(crate) storage_refused: bool,
     /// The read in flight, stamped with the account that asked.
     pub(crate) storage_pending: Option<super::storage_view::Pending>,
+    /// Whether the figure is read again after a check that changed something.
+    pub(crate) storage_age: super::storage_view::Age,
     pub(crate) selected: Option<usize>,
     pub(crate) search: TextEdit,
     pub(crate) sidebar_section: SidebarSection,
@@ -146,6 +148,7 @@ fn opened_on(
         storage_reader: None,
         storage_refused: false,
         storage_pending: None,
+        storage_age: Default::default(),
         selected,
         search: TextEdit::new(""),
         sidebar_section: SidebarSection::Files,
@@ -383,8 +386,8 @@ pub fn init_on_engine_with<C: CredentialStores>(
     s
 }
 
-/// [`init_on_engine_with`] with nothing read ahead (the tests' windows).
-#[cfg(test)]
+/// [`init_on_engine_with`] with nothing read ahead (the tests' windows, and `examples/bench_large.rs`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn init_on_engine<C: CredentialStores>(shell: Shell, engine: Arc<Engine<C>>) -> State {
     init_on_engine_with(shell, engine, None)
 }

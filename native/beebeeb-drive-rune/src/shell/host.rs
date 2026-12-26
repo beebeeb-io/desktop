@@ -880,6 +880,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         crate::frames::shared::after_a_check(s);
         crate::frames::this_pc::after_a_check(s);
         crate::frames::trash::after_a_check(s);
+        // What was sent or deleted counts in the storage figure of the sidebar.
+        super::storage_view::after_a_check(s);
     }
     // The folder shown, read again once a check finished: the first sync's files (R1.1), and what arrived since.
     changed |= take_folder_read(s, tx);
