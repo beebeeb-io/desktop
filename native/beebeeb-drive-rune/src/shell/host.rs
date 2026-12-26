@@ -791,7 +791,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::update_notice::follow(s);
-    changed |= super::crash_notice::poll(s);
+    changed |= super::crash_notice::poll(s, tx);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
     // The account switcher's list, when a request of it ended.
