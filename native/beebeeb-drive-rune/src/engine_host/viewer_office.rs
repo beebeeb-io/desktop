@@ -695,8 +695,8 @@ impl Pictures {
         !self.legacy() && is_backdrop(key)
     }
 
-    /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: an edit sent after
-    /// the ask cancelled it already (`OfficeView::sent`), so what comes back was drawn after the last edit sent.
+    /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: those an edit hits end
+    /// in [`Pictures::stale_where`].
     fn drop_where(&mut self, gone: impl Fn(&OfficePicture) -> bool) {
         self.held.retain(|key, _| !gone(key));
         self.refused.retain(|key| !gone(key));
@@ -803,6 +803,31 @@ impl Pictures {
                 total -= gone.bytes;
             }
         }
+    }
+}
+
+/// How soon a redrawn picture is asked again: the pages before the thumbnails, the caret's page before the others, and on
+/// a page the tiles nearest to the caret first.
+fn from_caret(key: &OfficePicture, caret: Option<(u32, f32)>) -> (bool, u32, u32, u32) {
+    let (at, y) = caret.unwrap_or((0, 0.0));
+    match *key {
+        OfficePicture::Tile {
+            page,
+            zoom_pct,
+            dpi,
+            col,
+            row,
+        } => {
+            let line = if page == at {
+                (y * scale_of(zoom_pct, dpi)).max(0.0) as u32 / TILE_PX
+            } else {
+                0
+            };
+            (false, page.abs_diff(at), row.abs_diff(line), col)
+        }
+        OfficePicture::Page { page, .. } | OfficePicture::Backdrop { page, .. } => (false, page.abs_diff(at), 0, 0),
+        OfficePicture::Thumb { slide, .. } => (true, slide.abs_diff(at), 0, 0),
+        OfficePicture::Anchor { .. } => (true, 0, 0, 0),
     }
 }
 
@@ -1483,41 +1508,9 @@ impl OfficeView {
         self.model.borrow().body.clone()
     }
 
-    /// An edit, a click or an image is on its way: every picture asked before it is older than it, so those asks end
-    /// (their answers are discarded), and so are the blocks of cells on their way (`Model::stale_inflight`).
-    fn sent(&mut self) {
-        let asked: Vec<u64> = {
-            let pictures = self.pictures.get_mut();
-            pictures.asking.clear();
-            pictures.out.drain().map(|(id, _)| id).collect()
-        };
-        if let Some(host) = self.host.get_mut() {
-            for id in asked {
-                host.cancel(id);
-            }
-        }
-        self.model.get_mut().stale_inflight();
-    }
-
-    fn send(&mut self, call: impl FnOnce(&mut dyn Host) -> Option<u64>) -> Option<u64> {
-        if !self.can_edit() {
-            return None;
-        }
-        let id = call(self.host.get_mut().as_mut()?.as_mut())?;
-        self.sent();
-        Some(id)
-    }
-
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
-        if self.kind != OfficeKind::Docx {
-            let sent = self.send(|host| host.edit(op)).is_some();
-            if sent {
-                self.edit_sent();
-            }
-            return sent;
-        }
-        // A document's key ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and
-        // only those are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
+        // An edit ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and only those
+        // are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
         if !self.can_edit() {
             return false;
         }
@@ -1530,7 +1523,8 @@ impl OfficeView {
         self.model.get_mut().stale_inflight();
         let now = Instant::now();
         self.last_key.set(Some(now));
-        if self.keys.len() < 256 {
+        // A sheet's key redraws cells, no pictures to time.
+        if !matches!(self.kind, OfficeKind::Xlsx | OfficeKind::Xls) && self.keys.len() < 256 {
             self.keys.push_back(now);
         }
         self.edit_sent();
@@ -1568,16 +1562,27 @@ impl OfficeView {
         self.pictures.get_mut().legacy = on;
     }
 
+    /// A click, or a drag that extends the selection: it changes no pixel, so what is on its way for the window stays on
+    /// its way.
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
-        self.send(|host| host.hit(page, x_pt, y_pt, mode)).is_some()
+        if !self.can_edit() {
+            return false;
+        }
+        let host = self.host.get_mut().as_mut();
+        host.and_then(|host| host.hit(page, x_pt, y_pt, mode)).is_some()
     }
 
     pub(crate) fn insert_image(&mut self, bytes: Zeroizing<Vec<u8>>, png: bool) -> bool {
-        let sent = self.send(|host| host.insert_image(bytes, png)).is_some();
-        if sent {
-            self.edit_sent();
+        if !self.can_edit() {
+            return false;
         }
-        sent
+        let host = self.host.get_mut().as_mut();
+        if host.and_then(|host| host.insert_image(bytes, png)).is_none() {
+            return false;
+        }
+        self.model.get_mut().stale_inflight();
+        self.edit_sent();
+        true
     }
 
     pub(crate) fn copy(&mut self) -> bool {
@@ -1736,45 +1741,54 @@ impl OfficeView {
         }
     }
 
-    /// What an `Edited` names is dropped: the pictures of the pages it redraws (all of them when it says everything,
-    /// or the pages or slides changed), the blocks of cells it changed. What is asked next is of this revision or a
-    /// later one, and a re-asked block replaces the old block whole.
+    /// What an `Edited` names is not the document any more: the pictures of the pages it redraws (all of them when it
+    /// says everything, or the pages or slides changed) stay on screen, stale, until the new ones come, and the blocks
+    /// of cells it changed are asked again. What is asked next is of this revision or a later one, and a re-asked block
+    /// replaces the old block whole.
     fn apply_edited(&mut self, edited: &Edited) {
         let kind = self.kind;
         let everything = matches!(edited.dirty, Dirty::All) || edited.pages.is_some() || edited.slides.is_some();
         let pictures = self.pictures.get_mut();
         pictures.revision = pictures.revision.max(edited.revision);
-        match kind {
-            OfficeKind::Xlsx | OfficeKind::Xls => {
-                let sheets: HashSet<u32> = edited.cells.iter().map(|(sheet, _)| *sheet).collect();
-                if matches!(edited.dirty, Dirty::All) || !sheets.is_empty() {
-                    let all = matches!(edited.dirty, Dirty::All);
-                    pictures.drop_where(
-                        |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
-                    );
-                }
-                self.model.get_mut().edited_cells(&edited.cells);
-            }
-            OfficeKind::Docx => self.stale_pictures(edited, everything),
-            _ if everything => pictures.drop_where(|_| true),
-            _ => {
-                let pages: HashSet<u32> = match &edited.dirty {
-                    Dirty::Rects(rects) => rects.iter().map(|rect| rect.page).collect(),
-                    Dirty::All => HashSet::new(),
-                };
-                pictures.drop_where(|key| match key {
-                    OfficePicture::Page { page, .. }
-                    | OfficePicture::Backdrop { page, .. }
-                    | OfficePicture::Tile { page, .. } => pages.contains(page),
-                    OfficePicture::Thumb { slide, .. } => pages.contains(slide),
-                    OfficePicture::Anchor { .. } => false,
-                });
-            }
-        }
+        // The new pages first: what is asked again below is asked at their sizes.
         if let Some(opened) = &edited.pages {
             self.resize(opened.pages, opened.sizes.clone());
         } else if let Some(count) = edited.slides {
             self.recount_deck(count);
+        }
+        match kind {
+            OfficeKind::Xlsx | OfficeKind::Xls => {
+                let all = matches!(edited.dirty, Dirty::All);
+                let sheets: HashSet<u32> = edited.cells.iter().map(|(sheet, _)| *sheet).collect();
+                self.stale_until_drawn(
+                    |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
+                );
+                self.model.get_mut().edited_cells(&edited.cells);
+            }
+            OfficeKind::Docx => self.stale_pictures(edited, everything),
+            _ => {
+                let slides: HashSet<u32> = match &edited.dirty {
+                    Dirty::Rects(rects) => rects.iter().map(|rect| rect.page).collect(),
+                    Dirty::All => HashSet::new(),
+                };
+                if !everything && slides.len() <= 1 {
+                    // A key typed on a slide: it stays up until its new picture comes.
+                    self.stale_pictures(edited, false);
+                } else {
+                    // Slides came, went or moved: the picture held for the stage may be another slide's, so it goes.
+                    // The strip's thumbnails stay until theirs come.
+                    self.keys.pop_front();
+                    self.pictures
+                        .get_mut()
+                        .drop_where(|key| !matches!(key, OfficePicture::Thumb { .. }));
+                    self.stale_until_drawn(|key| match key {
+                        OfficePicture::Page { page, .. } | OfficePicture::Thumb { slide: page, .. } => {
+                            everything || slides.contains(page)
+                        }
+                        _ => false,
+                    });
+                }
+            }
         }
         self.model.get_mut().dirty = true;
         // The words and the outline of a document are read again (what is drawn is of the revision it claims).
@@ -1783,6 +1797,17 @@ impl OfficeView {
             self.stats_later();
             if regrown && let Some(host) = self.host.get_mut() {
                 host.request_outline();
+            }
+        }
+    }
+
+    /// The held pictures `hit` names stay on screen, marked stale, and the window's next draw asks them again; an ask on
+    /// its way for one ends.
+    fn stale_until_drawn(&mut self, hit: impl Fn(&OfficePicture) -> bool) {
+        let stale = self.pictures.get_mut().stale_where(hit, |_| None);
+        if let Some(host) = self.host.get_mut() {
+            for id in stale.ended {
+                host.cancel(id);
             }
         }
     }
@@ -1882,8 +1907,12 @@ impl OfficeView {
         // rows do). Tiles the host will not take the rows for are asked whole below.
         let (patched, refused) = self.ask_patches(stale.patches);
         waiting.extend(refused);
+        // The renderer draws in the order it is asked: where the caret is first, a page before the strip's thumbnails.
+        let caret = edited.caret.as_ref().map(|at| (at.page, at.rect.y));
+        let mut order: Vec<OfficePicture> = waiting.iter().copied().collect();
+        order.sort_by_key(|key| from_caret(key, caret));
         let mut unasked = Vec::new();
-        for key in &waiting {
+        for key in &order {
             let pictures = self.pictures.get_mut();
             if pictures.asking.contains_key(key) {
                 continue;
@@ -1906,6 +1935,8 @@ impl OfficeView {
             waiting.remove(key);
         }
         waiting.extend(patched);
+        // A key waits for the slide it was typed on, not for its thumbnail in the strip.
+        waiting.retain(|key| !matches!(key, OfficePicture::Thumb { .. }));
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
         let edited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2113,7 +2144,7 @@ impl OfficeView {
         }
     }
 
-    /// Typing paused: ask for the words once.
+    /// Typing paused: ask for the words and the headings once.
     fn stats_if_due(&mut self) {
         let due = {
             let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2124,6 +2155,8 @@ impl OfficeView {
         };
         if due && let Some(host) = self.host.get_mut() {
             host.request_stats();
+            // A heading typed on a page that was there already is in the outline too.
+            host.request_outline();
         }
         if due {
             self.typing_line();
@@ -2176,11 +2209,36 @@ impl OfficeView {
         }
     }
 
-    /// `pages` pages of `sizes`: the body's counts and sizes, and every picture of the old geometry gone.
+    /// `pages` pages of `sizes`: the body's counts and sizes. The pictures of a page that is gone, or has another size
+    /// now, go with it; the others stay on screen, stale, until they are drawn again. A deck's slide on the stage goes
+    /// too: with a slide more or less, its place may be another slide's.
     fn resize(&mut self, pages: u32, sizes: Vec<PageSize>) {
+        let model = self.model.get_mut();
+        if model.phase == Phase::Pages(pages) && model.sizes == sizes {
+            return;
+        }
+        let deck = self.kind == OfficeKind::Pptx;
+        let stays = |key: &OfficePicture| {
+            let page = match *key {
+                OfficePicture::Thumb { slide, .. } => slide,
+                OfficePicture::Page { page, .. }
+                | OfficePicture::Backdrop { page, .. }
+                | OfficePicture::Tile { page, .. }
+                    if !deck =>
+                {
+                    page
+                }
+                _ => return false,
+            };
+            let at = page as usize;
+            sizes.get(at).is_some_and(|size| model.sizes.get(at) == Some(size))
+        };
         let asked: Vec<u64> = {
             let pictures = self.pictures.get_mut();
-            pictures.held.clear();
+            pictures.held.retain(|key, held| {
+                held.stale = true;
+                stays(key)
+            });
             pictures.refused.clear();
             pictures.asking.clear();
             pictures.out.drain().map(|(id, _)| id).collect()
@@ -2529,6 +2587,17 @@ impl OfficeView {
             }
             return;
         };
+        // Asked at every pause in the typing: most answers say what the window shows already.
+        let same = doc.view.outline.len() == entries.len()
+            && doc.view.outline.iter().zip(&entries).all(|((level, text, page), entry)| {
+                *level == entry.level && *text == entry.text && *page == entry.page.saturating_add(1)
+            });
+        if same {
+            for entry in &mut entries {
+                entry.text.zeroize();
+            }
+            return;
+        }
         for (_, text, _) in &mut doc.view.outline {
             text.zeroize();
         }
