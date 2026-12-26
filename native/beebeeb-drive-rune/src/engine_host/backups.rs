@@ -1132,6 +1132,10 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                 {
                     folder.last_backup = Some(format!("off: {why}"));
                 }
+                // A chosen folder whose disk is out: not switched off, and backed up again once it is back.
+                if row.state == FolderState::Unavailable {
+                    folder.last_backup = Some(concat!("not on ", beebeeb_engine::device_word!(), " now").into());
+                }
                 if folder.on {
                     let left = self.uploads_of(&row.key);
                     let mut parts: Vec<String> = Vec::new();
