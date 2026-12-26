@@ -1023,6 +1023,12 @@ impl EngineBridge {
                             metadata_display_name(metadata, op),
                             content_type.as_deref(),
                         )?;
+                        // A sealed copy is no photo, and its plaintext is not on the disk.
+                        let taken_ms = if super::finder_edit::is_sealed_office(metadata) {
+                            None
+                        } else {
+                            upload_v2::taken_ms_of(payload_path, &name, mime.as_deref())
+                        };
                         let sealed = upload_v2::seal_completion_name(
                             &self.db,
                             &server_file_id,
@@ -1032,7 +1038,7 @@ impl EngineBridge {
                             session.is_create,
                             &name,
                             mime.as_deref(),
-                            None,
+                            taken_ms,
                         )?;
                         self.db.set_upload_completion_name(op_id, &sealed)?;
                         completion_name = Some(sealed);

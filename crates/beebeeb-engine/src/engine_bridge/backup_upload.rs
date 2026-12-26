@@ -501,6 +501,7 @@ impl EngineBridge {
                         None,
                         op.content_type.as_deref(),
                     )?;
+                    let taken_ms = upload_v2::taken_ms_of(&op.source_path, &name, mime.as_deref());
                     let sealed = upload_v2::seal_completion_name(
                         &self.db,
                         &session.server_file_id,
@@ -510,7 +511,7 @@ impl EngineBridge {
                         !op.replace,
                         &name,
                         mime.as_deref(),
-                        None,
+                        taken_ms,
                     )?;
                     // Stored BEFORE the first chunk is sent: a retry that finds every chunk acknowledged completes
                     // with it, without the writer.

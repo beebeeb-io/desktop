@@ -85,6 +85,16 @@ pub(super) fn seal_completion_name(
     .seal_name_for_version(name_key, name, mime, version)?)
 }
 
+/// The day the photo or video at `path` was taken, for the name its upload seals; anything else has none. `path` is the
+/// file the upload reads from, which is on this disk: a placeholder is never opened for this.
+pub(super) fn taken_ms_of(path: &Path, name: &str, mime: Option<&str>) -> Option<i64> {
+    let kind = mime.or_else(|| beebeeb_core::media::guess_mime_type(name))?;
+    if !kind.starts_with("image/") && !kind.starts_with("video/") {
+        return None;
+    }
+    beebeeb_core::taken_day::of_file(path, name)
+}
+
 /// The plaintext name and MIME type a completion name seals: what the queued sealed name holds
 /// under the item's key, else (a create whose id was minted at init, so the queued name was sealed
 /// for another id) the op's display name and content type.

@@ -738,6 +738,33 @@ fn a_name_that_is_sealed_again_keeps_the_day_of_either_record() {
     }
 }
 
+/// A new photo has the day it was taken in the record that is sent at the end of its upload; a text file has none,
+/// whatever its name says. Mutants: an upload that seals no day; one that asks for the day of every file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_photo_is_sent_with_its_day_and_a_text_file_without() {
+    // `PXL_` names are in UTC, so the day does not depend on the zone of this device.
+    const DAY: i64 = 1_718_444_096_000;
+    let master_key = [185u8; 32];
+    for (name, content_type, day) in [
+        ("PXL_20240615_093456.jpg", "image/jpeg", Some(DAY)),
+        ("PXL_20240615_093456.txt", "text/plain", None),
+    ] {
+        let (dir, sync_root, server, bridge) = rule3_setup(master_key);
+        let contents = dir.path().join("contents");
+        std::fs::write(&contents, b"no day in these bytes, only in the name").unwrap();
+        let mut target = finder_file_target(None, name, &contents, None);
+        target.content_type = Some(content_type.into());
+        bridge.queue_file_provider_create(target).unwrap();
+        drain_upload_queue(&bridge, &sync_root).await;
+
+        let ids = server.state.lock().unwrap().files_with_content();
+        assert_eq!(ids.len(), 1, "one file on the server after the create");
+        let record = record_on_server(&server, master_key, &ids[0]);
+        assert_eq!(record.version.map(|version| version.counter), Some(1), "{name}");
+        assert_eq!(record.taken_ms, day, "{name}");
+    }
+}
+
 /// The resume rule: `complete` again only when the server holds every chunk of the same bytes;
 /// anything else restarts. Mutant: "some chunks" taken for "all of them".
 #[test]
