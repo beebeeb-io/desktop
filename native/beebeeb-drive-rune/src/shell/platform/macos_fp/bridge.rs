@@ -221,12 +221,15 @@ pub(crate) fn with_finder_copy(item_id: &str, read: &mut dyn FnMut(&std::path::P
         Ok(_gate) => {
             let waited = began.elapsed();
             let resolved = resolve_item(item_id);
-            // Dm-212: where the Finder copy's time goes. Numbers only, nothing of the item.
-            tracing::info!(
-                ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                finder_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "finder copy: resolved"
-            );
+            // Dm-212: where the Finder copy's time goes. Numbers only, nothing of the item. Only one that took long: the
+            // mark of every row of a list asks here too.
+            if began.elapsed() >= Duration::from_millis(100) {
+                tracing::info!(
+                    ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    finder_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "finder copy: resolved"
+                );
+            }
             resolved
         }
         Err(_) => return false,

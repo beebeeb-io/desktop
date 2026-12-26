@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 pub(crate) const STALL: Duration = Duration::from_secs(60);
 /// How often the download is looked at.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// How often in its first [`SOON`]: a small file is here in a moment, and its open should not wait for the next look.
+const LOOK_SOON: Duration = Duration::from_millis(60);
+const SOON: Duration = Duration::from_secs(2);
 /// How long the read of Finder's copy is given alone before the system is also asked for the download.
 pub(crate) const READ_FIRST: Duration = Duration::from_millis(1500);
 
@@ -363,7 +366,8 @@ pub(crate) fn arrive_watched(
             );
             return Err(Stop::Stalled { done, total: wait.size });
         }
-        std::thread::sleep(LOOK_EVERY.min(wait.stall));
+        let next_look = if asked.elapsed() < SOON { LOOK_SOON } else { LOOK_EVERY };
+        std::thread::sleep(next_look.min(wait.stall));
     }
 }
 
