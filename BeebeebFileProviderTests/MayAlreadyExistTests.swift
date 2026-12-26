@@ -198,20 +198,35 @@ func runMayAlreadyExistChecks() {
 
     check("trash: an item in the Trash already takes no save") {
         var saved = 0
-        let trashed = BeebeebProviderItem(
-            identifier: server.identifier, parentIdentifier: NSFileProviderItemIdentifier.trashContainer.rawValue,
-            filename: server.filename, kind: .file, sizeBytes: server.sizeBytes, contentType: server.contentType,
-            status: "trashing", capabilities: server.capabilities, versionIdentifier: server.versionIdentifier
-        )
+        func trashed(_ content: String) -> BeebeebProviderItem {
+            BeebeebProviderItem(
+                identifier: server.identifier, parentIdentifier: NSFileProviderItemIdentifier.trashContainer.rawValue,
+                filename: server.filename, kind: .file, sizeBytes: server.sizeBytes, contentType: server.contentType,
+                status: "trashing", capabilities: server.capabilities, versionIdentifier: server.versionIdentifier,
+                contentVersion: content
+            )
+        }
         let base = try FileProviderExtension.saveBeforeTrash(
             changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
-            lookup: { trashed },
+            lookup: { trashed("8:local") },
             save: { _, _ in
                 saved += 1
                 return nil
             }
         )
         try expect(saved == 0 && base.contentVersion == editedVersion.contentVersion, "no save, and the version as it came")
+        // Put in the Trash elsewhere: it still has the version the edit was made on, and the app's refusal goes back.
+        var refused = false
+        do {
+            _ = try FileProviderExtension.saveBeforeTrash(
+                changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
+                lookup: { trashed("7:old") },
+                save: { _, _ in throw BeebeebIPCError.daemonRejected("in the Trash") }
+            )
+        } catch BeebeebIPCError.daemonRejected {
+            refused = true
+        }
+        try expect(refused, "the edit is not dropped without a word")
     }
 
     check("trash: a move without contents asks nothing and saves nothing") {

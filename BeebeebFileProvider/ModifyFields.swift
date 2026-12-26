@@ -53,8 +53,10 @@ extension FileProviderExtension {
     }
 
     /// An edit that comes together with the move into the Trash goes into the app's queue first: the delete carries no
-    /// contents. Gives the version the delete names. An item in the Trash already takes no save (the app refuses it): the
-    /// system asks again after a lost answer, and the first call sent the contents.
+    /// contents. Gives the version the delete names. An item in the Trash already takes no save when the system asks
+    /// again after a lost answer: the first call sent the contents, and the item has another version since. One that still
+    /// has the version the edit was made on was put there elsewhere: the app is asked, and its refusal keeps the edit on
+    /// this Mac.
     static func saveBeforeTrash(
         changedFields: NSFileProviderItemFields,
         contents: URL?,
@@ -65,8 +67,11 @@ extension FileProviderExtension {
         guard changedFields.contains(.contents), let contents else { return version }
         let now: BeebeebProviderItem
         do { now = try lookup() } catch BeebeebIPCError.daemonRejected("not found") { return version }
-        guard now.kind == .file, now.status != "trashing",
-              now.parentIdentifier != NSFileProviderItemIdentifier.trashContainer.rawValue else { return version }
+        guard now.kind == .file else { return version }
+        if now.status == "trashing" || now.parentIdentifier == NSFileProviderItemIdentifier.trashContainer.rawValue {
+            guard let held = now.contentVersion, Data(held.utf8) == version.contentVersion else { return version }
+            if let known = contentHash(ofContentVersion: held), try sha256Hex(of: contents) == known { return version }
+        }
         guard let token = try save(now, contents)?.contentVersion else { return version }
         return NSFileProviderItemVersion(contentVersion: Data(token.utf8), metadataVersion: version.metadataVersion)
     }
