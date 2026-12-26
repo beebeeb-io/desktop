@@ -26,6 +26,8 @@ const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 const TRASH_ASKED_AT_ONCE: usize = 20;
 /// How often a shared folder in which nothing changed is listed all the same ([`EngineBridge::nothing_new_in`]).
 const LISTED_ANYWAY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How many folders of a share are asked for side by side.
+const LISTS_AT_ONCE: usize = 4;
 /// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
 /// Beebeeb was asked). In memory only.
 static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
@@ -948,13 +950,23 @@ impl EngineBridge {
         let mut queue: VecDeque<(Option<String>, String, String, bool)> =
             VecDeque::from([(None, root.file_id.clone(), root_path, root_is_live)]);
 
-        while let Some((api_parent_id, db_parent_id, parent_path, folder_is_live)) = queue.pop_front() {
-            let children = self
-                .api
-                .list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
-                .await?;
+        let mut lists = VecDeque::new();
+        loop {
+            // The folders in the queue have their rows, so the lists of some can come in together. They are taken in one after
+            // the other.
+            if lists.is_empty() {
+                let folders: Vec<_> = queue.drain(..queue.len().min(LISTS_AT_ONCE)).collect();
+                let asked = folders.iter().map(|(api_parent_id, ..)| {
+                    self.api.list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
+                });
+                let answers = futures_util::future::join_all(asked).await;
+                lists.extend(folders.into_iter().zip(answers));
+            }
+            let Some(((_, db_parent_id, parent_path, folder_is_live), children)) = lists.pop_front() else {
+                break;
+            };
 
-            for child in children {
+            for child in children? {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
                     whole = false;
                     continue;
