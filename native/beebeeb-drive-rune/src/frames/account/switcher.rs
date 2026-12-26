@@ -205,6 +205,10 @@ impl Menu {
             }
             let accounts = switcher.accounts();
             *menu.listed.lock().unwrap_or_else(PoisonError::into_inner) = accounts;
+            // The words are drawn from here on: their second starts now, not before the read of the list.
+            if let Some((_, at)) = menu.asked.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                *at = Instant::now();
+            }
             // Over before the window looks: its rows take a press again.
             let menu = acting.0.clone();
             drop(acting);
