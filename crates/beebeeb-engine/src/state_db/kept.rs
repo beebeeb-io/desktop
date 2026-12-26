@@ -137,14 +137,16 @@ impl StateDb {
         rows.collect()
     }
 
-    /// On a Mac: the kept files below the folder at `path`: the id, the path, and whether the engine records a copy.
-    pub(crate) fn kept_files_below(&self, path: &str) -> Result<Vec<(String, String, bool)>> {
+    /// On a Mac: the kept files below the folder at `path`: the id, the path, and whether the engine records a copy. Below
+    /// one of the person's own (`of_a_share` is false) nothing that others share, whatever its path.
+    pub(crate) fn kept_files_below(&self, path: &str, of_a_share: bool) -> Result<Vec<(String, String, bool)>> {
+        let theirs = if of_a_share { IN_FINDER_SQL } else { "namespace != 'shared_with_me'" };
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // '0' is the character after '/': the range is everything below the folder, read through the path index.
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT file_id, path, status NOT IN ('cloud_only', 'downloading', 'error') FROM files
              WHERE path > ?1 || '/' AND path < ?1 || '0' AND {KEPT_SQL} AND item_kind = 'file'
-               AND {IN_FINDER_SQL}"
+               AND {theirs}"
         ))?;
         let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
@@ -350,12 +352,44 @@ mod tests {
             let rows = db.kept_files_for_finder(100).unwrap();
             rows.into_iter().map(|row| row.file_id).collect()
         };
-        let below = || db.kept_files_below("Shared with me/Notes").unwrap().len();
+        let below = || db.kept_files_below("Shared with me/Notes", true).unwrap().len();
         assert_eq!((asked(), below()), (vec!["own".to_string()], 0), "never shown");
         assert!(db.settle_fp_shared(true).unwrap());
         assert_eq!((asked(), below()), (vec!["own".to_string(), "in".to_string()], 1), "shown");
         assert!(db.settle_fp_shared(false).unwrap());
         assert_eq!((asked(), below()), (vec!["own".to_string()], 0), "gone again");
+    }
+
+    /// A Mac: an own folder called "Shared with me" is kept without what others share, whose paths are below its own. A
+    /// share is kept only by its own mark; one an earlier version set through such a folder goes.
+    #[test]
+    fn an_own_folder_of_that_name_keeps_nothing_that_others_share() {
+        let (_dir, db) = db();
+        put_in(&db, "own", "Shared with me", None, true);
+        put_in(&db, "mine", "Shared with me/mine.txt", Some("own"), false);
+        for (id, path, parent, folder) in [
+            ("share", "Shared with me/Notes", None, true),
+            ("in", "Shared with me/Notes/in.txt", Some("share"), false),
+        ] {
+            put_in(&db, id, path, parent, folder);
+            let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+            contract.namespace = Namespace::SharedWithMe;
+            contract.shared_root_id = Some("share".into());
+            db.set_file_contract_state(&contract).unwrap();
+        }
+        assert!(db.settle_fp_shared(true).unwrap());
+        let kept = || -> Vec<String> { db.kept_rows().unwrap().into_iter().map(|row| row.file_id).collect() };
+        on_a_mac(|| {
+            db.set_recursive_pin("own", true, 1).unwrap();
+            assert_eq!(kept(), ["own", "mine"]);
+            assert_eq!(db.kept_files_below("Shared with me", false).unwrap().len(), 1);
+            db.test_execute("UPDATE files SET inherited_pin_state = 'pinned' WHERE file_id IN ('share', 'in')").unwrap();
+            db.settle_inherited_pins().unwrap();
+            assert_eq!(kept(), ["own", "mine"], "marks from before go");
+            db.set_recursive_pin("share", true, 2).unwrap();
+            db.set_recursive_pin("own", false, 3).unwrap();
+            assert_eq!(kept(), ["share", "in"], "a share keeps its own mark");
+        });
     }
 
     fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {

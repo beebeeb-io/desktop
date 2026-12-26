@@ -199,7 +199,9 @@ fn kept_folder_mark(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     {
         return;
     }
-    let mut kept = db.kept_files_below(&entry.path).unwrap_or_default();
+    let of_a_share =
+        db.get_file_contract_state(&entry.file_id).ok().flatten().is_some_and(|contract| contract.is_shared());
+    let mut kept = db.kept_files_below(&entry.path, of_a_share).unwrap_or_default();
     if kept.is_empty() {
         return;
     }
