@@ -1400,7 +1400,7 @@ async fn run(
                         set_telemetry_state(&telemetry, "error");
                         // A failed tick reaches none of the signal sites after the tick. Only the
                         // two signals of the shared items run earlier in the same iteration, and
-                        // a delivered signal pays the debt, so nothing is told twice. A
+                        // a delivered signal pays the debt: what it told is not owed here. A
                         // pending debt (the startup resets, or a signal a busy gate dropped) is
                         // paid here.
                         signal_owed_debt_after_a_failed_tick(&mut owed_working_set_signal, &db);
