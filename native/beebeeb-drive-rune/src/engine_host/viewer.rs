@@ -488,7 +488,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         }
     }
 
-    /// macOS: Finder with the file selected, on a thread of its own.
+    /// macOS: Finder with the file selected, on the launch worker.
     #[cfg(target_os = "macos")]
     fn mac_reveal(&self, file_id: &str) -> Elsewhere {
         // dm-100: the same checks as Open with, so a shared file is shown only while "Shared with me" is in
@@ -497,14 +497,19 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             Ok(path) => path,
             Err(why) => return why,
         };
-        let engine = self.engine.clone();
-        let started = std::thread::Builder::new().name("viewer-elsewhere".into()).spawn(move || {
-            if super::open_with_apps::mac::reveal(&path).is_err() {
-                log("viewer: the file was not shown in Finder");
-            }
-            engine.wake_host();
-        });
-        if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
+        // As the Files list does: Finder gives the place of the item. The path is the app's own folder, where a Mac
+        // keeps no files.
+        crate::shell::platform::macos::macos_fp::open::register_item(&path, file_id);
+        let asked = self.launcher.open_for(
+            &self.engine,
+            self.reveal,
+            path,
+            "viewer: the file was not shown in Finder",
+        );
+        match asked {
+            Ok(()) => Elsewhere::Opened,
+            Err(()) => Elsewhere::Refused,
+        }
     }
 
     /// macOS (dm-73): Open with, on Finder's copy of the file (`open_with_apps::mac`): it is made present first, then
@@ -646,7 +651,7 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         // is not a place the File Provider gave.
         #[cfg(target_os = "macos")]
         {
-            let _ = (&self.launcher, self.open);
+            let _ = self.open;
             self.mac_open_with(file_id, super::open_with_apps::mac::Pick::Default)
         }
         #[cfg(not(target_os = "macos"))]
@@ -671,7 +676,7 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
     fn choose_elsewhere(&self, file_id: &str) -> Elsewhere {
         #[cfg(target_os = "macos")]
         {
-            let _ = (self.choose, self.reveal);
+            let _ = self.choose;
             self.mac_open_with(file_id, super::open_with_apps::mac::Pick::Choose)
         }
         #[cfg(not(target_os = "macos"))]
