@@ -328,6 +328,7 @@ impl EngineBridge {
             crate::state_db::AcceptOutcome::AcceptsClosed => return Err(anyhow::Error::new(AcceptsClosed).into()),
         };
         prepared.staged.retain();
+        super::operations::note_new_contents(&prepared.file_id, now_secs());
         // L15/A14b: a create under a shared folder stays owner-only.
         let notice = self.owner_only_notice(Some(&prepared.file_id), target.parent_id.as_deref());
         let mut outcome = FinderWriteOutcome::Queued {
