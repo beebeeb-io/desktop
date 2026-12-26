@@ -1,6 +1,7 @@
 //! The pull beside a queue step. A step runs for as long as there is something to send, hours for a large upload, and
 //! the loop's own pull waits for it: until the step ends, this asks for the other devices' changes every
-//! [`PULL_EVERY`] and applies them.
+//! [`PULL_EVERY`] and applies them. On a Mac the wait for the next tick is such a step too: what changed elsewhere is in
+//! Finder within ten seconds, for one small request each time.
 //!
 //! It is polled with the step, on the runner's own task: it ends with it, and holds nothing after it.
 
@@ -32,6 +33,7 @@ pub(super) struct BesidePull {
     pub(super) state: Arc<LoopState>,
     pub(super) paused: Arc<AtomicBool>,
     pub(super) tracker: Arc<StatusTracker>,
+    pub(super) app: Host,
     #[cfg(target_os = "windows")]
     pub(super) kept: Arc<crate::engine_bridge::KeptRefetch>,
 }
@@ -111,7 +113,10 @@ impl BesidePull {
             if !ids.is_empty() {
                 self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
                 tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
-                self.tracker.note_change();
+                // The windows read their lists again now; while files move a later report says it.
+                if let Some(status) = self.tracker.note_change_now() {
+                    emit_payload(&self.app, status);
+                }
                 if signal_file_provider_working_set(self.bridge.db(), "remote_changes_applied", &ids) {
                     #[cfg(target_os = "macos")]
                     owe_working_set_signal(&ids);
