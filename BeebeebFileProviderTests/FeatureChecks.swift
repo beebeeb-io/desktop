@@ -6,4 +6,5 @@ func runFeatureChecks() {
     runProtectedItemChecks()
     runMayAlreadyExistChecks()
     runExcludedNamesChecks()
+    runSharedItemsChecks()
 }

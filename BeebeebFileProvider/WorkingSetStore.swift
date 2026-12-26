@@ -85,11 +85,13 @@ enum WorkingSetStore {
     // MARK: - Materialized-set filter
 
     /// Container identifiers that are ALWAYS treated as materialized.
-    /// Task 1701: only the root container — Finder shows ONE root
-    /// ("Beebeeb"); the synthetic namespace roots that used to sit beside it
-    /// in this set are gone. Task 1698: the trash container joins it — a
-    /// SYSTEM container (never entering the system's materialized-set
-    /// enumeration), so changes parented at it are always reported.
+    /// Task 1701: only the root container. Finder shows one root, with the
+    /// person's own files and, while something is shared with them, the folder
+    /// "Shared with me", an item of the daemon like any other: it is in the
+    /// system's materialized set once Finder has listed it. Task 1698: the
+    /// trash container joins it, a SYSTEM container (never entering the
+    /// system's materialized-set enumeration), so changes parented at it are
+    /// always reported.
     static func alwaysMaterializedIdentifiers() -> Set<String> {
         [
             NSFileProviderItemIdentifier.rootContainer.rawValue,

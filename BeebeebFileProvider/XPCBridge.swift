@@ -379,7 +379,8 @@ final class XPCBridge {
 
     func item(identifier: NSFileProviderItemIdentifier) throws -> BeebeebProviderItem {
         if identifier == .rootContainer {
-            // Task 1701: the single "Beebeeb" root (no synthetic namespaces).
+            // Task 1701: one root, with the person's own files and, while something is shared with them, the folder
+            // "Shared with me", an item of the daemon like any other.
             return .root()
         }
         if identifier == .trashContainer {
@@ -783,6 +784,7 @@ final class XPCBridge {
             metadataVersion: dictionary["metadata_version"] as? String,
             pinned: (dictionary["pinned"] as? NSNumber)?.boolValue ?? false,
             addedBySomeoneElse: (dictionary["added_by_someone_else"] as? NSNumber)?.boolValue ?? false,
+            fromAShare: (dictionary["from_a_share"] as? NSNumber)?.boolValue ?? false,
             // LD-0113: present only on a protected item (an older daemon sends none).
             isProtected: (dictionary["protected"] as? NSNumber)?.boolValue ?? false,
             protectedReason: dictionary["protected_reason"] as? String,
