@@ -627,6 +627,7 @@ mod custody;
 mod files;
 pub(crate) use files::held_name_in;
 pub mod fp_listing;
+pub mod fp_shared;
 // Items an earlier version listed without the right to be moved, told to Finder again.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 mod fp_movable;
