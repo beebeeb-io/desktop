@@ -25,6 +25,8 @@
 
 use std::sync::atomic::Ordering;
 
+use zeroize::Zeroizing;
+
 use crate::account::AccountRuntime;
 #[cfg(not(target_os = "macos"))]
 use crate::keychain::AuthSecretStore;
@@ -98,6 +100,50 @@ impl<C: CredentialStores> Engine<C> {
         }
         self.vault()
     }
+
+    fn refused_clear_note(&self) -> std::path::PathBuf {
+        self.config.state_dir.join("sign-out-unfinished")
+    }
+    pub(super) fn note_refused_clear(&self, token: &str) {
+        let _ = std::fs::create_dir_all(&self.config.state_dir);
+        if std::fs::write(self.refused_clear_note(), session_mark(token)).is_err() {
+            tracing::warn!("sign-out: the note for the next start could not be written");
+        }
+    }
+    pub(super) fn forget_refused_clear_note(&self) {
+        let _ = std::fs::remove_file(self.refused_clear_note());
+    }
+    /// A sign-out the store refused is finished at the start (macOS too). `true`: the store refuses again.
+    pub(super) fn finish_refused_clear(&self) -> bool {
+        let Ok(note) = std::fs::read_to_string(self.refused_clear_note()) else { return false };
+        let mut vault = self.vault();
+        let token = match vault.session_token() {
+            Ok(token) => token.map(|token| Zeroizing::new(token.expose_for_request().to_string())),
+            Err(_) => return true,
+        };
+        // Another session is stored: the note is not about it.
+        if token.as_ref().is_some_and(|token| session_mark(token) != note.trim()) {
+            self.forget_refused_clear_note();
+            return false;
+        }
+        super::credential_stores::clear_legacy_flat(self.identity, &self.stores);
+        let cleared = vault.clear_session();
+        // Again: the first try may not have reached the server, and the store may not have kept it as owed.
+        if let Some(token) = token {
+            super::session_revoke::revoke_detached(self.client.clone(), self.config.api_base.clone(), token.to_string(), self.owed.clone());
+        }
+        if cleared.is_err() {
+            return true;
+        }
+        self.forget_refused_clear_note();
+        false
+    }
+}
+
+/// Names a session on disk without its token.
+fn session_mark(token: &str) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(token.as_bytes()))
 }
 
 /// [`key_owner::complete_pending_clear`] on one layout: `true` when it removed something. A removal that fails is

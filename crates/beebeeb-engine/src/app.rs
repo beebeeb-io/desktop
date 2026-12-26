@@ -308,6 +308,8 @@ pub struct Engine<C: CredentialStores> {
     writes: std::sync::RwLock<()>,
     /// A token is stored: someone is signed in, unlocked or not.
     auth_present: Mutex<bool>,
+    /// A sign-out ended the session and the credential store did not let its entries go: the gate says the store does not answer, and its Try again signs out again.
+    sign_out_unfinished: AtomicBool,
     /// A proven password waiting for its second factor (core holds the partial token, wiped on drop).
     /// The email is wiped with it (the shell's `Pending2fa` does the same).
     pending_2fa: Mutex<Option<(PendingSecondFactor, Zeroizing<String>)>>,
@@ -443,6 +445,7 @@ impl<C: CredentialStores> Engine<C> {
             transition: tokio::sync::Mutex::new(()),
             writes: std::sync::RwLock::new(()),
             auth_present: Mutex::new(false),
+            sign_out_unfinished: AtomicBool::new(false),
             pending_2fa: Mutex::new(None),
             lock_password: lock_password_api::LockPassword::default(),
             failures: AtomicU32::new(0),
@@ -516,6 +519,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     fn set_auth_present(&self, present: bool) {
+        self.sign_out_unfinished.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.auth_present.lock() {
             *guard = present;
         }
@@ -545,9 +549,16 @@ impl<C: CredentialStores> Engine<C> {
         self.runtime.block_on(async {
             let _step = self.transition.lock().await;
             let turn = self.acct.session_generation();
+            let refused_again = self.finish_refused_clear();
             let vault = self.vault_at_start(); // A clear cut short is finished first (`unfinished_sign_out`).
             let present = matches!(vault.session_token(), Ok(Some(_)));
             self.set_auth_present(present);
+            if refused_again {
+                self.set_auth_present(true);
+                self.sign_out_unfinished.store(true, Ordering::SeqCst);
+                self.fix_upgrade_candidate_at_startup();
+                return;
+            }
             if present {
                 // Whose the stored session is, as its sign-in recorded it (unknown stays unknown).
                 self.remember_session_user_id(vault.session_owner().ok().flatten());
@@ -574,6 +585,9 @@ impl<C: CredentialStores> Engine<C> {
         if unlocked && self.lock_state() == beebeeb_api::flows::LockState::ScreenLocked {
             return GateState::ScreenLocked;
         }
+        if !unlocked && self.sign_out_unfinished.load(Ordering::SeqCst) {
+            return GateState::KeyStoreUnavailable;
+        }
         let present = self.auth_present.lock().map(|p| *p).unwrap_or(false);
         let stored = if present && !unlocked {
             // A vault marked closed: the key entry is not read, also not to ask whether it is there.
@@ -594,6 +608,15 @@ impl<C: CredentialStores> Engine<C> {
     /// read the gate once more and publish it, so `view().gate` changes when the store answers or the plan arrived.
     /// Never the start path: [`Engine::restore`] is not run again.
     pub fn recheck_gate(&self) -> GateState {
+        if self.sign_out_unfinished.load(Ordering::SeqCst) {
+            self.runtime.block_on(async {
+                let _step = self.session_ending_step().await;
+                if self.sign_out_unfinished.load(Ordering::SeqCst) {
+                    // `true`: the refused sign-out was past the question about unsaved edits already, and its session is over.
+                    let _ = self.sign_out_holding_step_as(true).await;
+                }
+            });
+        }
         self.ask_plan(true);
         self.publish();
         self.view.read().gate
@@ -810,6 +833,7 @@ impl<C: CredentialStores> Engine<C> {
         vault
             .install_session(token)
             .map_err(|e| store::keychain_error("store session", e))?;
+        self.forget_refused_clear_note();
         if let Err(error) = vault.store_account_email(email) {
             tracing::warn!(%error, "could not store the account email (the session stays unnamed until the next start)");
             // An address already there can be another account's: it never stands beside this session.
@@ -1301,10 +1325,18 @@ impl<C: CredentialStores> Engine<C> {
                 .session_token()
                 .ok()
                 .flatten()
-                .map(|token| Zeroizing::new(token.expose_for_request().to_string()));
+                .map(|token| Zeroizing::new(token.expose_for_request().to_string()))
+                // A store that answers no read either: the session in memory holds the same token.
+                .or_else(|| {
+                    let session = self.acct.session.lock().unwrap_or_else(|p| p.into_inner());
+                    session.as_ref().map(|session| Zeroizing::new(session.token.clone()))
+                });
             self.forget_session(SessionTransition::SignOut);
             credential_stores::clear_legacy_flat(self.identity, &self.stores);
             let cleared = vault.clear_session().map_err(|e| store::keychain_error("clear the stored session", e));
+            if cleared.is_err() && let Some(token) = &token {
+                self.note_refused_clear(token);
+            }
             // Also when the store refused: the token has left memory, so nothing here could end that session later.
             if let Some(token) = token {
                 // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
@@ -1315,7 +1347,11 @@ impl<C: CredentialStores> Engine<C> {
                     self.owed.clone(),
                 );
             }
-            cleared?;
+            if let Err(error) = cleared {
+                self.sign_out_unfinished.store(true, Ordering::SeqCst);
+                tracing::warn!("sign-out: the credential store was not cleared; Try again on the key-store screen finishes it");
+                return Err(error);
+            }
             if let Ok(mut email) = self.acct.auth_email.lock() {
                 *email = None;
             }
@@ -1325,6 +1361,7 @@ impl<C: CredentialStores> Engine<C> {
             self.remember_session_user_id(None);
             self.acct.auth_health.note_result(None);
             self.set_auth_present(false);
+            self.forget_refused_clear_note();
             Ok(())
         }
     }
