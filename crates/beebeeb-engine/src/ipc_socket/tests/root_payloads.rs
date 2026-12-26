@@ -226,14 +226,9 @@ fn test_1701_change_feed_excludes_live_shared_with_me_rows_from_payloads() {
     assert!(mine.item.is_some(), "a live MyFiles row keeps its ride-along payload");
 }
 
+/// A shared folder is only looked at in Finder, whatever its rights are: adding to it is not offered either.
 #[test]
-fn test_1701_shared_root_folder_payload_keeps_read_only_caps_with_add_subitems() {
-    // Migrated from `test_shared_namespace_lists_roots_with_permission_
-    // capabilities` (task 1694/1697): the `namespace:shared_with_me`
-    // container is NO LONGER an enumeration surface (1701 ruling — shared
-    // files live in the webapp), so the intent moves to the payload
-    // builder itself: a shared root is a LIVE folder, and its capability
-    // contract is unchanged should the system ever hold it.
+fn test_1701_shared_root_folder_payload_is_read_only_whatever_its_rights() {
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     seed_shared_root(&db, "read-root", "Shared with me/Read only", PERMISSION_READ);
@@ -243,23 +238,12 @@ fn test_1701_shared_root_folder_payload_keeps_read_only_caps_with_add_subitems()
         "Shared with me/Editable",
         PERMISSION_READ | PERMISSION_WRITE,
     );
-
-    let read_only = db.get_file("read-root").unwrap().unwrap();
-    let payload = file_entry_payload_for_db(&db, &read_only, FP_ROOT_APPLE);
-    assert_eq!(payload.kind, "folder");
-    // Task 1694 (lead rule): every LIVE folder accepts adding sub-items,
-    // gated only on kind+status — NOT on permission_bits. A read-only
-    // shared root is still a live folder, so it carries
-    // READ | ADD_SUBITEMS (unauthorized writes are rejected at the write
-    // path, not by hiding the folder's drop affordance).
-    assert_eq!(payload.capabilities, CAP_READ | CAP_ADD_SUBITEMS);
-
-    let editable = db.get_file("write-root").unwrap().unwrap();
-    let payload = file_entry_payload_for_db(&db, &editable, FP_ROOT_APPLE);
-    assert_eq!(
-        payload.capabilities & (CAP_READ | CAP_WRITE | CAP_RENAME | CAP_DELETE),
-        CAP_READ | CAP_WRITE | CAP_RENAME | CAP_DELETE
-    );
+    for id in ["read-root", "write-root"] {
+        let entry = db.get_file(id).unwrap().unwrap();
+        let payload = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+        assert_eq!(payload.kind, "folder");
+        assert_eq!(payload.capabilities, CAP_READ, "{id}");
+    }
 }
 
 #[test]
