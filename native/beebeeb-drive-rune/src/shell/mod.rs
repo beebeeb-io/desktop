@@ -524,7 +524,8 @@ pub fn run() {
             main_app = main_app.turn_scope(|_| {}, |s| crate::frames::viewers::unsaved_guard::publish(s));
         }
         flyout_app = flyout_app.keep_running();
-        tray_tip_app = tray_tip_app.keep_running();
+        // Made when the guide opens it, once per account: a start does not make a hidden one.
+        tray_tip_app = tray_tip_app.windowless();
         if !show_window {
             main_app = main_app.windowless();
             // A start with no window has no Dock icon (menu-bar-and-windows.md §3 rule 5).
