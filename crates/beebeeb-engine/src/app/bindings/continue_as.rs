@@ -417,6 +417,28 @@ struct Desk {
     failed: bool,
 }
 
+impl Desk {
+    fn want(&mut self, wanted: Wanted) {
+        if self.wanted.as_ref() == Some(&wanted) {
+            return;
+        }
+        match &wanted {
+            Wanted::CardOf(whose) => {
+                // The card of another account goes also when this one's can't be left after all.
+                self.withdraw |= self.card_of.as_ref().is_some_and(|card_of| *card_of != whose.user_id);
+                self.next = Some(Task::Leave(whose.clone()));
+                self.card_of = Some(whose.user_id.clone());
+            }
+            Wanted::NoCard => {
+                self.withdraw = true;
+                self.next = None;
+                self.card_of = None;
+            }
+        }
+        self.wanted = Some(wanted);
+    }
+}
+
 /// What the thread of the cards needs of the engine. It holds no secret.
 #[derive(Clone)]
 struct Clerk {
@@ -437,8 +459,11 @@ impl Clerk {
             .name("shared-card".to_string())
             .spawn(move || self.work());
         if started.is_err() {
-            // No thread now: the next `publish` asks again.
-            *locked(&desk) = Desk::default();
+            // No thread now: the next `publish` asks again, and a withdrawal stays owed until then.
+            let mut desk = locked(&desk);
+            desk.wanted = None;
+            desk.next = None;
+            desk.at_work = false;
         }
     }
 
@@ -456,6 +481,13 @@ impl Clerk {
             // A panic must not leave the desk "at work" for good: no card would ever go away again.
             if catch_unwind(AssertUnwindSafe(|| self.carry_out(withdraw, task))).is_err() {
                 self.not_left(None);
+                if withdraw {
+                    // Perhaps not done: owed, for the thread of the next `publish`.
+                    let mut desk = locked(&self.desk);
+                    desk.withdraw = true;
+                    desk.at_work = false;
+                    return;
+                }
             }
         }
     }
@@ -614,15 +646,18 @@ impl<C: CredentialStores> Engine<C> {
         // Read and handed in in one hold: a thread that read the session before a sign-out never speaks after it.
         let mut desk = locked(&self.shared_card.desk);
         if let Some(wanted) = self.wanted_card(&mut desk) {
-            self.want_card(shelf, desk, wanted);
+            desk.want(wanted);
         }
+        self.set_to_work(shelf, desk);
     }
 
     /// The session the card was made of is over (Beebeeb ended it while its token still stands in the credential store,
     /// or a new sign-in took its place without a key): the card goes, whatever the lock says.
     pub(in crate::app) fn withdraw_shared_card(&self) {
         if let Some(shelf) = self.shared_card.shelf() {
-            self.want_card(shelf, locked(&self.shared_card.desk), Wanted::NoCard);
+            let mut desk = locked(&self.shared_card.desk);
+            desk.want(Wanted::NoCard);
+            self.set_to_work(shelf, desk);
         }
     }
 
@@ -650,8 +685,10 @@ impl<C: CredentialStores> Engine<C> {
 
     /// From memory, not from the Keychain: a read that fails while the Mac is locked says nothing about the card.
     fn card_is_of_another_account(&self, desk: &mut Desk) -> bool {
-        let Some(now) = locked(&self.session_user_id).clone() else { return false };
-        if desk.wanted.is_none() && desk.card_of.is_none() {
+        let Some(now) = locked(&self.session_user_id).clone() else {
+            return false;
+        };
+        if desk.wanted.is_none() && desk.card_of.is_none() && !desk.withdraw {
             // The app came back behind its lock: what stands there is of the account it came back with.
             desk.card_of = Some(now);
             return false;
@@ -659,23 +696,10 @@ impl<C: CredentialStores> Engine<C> {
         desk.card_of.as_ref().is_some_and(|card_of| *card_of != now)
     }
 
-    fn want_card(&self, shelf: Arc<dyn Shelf>, mut desk: MutexGuard<'_, Desk>, wanted: Wanted) {
-        if desk.wanted.as_ref() == Some(&wanted) {
-            return;
-        }
-        match &wanted {
-            Wanted::CardOf(whose) => {
-                desk.next = Some(Task::Leave(whose.clone()));
-                desk.card_of = Some(whose.user_id.clone());
-            }
-            Wanted::NoCard => {
-                desk.withdraw = true;
-                desk.next = None;
-                desk.card_of = None;
-            }
-        }
-        desk.wanted = Some(wanted);
-        let start = !std::mem::replace(&mut desk.at_work, true);
+    /// Starts the thread of the cards when there is something to do and it does not run.
+    fn set_to_work(&self, shelf: Arc<dyn Shelf>, mut desk: MutexGuard<'_, Desk>) {
+        let start = !desk.at_work && (desk.withdraw || desk.next.is_some());
+        desk.at_work |= start;
         drop(desk);
         if start {
             Clerk {
