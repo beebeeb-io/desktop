@@ -37,6 +37,11 @@ const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHER
         SELECT 1 FROM above CROSS JOIN operation_queue AS trash ON trash.file_id = above.id
          WHERE trash.kind = 'trash_file'))";
 
+/// The statuses of a shared file with nothing of the person's own in it. On a Mac also one that did not open: no bytes of
+/// it are at a place of ours.
+const SHARED_FILE_SETTLED: &str =
+    if cfg!(target_os = "macos") { "'cloud_only', 'local', 'error'" } else { "'cloud_only', 'local'" };
+
 /// Whether something of the shared item `?1` is open besides [`SHARED_ITEM_WAITS_SQL`]: something on its way into it, a
 /// held edit, an unsettled landing or save, a placeholder set aside.
 const SHARED_ITEM_OPEN_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE parent_id = ?1)
@@ -875,16 +880,16 @@ impl StateDb {
         Ok(changed)
     }
     /// The files in the shared folder `root` that are online only or on this PC as they are online, as far as their rows
-    /// say, and the folders in it that are not in the Trash.
+    /// say ([`SHARED_FILE_SETTLED`]), and the folders in it that are not in the Trash.
     pub(crate) fn shared_items_settled_in(&self, root: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
+        conn.prepare_cached(&format!(
             "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
              FROM files
              WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me'
-               AND (status IN ('cloud_only', 'local')
-                    OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
-        )?
+               AND (status IN ({SHARED_FILE_SETTLED})
+                    OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))"
+        ))?
         .query_map(params![root], file_entry_from_path_row)?
         .collect()
     }
@@ -928,7 +933,7 @@ impl StateDb {
                 .prepare_cached(&format!(
                     "DELETE FROM files
                      WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me'
-                       AND (status IN ('cloud_only', 'local')
+                       AND (status IN ({SHARED_FILE_SETTLED})
                             OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
                        AND NOT {SHARED_ITEM_WAITS_SQL} AND NOT {SHARED_ITEM_OPEN_SQL}"
                 ))?
