@@ -580,16 +580,24 @@ fn server_leaf(
     let leaf = match stored {
         crate::owner_keys::StoredName::Blocked => String::new(),
         crate::owner_keys::StoredName::Name(name) => name,
-        crate::owner_keys::StoredName::None => match read_server_name(f, existing, file_id, master_key) {
-            ServerName::Readable(name) => name,
-            ServerName::Unreadable => {
-                undecryptable = true;
-                String::new()
-            }
-            ServerName::Absent => {
-                from_a_listing = true;
-                resolve_relative_path(f, file_id, master_key)
-            }
+        // The name of a request row, as the prepare pass opened it: the account's own keys do not open it.
+        crate::owner_keys::StoredName::None => match f[crate::owner_keys::OPENED_NAME]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => match read_server_name(f, existing, file_id, master_key) {
+                ServerName::Readable(name) => name,
+                ServerName::Unreadable => {
+                    undecryptable = true;
+                    String::new()
+                }
+                ServerName::Absent => {
+                    from_a_listing = true;
+                    resolve_relative_path(f, file_id, master_key)
+                }
+            },
         },
     };
     // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
@@ -1004,7 +1012,10 @@ pub(super) fn process_metadata_row(
         if *kind != ItemKind::Folder
             && crate::drive_v2::model::is_photo_or_video(path.rsplit('/').next().unwrap_or(path))
             && let Some(sealed) = f["name_encrypted"].as_str()
-            && let Some(day) = day_in_record(bridge, id, sealed)
+            && let Some(day) = day_in_record(bridge, id, sealed).or_else(|| {
+                let opened = f[crate::owner_keys::OPENED_DAY].as_i64()?;
+                Some(Some(opened.div_euclid(1_000)))
+            })
         {
             bridge.db().set_photo_taken_at(id, day)?;
         }
