@@ -73,6 +73,15 @@ pub(super) fn parse_write_kind(kind: &str) -> crate::engine_bridge::FinderWriteI
     }
 }
 
+/// The type of a file Finder hands over, as every other device knows it. The system names it by its own identifier
+/// (`public.jpeg`), which gets no thumbnails and is no picture anywhere else: then the type is the one of its name.
+pub(super) fn mime_of_finder_type(content_type: Option<String>, filename: &str) -> Option<String> {
+    match content_type {
+        Some(known) if !known.contains('/') => beebeeb_core::media::guess_mime_type(filename).map(str::to_string),
+        known => known,
+    }
+}
+
 pub(super) fn parse_write_kind_name(kind: &crate::engine_bridge::FinderWriteItemKind) -> &'static str {
     match kind {
         crate::engine_bridge::FinderWriteItemKind::Folder => "folder",

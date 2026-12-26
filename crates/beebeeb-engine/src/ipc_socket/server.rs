@@ -538,6 +538,7 @@ impl Connection {
                 )
             }
             Ok((contents_path, staged)) => {
+                let content_type = mime_of_finder_type(request.content_type, &request.filename);
                 let target = crate::engine_bridge::FinderWriteTarget {
                     file_id: None,
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -549,7 +550,7 @@ impl Connection {
                     rel_path: None,
                     kind: request.kind,
                     contents_path,
-                    content_type: request.content_type,
+                    content_type,
                     base_version_identifier: None,
                 };
                 let fingerprint = format!(
@@ -621,6 +622,7 @@ impl Connection {
         match admit_write_contents(&self.contents_policy, "modify", request.contents_path) {
             Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
+                let content_type = mime_of_finder_type(request.content_type, &request.filename);
                 let mut target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -629,7 +631,7 @@ impl Connection {
                     rel_path: None,
                     kind: request.kind,
                     contents_path,
-                    content_type: request.content_type,
+                    content_type,
                     base_version_identifier: request.base_version_identifier,
                 };
                 let fingerprint = format!(
