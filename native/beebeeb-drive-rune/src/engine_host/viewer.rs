@@ -1401,17 +1401,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         } else if shows == Shows::Nothing {
             Body::NotPreviewable(heic_or_no_viewer(&facts.name))
         } else if facts.size > IN_MEMORY_MAX {
-            // macOS: a camera's RAW this large is Quick Look's, which reads Finder's copy of it.
-            #[cfg(target_os = "macos")]
-            let by_macos = super::media::HelperPicture::of_name(&facts.name)
-                .and_then(|_| self.mac_shows_itself(&facts.name))
-                .and_then(|shower| self.mac_begin_with(shower, session, opening.account.clone(), file_id, &facts.name));
-            #[cfg(not(target_os = "macos"))]
-            let by_macos: Option<Body> = None;
-            by_macos.unwrap_or(Body::NotPreviewable(NoPreview::TooBig {
+            let too_big = Body::NotPreviewable(NoPreview::TooBig {
                 size: facts.size,
                 limit: IN_MEMORY_MAX,
-            }))
+            });
+            // macOS: a camera's RAW this large is Quick Look's, which reads Finder's copy of it.
+            #[cfg(target_os = "macos")]
+            let too_big = super::media::HelperPicture::of_name(&facts.name)
+                .and_then(|_| self.mac_shows_itself(&facts.name))
+                .and_then(|shower| self.mac_begin_with(shower, session, opening.account.clone(), file_id, &facts.name))
+                .unwrap_or(too_big);
+            too_big
         } else if self.fetch_on_a_worker(&opening, shows, recorded, answers, pdf) {
             opening.fetching = true;
             // A photo opens with the picture the grid has of it. Never for a file whose copy here differs from

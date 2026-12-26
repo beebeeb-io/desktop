@@ -65,6 +65,9 @@ use crate::lockfile::LockFile;
 use crate::state_db::{FileStatus, StateDb};
 use crate::state_paths;
 
+/// The heartbeat of this device: how to stop it, its task, and the id it was registered under.
+type Heartbeat = (oneshot::Sender<()>, JoinHandle<()>, Arc<std::sync::OnceLock<String>>);
+
 /// API base URL the engine talks to.
 ///
 /// Returns the value of the `BB_API_BASE` environment variable when it is set
@@ -497,7 +500,7 @@ async fn run(
     // The registration asks the server twice. It runs in the producer's task, beside the start: a slow server, or none,
     // holds up neither Finder's socket below nor the first tick.
     // The session's id is kept here too, so the teardown below can post a final "stopped" beat under it.
-    let mut heartbeat: Option<(oneshot::Sender<()>, JoinHandle<()>, Arc<std::sync::OnceLock<String>>)> = {
+    let mut heartbeat: Option<Heartbeat> = {
         let (hb_cancel_tx, mut hb_cancel_rx) = oneshot::channel::<()>();
         let registered_as = Arc::new(std::sync::OnceLock::new());
         let handle = tokio::spawn({

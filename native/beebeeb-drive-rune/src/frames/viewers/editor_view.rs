@@ -39,13 +39,16 @@ mod tests;
 /// The gutter: the line number's box, 16 pt of padding on both sides.
 pub const GUTTER_W: f32 = 56.0;
 
+/// The runs of a note, line by line, with the hash they belong to.
+type RunsOf = (u64, Rc<Vec<Vec<Run>>>);
+
 thread_local! {
     /// The highlighter's spans of the last text it was asked for, by a hash of that text, its name and the theme's
     /// darkness: the field and the minimap colour the same text, and a redraw without an edit highlights nothing.
     static COLOURS: RefCell<Option<(u64, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
     /// The runs of the last note it was asked for, by a hash of the note's id and text: the caret on another line inks
     /// the same runs.
-    static RUNS: RefCell<Option<(u64, Rc<Vec<Vec<Run>>>)>> = const { RefCell::new(None) };
+    static RUNS: RefCell<Option<RunsOf>> = const { RefCell::new(None) };
 }
 
 /// The highlighter's spans over `text` ([`crate::text_kit::highlight::spans`]).

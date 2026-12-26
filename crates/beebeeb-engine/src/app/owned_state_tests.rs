@@ -5,7 +5,9 @@
 //! invented.
 
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Weak;
 
 use super::*;
 use crate::account::SessionTransition;

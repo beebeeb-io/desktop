@@ -176,7 +176,7 @@ pub fn picture_at_half(encoded: &[u8], max_side: u32) -> Option<(u32, u32, Zeroi
     let mut half = Vec::with_capacity(half_width as usize * half_height as usize * 4);
     for two in rgb.chunks_exact(row * 2) {
         let (upper, lower) = two.split_at(row);
-        for (above, below) in upper.chunks_exact(6).zip(lower.chunks_exact(6)) {
+        for (above, below) in upper.as_chunks::<6>().0.iter().zip(lower.as_chunks::<6>().0) {
             let mean = |c: usize| {
                 let sum = light[above[c] as usize]
                     + light[above[c + 3] as usize]
