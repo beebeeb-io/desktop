@@ -178,10 +178,10 @@ fn a_sign_out_removal_that_failed_is_owed_until_a_removal_is_confirmed() {
         src.contains("fn clear_removal_owed(&self) {\n        set_removal_owed(self.config_path().as_deref(), false);"),
         "a confirmed removal releases the saved debt"
     );
-    assert!(
-        src.contains("restore_removal_owed(config.as_ref());\n        let persisted"),
-        "the launch restores the debt before the driver is spawned"
-    );
+    let launch = &src[src.find("// Before the driver exists:").expect("the launch")..];
+    let restored = launch.find("restore_removal_owed(config.as_ref());").expect("the launch restores the debt");
+    let spawned = launch.find("spawn_with(").expect("the launch spawns the driver");
+    assert!(restored < spawned, "the launch restores the debt before the driver is spawned");
 }
 
 /// dm-90: a quit between a failed sign-out removal and the next sign-in keeps the debt, and the sign-in that clears
