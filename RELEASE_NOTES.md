@@ -48,6 +48,7 @@
 
 - **New folders you move into or out of a shared folder:** they are sent, also when they were not sent before the move.
 - **What the owner deletes, and shares that ended (Windows):** the files leave your PC. A copy you changed stays, at the top of your Beebeeb folder.
+- **Two folders shared with you under the same name (Windows):** each has its own place in File Explorer. They could show as one folder. Folders that already show as one stay that way: for those, add files on the web.
 - **Who has access:** a change shows that it is on its way, and says when it failed.
 - **A file that is not shared yet:** its details say so, and its menu offers only what works.
 - **Files you cannot open yet:** two of them in one folder no longer have the same name.
@@ -55,7 +56,7 @@
 
 **Your account**
 
-- **Signing in again:** on a computer that knows your account already, Beebeeb asks for your password once.
+- **Signing in with an account this computer still has the key of:** Beebeeb asks for your password once, not twice. After you sign out it asks for your 12 words as well, as the question at signing out says.
 - **Signing out:** when Beebeeb still keeps changes you did not save, it always says so first.
 - **Creating an account:** the name you give the computer is used, and the fields stay in their place while you type.
 - **Deleting your account and approving a sign-in:** the window no longer stands still while Beebeeb is asked.
