@@ -302,7 +302,11 @@ pub(super) fn follow_save(s: &mut State, tx: &mut rune::Tx) -> bool {
             None => (true, true),
             Some(done) => (false, !done),
         }),
-        ui => ui.and_then(|ui| ui.office.edit.as_ref().map(|e| (e.saving, e.unsaved()))),
+        // Words typed in a cell go to the editor first, and its save is asked after that.
+        ui => ui.and_then(|ui| {
+            let typing = crate::frames::office::edit::sheet::holds_typed(ui);
+            ui.office.edit.as_ref().map(|e| (e.saving || e.save_waits(), e.unsaved() || typing))
+        }),
     };
     match state {
         Some((true, _)) => {

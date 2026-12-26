@@ -165,6 +165,11 @@ pub fn holds_typed(ui: &viewers::Ui) -> bool {
     matches!(ui.file.body, Body::Sheet(_)) && on(&ui.office.grid, |g| g.editing.is_some() && !g.unchanged())
 }
 
+/// The words [`holds_typed`] speaks of, as a hash; `None`: there are none.
+pub fn typed_mark(ui: &viewers::Ui) -> Option<u64> {
+    holds_typed(ui).then(|| on(&ui.office.grid, |g| hash_of(&g.edit.text)))
+}
+
 /// Drop what was typed, overwriting it first, and the pointer's hold: the file closed, or the editor is not shown.
 pub fn reset(s: &State) {
     with(s, reset_grid);
@@ -660,7 +665,7 @@ pub fn save_typed(ui: &mut viewers::Ui) -> bool {
     if keep_typed_in(ui)
         && let Some(edit) = ui.office.edit.as_mut()
     {
-        edit.save_typed = Some((edit.revision, std::time::Instant::now()));
+        edit.save_typed = Some(edit.revision);
     }
     true
 }
