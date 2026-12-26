@@ -850,7 +850,7 @@ fn sf2279_custody_memory_survives_every_local_state_wipe() {
 }
 
 /// N1: the kept custody row must not read as account data. F2 keeps
-/// `shared_folder_custody_seen:%` through every wipe, and `account_rows` counted every `sync_state` key it did
+/// `shared_folder_custody_seen:%` through every wipe, and `holds_account_rows` counted every `sync_state` key it did
 /// not name, so `has_account_data` stayed true after a completed sign-out — forever, the set only grows. The next
 /// engine start then wanted a reset on macOS/Linux and was refused as another account's data on Windows.
 #[test]

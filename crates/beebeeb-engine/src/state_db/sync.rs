@@ -327,16 +327,14 @@ impl StateDb {
         let mut touched = 0usize;
         for (file_id, status_opt, pin_opt) in deltas {
             if let Some(status) = status_opt {
-                touched += tx.execute(
-                    "UPDATE files SET status = ?1, last_sync_at = ?2 WHERE file_id = ?3",
-                    params![status.as_str(), now, file_id],
-                )?;
+                touched += tx
+                    .prepare_cached("UPDATE files SET status = ?1, last_sync_at = ?2 WHERE file_id = ?3")?
+                    .execute(params![status.as_str(), now, file_id])?;
             }
             if let Some(pin) = pin_opt {
-                touched += tx.execute(
-                    "UPDATE files SET pin_state = ?1 WHERE file_id = ?2",
-                    params![pin.as_str(), file_id],
-                )?;
+                touched += tx
+                    .prepare_cached("UPDATE files SET pin_state = ?1 WHERE file_id = ?2")?
+                    .execute(params![pin.as_str(), file_id])?;
             }
         }
         tx.commit()?;
@@ -1028,8 +1026,8 @@ impl StateDb {
         let resnapshot_requested = {
             let version_zero: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files f
-                  WHERE f.current_version = 0 AND f.item_kind = 'file' AND f.namespace = 'my_files'
-                    AND f.status != 'trashing'
+                  WHERE f.current_version = 0 AND f.item_kind = 'file' AND +f.namespace = 'my_files'
+                    AND +f.status != 'trashing'
                     AND NOT EXISTS (SELECT 1 FROM operation_queue q
                                     WHERE q.file_id = f.file_id
                                       AND CASE WHEN json_valid(q.metadata_json)

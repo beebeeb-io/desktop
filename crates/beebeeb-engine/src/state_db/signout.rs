@@ -353,7 +353,7 @@ impl StateDb {
     /// R10: does anything of an account live here, apart from the owner record itself?
     pub fn has_account_data(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        Ok(account_rows(&conn)? > 0)
+        holds_account_rows(&conn)
     }
     /// every `files` row as the ownership proof judges it, read once. A row this PC made and
     /// never uploaded has `current_version` and `remote_updated_at` both at 0 AND a queued create names it (lead review
@@ -405,7 +405,7 @@ impl StateDb {
     ) -> Result<Option<usize>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if read_owner(&tx)?.as_ref() != expected || account_rows(&tx)? == 0 {
+        if read_owner(&tx)?.as_ref() != expected || !holds_account_rows(&tx)? {
             return Ok(None);
         }
         write_owner(&tx, owner)?;
@@ -644,7 +644,7 @@ impl StateDb {
             return Ok(false);
         }
         let adopted = match candidate.filter(|candidate| candidate.is_known()) {
-            Some(candidate) if read_owner(&tx)?.is_none() && account_rows(&tx)? > 0 => {
+            Some(candidate) if read_owner(&tx)?.is_none() && holds_account_rows(&tx)? => {
                 write_owner(&tx, candidate)?;
                 true
             }
@@ -696,7 +696,7 @@ impl StateDb {
             return Ok(false);
         }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let adopted = read_owner(&tx)?.is_none() && account_rows(&tx)? > 0;
+        let adopted = read_owner(&tx)?.is_none() && holds_account_rows(&tx)?;
         if adopted {
             write_owner(&tx, session)?;
         }

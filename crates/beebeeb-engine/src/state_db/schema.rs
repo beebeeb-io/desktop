@@ -50,6 +50,9 @@ impl StateDb {
         conn.busy_timeout(lock_wait)?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
         enable_wal(&conn)?;
+        // One big write (a first list, a large folder) leaves a log of its own size beside the database for good: once it is
+        // in the database, the file goes back to at most this.
+        conn.query_row("PRAGMA journal_size_limit = 67108864", [], |_| Ok(()))?;
         // Task 2278: the schema and every column migration run under ONE write lock. Two connections opening a
         // fresh database at the same moment used to both see a column missing — `has_column`, then `ALTER TABLE
         // ... ADD COLUMN`, with no transaction around them — and the second ALTER returned "duplicate column
@@ -542,6 +545,13 @@ impl StateDb {
             "CREATE INDEX IF NOT EXISTS idx_files_unknown ON files(item_kind) WHERE {};",
             GUARDED_SQL
         ))?;
+        // Every start of a Mac's engine asks whether a file has no version yet (`engine_start_repair`): normally only the
+        // new ones, and it read every row of the account for them.
+        #[cfg(any(target_os = "macos", test))]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_no_version
+                 ON files(item_kind) WHERE current_version = 0 AND item_kind = 'file';",
+        )?;
         // 0.9.3: `queue_hold_summary`'s `folder_in_trash` group reads this alone: `last_error` is in no other index, and
         // the tray asks every few seconds. It holds only the changes that stopped for that reason.
         conn.execute_batch(&format!(

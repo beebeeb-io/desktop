@@ -551,7 +551,7 @@ pub(super) fn note_place_left_conn(conn: &Connection, row: &FileEntry) -> Result
 }
 
 /// The marker in `sync_state` that the once-at-first-start pass for new items in somebody else's folder ran.
-/// It says nothing of an account: a new database has it before anybody signed in (`sql::account_rows`).
+/// It says nothing of an account: a new database has it before anybody signed in (`sql::holds_account_rows`).
 pub(super) const NEW_IN_SHARE_SENDING_KEY: &str = "new_in_share_sending";
 
 /// The places a file left go with its row, and so do the moves its trash ended, what is known of its content, the newer

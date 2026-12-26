@@ -964,7 +964,7 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
     Ok(())
 }
 
-/// How many rows of an account live here: every `ACCOUNT_TABLES` row and every `sync_state` row except the
+/// Whether a row of an account lives here: any `ACCOUNT_TABLES` row and any `sync_state` row except the
 /// owner record, the device keys (the Finder removal debt, the domain-gone mark, closed Finder accepts) and the
 /// custody memory (`shared_folder_custody_seen:%`, task 2279 N1). That memory is device-wide and survives every
 /// local-state wipe, so counting it would keep `has_account_data` true after a completed sign-out — permanently,
@@ -973,11 +973,11 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// for the same reason and are not counted either, nor
 /// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
 /// in neither list (`kept_marks`).
-pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
-    let mut rows: i64 = conn.query_row(
+pub(super) fn holds_account_rows(conn: &Connection) -> Result<bool> {
+    let mut held: bool = conn.query_row(
         &format!(
-            "SELECT COUNT(*) FROM sync_state
-             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5, ?6) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
+            "SELECT EXISTS(SELECT 1 FROM sync_state
+             WHERE key NOT IN (?1, ?2, ?3, ?4, ?5, ?6) AND key NOT LIKE 'shared_folder_custody_seen:%'{}{})",
             super::share_marks::keep_share_trust_rows_sql(),
             super::guide_mark::keep_guide_rows_sql()
         ),
@@ -992,9 +992,9 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
         |row| row.get(0),
     )?;
     for table in ACCOUNT_TABLES {
-        rows += conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?;
+        held = held || conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get(0))?;
     }
-    Ok(rows)
+    Ok(held)
 }
 
 #[cfg(test)]
