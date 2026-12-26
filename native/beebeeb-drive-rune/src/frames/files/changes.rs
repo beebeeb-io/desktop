@@ -67,6 +67,7 @@ impl State {
                     self.actions.selection = selection.into_iter().filter_map(|id| row_of(self, id)).collect();
                     self.set_toast(super::Toast::UploadCancelled);
                 }
+                Change::Queued => self.shell.reread_files(),
                 // A move to Trash or its Undo, answered later: drawn now, per item (`to_trash.rs`).
                 Change::Trash { action, items } => self.trash_answered(action, items),
                 // A link, answered later: held for this frame's `Tx`, which alone writes the clipboard (`link.rs`).

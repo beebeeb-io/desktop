@@ -461,7 +461,8 @@ fn upload_row(i: usize, of: usize, upload: &Upload, menu_open: bool, can_retry: 
         t,
     )
     .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut Tx| {
-        s.actions.upload_menu = Some(id.clone());
+        // Its one entry is Cancel: no menu, and nothing that counts as one, where that does not apply.
+        s.actions.upload_menu = s.actions.source.cancels_upload(&id).then(|| id.clone());
     });
     if menu_open {
         r = r.child(
