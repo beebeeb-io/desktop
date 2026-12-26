@@ -175,6 +175,19 @@ impl Ui {
             }
             return;
         }
+        // The words of a cell are still on their way and nothing else is unsaved: the save is asked when the editor has
+        // answered them (`edit::poll`), so it holds them.
+        if keep.is_none()
+            && !edit.stopped
+            && !edit.unsaved()
+            && self.office.over.is_none()
+            && let Some(before) = edit.cell_sent
+        {
+            if let Some(edit) = self.office.edit.as_mut() {
+                edit.save_typed = Some(before);
+            }
+            return;
+        }
         // A conflict's answer is asked of an edit that is unsaved by definition.
         if edit.stopped || (keep.is_none() && (!save::can_begin(edit) || self.office.over.is_some())) {
             return;
@@ -215,8 +228,12 @@ impl Ui {
             SaveOutcome::Opened(file) => {
                 self.office.over = None;
                 self.replace(file);
+                // The file is open again in a new editing session: its revisions and content ids start at 0, and nothing of
+                // the old one's holds. The layouts stay: they are asked once per file (`slide::ask_layouts_once`).
                 if let Some(edit) = self.office.edit.as_mut() {
-                    save::dropped(edit);
+                    let layouts = std::mem::take(&mut edit.layouts);
+                    *edit = crate::frames::office::edit::EditUi::new(edit.kind);
+                    edit.layouts = layouts;
                 }
             }
             // Nothing was written: the edit stays unsaved, the question opens over it.

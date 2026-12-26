@@ -111,7 +111,7 @@ impl Consent {
             return ui.editor.as_ref().map(|e| Consent::Text(Zeroizing::new(e.edit.text.clone())));
         }
         let typed = sheet::typed_mark(ui);
-        ui.office.edit.as_ref().filter(|e| e.unsaved() || typed.is_some()).map(|e| Consent::Office {
+        ui.office.edit.as_ref().filter(|e| e.holds_changes() || typed.is_some()).map(|e| Consent::Office {
             sent: office_host::edits_sent(),
             content: e.content,
             restored: e.restored.clone(),
@@ -169,7 +169,7 @@ fn typing(s: &State) -> bool {
     ui.is_some_and(|ui| ui.office.edit.as_ref().is_some_and(|e| !e.stopped) && sheet::holds_typed(ui))
 }
 
-/// The open document's editor holds changes no save has landed.
+/// The open document's editor holds changes no save has landed, or words of a cell that are still on their way.
 fn unsaved(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
         ui.dirty()
@@ -178,7 +178,7 @@ fn unsaved(s: &State) -> bool {
                 .edit
                 .as_ref()
                 // A lock or a sign-out closed the document: its unsaved work was sealed, and nothing of it is open.
-                .is_some_and(|e| !e.stopped && e.unsaved() && !matches!(ui.file.body, super::Body::Stopped(_)))
+                .is_some_and(|e| !e.stopped && e.holds_changes() && !matches!(ui.file.body, super::Body::Stopped(_)))
     })
 }
 

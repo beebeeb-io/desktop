@@ -759,9 +759,10 @@ fn clear(s: &mut State) -> bool {
         say(s, TOO_MANY);
         return true;
     }
+    let mut sent = false;
     for cell in cells {
         let (row, col) = (cell.row, cell.col);
-        send(
+        sent |= send(
             s,
             EditOp::SetCell {
                 sheet,
@@ -770,6 +771,10 @@ fn clear(s: &mut State) -> bool {
                 text: String::new(),
             },
         );
+    }
+    // Emptied cells are on their way like typed words: leaving asks about them too.
+    if sent && let Some(ui) = viewers::ui(s) {
+        cell_sent(ui);
     }
     true
 }
