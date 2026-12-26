@@ -69,56 +69,39 @@ pub(crate) fn mbps(kib_per_s: u64) -> Option<u32> {
     (kib_per_s > 0).then(|| u32::try_from(((kib_per_s * 1_024 + 62_500) / 125_000).max(1)).unwrap_or(u32::MAX))
 }
 
-pub(super) fn read_local<E: DriveEngine>(engine: &E, platform: &dyn Platform, account: &str, send: &dyn Fn(Answer)) {
-    read_local_with(engine, platform, account, send, crate::engine_host::macos_downloaded::system());
+/// The folder tree: every row of the file list is read for it. Locked, signed out, or not this account's state (task
+/// 2488): no folder name.
+pub(super) fn read_tree<E: DriveEngine>(engine: &E, account: &str, send: &dyn Fn(Answer)) {
+    if !still_for(engine, account) {
+        return send(Answer::Keep(Keep::Failed));
+    }
+    let tree = match owned(engine.local_state(|db| Ok(keep_of(&rows(db)?)))) {
+        Ok(tree) => tree,
+        Err(_) => {
+            log("drive settings: the local state could not be read");
+            None
+        }
+    };
+    send(Answer::Keep(tree.unwrap_or(Keep::Failed)));
 }
 
-/// [`read_local`] with the system's account of what is downloaded (a Mac's; `None`: the engine's cache is the truth).
-pub(super) fn read_local_with<E: DriveEngine>(
+/// What this PC holds, without the folder tree. Not this account's state: nothing. Not readable: what is held stays.
+pub(super) fn read_sizes<E: DriveEngine>(engine: &E, account: &str, send: &dyn Fn(Answer)) {
+    read_sizes_with(engine, account, send, crate::engine_host::macos_downloaded::system());
+}
+
+/// [`read_sizes`] with the system's account of what is downloaded (a Mac's; `None`: the engine's cache is the truth).
+pub(super) fn read_sizes_with<E: DriveEngine>(
     engine: &E,
-    platform: &dyn Platform,
     account: &str,
     send: &dyn Fn(Answer),
     system: Option<&dyn crate::engine_host::macos_downloaded::Materialisation>,
 ) {
-    send(Answer::OpenAtLogin(platform.autostart_enabled().ok()));
-    if !still_for(engine, account) {
-        // Locked, signed out or another account: no folder name stays in memory.
-        send(Answer::OnThisPc(None));
-        send(Answer::Keep(Keep::Failed));
-        return;
-    }
-    // A Mac's downloaded copies are the system's materialised items; the engine's cache holds none of them.
-    let system_copies = system.and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
-    let nothing = || {
-        // Not this account's state (task 2488): nothing.
-        send(Answer::OnThisPc(None));
-        send(Answer::Keep(Keep::Failed));
-    };
-    let unreadable = || {
-        log("drive settings: the local state could not be read");
-        send(Answer::Keep(Keep::Failed));
-    };
-    // The figures and the limit first and alone: the tree reads every row, and the page does not wait for it.
-    match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
-        Ok(Some(on_pc)) => send(Answer::OnThisPc(Some(on_pc))),
-        Ok(None) => return nothing(),
-        Err(_) => return unreadable(),
-    }
-    match owned(engine.local_state(|db| Ok(keep_of(&rows(db)?)))) {
-        Ok(Some(keep)) => send(Answer::Keep(keep)),
-        Ok(None) => nothing(),
-        Err(_) => unreadable(),
-    }
-}
-
-/// The figures of [`read_local`] alone, without the folder tree, which reads every row. Not readable: what is held stays.
-pub(super) fn read_sizes<E: DriveEngine>(engine: &E, account: &str, send: &dyn Fn(Answer)) {
     if !still_for(engine, account) {
         return send(Answer::OnThisPc(None));
     }
-    let system_copies = crate::engine_host::macos_downloaded::system()
-        .and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
+    // A Mac's downloaded copies are the system's materialised items; the engine's cache holds none of them.
+    let system_copies = system.and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
     match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
         Ok(on_pc) => send(Answer::OnThisPc(on_pc)),
         Err(_) => log("drive settings: the local state could not be read"),
