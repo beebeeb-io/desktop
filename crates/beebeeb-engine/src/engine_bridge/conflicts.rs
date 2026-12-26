@@ -206,7 +206,7 @@ impl EngineBridge {
         entry.remote_updated_at = now_secs;
         entry.modified_at = now_secs;
         self.db.upsert_file(&entry)?;
-        tracing::info!(file_id = %file_id, dest = %dest.display(), "conflict resolved: keep theirs");
+        tracing::info!(file_id = %file_id, "conflict resolved: keep theirs");
         Ok(())
     }
 
