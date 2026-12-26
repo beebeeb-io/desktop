@@ -204,6 +204,8 @@ mod release_refused;
 mod refused_deletes;
 pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
+mod line_waits; // What a gone connection made wait is due once it is back.
+pub(crate) use line_waits::line_is_back;
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
