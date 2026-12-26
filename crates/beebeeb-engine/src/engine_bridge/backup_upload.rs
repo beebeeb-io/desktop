@@ -224,10 +224,10 @@ impl EngineBridge {
 
         // A persisted session and the retry (spec §4.3, chunk format v2). A v2 writer never continues a stream it did
         // not start (core's `resume_policy` continues only v1 onto v1, and this core writes v2), so a session with
-        // chunks still to send is abandoned with its op and the next pass plans the file again. One the server holds
-        // EVERY chunk of, for the same bytes, with its completion name stored, is completed again and nothing else:
-        // its `complete` may already have been sent, and dropping it would back the file up a second time under a
-        // new id (`upload_v2::resume_step`).
+        // chunks still to send is abandoned, and the same bytes go again from their first chunk in a new one now, not
+        // after the next pass. One the server holds EVERY chunk of, for the same bytes, with its completion name
+        // stored, is completed again and nothing else: its `complete` may already have been sent, and dropping it
+        // would back the file up a second time under a new id (`upload_v2::resume_step`).
         let resumed = match previous {
             Some(previous) => {
                 if previous.fingerprint != before {
@@ -242,21 +242,22 @@ impl EngineBridge {
                     && plan_ok
                     && upload_v2::resume_step(true, previous.acked_chunks, previous.chunk_count)
                         == upload_v2::ResumeStep::CompleteOnly;
-                match self.db.backup_upload_completion_name(op_id)? {
-                    Some(name) if complete_only => {
-                        tracing::info!(
-                            op_id = %op_id,
-                            file_id = %op.file_id,
-                            chunk_count = previous.chunk_count,
-                            "backup: the server holds every chunk of the persisted session — completing it"
-                        );
-                        Some((previous, name))
-                    }
-                    _ => {
-                        return self
-                            .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
-                            .await;
-                    }
+                let stored_name = self.db.backup_upload_completion_name(op_id)?.filter(|_| complete_only);
+                if let Some(name) = stored_name {
+                    tracing::info!(
+                        op_id = %op_id,
+                        file_id = %op.file_id,
+                        chunk_count = previous.chunk_count,
+                        "backup: the server holds every chunk of the persisted session — completing it"
+                    );
+                    Some((previous, name))
+                } else if previous.server_file_id == op.file_id && self.abandon_backup_session(&previous).await? {
+                    None
+                } else {
+                    // The server did not let go of it: the next pass plans the file under an id of its own.
+                    return self
+                        .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
+                        .await;
                 }
             }
             None => None,
@@ -608,9 +609,11 @@ impl EngineBridge {
     }
 
     /// `POST /api/v1/files/{id}/upload/abandon` for the session's never-completed create, then its row goes. A failed
-    /// abandon is logged; the server's stale-upload sweep reaps the row.
-    pub(super) async fn abandon_backup_session(&self, session: &BackupUploadResume) -> Result<(), EngineError> {
-        match self.backup_api().abandon_upload(&session.server_file_id).await {
+    /// abandon is logged and answers `false`; the server's stale-upload sweep reaps the row.
+    pub(super) async fn abandon_backup_session(&self, session: &BackupUploadResume) -> Result<bool, EngineError> {
+        let abandoned = self.backup_api().abandon_upload(&session.server_file_id).await;
+        let let_go = abandoned.is_ok();
+        match abandoned {
             Ok(()) => tracing::info!(
                 op_id = %session.op_id,
                 file_id = %session.server_file_id,
@@ -624,6 +627,6 @@ impl EngineBridge {
             ),
         }
         self.db.clear_backup_upload_resume(&session.op_id)?;
-        Ok(())
+        Ok(let_go)
     }
 }
