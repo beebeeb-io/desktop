@@ -5,6 +5,7 @@
 //! of growing memory. Must not: hold or wrap key material (see `owner_keys`) or
 //! decide what a refusal means (see `types`). Tests: `api_client/tests/`.
 
+use super::files::files_of;
 use super::*;
 
 impl ApiClient {
