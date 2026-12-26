@@ -102,6 +102,7 @@ mod tests {
         assert_eq!(ItemId::new("prov:file-42").as_str(), "prov:file-42");
     }
 
+    /// The id is also the wire's name of the folder "Shared with me" in Finder.
     #[test]
     fn container_id_keeps_the_wire_text_verbatim() {
         let id = ContainerId::new("namespace:shared_with_me");

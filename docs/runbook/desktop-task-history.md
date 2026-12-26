@@ -314,8 +314,9 @@ exists, not that Finder drew a window). The gate is not held across the open bec
 `beebeeb_open_url` opens System Settings (no gate: it must work when the File Provider is stuck). Each answer is the
 command's result (`finder_open::finder_open_outcome`, domain and code only), so a failure is the existing one-sentence
 toast; the menu's "Open in Finder" shows the same sentence in a native alert (`show_menu_open_failure`, there is no
-window to put a toast in). A Mac never asks the File Provider about a shared-with-me row (ruling 1701: webapp-only):
-`open_in_finder` refuses it by namespace before any bridge call, and quick search results carry `shared_with_me` and
+window to put a toast in). A Mac asks the File Provider about a shared item only while the folder
+"Shared with me" is in Finder (`finder_show::item_in_finder`; `finder_shows_shared = false` in the settings file takes
+it out): Show in Finder refuses any other before a bridge call, and quick search results carry `shared_with_me` and
 drop those rows on a Mac. The commands are `async` on the blocking pool (the resolve waits up to 3 s for the gate and 2 s
 for macOS, the open up to 5 s for LaunchServices); the upload and new-folder fallbacks open in the background. A
 success that arrives after the 5 s limit still opens the window after the caller was told it failed (no API cancels an

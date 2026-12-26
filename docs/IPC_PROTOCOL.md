@@ -1081,21 +1081,56 @@ row it resets). Windows-only reconciliation writes (`reconcile_os_state`,
 `finish_windows_signout`) are deliberately NOT wired — the change log is FPFS
 machinery and Windows refreshes placeholders natively.
 
+## The folder "Shared with me"
+
+Finder has one root: the person's own files and, while something is shared with
+them, the folder "Shared with me" (id `namespace:shared_with_me`). What is in it
+can be looked at, opened and copied out, never changed. The folder has no row;
+the mark `fp_shared` in `sync_state` says whether Finder has it, and every
+answer below reads that mark (`ipc_socket/shared_items.rs`).
+
+| request | with the folder | without it |
+| --- | --- | --- |
+| `ListFileProviderItems`, the root | the folder is one of the items | the person's own items only |
+| `ListFileProviderItems`, `namespace:shared_with_me` | the shared items with no parent | empty |
+| `GetFileStatus`, `namespace:shared_with_me` | the folder | `not found` |
+| `GetFileStatus`, a shared item | the item; one with no parent has the folder as its parent | `not found` |
+| `ListChanges`, a line about the folder | the folder rides along, also on a `deleted` line: what is there now counts | `deleted` |
+| `ListChanges`, a line about a shared item | the item rides along, also on a `deleted` line of one that is back | the line without an item, which the extension skips |
+
+A shared item on its way to its owner's Trash is `not found`, `deleted` in the
+change feed, and never in this Mac's Trash. An own item at the top that is called
+like the folder is shown with the end of its id behind its name; that name is
+never sent.
+
+`from_a_share` on the item payload: the item is somebody else's, or new in a
+folder of theirs. It is `false` for the folder itself and for own items; absent
+reads as `false`. Such an item has the right to be read and nothing else, and
+`protected` with its reasons carries the words for what is refused. The extension
+marks the copy it hands over as a download, and never sends the contents of a
+replayed one.
+
+Switched off: `finder_shows_shared = false` in the app's settings file
+(`desktop.toml`; the default is `true`, and it is not on the Settings page). The
+folder and what is in it leave Finder at the next tick, own items get their names
+back, and no row and nothing on the server changes. `true` brings it back.
+
 ## Trash semantics (task 1698 — ruling: full trash sync)
 
 Ruling: `.claude/tasks/decisions/finder-trash-full-sync.md` (recorded BEFORE
-the code). Trash is a SYSTEM container outside the 1701 single-root ruling;
+the code). Trash is a SYSTEM container, not a part of the one root;
 `supportsSyncingTrash` stays ON (default YES, now also set explicitly when the
 domain is registered).
 
 ### Containers
 
-`ListFileProviderItems` accepts three container families now:
+`ListFileProviderItems` accepts four container families:
 
 | container | listing |
 | --- | --- |
-| root (`NSFileProviderRootContainerItemIdentifier` / `__fp_root__` / empty / `rootContainer`) | ~~the real top-level tree, EXCLUDING `Trashing` rows~~ the rows with no parent (`parent_id` NULL) and a name, in the person's own namespace, EXCLUDING `Trashing` rows. The path does not decide it (spec §7.2, placement) — lead, 2026-10-11 (final review) |
-| the trash container (`NSFileProviderTrashContainerItemIdentifier` / `trashContainer`) | the trash view: `Trashing` rows that are TOP of trash |
+| root (`NSFileProviderRootContainerItemIdentifier` / `__fp_root__` / empty / `rootContainer`) | ~~the real top-level tree, EXCLUDING `Trashing` rows~~ the rows with no parent (`parent_id` NULL) and a name, in the person's own namespace, EXCLUDING `Trashing` rows, and the folder "Shared with me" while Finder has it. The path does not decide it (spec §7.2, placement) — lead, 2026-10-11 (final review) |
+| the trash container (`NSFileProviderTrashContainerItemIdentifier` / `trashContainer`) | the trash view: `Trashing` rows that are TOP of trash, own items only |
+| `namespace:shared_with_me` | the shared items with no parent, while Finder has the folder; else empty |
 | a real folder id | children by contract parent; `Trashing` children only when the folder ITSELF is trashed (trash-view content) |
 
 A `Trashing` row is TOP of trash when its parent row is not itself

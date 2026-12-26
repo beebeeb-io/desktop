@@ -152,7 +152,8 @@ fn listing_by_parent_equals_the_scan_listing_field_by_field() {
         file.clone(),
         trashing.clone(),
     );
-    // A SharedWithMe root, a row with no name, a row whose parent row is missing.
+    // A shared item (listed nowhere here: the folder "Shared with me" is not in Finder), a row with no
+    // name, a row whose parent row is missing.
     seed(
         &db,
         "shared",
@@ -206,6 +207,7 @@ fn listing_by_parent_equals_the_scan_listing_field_by_field() {
     assert_eq!(ids("old"), ["oldc", "oldd"]);
     assert_eq!(ids("dev"), ["pics"]);
     assert_eq!(ids("missing"), ["orphan"]);
+    assert!(ids("namespace:shared_with_me").is_empty());
 }
 
 /// 300,000 seeded rows: the root and a 4,500-row folder list in time. An unoptimised build prints and holds nothing.

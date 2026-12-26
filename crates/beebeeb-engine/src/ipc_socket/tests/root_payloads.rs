@@ -1,16 +1,15 @@
 //! Root enumeration, shared-root and 1694 add-subitems payload tests.
 
 use super::*;
+use crate::state_db::fp_shared::FP_SHARED_WITH_ME;
 
 // ------------------------------------------------------------------
-// Task 1701: Finder single root. The root container enumerates the
-// user's REAL top-level tree; the synthetic namespace containers
-// (`My files` / `Shared with me` / `Offline` / `Conflicts`) stop being a
-// Finder surface. Ruling: .claude/tasks/decisions/
-// finder-sidebar-single-root.md. RED-first: these were seen failing
-// against the namespace-split enumeration before the root arm changed.
+// One root in Finder: the person's REAL top-level tree and, while something
+// is shared with them, the folder "Shared with me" (the mark
+// `state_db::fp_shared`). The containers `My files`, `Offline` and
+// `Conflicts` are never listed.
 //
-// parent_id finding (spec point 1): `files.parent_id` stores the
+// `files.parent_id` stores the
 // SERVER's parent UUID, or NULL for vault-root items — never a
 // `namespace:` id (`normalize_parent_id` strips those from Finder
 // writes). The namespace parentage existed ONLY at payload-assembly
@@ -20,7 +19,7 @@ use super::*;
 // ------------------------------------------------------------------
 
 #[test]
-fn test_1701_root_container_enumerates_real_files_not_namespaces() {
+fn test_1701_root_container_enumerates_real_files_and_the_shared_folder_only_with_its_mark() {
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     db.upsert_file(&FileEntry {
@@ -47,33 +46,56 @@ fn test_1701_root_container_enumerates_real_files_not_namespaces() {
         item_kind: ItemKind::Folder,
     })
     .unwrap();
-    // A shared root stays in state.db (NO data loss) but is no longer a
-    // Finder surface — the ruling sends shared files to the webapp.
     seed_shared_root(&db, "1701-shared", "Shared with me/Team", PERMISSION_READ);
 
+    // Nothing told Finder of the folder: what is shared stays in state.db and is listed nowhere.
     let items = list_file_provider_items(&db, FP_ROOT_APPLE);
-    let names: Vec<&str> = items.iter().map(|i| i.filename.as_str()).collect();
-    assert!(
-        items.iter().all(|i| i.kind != "namespace"),
-        "zero synthetic namespace items may be enumerated at the root, got {names:?}"
+    assert_own_top_level(&items);
+    assert_eq!(
+        items.len(),
+        2,
+        "without the mark the root holds the person's own files only"
     );
-    for synthetic in ["My files", "Shared with me", "Offline", "Conflicts"] {
+    assert!(list_file_provider_items(&db, FP_SHARED_WITH_ME).is_empty());
+
+    // With the mark: the folder comes beside the person's own files, and what is shared is in it.
+    assert!(db.settle_fp_shared(true).unwrap());
+    let items = list_file_provider_items(&db, FP_ROOT_APPLE);
+    assert_own_top_level(&items);
+    assert_eq!(items.len(), 3, "with the mark the root holds one item more");
+    let folder = items.iter().find(|i| i.identifier == FP_SHARED_WITH_ME).unwrap();
+    assert_eq!(folder.filename, "Shared with me");
+    assert_eq!(folder.kind, "folder");
+    assert_eq!(folder.parent_identifier, FP_ROOT_APPLE);
+    assert_eq!(folder.capabilities, CAP_READ);
+    let shared = list_file_provider_items(&db, FP_SHARED_WITH_ME);
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].identifier, "1701-shared");
+    assert_eq!(shared[0].parent_identifier, FP_SHARED_WITH_ME);
+}
+
+/// The root holds the person's own two items, none of the containers that are never listed, and no shared item itself.
+fn assert_own_top_level(items: &[FileProviderItemPayload]) {
+    let names: Vec<&str> = items.iter().map(|i| i.filename.as_str()).collect();
+    for own in ["1701-file", "1701-folder"] {
         assert!(
-            !items.iter().any(|i| i.filename == synthetic),
-            "synthetic container {synthetic:?} must not be enumerated at the root"
+            items.iter().any(|i| i.identifier == own),
+            "{own} must be a child of the root container, got {names:?}"
         );
     }
     assert!(
-        items.iter().any(|i| i.identifier == "1701-file"),
-        "the user's top-level file must be a child of the root container"
+        items.iter().all(|i| i.kind != "namespace"),
+        "no namespace item may be listed at the root, got {names:?}"
     );
-    assert!(
-        items.iter().any(|i| i.identifier == "1701-folder"),
-        "the user's top-level folder must be a child of the root container"
-    );
+    for synthetic in ["My files", "Offline", "Conflicts"] {
+        assert!(
+            !names.contains(&synthetic),
+            "{synthetic:?} must not be listed at the root"
+        );
+    }
     assert!(
         !items.iter().any(|i| i.identifier == "1701-shared"),
-        "shared roots are not a Finder surface (1701 ruling: webapp only)"
+        "a shared item is never directly in the root"
     );
 }
 
@@ -182,19 +204,12 @@ fn test_1701_change_feed_top_level_item_parents_onto_the_root() {
 }
 
 #[test]
-fn test_1701_change_feed_excludes_live_shared_with_me_rows_from_payloads() {
-    // Codex P1 (PR #99 review): a shared root's contract is `SharedWithMe`
-    // with a nil parent (engine_bridge shared-root ingestion), so the
-    // change feed's FP_ROOT_APPLE fallback would parent its didUpdate
-    // payload onto the ROOT container. The Swift materialized-set filter
-    // treats a root parent as always materialized — and fails OPEN while
-    // the set is unknown — so a shared file would surface directly beneath
-    // "Beebeeb", breaking the 1701 ruling (shared content is webapp-only:
-    // .claude/tasks/decisions/finder-sidebar-single-root.md). Live shared
-    // rows must therefore ride the change feed with NO item payload (the
-    // Swift enumerator skips payload-less rows, exactly like a row that
-    // vanished); the change row itself still reports and advances the
-    // anchor.
+fn test_1701_change_feed_gives_no_item_for_a_shared_row_without_the_folder_in_finder() {
+    // Without the mark of the folder "Shared with me" a shared row rides the
+    // change feed with NO item payload: the extension skips a line without an
+    // item, and the line itself still reports and advances the anchor. An item
+    // would name a folder Finder doesn't have, or land beneath the root. With
+    // the mark: tests/shared_items.rs.
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     seed_shared_root(&db, "shared-live", "Shared with me/Docs", PERMISSION_READ);
@@ -220,7 +235,7 @@ fn test_1701_change_feed_excludes_live_shared_with_me_rows_from_payloads() {
     let shared = payloads.iter().find(|p| p.file_id == "shared-live").unwrap();
     assert!(
         shared.item.is_none(),
-        "a live SharedWithMe row must not carry an item payload — its FP_ROOT_APPLE fallback would surface it beneath the root"
+        "a shared row carries no item while the folder is not in Finder"
     );
     let mine = payloads.iter().find(|p| p.file_id == "mine-live").unwrap();
     assert!(mine.item.is_some(), "a live MyFiles row keeps its ride-along payload");
