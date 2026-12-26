@@ -271,11 +271,11 @@ fn every_working_set_signal_in_the_tick_loop_goes_through_the_owed_wrapper() {
     );
     for (call, count) in [
         (
-            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &tick.applied_item_ids, &send_phase)",
+            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &tick.applied_item_ids, &send_phase, &tracker)",
             1,
         ),
         (
-            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase)",
+            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase, &tracker)",
             2,
         ),
     ] {
@@ -327,7 +327,7 @@ fn the_send_phase_runs_the_queue_step_alone() {
     let arm = &arm[..arm.find("\n            }\n").unwrap()];
     assert!(
         squeeze(arm).contains(&squeeze(
-            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase)"
+            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase, &tracker)"
         )),
         "the arm runs the tick's queue step, with no remote applies:\n{arm}"
     );
@@ -351,7 +351,7 @@ fn the_send_phase_runs_the_queue_step_alone() {
         &source[source.find("Wake::Tick => {").expect("the tick's arm")..source.find("Wake::Phase => {").unwrap()];
     assert!(
         squeeze(tick).contains(&squeeze(
-            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &tick.applied_item_ids, &send_phase)"
+            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &tick.applied_item_ids, &send_phase, &tracker)"
         )),
         "the tick's queue step is the same one, so the tick's attempts count too"
     );
@@ -670,7 +670,7 @@ fn the_nudge_runs_the_queue_step_alone_and_waits_for_the_first_pass() {
         .unwrap_or_else(|| panic!("the arm waits for the first pass:\n{arm}"));
     let step = arm
         .find(&squeeze(
-            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase)",
+            "queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase, &tracker)",
         ))
         .unwrap_or_else(|| panic!("the arm runs the queue step:\n{arm}"));
     assert!(due < step && first_pass < step, "{arm}");

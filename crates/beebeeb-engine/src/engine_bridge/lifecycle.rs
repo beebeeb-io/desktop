@@ -739,6 +739,7 @@ impl EngineBridge {
             ClaimOutcome::Dropped(released) => {
                 self.unlink_released(&released);
                 outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.dropped = true;
                 return Ok(Start::Skip);
             }
             // The hand-over committed (spec §8.4); the successor itself still waits.

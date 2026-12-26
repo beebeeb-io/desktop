@@ -410,6 +410,8 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
             }
         }
     }
+    // A refused new file in the Trash here (a Mac) that was never sent is no work: only the refused ones leave the list.
+    gave_up = gave_up.saturating_sub(db.refused_in_trash_counts().map_or(0, |(_, refused)| refused));
     // What happened: the finished transfers and the moves to Trash, newest first.
     let mut happened: Vec<Row> = Vec::new();
     let transfers = db.list_recent_transfer_activity(read).unwrap_or_default();

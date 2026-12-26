@@ -1224,6 +1224,7 @@ async fn run(
                             &mut owed_working_set_signal,
                             &tick.applied_item_ids,
                             &send_phase,
+                            &tracker,
                         );
                         let completed_sync_work = beside.beside(PullLock::Free, step).await + kept_both;
                         step_ended("queue", completed_sync_work as usize);
@@ -1433,7 +1434,15 @@ async fn run(
                     continue;
                 }
                 last_phase_run = Some(now);
-                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                let step = queue_step(
+                    &bridge,
+                    &sync_root,
+                    &db,
+                    &mut owed_working_set_signal,
+                    &[],
+                    &send_phase,
+                    &tracker,
+                );
                 beside.beside(PullLock::Free, step).await;
             }
             // Task 2409: Try again made a failed change due; the queue step alone sends it now, as the phase's arm does,
@@ -1461,7 +1470,15 @@ async fn run(
                     continue;
                 }
                 last_nudge_run = Some(now);
-                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                let step = queue_step(
+                    &bridge,
+                    &sync_root,
+                    &db,
+                    &mut owed_working_set_signal,
+                    &[],
+                    &send_phase,
+                    &tracker,
+                );
                 beside.beside(PullLock::Free, step).await;
                 // A press that changed what is kept: Finder is asked for the downloads now, not at the next tick.
                 #[cfg(target_os = "macos")]
@@ -1617,11 +1634,16 @@ async fn queue_step(
     owed_working_set_signal: &mut OwedWorkingSetSignal,
     applied: &[String],
     send_phase: &SendPhaseLink,
+    tracker: &StatusTracker,
 ) -> u32 {
     match bridge.process_due_operations(sync_root, now_secs()).await {
         Ok(outcome) => {
             if send_phase.is_armed() {
                 send_phase.note(&outcome);
+            }
+            if outcome.dropped {
+                // The windows read their lists again; not a completed transfer, so nothing is said to be synced.
+                tracker.note_change();
             }
             let completed = outcome.completed_op_ids.len() as u32;
             // Task 1697 review fix (T3): ONE signal per tick
@@ -1667,6 +1689,9 @@ async fn mid_tick_step(beside: BesidePull, send_phase: Arc<SendPhaseLink>) {
             }
             #[cfg(target_os = "macos")]
             owe_working_set_signal(&outcome.invalidated_item_ids);
+            if outcome.dropped {
+                beside.tracker.note_change();
+            }
             tracing::debug!(
                 completed = outcome.completed_op_ids.len(),
                 paused = outcome.paused_op_ids.len(),

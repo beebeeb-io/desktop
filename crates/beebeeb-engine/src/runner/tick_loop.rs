@@ -346,12 +346,17 @@ fn unsent_at_rest(db: &StateDb, resting: u32) -> u32 {
 }
 
 /// The changes in the queue that are not sent as things are now. From the queue: a row that says `error` can be a
-/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. A failed read
-/// counts as none.
+/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. Nor a new file in
+/// the Trash here that was never sent. A failed read counts as none.
 fn stopped_change_count(db: &StateDb) -> u32 {
+    let (no_room, refused) = db.refused_in_trash_counts().unwrap_or((0, 0));
     db.queue_hold_summary().map_or(0, |queue| {
         let held = queue.held.iter().filter(|group| group.reason != "not_marked_synced").map(|group| group.count);
-        u32::try_from(held.sum::<i64>().saturating_add(queue.gave_up).max(0)).unwrap_or(u32::MAX)
+        let total = held.sum::<i64>().saturating_add(queue.gave_up).max(0);
+        u32::try_from(total)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(no_room)
+            .saturating_sub(refused)
     })
 }
 

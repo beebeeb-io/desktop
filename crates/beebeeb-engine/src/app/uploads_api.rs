@@ -182,6 +182,10 @@ impl<C: CredentialStores> Engine<C> {
             if change.kind == "edit" && held.contains(file_id.as_str()) {
                 continue;
             }
+            // In the Trash here (a Mac): it is not on its way and there is nothing to repair; Sync history lists it.
+            if change.in_trash {
+                continue;
+            }
             let (name, folder) = leaf(&change.path);
             let size = sizes.get(&file_id).copied().unwrap_or(0).max(0) as u64;
             let mut row = UploadRow {
@@ -194,9 +198,9 @@ impl<C: CredentialStores> Engine<C> {
                 stands: UploadStands::Waiting,
             };
             // Its folder does not go up by itself, so this file is not on its way either. Nor is one the server has
-            // another upload of, unless it is being sent now, or one in the Trash here (a Mac).
+            // another upload of, unless it is being sent now.
             let behind_another = change.group == "other_upload" && !moving.contains_key(file_id.as_str());
-            if is_problem(change) || change.group == "waiting_for_folder" || behind_another || change.in_trash {
+            if is_problem(change) || change.group == "waiting_for_folder" || behind_another {
                 row.stands = UploadStands::Stopped {
                     words: reason_for(change)
                         .unwrap_or("It didn\u{2019}t sync. Nothing was lost.")

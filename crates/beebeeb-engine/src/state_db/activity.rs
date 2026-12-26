@@ -1,6 +1,17 @@
 //! Local and transfer activity, backlog, queue diagnostics and bandwidth samples (split out of `state_db.rs`).
 
 use super::*;
+use super::trash_fold::REFUSED_IN_TRASH_SQL;
+
+/// Leaves out, on a Mac, the changes of a new file in the Trash here that were never sent (`REFUSED_IN_TRASH_SQL`): they
+/// are no work. `op_id` is the queue's column to leave out. Everywhere else nothing is left out.
+fn not_in_the_trash(op_id: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("AND {op_id} NOT IN (SELECT c.op_id {REFUSED_IN_TRASH_SQL})")
+    } else {
+        String::new()
+    }
+}
 
 impl StateDb {
     pub fn record_local_activity(&self, input: LocalActivityEventInput) -> Result<()> {
@@ -168,14 +179,19 @@ impl StateDb {
     /// RC4-1: is an upload queued and due (not waiting out a backoff, not paused, not given up)? One cheap
     /// read for the status pulse, which asks once a second: a file queued for upload is work to report
     /// from the moment it is queued, not only once its upload runs. [`Self::transfer_backlog`] gives the
-    /// counts (and leaves out an upload held with its folder).
+    /// counts (and leaves out an upload held with its folder), and a refused new file in the Trash here
+    /// ([`not_in_the_trash`]).
     pub fn upload_waiting(&self, now: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operation_queue
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM operation_queue
                            WHERE kind IN ('upload_file', 'upload_version')
                              AND next_retry_at <= ?1
-                             AND paused_reason IS NULL AND attempts < max_attempts)",
+                             AND paused_reason IS NULL AND attempts < max_attempts
+                             {})",
+                not_in_the_trash("op_id")
+            ),
             params![now],
             |row| row.get(0),
         )
@@ -219,6 +235,22 @@ impl StateDb {
         )?;
         Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
     }
+    /// Of the changes the account refused ([`Self::queue_hold_summary`]'s "quota" and "account_refused"), those of a new
+    /// file in the Trash here: (no room, no changes taken). Nothing to do about them until the file is put back. Always
+    /// (0, 0) but on a Mac.
+    pub fn refused_in_trash_counts(&self) -> Result<(u32, u32)> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let (no_room, refused): (i64, i64) = conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(c.last_error = 'quota_exceeded'), 0), COALESCE(SUM(c.last_error = 'account_refused'), 0)
+                 {REFUSED_IN_TRASH_SQL} AND c.paused_reason IS NULL AND c.attempts < c.max_attempts"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let to_u32 = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
+        Ok((to_u32(no_room), to_u32(refused)))
+    }
     /// What is waiting to transfer (see [`TransferBacklog`]). `now` is unix seconds: an upload whose
     /// retry time is still ahead of it is waiting out a backoff and does not count.
     pub fn transfer_backlog(&self, now: i64) -> Result<TransferBacklog> {
@@ -234,6 +266,7 @@ impl StateDb {
             "AND (q.parent_id IS NULL
                   OR q.parent_id NOT IN (WITH RECURSIVE {HELD_FOLDER_CTE} SELECT file_id FROM held_folder))"
         );
+        let not_in_trash = not_in_the_trash("q.op_id");
         let (upload_files, upload_bytes): (i64, i64) = conn.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(MAX(COALESCE(f.size_bytes, 0), 0)), 0)
@@ -245,7 +278,7 @@ impl StateDb {
                         OR NOT EXISTS (SELECT 1 FROM operation_queue o
                                        WHERE o.file_id = q.file_id AND o.op_id != q.op_id
                                          AND o.last_error = '{WAITS_FOR_ITEM_KEY}'))
-                   {not_held}"
+                   {not_held} {not_in_trash}"
             ),
             params![now],
             |row| Ok((row.get(0)?, row.get(1)?)),

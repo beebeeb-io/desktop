@@ -75,12 +75,16 @@ async fn a_refused_new_file_in_the_trash_keeps_its_bytes_until_it_is_deleted_for
         bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
         assert_eq!(queued(&bridge, &id).len(), 2, "the upload and one delete");
         assert_eq!(std::fs::read(&staged).unwrap(), b"new");
+        assert_eq!(bridge.db.transfer_backlog(now_secs() + 100_000).unwrap().upload_files, 0);
+        assert!(!bridge.db.upload_waiting(now_secs() + 100_000).unwrap());
+        assert_eq!(bridge.db.refused_in_trash_counts().unwrap(), (1, 0));
     }
     assert!(bridge.db.undo_unsent_trash(&id, &HashSet::new()).unwrap(), "it can be put back");
     assert_ne!(bridge.db.get_file(&id).unwrap().unwrap().status, FileStatus::Trashing);
     bridge.queue_finder_delete(&id, None).unwrap();
     bridge.queue_finder_delete_for_good(&id, None).unwrap();
-    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    let outcome = bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    assert!(outcome.dropped, "{outcome:?}");
     assert!(queued(&bridge, &id).is_empty() && bridge.db.get_file(&id).unwrap().is_none());
     assert!(!Path::new(&staged).exists());
     drop(server.finish());
@@ -113,6 +117,7 @@ async fn a_refused_new_file_in_the_trash_is_not_sent_once_there_is_room() {
     assert!(item.in_trash && !item.retryable, "{item:?}");
     assert_eq!(bridge.db.retry_unsent_change(&create.op_id, now).unwrap(), crate::state_db::RetryOutcome::Held);
     assert!(bridge.db.undo_unsent_trash(&id, &HashSet::new()).unwrap(), "it is put back");
+    assert_eq!(bridge.db.refused_in_trash_counts().unwrap(), (0, 0));
     assert!(!listed(&bridge).in_trash);
     bridge.process_due_operations(&sync_root, now + 200_000).await.unwrap();
     assert!(queued(&bridge, &id).is_empty(), "sent");
