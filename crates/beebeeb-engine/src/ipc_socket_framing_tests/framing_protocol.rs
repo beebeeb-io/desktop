@@ -175,3 +175,43 @@ fn a_rejected_write_keeps_the_connection_open_for_the_next_request() {
         assert!(next.get("SyncSummary").is_some(), "connection must still be usable: {next}");
     });
 }
+
+/// The requests as `BeebeebFileProvider` writes them (XPCBridge.swift, IPCFraming.swift), each with all the fields it can
+/// send. One that is not read leaves Finder with a folder that never opens.
+#[test]
+fn every_request_of_the_finder_extension_is_read() {
+    for request in [
+        r#"{"GetFileStatus":{"file_id":"f"}}"#,
+        r#"{"ListChanges":{"limit":100,"since_anchor":"41"}}"#,
+        r#"{"ListChanges":{"limit":100}}"#,
+        r#"{"GetSyncAnchor":{}}"#,
+        r#"{"ReportMaterialized":{"container_ids":["f"]}}"#,
+        r#"{"HydrateFile":{"file_id":"f","dest_path":"/p","progress":true}}"#,
+        r#"{"ListFileProviderItems":{"container_id":"f"}}"#,
+        r#"{"FindFileProviderChild":{"container_id":"f","filename":"n","kind":"file"}}"#,
+        r#"{"QueueFinderCreate":{"parent_id":"f","filename":"n","kind":"file","deletion_conflicted":true,"template_identifier":"t","template_content_version":"1","contents_path":"/p","content_type":"public.data","request_id":"r"}}"#,
+        r#"{"QueueFinderCreate":{"parent_id":"f","filename":"n","kind":"folder","deletion_conflicted":false}}"#,
+        r#"{"QueueFinderModify":{"file_id":"f","parent_id":"f","filename":"n","kind":"file","name_changed":true,"parent_changed":false,"contents_path":"/p","content_type":"public.data","base_version_identifier":"1","request_id":"r"}}"#,
+        r#"{"QueueFinderModify":{"file_id":"f","parent_id":"f","filename":"n","kind":"folder","name_changed":true,"parent_changed":false}}"#,
+        r#"{"QueueFinderDelete":{"file_id":"f","for_good":true,"base_version_identifier":"1"}}"#,
+        r#"{"FetchThumbnail":{"file_id":"f","dest_path":"/p","max_dimension":256}}"#,
+    ] {
+        if let Err(e) = serde_json::from_str::<crate::ipc_socket::IpcRequest>(request) {
+            panic!("{request}: {e}");
+        }
+    }
+}
+
+#[test]
+fn the_place_in_the_changes_is_told_to_the_finder_extension() {
+    let fx = IpcFixture::start(|db| seed_many_top_level_files(db, 3));
+    fx.rt.block_on(async {
+        let mut client = fx.connect().await;
+        client.write_all(b"{\"GetSyncAnchor\":{}}\n").await.unwrap();
+        let reply = parse(&read_line(&mut client).await);
+        assert!(
+            reply["FileProviderSyncAnchor"]["anchor"].is_string(),
+            "three files were written, so there is a place: {reply}"
+        );
+    });
+}
