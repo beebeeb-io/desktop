@@ -17,8 +17,7 @@ pub const SORT_MENU_W: f32 = 190.0;
 /// - Make available offline reads Remove from this PC when the item already is;
 /// - Free up space follows it when something selected has a copy on this PC;
 /// - a folder shared to be looked at only leaves out what would change or share its items, as Shared's own menu does;
-/// - one item that is not shared with this account yet leaves out what needs its name or its content;
-/// - Make available offline is left out where nothing can be kept (`State::offers_offline`).
+/// - one item that is not shared with this account yet leaves out what needs its name or its content.
 ///
 /// A folder's Preview stays in the menu, dimmed: it cannot be picked ("Open goes into it and Preview is dimmed").
 pub fn file_menu(s: &State) -> Vec<Entry> {
@@ -49,7 +48,7 @@ pub fn file_menu(s: &State) -> Vec<Entry> {
         }
         entries.push(Entry::Sep);
     }
-    if s.offers_offline() && !closed {
+    if !closed {
         entries.push(keep);
     }
     // Free up space, as File Explorer offers it: where something selected has a copy on this PC

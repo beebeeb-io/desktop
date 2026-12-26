@@ -348,7 +348,7 @@ final class XPCBridge {
     /// through the parent index (`FindFileProviderChild`), for the `.mayAlreadyExist` check. Listing
     /// the whole parent for each replayed create took seconds on a large folder, and a reimport
     /// replays thousands (mac-255). A daemon from before this request refuses it by name; the
-    /// parent's full list is the answer then, as before.
+    /// parent's full list is the answer then, as before. Any other error is the answer to the create.
     func findChild(
         parent: NSFileProviderItemIdentifier,
         filename: String,
@@ -361,7 +361,10 @@ final class XPCBridge {
                 "kind": kind.rawValue,
             ],
         ])
-        if response["Error"] != nil {
+        if let error = response["Error"] as? [String: Any] {
+            guard Self.isUnknownRequest(error) else {
+                throw BeebeebIPCError.answered(error, otherwise: "child lookup failed")
+            }
             return try FileProviderExtension.existingItem(
                 parent: parent, filename: filename, kind: kind, list: { try self.enumerate(containerIdentifier: $0) }
             )
@@ -379,7 +382,8 @@ final class XPCBridge {
 
     func item(identifier: NSFileProviderItemIdentifier) throws -> BeebeebProviderItem {
         if identifier == .rootContainer {
-            // Task 1701: the single "Beebeeb" root (no synthetic namespaces).
+            // Task 1701: one root, with the person's own files and, while something is shared with them, the folder
+            // "Shared with me", an item of the daemon like any other.
             return .root()
         }
         if identifier == .trashContainer {
@@ -436,6 +440,30 @@ final class XPCBridge {
         }
     }
 
+    /// `item`, for a file that is being opened. One the app has no more can have been somebody else's: the app says so
+    /// when it is asked to open it. Any other one stays "not found".
+    private func itemToOpen(
+        _ identifier: NSFileProviderItemIdentifier,
+        stagedAt destinationURL: URL,
+        cancellation: IPCCancellation
+    ) throws -> BeebeebProviderItem {
+        do {
+            return try item(identifier: identifier)
+        } catch BeebeebIPCError.daemonRejected("not found") {
+            // Letter for letter the daemon's `NO_LONGER` (ipc_socket/shared_items.rs).
+            let ended = "This file is no longer shared with you."
+            do {
+                try hydrateFile(itemIdentifier: identifier, destinationURL: destinationURL, cancellation: cancellation)
+            } catch BeebeebIPCError.daemonRejected(ended) {
+                throw BeebeebIPCError.daemonRejected(ended)
+            } catch {
+                // Another reason says nothing of a share.
+            }
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw BeebeebIPCError.daemonRejected("not found")
+        }
+    }
+
     /// The contents of an item at `destinationURL`, and the item they are the contents of. The item can get another
     /// version while its contents are on their way: under that version the old contents would count as the new ones, stay
     /// on disk, and be the base of the next save. Then they are fetched again.
@@ -445,7 +473,7 @@ final class XPCBridge {
         cancellation: IPCCancellation,
         onProgress: @escaping (Int64, Int64) -> Void
     ) throws -> BeebeebProviderItem {
-        var asked = try item(identifier: itemIdentifier)
+        var asked = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
         for _ in 0..<3 {
             try hydrateFile(
                 itemIdentifier: itemIdentifier,
@@ -453,7 +481,7 @@ final class XPCBridge {
                 cancellation: cancellation,
                 onProgress: onProgress
             )
-            let now = try item(identifier: itemIdentifier)
+            let now = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
             if Self.contentsVersion(now) == Self.contentsVersion(asked) {
                 return now
             }
@@ -698,6 +726,11 @@ final class XPCBridge {
         return Self.decodeChanges(response)
     }
 
+    /// The daemon is from before the request: it does not know its name (the words of its JSON reader).
+    static func isUnknownRequest(_ error: [String: Any]) -> Bool {
+        (error["message"] as? String)?.hasPrefix("unknown variant") == true
+    }
+
     /// The `FileProviderChanges` payload decoder, internal so the framing
     /// harness can pin the wire shape without a socket (mirror via the test
     /// extension in BeebeebFileProviderTests/main.swift).
@@ -783,6 +816,8 @@ final class XPCBridge {
             metadataVersion: dictionary["metadata_version"] as? String,
             pinned: (dictionary["pinned"] as? NSNumber)?.boolValue ?? false,
             addedBySomeoneElse: (dictionary["added_by_someone_else"] as? NSNumber)?.boolValue ?? false,
+            fromAShare: (dictionary["from_a_share"] as? NSNumber)?.boolValue ?? false,
+            knownSHA256: dictionary["known_sha256"] as? String,
             // LD-0113: present only on a protected item (an older daemon sends none).
             isProtected: (dictionary["protected"] as? NSNumber)?.boolValue ?? false,
             protectedReason: dictionary["protected_reason"] as? String,

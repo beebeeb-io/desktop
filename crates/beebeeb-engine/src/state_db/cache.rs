@@ -13,6 +13,7 @@ const PINNED_SQL: &str = "pin_state = 'pinned' OR (pin_state = 'inherit' AND inh
 /// Every row without a pin of its own follows the folder it is in now, folder by folder down. A row whose folder has no
 /// row stays as it is. One statement per level of folders. The kept rows are found by indexes of their own
 /// (`kept_marks::create_table`), so each step reads what is kept and what is in a kept folder, never the whole account.
+/// A share itself is in no folder of this account: it is kept only by its own mark.
 fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     let kept = format!(
         "UPDATE files SET inherited_pin_state = 'pinned'
@@ -23,7 +24,7 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
         "UPDATE files SET inherited_pin_state = 'unpinned'
          WHERE pin_state = 'inherit' AND inherited_pin_state = 'pinned'
            AND (EXISTS (SELECT 1 FROM files p WHERE p.file_id = files.parent_id AND NOT ({PINNED_SQL}))
-                OR (parent_id IS NULL AND instr(trim(path, '/'), '/') = 0))"
+                OR (parent_id IS NULL AND (instr(trim(path, '/'), '/') = 0 OR shared_root_id = file_id)))"
     );
     for step in [kept, not_kept] {
         while conn.execute(&step, [])? > 0 {}
@@ -87,26 +88,28 @@ impl StateDb {
         // in R would misbehave), and read through the path index, so a pin reads
         // its own folder and not every row of the account. If the root id is
         // unknown, this is a no-op returning [].
-        let Some(root_path) = ({
-            let mut stmt = tx.prepare("SELECT path FROM files WHERE file_id = ?1")?;
-            let mut rows = stmt.query(params![root_file_id])?;
-            match rows.next()? {
-                Some(row) => Some(row.get::<_, String>(0)?),
-                None => None,
-            }
-        }) else {
+        let root = tx
+            .query_row(
+                "SELECT path, namespace = 'shared_with_me' FROM files WHERE file_id = ?1",
+                params![root_file_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let Some((root_path, of_a_share)) = root else {
             tx.commit()?;
             return Ok(Vec::new());
         };
+        // An own folder called "Shared with me" has the paths of what others share under it.
+        let own = if of_a_share { "" } else { " AND namespace != 'shared_with_me'" };
 
         let ids = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "
                 SELECT file_id FROM files
-                WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')
+                WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0'{own})
                 ORDER BY file_id ASC
-                ",
-            )?;
+                "
+            ))?;
             let rows = stmt.query_map(params![root_path], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>>>()?
         };
@@ -127,10 +130,12 @@ impl StateDb {
         // get only `inherited_pin_state` — the root keeps its explicit
         // `pin_state` set above.
         tx.execute(
-            "UPDATE files
-             SET inherited_pin_state = ?2, last_sync_at = ?3
-             WHERE path >= ?1 || '/' AND path < ?1 || '0'
-               AND file_id != ?4",
+            &format!(
+                "UPDATE files
+                 SET inherited_pin_state = ?2, last_sync_at = ?3
+                 WHERE path >= ?1 || '/' AND path < ?1 || '0'
+                   AND file_id != ?4{own}"
+            ),
             params![root_path, state_str, now, root_file_id],
         )?;
         // On a Mac Finder holds the copies, so it must hear of every item whose keep really changes.
@@ -138,8 +143,10 @@ impl StateDb {
             if pinned.as_bool() {
                 // Everything in a kept folder is kept, also what was taken out of an earlier keep of it.
                 tx.execute(
-                    "UPDATE files SET pin_state = 'inherit'
-                     WHERE path >= ?1 || '/' AND path < ?1 || '0' AND file_id != ?2 AND pin_state = 'unpinned'",
+                    &format!(
+                        "UPDATE files SET pin_state = 'inherit'
+                         WHERE path >= ?1 || '/' AND path < ?1 || '0' AND file_id != ?2 AND pin_state = 'unpinned'{own}"
+                    ),
                     params![root_path, root_file_id],
                 )?;
             }

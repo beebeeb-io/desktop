@@ -11,6 +11,7 @@ Modules 1–45, sorted by path.
 | `backup_root.rs` | LD-0113 (spec §4.2 rules 3–6, §5.2): the server side of the backup's root resolution. | — |
 | `backup_tree.rs` | LD-0113 Task D4: the backup pass's server side of the tree (`BackupHost::{device_tree, ensure_folder, move_file}`): listing, folder creates | — |
 | `backup_upload.rs` | LD-0113 (spec 2026-11-06 §6.1 point 4, §4.3): the backup uploader. | — |
+| `beside_pull.rs` | The pull beside a long queue step: the changes other devices made, applied while this PC still sends. | — |
 | `chunk_frames.rs` | `chunk_frames`: one content frame from the API, and a range of them decrypted into one buffer. | — |
 | `chunk_lanes.rs` | Chunk lanes: the chunk PUTs of one upload session, up to [`UPLOAD_LANES`] at a time. | — |
 | `conflicts.rs` | `conflicts` — the `EngineBridge` impl for conflict resolution and content previews, split out of `engine_bridge.rs`. | — |
@@ -20,14 +21,17 @@ Modules 1–45, sorted by path.
 | `errors.rs` | `errors` items split out of `engine_bridge.rs`. | OperationFailureClass (5), classify_operation_error |
 | `finder_create.rs` | `finder_create` — the `EngineBridge` impl for Finder/File Provider creates and their reads (hydrate, thumbnails), split out of `engine_bridg | — |
 | `finder_edit.rs` | `finder_edit` — the `EngineBridge` impl for Finder/File Provider modify, rename and delete writes, split out of `engine_bridge.rs`. | — |
+| `finder_move.rs` | A rename or move the system hands over without contents: the item gets its new place here at once, in the transaction that queues the change | — |
 | `fs.rs` | `fs` items split out of `engine_bridge.rs`. | — |
 | `held_exits.rs` | 0.9.4: the ways out of an edit or a file that this device keeps and does not send (This PC's Sync history › Problems): its bytes go up as a | — |
 | `hydrate.rs` | `hydrate` — the `EngineBridge` impl for hydrate/download of a file, its ranges and versions, split out of `engine_bridge.rs`. | — |
+| `ignored_names.rs` | `ignored_names` — the names that are never sent, and the names an app gives a file it has not finished. | — |
 | `just_now_dates_tests.rs` | dc-re-f: a row's date is the server's, never the clock of the PC that echoed an op. | — |
 | `keep_both_edit.rs` | A file changed in the sync folder while it also changed elsewhere: both are kept, without a question. | — |
 | `kept_refetch.rs` | S6: a file kept on this PC ("Always keep on this device") that this PC does not hold is fetched again. | — |
 | `landing.rs` | `landing` items split out of `engine_bridge.rs`. | — |
 | `lifecycle.rs` | `lifecycle` — the `EngineBridge` impl for construction, accessors, the pass loop and its operation dispatch, split out of `engine_bridge.rs`. | — |
+| `line_waits.rs` | Changes that wait for the line. | — |
 | `local_classify.rs` | `local_classify` — the `EngineBridge` impl for local path classification and held/tracked edits, split out of `engine_bridge.rs`. | — |
 | `local_layout.rs` | `local_layout` — the `EngineBridge` impl for local folders, pins, the local cache and Linux thumbnails, split out of `engine_bridge.rs`. | — |
 | `media.rs` | `media` items split out of `engine_bridge.rs`. | — |
@@ -42,12 +46,8 @@ Modules 1–45, sorted by path.
 | `parent_trashed.rs` | 0.9.3: queued changes whose folder is in the Trash. | — |
 | `partly_edited.rs` | A file that is only partly on this PC (Windows): which version its bytes are of, what may still be put into it, and what becomes of a change | — |
 | `photo_dates_tests.rs` | fa2-photos: the dates of a photo's row. | — |
+| `put_back.rs` | 0.9.5: a move out of the system's Trash. | — |
 | `range_fetch.rs` | LD-0105 W2: what a Windows range session needs from the engine before it starts, and what the engine records once it ended whole. | — |
+| `refused_deletes.rs` | 0.9.4: a delete that ends without being sent: the item is here again, it is listed (`state_db/refused_deletes.rs`), and the person is told. | — |
 | `release_refused.rs` | 0.9.4, at the engine's start, once each time an older version ran (`state_db/release_refused.rs`): the uploads and new folders it stopped fo | — |
 | `restore_elsewhere_tests.rs` | Task 2538 (engine part): a version restored on another device reaches this PC with its version number, and a versionless update never stamps | — |
-| `retry_rule.rs` | 0.9.4: which failures of a queued change waiting cures, for the changes the sync folder and the Files window queue (a File Provider write ha | — |
-| `rv_desktop173_tests.rs` | (no //! header) | — |
-| `shared_create.rs` | A new file or folder in a folder somebody else shared with this account: nothing of it is sent. | — |
-| `shared_roots.rs` | `shared_roots` — the `EngineBridge` impl for shared-folder names, keys and the shared-root refresh, split out of `engine_bridge.rs`. | — |
-| `staged_damage.rs` | M13: an upload found its staged copy damaged (a power cut, a bad disk). | — |
-| `staging_bases.rs` | `FinderStagingBases`: where a Finder write's plaintext copy can be staged, split out of `landing.rs` (the file-size ratchet). | — |

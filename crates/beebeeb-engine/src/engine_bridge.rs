@@ -220,7 +220,7 @@ pub(crate) use kept_refetch::queue_kept_step;
 #[cfg(target_os = "windows")]
 pub(crate) use kept_refetch::spawn_kept_batch;
 #[cfg(target_os = "macos")]
-pub(crate) use kept_refetch::{press_waits, spawn_finder_step};
+pub(crate) use kept_refetch::{kept_changed_by_a_press, press_waits, spawn_finder_step};
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };
@@ -664,6 +664,7 @@ pub use meta_2::shared_roots_from_invite_response;
 
 mod meta_2;
 pub(crate) use meta_2::decrypt_shared_name_with_key;
+pub(crate) use meta_2::is_opening_name;
 pub use meta_2::parse_base_version_number;
 use meta_2::*;
 

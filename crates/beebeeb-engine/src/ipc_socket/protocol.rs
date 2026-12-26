@@ -230,6 +230,14 @@ pub struct FileProviderItemPayload {
     /// ignore it (`serde(default)` on the way back in).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_by_someone_else: bool,
+    /// Somebody else's item, in a folder they shared: the extension marks a downloaded copy as from another person and
+    /// never sends a replayed one.
+    #[serde(default)]
+    pub from_a_share: bool,
+    /// Of a shared file this Mac fetched: the SHA-256 (lower-case hex) of the current version, by which the extension
+    /// knows a replayed copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_sha256: Option<String>,
     /// LD-0113 §6.3: the Backups root, or this device's own backup of a folder it backs up now.
     /// Finder offers no delete, trash, rename or move for it (the daemon also drops those capability
     /// bits), and the extension refuses them as a second line. Older Swift decoders ignore it.
@@ -282,13 +290,8 @@ pub(super) const FP_ROOT_APPLE: &str = "NSFileProviderRootContainerItemIdentifie
 /// folder under "Beebeeb").
 pub const FP_TRASH_APPLE: &str = "NSFileProviderTrashContainerItemIdentifier";
 
-// Task 1701: the OTHER namespace constants (`my_files`, `offline`,
-// `conflicts`) are gone with the synthetic containers. This one survives as
-// a WRITE-path guard only: a stale Finder client can still drop onto a
-// cached `namespace:shared_with_me` folder, and that drop must be refused
-// (read-only), not silently re-parented to the vault root by
-// `normalize_parent_id`. It is never an enumeration surface any more.
-pub(super) const NAMESPACE_SHARED_WITH_ME: &str = "namespace:shared_with_me";
+/// The folder "Shared with me" (`shared_items.rs`).
+pub(super) use crate::state_db::fp_shared::FP_SHARED_WITH_ME as NAMESPACE_SHARED_WITH_ME;
 
 pub(super) const CAP_READ: u32 = 1 << 0;
 

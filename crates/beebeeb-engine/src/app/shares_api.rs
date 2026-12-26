@@ -260,6 +260,8 @@ pub enum ShareChangeError {
     RequestOpen,
     /// A change to several links reached some of them only.
     Partly,
+    /// A Mac: the item cannot be kept offline while Finder does not have the folder "Shared with me".
+    NotInFinder,
 }
 
 impl ShareChangeError {
@@ -273,6 +275,7 @@ impl ShareChangeError {
             Self::AlreadyAccepted => "already accepted",
             Self::RequestOpen => "request open",
             Self::Partly => "partly",
+            Self::NotInFinder => "not in finder",
         }
     }
 }

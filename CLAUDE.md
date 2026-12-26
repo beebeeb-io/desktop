@@ -73,7 +73,7 @@ The rules whose breakage costs data, a key, a credential or a user. One line eac
 - Settings writes (`set_desktop_config`) are merge-only — send only what changed, never the whole object read on open.
 - Sign-out keep step (1887): copy every waiting save with `clonefile` (never overwriting) and records it durably BEFORE the purge.
 - Finder setup: sign-out removes + holds; a revoked session keeps; Lock cancels, never removes. Surfaces read `finder_setup_state` + `finder-setup-changed`.
-- "Open in Finder": the gate is never held across the open; a Mac never asks the File Provider about a shared-with-me row (ruling 1701: webapp-only).
+- "Open in Finder": the gate is never held across the open; a Mac asks the File Provider about a shared-with-me row only while the folder "Shared with me" is in Finder (`finder_show::item_in_finder`); what may be done with it is decided in `ipc_socket/shared_items.rs`, last.
 - Sign-out server-revoke reports a status word, never the token or reqwest's text, and never changes the sign-out's result (task 1886).
 - R10: changes the engine cannot tie to an own account are held, never sent or deleted until the person decides in Settings › Sync.
 - `vault_unlock_route` fails closed when the Keychain cannot be read (nothing is written over a key that may be there); never part of the 1 Hz `sync_status`.

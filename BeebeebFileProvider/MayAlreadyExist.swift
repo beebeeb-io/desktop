@@ -7,9 +7,10 @@ import Foundation
 //
 // Owns: deciding whether the server's item under the same parent, name and kind IS the item being
 // created. A folder is. A file is only when its bytes are the server's (size, then the SHA-256 the
-// daemon puts in the content version, `{version}:{sha256 hex}`). A file that differs, or that
+// daemon puts in the content version, `{version}:{sha256 hex}`, or sends as `known_sha256`). A file that differs, or that
 // cannot be shown equal, is uploaded as a new version of the server's item: an offline edit
 // replayed as a create reaches the server, and the server's earlier version stays in its history.
+// A file from a share that differs is refused instead: it stays on the disk, with an error.
 // Must not: return the server's item for a file without comparing the bytes (that dropped the edit).
 // mac-258: the check asks the daemon for the one child with that parent, name and kind
 // (`XPCBridge.findChild`), never the parent's whole list: a reimport replays thousands of creates.
@@ -23,6 +24,8 @@ extension FileProviderExtension {
         case returnExisting
         /// The local file differs, or cannot be shown equal: upload it as a new version.
         case uploadNewVersion
+        /// Somebody else's file, and not the same bytes: never sent over theirs.
+        case refuse
     }
 
     /// What a replayed create was answered with: the action taken (for the log) and the completion.
@@ -72,13 +75,14 @@ extension FileProviderExtension {
         if existing.kind == .folder { return .returnExisting }
         // No bytes handed over: nothing local to keep.
         guard let contents else { return .returnExisting }
+        let different: MayAlreadyExistAction = existing.fromAShare ? .refuse : .uploadNewVersion
         guard
             let size = (try? contents.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
             Int64(size) == existing.sizeBytes,
-            let serverHash = contentHash(ofContentVersion: existing.contentVersion),
+            let serverHash = contentHash(ofContentVersion: existing.contentVersion) ?? existing.knownSHA256?.lowercased(),
             let localHash = try? hashFile(contents)
-        else { return .uploadNewVersion }
-        return localHash.lowercased() == serverHash ? .returnExisting : .uploadNewVersion
+        else { return different }
+        return localHash.lowercased() == serverHash ? .returnExisting : different
     }
 
     /// What a `.mayAlreadyExist` create completes with, or nil when the server has no such item and
@@ -107,6 +111,8 @@ extension FileProviderExtension {
         case .uploadNewVersion:
             // `existing` is non-nil here: `.create` is the only answer for a missing item.
             return MayAlreadyExistAnswer(action: action, completion: queuedWriteCompletion(try queueNewVersion(existing!)))
+        case .refuse:
+            throw BeebeebIPCError.daemonRejected(existing?.protectedWriteReason ?? "This file belongs to somebody else.")
         }
     }
 }

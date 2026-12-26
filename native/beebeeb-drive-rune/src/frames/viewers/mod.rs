@@ -429,6 +429,10 @@ impl Ui {
             self.toast = match answer {
                 Elsewhere::Opened => None,
                 Elsewhere::NeedsSync => Some(NEEDS_SYNC_ELSEWHERE.to_string()),
+                Elsewhere::Refused | Elsewhere::NotBound if intent == Intent::ShowInFolder => {
+                    use crate::frames::files::{Toast, source::{Action, ActionError}};
+                    Some(Toast::failure(Action::ShowInFileExplorer, ActionError::Failed))
+                }
                 Elsewhere::Refused | Elsewhere::NotBound => Some(NOT_OPENED_ELSEWHERE.to_string()),
             };
             return;

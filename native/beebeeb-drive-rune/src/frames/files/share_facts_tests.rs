@@ -89,7 +89,7 @@ fn the_menu_of_a_file_not_shared_yet_offers_nothing_that_opens_it() {
         FILE,
     );
     assert_eq!(ids(&s), ["show-in-explorer", "details"]);
-    // Another file of the same folder: as every file of a share. A Mac keeps none of those offline.
+    // Another file of the same folder: as every file of a share.
     let s = window(
         Share {
             closed: None,
@@ -98,8 +98,8 @@ fn the_menu_of_a_file_not_shared_yet_offers_nothing_that_opens_it() {
         FILE,
     );
     let offered = ids(&s);
-    assert!(["open", "preview", "rename", "duplicate"].iter().all(|id| offered.contains(id)));
-    assert_eq!(offered.contains(&"keep-offline"), !cfg!(target_os = "macos"));
+    let wanted = ["open", "preview", "keep-offline", "rename", "duplicate"];
+    assert!(wanted.iter().all(|id| offered.contains(id)));
 }
 
 fn details_line(rt: &Runtime<State>) -> Option<String> {

@@ -10,7 +10,8 @@ use std::collections::HashMap;
 /// Its name, in the sync folder and in front of the path of every shared row.
 pub(crate) const NAME: &str = "Shared with me";
 
-/// Whether this build shows it as a folder on disk (test builds follow Windows). Elsewhere the two never meet.
+/// Whether this build shows it as a folder on disk (test builds follow Windows). In Finder an own item of that
+/// name is only shown under another one (`ipc_socket/shared_items.rs`).
 const ON_DISK: bool = crate::state_db::FOLLOWS_PLACES;
 
 /// Whether `rel`, a path in the sync folder or of a row, is the container itself (Windows reads names whatever their case).
@@ -88,6 +89,19 @@ pub(crate) fn without_mark<'a>(leaf: &'a str, file_id: &str) -> &'a str {
 /// The place of the shared item called `leaf`, whatever its case.
 pub(crate) fn place_of(leaf: &str) -> String {
     format!("{NAME}/{}", leaf.trim_matches('/')).to_lowercase()
+}
+
+/// [`beside`] for a file too: in front of its extension, so that it still opens with its own app.
+pub(crate) fn beside_as(name: &str, file_id: &str, is_folder: bool) -> String {
+    let name = name.trim_matches('/');
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !is_folder && !stem.is_empty() && (1..=16).contains(&extension.len()) && !extension.contains(' ') =>
+        {
+            format!("{}.{extension}", beside(stem, file_id))
+        }
+        _ => beside(name, file_id),
+    }
 }
 
 /// Whether nothing of the person's own can get the name `name` in the folder `parent_id` here.

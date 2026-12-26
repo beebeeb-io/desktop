@@ -46,4 +46,11 @@ fn shared_kept_of_names_only_kept_shared_rows() {
     assert_eq!(named.len(), 1, "{named:?}");
     assert!(named.contains("s-kept"), "{named:?}");
     assert!(shared_kept_in(&db, &[]).unwrap().is_empty());
+    // A Mac names it only while Finder has the folder "Shared with me".
+    let on_a_mac = || {
+        crate::file_provider_port::with_finder_copies(Default::default(), || shared_kept_in(&db, &ask).unwrap().len())
+    };
+    assert_eq!(on_a_mac(), 0);
+    assert!(db.settle_fp_shared(true).unwrap());
+    assert_eq!(on_a_mac(), 1);
 }

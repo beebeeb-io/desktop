@@ -1,8 +1,8 @@
 //! Open in Finder (the Beebeeb location) and Show in Finder (one item), ported from `desktop-v0.8.25`
 //! `finder_open.rs` and `macos_workspace.rs` (`docs/macos/file-provider-bridge.md`). The resolve is a File Provider
 //! call and runs under the bridge gate; the gate is let go BEFORE the open, which goes through `NSWorkspace` with the
-//! scoped URL the bridge handed out (never a path, never a child `open`) and can stall for seconds. A shared-with-me
-//! row is never asked of the File Provider (ruling 1701). Must not decide what Finder shows. Never logs a path, a name
+//! scoped URL the bridge handed out (never a path, never a child `open`) and can stall for seconds. The File
+//! Provider is asked only about what is in Finder: a shared item while "Shared with me" is there. Must not decide what Finder shows. Never logs a path, a name
 //! or the OS's error text.
 
 // Open in Finder and Show in Finder are not wired to a press in every build yet; kept with their tests.
@@ -12,7 +12,6 @@ use std::ffi::{c_void, CString};
 use std::ptr::NonNull;
 
 use beebeeb_engine::finder_setup::error::{app_code, bridge_code, FpError, BRIDGE_DOMAIN};
-use beebeeb_engine::state_db::Namespace;
 
 use super::bridge::{BeebeebFpErrorC, Gate};
 use super::ports::BRIDGE_GATE_WAIT;
@@ -88,7 +87,7 @@ impl Drop for ScopedUrl {
 /// Why an open or a show did not happen.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenFailure {
-    /// A shared-with-me row: it opens in the web app, and the File Provider was not asked.
+    /// A shared item that is not in Finder: it opens in the web app, and the File Provider was not asked.
     Shared,
     /// No row for the id on this Mac.
     NotKnown,
@@ -219,13 +218,13 @@ pub(crate) fn open_item_with<W: Workspace>(workspace: &W, item_id: &str) -> Resu
     workspace.open(url).map_err(OpenFailure::Bridge)
 }
 
-/// The namespace rule, before any bridge call: only one of the person's own rows may be asked of the File Provider.
-/// `namespace_of` reads the row (`Ok(None)`: no such row); a failing lookup is refused too.
+/// The rule before any bridge call: the File Provider is asked only about what is in Finder. `in_finder` reads whether
+/// the item is (`Ok(None)`: no such row); a failing lookup is refused too.
 pub(crate) fn may_show(
     item_id: &str,
-    namespace_of: impl FnOnce(&str) -> Result<Option<Namespace>, String>,
+    in_finder: impl FnOnce(&str) -> Result<Option<bool>, String>,
 ) -> Result<(), OpenFailure> {
-    beebeeb_engine::finder_show::finder_may_show(item_id, namespace_of).map_err(|sentence| {
+    beebeeb_engine::finder_show::finder_may_show(item_id, in_finder).map_err(|sentence| {
         if sentence == SHARED_NOT_IN_FINDER {
             OpenFailure::Shared
         } else {
@@ -321,9 +320,9 @@ pub(crate) fn start_registered_with<W: Workspace>(workspace: &W, path: &std::pat
     }
 }
 
-/// A shared-with-me row (or an unknown one) is refused here, before any bridge call.
+/// A shared item that is not in Finder (or an unknown one) is refused here, before any bridge call.
 pub(crate) fn refuse_shared(db: &beebeeb_engine::state_db::StateDb, item_id: &str) -> Result<(), OpenFailure> {
-    may_show(item_id, |id| beebeeb_engine::finder_show::item_namespace(db, id))
+    may_show(item_id, |id| beebeeb_engine::finder_show::item_in_finder(db, id))
 }
 
 /// The line when Finder is not set up (the Files menu offers the action only on `Ready`; a press that raced it).

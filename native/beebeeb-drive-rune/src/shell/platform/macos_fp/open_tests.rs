@@ -4,7 +4,6 @@
 use std::cell::RefCell;
 
 use beebeeb_engine::finder_setup::error::{bridge_code, FpError, BRIDGE_DOMAIN};
-use beebeeb_engine::state_db::Namespace;
 
 use super::super::bridge::{Gate, GATE_TESTS};
 use super::*;
@@ -132,25 +131,24 @@ fn a_busy_gate_is_an_error_not_an_open_and_not_a_hang() {
 }
 
 #[test]
-fn a_shared_with_me_row_is_refused_before_any_lookup_or_bridge_call() {
-    // The pseudo folder: refused without reading a row.
-    let refused = may_show("namespace:shared_with_me", |_| {
-        panic!("no lookup for the pseudo folder")
-    });
-    assert_eq!(refused, Err(OpenFailure::Shared));
-    // A shared row, and the sentence says the web app.
-    assert_eq!(
-        may_show("s1", |_| Ok(Some(Namespace::SharedWithMe))),
-        Err(OpenFailure::Shared)
-    );
+fn only_what_is_in_finder_is_shown_and_the_rest_is_refused_before_any_bridge_call() {
+    // The person's own item, a shared one and the folder "Shared with me" itself, while Finder has them.
+    for id in ["f1", "s1", "namespace:shared_with_me"] {
+        let asked = |asked: &str| {
+            assert_eq!(asked, id);
+            Ok(Some(true))
+        };
+        assert_eq!(may_show(id, asked), Ok(()));
+    }
+    // A shared item and the folder while they are not in Finder, and the sentence says the web app.
+    for id in ["s1", "namespace:shared_with_me"] {
+        assert_eq!(may_show(id, |_| Ok(Some(false))), Err(OpenFailure::Shared));
+    }
     assert_eq!(
         OpenFailure::Shared.sentence(false),
         "Files shared with you are not in Finder; they open in the web app."
     );
-    // Own namespaces pass; an unknown id and a failing lookup do not.
-    for own in [Namespace::MyFiles, Namespace::Offline, Namespace::Conflicts] {
-        assert_eq!(may_show("f1", |_| Ok(Some(own))), Ok(()));
-    }
+    // An unknown id and a failing lookup are refused too.
     assert_eq!(may_show("nope", |_| Ok(None)), Err(OpenFailure::NotKnown));
     assert_eq!(
         may_show("f1", |_| Err("read item: boom".into())),

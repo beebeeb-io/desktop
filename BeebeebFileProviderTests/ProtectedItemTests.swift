@@ -67,7 +67,7 @@ func runProtectedItemChecks() {
         try expect(move?.localizedDescription == moveWords, "a move has the move words")
         // Amendment 7: a content edit is refused too (Backups are read-only); other metadata alone is not.
         let edit = BeebeebProviderItem.protectedRefusal(changedFields: .contents, newParent: nil, model: { item })
-        try expect(edit?.code == NSFileWriteNoPermissionError, "a content edit is refused, got \(String(describing: edit))")
+        try expect(edit?.domain == NSFileProviderErrorDomain && edit?.code == NSFileProviderError.cannotSynchronize.rawValue, "a content edit is refused, got \(String(describing: edit))")
         var asked = false
         let tagged = BeebeebProviderItem.protectedRefusal(changedFields: .tagData, newParent: nil, model: { asked = true; return item })
         try expect(tagged == nil && !asked, "a tag change is never intercepted, and asks the daemon nothing")

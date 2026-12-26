@@ -11,13 +11,10 @@ use super::*;
 /// missing filter.
 ///
 /// `changed_parent_ids`: the parent folder id of each changed item (None =
-/// unknown — vault-root items, deletions whose row is already gone). Task
-/// 1701: Finder shows ONE root ("Beebeeb"), the synthetic namespace roots
-/// are gone, and the root container is always materialized (it is presented
-/// without ever entering the system's materialized-set enumeration), so
-/// `None` parents — root-child items under the single root — always signal.
-/// A `namespace:` id can no longer occur (`normalize_parent_id` strips it
-/// from writes) and no longer signals.
+/// no parent known). `None` parents always signal: what is at the top level,
+/// what is directly in "Shared with me" (that folder has no row), and deletes
+/// whose row is gone. The top level is always materialized: it is presented
+/// without ever entering the system's materialized-set enumeration.
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
 // Only the macOS build calls this outside tests; other targets build it for the tests.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]

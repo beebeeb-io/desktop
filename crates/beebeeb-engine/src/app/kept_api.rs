@@ -149,7 +149,8 @@ pub const SHARED_PLACE: &str = "another item here has the same name on this comp
 pub const SHARED_PLACE_BUT_CASE: &str = "another item here has the same name but for capital letters on this computer";
 /// This system allows no file with the item's name (`drive_v2::case_place`): nothing of it can be kept.
 pub const NAME_NOT_ALLOWED: &str = "this computer does not allow a file with this name";
-/// A Mac: the item is one another person shares, which Finder does not show, so it cannot be kept there.
+/// A Mac: the item is one another person shares and Finder does not have the folder "Shared with me" now, so it cannot
+/// be kept there.
 pub const NOT_IN_FINDER: &str = "an item another person shares cannot be kept on this computer";
 /// The pin change was refused or failed.
 const NOT_CHANGED: &str = "could not change what is kept on this computer";
@@ -167,11 +168,13 @@ fn pin(
     kept: bool,
 ) -> Result<(), String> {
     use crate::drive_v2::case_place::{CaseRule, Clash, PlaceCheck};
-    // On a Mac a kept copy is Finder's, and what another person shares is not in Finder: its bytes would never come.
+    // On a Mac a kept copy is Finder's: while Finder does not have the folder "Shared with me", the bytes of what another
+    // person shares would never come.
     if kept
         && crate::file_provider_port::local_copies_are_finders()
         && crate::finder_show::item_namespace(&db, file_id).map_err(|_| NOT_CHANGED.to_string())?
             == Some(crate::state_db::Namespace::SharedWithMe)
+        && db.fp_shared().map_err(|_| NOT_CHANGED.to_string())? != crate::state_db::fp_shared::FpShared::Shown
     {
         return Err(NOT_IN_FINDER.to_string());
     }

@@ -79,6 +79,7 @@ fn a_revoked_shares_queued_copy_is_released_and_removed_at_the_next_start() {
     db.purge_revoked_shared_content(&[]).unwrap();
 
     assert!(db.get_operation("op-revoked").unwrap().is_none(), "the op is gone");
+    assert!(db.fp_was_shared("revoked").unwrap(), "the log says that it was shared");
     assert_eq!(
         db.staged_payloads_for_signout().unwrap(),
         vec![(copy_path.clone(), Some("/handed-over".to_string()), true)],

@@ -37,6 +37,11 @@ const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHER
         SELECT 1 FROM above CROSS JOIN operation_queue AS trash ON trash.file_id = above.id
          WHERE trash.kind = 'trash_file'))";
 
+/// The statuses of a shared file with nothing of the person's own in it. On a Mac also one that did not open: no bytes of
+/// it are at a place of ours.
+const SHARED_FILE_SETTLED: &str =
+    if cfg!(target_os = "macos") { "'cloud_only', 'local', 'error'" } else { "'cloud_only', 'local'" };
+
 /// Whether something of the shared item `?1` is open besides [`SHARED_ITEM_WAITS_SQL`]: something on its way into it, a
 /// held edit, an unsettled landing or save, a placeholder set aside.
 const SHARED_ITEM_OPEN_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE parent_id = ?1)
@@ -875,16 +880,16 @@ impl StateDb {
         Ok(changed)
     }
     /// The files in the shared folder `root` that are online only or on this PC as they are online, as far as their rows
-    /// say, and the folders in it that are not in the Trash.
+    /// say ([`SHARED_FILE_SETTLED`]), and the folders in it that are not in the Trash.
     pub(crate) fn shared_items_settled_in(&self, root: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
+        conn.prepare_cached(&format!(
             "SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at, parent_id, item_kind
              FROM files
              WHERE shared_root_id = ?1 AND file_id != ?1 AND +namespace = 'shared_with_me'
-               AND (status IN ('cloud_only', 'local')
-                    OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))",
-        )?
+               AND (status IN ({SHARED_FILE_SETTLED})
+                    OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))"
+        ))?
         .query_map(params![root], file_entry_from_path_row)?
         .collect()
     }
@@ -918,33 +923,29 @@ impl StateDb {
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
         let mut gone = Vec::new();
-        let parent_of = |file_id: &str| -> Result<Option<String>> {
-            tx.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
-                .query_row(params![file_id], |at| at.get(0))
-        };
+        // Named as the folder they left, so that the log says they were somebody else's ([`Self::fp_was_shared`]).
+        let left = || Some(super::fp_shared::FP_SHARED_WITH_ME.to_string());
         for row in rows {
             let Some(inside) = only_deleted_in_conn(&tx, root, &row.file_id, deleted)? else {
                 continue;
             };
-            let parent = parent_of(&row.file_id)?;
             let went = tx
                 .prepare_cached(&format!(
                     "DELETE FROM files
                      WHERE file_id = ?1 AND shared_root_id = ?2 AND namespace = 'shared_with_me'
-                       AND (status IN ('cloud_only', 'local')
+                       AND (status IN ({SHARED_FILE_SETTLED})
                             OR (item_kind = 'folder' AND status NOT IN ('trashing', 'uploading')))
                        AND NOT {SHARED_ITEM_WAITS_SQL} AND NOT {SHARED_ITEM_OPEN_SQL}"
                 ))?
                 .execute(params![row.file_id, root])?;
             if went == 1 {
                 for item in inside {
-                    let folder = parent_of(&item.file_id)?;
                     tx.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
                         .execute(params![item.file_id])?;
-                    record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, folder)?;
+                    record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, left())?;
                     gone.push(item);
                 }
-                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, parent)?;
+                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, left())?;
                 gone.push(row);
             }
         }
@@ -1544,7 +1545,9 @@ pub(super) fn ended_shared_rows_conn(
     Ok(ended)
 }
 
-/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction.
+/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction. The change log names the
+/// folder "Shared with me" as the one each of them left: Finder has listed it before anything in it, so the line gets
+/// through, and [`StateDb::fp_was_shared`] reads it.
 pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCache]) -> Result<()> {
     for RevokedSharedCache { file_id, .. } in rows {
         // The ops' staged copies are released in this transaction, so the next start's
@@ -1559,8 +1562,13 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
         )?;
         conn.prepare_cached("DELETE FROM operation_queue WHERE file_id = ?1")?
             .execute(params![file_id])?;
-        conn.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
+        let went = conn
+            .prepare_cached("DELETE FROM files WHERE file_id = ?1")?
             .execute(params![file_id])?;
+        if went == 1 {
+            let left = Some(super::fp_shared::FP_SHARED_WITH_ME.to_string());
+            record_file_change_conn(&conn, file_id, FpChangeKind::Deleted, left)?;
+        }
     }
     drop_orphaned_upload_resumes(conn)?;
     Ok(())

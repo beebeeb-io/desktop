@@ -1,5 +1,6 @@
 //! `write_path` items split out of `ipc_socket.rs`.
 
+use super::shared_items::{self, SharedView};
 use super::*;
 
 /// Fixed category for an engine error on the write path, for
@@ -220,29 +221,29 @@ pub(super) fn write_unanswered() -> IpcResponse {
 
 /// A modify names the item's name and parent as the system last knew them, also when the person changed neither. What
 /// was not changed is taken from the row instead: another device can have renamed or moved the item since, and a tag or
-/// a save must not undo that. `None`: the extension did not say, and the request is taken as it is.
+/// a save must not undo that. `None`: the extension did not say, and the request is taken as it is. An error: the row could
+/// not be read, and what the request names is not the place to use instead.
 pub(super) fn keep_unchanged_place(
     db: &crate::state_db::StateDb,
     target: &mut crate::engine_bridge::FinderWriteTarget,
     name_changed: Option<bool>,
     parent_changed: Option<bool>,
-) {
+) -> rusqlite::Result<()> {
     if name_changed != Some(false) && parent_changed != Some(false) {
-        return;
+        return Ok(());
     }
     let Some(id) = target.file_id.as_deref() else {
-        return;
+        return Ok(());
     };
-    let row = match db.get_file(id) {
-        Ok(None) => db
-            .resolve_alias(id)
-            .ok()
-            .flatten()
-            .and_then(|server_id| db.get_file(&server_id).ok().flatten()),
-        row => row.ok().flatten(),
+    let row = match db.get_file(id)? {
+        None => match db.resolve_alias(id)? {
+            Some(server_id) => db.get_file(&server_id)?,
+            None => None,
+        },
+        row => row,
     };
     let Some(row) = row else {
-        return;
+        return Ok(());
     };
     if name_changed == Some(false) && super::payloads::has_file_name(&row.path) {
         target.filename = super::payloads::filename_from_path(&row.path);
@@ -255,6 +256,7 @@ pub(super) fn keep_unchanged_place(
             row.parent_id
         };
     }
+    Ok(())
 }
 
 pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentId> {
@@ -274,17 +276,38 @@ pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentI
 /// "not found" lets the extension take the item off the disk, so it is only said when the
 /// state was read and holds no such item; a read that failed is asked again.
 pub fn file_status_response(db: &crate::state_db::StateDb, file_id: &str) -> IpcResponse {
-    // A row with no file name is not an item Finder can be given (`payloads::has_file_name`): not found.
-    let named = |entry: Option<crate::state_db::FileEntry>| {
-        entry.filter(|entry| super::payloads::has_file_name(&entry.path))
+    let not_found = || IpcResponse::Error {
+        message: "not found".into(),
     };
-    match db.get_file(file_id).map(named) {
+    if file_id == NAMESPACE_SHARED_WITH_ME {
+        return match SharedView::try_read(db) {
+            Ok(view) if view.shown() => IpcResponse::FileStatus(shared_items::container_payload(db)),
+            Ok(_) => not_found(),
+            Err(_) => super::server::engine_busy(),
+        };
+    }
+    // Not found: a row with no file name, which is not an item Finder can be given (`payloads::has_file_name`), and a
+    // shared one that is not in Finder now.
+    let given = |entry: Option<crate::state_db::FileEntry>| -> rusqlite::Result<Option<crate::state_db::FileEntry>> {
+        let Some(entry) = entry.filter(|entry| super::payloads::has_file_name(&entry.path)) else {
+            return Ok(None);
+        };
+        let hidden = match super::listing::read_now(db.get_file_contract_state(&entry.file_id))? {
+            Some(contract) => shared_items::not_in_finder(SharedView::try_read(db)?, &entry, &contract),
+            None => false,
+        };
+        Ok((!hidden).then_some(entry))
+    };
+    match db.get_file(file_id).and_then(given) {
         Ok(Some(entry)) => return IpcResponse::FileStatus(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE)),
         Ok(None) => {}
         Err(_) => return super::server::engine_busy(),
     }
     let landed = match db.resolve_alias(file_id) {
-        Ok(Some(server_id)) => db.get_file(&server_id).map(|entry| named(entry).map(|entry| (server_id, entry))),
+        Ok(Some(server_id)) => db
+            .get_file(&server_id)
+            .and_then(given)
+            .map(|entry| entry.map(|entry| (server_id, entry))),
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
@@ -295,9 +318,7 @@ pub fn file_status_response(db: &crate::state_db::StateDb, file_id: &str) -> Ipc
             item.identifier = file_id.to_string();
             IpcResponse::FileStatus(item)
         }
-        Ok(None) => IpcResponse::Error {
-            message: "not found".into(),
-        },
+        Ok(None) => not_found(),
         Err(_) => super::server::engine_busy(),
     }
 }
