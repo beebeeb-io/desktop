@@ -331,6 +331,10 @@ pub fn run() {
         }
     };
     let plan = instance::plan(&launch, claim, identity);
+    // The window's graphics device is made beside the opening of the engine, not after it (a Mac; nothing elsewhere).
+    if matches!(plan, Plan::BeTheApp) {
+        rune::prewarm_gpu();
+    }
     // The real engine: only for the one instance that is the app (after the claim, so a second launch never
     // opens a second handle), never in a tooling run and never beside `--db` (a dev build's read-only look at
     // one state.db). A handle that cannot be opened ends the start: the window never shows the fixture's
