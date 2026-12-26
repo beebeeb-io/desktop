@@ -156,6 +156,34 @@ fn office_sheets_stats_use_the_values() {
 }
 
 #[test]
+fn office_sheets_no_figures_until_every_selected_cell_is_here() {
+    let mut view = big();
+    view.cells.push(cell(0, 0, "42", Some(42.0)));
+    view.selection = Some((Cell { row: 0, col: 0 }, Cell { row: 99, col: 0 }));
+    view.read = Some(vec![(Cell { row: 0, col: 0 }, Cell { row: 63, col: 29 })]);
+    assert_eq!(status_words(&view).len(), 1, "not every selected cell is here yet");
+    view.read
+        .as_mut()
+        .expect("a live sheet's read")
+        .push((Cell { row: 64, col: 0 }, Cell { row: 127, col: 29 }));
+    let words = status_words(&view);
+    assert!(words.contains(&"Sum 42".to_string()), "all of the selection is here");
+}
+
+#[test]
+fn office_sheets_without_a_middle_block_is_four_with_a_hole() {
+    let block = (Cell { row: 0, col: 0 }, Cell { row: 9, col: 9 });
+    let cut = (Cell { row: 3, col: 3 }, Cell { row: 5, col: 5 });
+    let parts = without(block, cut);
+    assert_eq!(parts.len(), 4);
+    let area = |(a, b): (Cell, Cell)| u64::from(b.row - a.row + 1) * u64::from(b.col - a.col + 1);
+    let before = area(block);
+    let hole = area(cut);
+    let kept: u64 = parts.iter().map(|&p| area(p)).sum();
+    assert_eq!(kept + hole, before);
+}
+
+#[test]
 fn office_sheets_bounds_an_anchor_draws_at_its_from_cell_plus_its_offset() {
     // The protocol's words: the corner sits `x_pt`, `y_pt` into its `from` cell (here C3, past one 80 pt column and two
     // 24 pt rows), not that far from the sheet's corner.

@@ -93,6 +93,8 @@ pub struct SheetView {
     pub col_widths: Vec<f32>,
     pub row_heights: Vec<f32>,
     pub cells: Vec<CellText>,
+    /// The blocks of the open sheet that are here, corners included; an empty cell has no entry in `cells`, so only this tells it from one not read yet. `None`: all of it is here (the board).
+    pub read: Option<Vec<(Cell, Cell)>>,
     /// The selected range, corners in any order. `None`: nothing selected (the status shows no figures).
     pub selection: Option<(Cell, Cell)>,
     pub current: Cell,
@@ -211,6 +213,62 @@ pub fn stats(view: &SheetView) -> Option<Stats> {
     Some(out)
 }
 
+/// What is left of `block` without `cut`: at most four blocks.
+pub(crate) fn without(block: (Cell, Cell), cut: (Cell, Cell)) -> Vec<(Cell, Cell)> {
+    let (a, b) = block;
+    let (c, d) = cut;
+    if a.row > d.row || c.row > b.row || a.col > d.col || c.col > b.col {
+        return vec![block];
+    }
+    let mut out = Vec::new();
+    if a.row < c.row {
+        out.push((a, Cell { row: c.row - 1, col: b.col }));
+    }
+    if d.row < b.row {
+        out.push((Cell { row: d.row + 1, col: a.col }, b));
+    }
+    let (r0, r1) = (a.row.max(c.row), b.row.min(d.row));
+    if r0 <= r1 {
+        if a.col < c.col {
+            out.push((Cell { row: r0, col: a.col }, Cell { row: r1, col: c.col - 1 }));
+        }
+        if d.col < b.col {
+            out.push((Cell { row: r0, col: d.col + 1 }, Cell { row: r1, col: b.col }));
+        }
+    }
+    out
+}
+
+/// Whether every cell of the selection is here: no selection, or all of it is held.
+fn all_read(view: &SheetView) -> bool {
+    let Some((a, b)) = view.selection else {
+        return true;
+    };
+    let Some(read) = &view.read else {
+        return true;
+    };
+    let (rows, cols) = view.extent;
+    if rows == 0 || cols == 0 {
+        return true;
+    }
+    let first = Cell { row: a.row.min(b.row), col: a.col.min(b.col) };
+    let last = Cell {
+        row: a.row.max(b.row).min(rows - 1),
+        col: a.col.max(b.col).min(cols - 1),
+    };
+    if first.row > last.row || first.col > last.col {
+        return true;
+    }
+    let mut open = vec![(first, last)];
+    for block in read {
+        open = open.into_iter().flat_map(|o| without(o, *block)).collect();
+        if open.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// `13220` as "13,220".
 fn grouped(int: u64) -> String {
     let digits = int.to_string();
@@ -235,11 +293,12 @@ fn figure(v: f64) -> String {
     format!("{sign}{}.{:02}", grouped(hundredths / 100), hundredths % 100)
 }
 
-/// The words of the status line's left side, in order: where the sheet is, then the selection's figures.
+/// The words of the status line's left side, in order: where the sheet is, then the selection's figures. No figures
+/// while a selected cell is not read yet: they would be too low.
 pub fn status_words(view: &SheetView) -> Vec<String> {
     let sheets = view.tabs.len().saturating_add(view.more.unnamed as usize);
     let mut words = vec![format!("Sheet {} of {}", view.active + 1, sheets.max(1))];
-    if let Some(stats) = stats(view) {
+    if let Some(stats) = stats(view).filter(|_| all_read(view)) {
         match stats.average() {
             Some(avg) => {
                 words.push(format!("Sum {}", figure(stats.sum)));
