@@ -170,6 +170,10 @@ pub trait ViewerEngine: Send + Sync + 'static {
     /// Sync runs for the account's folder on this PC ([`Engine::is_syncing`]): the system can open a file kept
     /// there.
     fn is_syncing(&self) -> bool;
+    /// Sync does not run and is not on its way either: what a file kept there says of itself.
+    fn sync_off(&self) -> bool {
+        !self.is_syncing()
+    }
     /// Ask the system to open the file with its own app, from the account's folder on this PC. Never
     /// `Elsewhere::NotBound`.
     fn open_elsewhere(&self, file_id: &str) -> Elsewhere;
@@ -627,6 +631,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn is_syncing(&self) -> bool {
         self.engine.view().start == Start::Running
+    }
+
+    fn sync_off(&self) -> bool {
+        !matches!(self.engine.view().start, Start::Running | Start::Starting)
     }
 
     /// What the Files window's own open does, for this one file by its id, through the same check

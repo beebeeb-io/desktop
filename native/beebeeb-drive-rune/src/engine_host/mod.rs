@@ -2173,8 +2173,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             *self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) = None;
             self.edit_on_worker("files-upload", move |engine, later, still| {
                 // One file at a time, so a refusal part-way knows what is already in the folder.
+                let mut names = file_ops::queued::Names::default();
                 for (copied, file) in files.iter().enumerate() {
-                    let made = engine.queued_copy_in(folder.as_deref(), std::slice::from_ref(file));
+                    let made =
+                        engine.queued_copy_in_with(folder.as_deref(), std::slice::from_ref(file), &mut names);
                     later.uploads_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Err(why) = made {
                         if still() {

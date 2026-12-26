@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use super::Ui;
 use crate::State;
 use crate::engine_host::office_host;
+use crate::frames::office::edit::sheet;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::banner;
 use crate::ui::account_set::{self as set, Look, Size};
@@ -97,6 +98,8 @@ pub(crate) enum Consent {
         sent: u64,
         content: u64,
         restored: Option<String>,
+        /// The words being typed in a cell.
+        typed: Option<u64>,
         /// No other office document held unsaved edits.
         alone: bool,
     },
@@ -107,10 +110,12 @@ impl Consent {
         if ui.dirty() {
             return ui.editor.as_ref().map(|e| Consent::Text(Zeroizing::new(e.edit.text.clone())));
         }
-        ui.office.edit.as_ref().filter(|e| e.unsaved()).map(|e| Consent::Office {
+        let typed = sheet::typed_mark(ui);
+        ui.office.edit.as_ref().filter(|e| e.unsaved() || typed.is_some()).map(|e| Consent::Office {
             sent: office_host::edits_sent(),
             content: e.content,
             restored: e.restored.clone(),
+            typed,
             alone: office_host::unsaved_count() <= 1,
         })
     }
@@ -123,9 +128,11 @@ impl Consent {
                 sent,
                 content,
                 restored,
+                typed,
                 ..
             } => {
                 *sent == office_host::edits_sent()
+                    && sheet::typed_mark(ui) == *typed
                     && ui.office.edit.as_ref().is_some_and(|e| e.content == *content && e.restored == *restored)
             }
         }
@@ -151,8 +158,19 @@ pub(crate) fn end_consent(s: &mut State) {
 /// What the answer to a question does (the buttons' presses).
 pub(crate) type Press = fn(&mut State, &mut Tx);
 
-/// The open document holds changes no save has landed.
+/// The open document holds changes no save has landed, or words are being typed in a cell of it.
 pub(crate) fn holds(s: &State) -> bool {
+    unsaved(s) || typing(s)
+}
+
+/// Words are being typed in a cell of the open document: the editor does not have them yet, and no draft does.
+fn typing(s: &State) -> bool {
+    let ui = s.viewer.ui.as_ref();
+    ui.is_some_and(|ui| ui.office.edit.as_ref().is_some_and(|e| !e.stopped) && sheet::holds_typed(ui))
+}
+
+/// The open document's editor holds changes no save has landed.
+fn unsaved(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
         ui.dirty()
             || ui
@@ -264,7 +282,7 @@ fn locked(s: &State) -> bool {
 
 /// Every unsaved change is sealed on this PC as it is now: a quit loses nothing.
 fn kept_as_draft(s: &State) -> bool {
-    !holds(s) || s.viewer.ui.as_ref().is_some_and(super::Ui::draft_safe)
+    !unsaved(s) || s.viewer.ui.as_ref().is_some_and(super::Ui::draft_safe)
 }
 
 /// The Office editor stopped with changes no save has landed.
@@ -293,7 +311,7 @@ fn refused_for_the_editor(s: &mut State) -> bool {
 fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
     let device = beebeeb_engine::device_word!();
     if leave.then == Then::Quit && locked(s) && !leave.saving {
-        return Some(if kept_as_draft(s) {
+        return Some(if kept_as_draft(s) && !typing(s) {
             (format!("Your unsaved changes are kept on {device}. Open the file again to restore them."), true)
         } else {
             ("Unlock Beebeeb to save your changes. Nothing was closed.".to_string(), false)
@@ -403,7 +421,8 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             // The window can be covered before the engine is locked, and a disk that was full may have room again.
             text_draft::seal_for_quit();
         }
-        if kept_as_draft(s) {
+        // Words in a cell that the editor did not take are in no draft.
+        if kept_as_draft(s) && !typing(s) {
             s.viewer.leave = None;
             return false;
         }

@@ -3,8 +3,6 @@
 //! Every later task owns one file below and hangs its tests under that file with `#[path]`; nobody edits this
 //! file again.
 
-use std::time::{Duration, Instant};
-
 use beebeeb_office_protocol::office::{EditKind, Edited, Marks, PageRect};
 use rune::{Cx, El, Tx, col};
 
@@ -77,13 +75,10 @@ pub struct EditUi {
     /// The helper restarted with nothing typed since the last save: the document is the saved copy, so there is
     /// nothing unsaved and Save stays off until an edit changes it.
     pub restored_clean: bool,
-    /// Save was pressed over words being typed in a cell: the revision before they were sent, and when. The save is
-    /// asked when the editor answered them.
-    pub save_typed: Option<(u64, Instant)>,
+    /// Save was pressed over words being typed in a cell: the revision before they were sent. The save is asked when the
+    /// editor answered them, however long a large workbook takes to.
+    pub save_typed: Option<u64>,
 }
-
-/// How long a Save waits for the words it was pressed over: past it, the person has gone on.
-const SAVE_WAIT: Duration = Duration::from_secs(5);
 
 impl EditUi {
     pub fn new(kind: EditKind) -> Self {
@@ -122,7 +117,7 @@ impl EditUi {
 
     /// A Save was pressed over words being typed in a cell, and the editor has not answered them yet: it is still to be asked.
     pub fn save_waits(&self) -> bool {
-        self.save_typed.is_some_and(|(_, asked)| asked.elapsed() < SAVE_WAIT)
+        !self.stopped && self.save_typed.is_some()
     }
 
     /// The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing of the
@@ -179,8 +174,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         changed = true;
         match answer {
             EditAnswer::Edited(e) => {
-                let typed = edit.save_typed.take_if(|(before, _)| e.revision > *before);
-                save |= typed.is_some_and(|(_, asked)| asked.elapsed() < SAVE_WAIT);
+                save |= edit.save_typed.take_if(|before| e.revision > *before).is_some();
                 edit.apply(&e);
             }
             EditAnswer::Clip { text, html } => edit.clip = Some((text, html)),

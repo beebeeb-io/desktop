@@ -86,8 +86,8 @@ pub(super) fn read_for<E: ViewerEngine>(
                 );
                 let origin = match copy.copy {
                     OnThisPc::NotSentYet => Origin::ThisPc { unsent: true },
-                    OnThisPc::InSync if engine.is_syncing() => Origin::ThisPc { unsent: false },
-                    OnThisPc::InSync => Origin::ThisPcSyncOff,
+                    OnThisPc::InSync if engine.sync_off() => Origin::ThisPcSyncOff,
+                    OnThisPc::InSync => Origin::ThisPc { unsent: false },
                 };
                 return Ok(Read {
                     session: copy.session,
