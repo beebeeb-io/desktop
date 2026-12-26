@@ -1,3 +1,4 @@
+import CryptoKit
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
@@ -222,7 +223,9 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         if model.kind == .folder {
             return .folder
         }
-        if let raw = model.contentType, let type = UTType(raw) {
+        // The app names a file's type as every device does (`image/jpeg`); a type of a folder is never a file's.
+        if let raw = model.contentType, let type = UTType(raw) ?? UTType(mimeType: raw),
+           !type.conforms(to: .directory), !type.conforms(to: .symbolicLink) {
             return type
         }
         return .data
@@ -258,7 +261,25 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     var itemVersion: NSFileProviderItemVersion {
         let content = model.contentVersion ?? model.versionIdentifier ?? "\(model.status):\(model.sizeBytes)"
         let metadata = model.metadataVersion ?? "\(model.status):\(model.sizeBytes)"
-        return NSFileProviderItemVersion(contentVersion: Data(content.utf8), metadataVersion: Data(metadata.utf8))
+        return NSFileProviderItemVersion(contentVersion: Data(content.utf8), metadataVersion: Self.metadataVersion(metadata))
+    }
+
+    /// The system takes 128 bytes of a version at most, and a long file name is more: then its digest, with the words at its
+    /// end as they are (`FileProviderExtension.wasInTrash` reads the item's status there).
+    static func metadataVersion(_ text: String) -> Data {
+        guard text.utf8.count > 128 else {
+            return Data(text.utf8)
+        }
+        var words = ""
+        for word in text.split(separator: ":").reversed() {
+            guard word.utf8.allSatisfy({ (97...122).contains($0) || $0 == 45 || $0 == 95 }),
+                  words.utf8.count + word.utf8.count < 63 else {
+                break
+            }
+            words = ":\(word)\(words)"
+        }
+        let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        return Data((digest + words).utf8)
     }
 
     var isUploaded: Bool {

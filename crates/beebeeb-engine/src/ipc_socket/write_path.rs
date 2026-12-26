@@ -73,6 +73,15 @@ pub(super) fn parse_write_kind(kind: &str) -> crate::engine_bridge::FinderWriteI
     }
 }
 
+/// The type of a file Finder hands over, as every other device knows it. The system names it by its own identifier
+/// (`public.jpeg`), which gets no thumbnails and is no picture anywhere else: then the type is the one of its name.
+pub(super) fn mime_of_finder_type(content_type: Option<String>, filename: &str) -> Option<String> {
+    match content_type {
+        Some(known) if !known.contains('/') => beebeeb_core::media::guess_mime_type(filename).map(str::to_string),
+        known => known,
+    }
+}
+
 pub(super) fn parse_write_kind_name(kind: &crate::engine_bridge::FinderWriteItemKind) -> &'static str {
     match kind {
         crate::engine_bridge::FinderWriteItemKind::Folder => "folder",
@@ -196,11 +205,17 @@ pub(super) async fn dedup_write(
             move |cached: IpcResponse| refresh_cached_write(&validate_db, cached, through_alias),
             |resp: &IpcResponse| matches!(resp, IpcResponse::WriteQueued { .. }),
             work,
-            IpcResponse::Error {
-                message: "the Finder write did not complete; try again".into(),
-            },
+            write_unanswered(),
         )
         .await
+}
+
+/// The reply to a write that ended without an answer: the system keeps the change and hands it over again. After an
+/// `Error` it would not, until the file changes once more.
+pub(super) fn write_unanswered() -> IpcResponse {
+    IpcResponse::WriteRetryLater {
+        message: "the Finder write did not complete; try again".into(),
+    }
 }
 
 /// A modify names the item's name and parent as the system last knew them, also when the person changed neither. What
@@ -256,24 +271,34 @@ pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentI
 /// The `GetFileStatus` reply: a live row as before; otherwise a provisional id whose create
 /// landed is answered with the server file's item under the provisional id (spec §7.2), so
 /// the system's item keeps its identity until it applies the swap; otherwise "not found".
+/// "not found" lets the extension take the item off the disk, so it is only said when the
+/// state was read and holds no such item; a read that failed is asked again.
 pub fn file_status_response(db: &crate::state_db::StateDb, file_id: &str) -> IpcResponse {
     // A row with no file name is not an item Finder can be given (`payloads::has_file_name`): not found.
-    if let Ok(Some(entry)) = db.get_file(file_id)
-        && super::payloads::has_file_name(&entry.path)
-    {
-        return IpcResponse::FileStatus(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE));
+    let named = |entry: Option<crate::state_db::FileEntry>| {
+        entry.filter(|entry| super::payloads::has_file_name(&entry.path))
+    };
+    match db.get_file(file_id).map(named) {
+        Ok(Some(entry)) => return IpcResponse::FileStatus(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE)),
+        Ok(None) => {}
+        Err(_) => return super::server::engine_busy(),
     }
-    if let Ok(Some(server_id)) = db.resolve_alias(file_id)
-        && let Ok(Some(entry)) = db.get_file(&server_id)
-        && super::payloads::has_file_name(&entry.path)
-    {
-        crate::engine_bridge::log_alias_resolved("item", file_id, &server_id);
-        let mut item = file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE);
-        item.identifier = file_id.to_string();
-        return IpcResponse::FileStatus(item);
-    }
-    IpcResponse::Error {
-        message: "not found".into(),
+    let landed = match db.resolve_alias(file_id) {
+        Ok(Some(server_id)) => db.get_file(&server_id).map(|entry| named(entry).map(|entry| (server_id, entry))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match landed {
+        Ok(Some((server_id, entry))) => {
+            crate::engine_bridge::log_alias_resolved("item", file_id, &server_id);
+            let mut item = file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE);
+            item.identifier = file_id.to_string();
+            IpcResponse::FileStatus(item)
+        }
+        Ok(None) => IpcResponse::Error {
+            message: "not found".into(),
+        },
+        Err(_) => super::server::engine_busy(),
     }
 }
 

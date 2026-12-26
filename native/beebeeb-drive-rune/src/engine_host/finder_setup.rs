@@ -607,9 +607,12 @@ mod macos {
 
     /// dm-41 / dm-215: ask the system to list the whole tree again once per [`REIMPORT_GENERATION`], not per app version.
     pub(super) fn reimport_once_if_changed(identity: &'static beebeeb_engine::identity::EngineIdentity) {
+        /// A lock and an unlock while the request is still running ask once, not twice.
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _ = std::thread::Builder::new()
             .name("finder-reimport".into())
             .spawn(move || {
+                let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
                 let Ok(dir) = beebeeb_engine::state_paths::beebeeb_state_dir_for(identity) else {
                     return;
                 };
@@ -641,8 +644,6 @@ pub fn start<C>(
 {
     #[cfg(all(target_os = "macos", not(test)))]
     macos::start_real(Arc::new(LiveSession { engine, identity }));
-    #[cfg(all(target_os = "macos", not(test)))]
-    macos::reimport_once_if_changed(identity);
 }
 
 /// The real session, over the engine.
@@ -682,7 +683,15 @@ impl<C: beebeeb_engine::app::CredentialStores + 'static> Session for LiveSession
             Ok(SyncStart::NoSession) | Err(_) => Err(FpError::app(app_code::ENGINE_START, "the engine did not start")),
         }
     }
+    /// The engine answers and the location is there, after a start or an unlock: what Finder could not hand over in
+    /// between (a save made while Beebeeb was closed) goes on now. Best effort: the system tries again by itself too.
     fn finish_ready(&self) -> Result<(), FpError> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let _ = crate::shell::platform::macos::macos_fp::bridge::signal_reachable();
+            // Now, not at the start: the system lists the tree at once, and here it gets its answers.
+            macos::reimport_once_if_changed(self.identity);
+        }
         Ok(())
     }
     fn stop_engine(&self) -> Result<(), FpError> {
