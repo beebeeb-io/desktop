@@ -377,6 +377,7 @@ impl AccountUi {
         if !matches!(pane, Pane::Delete | Pane::DeleteFactor) {
             self.pages.delete.forget_word();
         }
+        self.pages.delete.leave();
         self.pane = pane;
         self.dialog = None;
         // Passkeys' "Add a passkey" dialog is open only on its page.
@@ -504,6 +505,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     let pumped = source.pump();
     let call = source.call_answer();
+    let deletion = source.deletion_answer();
     // A password answer kept to be said: dropped once its press's session or account is no longer the one now.
     late::check(ui);
     // App lock's password step closes once nothing offers it any more.
@@ -518,13 +520,21 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     };
     // A name that was sent: its answer, when it came.
     let named = forms::take_in_name(ui);
-    if pumped.busy || pumped.watch || ui.signing_out.waiting.is_some() || ui.form.saving_name {
+    if pumped.busy
+        || pumped.watch
+        || ui.signing_out.waiting.is_some()
+        || ui.form.saving_name
+        || ui.pages.delete.waits()
+        || ui.approve.asks()
+    {
         tx.wake_after(POLL_EVERY);
     }
     // A toast that goes by itself: look again when its time is up.
     if let Some(stay) = pumped.wake_in {
         tx.wake_after(stay);
     }
+    // Each answer is handed out once, so all that came are settled: one that came with another is never lost.
+    let settled = call.is_some() || deletion.is_some() || answered.is_some() || named.is_some();
     if let Some((kind, answered)) = call {
         // Beebeeb's answer to a call a page started: shown as the press would have shown it, or dropped when the
         // page no longer waits for it.
@@ -532,15 +542,20 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         if let Some(frame) = frame {
             go(s, frame);
         }
-        return true;
+    }
+    if let Some((serial, answered)) = deletion
+        && let Some(frame) = delete::settle(&mut s.account, serial, answered)
+    {
+        go(s, frame);
+    }
+    if let Some(frame) = named {
+        go(s, frame);
     }
     if let Some((all, answer)) = answered {
         s.account.signing_out.waiting = None;
         sign_out::settle_late(s, all, answer);
-        return true;
     }
-    if let Some(frame) = named {
-        go(s, frame);
+    if settled {
         return true;
     }
     // Last: everything taken from the source above is settled first.
@@ -1098,7 +1113,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Pane::Passkeys => passkeys::pane(source, form, dialog, &t),
         Pane::Activity => activity::pane(source, form, dialog, &t),
         Pane::Delete | Pane::DeleteFactor | Pane::DeleteLink | Pane::DeleteScheduled | Pane::DeleteUndone => {
-            (delete::pane(pane, source, form, &t), delete::overlay(dialog, form, &t))
+            let waits = &ui.pages.delete;
+            (delete::pane(pane, source, form, waits, &t), delete::overlay(dialog, form, waits, &t))
         }
         Pane::ApproveCode => (approve::code_pane(&ui.approve, &t), None),
         Pane::ApproveReview => approve::review_pane(source, &ui.approve, dialog, &t),
@@ -1204,8 +1220,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if approve::on_escape(s) || app_lock_password::on_escape(s) {
         return true;
     }
-    // A sign-out that is out cannot be called back: its confirm stays until the answer.
-    if s.account.signing_out.waiting.is_some() || (s.account.form.saving_name && s.account.pane == Pane::Name) {
+    // A sign-out that is out cannot be called back: its confirm stays until the answer. So does a dialog of the deletion.
+    if s.account.signing_out.waiting.is_some()
+        || (s.account.form.saving_name && s.account.pane == Pane::Name)
+        || (s.account.dialog.is_some() && s.account.pages.delete.waits())
+    {
         return true;
     }
     if let Some(closed) = s.account.dialog.take() {
