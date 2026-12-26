@@ -78,6 +78,8 @@ pub struct EditUi {
     /// Save was pressed over words being typed in a cell: the revision before they were sent. The save is asked when the
     /// editor answered them, however long a large workbook takes to.
     pub save_typed: Option<u64>,
+    /// Words of a cell were sent and the editor has not answered them yet: the revision before them. They count as unsaved.
+    pub cell_sent: Option<u64>,
 }
 
 impl EditUi {
@@ -108,11 +110,17 @@ impl EditUi {
             restored_by_you: false,
             restored_clean: false,
             save_typed: None,
+            cell_sent: None,
         }
     }
 
     pub fn unsaved(&self) -> bool {
         self.content != self.saved_content
+    }
+
+    /// Leaving now would lose something: changes no version holds, or words of a cell that are still on their way.
+    pub fn holds_changes(&self) -> bool {
+        self.unsaved() || self.cell_sent.is_some()
     }
 
     /// A Save was pressed over words being typed in a cell, and the editor has not answered them yet: it is still to be asked.
@@ -131,6 +139,7 @@ impl EditUi {
         self.restored_by_you = std::mem::take(&mut self.restore_asked);
         self.restored_clean = saved && !self.restored_by_you;
         self.save_typed = None;
+        self.cell_sent = None;
         self.revision = 0;
         self.content = 0;
         if self.restored_clean {
@@ -175,11 +184,15 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         match answer {
             EditAnswer::Edited(e) => {
                 save |= edit.save_typed.take_if(|before| e.revision > *before).is_some();
+                edit.cell_sent.take_if(|before| e.revision > *before);
                 edit.apply(&e);
             }
             EditAnswer::Clip { text, html } => edit.clip = Some((text, html)),
             EditAnswer::Layouts(names) => edit.layouts = names,
-            EditAnswer::Stopped => edit.stopped = true,
+            EditAnswer::Stopped => {
+                edit.stopped = true;
+                edit.cell_sent = None;
+            }
             EditAnswer::Restored { at, content } => edit.on_restored(at, content),
             EditAnswer::CopyTooLarge => {
                 clipboard::cancel_cut();

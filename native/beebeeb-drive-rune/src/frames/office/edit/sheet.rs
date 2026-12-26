@@ -527,6 +527,13 @@ pub fn cancel(s: &State, tx: &mut Tx) {
     close(s, tx);
 }
 
+/// Words of a cell were sent and the editor has not answered them yet: the revision before them.
+fn cell_sent(ui: &mut viewers::Ui) {
+    if let Some(edit) = ui.office.edit.as_mut() {
+        edit.cell_sent = Some(edit.revision);
+    }
+}
+
 /// Enter or Tab (or a press on another cell): the words become the cell's, with one `SetCell`, and the current cell
 /// moves by `advance` (rows, columns). Words nobody changed are not sent. Words the helper cannot take stay in the editor
 /// with a line saying why. `true`: the editor was open.
@@ -547,6 +554,9 @@ pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
         if !send(s, op) {
             say(s, NOT_TAKEN);
             return true;
+        }
+        if let Some(ui) = viewers::ui(s) {
+            cell_sent(ui);
         }
     }
     close(s, tx);
@@ -583,6 +593,7 @@ pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
     // A Save pressed over them does not come: they are not in the workbook.
     if let Some(edit) = ui.office.edit.as_mut() {
         edit.save_typed = None;
+        edit.cell_sent = None;
     }
     let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
     let Body::Sheet(view) = &mut ui.file.body else { return true };
@@ -615,7 +626,18 @@ pub fn keep_typed(s: &mut State) {
         col: at.cell.col,
         text: typed(s),
     };
-    if with(s, |g| g.unchanged()) || send(s, op) {
+    let sent = if with(s, |g| g.unchanged()) {
+        true
+    } else {
+        let taken = send(s, op);
+        if taken {
+            if let Some(ui) = viewers::ui(s) {
+                cell_sent(ui);
+            }
+        }
+        taken
+    };
+    if sent {
         with(s, |g| {
             g.edit.clear();
             g.edit.focused = false;
@@ -647,6 +669,7 @@ pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
         }
         return false;
     }
+    cell_sent(ui);
     on(&ui.office.grid, |g| {
         g.edit.clear();
         g.edit.focused = false;

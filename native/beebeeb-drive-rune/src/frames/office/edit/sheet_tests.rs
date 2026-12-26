@@ -491,6 +491,15 @@ fn office_sheets_typing_opens_the_editor_and_enter_keeps_it_with_one_setcell() {
     assert!(rig.find(EDITOR_KEY).is_none(), "the editor is gone");
     assert_eq!(rig.sheet().current, Cell { row: 8, col: 1 }, "Enter moves down");
     assert_eq!(rig.typed(), "", "the words are dropped");
+    assert!(
+        viewers::ui(&mut rig.rt.state)
+            .expect("a file")
+            .office
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.cell_sent.is_some()),
+        "the SetCell is on its way: the words count as unsaved until the editor answers"
+    );
 }
 
 #[test]

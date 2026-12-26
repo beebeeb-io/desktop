@@ -381,7 +381,7 @@ impl Ui {
         // A lock or sign-out closed the document (its pane says so, and its text was sealed as a recovery snapshot
         // or left with the key): nothing is on screen to keep, and a question about it would be drawn nowhere, so
         // Files and the gear would answer nothing.
-        let unsaved = edit.unsaved() || crate::frames::office::edit::sheet::holds_typed(self);
+        let unsaved = edit.holds_changes() || crate::frames::office::edit::sheet::holds_typed(self);
         if edit.stopped || !unsaved || matches!(self.file.body, Body::Stopped(_)) {
             return false;
         }
@@ -1671,5 +1671,19 @@ mod tests {
         assert!(unsaved(&ui), "Keep editing keeps the edit");
         ui.office.edit.as_mut().expect("edit").saved_content = 1;
         assert!(!ui.office_hold_for_changes(), "nothing unsaved: Back leaves");
+    }
+
+    #[test]
+    fn back_right_after_a_cell_was_kept_asks_first() {
+        let (mut ui, _, _) = live();
+        {
+            let edit = ui.office.edit.as_mut().expect("edit");
+            edit.saved_content = 1;
+            edit.cell_sent = Some(1);
+        }
+        assert!(ui.office_hold_for_changes(), "words on their way count as unsaved");
+        assert!(matches!(ui.office.over, Some(Over::Leave)));
+        ui.office.edit.as_mut().expect("edit").cell_sent = None;
+        assert!(!ui.office_hold_for_changes(), "the editor answered: Back leaves");
     }
 }
