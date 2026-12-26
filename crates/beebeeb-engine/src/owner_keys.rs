@@ -743,12 +743,7 @@ impl crate::engine_bridge::EngineBridge {
 
     pub async fn append_shared_activity(&self, feed: &mut crate::account_dto::ActivityFeed) -> anyhow::Result<()> {
         let scope = self.owner_key_scope();
-        let roots: std::collections::BTreeSet<_> = self
-            .db()
-            .list_owned_key_records()?
-            .into_iter()
-            .filter_map(|r| r.shared_root_id)
-            .collect();
+        let roots: std::collections::BTreeSet<_> = self.db().roots_of_owned_key_records()?.into_iter().collect();
         for root in roots {
             let Ok(rows) = self.shared_folder_activity(&root).await else {
                 scope.check()?;

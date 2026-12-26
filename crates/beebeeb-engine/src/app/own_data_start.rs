@@ -274,7 +274,8 @@ impl Seat {
 
 #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 impl Seat {
-    /// The next proof that is owed and ready, waiting for one; `None` once `alive` says the handle is gone.
+    /// The next proof that is owed and ready, waiting for one: it wakes this at once. `None` once `alive` says the handle
+    /// is gone, asked twice a minute.
     fn next_owed(&self, alive: impl Fn() -> bool) -> Option<Owed> {
         let mut state = lock(&self.state);
         loop {
@@ -289,7 +290,7 @@ impl Seat {
             }
             state = self
                 .wake
-                .wait_timeout(state, Duration::from_secs(1))
+                .wait_timeout(state, Duration::from_secs(30))
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }

@@ -5,7 +5,7 @@
 //! invented.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::*;
 use crate::account::SessionTransition;
@@ -740,10 +740,14 @@ fn a_kept_read_handle_is_never_handed_out_after_a_change() {
     engine.use_local_state_for_test(path.clone());
     let rows = |state: &OwnedState<'_>| state.with(|db| db.list_files().map(|files| files.len()).unwrap_or(0));
 
+    // By a `Weak`: the read is done, and the allocation stays, so no later handle can have its address.
     signed_in(&engine, Some("user-a"), Some("a@example.eu"));
-    let first = engine.local_state().expect("the owner's handle");
+    let first = Arc::downgrade(&engine.local_state().expect("the owner's handle").db);
     let again = engine.local_state().expect("and again");
-    assert!(Arc::ptr_eq(&first.db, &again.db), "the proven handle is reused");
+    assert!(Weak::ptr_eq(&first, &Arc::downgrade(&again.db)), "the proven handle is reused");
+    let meanwhile = engine.local_state().expect("a read during that one");
+    assert!(!Arc::ptr_eq(&again.db, &meanwhile.db), "a handle in use is not shared");
+    drop((again, meanwhile));
 
     // A lock: refused, and the kept handle is gone: after the unlock the connection is a new one.
     engine.forget_session(SessionTransition::Lock);
@@ -751,7 +755,7 @@ fn a_kept_read_handle_is_never_handed_out_after_a_change() {
     signed_in(&engine, Some("user-a"), Some("a@example.eu"));
     let unlocked = engine.local_state().expect("the same account after an unlock");
     assert!(
-        !Arc::ptr_eq(&first.db, &unlocked.db),
+        !Weak::ptr_eq(&first, &Arc::downgrade(&unlocked.db)),
         "a new session generation never gets the old handle"
     );
     assert_eq!(rows(&unlocked), Ok(1));
@@ -766,9 +770,10 @@ fn a_kept_read_handle_is_never_handed_out_after_a_change() {
     signed_in(&engine, Some("user-a"), Some("a@example.eu"));
     let fresh = engine.local_state().expect("the owner again");
     assert!(!Arc::ptr_eq(&unlocked.db, &fresh.db));
+    drop(fresh);
 
     // The owner changes in the same file: refused at once, on the kept handle too.
-    let _kept = engine.local_state().expect("kept");
+    drop(engine.local_state().expect("kept"));
     StateDb::open(&path)
         .unwrap()
         .set_owner(&Identity::new(Some("user-b"), Some("b@example.eu")))
