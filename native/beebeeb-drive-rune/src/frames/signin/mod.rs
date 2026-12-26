@@ -129,12 +129,14 @@ pub enum Screen {
     Create(create::Step),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloFailure {
     /// DW-A05.
     NotRecognized,
     /// DW-A06.
     Cancelled,
+    /// Recognized, and Drive can't go on with that account (no board frame): the page's title for it.
+    Refused(String),
 }
 
 /// Where the person goes when they leave this group. The shell opens it.
@@ -166,6 +168,8 @@ pub struct Ui {
     source: Box<dyn SignInSource>,
     pub screen: Screen,
     shared: Option<SharedSession>,
+    /// A card opened the form from the first screen, which it does once.
+    shared_opened: bool,
     pub email: TextEdit,
     /// The address an earlier session, or an earlier showing of the window, left in `email`. Sign in keeps it;
     /// sign-up never starts with it. Only what was typed since goes along ([`create`]).
@@ -242,6 +246,7 @@ impl Ui {
                 Screen::Welcome
             },
             source,
+            shared_opened: shared.is_some(),
             shared,
             email: TextEdit::new(""),
             remembered: String::new(),
@@ -431,6 +436,33 @@ impl Ui {
         }
         self.drop_waits();
         self.screen = Screen::SignIn;
+        // What the source knows by now first: a card that was refused does not show once more.
+        self.follow_shared();
+        self.source.look_for_shared();
+    }
+
+    /// The card of another Beebeeb app's account follows what the source found last. Only at rest on the first screens:
+    /// the account somebody was asked about stays the one they saw. A card that is new moves the form down, so it waits
+    /// while a password is typed. `true`: the screen changed.
+    fn follow_shared(&mut self) -> bool {
+        let at_rest = matches!(self.screen, Screen::Welcome | Screen::SignIn)
+            && !self.step_running()
+            && !self.passkey_waiting
+            && !self.hello_waiting;
+        if !at_rest {
+            return false;
+        }
+        let found = self.source.shared_session();
+        if found == self.shared || (self.shared.is_none() && !self.password.text.is_empty()) {
+            return false;
+        }
+        self.shared = found;
+        // With a card the first screen is the form's (DW-A01's rule).
+        if self.shared.is_some() && self.screen == Screen::Welcome && !self.shared_opened {
+            self.shared_opened = true;
+            self.screen = Screen::SignIn;
+        }
+        true
     }
 
     /// The Sign in button and Enter.
@@ -453,12 +485,13 @@ impl Ui {
     /// The Continue as card's button, and "Try again": Windows Hello is asked every time.
     pub fn continue_as(&mut self) {
         // One prompt at a time: a second press while Windows is asking does nothing.
-        if self.busy || self.shared.is_none() || self.hello_waiting || self.passkey_waiting {
+        if self.busy || self.hello_waiting || self.passkey_waiting {
             return;
         }
+        let Some(shown) = &self.shared else { return };
         self.screen = Screen::ContinueAs(None);
         self.hello_waiting = true;
-        self.source.begin_hello();
+        self.source.begin_continue_as(shown);
         self.pump();
     }
 
@@ -532,6 +565,9 @@ impl Ui {
         }
         if gate != GateState::SignedOut {
             self.remember_email();
+        } else {
+            // Nobody is signed in here (any more): another Beebeeb app may be.
+            self.source.look_for_shared();
         }
         if matches!(self.screen, Screen::Create(_)) {
             // "Your account is ready" is over when its session signed out: Continue would open nothing. A sign-up
@@ -703,6 +739,10 @@ impl Ui {
                         self.screen = Screen::ContinueAs(Some(HelloFailure::Cancelled));
                         self.focus = Some(FIRST_BUTTON_KEY);
                     }
+                    HelloOutcome::Refused(title) => {
+                        self.screen = Screen::ContinueAs(Some(HelloFailure::Refused(title)));
+                        self.focus = Some(FIRST_BUTTON_KEY);
+                    }
                 }
             }
             SignInEvent::DeviceRequested(Ok(request)) if waiting_for_device && self.request.is_none() => {
@@ -821,6 +861,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed |= ui.follow_gate(gate);
     let hold = ui.holds_open_gate();
     changed |= ui.follow_lock(gate == GateState::Locked);
+    changed |= ui.follow_shared();
     // A focus that came before the first poll followed the lock: the prompt starts now (once per lock).
     if std::mem::take(&mut ui.focus_before_first_poll) {
         ui.lock_window_focused();
@@ -844,8 +885,14 @@ pub fn on_window_focus(s: &mut State, focused: bool) {
     if focused && s.shell.app.gate() == GateState::NoPlan {
         s.shell.actions.check_plan_again();
     }
+    let signed_out = s.shell.app.gate() == GateState::SignedOut;
     let Some(ui) = ui(s) else { return };
     if focused {
+        // Back from another Beebeeb app, where they may have signed in or out. Not behind the Continue as page: the
+        // question of the system takes the focus itself, and gives it back.
+        if signed_out && matches!(ui.screen, Screen::Welcome | Screen::SignIn) {
+            ui.source.look_for_shared();
+        }
         // DW-0009: "Windows Hello starts by itself when the window opens". A focus before the first poll waits
         // for the poll to follow the lock; a lock that begins later never starts a prompt by itself.
         if ui.gate_seen.is_none() {
@@ -915,8 +962,8 @@ pub fn scene(frame: &str) -> Option<Ui> {
     };
     let hello = |outcome| {
         let mut ui = fixture(Script {
-            hello: outcome,
             hold: outcome == HelloOutcome::Succeeded(NextAfterSignIn::Drive),
+            hello: outcome,
             ..Script::default()
         });
         ui.continue_as();

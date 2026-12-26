@@ -3,7 +3,7 @@
 
 use rune::{col, el, row, Color, Cx, El};
 
-use super::source::{SharedSession, SignInProblem};
+use super::source::{SharedSession, SignInProblem, OFFLINE_TITLE};
 use super::{
     act, icons, qr, view_recover, view_recovery, view_steps, HelloFailure, Intent, Screen, Ui, EMAIL_KEY, PASSWORD_KEY,
     REQUEST_SECONDS,
@@ -47,7 +47,7 @@ pub fn view(ui: &Ui, name: &str, update: Option<&UpdateNotice>, cx: &mut Cx<Stat
     let column = match &ui.screen {
         Screen::Welcome => welcome(&mut k, &t),
         Screen::SignIn => sign_in(ui, name, &mut k, &t),
-        Screen::ContinueAs(failure) => continue_as(ui, *failure, &mut k, &t),
+        Screen::ContinueAs(failure) => continue_as(ui, failure.as_ref(), &mut k, &t),
         Screen::Device { expired } => device(ui, *expired, &mut k, &t),
         Screen::Approved { by } => approved(by, &mut k, &t),
         Screen::KeysNotReceived => keys_not_received(&mut k, &t),
@@ -484,7 +484,7 @@ fn sign_in(ui: &Ui, name: &str, k: &mut Keys, t: &Theme) -> El {
 // DW-A04, DW-A05, DW-A06
 // ---------------------------------------------------------------------------
 
-fn continue_as(ui: &Ui, failure: Option<HelloFailure>, k: &mut Keys, t: &Theme) -> El {
+fn continue_as(ui: &Ui, failure: Option<&HelloFailure>, k: &mut Keys, t: &Theme) -> El {
     let Some(session) = ui.shared() else {
         return au::column();
     };
@@ -492,7 +492,7 @@ fn continue_as(ui: &Ui, failure: Option<HelloFailure>, k: &mut Keys, t: &Theme) 
     let (fraction, tone) = match failure {
         None => (0.7, Tone::Ink),
         Some(HelloFailure::NotRecognized) => (0.0, Tone::Red),
-        Some(HelloFailure::Cancelled) => (0.7, Tone::Ink),
+        Some(HelloFailure::Cancelled | HelloFailure::Refused(_)) => (0.7, Tone::Ink),
     };
     let mut c = au::column()
         .child(back(t))
@@ -553,6 +553,22 @@ fn continue_as(ui: &Ui, failure: Option<HelloFailure>, k: &mut Keys, t: &Theme) 
             false,
             t,
         )),
+        // They were recognized, and Drive can't go on with that account: another try says the same, so there is only
+        // the other way in.
+        Some(HelloFailure::Refused(title)) => {
+            let offline = title == OFFLINE_TITLE;
+            return c
+                .child(au::banner(
+                    k,
+                    if offline { Tone::Neutral } else { Tone::Red },
+                    if offline { &icons::OFFLINE } else { &icons::INFO },
+                    Some(title),
+                    Some("Nothing was signed in. Sign in another way."),
+                    true,
+                    t,
+                ))
+                .child(actions(6.0).child(use_password_instead(k, "Use another way to sign in", t)));
+        }
     };
     let label = if failure.is_some() {
         concat!("Try ", beebeeb_engine::unlock_name!(), " again")

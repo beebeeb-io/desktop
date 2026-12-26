@@ -13,10 +13,12 @@
 //! - the wait after "too many tries" (DW-A21): counted down here, once a second, from the seconds the server named;
 //! - "Sign in with another device" (`signin_device.rs`: the engine's device request, on a thread of its own), the
 //!   passkey sign-in (`passkeys.rs`: the system's dialog, on a thread of its own), and "Forgot password?" with the
-//!   twelve words and a new password (`signin_recovery.rs`: core's phrase recovery through the engine).
+//!   twelve words and a new password (`signin_recovery.rs`: core's phrase recovery through the engine);
+//! - the Continue as card: the account another Beebeeb app on this Mac is signed in to ([`Engine::shared_account`]),
+//!   and signing in here with it after the person's yes ([`Engine::continue_as`]), each on a thread of its own. As
+//!   with a device request, a sign-in that went ahead is NOT signed out again when its page was left: the page is also
+//!   left by the gate that very sign-in opened (`signin_device.rs`).
 //!
-//! What it does not bind answers AT ONCE with the refusal its screen draws, never with silence: the Continue-as
-//! card (no shared session store exists for this app yet, so Windows Hello is asked for the lock screen only).
 //! Creating an account is bound in `signup.rs` (owner ruling 2026-11-14: sign-up in any app).
 //!
 //! Threads: nothing here waits for Beebeeb on the window's thread. Every step is a job on ONE worker, run in the
@@ -33,6 +35,7 @@
 //!
 //! Must not: log an email, a password, a code, a word, a token or a key; start a thread per key press.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -40,6 +43,8 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
+use beebeeb_engine::app::bindings::continue_as::{ContinueRefused, ContinueStop, SharedAccount};
+use beebeeb_engine::app::bindings::device_request::DeviceSignedIn;
 use beebeeb_engine::app::lock_api::{LockRefused, LockState, ScreenUnlockAsk};
 use beebeeb_engine::app::lock_password_api::ScreenUnlock;
 use beebeeb_engine::app::{CredentialStores, Engine};
@@ -56,8 +61,8 @@ mod signin_recovery;
 mod signup;
 use crate::frames::signin::create_source::{PasswordVerdict, SignUpEvent};
 use crate::frames::signin::source::{
-    CodeKind, GateState, HelloOutcome, NextAfterSignIn, PasskeyOutcome, PhraseProblem, ScreenPasswordOutcome,
-    SharedSession, SignInEvent, SignInProblem, SignInSource,
+    CodeKind, GateState, HelloOutcome, NextAfterSignIn, OFFLINE_TITLE, PasskeyOutcome, PhraseProblem,
+    ScreenPasswordOutcome, SharedSession, SignInEvent, SignInProblem, SignInSource,
 };
 
 /// The waits an answer can belong to. An attempt of one is over when the person leaves its screen.
@@ -74,7 +79,7 @@ enum Wait {
     /// The screen lock's password check, and the countdown of the wait after it.
     ScreenPassword,
     ScreenCountdown,
-    /// The lock screen's Windows Hello prompt.
+    /// The lock screen's Windows Hello prompt, or the Continue as page's question and what follows its yes.
     Hello,
     /// Sign-up's steps and the wait for a new code (`signup.rs`).
     SignUpCode,
@@ -97,6 +102,15 @@ struct HelloUp {
     asked_for: ScreenUnlockAsk,
     cancel: HelloCancel,
     answered: Arc<AtomicBool>,
+}
+
+/// What the looks for another app's account found: the card as the window draws it, and the engine's own word for it.
+#[derive(Default)]
+struct SharedLook {
+    found: Option<(SharedSession, SharedAccount)>,
+    /// A look runs; `again`: asked for once more meanwhile.
+    looking: bool,
+    again: bool,
 }
 
 /// One answer: the wait it belongs to, which attempt of it, and the event for the screen.
@@ -129,6 +143,10 @@ pub struct EngineSignInSource<C: CredentialStores> {
     signup: Arc<SignupAttempt>,
     /// The request to be signed in by another device that runs, if any (`signin_device.rs`).
     device: signin_device::DeviceSeat,
+    /// The account of another Beebeeb app, as last found; shared with the thread that looks.
+    shared: Arc<Mutex<SharedLook>>,
+    /// Ends the sign-in with that account that runs, if any.
+    continuing: Option<Arc<ContinueStop>>,
 }
 
 impl<C: CredentialStores> EngineSignInSource<C> {
@@ -192,6 +210,8 @@ impl<C: CredentialStores> EngineSignInSource<C> {
             unlocking: Arc::new(Mutex::new(None)),
             signup: Arc::new(SignupAttempt::new()),
             device: signin_device::DeviceSeat::default(),
+            shared: Arc::default(),
+            continuing: None,
         }
     }
 
@@ -460,14 +480,82 @@ fn count_down_as<C: CredentialStores>(
     }
 }
 
+/// Looks for the account of another Beebeeb app, and once more when that was asked for meanwhile. The window wakes only
+/// for a change. A look that panicked found nothing.
+fn look_for_another_app<C: CredentialStores>(engine: &Engine<C>, shared: &Mutex<SharedLook>) {
+    loop {
+        let account = catch_unwind(AssertUnwindSafe(|| engine.shared_account())).unwrap_or_default();
+        let found = account.map(|account| (card_of(&account), account));
+        let (changed, again) = {
+            let mut look = lock(shared);
+            let before = std::mem::replace(&mut look.found, found);
+            let changed = before.map(|(card, _)| card) != look.found.as_ref().map(|(card, _)| card.clone());
+            look.looking = std::mem::take(&mut look.again);
+            (changed, look.looking)
+        };
+        if changed {
+            engine.wake_host();
+        }
+        if !again {
+            return;
+        }
+    }
+}
+
+/// The card, as the sign-in page draws it: without a name for the person, what stands before the @.
+fn card_of(account: &SharedAccount) -> SharedSession {
+    let name = account.person_name.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    let name = name.unwrap_or_else(|| account.email.split('@').next().unwrap_or_default());
+    SharedSession {
+        display_name: name.to_string(),
+        initials: initials_of(name),
+        email: account.email.clone(),
+        held_by: account.holder_name.clone(),
+        user_id: account.user_id.clone(),
+        stamp: account.stamp.to_string(),
+    }
+}
+
+/// Up to two letters, as the account page makes them: the first of the first word and of the last.
+fn initials_of(name: &str) -> String {
+    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    let first = words.next().and_then(|word| word.chars().next());
+    let last = words.next_back().and_then(|word| word.chars().next());
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
+}
+
+/// The Continue as page's answer. `held_by`: the other app, as its card names it.
+fn continued(result: Result<DeviceSignedIn, ContinueRefused>, held_by: &str) -> HelloOutcome {
+    HelloOutcome::Refused(match result {
+        Ok(signed_in) if signed_in.vault_unlocked => return HelloOutcome::Succeeded(NextAfterSignIn::Drive),
+        // Signed in, and the credential store did not take the key: the twelve words bring it.
+        Ok(_) => return HelloOutcome::Succeeded(NextAfterSignIn::RecoveryPhrase),
+        Err(ContinueRefused::Cancelled) => return HelloOutcome::Cancelled,
+        Err(ContinueRefused::NotConfirmed) => return HelloOutcome::NotRecognized,
+        Err(ContinueRefused::HolderSignedOut) => {
+            format!(concat!("{} is no longer signed in on ", beebeeb_engine::device_word!()), held_by)
+        }
+        Err(ContinueRefused::NotOffered) => format!("You can't continue from {held_by} right now"),
+        Err(ContinueRefused::HolderNotProven) => format!("Open {held_by} once, then try again"),
+        Err(ContinueRefused::Suspended) => "This account is suspended".into(),
+        Err(ContinueRefused::Deleted) => "This account was deleted".into(),
+        Err(ContinueRefused::OtherAccountHere) => concat!(
+            "Beebeeb Drive on ",
+            beebeeb_engine::device_word!(),
+            " belongs to another account"
+        )
+        .into(),
+        Err(ContinueRefused::Offline) => OFFLINE_TITLE.into(),
+        Err(ContinueRefused::TooOften) => "Too many tries. Wait a moment, then try again".into(),
+        Err(ContinueRefused::Overtaken | ContinueRefused::Failed) => "Something went wrong".into(),
+    })
+}
+
 impl<C: CredentialStores> Drop for EngineSignInSource<C> {
     /// The source goes (the window that owns it closes, the app quits): a prompt it asked for is taken away, never
     /// left on screen with nobody to answer, and an answer it decided before that opens nothing.
     fn drop(&mut self) {
-        self.next_attempt(Wait::Hello);
-        if let Some(up) = self.hello_up.take() {
-            (up.cancel)();
-        }
+        self.cancel_hello();
     }
 }
 
@@ -497,10 +585,35 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
         self.sign_out_gate_as(true);
     }
 
-    /// No other Beebeeb app's session is read on this computer, and no Windows Hello prompt exists for this app
-    /// yet: the Continue-as card is never offered, so `begin_hello` is never reached from a screen.
+    /// What the last look found, while nobody is signed in here.
     fn shared_session(&self) -> Option<SharedSession> {
-        None
+        if self.gate() != GateState::SignedOut {
+            return None;
+        }
+        lock(&self.shared).found.as_ref().map(|(card, _)| card.clone())
+    }
+
+    /// On a thread of its own, not on the worker: a sign-in the person starts meanwhile never waits behind the Keychain
+    /// and the server. Only the Mac has a Keychain that our apps share.
+    fn look_for_shared(&mut self) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        {
+            let mut look = lock(&self.shared);
+            if look.looking {
+                look.again = true;
+                return;
+            }
+            look.looking = true;
+        }
+        let (engine, shared) = (self.engine.clone(), self.shared.clone());
+        let started = thread::Builder::new()
+            .name("signin-shared".into())
+            .spawn(move || look_for_another_app(&engine, &shared));
+        if started.is_err() {
+            lock(&self.shared).looking = false;
+        }
     }
 
     fn begin_sign_in(&mut self, email: &str, password: &str) {
@@ -578,11 +691,67 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
         }
     }
 
-    /// The person left the lock screen's prompt: no answer of it is handed out, and the prompt is taken away.
+    /// The engine's sign-in with the account of another app, on a thread of its own: the question of macOS stands as
+    /// long as the person takes. The session's turn is read HERE, at the press. Only the card that was pressed: one
+    /// that came in its place since is nobody's yes, and then nothing is asked.
+    fn begin_continue_as(&mut self, shown: &SharedSession) {
+        self.cancel_hello();
+        let attempt = self.next_attempt(Wait::Hello);
+        let answer = move |outcome| Answer {
+            wait: Wait::Hello,
+            attempt,
+            event: SignInEvent::Hello(outcome),
+        };
+        let found = lock(&self.shared)
+            .found
+            .as_ref()
+            .filter(|(card, _)| card.user_id == shown.user_id && card.stamp == shown.stamp)
+            .map(|(_, account)| account.clone());
+        let Some(found) = found else {
+            let gone = continued(Err(ContinueRefused::HolderSignedOut), &shown.held_by);
+            let _ = self.answers.send(answer(gone));
+            return;
+        };
+        let turn = self.engine.session_turn();
+        let stop = Arc::new(ContinueStop::default());
+        self.continuing = Some(stop.clone());
+        let (engine, answers, shared) = (self.engine.clone(), self.answers.clone(), self.shared.clone());
+        let started = thread::Builder::new().name("signin-continue".into()).spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| engine.continue_as(turn, &found, &stop)))
+                .unwrap_or(Err(ContinueRefused::Failed));
+            match &result {
+                // Not a job of the sign-in worker: the session is reported here, so the Finder hold lifts.
+                Ok(_) => super::finder_setup::session_changed(),
+                // That card is of no use any more: the page behind this one stands without it.
+                Err(ContinueRefused::HolderSignedOut | ContinueRefused::NotOffered) => {
+                    let mut look = lock(&shared);
+                    if look.found.as_ref().is_some_and(|(_, account)| account.stamp == found.stamp) {
+                        look.found = None;
+                    }
+                }
+                Err(_) => {}
+            }
+            // `poll` drops the answer of a page that was left.
+            let _ = answers.send(answer(continued(result, &found.holder_name)));
+            engine.wake_host();
+        });
+        if started.is_err() {
+            log("sign-in: the thread for another account did not start");
+            self.continuing = None;
+            let failed = continued(Err(ContinueRefused::Failed), &shown.held_by);
+            let _ = self.answers.send(answer(failed));
+        }
+    }
+
+    /// The person left the prompt of the lock screen or of the Continue as page: no answer of it is handed out, and the
+    /// prompt is taken away. A sign-in behind it that is not stored yet is not stored any more.
     fn cancel_hello(&mut self) {
         self.next_attempt(Wait::Hello);
         if let Some(up) = self.hello_up.take() {
             (up.cancel)();
+        }
+        if let Some(stop) = self.continuing.take() {
+            stop.stop();
         }
     }
 

@@ -673,7 +673,7 @@ fn a_failed_windows_hello_puts_focus_on_try_again() {
         let mut rt = runtime_of(ui_, false);
         click(&mut rt, "btn-0");
         tab_to(&mut rt, "btn-1");
-        assert!(deliver(&mut rt, &queue, SignInEvent::Hello(outcome)));
+        assert!(deliver(&mut rt, &queue, SignInEvent::Hello(outcome.clone())));
         assert_eq!(
             info(&rt, "btn-0-label").text.as_deref(),
             Some(beebeeb_engine::os_words::for_this_os("Try Windows Hello again").as_str())

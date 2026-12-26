@@ -76,6 +76,10 @@ pub struct SharedSession {
     pub email: String,
     /// The app that holds the session, as the card names it: "Drive".
     pub held_by: String,
+    /// Which account, and which card of that app: a press continues with exactly this one, never with another that
+    /// came in its place. Not drawn, not logged.
+    pub user_id: String,
+    pub stamp: String,
 }
 
 /// A device-approval request this PC started (DW-A07).
@@ -91,7 +95,10 @@ pub struct DeviceRequest {
     pub asking_as: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`HelloOutcome::Refused`] when Beebeeb did not answer: the page draws this one as a status, not as an alert.
+pub const OFFLINE_TITLE: &str = "You're offline";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloOutcome {
     Succeeded(NextAfterSignIn),
     /// DW-A05.
@@ -103,6 +110,9 @@ pub enum HelloOutcome {
     Unavailable,
     /// The person chose the prompt's own "Use Password": the lock screen opens its account-password screen.
     UsePassword,
+    /// The Continue as page only: they were recognized, and Drive can't go on with that account. What is the matter,
+    /// as the page's title says it.
+    Refused(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,12 +306,22 @@ pub trait SignInSource {
     fn sign_out_from_gate_discarding_unsaved(&mut self) {
         self.sign_out_from_gate()
     }
-    /// `None`: no other Beebeeb app is signed in here, or Windows Hello is not set up (DW-A03).
+    /// `None`: no other Beebeeb app is signed in here, or Windows Hello is not set up (DW-A03). What the last look
+    /// found: read on every poll, so it never waits.
     fn shared_session(&self) -> Option<SharedSession>;
+    /// Look for the account of another Beebeeb app again, off the window's thread: `shared_session` follows. The
+    /// default looks nowhere.
+    fn look_for_shared(&mut self) {}
     /// Engine: `auth_v2::sign_in` (OPAQUE login + vault unlock).
     fn begin_sign_in(&mut self, email: &str, password: &str);
     /// Engine: Windows Hello (`UserConsentVerifier`), then the shared credential store entry.
     fn begin_hello(&mut self);
+    /// The Continue as page: ask the person, then sign in with the account of `shown`, the card they pressed. The
+    /// answer is a `Hello` event, as the lock screen's; `cancel_hello` ends it. The default asks the plain prompt.
+    fn begin_continue_as(&mut self, shown: &SharedSession) {
+        let _ = shown;
+        self.begin_hello();
+    }
     /// The person left while the Windows Hello prompt was up: dismiss it. No `Hello` event of
     /// that attempt may arrive after this call.
     fn cancel_hello(&mut self);
@@ -549,6 +569,8 @@ impl SignInSource for FixtureSignInSource {
             initials: board::INITIALS.into(),
             email: board::EMAIL.into(),
             held_by: board::HELD_BY.into(),
+            user_id: "sample-account".into(),
+            stamp: "sample-card".into(),
         })
     }
 
@@ -563,7 +585,7 @@ impl SignInSource for FixtureSignInSource {
 
     fn begin_hello(&mut self) {
         self.called("hello");
-        self.queue.push_back(SignInEvent::Hello(self.script.hello));
+        self.queue.push_back(SignInEvent::Hello(self.script.hello.clone()));
     }
 
     fn cancel_hello(&mut self) {
