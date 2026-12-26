@@ -1055,7 +1055,7 @@ An unparseable `since_anchor` (a cursor the log no longer contains) is an
 so the SYSTEM drops its caches and does a full re-enumeration; it never
 silently restarts at 0, which would double-deliver.
 
-### `GetSyncAnchor` → `FileProviderSyncAnchor { anchor: string|null }`
+### `GetSyncAnchor {}` → `FileProviderSyncAnchor { anchor: string|null }`
 
 The daemon's persistent cursor, served to `currentSyncAnchor`. The Swift side
 persists it in the App Group (`fileprovider-state.json`) for crash recovery

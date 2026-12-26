@@ -424,7 +424,7 @@ impl Connection {
             }
             IpcRequest::GetSyncSummary => self.sync_summary().await,
             IpcRequest::ListChanges { since_anchor, limit } => self.list_changes(since_anchor, limit).await,
-            IpcRequest::GetSyncAnchor => self.sync_anchor().await,
+            IpcRequest::GetSyncAnchor {} => self.sync_anchor().await,
             IpcRequest::ReportMaterialized { container_ids } => self.report_materialized(container_ids).await,
         };
         Some(response)

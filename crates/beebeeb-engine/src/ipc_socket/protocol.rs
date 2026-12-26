@@ -22,7 +22,8 @@ pub enum IpcRequest {
     },
     /// Task 1697: the replica's `currentSyncAnchor` — served from the
     /// daemon's persistent cursor so it survives extension process death.
-    GetSyncAnchor,
+    /// With braces: the extension sends every request as `{"Name": {...}}`, and serde refuses that for a bare name.
+    GetSyncAnchor {},
     /// Task 1697: publish the materialized container set (from the
     /// system's materialized-items callbacks) so the daemon can filter
     /// working-set signals to materialized parents.
