@@ -16,7 +16,7 @@
 //!   was left out; otherwise it says what it knows in words ([`Status::Plain`]).
 //! - A folder OneDrive moved: which one to back up (`moved_folders`, `Engine::choose_backup_source_for`). It is not
 //!   backed up before the answer, and nothing here says it starts on its own.
-//! - "Back up now": `scheduler::request_pass_now`, which the runner's next tick honours; only while a folder is on.
+//! - "Back up now": `Engine::back_up_now`, which starts a tick of the runner; only while a folder is on.
 //! - What could not back up: the folders that turned themselves off, with core's words for why ("Try again" switches the
 //!   folder on again, which clears the stop), and the files that could not be backed up, with the engine's words for why
 //!   ("Try again" has the next pass read the file again, `Engine::retry_not_backed_up_for`).
@@ -146,7 +146,7 @@ pub trait BackupsEngine: DevicesEngine + Send + Sync + 'static {
     fn offline(&self) -> bool {
         false
     }
-    /// Ask the runner for a pass now (`scheduler::request_pass_now`). Never waits. Does nothing while sync is not
+    /// Ask the runner for a pass now (`Engine::back_up_now`). Never waits. Does nothing while sync is not
     /// running: no runner would ever clear the ask.
     fn request_pass(&self);
     /// Sync runs now (a runner exists to take a pass). Never waits.
@@ -223,7 +223,7 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     }
     fn request_pass(&self) {
         if self.sync_running() {
-            beebeeb_engine::backup::scheduler::request_pass_now();
+            self.back_up_now();
         }
     }
     fn sync_running(&self) -> bool {
