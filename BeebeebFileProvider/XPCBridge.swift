@@ -144,6 +144,12 @@ final class XPCBridge {
 
     private let socketPath: String
 
+    /// The folders the system is taking the pages of.
+    let pages = ListedPages()
+    /// What went wrong for the system for a moment, shared by the extension and its enumerators: the first answer after it
+    /// tells the system that it is over.
+    let transientErrors = TransientErrorTracker()
+
     /// Task 1524: this extension is sandboxed (`com.apple.security.app-
     /// sandbox`), so `/tmp` and `$XDG_RUNTIME_DIR` (which macOS doesn't set
     /// anyway — that env var is a Linux/systemd convention) are NOT
@@ -311,21 +317,24 @@ final class XPCBridge {
     }
 
     func enumerate(containerIdentifier: NSFileProviderItemIdentifier) throws -> [BeebeebProviderItem] {
-        let response = try sendRequest([
-            "ListFileProviderItems": [
-                "container_id": containerIdentifier.rawValue,
-            ],
-        ])
+        // The reply for a large folder takes many times the room of its items: let go of once they are read from it.
+        try autoreleasepool {
+            let response = try sendRequest([
+                "ListFileProviderItems": [
+                    "container_id": containerIdentifier.rawValue,
+                ],
+            ])
 
-        if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "daemon returned an error")
-        }
-        guard let payload = response["FileProviderItems"] as? [String: Any],
-              let rawItems = payload["items"] as? [[String: Any]] else {
-            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
-        }
+            if let error = response["Error"] as? [String: Any] {
+                throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "daemon returned an error")
+            }
+            guard let payload = response["FileProviderItems"] as? [String: Any],
+                  let rawItems = payload["items"] as? [[String: Any]] else {
+                throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
+            }
 
-        return rawItems.compactMap(Self.decodeItem)
+            return rawItems.compactMap(Self.decodeItem)
+        }
     }
 
     /// mac-258: the child of `parent` with this name and kind, or nil: ONE row, read by the daemon
@@ -418,6 +427,40 @@ final class XPCBridge {
         if let error = response["Error"] as? [String: Any] {
             throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "hydration failed")
         }
+    }
+
+    /// The contents of an item at `destinationURL`, and the item they are the contents of. The item can get another
+    /// version while its contents are on their way: under that version the old contents would count as the new ones, stay
+    /// on disk, and be the base of the next save. Then they are fetched again.
+    func fetchContents(
+        of itemIdentifier: NSFileProviderItemIdentifier,
+        to destinationURL: URL,
+        cancellation: IPCCancellation,
+        onProgress: @escaping (Int64, Int64) -> Void
+    ) throws -> BeebeebProviderItem {
+        var asked = try item(identifier: itemIdentifier)
+        for _ in 0..<3 {
+            try hydrateFile(
+                itemIdentifier: itemIdentifier,
+                destinationURL: destinationURL,
+                cancellation: cancellation,
+                onProgress: onProgress
+            )
+            let now = try item(identifier: itemIdentifier)
+            if Self.contentsVersion(now) == Self.contentsVersion(asked) {
+                return now
+            }
+            try? FileManager.default.removeItem(at: destinationURL)
+            asked = now
+        }
+        throw BeebeebIPCError.invalidResponse("The file changed while it was downloaded.")
+    }
+
+    /// The version of an item's contents, without the hash that is added to it (`{version}:{hash}`) once they are known.
+    static func contentsVersion(_ item: BeebeebProviderItem) -> String? {
+        guard let version = item.contentVersion ?? item.versionIdentifier else { return nil }
+        let number = version.prefix { $0 != ":" }
+        return Int64(number) == nil ? version : String(number)
     }
 
     /// Task 1684: the request is built by `IPCWriteRequest` (IPCFraming.swift),
@@ -640,6 +683,10 @@ final class XPCBridge {
         let response = try sendRequest(["ListChanges": payload])
         if let error = response["Error"] as? [String: Any] {
             throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "change enumeration failed")
+        }
+        // An answer without changes in it is not "nothing changed": the system would never ask for them again.
+        guard response["FileProviderChanges"] is [String: Any] else {
+            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChanges")
         }
         return Self.decodeChanges(response)
     }
@@ -884,5 +931,140 @@ final class TransientErrorTracker: @unchecked Sendable {
         let error = pending
         pending = nil
         return error
+    }
+
+    /// Task 1698: after a successful operation, tell the system that the
+    /// previously reported transient error (if any) is resolved. Best-effort:
+    /// the signal only cancels throttling; a failure to send it is harmless.
+    func resolve(in domain: NSFileProviderDomain) {
+        guard let pending = takePending() else {
+            return
+        }
+        NSFileProviderManager(for: domain)?.signalErrorResolved(pending) { error in
+            if let error {
+                ExtensionLog.signalErrorResolvedFailed(error)
+            }
+        }
+    }
+}
+
+/// The folders the system is taking the pages of. The app gives a folder whole, so one list is kept while its pages are
+/// taken, instead of read, sent and sorted again for each of them (a folder of 26,000 items has more than a hundred).
+/// No page is given without the app: each asks it for its place in the change log first. When something changed in the
+/// folder since the list was read, the folder is listed again and the pages go on after the last item given.
+final class ListedPages: @unchecked Sendable {
+    struct Page {
+        let items: ArraySlice<BeebeebProviderItem>
+        /// The token of the next page; nil: this was the last.
+        let next: String?
+    }
+
+    private struct List {
+        let container: NSFileProviderItemIdentifier
+        let items: [BeebeebProviderItem]
+        /// The app's place in its change log just before the list was read; nil: the log is empty.
+        let anchor: String?
+        let use: Int
+    }
+
+    static let tokenPrefix = "beebeeb-page:"
+    /// The system asks for the next page at once: a list it does not take a page of for this long is let go.
+    private static let unusedSeconds = 5.0
+    private static let mostLists = 4
+
+    private let lock = NSLock()
+    private var lists: [String: List] = [:]
+    private var uses = 0
+
+    /// The page of `container` from `offset` in the list a token names (`id` nil: a first page, or a token of an earlier
+    /// version, which starts over: the system takes an item it was given before as the same one).
+    func page(
+        of container: NSFileProviderItemIdentifier,
+        from offset: Int,
+        in id: String?,
+        size: Int,
+        anchor: () throws -> String?,
+        changedSince: (String) throws -> Bool,
+        read: () throws -> [BeebeebProviderItem]
+    ) throws -> Page {
+        let kept = id.flatMap { list($0, of: container) }
+        let now: String?
+        do {
+            now = try anchor()
+        } catch {
+            letGoOfAll()
+            throw error
+        }
+        if let id, let kept, kept.anchor == now || kept.anchor.map({ (try? changedSince($0)) ?? true }) == false {
+            return give(kept.items, from: offset, size: size, id: id, container: container, anchor: now)
+        }
+        let items = Self.sorted(try read())
+        var start = id == nil ? 0 : offset
+        if let kept, offset > 0, offset <= kept.items.count {
+            start = Self.place(after: kept.items[offset - 1], in: items)
+        }
+        return give(
+            items, from: start, size: size, id: String(UUID().uuidString.prefix(8)), container: container, anchor: now
+        )
+    }
+
+    private func give(
+        _ items: [BeebeebProviderItem],
+        from offset: Int,
+        size: Int,
+        id: String,
+        container: NSFileProviderItemIdentifier,
+        anchor: String?
+    ) -> Page {
+        let start = min(offset, items.count)
+        let end = min(start + size, items.count)
+        lock.lock()
+        defer { lock.unlock() }
+        guard end < items.count else {
+            lists[id] = nil
+            return Page(items: items[start..<end], next: nil)
+        }
+        uses += 1
+        let use = uses
+        lists[id] = List(container: container, items: items, anchor: anchor, use: use)
+        if lists.count > Self.mostLists, let oldest = lists.min(by: { $0.value.use < $1.value.use })?.key {
+            lists[oldest] = nil
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.unusedSeconds) { [weak self] in
+            self?.letGo(id, unusedSince: use)
+        }
+        return Page(items: items[start..<end], next: "\(Self.tokenPrefix)\(end):\(id)")
+    }
+
+    private func list(_ id: String, of container: NSFileProviderItemIdentifier) -> List? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lists[id].flatMap { $0.container == container ? $0 : nil }
+    }
+
+    private func letGo(_ id: String, unusedSince use: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if lists[id]?.use == use {
+            lists[id] = nil
+        }
+    }
+
+    private func letGoOfAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        lists = [:]
+    }
+
+    /// By name, then by identifier: every listing of a folder has the same order, so the pages of one list never overlap.
+    private static func sorted(_ items: [BeebeebProviderItem]) -> [BeebeebProviderItem] {
+        items.map { (name: $0.filename.lowercased(), item: $0) }
+            .sorted { ($0.name, $0.item.identifier) < ($1.name, $1.item.identifier) }
+            .map { $0.item }
+    }
+
+    private static func place(after last: BeebeebProviderItem, in items: [BeebeebProviderItem]) -> Int {
+        let given = (last.filename.lowercased(), last.identifier)
+        return items.firstIndex { ($0.filename.lowercased(), $0.identifier) > given } ?? items.count
     }
 }
