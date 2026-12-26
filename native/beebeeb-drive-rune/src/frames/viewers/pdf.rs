@@ -320,7 +320,8 @@ fn thumbs(doc: &PdfDoc, t: &Theme) -> El {
                     THUMB_ROW,
                     |_: &State, i| std::borrow::Cow::Owned(format!("thumb-{i}")),
                     move |s: &State, i| thumb(s, i, &t),
-                ),
+                )
+                .virtual_rows_version(doc.pages),
         )
 }
 

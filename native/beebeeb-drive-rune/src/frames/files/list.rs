@@ -181,7 +181,9 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                         }
                         None => el().key("empty"),
                     },
-                ),
+                )
+                // Its keys are the places: the same for as many rows.
+                .virtual_rows_version((count, s.actions.board_first_row)),
         )
 }
 

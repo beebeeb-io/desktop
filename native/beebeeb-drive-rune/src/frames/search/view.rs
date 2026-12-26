@@ -109,7 +109,7 @@ pub fn window(s: &State, cx: &mut Cx<State>) -> El {
         .role("window")
         .label(s.identity.main_window_title())
         .on_key(super::on_key)
-        .on_layout(|s: &mut State, [_, _, w, h]| s.actions.window = (w, h))
+        .on_layout_tx(crate::frames::on_window_size)
         .w_full()
         .h_full()
         .fill(t.bg)

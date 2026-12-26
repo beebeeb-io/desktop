@@ -174,7 +174,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if m.alt && !in_field && ev.key == Key::Up {
         return super::nav::up(s, tx);
     }
-    if m.alt && m.shift && matches!(&ev.key, Key::Text(p) if p.eq_ignore_ascii_case("p")) {
+    if crate::frames::is_details_key(ev, tx) {
         s.show_detail_pane = !s.show_detail_pane;
         return true;
     }

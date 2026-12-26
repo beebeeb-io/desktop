@@ -1451,7 +1451,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(ui) = ui(s) else { return false };
     let handled = match &ev.key {
         // Alt+Shift+P: the details panel.
-        Key::Text(key) if key.eq_ignore_ascii_case("p") && ev.mods.alt && ev.mods.shift && !ev.mods.cmd => {
+        Key::Text(_) if crate::frames::is_details_key(ev, tx) => {
             ui.toggle_details();
             true
         }
