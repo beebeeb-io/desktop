@@ -608,6 +608,7 @@ pub(super) fn set_file_contract_state_conn<C: std::ops::Deref<Target = Connectio
     // so the materialized filter can test old-or-new. Other contract
     // metadata changes (kind, current_version, content_type) record a
     // plain modified. A no-op write records nothing.
+    // What may be done with somebody else's item is read again when it changes.
     let Some(old) = get_file_contract_state_conn(conn, &state.file_id)? else {
         return Ok(());
     };
@@ -665,9 +666,12 @@ pub(super) fn set_file_contract_state_conn<C: std::ops::Deref<Target = Connectio
     let metadata_changed = old.item_kind != state.item_kind
         || old.content_type.unwrap_or_default() != state.content_type.clone().unwrap_or_default()
         || old.current_version != state.current_version;
+    let is_shared = |namespace: &Namespace| *namespace == Namespace::SharedWithMe;
+    let rights_changed = (is_shared(&old.namespace) || is_shared(&state.namespace))
+        && (old.permission_bits != state.permission_bits || old.namespace != state.namespace);
     if parent_changed {
         record_file_change_conn(conn, &state.file_id, FpChangeKind::Reparented, old.parent_id)?;
-    } else if metadata_changed {
+    } else if metadata_changed || rights_changed {
         record_file_change_conn(conn, &state.file_id, FpChangeKind::Modified, None)?;
     }
     Ok(())

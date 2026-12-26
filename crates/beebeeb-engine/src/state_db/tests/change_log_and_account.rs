@@ -290,6 +290,7 @@ fn test_every_operation_purge_drops_the_upload_resume_rows() {
     db.set_file_contract_state(&revoked).unwrap();
     seed("shared-1", "revoked", None);
     db.purge_revoked_shared_content(&[]).unwrap();
+    assert!(db.fp_was_shared("revoked").unwrap(), "the log says that it was shared");
     assert!(
         db.get_upload_resume("shared-1").unwrap().is_none(),
         "a revoked share's queued upload must not keep its upload session"

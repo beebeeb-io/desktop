@@ -759,7 +759,9 @@ fn test_revoked_shared_content_is_removed_and_cache_paths_returned() {
     revoked.cache_path = Some("/cache/revoked".into());
     db.set_file_contract_state(&revoked).unwrap();
 
+    let tip = db.fp_change_tip().unwrap();
     let removed = db.purge_revoked_shared_content(&["active".to_string()]).unwrap();
+    assert_eq!(lines_after(&db, tip), [went_from_shared("revoked")], "the one that stays has no line");
 
     assert_eq!(
         removed,
@@ -1231,6 +1233,70 @@ fn forget_all_of_the_share(db: &StateDb) -> Vec<String> {
     assert_eq!(settled.iter().map(|row| row.file_id.as_str()).collect::<Vec<_>>(), ["file"]);
     let gone = db.forget_left_out_shared_items("share", &settled, &HashSet::new()).unwrap();
     gone.into_iter().map(|row| row.file_id).collect()
+}
+
+/// The lines of the change log after `tip`: the item, what happened, and the folder it left.
+fn lines_after(db: &StateDb, tip: i64) -> Vec<(String, &'static str, Option<String>)> {
+    let (changes, _) = db.list_file_changes(None).unwrap().unwrap();
+    changes
+        .into_iter()
+        .filter(|change| change.seq > tip)
+        .map(|change| (change.file_id, change.kind.as_str(), change.old_parent_id))
+        .collect()
+}
+
+/// The line of a shared item that went.
+fn went_from_shared(file_id: &str) -> (String, &'static str, Option<String>) {
+    (file_id.to_string(), "deleted", Some(crate::state_db::fp_shared::FP_SHARED_WITH_ME.to_string()))
+}
+
+#[test]
+fn an_ended_share_has_a_line_for_each_of_its_items() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+
+    let tip = db.fp_change_tip().unwrap();
+    db.purge_revoked_shared_content(&["share".to_string()]).unwrap();
+    assert_eq!(db.fp_change_tip().unwrap(), tip, "it is still shared");
+
+    db.purge_revoked_shared_content(&[]).unwrap();
+    let mut lines = lines_after(&db, tip);
+    lines.sort();
+    assert_eq!(lines, [went_from_shared("file"), went_from_shared("share")]);
+}
+
+#[test]
+fn an_item_its_owner_deleted_has_a_line() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+
+    let tip = db.fp_change_tip().unwrap();
+    assert_eq!(forget_all_of_the_share(&db), ["file"]);
+    assert_eq!(lines_after(&db, tip), [went_from_shared("file")]);
+}
+
+#[test]
+fn changed_rights_have_a_line_for_a_shared_item_only() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+    seed_contract_row(&db, "own", "/own.txt", None, FileStatus::Local, 10);
+    let lines_of_rights = |file_id: &str, rights: i64| {
+        let tip = db.fp_change_tip().unwrap();
+        let mut contract = db.get_file_contract_state(file_id).unwrap().unwrap();
+        contract.permission_bits = rights;
+        db.set_file_contract_state(&contract).unwrap();
+        lines_after(&db, tip)
+    };
+
+    let (look, edit) = (PERMISSION_READ, PERMISSION_READ | PERMISSION_WRITE);
+    lines_of_rights("file", look);
+    assert_eq!(lines_of_rights("file", edit), [("file".to_string(), "modified", None)]);
+    assert!(lines_of_rights("file", edit).is_empty(), "the same rights");
+    lines_of_rights("own", look);
+    assert!(lines_of_rights("own", edit).is_empty(), "an own item");
 }
 
 #[test]

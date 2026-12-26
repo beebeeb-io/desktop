@@ -231,9 +231,115 @@ fn a_name_that_only_stands_in_is_never_sent() {
         assert!(is_placeholder_name(name), "{name}");
         assert_eq!(item.seal_new_name(name).unwrap(), item.name, "{name}");
     }
-    for name in ["Encrypted file (2)", "Encrypted file (3f2a).txt", "Encrypted files", "Report"] {
-        assert!(!is_placeholder_name(name), "{name}");
+    for name in [
+        "Opening shared file… (3f2a)",
+        "Opening shared folder… (3f2a)",
+        "Opening shared file…",
+        "Opening shared folder…",
+    ] {
+        assert!(is_opening_name(name) && !is_placeholder_name(name), "{name}");
+        assert_eq!(item.seal_new_name(name).unwrap(), item.name, "{name}");
     }
+    for name in [
+        "Encrypted file (2)",
+        "Encrypted file (3f2a).txt",
+        "Encrypted files",
+        "Opening shared file… (2)",
+        "Opening shared file… (3f2a).txt",
+        "Report",
+    ] {
+        assert!(!is_placeholder_name(name) && !is_opening_name(name), "{name}");
+    }
+}
+
+#[test]
+fn a_name_that_stands_in_until_the_key_comes_is_not_kept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let row = |name: &str, kind: ItemKind| {
+        let entry = FileEntry {
+            file_id: "shared".into(),
+            path: format!("Shared with me/{name}"),
+            status: FileStatus::CloudOnly,
+            size_bytes: 0,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.namespace = Namespace::SharedWithMe;
+            contract.item_kind = kind;
+        })
+        .unwrap();
+        entry
+    };
+    for name in ["Opening shared file…", "Opening shared file… (3f2a)"] {
+        assert_eq!(kept_shared_leaf(&row(name, ItemKind::File)), None, "{name}");
+    }
+    assert_eq!(kept_shared_leaf(&row("Report (3f2a).pdf", ItemKind::File)).as_deref(), Some("Report (3f2a).pdf"));
+    for (name, known) in [
+        ("Opening shared folder…", KnownFolderName::NotRead),
+        ("Opening shared folder… (3f2a)", KnownFolderName::NotRead),
+        ("Encrypted folder (3f2a)", KnownFolderName::Unreadable),
+        ("Notes (3f2a)", KnownFolderName::Named("Notes (3f2a)".into())),
+    ] {
+        row(name, ItemKind::Folder);
+        assert_eq!(known_shared_folder_name(&db, "shared"), known, "{name}");
+    }
+}
+
+/// An item its list gives no date is the same item at the next refresh.
+#[test]
+fn a_shared_item_without_a_date_is_no_change_the_next_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let root = shared_folder_root();
+    let listed_at = |now: i64| {
+        apply_shared_metadata_file_row(
+            &db,
+            &serde_json::json!({ "id": "child-folder", "name_encrypted": "sealed", "is_folder": true }),
+            &root,
+            now,
+            Some(root.file_id.clone()),
+            "Shared with me/Shared folder",
+            None,
+        )
+        .expect("apply shared metadata")
+        .expect("entry")
+        .remote_updated_at
+    };
+
+    assert_eq!(listed_at(1_700_000_000), 1_700_000_000);
+    let tip = db.fp_change_tip().unwrap();
+    assert_eq!(listed_at(1_700_000_030), 1_700_000_000);
+    assert_eq!(db.fp_change_tip().unwrap(), tip);
+}
+
+/// The same for a share that waits for its key.
+#[tokio::test]
+async fn a_share_that_waits_for_its_key_is_no_change_the_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = VersionedServerMock::start();
+    server.state.lock().unwrap().incoming_invites = Some(serde_json::json!({
+        "invites": [{
+            "status": "claimed",
+            "id": "invite-c",
+            "file_id": "claimed-folder",
+            "is_folder_share": true
+        }]
+    }));
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [111u8; 32]);
+    bridge.refresh_shared_roots().await.unwrap();
+    // The date of an earlier refresh.
+    bridge.db.test_execute("UPDATE files SET modified_at = 1000 WHERE file_id = 'claimed-folder'").unwrap();
+    let tip = bridge.db.fp_change_tip().unwrap();
+
+    bridge.refresh_shared_roots().await.unwrap();
+    assert_eq!(bridge.db.fp_change_tip().unwrap(), tip);
+    assert_eq!(bridge.db.get_file("claimed-folder").unwrap().unwrap().modified_at, 1000);
+    drop(server.finish());
 }
 
 #[test]

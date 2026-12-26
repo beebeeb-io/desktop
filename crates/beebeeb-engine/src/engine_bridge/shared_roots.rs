@@ -188,7 +188,7 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
     else {
         return KnownFolderName::NotRead;
     };
-    if leaf == shared_claimed_name(&ItemKind::Folder) {
+    if is_opening_name(&leaf) {
         KnownFolderName::NotRead
     } else if is_placeholder_name(&leaf) {
         KnownFolderName::Unreadable
@@ -1322,6 +1322,12 @@ impl EngineBridge {
                 display_name = name;
             }
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
+            // Finder has one item of a name in a folder. Windows has its own rule (`drive_v2/case_place.rs`).
+            let root_path = if cfg!(target_os = "macos") {
+                self.db.free_shared_place(root_path, &root.file_id, root.is_folder)?
+            } else {
+                root_path
+            };
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
 
@@ -1338,8 +1344,10 @@ impl EngineBridge {
             let (status, content_hash) = before
                 .as_ref()
                 .map_or((FileStatus::CloudOnly, None), |row| (row.status.clone(), row.content_hash.clone()));
+            // A share without a date keeps the one its row has: a new one at every refresh is a change every time.
+            let approved_at = root.approved_at.unwrap_or_else(|| before.as_ref().map_or(now, |row| row.modified_at));
             let (mut size_bytes, modified_at, remote_updated_at) = before.as_ref().filter(|_| unreadable).map_or(
-                (root.size_bytes, root.approved_at.unwrap_or(now), root.approved_at.unwrap_or(0)),
+                (root.size_bytes, approved_at, root.approved_at.unwrap_or(0)),
                 |row| (row.size_bytes, row.modified_at, row.remote_updated_at),
             );
             if let Some(row) = before.as_ref().filter(|_| keeps_size) {

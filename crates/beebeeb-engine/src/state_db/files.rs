@@ -918,15 +918,12 @@ impl StateDb {
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
         let mut gone = Vec::new();
-        let parent_of = |file_id: &str| -> Result<Option<String>> {
-            tx.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
-                .query_row(params![file_id], |at| at.get(0))
-        };
+        // Named as the folder they left, so that the log says they were somebody else's ([`Self::fp_was_shared`]).
+        let left = || Some(super::fp_shared::FP_SHARED_WITH_ME.to_string());
         for row in rows {
             let Some(inside) = only_deleted_in_conn(&tx, root, &row.file_id, deleted)? else {
                 continue;
             };
-            let parent = parent_of(&row.file_id)?;
             let went = tx
                 .prepare_cached(&format!(
                     "DELETE FROM files
@@ -938,13 +935,12 @@ impl StateDb {
                 .execute(params![row.file_id, root])?;
             if went == 1 {
                 for item in inside {
-                    let folder = parent_of(&item.file_id)?;
                     tx.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
                         .execute(params![item.file_id])?;
-                    record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, folder)?;
+                    record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, left())?;
                     gone.push(item);
                 }
-                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, parent)?;
+                record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, left())?;
                 gone.push(row);
             }
         }
@@ -1544,7 +1540,9 @@ pub(super) fn ended_shared_rows_conn(
     Ok(ended)
 }
 
-/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction.
+/// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction. The change log names the
+/// folder "Shared with me" as the one each of them left: Finder has listed it before anything in it, so the line gets
+/// through, and [`StateDb::fp_was_shared`] reads it.
 pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCache]) -> Result<()> {
     for RevokedSharedCache { file_id, .. } in rows {
         // The ops' staged copies are released in this transaction, so the next start's
@@ -1559,8 +1557,13 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
         )?;
         conn.prepare_cached("DELETE FROM operation_queue WHERE file_id = ?1")?
             .execute(params![file_id])?;
-        conn.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
+        let went = conn
+            .prepare_cached("DELETE FROM files WHERE file_id = ?1")?
             .execute(params![file_id])?;
+        if went == 1 {
+            let left = Some(super::fp_shared::FP_SHARED_WITH_ME.to_string());
+            record_file_change_conn(&conn, file_id, FpChangeKind::Deleted, left)?;
+        }
     }
     drop_orphaned_upload_resumes(conn)?;
     Ok(())

@@ -307,18 +307,25 @@ pub(super) fn shared_placeholder_name(item_kind: &ItemKind) -> &'static str {
     }
 }
 
-/// Whether `name` only stands in for one that does not open here: [`shared_placeholder_name`], alone or with the end of
-/// the item's id as [`crate::shared_container::beside`] writes it.
-pub(super) fn is_placeholder_name(name: &str) -> bool {
-    [ItemKind::File, ItemKind::Folder].iter().any(|kind| {
-        name.strip_prefix(shared_placeholder_name(kind)).is_some_and(|rest| {
-            rest.is_empty()
-                || rest
-                    .strip_prefix(" (")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .is_some_and(|end| end.len() == 4 && end.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        })
+/// Whether `name` is `plain`, alone or with the end of an item's id as [`crate::shared_container::beside`] writes it.
+fn is_or_beside(name: &str, plain: &str) -> bool {
+    name.strip_prefix(plain).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix(" (")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|end| end.len() == 4 && end.bytes().all(|byte| byte.is_ascii_alphanumeric()))
     })
+}
+
+/// Whether `name` only stands in for one that does not open here: [`shared_placeholder_name`], also beside another.
+pub(super) fn is_placeholder_name(name: &str) -> bool {
+    [ItemKind::File, ItemKind::Folder].iter().any(|kind| is_or_beside(name, shared_placeholder_name(kind)))
+}
+
+/// Whether `name` only stands in until the share's key comes: [`shared_claimed_name`], also beside another.
+pub(super) fn is_opening_name(name: &str) -> bool {
+    [ItemKind::File, ItemKind::Folder].iter().any(|kind| is_or_beside(name, shared_claimed_name(kind)))
 }
 
 pub(super) fn safe_shared_leaf_name(name: &str) -> Option<String> {
@@ -365,7 +372,7 @@ pub(super) fn shared_name_from_metadata(
 /// or one that only stood in until the share's key came, or that stands in without the end of the item's id.
 pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     let leaf = row.path.trim_matches('/').rsplit('/').next().and_then(safe_shared_leaf_name)?;
-    (leaf != shared_claimed_name(&ItemKind::File) && leaf != shared_placeholder_name(&ItemKind::File)).then_some(leaf)
+    (!is_opening_name(&leaf) && leaf != shared_placeholder_name(&ItemKind::File)).then_some(leaf)
 }
 
 /// The path the row of the folder `folder_id` has now. A refresh wrote the path down before it listed the folder, and the
@@ -414,7 +421,10 @@ pub(super) fn apply_shared_metadata_file_row(
         None => 0,
     };
     let mut size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
-    let mut remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
+    // An item without a date keeps the one its row has: a new one at every refresh is a change every time.
+    let mut remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"])
+        .or_else(|| existing.as_ref().map(|row| row.remote_updated_at))
+        .unwrap_or(now);
     let mut modified_at = remote_updated;
     let item_kind = item_kind_from_metadata(f);
     let unreadable = item_kind == ItemKind::File && file_key.is_none();
@@ -433,6 +443,12 @@ pub(super) fn apply_shared_metadata_file_row(
         leaf
     } else {
         format!("{}/{}", parent_rel_path.trim_end_matches('/'), leaf)
+    };
+    // As for the share itself (`EngineBridge::refresh_shared_roots`).
+    let path = if cfg!(target_os = "macos") {
+        db.free_shared_place(path, file_id, item_kind == ItemKind::Folder)?
+    } else {
+        path
     };
     crate::reject_unsafe_rel_path(&path).map_err(|e| anyhow::anyhow!("unsafe shared item path for {file_id}: {e}"))?;
     let status = existing
