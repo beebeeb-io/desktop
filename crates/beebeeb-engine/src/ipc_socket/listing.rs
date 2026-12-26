@@ -12,60 +12,63 @@ pub fn file_provider_change_payloads(
     db: &crate::state_db::StateDb,
     changes: Vec<crate::state_db::FileChange>,
 ) -> Vec<FileProviderChangePayload> {
+    read_change_payloads(db, changes).unwrap_or_default()
+}
+
+/// [`file_provider_change_payloads`], and whether its reads worked: the system goes on after the changes it is given, so a
+/// change whose item could not be read now would never reach Finder.
+pub(super) fn read_change_payloads(
+    db: &crate::state_db::StateDb,
+    changes: Vec<crate::state_db::FileChange>,
+) -> rusqlite::Result<Vec<FileProviderChangePayload>> {
+    use crate::state_db::{FpChangeKind, Namespace};
     let backups = crate::backup_protect::BackupsTree::read(db);
     changes
         .into_iter()
         .map(|change| {
+            let entry = match change.kind {
+                FpChangeKind::Deleted => None,
+                _ => read_now(db.get_file(&change.file_id))?,
+            };
             // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never listed. Its
             // change goes out as a delete, so a Finder that listed one before this build drops it.
             // A row with no file name is left out the same way (`payloads::has_file_name`).
-            let hidden = !matches!(change.kind, crate::state_db::FpChangeKind::Deleted)
-                && db
-                    .get_file(&change.file_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|entry| backups.is_hidden(&entry.path) || !super::payloads::has_file_name(&entry.path));
-            (change, hidden)
-        })
-        .map(|(change, hidden)| FileProviderChangePayload {
-            item: match change.kind {
-                _ if hidden => None,
-                crate::state_db::FpChangeKind::Deleted => None,
-                _ => db
-                    .get_file(&change.file_id)
-                    .ok()
-                    .flatten()
-                    .filter(|entry| {
-                        // Task 1701 + Codex P1 (PR #99 review): shared content
-                        // is webapp-only by ruling
-                        // (.claude/tasks/decisions/finder-sidebar-single-root.md).
-                        // A live `SharedWithMe` row has a nil contract parent,
-                        // so its ride-along payload would fall back to
-                        // FP_ROOT_APPLE; the Swift materialized filter treats a
-                        // root parent as always materialized (and fails open
-                        // while the set is unknown), which would surface shared
-                        // files directly beneath "Beebeeb". Report the change
-                        // row with NO item — the Swift enumerator skips
-                        // payload-less rows, identical to a row that vanished.
-                        db.get_file_contract_state(&entry.file_id)
-                            .ok()
-                            .flatten()
-                            .map(|contract| contract.namespace != crate::state_db::Namespace::SharedWithMe)
-                            .unwrap_or(true)
-                    })
-                    .map(|entry| file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE)),
-            },
-            file_id: change.file_id,
-            kind: if hidden {
-                crate::state_db::FpChangeKind::Deleted.as_str()
-            } else {
-                change.kind.as_str()
-            }
-            .to_string(),
-            old_parent_id: change.old_parent_id,
-            new_parent_id: change.new_parent_id,
+            let hidden = entry
+                .as_ref()
+                .is_some_and(|entry| backups.is_hidden(&entry.path) || !super::payloads::has_file_name(&entry.path));
+            let item = match entry.filter(|_| !hidden) {
+                // Task 1701 + Codex P1 (PR #99 review): shared content is webapp-only by ruling
+                // (.claude/tasks/decisions/finder-sidebar-single-root.md). A live `SharedWithMe` row has a nil
+                // contract parent, so its ride-along payload would fall back to FP_ROOT_APPLE; the Swift
+                // materialized filter treats a root parent as always materialized (and fails open while the set
+                // is unknown), which would surface shared files directly beneath "Beebeeb". Report the change
+                // row with NO item: the Swift enumerator skips payload-less rows, identical to a row that vanished.
+                Some(entry)
+                    if read_now(db.get_file_contract_state(&entry.file_id))?
+                        .is_none_or(|contract| contract.namespace != Namespace::SharedWithMe) =>
+                {
+                    Some(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE))
+                }
+                _ => None,
+            };
+            Ok(FileProviderChangePayload {
+                item,
+                file_id: change.file_id,
+                kind: if hidden { FpChangeKind::Deleted } else { change.kind }.as_str().to_string(),
+                old_parent_id: change.old_parent_id,
+                new_parent_id: change.new_parent_id,
+            })
         })
         .collect()
+}
+
+/// A read the database could not do now fails. A row that cannot be made sense of is passed over: it would hold back every
+/// change after it for good.
+fn read_now<T>(read: rusqlite::Result<Option<T>>) -> rusqlite::Result<Option<T>> {
+    match read {
+        Err(error @ rusqlite::Error::SqliteFailure(..)) => Err(error),
+        read => Ok(read.ok().flatten()),
+    }
 }
 
 pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &str) -> Vec<FileProviderItemPayload> {

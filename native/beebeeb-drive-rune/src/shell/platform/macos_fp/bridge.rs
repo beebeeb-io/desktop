@@ -390,10 +390,14 @@ pub(crate) fn extension_connected() -> bool {
     beebeeb_engine::ipc_socket::peer_connected()
 }
 
+/// How long the working set's signal waits for the gate. The marks of a list's rows take it one after another, for a
+/// moment each: the signal goes in between two of them. Told off instead, Finder would hear of a change a tick later.
+const SIGNAL_GATE_WAIT: Duration = Duration::from_millis(100);
+
 /// One best-effort working-set signal, through the gate. `0` is signaled, or the domain is not registered (nothing to
 /// signal is not a failure). A failure is returned for the caller to count; it never fails the sync tick.
 pub(crate) fn signal_working_set() -> Result<WorkingSetSignalOutcome, FpError> {
-    let _gate = Gate::try_enter()?;
+    let _gate = Gate::enter_waiting(SIGNAL_GATE_WAIT)?;
     match call(beebeeb_fp_signal_working_set)? {
         0 => Ok(WorkingSetSignalOutcome::Delivered),
         other => Err(FpError::app(

@@ -778,9 +778,12 @@ impl Connection {
         let db = self.db.clone();
         on_blocking_response(move || {
             match db.list_file_changes_paged(since_anchor.as_deref().map(str::as_bytes), page) {
-                Ok(Some((changes, anchor))) => IpcResponse::FileProviderChanges {
-                    changes: file_provider_change_payloads(&db, changes),
-                    next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Some((changes, anchor))) => match super::listing::read_change_payloads(&db, changes) {
+                    Ok(changes) => IpcResponse::FileProviderChanges {
+                        changes,
+                        next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    },
+                    Err(_) => engine_busy(),
                 },
                 Ok(None) => IpcResponse::FileProviderChanges {
                     changes: Vec::new(),
