@@ -257,10 +257,13 @@ impl<C: CredentialStores> Engine<C> {
 
     fn put_back(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotPutBack> {
         let mut restored = false;
+        // Whether the account's list has to say what came back.
+        let mut asks_the_list = false;
         let mut outcome = Ok(());
         #[cfg(target_os = "macos")]
         let mut put_back: Vec<String> = Vec::new();
         for id in file_ids {
+            let id_str = *id;
             let id = id.to_string();
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             let kept_id = id.clone();
@@ -280,6 +283,7 @@ impl<C: CredentialStores> Engine<C> {
                 break;
             }
             restored = true;
+            asks_the_list |= !self.holds_file(id_str);
             // Fix-all 2, item 12 (a Mac): the row is out of the trash view now, as the server's restore op does it
             // (`apply_sync_op`: `file_restore`), so the list and Finder show the item back at once, not at the
             // re-snapshot below.
@@ -294,8 +298,11 @@ impl<C: CredentialStores> Engine<C> {
         }
         if restored {
             self.trash_moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // Ask the sync engine to take the server's list again (the signed-in account's local state only; asks
-            // nothing of a state that is not the session's), also when a later item failed.
+        }
+        // Ask the sync engine to take the server's list again (the signed-in account's local state only; asks nothing of
+        // a state that is not the session's), also when a later item failed. Not for a file whose row is here: it is live
+        // again as it was.
+        if asks_the_list {
             self.request_resnapshot();
         }
         #[cfg(target_os = "macos")]
@@ -317,6 +324,8 @@ impl<C: CredentialStores> Engine<C> {
     /// BLOCKS on the handle's runtime: call it from a worker thread.
     pub fn trash_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotTrashed> {
         let mut trashed = false;
+        // Whether the account's list has to say what went.
+        let mut asks_the_list = false;
         let mut outcome = Ok(());
         #[cfg(target_os = "macos")]
         let mut moved: Vec<String> = Vec::new();
@@ -362,6 +371,7 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(None) => {
                     if matches!(whose, SealedFor::ItsOwner) {
                         self.shared_trashes.note(session, id_str, SharedTrash::Sent);
+                        asks_the_list = true;
                     }
                     self.mark_trashed_locally(id_str);
                     #[cfg(target_os = "macos")]
@@ -378,7 +388,10 @@ impl<C: CredentialStores> Engine<C> {
         }
         if trashed {
             self.trash_moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // As after a restore: the signed-in account's local state only, also when a later item failed.
+        }
+        // An own item is marked here, and the account's changes name each item that went, as for a trash made elsewhere: the
+        // whole list, which leaves trashed rows alone, adds nothing. They do not name one that somebody else shared.
+        if asks_the_list {
             self.request_resnapshot();
         }
         #[cfg(target_os = "macos")]
@@ -540,6 +553,14 @@ impl<C: CredentialStores> Engine<C> {
                 }
             });
         }
+    }
+
+    /// Whether this account's local state has a row of the file `id`. Not of a folder: something in it may have been
+    /// deleted on its own.
+    fn holds_file(&self, id: &str) -> bool {
+        self.local_state()
+            .and_then(|state| state.with(|db| matches!(db.get_file(id), Ok(Some(row)) if !row.is_dir())))
+            .unwrap_or(false)
     }
 
     /// Whether this account's local state has `id` as what somebody shared itself: a folder, or a single file.
