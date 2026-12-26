@@ -1985,6 +1985,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         }
         let (path, openable) = self.local(|db, sync_root| {
             let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
+            // A Mac opens and shows Finder's copy, so what is not in Finder is refused at the press.
+            #[cfg(target_os = "macos")]
+            crate::shell::platform::macos::macos_fp::open::refuse_shared(db, &entry.file_id)
+                .map_err(|_| ActionError::NotOnThisSystem)?;
             let path = file_ops::item_path_for(db, sync_root, &entry).map_err(map_drive_err)?;
             Ok((path, path_the_system_opens(db, sync_root, &item.id).is_ok()))
         })?;
@@ -2415,6 +2419,9 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         let path = self.local(|db, sync_root| match folder {
             Some(id) => {
                 let entry = file_ops::resolve(db, id).map_err(map_drive_err)?;
+                #[cfg(target_os = "macos")]
+                crate::shell::platform::macos::macos_fp::open::refuse_shared(db, &entry.file_id)
+                    .map_err(|_| ActionError::NotOnThisSystem)?;
                 let path = file_ops::item_path_for(db, sync_root, &entry).map_err(map_drive_err)?;
                 #[cfg(target_os = "macos")]
                 crate::shell::platform::macos::macos_fp::open::register_item(&path, id);
