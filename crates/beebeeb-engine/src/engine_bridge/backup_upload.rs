@@ -433,13 +433,7 @@ impl EngineBridge {
     async fn upload_backup_thumbnails(&self, server_file_id: &str, op: &BackupUploadOp) -> Result<(), EngineError> {
         let (file_key, pin) = owned_key_and_pin(&self.db, self.api.master_key(), server_file_id)?;
         let uploads = prepare_thumbnail_uploads_with_pin(&op.source_path, op.content_type.as_deref(), &file_key, pin)?;
-        for upload in uploads {
-            self.backup_api()
-                .upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
-                .await
-                .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
-        }
-        Ok(())
+        super::upload::send_thumbnails(self.backup_api(), server_file_id, &uploads).await
     }
 
     /// The chunk PUTs of a fresh session, read from the source in place, and the sealed name `complete` publishes
