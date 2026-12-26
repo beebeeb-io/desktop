@@ -871,10 +871,15 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The app is quitting (`shell::host::on_quit`): a Windows Hello prompt the lock screen waits for is taken away.
+/// The app is quitting (`shell::host::on_quit`): a Windows Hello prompt the lock screen waits for is taken away, and a
+/// sign-in of the Continue as page is stopped (a Mac's process ends without dropping the source).
 pub fn on_quit(s: &mut State) {
     if let Some(ui) = ui(s) {
         ui.lock_end_hello();
+        if std::mem::take(&mut ui.hello_waiting) {
+            ui.source.cancel_hello();
+            ui.screen = Screen::ContinueAs(Some(HelloFailure::Cancelled));
+        }
     }
 }
 

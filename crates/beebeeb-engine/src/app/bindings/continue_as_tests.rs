@@ -260,6 +260,12 @@ impl Rig {
             .map(|token| token.expose_for_request().to_string())
     }
 
+    /// The card stays as it is.
+    fn nothing_wanted(&self) -> bool {
+        let mut desk = locked(&self.engine.shared_card.desk);
+        self.engine.wanted_card(&mut desk).is_none()
+    }
+
     fn nothing_stored(&self) {
         assert_eq!(self.stored_token(), None, "no session token was stored");
         assert!(locked(&self.engine.acct.session).is_none(), "no key is in memory");
@@ -456,7 +462,7 @@ fn own_card_follows_the_session() {
     }
     let taken_away = rig.shelf.withdrawals.load(Ordering::SeqCst);
     rig.engine.lock();
-    assert!(rig.engine.wanted_card().is_none(), "a lock says nothing about the card");
+    assert!(rig.nothing_wanted(), "a lock says nothing about the card");
     assert_eq!(rig.shelf.withdrawals.load(Ordering::SeqCst), taken_away);
     rig.engine.sign_out_keeping_local_data().expect("signed out");
     rig.wait_for("the card to go", |shelf| locked(&shelf.own).is_none());
@@ -472,11 +478,11 @@ fn own_card_goes_when_another_account_is_behind_the_lock() {
     rig.continue_as(&ContinueStop::default()).expect("signed in");
     rig.wait_for("the card", |shelf| locked(&shelf.own).is_some());
     rig.engine.lock_screen().expect("locked");
-    assert!(rig.engine.wanted_card().is_none(), "the card of this account stays");
+    assert!(rig.nothing_wanted(), "the card of this account stays");
     rig.engine.remember_session_user_id(Some(Uuid::new_v4().to_string()));
     rig.engine.publish();
     rig.wait_for("the card to go", |shelf| locked(&shelf.own).is_none());
-    assert!(rig.engine.wanted_card().is_none(), "asked for once");
+    assert!(rig.nothing_wanted(), "asked for once");
 }
 
 /// A session the server ended takes the card away, also when the stored token still stands.

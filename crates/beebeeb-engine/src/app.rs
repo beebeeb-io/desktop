@@ -778,6 +778,9 @@ impl<C: CredentialStores> Engine<C> {
         self.failures.store(0, Ordering::SeqCst);
         let next = self.install_kept_key(&kept, email);
         if let Some(replaced) = replaced.filter(|old| old.as_str() != token.as_str()) {
+            if !self.unlocked() {
+                self.withdraw_shared_card(); // It holds the replaced session, and without a key no new one comes yet.
+            }
             // The session the strong unlock replaced: recorded as owed before this returns, and ended at the server by
             // a task of its own, so the vault that is open is not waited for.
             session_revoke::revoke_detached(

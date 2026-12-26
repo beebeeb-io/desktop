@@ -8,9 +8,11 @@
 //! - locked: what stands there stays, behind its own question of macOS. Only the card of another account goes: a switch
 //!   of account can end behind the lock of the one it came to, whose own card comes with the unlock.
 //!
-//! The Keychain is only touched by one thread of its own, which does the newest task and drops the ones it overtook. A
-//! task holds no token and no key: both are read from the session in memory right before the write, and only while that
-//! is still the session the task is about. So a sign-out that comes in between is always the last word.
+//! The Keychain is only touched by one thread of its own, which does the newest task and drops the ones it overtook, but
+//! never a withdrawal. A task holds no token and no key: both are read from the session in memory right before the write,
+//! and only while that is still the session the task is about. What is wanted is read and handed in in one hold of the
+//! desk, so of two threads the later one saw the later session. So a sign-out that comes in between is always the last
+//! word.
 //!
 //! **Taking** ([`Engine::shared_account`], [`Engine::continue_as`]):
 //! 1. the newest card of another app, for the accounts Beebeeb lets this app continue with (asked once per account in a
@@ -392,7 +394,6 @@ enum Task {
     Leave(Whose),
     /// The card once more, with what only the server knows of the session.
     Complete(Whose, LookedUp),
-    Withdraw,
 }
 
 struct LookedUp {
@@ -404,8 +405,10 @@ struct LookedUp {
 struct Desk {
     /// What was asked for last. `None`: nothing in this run of the app yet, or it did not come about.
     wanted: Option<Wanted>,
-    /// The account of the last card that was asked for, until it is to go.
+    /// The account of the card that stands or was asked for last, until it is to go.
     card_of: Option<String>,
+    /// The card is to go, before anything else is done. A newer task does not take this back: it may leave nothing.
+    withdraw: bool,
     /// The newest task that has not begun.
     next: Option<Task>,
     /// The thread runs.
@@ -441,29 +444,31 @@ impl Clerk {
 
     fn work(self) {
         loop {
-            let task = {
+            let (withdraw, task) = {
                 let mut desk = locked(&self.desk);
-                let Some(task) = desk.next.take() else {
+                let work = (std::mem::take(&mut desk.withdraw), desk.next.take());
+                if let (false, None) = work {
                     desk.at_work = false;
                     return;
-                };
-                task
+                }
+                work
             };
             // A panic must not leave the desk "at work" for good: no card would ever go away again.
-            if catch_unwind(AssertUnwindSafe(|| self.carry_out(task))).is_err() {
+            if catch_unwind(AssertUnwindSafe(|| self.carry_out(withdraw, task))).is_err() {
                 self.not_left(None);
             }
         }
     }
 
-    fn carry_out(&self, task: Task) {
+    fn carry_out(&self, withdraw: bool, task: Option<Task>) {
+        if withdraw {
+            self.shelf.withdraw(self.app);
+            tracing::info!("shared card withdrawn");
+        }
         match task {
-            Task::Withdraw => {
-                self.shelf.withdraw(self.app);
-                tracing::info!("shared card withdrawn");
-            }
-            Task::Leave(whose) => self.leave(whose),
-            Task::Complete(whose, looked_up) => self.complete(&whose, &looked_up),
+            Some(Task::Leave(whose)) => self.leave(whose),
+            Some(Task::Complete(whose, looked_up)) => self.complete(&whose, &looked_up),
+            None => {}
         }
     }
 
@@ -606,28 +611,30 @@ impl<C: CredentialStores> Engine<C> {
     /// the window may act on that at once.
     pub(in crate::app) fn settle_shared_card(&self) {
         let Some(shelf) = self.shared_card.shelf() else { return };
-        if let Some(wanted) = self.wanted_card() {
-            self.want_card(shelf, wanted);
+        // Read and handed in in one hold: a thread that read the session before a sign-out never speaks after it.
+        let mut desk = locked(&self.shared_card.desk);
+        if let Some(wanted) = self.wanted_card(&mut desk) {
+            self.want_card(shelf, desk, wanted);
         }
     }
 
-    /// Beebeeb ended this session while its token still stands in the credential store: the card goes, whatever the
-    /// lock says.
+    /// The session the card was made of is over (Beebeeb ended it while its token still stands in the credential store,
+    /// or a new sign-in took its place without a key): the card goes, whatever the lock says.
     pub(in crate::app) fn withdraw_shared_card(&self) {
         if let Some(shelf) = self.shared_card.shelf() {
-            self.want_card(shelf, Wanted::NoCard);
+            self.want_card(shelf, locked(&self.shared_card.desk), Wanted::NoCard);
         }
     }
 
     /// `None`: nothing to say now, so what stands there stays (locked, or the account is not named yet).
-    fn wanted_card(&self) -> Option<Wanted> {
+    fn wanted_card(&self, desk: &mut Desk) -> Option<Wanted> {
         if self.acct.auth_health.is_expired() {
             return Some(Wanted::NoCard);
         }
         match self.lock_state() {
             LockState::SignedOut => return Some(Wanted::NoCard),
             LockState::ScreenLocked | LockState::VaultClosed => {
-                return self.card_is_of_another_account().then_some(Wanted::NoCard);
+                return self.card_is_of_another_account(desk).then_some(Wanted::NoCard);
             }
             LockState::Open => {}
         }
@@ -642,25 +649,34 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// From memory, not from the Keychain: a read that fails while the Mac is locked says nothing about the card.
-    fn card_is_of_another_account(&self) -> bool {
-        let now = locked(&self.session_user_id).clone();
-        let card_of = locked(&self.shared_card.desk).card_of.clone();
-        now.is_some() && card_of.is_some() && now != card_of
+    fn card_is_of_another_account(&self, desk: &mut Desk) -> bool {
+        let Some(now) = locked(&self.session_user_id).clone() else { return false };
+        if desk.wanted.is_none() && desk.card_of.is_none() {
+            // The app came back behind its lock: what stands there is of the account it came back with.
+            desk.card_of = Some(now);
+            return false;
+        }
+        desk.card_of.as_ref().is_some_and(|card_of| *card_of != now)
     }
 
-    fn want_card(&self, shelf: Arc<dyn Shelf>, wanted: Wanted) {
-        let start = {
-            let mut desk = locked(&self.shared_card.desk);
-            if desk.wanted.as_ref() == Some(&wanted) {
-                return;
+    fn want_card(&self, shelf: Arc<dyn Shelf>, mut desk: MutexGuard<'_, Desk>, wanted: Wanted) {
+        if desk.wanted.as_ref() == Some(&wanted) {
+            return;
+        }
+        match &wanted {
+            Wanted::CardOf(whose) => {
+                desk.next = Some(Task::Leave(whose.clone()));
+                desk.card_of = Some(whose.user_id.clone());
             }
-            (desk.next, desk.card_of) = match &wanted {
-                Wanted::CardOf(whose) => (Some(Task::Leave(whose.clone())), Some(whose.user_id.clone())),
-                Wanted::NoCard => (Some(Task::Withdraw), None),
-            };
-            desk.wanted = Some(wanted);
-            !std::mem::replace(&mut desk.at_work, true)
-        };
+            Wanted::NoCard => {
+                desk.withdraw = true;
+                desk.next = None;
+                desk.card_of = None;
+            }
+        }
+        desk.wanted = Some(wanted);
+        let start = !std::mem::replace(&mut desk.at_work, true);
+        drop(desk);
         if start {
             Clerk {
                 shelf,
