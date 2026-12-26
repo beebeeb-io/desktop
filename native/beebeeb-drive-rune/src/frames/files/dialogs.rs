@@ -508,9 +508,12 @@ impl State {
             (Some(mut back), made) => {
                 let read = self.move_choices(back.here().id.as_deref(), &back.items);
                 back.set_choices(read, None);
-                if let Some(made) = made {
-                    back.picked = back.choices.iter().position(|c| c.id == made.id);
-                }
+                // The folder just made is chosen, by its name where the source does not hand it over; no other folder
+                // is chosen in its place.
+                back.picked = back
+                    .choices
+                    .iter()
+                    .position(|c| made.as_ref().map_or(c.name == name, |made| c.id == made.id));
                 back.error = None;
                 self.actions.dialog = Some(Dialog::Move(*back));
             }
@@ -518,7 +521,11 @@ impl State {
                 self.open_folder(Some(made.id));
                 self.focus_list(tx);
             }
-            (None, None) => self.focus_list(tx),
+            (None, None) => {
+                // Its row shows now, not at the engine's next word (as for a new file, `create_file.rs`).
+                self.shell.reread_files();
+                self.focus_list(tx);
+            }
         }
     }
 
