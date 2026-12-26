@@ -49,9 +49,16 @@ fn decoders() -> &'static ImageCache {
     CACHE.get_or_init(|| ImageCache::new(Arc::new(|| {})))
 }
 
+/// The last drawing and the hash of its source.
+static LAST: Mutex<Option<(u64, Outcome)>> = Mutex::new(None);
+
+/// The file is left: its drawing is let go.
+pub(super) fn forget() {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// What `source` draws as. The last result is kept by a hash of the source.
 pub(super) fn outcome(source: &str) -> Outcome {
-    static LAST: Mutex<Option<(u64, Outcome)>> = Mutex::new(None);
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     let key = h.finish();

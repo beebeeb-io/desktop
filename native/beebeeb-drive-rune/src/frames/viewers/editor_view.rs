@@ -3,6 +3,11 @@
 //! and the layout of the editor with its find bar and live preview ([`parts`]). Every later editor feature fills
 //! its own stub file (`editor_find_bar.rs`, `live_*.rs`).
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use rune::{Align, Color, El, Span, col, el, row};
 
 use super::source::{Ink, Run};
@@ -19,7 +24,7 @@ mod live_html;
 #[path = "live_json.rs"]
 mod live_json;
 #[path = "live_md.rs"]
-mod live_md;
+pub(super) mod live_md;
 #[path = "live_preview.rs"]
 pub mod live_preview;
 #[path = "live_svg.rs"]
@@ -33,6 +38,42 @@ mod tests;
 
 /// The gutter: the line number's box, 16 pt of padding on both sides.
 pub const GUTTER_W: f32 = 56.0;
+
+thread_local! {
+    /// The highlighter's spans of the last text it was asked for, by a hash of that text, its name and the theme's
+    /// darkness: the field and the minimap colour the same text, and a redraw without an edit highlights nothing.
+    static COLOURS: RefCell<Option<(u64, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
+}
+
+/// The highlighter's spans over `text` ([`crate::text_kit::highlight::spans`]).
+pub(super) fn colours(file_name: &str, text: &str, dark: bool) -> Rc<Vec<Span>> {
+    let mut h = DefaultHasher::new();
+    (text, file_name, dark).hash(&mut h);
+    let key = h.finish();
+    COLOURS.with(|c| {
+        if let Some((k, spans)) = &*c.borrow()
+            && *k == key
+        {
+            return spans.clone();
+        }
+        let spans = Rc::new(crate::text_kit::highlight::spans(file_name, text, dark));
+        *c.borrow_mut() = Some((key, spans.clone()));
+        spans
+    })
+}
+
+/// The open file is left: what the reader, the editor's colours, the minimap and the live previews keep of the last
+/// text they drew is let go.
+pub(super) fn forget() {
+    // `try_with`: also while the thread itself ends.
+    let _ = COLOURS.try_with(|c| c.take());
+    live_md::forget();
+    live_html::forget();
+    live_json::forget();
+    live_table::forget();
+    live_svg::forget();
+    super::editor_minimap::forget();
+}
 
 /// The editor's F6 stops (`ui::focus::pane`), in the order F6 visits them: the field, the find bar while it is
 /// open, the live preview while it shows.
@@ -199,7 +240,7 @@ pub fn field_spans(ui: &Ui, editor: &Editor, t: &Theme) -> Vec<Span> {
         let caret = editor.edit.focused.then(|| editor.caret_line());
         markdown_spans(&lines, caret, text.len(), t)
     } else {
-        crate::text_kit::highlight::spans(&ui.file.name, text, t.dark)
+        colours(&ui.file.name, text, t.dark).to_vec()
     };
     spans.extend(editor_find_bar::match_spans(&ui.editor_view, text, t));
     spans

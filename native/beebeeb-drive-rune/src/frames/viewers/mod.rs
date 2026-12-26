@@ -754,10 +754,12 @@ impl Ui {
 }
 
 /// The open file is left (closed, the route moved on, the account left): the decrypted text it holds is
-/// overwritten, not only freed, and so is an edit of it. The source drops what it holds itself.
+/// overwritten, not only freed, and so is an edit of it. What was drawn from it and kept for the next redraw goes
+/// too. The source drops what it holds itself.
 impl Drop for Ui {
     fn drop(&mut self) {
         use zeroize::Zeroize;
+        editor_view::forget();
         self.file.wipe();
         if let Some(editor) = self.editor.as_mut() {
             editor.base.zeroize();
@@ -1355,16 +1357,9 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
     }
     if let Body::Markdown(doc) = &ui.file.body {
         let body = if ui.md_source {
-            text::body(
-                &TextDoc {
-                    lines: md_source::lines(&doc.source),
-                    truncated: None,
-                },
-                true,
-                &t,
-            )
+            text::source_body(&doc.source, &t)
         } else {
-            markdown::body(&markdown::parse(&doc.source), &t)
+            markdown::body(&editor_view::live_md::blocks_of(&doc.source), &t)
         };
         return chrome::window(
             s,
