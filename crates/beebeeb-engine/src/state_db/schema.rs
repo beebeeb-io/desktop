@@ -601,6 +601,12 @@ impl StateDb {
             "CREATE INDEX IF NOT EXISTS idx_owned_keys_pending_wrap ON owned_key_records(file_id) WHERE {};",
             super::custody::PENDING_WRAP_SQL
         ))?;
+        // On every system: after each change in a shared folder its index is made again, and that read and parsed a record
+        // per item of the account too (`owned_key_records_of_root`). It holds only what is in a shared folder.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_owned_keys_root ON owned_key_records({0}) WHERE {0} IS NOT NULL;",
+            super::custody::RECORD_ROOT_SQL
+        ))?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the
         // changes in a folder, and with `idx_files_parent_id` serves the reconcile pass's remaps (`REMAP_FILES_SQL`,
