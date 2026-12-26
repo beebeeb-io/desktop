@@ -1,5 +1,5 @@
 //! Task 2272: an op that fails to apply holds the cursor before it, is tried again after a back-off,
-//! and one that keeps failing is parked with words — never stepped over silently.
+//! and one that keeps failing is parked with words — never stepped over silently. The ops of other items go on.
 
 use super::*;
 use crate::engine_bridge::syncflow::{
@@ -57,20 +57,20 @@ async fn cursor_2272_failed_op_mid_page_holds_cursor_and_retries() {
         seed(&bridge, id, name);
     }
 
-    // Tick 1: op 7, in the middle of the page, fails. Op 6 landed; the cursor stops at 6 and
-    // op 8 waits behind op 7 so the order holds.
+    // Tick 1: op 7, in the middle of the page, fails. Op 6 landed and the cursor stops at 6; op 8 is of another
+    // item and goes on.
     fail_sync_op_apply_for_test(&[7]);
     sync_tick(&bridge, root).await.unwrap();
     assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(6), "cursor stays before the failed op");
     assert!(!present(&bridge, ID6), "op 6 before it applied");
-    assert!(present(&bridge, ID7) && present(&bridge, ID8), "op 7 failed, op 8 waits");
+    assert!(present(&bridge, ID7) && !present(&bridge, ID8), "op 7 failed, op 8 does not wait for it");
     assert_eq!(sync_op_failed_attempts(root, 7), 1);
 
     // Tick 2: inside the back-off op 7 is not tried again, and nothing moves.
     fail_sync_op_apply_for_test(&[]);
     sync_tick(&bridge, root).await.unwrap();
     assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(6));
-    assert!(present(&bridge, ID7) && present(&bridge, ID8));
+    assert!(present(&bridge, ID7));
     assert_eq!(sync_op_failed_attempts(root, 7), 1, "a waiting op costs no attempt");
 
     // Tick 3: the back-off passed and the op applies now: the change was not lost.
