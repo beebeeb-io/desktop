@@ -74,8 +74,11 @@
 
 ### Verification
 
-- Tests: <!-- lead: counts of the one test -->
-- Still not right, and no file is lost: a file you received through a file request cannot be edited in the app or in Finder yet. A large upload starts over when you quit Beebeeb or the computer sleeps for more than an hour. On a Mac, video and sound start only when the whole file is there.
+- Tests: all existing tests of the engine, the app and the updater ran on Linux, on a Mac and, for the engine and the updater, on Windows. What was red asked for something that 0.9.6 does differently on purpose; those tests were adapted.
+- Tests on macOS, on the final code: sync engine 4264 pass / 0 fail (its library alone: `test result: ok. 4130 passed`), app 4484 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4309 pass / 0 fail, app 4252 pass / 0 fail. On Windows: sync engine 4186 pass / 0 fail.
+- By hand on Windows 11, with a second device on the same account and a second person: the update from 0.9.5 with 4,828 files (still signed in, the same files, Photos in the same order, a change sent), moves and renames on two devices, a folder of 40 files deleted and undone, deletes and files out of the Recycle Bin, small files beside a large one with an upload limit, a photo of last year, and folders shared from both sides. One fault was found and repaired: two folders shared under the same name showed as one folder.
+- By hand on a Mac: the update from 0.9.5 (still signed in, all items in Finder, Photos in the same order), signing out and in, Move to Trash for files and folders and dragging them back out, a full account, and a photo of last year. One fault was found and repaired: the folder in Finder stayed empty after signing in.
+- Still not right, and no file is lost: a folder you put back from the Recycle Bin after its delete was sent is complete, but the files in it that were on your PC can stay without their green mark. A file you received through a file request cannot be edited in the app or in Finder yet. A large upload starts over when you quit Beebeeb or the computer sleeps for more than an hour. On a Mac, video and sound start only when the whole file is there.
 - Not verified: Linux on real hardware.
 
 ### Install / Update
