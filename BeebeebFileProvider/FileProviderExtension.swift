@@ -650,6 +650,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         contents newContents: URL?,
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) {
+        if let same = Self.unchangedShared(changedFields, contents: newContents, item: { try? ipc.item(identifier: item.itemIdentifier) }) {
+            completionHandler(FileProviderItem(model: same), [], false, nil)
+            return
+        }
         // LD-0113 §6.3, Amendment 7: a rename, move, trash or content edit of a protected item is refused here too.
         if let refusal = BeebeebProviderItem.protectedRefusal(
             changedFields: changedFields, newParent: item.parentItemIdentifier, model: { try? ipc.item(identifier: item.itemIdentifier) }

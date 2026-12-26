@@ -71,6 +71,13 @@ func runSharedItemsChecks() {
             FileProviderExtension.mayAlreadyExistAction(existing: fetched, contents: same) == .returnExisting, "the bytes this Mac fetched"
         )
         try expect(FileProviderExtension.mayAlreadyExistAction(existing: fetched, contents: edited) == .refuse, "other than it fetched")
+        // The same for a save.
+        func unchanged(_ fields: NSFileProviderItemFields, _ contents: URL) -> Bool {
+            FileProviderExtension.unchangedShared(fields, contents: contents, item: { fetched }) != nil
+        }
+        try expect(unchanged(.contents, same), "a save of the same bytes changes nothing")
+        try expect(!unchanged(.contents, edited), "a save of other bytes is a change")
+        try expect(!unchanged([.contents, .filename], same), "a rename is a change")
     }
 
     check("shared: a refused replay queues nothing and answers with the daemon's words; an error of the lookup goes through") {
