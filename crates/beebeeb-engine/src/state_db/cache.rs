@@ -82,9 +82,11 @@ impl StateDb {
         // only the root and never reach descendants, so a folder pin would never
         // propagate. Look up the root's path R first; descendants are
         // `path = R` (the root itself) OR rows whose path starts with `R || '/'`.
-        // The prefix test is `substr(path, 1, length(R) + 1) = R || '/'` — a
-        // metacharacter-safe equality (NOT `LIKE`, whose `%`/`_` in R would
-        // misbehave). If the root id is unknown, this is a no-op returning [].
+        // The prefix test is the range from `R || '/'` up to `R || '0'` ('0' is
+        // the character after '/'): metacharacter-safe (NOT `LIKE`, whose `%`/`_`
+        // in R would misbehave), and read through the path index, so a pin reads
+        // its own folder and not every row of the account. If the root id is
+        // unknown, this is a no-op returning [].
         let Some(root_path) = ({
             let mut stmt = tx.prepare("SELECT path FROM files WHERE file_id = ?1")?;
             let mut rows = stmt.query(params![root_file_id])?;
@@ -101,7 +103,7 @@ impl StateDb {
             let mut stmt = tx.prepare(
                 "
                 SELECT file_id FROM files
-                WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'
+                WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')
                 ORDER BY file_id ASC
                 ",
             )?;
@@ -127,7 +129,7 @@ impl StateDb {
         tx.execute(
             "UPDATE files
              SET inherited_pin_state = ?2, last_sync_at = ?3
-             WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'
+             WHERE path >= ?1 || '/' AND path < ?1 || '0'
                AND file_id != ?4",
             params![root_path, state_str, now, root_file_id],
         )?;
@@ -137,7 +139,7 @@ impl StateDb {
                 // Everything in a kept folder is kept, also what was taken out of an earlier keep of it.
                 tx.execute(
                     "UPDATE files SET pin_state = 'inherit'
-                     WHERE substr(path, 1, length(?1) + 1) = ?1 || '/' AND file_id != ?2 AND pin_state = 'unpinned'",
+                     WHERE path >= ?1 || '/' AND path < ?1 || '0' AND file_id != ?2 AND pin_state = 'unpinned'",
                     params![root_path, root_file_id],
                 )?;
             }
@@ -190,9 +192,10 @@ impl StateDb {
     /// and encode the hierarchy only in `path`, so a `parent_id` walk would
     /// match only the root. We look up the root's path R, then take rows where
     /// `path = R` (the root itself, when it is a cloud-only file) OR
-    /// `substr(path, 1, length(R) + 1) = R || '/'` (strict descendants) — a
-    /// metacharacter-safe prefix equality (NOT `LIKE`). An unknown root id
-    /// returns []. The row mapper mirrors [`Self::list_files`].
+    /// the path is in the range from `R || '/'` up to `R || '0'` (strict
+    /// descendants): metacharacter-safe (NOT `LIKE`), and read through the path
+    /// index. An unknown root id returns []. The row mapper mirrors
+    /// [`Self::list_files`].
     #[cfg(windows)]
     pub fn cloud_only_file_descendants(&self, root_file_id: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -211,7 +214,7 @@ impl StateDb {
             SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at,
                    parent_id, item_kind
             FROM files
-            WHERE (path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/')
+            WHERE (path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0'))
               AND status = 'cloud_only'
               AND item_kind != 'folder'
               AND size_bytes > 0
