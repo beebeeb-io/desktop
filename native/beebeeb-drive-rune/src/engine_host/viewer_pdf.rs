@@ -13,12 +13,14 @@
 //!   [`IDLE_WAIT`] later), with the bytes kept for find.
 //! - Find ([`Document::find`], `viewer_pdf_find.rs`) is the one thing a pure-Rust reader (`hayro`) still does in
 //!   this process: the document is opened by it only when the person first searches, on this same worker, asked
-//!   down the same channel ([`Ask::Find`]). Open (named in the report): a file made to break that reader can
+//!   down the same channel ([`Ask::Find`]). The pages the view asks for meanwhile are served between two pages of a
+//!   search, and a newer search takes its place. Open (named in the report): a file made to break that reader can
 //!   still end the app at the first find; a panic is caught, a stack overflow or an abort is not.
 //! - Not done here: a password prompt (a protected PDF says so and stays closed).
 //!
 //! Must not: log a byte, a title or a page's text; write anything.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -94,6 +96,8 @@ impl std::fmt::Debug for Rendered {
 /// An open PDF as find reads it, on the thread that opened it.
 pub struct Document {
     pdf: Pdf,
+    /// The text of each page find has read so far, by the page's index.
+    texts: RefCell<Vec<Option<find::PageText>>>,
 }
 
 /// The scale a page of `width` x `height` points is rendered at: [`PAGE_WIDTH_PX`] wide, less when that would
@@ -164,7 +168,10 @@ impl Document {
         if pages > PAGES_MAX {
             return Err(NotOpened::TooLong { pages });
         }
-        Ok(Document { pdf })
+        Ok(Document {
+            pdf,
+            texts: RefCell::default(),
+        })
     }
 
     #[cfg(test)]
@@ -366,93 +373,153 @@ impl Session {
         self.pages
     }
 
+    /// Every page's width over its height.
+    pub fn shapes(&self) -> Vec<f32> {
+        self.sizes.iter().map(|size| size.w_pt / size.h_pt).collect()
+    }
+
     /// Serve the pages and finds asked down `asks`, until the asker is gone, `cancel` is set or the helper stops.
     /// A page's answer goes to `deliver` (its pixels, or `None` when it cannot be asked for), a find's matches to
     /// `found` with the serial it was asked under; neither once `cancel` is set. A helper that stopped is said
     /// once, to `stopped`, and nothing comes after it. Returning drops the session: the helper is ended, and the
     /// bytes kept for find are overwritten.
     pub(crate) fn serve(
-        mut self,
+        self,
         asks: &mpsc::Receiver<Ask>,
         cancel: &AtomicBool,
         deliver: &dyn Fn(u32, Option<Rendered>),
         found: &dyn Fn(u64, Vec<Match>),
         stopped: &dyn Fn(),
     ) {
-        // The pages asked of the helper and not answered.
-        let mut out: Vec<u32> = Vec::new();
+        let Session {
+            renderer,
+            sizes,
+            pages,
+            mut text,
+        } = self;
+        let mut desk = Desk {
+            renderer,
+            sizes,
+            pages,
+            asks,
+            cancel,
+            deliver,
+            stopped,
+            out: Vec::new(),
+            find: None,
+        };
         loop {
-            let (mut page, mut find) = (None, None);
-            let mut take = |ask: Ask| match ask {
-                Ask::Page(asked) => page = Some(asked),
-                Ask::Find { serial, words } => find = Some((serial, words)),
-            };
-            match asks.recv_timeout(if out.is_empty() { IDLE_WAIT } else { BUSY_WAIT }) {
-                Ok(first) => {
-                    take(first);
-                    // Only the newest page and the newest find waiting are served.
-                    while let Ok(newer) = asks.try_recv() {
-                        take(newer);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-            if cancel.load(Ordering::SeqCst) {
+            if !desk.round(if desk.out.is_empty() { IDLE_WAIT } else { BUSY_WAIT }) {
                 return;
             }
-            if let Some(page) = page.filter(|page| !out.contains(page)) {
-                let scale = page
-                    .checked_sub(1)
-                    .and_then(|index| self.sizes.get(index as usize))
-                    .and_then(|size| scale_for(size.w_pt, size.h_pt));
-                match scale {
-                    Some(scale) if page <= self.pages && self.renderer.ask(page, scale) => out.push(page),
-                    _ => deliver(page, None),
-                }
-            }
-            for came in self.renderer.poll() {
-                match came {
-                    Came::Page { page, rendered } => {
-                        out.retain(|asked| *asked != page);
-                        if cancel.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        deliver(page, Some(rendered));
-                    }
-                    Came::State => {}
-                }
-            }
-            if !matches!(self.renderer.state(), OfficeState::Pages { .. }) {
-                if !cancel.load(Ordering::SeqCst) {
-                    stopped();
-                }
+            let Some((serial, words)) = desk.find.take() else { continue };
+            let mut open = true;
+            let matches = text.find(&words, &mut || {
+                open = desk.round(Duration::ZERO);
+                // A newer find takes the place of this one: what this one found is dropped.
+                open && desk.find.is_none()
+            });
+            if !open || cancel.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some((serial, words)) = find {
-                let matches = self.find(&words, cancel);
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
+            if let Some(matches) = matches {
                 found(serial, matches);
             }
         }
     }
+}
 
-    /// Where `words` are: the reader opens the document at the first find (a panic in it finds nothing).
-    fn find(&mut self, words: &str, cancel: &AtomicBool) -> Vec<Match> {
-        if let Text::Bytes(_) = &self.text {
-            let Text::Bytes(bytes) = std::mem::replace(&mut self.text, Text::Closed) else {
-                return Vec::new();
-            };
-            if let Ok(document) = Document::open(bytes) {
-                self.text = Text::Open(document);
+/// The worker's side of an open PDF's pages: what is asked of it, and the helper that draws them.
+struct Desk<'a> {
+    renderer: Box<dyn Renderer>,
+    sizes: Vec<PageSize>,
+    pages: u32,
+    asks: &'a mpsc::Receiver<Ask>,
+    cancel: &'a AtomicBool,
+    deliver: &'a dyn Fn(u32, Option<Rendered>),
+    stopped: &'a dyn Fn(),
+    /// The pages asked of the helper and not answered.
+    out: Vec<u32>,
+    /// The newest find asked for and not begun.
+    find: Option<(u64, String)>,
+}
+
+impl Desk<'_> {
+    /// One look at what is asked (waited for at most `wait`) and at what the helper answered. `false`: it is over (the
+    /// asker is gone, `cancel` is set, the helper stopped).
+    fn round(&mut self, wait: Duration) -> bool {
+        let mut page = None;
+        let mut find = None;
+        let mut take = |ask: Ask| match ask {
+            Ask::Page(asked) => page = Some(asked),
+            Ask::Find { serial, words } => find = Some((serial, words)),
+        };
+        match self.asks.recv_timeout(wait) {
+            Ok(first) => {
+                take(first);
+                // Only the newest page and the newest find waiting are served.
+                while let Ok(newer) = self.asks.try_recv() {
+                    take(newer);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        if find.is_some() {
+            self.find = find;
+        }
+        if let Some(page) = page.filter(|page| !self.out.contains(page)) {
+            let scale = page
+                .checked_sub(1)
+                .and_then(|index| self.sizes.get(index as usize))
+                .and_then(|size| scale_for(size.w_pt, size.h_pt));
+            match scale {
+                Some(scale) if page <= self.pages && self.renderer.ask(page, scale) => self.out.push(page),
+                _ => (self.deliver)(page, None),
             }
         }
-        let Text::Open(document) = &self.text else {
-            return Vec::new();
+        for came in self.renderer.poll() {
+            match came {
+                Came::Page { page, rendered } => {
+                    self.out.retain(|asked| *asked != page);
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    (self.deliver)(page, Some(rendered));
+                }
+                Came::State => {}
+            }
+        }
+        if !matches!(self.renderer.state(), OfficeState::Pages { .. }) {
+            if !self.cancel.load(Ordering::SeqCst) {
+                (self.stopped)();
+            }
+            return false;
+        }
+        true
+    }
+}
+
+impl Text {
+    /// Where `words` are: the reader opens the document at the first find (a panic in it finds nothing). `None`: `go_on`
+    /// said to stop.
+    fn find(&mut self, words: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Vec<Match>> {
+        if let Text::Bytes(_) = self {
+            let Text::Bytes(bytes) = std::mem::replace(self, Text::Closed) else {
+                return None;
+            };
+            if let Ok(document) = Document::open(bytes) {
+                *self = Text::Open(document);
+            }
+        }
+        let Text::Open(document) = self else {
+            return Some(Vec::new());
         };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| document.find(words, cancel))).unwrap_or_default()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| document.find(words, go_on)))
+            .unwrap_or_else(|_| Some(Vec::new()))
     }
 }
 

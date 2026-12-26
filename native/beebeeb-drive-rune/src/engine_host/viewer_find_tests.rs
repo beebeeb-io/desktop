@@ -3,7 +3,6 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -71,7 +70,7 @@ fn open(bytes: Vec<u8>) -> Document {
 }
 
 fn found(document: &Document, words: &str) -> Vec<Match> {
-    document.find(words, &AtomicBool::new(false))
+    document.find(words, &mut || true).expect("it looked at every page")
 }
 
 #[test]
@@ -150,12 +149,13 @@ fn a_find_answered_after_the_document_closed_is_dropped() {
         w: 1.0,
         h: 1.0,
     };
-    // An answer for a search that is not the one waited for (an earlier one) is dropped, not taken for this one.
+    // An answer for a search that is not the last one asked (an earlier one) is dropped, not taken for this one.
+    assert!(pages.ask_find("tide"));
     ends.found.send((41, vec![here])).unwrap();
-    assert_eq!(pages.await_found(1, Duration::from_millis(30)), None);
+    assert_eq!(pages.take_found(), None);
     // The right serial is taken.
     ends.found.send((1, vec![here])).unwrap();
-    assert_eq!(pages.await_found(1, Duration::from_millis(30)), Some(vec![here]));
+    assert_eq!(pages.take_found(), Some(vec![here]));
     // The document closes (the opening drops its side): a worker that answers now has nowhere to send it.
     drop(pages);
     assert!(ends.found.send((2, vec![here])).is_err(), "nobody reads it any more");

@@ -89,7 +89,7 @@ pub(crate) mod viewer_pdf;
 #[path = "viewer_picture.rs"]
 pub(crate) mod viewer_picture;
 
-/// How many rendered pages of the open PDF are kept (the page on screen and the ones just left).
+/// How many rendered pages of the open PDF are kept (the page on screen and the ones nearest to it).
 pub const PAGES_KEPT: usize = 6;
 
 #[path = "viewer_change.rs"]
@@ -1431,6 +1431,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         let (mut content, document) = match (&pdf, shows) {
                             (Some(ends), Shows::Pdf) => {
                                 let (body, document) = open_pdf(bytes, &ends.size, &cancel);
+                                if let Some(document) = &document {
+                                    let _ = ends.shapes.set(document.shapes());
+                                }
                                 let content = Content {
                                     body: Some(body),
                                     picture: None,
@@ -1756,8 +1759,24 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     fn finds(&self) -> bool {
         self.viewer_find_finds()
     }
-    #[rustfmt::skip]
-    fn find(&mut self, file_id: &str, words: &str) -> Vec<kinds::Match> { self.viewer_find_find(file_id, words) }
+
+    fn find_later(&mut self, file_id: &str, words: &str) -> bool {
+        self.viewer_find_ask(file_id, words)
+    }
+
+    fn found(&mut self, file_id: &str) -> Option<Vec<kinds::Match>> {
+        self.viewer_find_found(file_id)
+    }
+
+    fn page_shape(&self, file_id: &str, page: u32) -> Option<f32> {
+        self.current(file_id)?.pages.as_ref()?.shape(page)
+    }
+
+    fn pages_beside(&self, file_id: &str, page: u32) {
+        if let Some(pages) = self.current(file_id).and_then(|opening| opening.pages.as_ref()) {
+            pages.ask_beside(page);
+        }
+    }
 
     /// "Save a copy…" has nowhere to go yet: the button is not drawn.
     fn saves_copies(&self) -> bool {

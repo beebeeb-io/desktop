@@ -938,6 +938,22 @@ pub trait ViewerSource {
     fn find(&mut self, _file_id: &str, _words: &str) -> Vec<Match> {
         Vec::new()
     }
+    /// Ask where `words` are, on a source that looks for them on a worker: the answer comes by
+    /// [`ViewerSource::found`]. `false` (the default): it is not asked that way, [`ViewerSource::find`] knows at once.
+    fn find_later(&mut self, _file_id: &str, _words: &str) -> bool {
+        false
+    }
+    /// Where the words last asked for by [`ViewerSource::find_later`] are, once: `None` while they are looked for.
+    fn found(&mut self, _file_id: &str) -> Option<Vec<Match>> {
+        None
+    }
+    /// Page `page` (from 1) of the open PDF is on screen: the pages beside it are got ready, so the next one is there
+    /// when it is turned to.
+    fn pages_beside(&self, _file_id: &str, _page: u32) {}
+    /// The width over the height of page `page` (from 1), known before its picture is. `None`: not known.
+    fn page_shape(&self, _file_id: &str, _page: u32) -> Option<f32> {
+        None
+    }
     /// `true`: this source can play a recording. `false` (the default): the player draws no Play
     /// button and offers "Open in another app" instead.
     fn can_play(&self) -> bool {
