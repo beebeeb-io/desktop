@@ -48,6 +48,17 @@ fn a_kept_copy_never_has_a_name_that_is_not_sent() {
     assert_eq!(keep_both_name("notes.txt", "PC", "12.34", &taken), "notes (PC, 12.34).txt");
     let part = if cfg!(target_os = "macos") { "gear (PC, 12.34).part" } else { "gear.part (PC, 12.34)" };
     assert_eq!(keep_both_name("gear.part", "PC", "12.34", &taken), part);
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["gear.part", "budget.tmp", "letter.txt~"] {
+        let original = dir.path().join(name);
+        std::fs::write(&original, b"mine").unwrap();
+        for _ in 0..2 {
+            let copy = copy_as_this_pc(&original, dir.path()).unwrap().0;
+            let copy = copy.file_name().unwrap().to_str().unwrap().to_string();
+            assert!(!is_ignored_finder_name(&copy), "{copy}");
+        }
+    }
 }
 
 /// A Mac: a download still being written is one waiting create, and the rename to its final name sends it.

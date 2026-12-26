@@ -738,6 +738,7 @@ pub(super) fn office_owner_names(name: &str) -> Vec<String> {
 /// `<stem> (this PC 2)<ext>` and so on, never over an existing file. The bytes are written and
 /// flushed under an ignored temporary name first and linked to the final name only then, so the
 /// upload driver never sees a partial copy. Returns the copy and the SHA-256 of what it holds.
+/// A name with an unfinished ending gets the suffix after the whole name (`gear.part (this PC)`), so the copy is sent.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, String)> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -749,10 +750,15 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
         } else {
             format!(" ({} {n})", device_word!())
         };
-        let name = match ext {
+        let mut name = match ext {
             Some(ext) => format!("{stem}{suffix}.{ext}"),
             None => format!("{stem}{suffix}"),
         };
+        // The copy is a new file, and one with an unfinished ending is never sent: there the suffix comes after the whole name.
+        if is_left_out_only_when_new(&name) {
+            let whole = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            name = format!("{whole}{suffix}");
+        }
         let copy = dir.join(name);
         match move_no_replace(&temp, &copy) {
             Ok(()) => return Ok((copy, hash)),
