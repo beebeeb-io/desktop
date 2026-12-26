@@ -154,6 +154,18 @@ fn spelled_in(listings: &mut Listings, sync_root: &Path, rel: &str, rule: CaseRu
     Ok(true)
 }
 
+/// On a Mac Finder keeps items by their id, and what others share is in a folder of its own: an own item and a shared one
+/// are never one entry there, also when an own folder at the top is called "Shared with me".
+fn apart_in_finder(db: &StateDb, a: &str, b: &str) -> Result<bool, DriveError> {
+    if !crate::file_provider_port::local_copies_are_finders() {
+        return Ok(false);
+    }
+    let shared = |id: &str| -> Result<bool, DriveError> {
+        Ok(db.get_file_contract_state(id).map_err(DriveError::db)?.is_some_and(|contract| contract.is_shared()))
+    };
+    Ok(shared(a)? != shared(b)?)
+}
+
 /// Whether another server item of `entry`'s kind has exactly its path. The two are one entry on disk on every system,
 /// and nothing in the local state says whose it is. A row the server never confirmed is not such an item: it folds
 /// into the server's row at its path (`model::live_rows`), and the server's row keeps its presses.
@@ -169,14 +181,16 @@ pub fn shares_its_exact_path(db: &StateDb, entry: &FileEntry) -> Result<bool, Dr
     }
     for stored in [path.to_string(), format!("/{path}")] {
         let rows = db.file_rows_at_path(&stored).map_err(DriveError::db)?;
-        if rows.iter().any(|other| {
+        for other in rows.iter().filter(|other| {
             other.file_id != entry.file_id
                 && other.status != FileStatus::Trashing
                 && other.remote_updated_at > 0
                 && other.is_dir() == entry.is_dir()
                 && other.path.trim_matches('/') == path
         }) {
-            return Ok(true);
+            if !apart_in_finder(db, &entry.file_id, &other.file_id)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
