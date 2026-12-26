@@ -104,6 +104,39 @@ impl EngineBridge {
         Ok(HeldSettled::Copied)
     }
 
+    /// An edit of a file received through a file request, whose content is the sender's and is never written: the edited
+    /// bytes become a new file beside it, which the scan sends as any new file. The bytes in the place are then on record
+    /// as agreed, so the same edit makes no second copy. `false`: no copy could be made now (open in a program); asked
+    /// again next pass.
+    pub(crate) fn keep_request_edit_beside(
+        &self,
+        sync_root: &Path,
+        file_id: &str,
+        place: &Path,
+        base: i64,
+    ) -> Result<bool, EngineError> {
+        if !matches!(crate::name_alias::conflict_below(sync_root, place), Ok(None))
+            || !is_items_own(&self.db, place, file_id)
+        {
+            return Ok(false);
+        }
+        let Some(open) = open_unchanging(place) else {
+            return Ok(false);
+        };
+        let before = ContentFingerprint::of(place).map_err(|e| anyhow::anyhow!(e))?;
+        let hhmm = chrono::Local::now().format("%H.%M").to_string();
+        let device = super::keep_both_edit::device_in_name();
+        let Some((_, hash)) = self.copy_held_beside(sync_root, place, &device, &hhmm) else {
+            return Ok(false);
+        };
+        // Changed while it was copied (never on Windows, where the open file holds it): the next pass looks again.
+        if ContentFingerprint::of(place).is_ok_and(|after| after == before) {
+            self.db.record_local_baseline(file_id, base, &hash)?;
+        }
+        drop(open);
+        Ok(true)
+    }
+
     /// Download again, on the partly downloaded file `file_id` (`state_db::DOWNLOAD_AGAIN`; Windows). Its other bytes were
     /// never here, so it can be neither sent nor copied, and no byte of it reads as changed.
     pub fn download_held_again(&self, sync_root: &Path, file_id: &str) -> Result<HeldSettled, EngineError> {
