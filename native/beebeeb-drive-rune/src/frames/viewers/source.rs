@@ -340,6 +340,7 @@ impl Body {
                 new.selection = old.selection;
                 new.current = old.current;
                 new.formula.clone_from(&old.formula);
+                new.more.open = old.more.open;
             }
             _ => {}
         }
