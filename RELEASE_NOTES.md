@@ -10,8 +10,6 @@
 - **Names with an unfinished ending (Windows):** a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed is listed as not sent. It keeps its old name in your account, and you can upload it as a new file from the list.
 - **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
 - **Shared files (Mac):** a file somebody shared with you cannot be made available offline or edited in the app yet.
-- **Deleting in Finder (Mac):** Finder says an item is deleted immediately. It goes to the Trash in Beebeeb, where you can restore it.
-- **Folders in Finder's Trash (Mac):** a folder cannot be dragged out of Finder's Trash. Use Restore in Beebeeb's own Trash.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
@@ -21,6 +19,7 @@
 - **Photos stand under the day they were taken.** For photos you add from this computer, Beebeeb now keeps that day, encrypted, with the file. Photos sorts by it.
 - **A photo opens at once.** You see the picture from the grid first, and it sharpens in place. On a Mac, HEIC photos and camera RAW files open the first time you try.
 - **Photos keeps its place.** After you close a photo the grid stands where it was. On a Mac, Command-click selects photos.
+- **Move to Trash works in Finder (Mac).** What you delete goes to Finder's Trash and to the Trash in Beebeeb. You can drag it back out, a folder too, or restore it in Beebeeb.
 - **Large folders open much faster in Finder (Mac),** and files from your other devices show their own kind, icon and app.
 - **A start at login is quiet (Mac).** Only the b in the menu bar shows, without a window.
 

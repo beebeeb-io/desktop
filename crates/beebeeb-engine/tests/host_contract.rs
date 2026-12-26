@@ -137,6 +137,16 @@ mod contract {
             .count()
     }
 
+    /// Whether the server was asked `wanted` times within ten seconds: the session that was replaced is ended by a task
+    /// of its own, beside the vault that is open already.
+    fn sign_outs_reach(wanted: usize) -> bool {
+        let began = std::time::Instant::now();
+        while sign_outs() < wanted && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        sign_outs() == wanted
+    }
+
     fn account_of(email: &str) -> Option<(&'static str, &'static str)> {
         match email {
             EMAIL => Some((USER, EMAIL)),
@@ -813,7 +823,7 @@ mod contract {
         );
         let new_token = store.load_session_token().unwrap().unwrap();
         assert_ne!(new_token.expose_for_request(), closed_token.expose_for_request());
-        assert_eq!(sign_outs(), ended + 1, "the replaced session is ended at the server");
+        assert!(sign_outs_reach(ended + 1), "the replaced session is ended at the server");
         // The next start is the default one again: app lock is off, so it opens directly, the key loaded.
         let next = open(&credentials);
         assert_eq!(next.engine.restore(), GateState::Ready);
@@ -867,7 +877,7 @@ mod contract {
         assert_eq!(host.engine.gate(), GateState::Ready);
         assert_eq!(host.engine.lock_state(), LockState::Open);
         assert_ne!(host.engine.session_turn(), before);
-        assert_eq!(sign_outs(), ended + 1);
+        assert!(sign_outs_reach(ended + 1), "the replaced session is ended at the server");
         assert_eq!(host.engine.sign_out_keeping_local_data(), Ok(()));
     }
 

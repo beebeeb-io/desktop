@@ -691,7 +691,11 @@ mod tests {
         assert!(create_folder(&db, root.path(), None, "").is_err());
         assert!(create_folder(&db, root.path(), None, "..").is_err());
         assert!(create_folder(&db, root.path(), None, "a/b").is_err());
-        assert!(create_folder(&db, root.path(), None, "CON").is_err());
+        // Finder makes it too.
+        assert_eq!(
+            create_folder(&db, root.path(), None, "CON").is_ok(),
+            cfg!(target_os = "macos")
+        );
     }
 
     // ── rename ──────────────────────────────────────────────────────
