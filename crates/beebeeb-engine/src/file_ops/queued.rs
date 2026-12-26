@@ -495,6 +495,7 @@ fn copy_tree(
         // copy of the same file can have taken this one meanwhile.
         let held = held_bytes(&bytes_of(entry)?)?;
         ids.push(create_file_from(bridge, parent, name, &held, &mut Names::default())?);
+        names.add(parent, name);
         return Ok(());
     }
     let id = create_folder_in(bridge, parent, name, names)?;
