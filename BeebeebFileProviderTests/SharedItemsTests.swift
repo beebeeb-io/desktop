@@ -90,6 +90,14 @@ func runSharedItemsChecks() {
         try expect(FileManager.default.fileExists(atPath: edited.path), "the file stays on the disk")
     }
 
+    check("shared: only a daemon that does not know the child lookup is asked for the whole list; a refusal is the answer") {
+        let old = "unknown variant `FindFileProviderChild`, expected one of `GetFileStatus`, `HydrateFile` at line 1 column 24"
+        try expect(XPCBridge.isUnknownRequest(["message": old]), "a daemon from before the request")
+        for answer in [["message": lookOnlyWords], ["message": "the engine could not answer; try again"], [:]] as [[String: Any]] {
+            try expect(!XPCBridge.isUnknownRequest(answer), "an answer to the request: \(answer)")
+        }
+    }
+
     check("shared: the folder \"Shared with me\" refuses a delete, a rename, a move and new contents with its words") {
         let folder = try decoded(
             refused(folderWords).merging([

@@ -348,7 +348,7 @@ final class XPCBridge {
     /// through the parent index (`FindFileProviderChild`), for the `.mayAlreadyExist` check. Listing
     /// the whole parent for each replayed create took seconds on a large folder, and a reimport
     /// replays thousands (mac-255). A daemon from before this request refuses it by name; the
-    /// parent's full list is the answer then, as before.
+    /// parent's full list is the answer then, as before. Any other error is the answer to the create.
     func findChild(
         parent: NSFileProviderItemIdentifier,
         filename: String,
@@ -361,7 +361,10 @@ final class XPCBridge {
                 "kind": kind.rawValue,
             ],
         ])
-        if response["Error"] != nil {
+        if let error = response["Error"] as? [String: Any] {
+            guard Self.isUnknownRequest(error) else {
+                throw BeebeebIPCError.answered(error, otherwise: "child lookup failed")
+            }
             return try FileProviderExtension.existingItem(
                 parent: parent, filename: filename, kind: kind, list: { try self.enumerate(containerIdentifier: $0) }
             )
@@ -697,6 +700,11 @@ final class XPCBridge {
             throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChanges")
         }
         return Self.decodeChanges(response)
+    }
+
+    /// The daemon is from before the request: it does not know its name (the words of its JSON reader).
+    static func isUnknownRequest(_ error: [String: Any]) -> Bool {
+        (error["message"] as? String)?.hasPrefix("unknown variant") == true
     }
 
     /// The `FileProviderChanges` payload decoder, internal so the framing
