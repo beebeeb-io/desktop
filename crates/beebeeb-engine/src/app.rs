@@ -774,8 +774,14 @@ impl<C: CredentialStores> Engine<C> {
         self.failures.store(0, Ordering::SeqCst);
         let next = self.install_kept_key(&kept, email);
         if let Some(replaced) = replaced.filter(|old| old.as_str() != token.as_str()) {
-            // The session the strong unlock replaced is ended at the server, best effort.
-            revoke(&self.client, base, &replaced).await;
+            // The session the strong unlock replaced: recorded as owed before this returns, and ended at the server by
+            // a task of its own, so the vault that is open is not waited for.
+            session_revoke::revoke_detached(
+                self.client.clone(),
+                base.clone(),
+                replaced.to_string(),
+                self.owed.clone(),
+            );
         }
         Ok(next)
     }
