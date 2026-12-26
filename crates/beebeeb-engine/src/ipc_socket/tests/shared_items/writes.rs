@@ -1,6 +1,6 @@
 //! What the daemon answers to a change where others share: over its real socket, with the words the person reads.
 
-use super::super::super::shared_items::{NO_LONGER, NOT_NOW, NOT_YET, WAS_SHARED, answer_modify, open_words};
+use super::super::super::shared_items::{NO_LONGER, NOT_NOW, NOT_YET, UNLOCK, WAS_SHARED, answer_modify, open_words};
 use super::*;
 use crate::engine_bridge::{EngineBridge, FinderWriteItemKind, FinderWriteTarget};
 use crate::state_db::{OperationKind, PendingOperation};
@@ -164,6 +164,70 @@ fn a_change_of_a_shared_item_is_refused() {
     assert!(daemon.queued().is_empty());
 }
 
+/// The system goes on naming a new item by the id it had until its create landed.
+#[test]
+fn the_id_from_before_the_landing_opens_no_way_to_a_shared_item() {
+    let daemon = Daemon::start();
+    daemon.db.insert_alias_for_test("before-plan", "plan", 1);
+    daemon.db.insert_alias_for_test("before-team", "team", 1);
+    let copy = daemon.copy();
+    assert_refused(&daemon.modify("before-plan", "team", "plan.txt", Some(&copy), (false, false)), LOOK_ONLY);
+    assert_refused(&daemon.modify("before-plan", "team", "other.txt", None, (true, false)), LOOK_ONLY);
+    assert_refused(&daemon.create("before-team", &daemon.copy()), LOOK_ONLY);
+    assert_refused(&daemon.find("before-team", "other.txt", "file"), LOOK_ONLY);
+    let delete = json!({ "QueueFinderDelete": { "file_id": "before-plan", "base_version_identifier": null } });
+    assert_refused(&daemon.ask(delete), LOOK_ONLY);
+    let reply = daemon.modify("mine", "before-team", "mine.txt", None, (false, true));
+    assert_eq!(reply["WriteQueued"]["item"]["parent_identifier"], FP_ROOT_APPLE, "{reply}");
+    assert!(daemon.queued().iter().all(|op| op.parent_id.is_none()));
+    assert_eq!(daemon.db.get_file("mine").unwrap().unwrap().parent_id, None);
+    assert_eq!(open_words(&daemon.db, "before-plan", "network"), Some(NOT_NOW));
+}
+
+/// The system makes an item again that it could not delete, also outside the folder it was in.
+#[test]
+fn what_was_somebody_elses_is_not_made_again_as_an_own_item() {
+    let daemon = Daemon::start();
+    daemon.db.settle_fp_shared(false).unwrap();
+    daemon.db.delete_file("loose").unwrap();
+    for (template, kind, words) in [
+        (NAMESPACE_SHARED_WITH_ME, "folder", WAS_SHARED),
+        ("loose", "file", WAS_SHARED),
+        ("plan", "file", LOOK_ONLY),
+    ] {
+        let contents = (kind == "file").then(|| daemon.copy());
+        let reply = daemon.ask(json!({ "QueueFinderCreate": {
+            "parent_id": FP_ROOT_APPLE, "filename": "again", "kind": kind, "contents_path": contents,
+            "content_type": null, "deletion_conflicted": true, "template_identifier": template,
+        }}));
+        assert_refused(&reply, words);
+        assert!(daemon.queued().is_empty(), "{template}");
+    }
+}
+
+/// A read that failed is never "one of their own, go on", nor "gone already", which takes an item off the disk.
+#[test]
+fn a_state_that_cannot_be_read_ends_no_write_and_changes_nothing() {
+    let daemon = Daemon::start();
+    let other = rusqlite::Connection::open(daemon.dir.path().join("state.db")).unwrap();
+    other
+        .execute_batch("ALTER TABLE sync_state RENAME TO away_1; ALTER TABLE id_aliases RENAME TO away_2;")
+        .unwrap();
+    let again = |reply: Value| assert!(reply.get("WriteRetryLater").is_some(), "{reply}");
+    let copy = daemon.copy();
+    again(daemon.create("team", &copy));
+    assert!(!copy.exists(), "the handed-over copy is gone");
+    again(daemon.modify("plan", "team", "other.txt", None, (true, false)));
+    again(daemon.modify("mine", "team", "mine.txt", None, (false, true)));
+    for id in ["plan", "mine", NAMESPACE_SHARED_WITH_ME] {
+        again(daemon.ask(json!({ "QueueFinderDelete": { "file_id": id, "base_version_identifier": null } })));
+    }
+    let found = daemon.find("team", "other.txt", "file");
+    assert_refused(&found, "the engine could not answer; try again");
+    assert!(daemon.queued().is_empty());
+    assert_eq!(open_words(&daemon.db, "not-here", "other"), Some(NOT_NOW), "never the text of the error");
+}
+
 /// By the File Provider's own way in, which is the Mac's.
 #[test]
 fn a_tag_on_a_shared_item_is_answered_with_the_item() {
@@ -173,7 +237,7 @@ fn a_tag_on_a_shared_item_is_answered_with_the_item() {
         ("loose", None, "loose.pdf", FinderWriteItemKind::File),
         ("deep", Some("team"), "Deep", FinderWriteItemKind::Folder),
     ] {
-        assert!(answer_modify(&daemon.db, id, false, Some(false), Some(false)).is_none(), "{id}");
+        assert!(answer_modify(&daemon.db, id, false, Some(false), Some(false)).unwrap().is_none(), "{id}");
         let mut target = FinderWriteTarget {
             file_id: Some(id.into()),
             parent_id: parent.map(str::to_string),
@@ -184,7 +248,7 @@ fn a_tag_on_a_shared_item_is_answered_with_the_item() {
             content_type: None,
             base_version_identifier: None,
         };
-        keep_unchanged_place(&daemon.db, &mut target, Some(false), Some(false));
+        keep_unchanged_place(&daemon.db, &mut target, Some(false), Some(false)).unwrap();
         let write = daemon.bridge.queue_file_provider_modify_from(target, None);
         match write_outcome_response("modify", &daemon.db, write) {
             IpcResponse::WriteQueued { item: Some(item), .. } => assert_eq!(item.identifier, id),
@@ -247,9 +311,15 @@ fn a_shared_file_that_does_not_open_says_why_in_fixed_words() {
         ("other", NOT_YET),
         ("network", NOT_NOW),
         ("server_error", NOT_NOW),
+        ("share_ended", NO_LONGER),
+        ("download", NOT_NOW),
+        ("locked", UNLOCK),
     ] {
         assert_eq!(open_words(&db, "plan", category), Some(words), "{category}");
         assert!(!words.contains("plan") && !words.contains("team"), "{category}");
         assert_eq!(open_words(&db, "mine", category), None, "{category}: an own file");
     }
+    db.settle_fp_shared(false).unwrap();
+    db.delete_file("loose").unwrap();
+    assert_eq!(open_words(&db, "loose", "other"), Some(NO_LONGER), "its share ended");
 }

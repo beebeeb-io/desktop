@@ -100,7 +100,15 @@ fn file_entry_payload_from_read(
             read_alone = db.get_file_contract_state(&entry.file_id).ok().flatten();
             match &read_alone {
                 Some(contract) => file_entry_payload(entry, contract, parent_identifier),
-                None => file_entry_payload_without_contract(entry, parent_identifier),
+                // Whose it is could not be read: its own folder, and nothing to change until it can.
+                None => {
+                    let folder = entry.parent_id.as_deref().unwrap_or(parent_identifier);
+                    let mut payload = file_entry_payload_without_contract(entry, folder);
+                    if super::shared_items::IN_FINDER {
+                        payload.capabilities &= CAP_READ;
+                    }
+                    payload
+                }
             }
         }
     };

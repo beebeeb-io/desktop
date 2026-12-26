@@ -207,7 +207,7 @@ pub(super) async fn hydrate_over_ipc(
             match outcome {
                 Ok(()) => HydrateOutcome::Reply(IpcResponse::Ok {}),
                 Err(e) => {
-                    let category = hydrate_failure_category(&e);
+                    let category = open_failure(bridge.is_stopping(), &e);
                     let reply = hydrate_failure_reply(file_id.as_str(), e);
                     HydrateOutcome::Reply(match shared_open_words(&bridge.db_arc(), file_id, category).await {
                         Some(words) => IpcResponse::Error { message: words.into() },
@@ -276,7 +276,42 @@ pub(super) async fn shared_open_words(
     let (db, file_id) = (db.clone(), file_id.as_str().to_string());
     super::server::on_blocking_pool(move || super::shared_items::open_words(&db, &file_id, category))
         .await
-        .flatten()
+        .unwrap_or(super::shared_items::IN_FINDER.then_some(super::shared_items::NOT_NOW))
+}
+
+/// Why a shared file did not open, for [`super::shared_items::open_words`]: [`hydrate_failure_category`], with what that
+/// calls "other" told apart. What is left as "other" is a key that is not here or does not fit. `stopping`: the vault is
+/// being locked, or the app stops.
+pub(super) fn open_failure(stopping: bool, error: &anyhow::Error) -> &'static str {
+    use crate::direct_download::DirectError;
+    use crate::download_pin::{BadManifest, PinLost, VersionGone};
+    use crate::engine_bridge::{ThumbnailNotYet, UnsentLocalChange, engine_cause, error_http_status};
+    if stopping {
+        return "locked";
+    }
+    if error_http_status(error) == Some(410) {
+        return "not_found";
+    }
+    let category = hydrate_failure_category(error);
+    if category != "other" {
+        return category;
+    }
+    match engine_cause::<DirectError>(error) {
+        Some(DirectError::Refused(403 | 404 | 410)) => return "forbidden",
+        Some(_) => return "download",
+        None => {}
+    }
+    // `EngineBridge::open_share`: the share is not in the list any more.
+    if error.chain().any(|cause| cause.to_string().ends_with("was not returned by the server")) {
+        return "share_ended";
+    }
+    let not_about_a_key = engine_cause::<VersionGone>(error).is_some()
+        || engine_cause::<PinLost>(error).is_some()
+        || engine_cause::<BadManifest>(error).is_some()
+        || engine_cause::<UnsentLocalChange>(error).is_some()
+        || engine_cause::<ThumbnailNotYet>(error).is_some()
+        || engine_cause::<crate::api_client::DesktopApiError>(error).is_some();
+    if not_about_a_key { "download" } else { "other" }
 }
 
 /// Fixed category for a failed hydrate, for [`hydrate_failure_reply`].
@@ -342,6 +377,26 @@ mod tests {
         // A row that is something else (here a finished local copy) is never touched.
         assert!(!surface_dropped_hydrate(&db, "b"));
         assert_eq!(db.get_file("b").unwrap().unwrap().status, FileStatus::Local);
+    }
+
+    #[test]
+    fn why_a_shared_file_did_not_open_is_told_apart() {
+        use crate::direct_download::DirectError;
+        for (error, why) in [
+            (anyhow::anyhow!("shared invite s1 was not returned by the server"), "share_ended"),
+            (anyhow::anyhow!("shared invite s1 is still opening: its key has not arrived"), "other"),
+            (anyhow::anyhow!("folder share is missing the child key"), "other"),
+            (anyhow::Error::new(crate::download_pin::VersionGone), "download"),
+            (anyhow::Error::new(DirectError::Refused(403)), "forbidden"),
+            (anyhow::Error::new(DirectError::Refused(401)), "download"),
+            (anyhow::Error::new(DirectError::Corrupt), "download"),
+            (anyhow::Error::new(crate::engine_bridge::QueuedCopyMissing), "queued_copy_missing"),
+        ] {
+            assert_eq!(open_failure(false, &error), why, "{error}");
+            assert_eq!(open_failure(true, &error), "locked", "{error}");
+        }
+        let boxed = crate::engine_bridge::EngineError::from(anyhow::anyhow!("shared invite s1 was not returned by the server"));
+        assert_eq!(open_failure(false, &anyhow::Error::new(boxed)), "share_ended");
     }
 
     #[test]

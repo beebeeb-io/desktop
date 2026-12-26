@@ -177,7 +177,7 @@ fn a_modify_keeps_the_place_the_person_did_not_change() {
             content_type: None,
             base_version_identifier: None,
         };
-        keep_unchanged_place(&db, &mut target, name_changed, parent_changed);
+        keep_unchanged_place(&db, &mut target, name_changed, parent_changed).unwrap();
         (target.filename, target.parent_id.unwrap())
     };
     assert_eq!(

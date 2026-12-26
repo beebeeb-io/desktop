@@ -221,29 +221,29 @@ pub(super) fn write_unanswered() -> IpcResponse {
 
 /// A modify names the item's name and parent as the system last knew them, also when the person changed neither. What
 /// was not changed is taken from the row instead: another device can have renamed or moved the item since, and a tag or
-/// a save must not undo that. `None`: the extension did not say, and the request is taken as it is.
+/// a save must not undo that. `None`: the extension did not say, and the request is taken as it is. An error: the row could
+/// not be read, and what the request names is not the place to use instead.
 pub(super) fn keep_unchanged_place(
     db: &crate::state_db::StateDb,
     target: &mut crate::engine_bridge::FinderWriteTarget,
     name_changed: Option<bool>,
     parent_changed: Option<bool>,
-) {
+) -> rusqlite::Result<()> {
     if name_changed != Some(false) && parent_changed != Some(false) {
-        return;
+        return Ok(());
     }
     let Some(id) = target.file_id.as_deref() else {
-        return;
+        return Ok(());
     };
-    let row = match db.get_file(id) {
-        Ok(None) => db
-            .resolve_alias(id)
-            .ok()
-            .flatten()
-            .and_then(|server_id| db.get_file(&server_id).ok().flatten()),
-        row => row.ok().flatten(),
+    let row = match db.get_file(id)? {
+        None => match db.resolve_alias(id)? {
+            Some(server_id) => db.get_file(&server_id)?,
+            None => None,
+        },
+        row => row,
     };
     let Some(row) = row else {
-        return;
+        return Ok(());
     };
     if name_changed == Some(false) && super::payloads::has_file_name(&row.path) {
         target.filename = super::payloads::filename_from_path(&row.path);
@@ -256,6 +256,7 @@ pub(super) fn keep_unchanged_place(
             row.parent_id
         };
     }
+    Ok(())
 }
 
 pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentId> {

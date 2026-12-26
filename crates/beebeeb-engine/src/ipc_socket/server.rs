@@ -482,8 +482,9 @@ impl Connection {
         on_blocking_response(move || {
             match find_file_provider_child(&db, container_id.as_str(), &filename, &kind) {
                 Ok(None) => match shared_items::refuses_replay(&db, container_id.as_str(), &filename, &kind) {
-                    Some(words) => shared_items::refused("create", words),
-                    None => IpcResponse::FileProviderChild { item: None },
+                    Ok(Some(words)) => shared_items::refused("create", words),
+                    Ok(None) => IpcResponse::FileProviderChild { item: None },
+                    Err(_) => engine_busy(),
                 },
                 Ok(item) => IpcResponse::FileProviderChild { item },
                 Err(_) => engine_busy(),
@@ -547,7 +548,7 @@ impl Connection {
             }
             Ok((contents_path, staged)) => {
                 let content_type = mime_of_finder_type(request.content_type, &request.filename);
-                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().to_string());
+                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().trim().to_string());
                 let target = crate::engine_bridge::FinderWriteTarget {
                     file_id: None,
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -583,9 +584,17 @@ impl Connection {
                     request.request_id,
                     fingerprint,
                     move || {
-                        if let Some(words) = shared_items::refuses_new(&work_db, asked_parent.as_deref()) {
+                        let refusal = shared_items::refuses_new(&work_db, asked_parent.as_deref()).and_then(|words| {
+                            match words {
+                                None if deletion_conflict.is_conflicted() => {
+                                    shared_items::refuses_template(&work_db, template_identifier.as_deref())
+                                }
+                                words => Ok(words),
+                            }
+                        });
+                        if let Some(reply) = shared_items::ends_write("create", refusal) {
                             drop(staged);
-                            return shared_items::refused("create", words);
+                            return reply;
                         }
                         // The engine reads the opened file, never the path.
                         let opened = staged.as_ref().map(StagedContents::file);
@@ -636,7 +645,7 @@ impl Connection {
             Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
                 let content_type = mime_of_finder_type(request.content_type, &request.filename);
-                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().to_string());
+                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().trim().to_string());
                 let mut target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -665,19 +674,26 @@ impl Connection {
                     move || {
                         let opened = staged.as_ref().map(StagedContents::file);
                         let id = target.file_id.clone().unwrap_or_default();
-                        if let Some(reply) =
-                            shared_items::answer_modify(&work_db, &id, opened.is_some(), name_changed, parent_changed)
-                        {
-                            drop(staged);
-                            return reply;
+                        match shared_items::answer_modify(&work_db, &id, opened.is_some(), name_changed, parent_changed) {
+                            Ok(None) => {}
+                            answer => {
+                                drop(staged);
+                                return answer.ok().flatten().unwrap_or_else(|| shared_items::unread("modify"));
+                            }
                         }
                         // Into somebody else's folder nothing is moved: the item stays where it is, and what else was
                         // asked is done.
-                        let parent_changed = match asked_parent.as_deref() {
-                            Some(parent) if shared_items::is_in_a_share(&work_db, parent) => Some(false),
-                            _ => parent_changed,
-                        };
-                        keep_unchanged_place(&work_db, &mut target, name_changed, parent_changed);
+                        let placed = asked_parent
+                            .as_deref()
+                            .map_or(Ok(false), |parent| shared_items::is_in_a_share(&work_db, parent))
+                            .and_then(|in_a_share| {
+                                let parent_changed = if in_a_share { Some(false) } else { parent_changed };
+                                keep_unchanged_place(&work_db, &mut target, name_changed, parent_changed)
+                            });
+                        if placed.is_err() {
+                            drop(staged);
+                            return shared_items::unread("modify");
+                        }
                         // Only the macOS File Provider path mints write tokens (spec §8.8).
                         #[cfg(target_os = "macos")]
                         let result = work_bridge.queue_file_provider_modify_from(target, opened);
@@ -723,8 +739,10 @@ impl Connection {
         forget_dedup_for_item(&self.write_dedup, &file_id);
         let (db, bridge) = (self.db.clone(), self.bridge.clone());
         on_blocking_pool(move || {
-            if let Some(words) = shared_items::refuses_delete(&db, file_id.as_str()) {
-                return shared_items::refused("delete", words);
+            if let Some(reply) =
+                shared_items::ends_write("delete", shared_items::refuses_delete(&db, file_id.as_str()))
+            {
+                return reply;
             }
             let queued = if for_good {
                 bridge.queue_finder_delete_for_good(file_id.as_str(), base_version_identifier)
@@ -771,7 +789,8 @@ impl Connection {
         {
             Ok(plaintext) => plaintext,
             Err(e) => {
-                let words = hydrate::shared_open_words(&self.db, &file_id, hydrate_failure_category(&e)).await;
+                let why = hydrate::open_failure(self.bridge.is_stopping(), &e);
+                let words = hydrate::shared_open_words(&self.db, &file_id, why).await;
                 return IpcResponse::Error {
                     message: words.map_or_else(|| format!("thumbnail fetch failed: {e}"), str::to_string),
                 };

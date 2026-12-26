@@ -21,6 +21,8 @@ pub(super) const WAS_SHARED: &str =
 pub(super) const NOT_YET: &str = "This file isn't shared with you yet. Ask its owner to open Beebeeb and share it.";
 pub(super) const NO_LONGER: &str = "This file is no longer shared with you.";
 pub(super) const NOT_NOW: &str = "Beebeeb couldn't open this file now. Try again.";
+/// What the extension says when no app answers it.
+pub(super) const UNLOCK: &str = "Open Beebeeb and unlock your vault.";
 
 /// What one listing, one page of the change feed or one answer reads once.
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +52,7 @@ impl SharedView {
     pub(super) fn of_folder(db: &StateDb, container_id: &str) -> rusqlite::Result<Self> {
         let view = Self::try_read(db)?;
         Ok(Self {
-            in_a_share: Some(view.shown && read_in_a_share(db, container_id)?),
+            in_a_share: Some(view.shown && is_in_a_share(db, container_id)?),
             ..view
         })
     }
@@ -61,29 +63,38 @@ impl SharedView {
 }
 
 /// Whether the folder `parent_id` is somebody else's: "Shared with me" itself, a shared folder, one in it, or one that was
-/// shared until a moment ago.
-pub(super) fn is_in_a_share(db: &StateDb, parent_id: &str) -> bool {
-    read_in_a_share(db, parent_id).unwrap_or(false)
-}
-
-/// [`is_in_a_share`], and whether its reads worked.
-fn read_in_a_share(db: &StateDb, parent_id: &str) -> rusqlite::Result<bool> {
-    Ok(IN_FINDER
-        && (parent_id == FP_SHARED_WITH_ME
-            || matches!(db.place_of_new(Some(parent_id))?, PlaceOfNew::Share(_))
-            || db.fp_was_shared(parent_id)?))
+/// shared until a moment ago. An error is not a no.
+pub(super) fn is_in_a_share(db: &StateDb, parent_id: &str) -> rusqlite::Result<bool> {
+    if !IN_FINDER {
+        return Ok(false);
+    }
+    if parent_id == FP_SHARED_WITH_ME {
+        return Ok(true);
+    }
+    // The system can still name a new folder by the id it had before its create landed.
+    let landed = db.resolve_alias(parent_id)?;
+    let folder = landed.as_deref().unwrap_or(parent_id);
+    Ok(matches!(db.place_of_new(Some(folder))?, PlaceOfNew::Share(_)) || db.fp_was_shared(folder)?)
 }
 
 /// Whether the item is somebody else's, or new in a folder of theirs: that one reads as an own row until the owner's list
 /// names it.
-pub(super) fn is_somebody_elses(db: &StateDb, view: SharedView, contract: &FileContractState) -> bool {
-    IN_FINDER
-        && (contract.namespace == Namespace::SharedWithMe
-            || (view.shown
-                && contract
-                    .parent_id
-                    .as_deref()
-                    .is_some_and(|folder| view.in_a_share.unwrap_or_else(|| is_in_a_share(db, folder)))))
+fn is_theirs(db: &StateDb, view: SharedView, contract: &FileContractState) -> rusqlite::Result<bool> {
+    if !IN_FINDER || contract.namespace == Namespace::SharedWithMe {
+        return Ok(IN_FINDER);
+    }
+    let Some(folder) = contract.parent_id.as_deref().filter(|_| view.shown) else {
+        return Ok(false);
+    };
+    match view.in_a_share {
+        Some(known) => Ok(known),
+        None => is_in_a_share(db, folder),
+    }
+}
+
+/// [`is_theirs`] for an item that is shown, whatever could be read. A change of it asks again.
+fn is_somebody_elses(db: &StateDb, view: SharedView, contract: &FileContractState) -> bool {
+    is_theirs(db, view, contract).unwrap_or(contract.namespace == Namespace::SharedWithMe)
 }
 
 /// A shared row Finder gets no item for: the folder is not there, or the item is on its way to its owner's Trash.
@@ -196,10 +207,10 @@ pub(super) fn feed_change(
             (deleted, None)
         }));
     }
-    let Some(entry) = super::listing::read_now(db.get_file(&change.file_id))? else {
+    let Some(entry) = read_now(db.get_file(&change.file_id))? else {
         return Ok(None);
     };
-    let Some(contract) = super::listing::read_now(db.get_file_contract_state(&change.file_id))? else {
+    let Some(contract) = read_now(db.get_file_contract_state(&change.file_id))? else {
         return Ok(None);
     };
     if contract.namespace != Namespace::SharedWithMe {
@@ -225,69 +236,151 @@ pub(super) fn refused(op: &'static str, words: &str) -> IpcResponse {
     }
 }
 
+/// The answer that ends a write here, if one does. A read that failed says nothing of whose item it is: the system hands
+/// the change over again.
+pub(super) fn ends_write(
+    op: &'static str,
+    refusal: rusqlite::Result<Option<&'static str>>,
+) -> Option<IpcResponse> {
+    match refusal {
+        Ok(words) => words.map(|words| refused(op, words)),
+        Err(_) => Some(unread(op)),
+    }
+}
+
+pub(super) fn unread(op: &'static str) -> IpcResponse {
+    log_refused_write(op, "database");
+    write_unanswered()
+}
+
+/// The contract of the item a request names. A provisional id whose create landed names the item it became.
+fn contract_of(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<FileContractState>> {
+    let contract = read_now(db.get_file_contract_state(file_id))?;
+    if contract.is_some() {
+        return Ok(contract);
+    }
+    match db.resolve_alias(file_id)? {
+        Some(landed) => read_now(db.get_file_contract_state(&landed)),
+        None => Ok(None),
+    }
+}
+
+/// `StateDb::fp_was_shared`, also by the provisional id the item had.
+fn was_shared(db: &StateDb, file_id: &str) -> rusqlite::Result<bool> {
+    let landed = db.resolve_alias(file_id)?;
+    Ok(IN_FINDER && db.fp_was_shared(landed.as_deref().unwrap_or(file_id))?)
+}
+
 /// Why nothing is made in `parent_id`, the folder as the system named it.
-pub(super) fn refuses_new(db: &StateDb, parent_id: Option<&str>) -> Option<&'static str> {
-    let folder = parent_id?;
-    if IN_FINDER && folder == FP_SHARED_WITH_ME {
-        return Some(THIS_FOLDER);
+pub(super) fn refuses_new(db: &StateDb, parent_id: Option<&str>) -> rusqlite::Result<Option<&'static str>> {
+    let Some(folder) = parent_id.filter(|_| IN_FINDER) else {
+        return Ok(None);
+    };
+    if folder == FP_SHARED_WITH_ME {
+        return Ok(Some(THIS_FOLDER));
     }
-    if IN_FINDER && db.fp_was_shared(folder).unwrap_or(false) {
-        return Some(WAS_SHARED);
+    if was_shared(db, folder)? {
+        return Ok(Some(WAS_SHARED));
     }
-    is_in_a_share(db, folder).then_some(LOOK_ONLY)
+    Ok(is_in_a_share(db, folder)?.then_some(LOOK_ONLY))
+}
+
+/// Why an item the system could not delete, because it was changed, is not made again: it was somebody else's, wherever
+/// it is made now. `template` is the item the delete was for.
+pub(super) fn refuses_template(db: &StateDb, template: Option<&str>) -> rusqlite::Result<Option<&'static str>> {
+    let Some(template) = template.filter(|_| IN_FINDER) else {
+        return Ok(None);
+    };
+    if template == FP_SHARED_WITH_ME || was_shared(db, template)? {
+        return Ok(Some(WAS_SHARED));
+    }
+    match contract_of(db, template)? {
+        Some(contract) => Ok(is_theirs(db, SharedView::try_read(db)?, &contract)?.then_some(LOOK_ONLY)),
+        None => Ok(None),
+    }
 }
 
 /// A replayed create that found no item: nothing is made in a share, and what was the folder "Shared with me" does not
 /// become a folder of the person's own with somebody else's files in it.
-pub(super) fn refuses_replay(db: &StateDb, container_id: &str, filename: &str, kind: &str) -> Option<&'static str> {
+pub(super) fn refuses_replay(
+    db: &StateDb,
+    container_id: &str,
+    filename: &str,
+    kind: &str,
+) -> rusqlite::Result<Option<&'static str>> {
     if is_file_provider_root(container_id) {
-        let was_it = kind == "folder" && crate::shared_container::is_container(filename);
-        return (IN_FINDER && was_it && matches!(db.fp_shared(), Ok(FpShared::Gone))).then_some(WAS_SHARED);
+        let was_it = IN_FINDER && kind == "folder" && crate::shared_container::is_container(filename);
+        return Ok((was_it && db.fp_shared()? == FpShared::Gone).then_some(WAS_SHARED));
     }
     refuses_new(db, Some(container_id))
 }
 
-pub(super) fn refuses_delete(db: &StateDb, file_id: &str) -> Option<&'static str> {
-    let view = SharedView::read(db);
+pub(super) fn refuses_delete(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<&'static str>> {
+    if !IN_FINDER {
+        return Ok(None);
+    }
+    let view = SharedView::try_read(db)?;
     if file_id == FP_SHARED_WITH_ME {
         // Not there any more: a delete of it is done, as for any item that is gone.
-        return view.shown().then_some(THIS_FOLDER);
+        return Ok(view.shown().then_some(THIS_FOLDER));
     }
-    let contract = db.get_file_contract_state(file_id).ok().flatten()?;
-    is_somebody_elses(db, view, &contract).then_some(LOOK_ONLY)
+    match contract_of(db, file_id)? {
+        Some(contract) => Ok(is_theirs(db, view, &contract)?.then_some(LOOK_ONLY)),
+        None => Ok(None),
+    }
 }
 
 /// The whole answer to a change of the folder or of a shared item. `None`: go on. A tag or the date it was last opened
-/// changes nothing here and goes on: the answer then names the item as it is.
+/// changes nothing here and goes on: the answer then names the item as it is, unless Finder is given no item for it.
 pub(super) fn answer_modify(
     db: &StateDb,
     file_id: &str,
     contents: bool,
     name_changed: Option<bool>,
     parent_changed: Option<bool>,
-) -> Option<IpcResponse> {
-    if IN_FINDER && file_id == FP_SHARED_WITH_ME {
+) -> rusqlite::Result<Option<IpcResponse>> {
+    if !IN_FINDER {
+        return Ok(None);
+    }
+    if file_id == FP_SHARED_WITH_ME {
         // Always with the item: an answer without one takes the folder off the disk.
-        return Some(IpcResponse::WriteQueued {
+        return Ok(Some(IpcResponse::WriteQueued {
             item: Some(container_payload(db)),
             ignored: false,
             message: "unchanged".into(),
-        });
+        }));
     }
-    let contract = db.get_file_contract_state(file_id).ok().flatten()?;
-    if !is_somebody_elses(db, SharedView::read(db), &contract) {
-        return None;
+    let view = SharedView::try_read(db)?;
+    let Some(contract) = contract_of(db, file_id)? else {
+        return Ok(None);
+    };
+    if !is_theirs(db, view, &contract)? {
+        return Ok(None);
     }
-    (contents || name_changed != Some(false) || parent_changed != Some(false)).then(|| refused("modify", LOOK_ONLY))
+    let changes = contents || name_changed != Some(false) || parent_changed != Some(false);
+    let on_its_way_out =
+        read_now(db.get_file(&contract.file_id))?.is_some_and(|entry| not_in_finder(view, &entry, &contract));
+    Ok((changes || on_its_way_out).then(|| refused("modify", LOOK_ONLY)))
 }
 
 /// What a person reads when a shared file did not open: never the text of the error, which can name the share. `category` is
-/// `hydrate_failure_category`'s. `None`: one of their own.
+/// `open_failure`'s. `None`: one of their own.
 pub(super) fn open_words(db: &StateDb, file_id: &str, category: &str) -> Option<&'static str> {
-    let shared = db.get_file_contract_state(file_id).ok().flatten()?.namespace == Namespace::SharedWithMe;
-    (IN_FINDER && shared).then_some(match category {
-        "not_found" | "forbidden" => NO_LONGER,
+    let words = match category {
+        "not_found" | "forbidden" | "share_ended" => NO_LONGER,
         "other" => NOT_YET,
+        "locked" => UNLOCK,
         _ => NOT_NOW,
-    })
+    };
+    let of_a_share = || -> rusqlite::Result<Option<&'static str>> {
+        if !IN_FINDER {
+            return Ok(None);
+        }
+        Ok(match contract_of(db, file_id)? {
+            Some(contract) => (contract.namespace == Namespace::SharedWithMe).then_some(words),
+            None => was_shared(db, file_id)?.then_some(NO_LONGER),
+        })
+    };
+    // Whose it is could not be read: words that fit any file.
+    of_a_share().unwrap_or(Some(NOT_NOW))
 }
