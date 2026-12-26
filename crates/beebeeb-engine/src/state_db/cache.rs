@@ -242,7 +242,7 @@ impl StateDb {
     /// macOS Trash view keeps its marker even after its content lands).
     pub fn mark_cached(&self, file_id: &str, cache_path: &str, cache_bytes: i64, opened_at: i64) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE files
              SET cache_path = ?2,
                  cache_bytes = ?3,
@@ -252,8 +252,8 @@ impl StateDb {
                     ELSE 'local'
                  END
              WHERE file_id = ?1",
-            params![file_id, cache_path, cache_bytes.max(0), opened_at],
-        )?;
+        )?
+        .execute(params![file_id, cache_path, cache_bytes.max(0), opened_at])?;
         Ok(())
     }
     /// Win-16: the files the downloaded limit makes online only on Windows, oldest opened first, until what the

@@ -760,20 +760,19 @@ impl StateDb {
         // gating etc.) — record it so the replica's metadata version moves.
         // A no-op flip records nothing (compare first).
         let old_status: Option<String> = tx
-            .query_row("SELECT status FROM files WHERE file_id = ?1", params![file_id], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT status FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |row| row.get(0))
             .optional()?;
         // Win-16: a row made online only has no bytes here, so its counted bytes go with it (the size-mismatch fix
         // and a streamed fetch that did not land whole flip rows back this way). Any other flip keeps them: an edit's
         // upload leaves the bytes on disk, and its landing puts the row back to `local` without counting them again.
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE files SET status = ?1,
                  cache_path = CASE WHEN ?1 = 'cloud_only' THEN NULL ELSE cache_path END,
                  cache_bytes = CASE WHEN ?1 = 'cloud_only' THEN 0 ELSE cache_bytes END
              WHERE file_id = ?2",
-            params![status.as_str(), file_id],
-        )?;
+        )?
+        .execute(params![status.as_str(), file_id])?;
         if old_status.as_deref() != Some(status.as_str()) {
             record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
@@ -787,13 +786,15 @@ impl StateDb {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Win-16: as [`Self::set_status`], a row made online only loses its counted bytes.
-        let changed = tx.execute(
-            "UPDATE files SET status = ?3,
-                 cache_path = CASE WHEN ?3 = 'cloud_only' THEN NULL ELSE cache_path END,
-                 cache_bytes = CASE WHEN ?3 = 'cloud_only' THEN 0 ELSE cache_bytes END
-             WHERE file_id = ?1 AND status = ?2",
-            params![file_id, expected.as_str(), status.as_str()],
-        )? == 1;
+        let changed = tx
+            .prepare_cached(
+                "UPDATE files SET status = ?3,
+                     cache_path = CASE WHEN ?3 = 'cloud_only' THEN NULL ELSE cache_path END,
+                     cache_bytes = CASE WHEN ?3 = 'cloud_only' THEN 0 ELSE cache_bytes END
+                 WHERE file_id = ?1 AND status = ?2",
+            )?
+            .execute(params![file_id, expected.as_str(), status.as_str()])?
+            == 1;
         if changed && expected != status {
             record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
@@ -983,10 +984,11 @@ impl StateDb {
     pub fn set_uploading_unless_trashing(&self, file_id: &str) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let flipped = tx.execute(
-            "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status NOT IN ('uploading', 'trashing')",
-            params![file_id],
-        )?;
+        let flipped = tx
+            .prepare_cached(
+                "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status NOT IN ('uploading', 'trashing')",
+            )?
+            .execute(params![file_id])?;
         if flipped == 1 {
             record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
