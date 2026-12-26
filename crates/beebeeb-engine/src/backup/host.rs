@@ -333,6 +333,8 @@ pub struct DesktopBackupHost {
     digests: Option<SharedDigestCache>,
     /// fd-18: this tick's one digest read of the device folder and the walks it decided.
     round: tokio::sync::Mutex<Option<DigestRound>>,
+    /// This tick's folders of files handed over, and whether a rule leaves each out ([`Self::in_skipped_folder`]).
+    skipped_folders: std::sync::Mutex<HashMap<std::path::PathBuf, bool>>,
 }
 
 impl DesktopBackupHost {
@@ -347,6 +349,7 @@ impl DesktopBackupHost {
             ops: tokio::sync::Mutex::default(),
             digests: None,
             round: tokio::sync::Mutex::default(),
+            skipped_folders: std::sync::Mutex::default(),
         }
     }
 
@@ -361,6 +364,14 @@ impl DesktopBackupHost {
             }
         }
         Ok(!db.backup_records(&key).map_err(db_error("records"))?.is_empty())
+    }
+
+    /// Whether a rule leaves out a folder `req`'s file is in. The pass's skips can be some minutes old, so a folder
+    /// made since (`node_modules`) is not among them.
+    fn in_skipped_folder(&self, req: &UploadRequest) -> bool {
+        self.skipped_folders
+            .lock()
+            .is_ok_and(|mut seen| super::skips::in_skipped_folder(&req.source_path, &req.key, &mut seen))
     }
 
     /// fd-12: the regular pass lists only the folders whose digest changed, the rest from `cache` (the scheduler's,
@@ -1098,6 +1109,11 @@ impl BackupHost for DesktopBackupHost {
     }
 
     async fn enqueue_upload(&self, req: UploadRequest) -> Result<(), HostError> {
+        if self.in_skipped_folder(&req) {
+            // Not sent; the next pass looks at the folder again and lists it with what is left out.
+            super::skips::forget_scan(&req.category.key());
+            return Ok(());
+        }
         match self
             .bridge
             .enqueue_backup_upload(&req)

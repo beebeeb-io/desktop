@@ -6,7 +6,7 @@
 //! the pass's `exclude`, so core's walk reports each as a skip and uploads nothing from it. Copies already
 //! uploaded stay: nothing here deletes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -389,6 +389,27 @@ fn scan(dir: &Path, rules: &Rules<'_>, depth: usize, out: &mut SourceScan) {
             _ => scan(&path, rules, depth + 1, out),
         }
     }
+}
+
+/// Whether a rule leaves out one of the folders `file` is in, inside its backed-up folder (`key`: its path there), and
+/// the person did not choose to back it up anyway. `seen`: the folders asked about before, so each is read once a pass.
+pub fn in_skipped_folder(file: &Path, key: &str, seen: &mut HashMap<PathBuf, bool>) -> bool {
+    let depth = key.split('/').count().saturating_sub(1);
+    let Some(root) = file.ancestors().nth(depth + 1) else {
+        return false;
+    };
+    file.ancestors().skip(1).take(depth).any(|dir| {
+        if let Some(known) = seen.get(dir) {
+            return *known;
+        }
+        let caches = std::env::var_os("HOME").map(|home| Path::new(&home).join("Library").join("Caches"));
+        let left_out = dir.file_name().is_some_and(|name| skip_rule(dir, &name.to_string_lossy(), caches.as_deref()).is_some())
+            && !dir
+                .strip_prefix(root)
+                .is_ok_and(|inside| allowed_folders().iter().any(|allowed| allowed.ends_with(inside)));
+        seen.insert(dir.to_path_buf(), left_out);
+        left_out
+    })
 }
 
 fn skip_rule(path: &Path, name: &str, caches: Option<&Path>) -> Option<(SkipKind, String)> {
