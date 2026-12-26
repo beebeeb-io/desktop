@@ -143,7 +143,7 @@ impl EngineBridge {
             return Ok(true);
         }
         let hhmm = chrono::Local::now().format("%H.%M").to_string();
-        let device = super::keep_both_edit::device_in_name();
+        let device = device_in_name();
         let Some((_, hash)) = self.copy_held_beside(sync_root, place, &device, &hhmm) else {
             return Ok(false);
         };
@@ -273,4 +273,14 @@ impl EngineBridge {
         let _ = std::fs::remove_file(&temp);
         None
     }
+}
+
+/// This computer's name in the name of a copy; a name that no file may have, or none, is "this PC".
+pub(super) fn device_in_name() -> String {
+    crate::runner::device_name()
+        .map(|name| name.trim().to_string())
+        .filter(|name| {
+            !name.is_empty() && !name.contains(|c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        })
+        .unwrap_or_else(|| device_word!().to_string())
 }

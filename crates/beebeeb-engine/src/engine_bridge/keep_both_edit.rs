@@ -23,6 +23,7 @@
 //! rename made elsewhere waits (`entry_found.rs`); the copy is made beside it. A Mac's edits come from Finder with a write id and their own window: not here.
 
 use super::*;
+use super::held_exits::device_in_name;
 use super::hydrate::ServerContent;
 use crate::state_db::{PlaceHolds, RefusedEdit, RefusingVersion};
 use std::time::Instant;
@@ -545,16 +546,6 @@ impl EngineBridge {
 /// try finds what a stop left. Its name is never sent.
 fn temp_beside(edit: &RefusedEdit, place: &Path) -> Result<PathBuf, &'static str> {
     Ok(place.parent().ok_or("folder")?.join(format!(".{}.tmp", edit.file_id)))
-}
-
-/// This PC's name in the copy's; a name that no file may have, or none, is "this PC".
-pub(super) fn device_in_name() -> String {
-    crate::runner::device_name()
-        .map(|name| name.trim().to_string())
-        .filter(|name| {
-            !name.is_empty() && !name.contains(|c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-        })
-        .unwrap_or_else(|| device_word!().to_string())
 }
 
 /// The edit's place: where the file's entry is on this PC, through none of its other names, in a folder that is there.
