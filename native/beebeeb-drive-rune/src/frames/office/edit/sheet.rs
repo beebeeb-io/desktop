@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
 use beebeeb_office_protocol::office::{CellRange, EditOp};
 use rune::{Drag, Key, KeyEvent, Phase, TextEdit, Tx, el, text_input};
+use zeroize::Zeroizing;
 
 use crate::theme::scale::space;
 use crate::State;
@@ -140,6 +141,12 @@ fn typed_in(grid: &SheetGrid) -> String {
 /// The words typed so far (a copy).
 pub fn typed(s: &State) -> String {
     with(s, |g| g.edit.text.clone())
+}
+
+/// Words are being typed in a cell that the workbook does not have yet.
+pub fn holds_typed(ui: &viewers::Ui) -> bool {
+    let Body::Sheet(view) = &ui.file.body else { return false };
+    editing_in(&ui.office.grid).is_some() && typed_in(&ui.office.grid) != sheets::formula_text(view)
 }
 
 /// Drop what was typed, overwriting it first, and the pointer's hold: the file closed, or the editor is not shown.
@@ -524,6 +531,50 @@ pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
     true
 }
 
+/// Words the editor did not take for a cell after all (a formula with a mistake in it, a protected cell).
+pub struct Refused {
+    pub sheet: u32,
+    pub cell: Cell,
+    pub words: Zeroizing<String>,
+}
+
+thread_local! {
+    /// The last words refused, on their way from the source's answers to [`give_back`] (both on the window's thread).
+    static REFUSED: RefCell<Option<Refused>> = const { RefCell::new(None) };
+}
+
+/// The editor refused `words`; `None`: the document is closed, nothing of it stays here.
+pub(crate) fn set_refused(words: Option<Refused>) {
+    REFUSED.with(|refused| *refused.borrow_mut() = words);
+}
+
+/// Words the editor refused are in the cell's editor again, with a line saying so. The line alone when there is nothing to
+/// give back: an emptied cell, another sheet open, or another cell being typed in by now. `true`: there were some.
+pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
+    let Some(Refused { sheet, cell, words }) = REFUSED.with(|refused| refused.borrow_mut().take()) else {
+        return false;
+    };
+    ui.toast = Some(NOT_TAKEN.to_string());
+    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
+    let Body::Sheet(view) = &mut ui.file.body else { return true };
+    if words.is_empty() || typing || view.sheet != sheet {
+        return true;
+    }
+    select(view, cell, cell);
+    reveal(view, cell, room);
+    sheets_scroll::follow(view, tx);
+    on(&ui.office.grid, |g| {
+        g.edit.replace_text(words.to_string());
+        g.edit.focused = true;
+        g.editing = Some(Editing {
+            sheet,
+            cell,
+            in_bar: false,
+        });
+    });
+    true
+}
+
 /// The no-plan screen comes over the window: the words typed so far become the cell's, so they are in the draft and
 /// count as unsaved. Words the helper did not take stay in the editor ([`editing`] still says so).
 pub fn keep_typed(s: &mut State) {
@@ -543,8 +594,54 @@ pub fn keep_typed(s: &mut State) {
     }
 }
 
-/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels. The
-/// rest are the field's. `true`: taken.
+/// The words being typed in a cell become the cell's, with one `SetCell`. Words the helper does not take stay in the
+/// editor, with a line saying why. `true`: they are sent.
+pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
+    let Some(at) = editing_in(&ui.office.grid) else { return false };
+    let text = typed_in(&ui.office.grid);
+    if text.len() > MAX_OP_TEXT_BYTES {
+        ui.toast = Some(TOO_LONG.to_string());
+        return false;
+    }
+    let op = EditOp::SetCell {
+        sheet: at.sheet,
+        row: at.cell.row,
+        col: at.cell.col,
+        text,
+    };
+    let (source, id) = ui.edit_source();
+    let id = id.to_string();
+    if !source.edit(&id, op) {
+        if !super::recovery::answer_first(ui) {
+            ui.toast = Some(NOT_TAKEN.to_string());
+        }
+        return false;
+    }
+    on(&ui.office.grid, |g| {
+        g.edit.clear();
+        g.edit.focused = false;
+        g.editing = None;
+        g.wants_focus = true;
+    });
+    true
+}
+
+/// Save, with words being typed in a cell: they go to the cell first, and the save is asked when the editor answered
+/// them (`edit::poll`), so it holds them. `false`: no cell is being typed in.
+pub fn save_typed(ui: &mut viewers::Ui) -> bool {
+    if editing_in(&ui.office.grid).is_none() {
+        return false;
+    }
+    if keep_typed_in(ui)
+        && let Some(edit) = ui.office.edit.as_mut()
+    {
+        edit.save_typed = Some((edit.revision, std::time::Instant::now()));
+    }
+    true
+}
+
+/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels, Save
+/// keeps the words and saves. The rest are the field's. `true`: taken.
 pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let back = ev.mods.shift;
     match ev.key {
@@ -553,6 +650,11 @@ pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if editing(s).is_some() => {
             cancel(s, tx);
             true
+        }
+        Key::Command('s') if !ev.mods.alt && !ev.mods.shift => {
+            let taken = viewers::ui(s).is_some_and(save_typed);
+            take_focus(s, tx);
+            taken
         }
         _ => false,
     }
@@ -774,7 +876,7 @@ pub fn current_cell_key(cell: Cell) -> String {
 /// The surface lying over the grid for the frame drawn with `geometry`, in a grid of `room` points of cells: the keys,
 /// the pointer, and the cell editor over the current cell while it is open there.
 pub fn layer(grid: &SheetGrid, view: &SheetView, geometry: Geometry, room: (f32, f32), t: &Theme) -> rune::El {
-    // Words typed on another sheet are not this one's: a tab was pressed, so they go.
+    // Words typed on another sheet are not this one's (a tab's press keeps them first, `sheets_tabs::open_sheet`).
     if editing_in(grid).is_some_and(|e| e.sheet != view.sheet) {
         on(grid, reset_grid);
     }
