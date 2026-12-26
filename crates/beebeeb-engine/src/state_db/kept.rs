@@ -149,6 +149,16 @@ impl StateDb {
         rows.collect()
     }
 
+    /// The ids of everything below the folder at `path`, read through the path index as [`Self::kept_files_below`].
+    pub(crate) fn ids_below(&self, path: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT file_id FROM files WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![path], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Every kept row (files and folders, a kept folder's contents included), by path, with nothing else of the file
     /// list: one query.
     pub fn kept_rows(&self) -> Result<Vec<FileEntry>> {

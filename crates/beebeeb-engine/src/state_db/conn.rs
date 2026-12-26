@@ -9,13 +9,14 @@ pub(super) fn upsert_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
     // metadata sweeps re-upsert every row every tick, and recording every
     // one would advance the anchor with no real change — and (c) carry
     // the old parent for reparent detection.
-    let old: Option<(String, String, i64, i64, i64, Option<String>)> = conn
+    type Old = (String, String, i64, i64, i64, Option<String>, bool);
+    let old: Option<Old> = conn
         .prepare_cached(
-            "SELECT path, status, size_bytes, modified_at, remote_updated_at, parent_id
+            "SELECT path, status, size_bytes, modified_at, remote_updated_at, parent_id, content_hash IS ?2
              FROM files WHERE file_id = ?1",
         )?
         .query_row(
-            params![e.file_id],
+            params![e.file_id, e.content_hash],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -24,10 +25,26 @@ pub(super) fn upsert_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
                     row.get(3)?,
                     row.get(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
+    let changed = match &old {
+        None => true,
+        Some((path, status, size, modified_at, remote_updated_at, ..)) => {
+            path != &e.path
+                || status != e.status.as_str()
+                || *size != e.size_bytes
+                || *modified_at != e.modified_at
+                || *remote_updated_at != e.remote_updated_at
+        }
+    };
+    // A full list names every row of the account again: one that says what is here already writes nothing, or each of
+    // them would go to the disk with its entry in every index.
+    if !changed && matches!(&old, Some((.., true))) {
+        return Ok(());
+    }
     conn.prepare_cached(
         "INSERT INTO files (file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -46,26 +63,16 @@ pub(super) fn upsert_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
             e.content_hash,
             e.remote_updated_at
         ])?;
-    let changed = match &old {
-        None => true,
-        Some((path, status, size, modified_at, remote_updated_at, _)) => {
-            path != &e.path
-                || status != e.status.as_str()
-                || *size != e.size_bytes
-                || *modified_at != e.modified_at
-                || *remote_updated_at != e.remote_updated_at
-        }
-    };
     // Task 2523: a queued hydrate writes where the file is now, never at the place it left (a pull's
     // remote rename or move, a parent folder's, a shared row's), as `enqueue_local_rename` does for a local rename.
     if let Some((old_path, ..)) = &old
         && old_path != &e.path
     {
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE operation_queue SET target_path = ?2
              WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL AND target_path != ?2",
-            params![e.file_id, e.path],
-        )?;
+        )?
+        .execute(params![e.file_id, e.path])?;
     }
     if changed {
         // A path change is a rename OR a move; Reparented carries the old
@@ -74,7 +81,7 @@ pub(super) fn upsert_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
         // parent.
         let (kind, old_parent): (FpChangeKind, Option<String>) = match &old {
             None => (FpChangeKind::Created, None),
-            Some((old_path, _, _, _, _, old_parent)) => {
+            Some((old_path, _, _, _, _, old_parent, _)) => {
                 if old_path != &e.path {
                     (FpChangeKind::Reparented, old_parent.clone())
                 } else {
@@ -172,12 +179,11 @@ pub(super) fn relative_path_under_conn<C: std::ops::Deref<Target = Connection>>(
 /// Spec §7.2 (final review): `file_id` has a queued or parked File Provider write (an upload
 /// with a write id). The path sweeps never delete such a row.
 pub(super) fn has_finder_write_conn<C: std::ops::Deref<Target = Connection>>(conn: &C, file_id: &str) -> Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM operation_queue
                         WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file'))",
-        params![file_id],
-        |row| row.get(0),
-    )
+    )?
+    .query_row(params![file_id], |row| row.get(0))
 }
 
 /// Whether a sign-out closed Finder accepts, read inside the caller's transaction (spec 2026-10-10 §15 question 3).
@@ -580,15 +586,14 @@ pub(super) fn delete_file_conn<C: std::ops::Deref<Target = Connection>>(conn: &C
     // Task 1697: capture the parent BEFORE the delete — the change row is
     // what tells the replica's materialized filter where the item was.
     let old_parent: Option<String> = conn
-        .query_row(
-            "SELECT parent_id FROM files WHERE file_id = ?1",
-            params![file_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
+        .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
+        .query_row(params![file_id], |row| row.get::<_, Option<String>>(0))
         .optional()?
         .flatten();
-    conn.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
-    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![file_id])?;
+    // A folder's items come here one by one, and each prepare of a delete prepares every trigger of `files` with it.
+    conn.prepare_cached("DELETE FROM files WHERE file_id = ?1")?.execute(params![file_id])?;
+    conn.prepare_cached("DELETE FROM trash_undo_folders WHERE folder_id = ?1")?
+        .execute(params![file_id])?;
     record_file_change_conn(conn, file_id, FpChangeKind::Deleted, old_parent)?;
     Ok(())
 }
@@ -603,23 +608,18 @@ pub(super) fn set_file_contract_state_conn<C: std::ops::Deref<Target = Connectio
     // so the materialized filter can test old-or-new. Other contract
     // metadata changes (kind, current_version, content_type) record a
     // plain modified. A no-op write records nothing.
-    let old: Option<(Option<String>, String, String, i64)> = conn
-        .prepare_cached(
-            "SELECT parent_id, item_kind, content_type, current_version
-             FROM files WHERE file_id = ?1",
-        )?
-        .query_row(
-            params![state.file_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .optional()?;
+    let Some(old) = get_file_contract_state_conn(conn, &state.file_id)? else {
+        return Ok(());
+    };
+    // As in `upsert_file_conn`: a full list says of nearly every row what is here already. The time of the last look
+    // (`last_sync_at`) is written with a change only: nothing reads it, and alone it would write every row of the account.
+    if (FileContractState {
+        last_sync_at: old.last_sync_at,
+        ..state.clone()
+    }) == old
+    {
+        return Ok(());
+    }
     conn.prepare_cached(
         "UPDATE files SET
            namespace = ?2,
@@ -661,16 +661,14 @@ pub(super) fn set_file_contract_state_conn<C: std::ops::Deref<Target = Connectio
             state.last_sync_at,
             state.owner_email,
         ])?;
-    if let Some((old_parent, old_kind, old_content_type, old_version)) = old {
-        let parent_changed = old_parent != state.parent_id;
-        let metadata_changed = old_kind != state.item_kind.as_str()
-            || old_content_type != state.content_type.clone().unwrap_or_default()
-            || old_version != state.current_version;
-        if parent_changed {
-            record_file_change_conn(conn, &state.file_id, FpChangeKind::Reparented, old_parent)?;
-        } else if metadata_changed {
-            record_file_change_conn(conn, &state.file_id, FpChangeKind::Modified, None)?;
-        }
+    let parent_changed = old.parent_id != state.parent_id;
+    let metadata_changed = old.item_kind != state.item_kind
+        || old.content_type.unwrap_or_default() != state.content_type.clone().unwrap_or_default()
+        || old.current_version != state.current_version;
+    if parent_changed {
+        record_file_change_conn(conn, &state.file_id, FpChangeKind::Reparented, old.parent_id)?;
+    } else if metadata_changed {
+        record_file_change_conn(conn, &state.file_id, FpChangeKind::Modified, None)?;
     }
     Ok(())
 }

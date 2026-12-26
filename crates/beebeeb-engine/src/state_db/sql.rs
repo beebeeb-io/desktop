@@ -973,6 +973,9 @@ pub(super) fn write_owner(conn: &Connection, owner: &crate::account_binding::Ide
 /// for the same reason and are not counted either, nor
 /// are the first-time guide marks (`guide_mark`). The saved "Available offline" marks have a table of their own, which is
 /// in neither list (`kept_marks`).
+///
+/// Counted, not only asked whether there is one: reading every table to its end is also how a damaged file is found
+/// (`local_state::move_corrupt_state_db_aside`).
 pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
     let mut rows: i64 = conn.query_row(
         &format!(

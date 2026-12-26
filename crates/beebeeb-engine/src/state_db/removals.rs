@@ -30,11 +30,8 @@ pub(super) fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> r
 
 pub(super) fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
     let row = conn
-        .query_row(
-            &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
-            params![file_id],
-            pruned_row,
-        )
+        .prepare_cached(&format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"))?
+        .query_row(params![file_id], pruned_row)
         .optional()?;
     Ok(with_places_conn(conn, row.into_iter().collect())?.pop())
 }
@@ -68,8 +65,18 @@ pub(super) fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) 
         .query_row(params![root.file_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?
         .unwrap_or_else(|| ("my_files".to_string(), None));
-    const OF_ITS_KIND: &str = "(namespace = ?4 AND (namespace = 'my_files' OR shared_root_id IS ?5))";
-    let mut stmt = conn.prepare(&format!(
+    // `+`: never through the namespace's index, which holds every row of the account. What is in the folder is found by
+    // its parent, and a row without one among the rows that have none.
+    const OF_ITS_KIND: &str = "(+namespace = ?4 AND (namespace = 'my_files' OR shared_root_id IS ?5))";
+    let by_its_path = format!(
+        "{OF_ITS_KIND}
+         AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
+         AND NOT EXISTS (
+             SELECT 1 FROM files o
+             WHERE o.file_id != ?2 AND o.item_kind = 'folder'
+               AND trim(o.path, '/') = ?1)"
+    );
+    let mut stmt = conn.prepare_cached(&format!(
         "WITH RECURSIVE sub(file_id) AS (
              SELECT file_id FROM files WHERE parent_id = ?2
              UNION
@@ -78,12 +85,8 @@ pub(super) fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) 
          SELECT {PRUNED_ROW_COLUMNS} FROM files
          WHERE file_id != ?2
            AND ((file_id IN (SELECT file_id FROM sub) AND (?3 OR {OF_ITS_KIND}))
-                OR ((parent_id IS NULL OR parent_id = '') AND {OF_ITS_KIND}
-                    AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM files o
-                        WHERE o.file_id != ?2 AND o.item_kind = 'folder'
-                          AND trim(o.path, '/') = ?1)))
+                OR (parent_id IS NULL AND {by_its_path})
+                OR (parent_id = '' AND {by_its_path}))
          ORDER BY length(path) DESC, path DESC"
     ))?;
     let rows = stmt
@@ -95,13 +98,33 @@ pub(super) fn subtree_conn(conn: &Connection, root: &PrunedRow, inside: Inside) 
     with_places_conn(conn, rows)
 }
 
+/// The folder the row `file_id` is in now, read before its delete: the change log names it.
+fn old_parent_of(conn: &Connection, file_id: &str) -> Option<String> {
+    conn.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_row(params![file_id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+        })
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+/// Delete the row `file_id` alone. A folder's items go one by one, and each prepare of a delete prepares every trigger of
+/// `files` with it, so the statement is kept.
+fn delete_row_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    conn.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
+        .execute(params![file_id])?;
+    Ok(())
+}
+
 /// Mark the row `file_id` `Trashing`, with its change-log row. `false`: it is already, or there is no such row. A no-op
 /// mints no change row (same contract as `set_status`).
 pub(super) fn mark_trashing_conn(conn: &Connection, file_id: &str) -> Result<bool> {
-    let marked = conn.execute(
-        "UPDATE files SET status = 'trashing' WHERE file_id = ?1 AND status != 'trashing'",
-        params![file_id],
-    )? == 1;
+    let marked = conn
+        .prepare_cached("UPDATE files SET status = 'trashing' WHERE file_id = ?1 AND status != 'trashing'")?
+        .execute(params![file_id])?
+        == 1;
     if marked {
         record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
     }
@@ -137,18 +160,15 @@ pub(super) fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Resu
     // that happen to sit in the subtree (e.g. a child the local
     // flow never parked), and a no-op must not mint a change row.
     let status: String = conn
-        .query_row(
-            "SELECT status FROM files WHERE file_id = ?1",
-            params![row.file_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT status FROM files WHERE file_id = ?1")?
+        .query_row(params![row.file_id], |r| r.get(0))
         .optional()?
         .unwrap_or_default();
     if status != FileStatus::Trashing.as_str() {
         return Ok(false);
     }
     // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE files SET status = CASE
              WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
                   AND EXISTS (SELECT 1 FROM operation_queue o
@@ -156,15 +176,17 @@ pub(super) fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Resu
                                 AND o.write_id IS NULL AND o.origin != 'backup')
              THEN ?3 ELSE ?1 END
          WHERE file_id = ?2",
-        params![
-            FileStatus::CloudOnly.as_str(),
-            row.file_id,
-            FileStatus::Uploading.as_str()
-        ],
-    )?;
+    )?
+    .execute(params![
+        FileStatus::CloudOnly.as_str(),
+        row.file_id,
+        FileStatus::Uploading.as_str()
+    ])?;
     // Moved to the Trash again it is a new trash, not one of an older version.
-    conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
-    conn.execute("DELETE FROM trash_undo_folders WHERE folder_id = ?1", params![row.file_id])?;
+    conn.prepare_cached("DELETE FROM settling_trash WHERE file_id = ?1")?
+        .execute(params![row.file_id])?;
+    conn.prepare_cached("DELETE FROM trash_undo_folders WHERE folder_id = ?1")?
+        .execute(params![row.file_id])?;
     super::files::record_out_of_trash_conn(conn, &row.file_id)?;
     Ok(true)
 }
@@ -298,13 +320,13 @@ impl StateDb {
             let old = root.path.trim_matches('/');
             let leaf = old.rsplit('/').next().unwrap_or(old);
             for row in flipped.iter().chain(std::iter::once(&root)) {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
                                              || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
                      WHERE file_id = ?1
                        AND (TRIM(path, '/') = ?2 OR substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/')",
-                    params![row.file_id, old, leaf],
-                )?;
+                )?
+                .execute(params![row.file_id, old, leaf])?;
             }
             tx.execute("UPDATE files SET parent_id = NULL WHERE file_id = ?1", params![root.file_id])?;
         }
@@ -315,11 +337,11 @@ impl StateDb {
             // A restore made here: a list asked for before it does not know it (`prune_absent`'s freshness cutoff). A
             // row the server never had keeps its 0.
             for row in &flipped {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE files SET remote_updated_at = MAX(remote_updated_at, CAST(strftime('%s', 'now') AS INTEGER))
                      WHERE file_id = ?1 AND remote_updated_at > 0",
-                    params![row.file_id],
-                )?;
+                )?
+                .execute(params![row.file_id])?;
             }
         }
         tx.commit()?;
@@ -330,7 +352,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT {PRUNED_ROW_COLUMNS} FROM files
-             WHERE status = 'trashing' AND namespace = 'my_files'
+             WHERE status = 'trashing' AND +namespace = 'my_files'
                AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
              ORDER BY length(path) DESC, path DESC"
         ))?;
@@ -387,26 +409,16 @@ impl StateDb {
         // Task 1697: capture each removed row's parent BEFORE its delete —
         // the change log must tell the replica's materialized filter where
         // each deleted item lived. (parent_id read per row inside the tx.)
-        let old_parent_of = |tx: &Connection, file_id: &str| -> Option<String> {
-            tx.query_row(
-                "SELECT parent_id FROM files WHERE file_id = ?1",
-                params![file_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .flatten()
-        };
         // Slice 58: a removed row must not be named by a queued operation any more. The
         // reconcile path enforces the same invariant (nothing names a dropped row); a
         // terminal-failed op would otherwise keep the row in `waiting_rows` forever.
         let drop_ops = |tx: &Connection, file_id: &str| -> rusqlite::Result<()> {
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM upload_resume WHERE op_id IN (SELECT op_id FROM operation_queue WHERE file_id = ?1)",
-                params![file_id],
-            )?;
-            tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
+            )?
+            .execute(params![file_id])?;
+            tx.prepare_cached("DELETE FROM operation_queue WHERE file_id = ?1")?
+                .execute(params![file_id])?;
             Ok(())
         };
         for mut d in inside {
@@ -416,7 +428,7 @@ impl StateDb {
                 continue;
             }
             let old_parent = old_parent_of(&tx, &d.file_id);
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+            delete_row_conn(&tx, &d.file_id)?;
             drop_ops(&tx, &d.file_id)?;
             record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
             d.was_trashing = d.was_trashing || all_put_back || put_back.contains(&d.file_id);
@@ -427,7 +439,7 @@ impl StateDb {
         // is kept where it is: the edit wins, and the save re-creates the file under its id.
         if !has_finder_write_conn(&tx, &root.file_id)? {
             let root_old_parent = old_parent_of(&tx, &root.file_id);
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![root.file_id])?;
+            delete_row_conn(&tx, &root.file_id)?;
             drop_ops(&tx, &root.file_id)?;
             record_file_change_conn(&tx, &root.file_id, FpChangeKind::Deleted, root_old_parent)?;
             root.was_trashing = root.was_trashing || all_put_back;
@@ -638,7 +650,9 @@ impl StateDb {
                     if has_finder_write_conn(&tx, &d.file_id)? {
                         continue;
                     }
-                    tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+                    let old_parent = old_parent_of(&tx, &d.file_id);
+                    delete_row_conn(&tx, &d.file_id)?;
+                    record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
                     removed.push(d);
                 }
             }
@@ -652,7 +666,8 @@ impl StateDb {
             if has_finder_write_conn(&tx, &child.file_id)? {
                 continue;
             }
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![child.file_id])?;
+            delete_row_conn(&tx, &child.file_id)?;
+            record_file_change_conn(&tx, &child.file_id, FpChangeKind::Deleted, Some(folder_id.to_string()))?;
             removed.push(child);
         }
         rehome_orphaned_writes_conn(&tx)?;
@@ -748,7 +763,13 @@ impl StateDb {
         // `Trashing` are that trash view's folder content (same server trash)
         // and are equally protected. Removal converges through the server's
         // `file_delete` (permanent) / `file_restore` ops instead.
-        let candidates: Vec<PrunedRow> = {
+        let to_restore = put_back_conn(&tx, true)?;
+        let put_back = put_back_conn(&tx, false)?;
+        // Counted, and only what the list does not name is held: that is nearly nothing of an account's hundreds of
+        // thousands of rows.
+        let mut local_prunable = 0usize;
+        let mut absent: Vec<PrunedRow> = Vec::new();
+        {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {PRUNED_ROW_COLUMNS} FROM files
                  WHERE namespace = 'my_files'
@@ -761,18 +782,24 @@ impl StateDb {
                        SELECT file_id FROM operation_queue WHERE file_id IS NOT NULL
                    )"
             ))?;
-            let rows = stmt.query_map(params![snapshot_fetched_at], pruned_row)?;
-            rows.collect::<Result<Vec<_>>>()?
-        };
+            let mut rows = stmt.query(params![snapshot_fetched_at])?;
+            while let Some(row) = rows.next()? {
+                local_prunable += 1;
+                let file_id = row.get_ref(0)?.as_str()?;
+                if !seen_file_ids.contains(file_id) && !to_restore.contains(file_id) {
+                    absent.push(pruned_row(row)?);
+                }
+            }
+        }
 
         // Empty-snapshot guard: if the snapshot says "nothing exists" but we DO
         // have prunable own-tree rows, the snapshot is almost certainly degraded
         // (empty 200, replica lag, or an unannounced pagination cut). Fail closed
         // — refuse to prune the entire tree on a single suspicious empty list.
-        if seen_file_ids.is_empty() && !candidates.is_empty() {
+        if seen_file_ids.is_empty() && local_prunable > 0 {
             tx.rollback()?;
             tracing::warn!(
-                local_prunable = candidates.len(),
+                local_prunable,
                 "prune_absent: refusing to prune — empty snapshot against a non-empty own-tree (suspected degraded snapshot)"
             );
             return Ok(Vec::new());
@@ -784,12 +811,6 @@ impl StateDb {
         let mut removed_ids: HashSet<String> = HashSet::new();
         let mut pruned: Vec<PrunedRow> = Vec::new();
 
-        let to_restore = put_back_conn(&tx, true)?;
-        let put_back = put_back_conn(&tx, false)?;
-        let absent = candidates
-            .into_iter()
-            .filter(|row| !seen_file_ids.contains(&row.file_id) && !to_restore.contains(&row.file_id))
-            .collect();
         for mut row in with_places_conn(&tx, absent)? {
             if !removed_ids.insert(row.file_id.clone()) {
                 continue; // already removed as a descendant of an earlier folder
@@ -821,17 +842,8 @@ impl StateDb {
                         continue;
                     }
                     if removed_ids.insert(d.file_id.clone()) {
-                        let old_parent = tx
-                            .query_row(
-                                "SELECT parent_id FROM files WHERE file_id = ?1",
-                                params![d.file_id],
-                                |row| row.get::<_, Option<String>>(0),
-                            )
-                            .optional()
-                            .ok()
-                            .flatten()
-                            .flatten();
-                        tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+                        let old_parent = old_parent_of(&tx, &d.file_id);
+                        delete_row_conn(&tx, &d.file_id)?;
                         record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
                         d.was_trashing = put_back.contains(&d.file_id);
                         pruned.push(d);
@@ -839,17 +851,8 @@ impl StateDb {
                 }
             }
 
-            let old_parent = tx
-                .query_row(
-                    "SELECT parent_id FROM files WHERE file_id = ?1",
-                    params![row.file_id],
-                    |row2| row2.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .flatten();
-            tx.execute("DELETE FROM files WHERE file_id = ?1", params![row.file_id])?;
+            let old_parent = old_parent_of(&tx, &row.file_id);
+            delete_row_conn(&tx, &row.file_id)?;
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Deleted, old_parent)?;
             row.was_trashing = put_back.contains(&row.file_id);
             pruned.push(row);

@@ -327,16 +327,14 @@ impl StateDb {
         let mut touched = 0usize;
         for (file_id, status_opt, pin_opt) in deltas {
             if let Some(status) = status_opt {
-                touched += tx.execute(
-                    "UPDATE files SET status = ?1, last_sync_at = ?2 WHERE file_id = ?3",
-                    params![status.as_str(), now, file_id],
-                )?;
+                touched += tx
+                    .prepare_cached("UPDATE files SET status = ?1, last_sync_at = ?2 WHERE file_id = ?3")?
+                    .execute(params![status.as_str(), now, file_id])?;
             }
             if let Some(pin) = pin_opt {
-                touched += tx.execute(
-                    "UPDATE files SET pin_state = ?1 WHERE file_id = ?2",
-                    params![pin.as_str(), file_id],
-                )?;
+                touched += tx
+                    .prepare_cached("UPDATE files SET pin_state = ?1 WHERE file_id = ?2")?
+                    .execute(params![pin.as_str(), file_id])?;
             }
         }
         tx.commit()?;
@@ -356,26 +354,16 @@ impl StateDb {
     ) -> Result<SnapshotVersion> {
         let node_is_uploading: SnapshotNodeState = node_is_uploading.into();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        // Every item of a full list comes here, and nearly none has another version: a read, and no transaction.
+        if Self::version_a_node_moves_conn(&conn, file_id, node_version)?.is_none() {
+            return Ok(SnapshotVersion::Unchanged);
+        }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT status, current_version FROM files WHERE file_id = ?1",
-                params![file_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((status, current)) = row else {
+        let Some(current) = Self::version_a_node_moves_conn(&tx, file_id, node_version)? else {
             return Ok(SnapshotVersion::Unchanged);
         };
-        // A Conflict row owns its transitions; a Trashing row is leaving.
-        if status == FileStatus::Trashing.as_str() || status == FileStatus::Conflict.as_str() {
-            return Ok(SnapshotVersion::Unchanged);
-        }
-        let fill = current == 0 && node_version > 0;
-        let raise = current > 0 && node_version > current;
-        if !fill && !raise {
-            return Ok(SnapshotVersion::Unchanged);
-        }
+        let fill = current == 0;
+        let raise = !fill;
         if node_is_uploading.as_bool() {
             // The clear at the end of this tick then matches no row: the request stays.
             Self::request_resnapshot_conn(&tx)?;
@@ -437,6 +425,20 @@ impl StateDb {
         record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         tx.commit()?;
         Ok(outcome)
+    }
+    /// The version the row of `file_id` holds, when a snapshot node of `node_version` fills it (0) or raises it. `None`:
+    /// it does neither.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn version_a_node_moves_conn(conn: &Connection, file_id: &str, node_version: i64) -> Result<Option<i64>> {
+        let row: Option<(String, i64)> = conn
+            .prepare_cached("SELECT status, current_version FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        // A Conflict row owns its transitions; a Trashing row is leaving.
+        Ok(row
+            .filter(|(status, _)| status != FileStatus::Trashing.as_str() && status != FileStatus::Conflict.as_str())
+            .map(|(_, current)| current)
+            .filter(|current| *current >= 0 && node_version > *current))
     }
     pub(super) fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
         conn.query_row(
@@ -843,10 +845,19 @@ impl StateDb {
     /// runs on a delay so a slow replica can still page through recent
     /// history). NEVER touches `fp_sync_anchor`: the replica's cursor position
     /// must survive even after the changes it points past are gone.
+    ///
+    /// Asked after every signal: it reads the log from its oldest row to the first one that stays, never the whole of
+    /// it (a row per item of the account after a first list), and that list goes in parts, a part per signal.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn sweep_file_changes(&self, before_epoch: i64) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute("DELETE FROM fp_changes WHERE recorded_at < ?1", params![before_epoch])
+        conn.prepare_cached(
+            "DELETE FROM fp_changes
+              WHERE id < MIN(COALESCE((SELECT id FROM fp_changes WHERE recorded_at >= ?1 ORDER BY id LIMIT 1),
+                                      9223372036854775807),
+                             (SELECT id FROM fp_changes ORDER BY id LIMIT 1) + 20000)",
+        )?
+        .execute(params![before_epoch])
     }
     /// The persistent anchor cursor (per domain; one default domain today).
     /// `currentSyncAnchor` is served from here after extension process death.
@@ -1015,8 +1026,8 @@ impl StateDb {
         let resnapshot_requested = {
             let version_zero: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files f
-                  WHERE f.current_version = 0 AND f.item_kind = 'file' AND f.namespace = 'my_files'
-                    AND f.status != 'trashing'
+                  WHERE f.current_version = 0 AND f.item_kind = 'file' AND +f.namespace = 'my_files'
+                    AND +f.status != 'trashing'
                     AND NOT EXISTS (SELECT 1 FROM operation_queue q
                                     WHERE q.file_id = f.file_id
                                       AND CASE WHEN json_valid(q.metadata_json)

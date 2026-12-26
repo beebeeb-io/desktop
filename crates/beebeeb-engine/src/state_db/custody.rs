@@ -7,6 +7,9 @@ use super::*;
 /// to build would keep state.db from opening.
 pub(super) const PENDING_WRAP_SQL: &str =
     "CASE WHEN json_valid(record) THEN json_extract(record, '$.pending_owner_wrap') END IS NOT NULL";
+/// The shared folder a record belongs to; `idx_owned_keys_root` holds it, of the records that have one.
+pub(super) const RECORD_ROOT_SQL: &str =
+    "CASE WHEN json_valid(record) THEN json_extract(record, '$.shared_root_id') END";
 
 impl StateDb {
     /// One bounded maintenance pass per 30 seconds; account purge clears this clock.
@@ -242,16 +245,34 @@ impl StateDb {
     }
     /// The records with a wrap that was not posted yet, the blocked ones too.
     pub fn list_pending_owner_wraps(&self) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
-        self.owned_key_records_where(PENDING_WRAP_SQL)
+        self.owned_key_records_where(PENDING_WRAP_SQL, [])
     }
     pub fn list_owned_key_records(&self) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
-        self.owned_key_records_where("1")
+        self.owned_key_records_where("1", [])
     }
-    fn owned_key_records_where(&self, condition: &str) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+    /// The records of the shared folder `root` alone, by index: one folder's work never reads the records of the whole
+    /// account.
+    pub fn owned_key_records_of_root(&self, root: &str) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+        self.owned_key_records_where(&format!("{RECORD_ROOT_SQL} = ?1"), params![root])
+    }
+    /// The shared folders any record belongs to, of that index alone.
+    pub fn roots_of_owned_key_records(&self) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT DISTINCT {RECORD_ROOT_SQL} FROM owned_key_records WHERE {RECORD_ROOT_SQL} IS NOT NULL"
+        ))?;
+        let roots = stmt.query_map([], |row| row.get(0))?;
+        roots.collect()
+    }
+    fn owned_key_records_where(
+        &self,
+        condition: &str,
+        of: impl rusqlite::Params,
+    ) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!("SELECT record FROM owned_key_records WHERE {condition}"))?;
         let records = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map(of, |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>>>()?;
         records
             .into_iter()
