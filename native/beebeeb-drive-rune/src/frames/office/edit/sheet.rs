@@ -18,6 +18,7 @@
 // those blocks; nothing here draws a value that was not asked of the renderer.
 
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
 use beebeeb_office_protocol::office::{CellRange, EditOp};
@@ -63,6 +64,10 @@ pub struct Editing {
 struct Grid {
     editing: Option<Editing>,
     edit: TextEdit,
+    /// The cell's own words the editor opened on, as a hash (no copy of them is kept); `None`: it opened on a typed key.
+    /// A cell can hold more than it shows (a rounded number, words cut at their cap), so words nobody changed are never
+    /// sent.
+    opened_on: Option<u64>,
     /// A press on a cell holds the pointer: the drag extends the selection.
     dragging: bool,
     /// What the last frame drew, for the handlers that run between frames.
@@ -80,6 +85,7 @@ impl Grid {
         Grid {
             editing: None,
             edit: TextEdit::new(String::new()),
+            opened_on: None,
             dragging: false,
             geometry: Geometry::default(),
             room: (800.0, 600.0),
@@ -88,6 +94,17 @@ impl Grid {
             wants_focus: false,
         }
     }
+
+    /// The editor is open on the cell's own words, and they are as they were.
+    fn unchanged(&self) -> bool {
+        self.editing.is_some() && self.opened_on == Some(hash_of(&self.edit.text))
+    }
+}
+
+fn hash_of(words: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    words.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The window's one grid, held by the office UI state (`OfficeUi::grid`). Rune's text field reaches its `TextEdit`
@@ -145,8 +162,7 @@ pub fn typed(s: &State) -> String {
 
 /// Words are being typed in a cell that the workbook does not have yet.
 pub fn holds_typed(ui: &viewers::Ui) -> bool {
-    let Body::Sheet(view) = &ui.file.body else { return false };
-    editing_in(&ui.office.grid).is_some() && typed_in(&ui.office.grid) != sheets::formula_text(view)
+    matches!(ui.file.body, Body::Sheet(_)) && on(&ui.office.grid, |g| g.editing.is_some() && !g.unchanged())
 }
 
 /// Drop what was typed, overwriting it first, and the pointer's hold: the file closed, or the editor is not shown.
@@ -160,6 +176,7 @@ fn reset_grid(g: &mut Grid) {
         g.edit.focused = false;
     }
     g.editing = None;
+    g.opened_on = None;
     g.dragging = false;
     g.name.clear();
     g.name.focused = false;
@@ -477,12 +494,13 @@ pub fn begin(s: &mut State, tx: &mut Tx, how: Begin) -> bool {
     }) else {
         return false;
     };
-    let (text, in_bar) = match how {
-        Begin::Typed(text) => (text, false),
-        Begin::Existing { in_bar } => (held_text, in_bar),
+    let (text, in_bar, own) = match how {
+        Begin::Typed(text) => (text, false, false),
+        Begin::Existing { in_bar } => (held_text, in_bar, true),
     };
     with(s, |g| {
         g.edit.replace_text(text);
+        g.opened_on = own.then(|| hash_of(&g.edit.text));
         g.edit.focused = true;
         g.editing = Some(Editing { sheet, cell, in_bar });
     });
@@ -505,24 +523,26 @@ pub fn cancel(s: &State, tx: &mut Tx) {
 }
 
 /// Enter or Tab (or a press on another cell): the words become the cell's, with one `SetCell`, and the current cell
-/// moves by `advance` (rows, columns). Words the helper cannot take stay in the editor with a line saying why. `true`:
-/// the editor was open.
+/// moves by `advance` (rows, columns). Words nobody changed are not sent. Words the helper cannot take stay in the editor
+/// with a line saying why. `true`: the editor was open.
 pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
     let Some(at) = editing(s) else { return false };
-    let text = typed(s);
-    if text.len() > MAX_OP_TEXT_BYTES {
-        say(s, TOO_LONG);
-        return true;
-    }
-    let op = EditOp::SetCell {
-        sheet: at.sheet,
-        row: at.cell.row,
-        col: at.cell.col,
-        text,
-    };
-    if !send(s, op) {
-        say(s, NOT_TAKEN);
-        return true;
+    if !with(s, |g| g.unchanged()) {
+        let text = typed(s);
+        if text.len() > MAX_OP_TEXT_BYTES {
+            say(s, TOO_LONG);
+            return true;
+        }
+        let op = EditOp::SetCell {
+            sheet: at.sheet,
+            row: at.cell.row,
+            col: at.cell.col,
+            text,
+        };
+        if !send(s, op) {
+            say(s, NOT_TAKEN);
+            return true;
+        }
     }
     close(s, tx);
     if let Some((dr, dc)) = advance {
@@ -555,6 +575,10 @@ pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
         return false;
     };
     ui.toast = Some(NOT_TAKEN.to_string());
+    // A Save pressed over them does not come: they are not in the workbook.
+    if let Some(edit) = ui.office.edit.as_mut() {
+        edit.save_typed = None;
+    }
     let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
     let Body::Sheet(view) = &mut ui.file.body else { return true };
     if words.is_empty() || typing || view.sheet != sheet {
@@ -565,6 +589,7 @@ pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
     sheets_scroll::follow(view, tx);
     on(&ui.office.grid, |g| {
         g.edit.replace_text(words.to_string());
+        g.opened_on = None;
         g.edit.focused = true;
         g.editing = Some(Editing {
             sheet,
@@ -585,7 +610,7 @@ pub fn keep_typed(s: &mut State) {
         col: at.cell.col,
         text: typed(s),
     };
-    if send(s, op) {
+    if with(s, |g| g.unchanged()) || send(s, op) {
         with(s, |g| {
             g.edit.clear();
             g.edit.focused = false;
@@ -597,7 +622,7 @@ pub fn keep_typed(s: &mut State) {
 /// The words being typed in a cell become the cell's, with one `SetCell`. Words the helper does not take stay in the
 /// editor, with a line saying why. `true`: they are sent.
 pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
-    let Some(at) = editing_in(&ui.office.grid) else { return false };
+    let Some(at) = editing_in(&ui.office.grid).filter(|_| holds_typed(ui)) else { return false };
     let text = typed_in(&ui.office.grid);
     if text.len() > MAX_OP_TEXT_BYTES {
         ui.toast = Some(TOO_LONG.to_string());
@@ -629,7 +654,7 @@ pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
 /// Save, with words being typed in a cell: they go to the cell first, and the save is asked when the editor answered
 /// them (`edit::poll`), so it holds them. `false`: no cell is being typed in.
 pub fn save_typed(ui: &mut viewers::Ui) -> bool {
-    if editing_in(&ui.office.grid).is_none() {
+    if !holds_typed(ui) {
         return false;
     }
     if keep_typed_in(ui)
