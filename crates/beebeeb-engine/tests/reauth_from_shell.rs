@@ -7,8 +7,6 @@
 //! path: only the session token changes, the replaced session is ended at the server, a sign-in that cannot be stored
 //! leaves nothing behind, and a sign-in while another account is signed in asks nothing and changes nothing.
 //!
-//! One test is ignored until its fix; it names its task.
-//!
 //! Each test runs in a process of its own (`in_own_process`): the state folder is a process-wide global
 //! (`state_paths`), and `tests/common` makes a new one per setup. Everything is invented; nothing reaches the network
 //! or the OS credential store. The test build is refused on macOS, so there the binary asserts that refusal only.
