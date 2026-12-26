@@ -1637,6 +1637,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         TrayEvent::Presence(true) => {}
         TrayEvent::ShutdownCancelled => {
+            crate::log_file::crash::quit_cancelled();
             if std::mem::take(&mut s.shell.stopped_for_quit) {
                 s.shell.actions.resume_after_cancelled_quit();
             }
