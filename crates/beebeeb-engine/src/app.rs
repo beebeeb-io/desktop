@@ -836,8 +836,14 @@ impl<C: CredentialStores> Engine<C> {
         self.forget_refused_clear_note();
         if let Err(error) = vault.store_account_email(email) {
             tracing::warn!(%error, "could not store the account email (the session stays unnamed until the next start)");
-            // An address already there can be another account's: it never stands beside this session.
-            if let Err(error) = vault.remove_account_email() {
+            // An address already there can be another account's: it never stands beside this session. This account's own stays:
+            // a closed vault's password page asks for it at the next start.
+            let its_own = vault
+                .account_email()
+                .ok()
+                .flatten()
+                .is_some_and(|stored| account_binding::same_email(&stored, email));
+            if !its_own && let Err(error) = vault.remove_account_email() {
                 tracing::warn!(%error, "could not remove the earlier account email");
             }
         }
