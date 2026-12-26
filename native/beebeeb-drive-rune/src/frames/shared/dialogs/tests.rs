@@ -198,7 +198,7 @@ fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
     click(&mut rt, "menu-0-item-0");
     assert_eq!(jonas_access(&rt), Some(Access::View));
     assert!(rt.find("menu-0").is_none());
-    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can view"));
+    assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can view"));
     // Jonass row still says who they are; the access dropdown says what they may do.
     assert_eq!(
         role_and_name(&rt, "item-2-1"),
@@ -209,7 +209,7 @@ fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
     assert!(rt.find("menu-0").is_some());
     click(&mut rt, "menu-0-item-1");
     assert_eq!(jonas_access(&rt), Some(Access::Edit));
-    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can edit"));
+    assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
     // The owner has no access to change: their row opens no dropdown.
     click(&mut rt, "item-2-0");
     assert!(rt.find("menu-0").is_none());
@@ -1413,7 +1413,7 @@ mod access_on_its_way {
         click(&mut rt, "menu-0-item-0");
         assert_eq!(now.borrow().sent, [Access::View]);
         assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Changing\u{2026}"));
-        assert!(rt.find("item-2-1-caret").is_none());
+        assert!(rt.find("item-2-1-pop-caret").is_none());
         assert_eq!(
             role_and_name(&rt, "item-2-1"),
             named("combobox", "Jonas Meier, Can edit, Changing\u{2026}")
@@ -1422,11 +1422,11 @@ mod access_on_its_way {
         assert!(rt.find("menu-0").is_none(), "no dropdown while it changes");
         assert_eq!(now.borrow().sent.len(), 1);
         // Only his row: the others can be changed.
-        assert_eq!(text(&rt, "item-2-2-pop").as_deref(), Some("Can view"));
+        assert_eq!(text(&rt, "item-2-2-pop-label").as_deref(), Some("Can view"));
         // Answered: the dropdown is back.
         now.borrow_mut().changing = false;
         settle(&mut rt);
-        assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can edit"));
+        assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
         click(&mut rt, "item-2-1");
         assert!(rt.find("menu-0").is_some());
     }
@@ -1442,7 +1442,7 @@ mod access_on_its_way {
             Some("Couldn't make that change. Nothing was changed.")
         );
         assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
-        assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can edit"));
+        assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
         assert!(rt.find("item-2-2-failed").is_none());
         // Closed and opened again: it is still said.
         click(&mut rt, "btn-done");
@@ -1481,7 +1481,7 @@ mod access_on_its_way {
             Some("anna@northwind.studio \u{00B7} You")
         );
         assert_eq!(text(&rt, "item-2-0-pop").as_deref(), Some("Owner"));
-        assert!(rt.find("item-2-0-caret").is_none());
+        assert!(rt.find("item-2-0-pop-caret").is_none());
         assert_eq!(
             role_and_name(&rt, "item-2-0"),
             named("listitem", "Anna Visser, You \u{00B7} Owner")

@@ -270,30 +270,30 @@ fn people_row(
         .child(kit::avatar(&format!("item-{n}-{m}-person"), &member.initials, member.hue, t))
         .child(cell);
     if is_owner {
-        return row.child(ui_kit::label(format!("item-{n}-{m}-pop"), "Owner", type_::CAPTION, t.text_secondary));
+        return row.child(
+            ui_kit::label(format!("item-{n}-{m}-pop"), "Owner", settings_list::POP, t.text_tertiary).pr(space::S8),
+        );
     }
     if changing {
         // It keeps the keyboard, so the person is still on this row when the answer is there.
         return row
-            .child(ui_kit::label(format!("item-{n}-{m}-pop"), CHANGING, type_::CAPTION, t.text_tertiary))
+            .child(ui_kit::label(format!("item-{n}-{m}-pop"), CHANGING, type_::CAPTION, t.text_tertiary).pr(space::S8))
             .focusable(true);
     }
     let show = if open { Some(id.clone()) } else { None };
     row.hover(t.hover)
         .press(t.press)
-        .child(ui_kit::label(
-            format!("item-{n}-{m}-pop"),
-            access.words(),
-            type_::CAPTION,
-            t.text_secondary,
-        ))
-        .child(ui_kit::label(
-            format!("item-{n}-{m}-caret"),
-            "\u{25BE}",
-            type_::CAPTION,
-            t.text_tertiary,
-        ))
-        .child(el().key(format!("item-{n}-{m}-menu-at")).size(1.0, 1.0))
+        .child(
+            settings_list::pop_button(&format!("item-{n}-{m}"), access.words(), t)
+                .min_w(92.0)
+                .justify_between(),
+        )
+        // Out of the flow: the menu (180 wide) ends where the box ends, under the row.
+        .child(
+            el().key(format!("item-{n}-{m}-menu-at"))
+                .pin(None, None, Some(space::S12 + 180.0), Some(0.0))
+                .size(0.0, 0.0),
+        )
         .focusable(true)
         .on_press(move |s: &mut State| {
             let ui = &mut s.frames.shared;
