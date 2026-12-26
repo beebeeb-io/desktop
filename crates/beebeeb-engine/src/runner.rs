@@ -924,7 +924,13 @@ async fn run(
                 let pull_and_passes = loop_state.pull.lock().await;
 
                 let mut shared_roots_changed = false;
-                match bridge.refresh_shared_roots().await {
+                // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
+                // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
+                // first.
+                let refresh = bridge.refresh_shared_roots();
+                let refreshed =
+                    if pulled_this_run { beside.beside(PullLock::Held, refresh).await } else { refresh.await };
+                match refreshed {
                     Ok(outcome) if !outcome.removed_shared_file_ids.is_empty() => {
                         shared_roots_changed = true;
                         tracing::info!(
