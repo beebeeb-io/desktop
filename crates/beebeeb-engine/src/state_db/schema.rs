@@ -583,8 +583,18 @@ impl StateDb {
                  ON operation_queue(file_id) WHERE kind IN ('rename_file', 'move_file');",
         )?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
-        // with the database locked, on 341,000 rows).
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
+        // with the database locked, on 341,000 rows). With the status of each child: a listing counts what is in every
+        // folder it shows (`children_paged`) from the index alone, and no longer reads the row of each of those items. The
+        // same name as before, so a 0.9.5 that opens this database leaves it as it is.
+        let columns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_index_info('idx_files_parent_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if columns == 1 {
+            conn.execute_batch("DROP INDEX idx_files_parent_id;")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id, status);")?;
         // On every system: each tick asks whether a wrap waits (`has_pending_owner_wrap`), and read and parsed a record
         // per item of the account for it. Normally empty.
         conn.execute_batch(&format!(

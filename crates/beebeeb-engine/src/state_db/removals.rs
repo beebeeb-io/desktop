@@ -352,7 +352,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT {PRUNED_ROW_COLUMNS} FROM files
-             WHERE status = 'trashing' AND namespace = 'my_files'
+             WHERE status = 'trashing' AND +namespace = 'my_files'
                AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
              ORDER BY length(path) DESC, path DESC"
         ))?;
