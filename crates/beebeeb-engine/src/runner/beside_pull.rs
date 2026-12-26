@@ -88,7 +88,7 @@ impl BesidePull {
             // A step can wait long for a line that is gone, and the tick says how it is only at its end: the windows hear
             // here that it went, and that it is back.
             match &asked {
-                Err(error) if self.bridge.api().link().snapshot().failure.is_some() => {
+                Err(error) if self.line_is_gone(asked_at) => {
                     told_down = self.tell(Pull::Failed(error), asked_at);
                 }
                 Ok(_) if told_down => told_down = self.tell(Pull::Reached, asked_at),
@@ -137,6 +137,13 @@ impl BesidePull {
             #[cfg(target_os = "windows")]
             places.after_a_pull(&self.sync_root, !ids.is_empty()).await;
         }
+    }
+
+    /// Whether the line failed and nothing was answered since `asked_at`: a pull that is slow beside a file that goes up
+    /// is no line that is gone.
+    fn line_is_gone(&self, asked_at: i64) -> bool {
+        let link = self.bridge.api().link().snapshot();
+        link.failure.is_some() && link.last_ok_at.is_none_or(|at| at < asked_at)
     }
 
     /// The windows hear how a pull ended, in the words of a tick's own. `true`: that it did not get through.
