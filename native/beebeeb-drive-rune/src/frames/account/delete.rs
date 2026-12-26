@@ -87,7 +87,17 @@ pub(super) fn settle(ui: &mut AccountUi, serial: u64, answered: DeletionAnswered
             take_in(ui, step, answered)
         }
         _ => {
-            ui.source.as_deref_mut()?.deletion_unseen(answered);
+            let left = ui.pages.delete.left.take_if(|(waits_for, _)| *waits_for == serial);
+            let source = ui.source.as_deref_mut()?;
+            match (left, answered) {
+                (Some((_, ask)), DeletionAnswered::Password(Ok(confirmation))) => {
+                    // The person confirmed it with the password: leaving the page takes nothing back.
+                    if let DeletionStarted::Now(answered) = source.deletion_call(ask_call(ask, confirmation)) {
+                        source.deletion_unseen(answered);
+                    }
+                }
+                (_, answered) => source.deletion_unseen(answered),
+            }
             None
         }
     }
@@ -792,11 +802,16 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
 
 /// The password was proven: the cancel or the undo with it.
 fn ask_with(ui: &mut AccountUi, ask: DeletionAsk, confirmation: StepUp) -> Option<&'static str> {
-    let got = ui.source.as_deref_mut()?.deletion_call(match ask {
+    let got = ui.source.as_deref_mut()?.deletion_call(ask_call(ask, confirmation));
+    started(ui, Step::Ask(ask), got)
+}
+
+/// The call of a cancel or an undo the person confirmed with the password.
+fn ask_call(ask: DeletionAsk, confirmation: StepUp) -> DeletionCall<'static> {
+    match ask {
         DeletionAsk::Cancel => DeletionCall::Cancel(confirmation),
         DeletionAsk::Undo => DeletionCall::Undo(confirmation),
-    });
-    started(ui, Step::Ask(ask), got)
+    }
 }
 
 /// How the ask's press ended.
@@ -885,6 +900,8 @@ pub struct Local {
     /// The press that is out, with the number of its call: only that call's answer is taken in. Gone when the page is left
     /// (`AccountUi::show`).
     out: Option<(u64, Step)>,
+    /// The cancel or undo whose page was left while its password was being checked: it still goes out.
+    left: Option<(u64, DeletionAsk)>,
 }
 
 impl Local {
@@ -892,9 +909,11 @@ impl Local {
     pub(super) fn waits(&self) -> bool {
         self.out.is_some()
     }
-    /// The page was left: what is out is nobody's to take in.
+    /// The page was left: no page takes in what is out. A cancel or undo the person confirmed goes on ([`settle`]).
     pub(super) fn leave(&mut self) {
-        self.out = None;
+        if let Some((serial, Step::Ask(ask))) = self.out.take() {
+            self.left = Some((serial, ask));
+        }
     }
     /// Whether the word was given in this try, for the account `email`.
     fn word_of(&self, email: &str) -> bool {
@@ -910,9 +929,12 @@ impl Local {
 
 #[cfg(test)]
 mod tests {
-    use super::super::source::{BoardAccount, Deletion, BOARD_CODE, BOARD_PASSWORD};
+    use super::super::source::{
+        AccountSource, BoardAccount, Deletion, DeletionAnswered, Password, Purpose, Refused, BOARD_CODE,
+        BOARD_PASSWORD,
+    };
     use super::super::tests::{click, key, settle, window};
-    use super::super::{form, Dialog, Pane};
+    use super::super::{form, AccountUi, Dialog, Pane};
     use crate::init;
 
     fn delete_page(board: BoardAccount) -> rune::Runtime<crate::State> {
@@ -1067,6 +1089,42 @@ mod tests {
         rt.update(|s, _| super::super::end_flows(s));
         assert!(!rt.state.account.pages.delete.word_given());
         assert!(!rt.state.account.pages.delete.word_of("another-account@example.eu"));
+    }
+
+    fn scheduled_board() -> BoardAccount {
+        BoardAccount::new().with_deletion(Deletion::Scheduled {
+            on: "8 November at 19:42".into(),
+            store_renews: false,
+        })
+    }
+
+    /// A cancel confirmed with the password while the page was left still goes out to the source.
+    #[test]
+    fn a_cancel_confirmed_before_the_page_was_left_is_still_sent() {
+        let mut board = scheduled_board();
+        let confirmation = board
+            .step_up(Password::from_field(BOARD_PASSWORD), Purpose::DeleteAccount)
+            .expect("the board's password proves");
+        let mut ui = AccountUi::default();
+        ui.source = Some(Box::new(board));
+        ui.pages.delete.out = Some((1, super::Step::Ask(super::DeletionAsk::Cancel)));
+        ui.pages.delete.leave();
+        super::settle(&mut ui, 1, DeletionAnswered::Password(Ok(confirmation)));
+        assert_eq!(ui.source.as_ref().unwrap().deletion(), Deletion::None);
+    }
+
+    /// A wrong password after the page was left changes nothing.
+    #[test]
+    fn a_wrong_password_after_the_page_was_left_changes_nothing() {
+        let mut ui = AccountUi::default();
+        ui.source = Some(Box::new(scheduled_board()));
+        ui.pages.delete.out = Some((1, super::Step::Ask(super::DeletionAsk::Cancel)));
+        ui.pages.delete.leave();
+        super::settle(&mut ui, 1, DeletionAnswered::Password(Err(Refused::WrongPassword)));
+        assert!(matches!(
+            ui.source.as_ref().unwrap().deletion(),
+            Deletion::Scheduled { .. }
+        ));
     }
 
     /// The scheduled page says it only while a store renews the plan.
