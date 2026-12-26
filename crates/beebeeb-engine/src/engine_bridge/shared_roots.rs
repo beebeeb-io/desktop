@@ -26,6 +26,8 @@ const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 const TRASH_ASKED_AT_ONCE: usize = 20;
 /// How often a shared folder in which nothing changed is listed all the same ([`EngineBridge::nothing_new_in`]).
 const LISTED_ANYWAY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// A longer queue is not read to see whether a change in a share waits: the share is listed then.
+const QUEUE_READ_UP_TO: u64 = 1000;
 /// How many folders of a share are asked for side by side.
 const LISTS_AT_ONCE: usize = 4;
 /// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
@@ -889,7 +891,9 @@ impl EngineBridge {
         if LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&root.file_id) {
             return None;
         }
-        if self.db.get_file(&root.file_id).ok()?.is_none_or(|row| row.status == FileStatus::Trashing) {
+        if self.db.queued_or_staged_count().ok()? > QUEUE_READ_UP_TO
+            || self.db.get_file(&root.file_id).ok()?.is_none_or(|row| row.status == FileStatus::Trashing)
+        {
             return None;
         }
         let rows = self.db.rows_inside(&root.file_id).ok()?;
