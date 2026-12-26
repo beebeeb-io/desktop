@@ -6,8 +6,8 @@
 //! What it answers, and from where:
 //! - `search`: names in this computer's copy of the list, read by query from the index the engine keeps in `state.db`
 //!   (`desktop_search::search_built`, no index in memory), any case, narrowed by kind, at most [`SHOWN`] results.
-//!   Folders are not in the engine's index, so the Folders pill finds nothing yet; shared items are left out
-//!   (ruling 1701). While nothing
+//!   Folders are not in the engine's index, so the Folders pill finds nothing yet; shared items are left out,
+//!   also on a Mac where Finder has the folder "Shared with me". While nothing
 //!   can be searched, it says why when the engine refused this PC's local state as not this account's
 //!   (`Answer::NotThisAccounts`: the engine's own word, `LocalStateRefused::not_this_accounts`); any other refusal is
 //!   `Unavailable`, but for a disk that is too full for the index: that is `NoRoom`, and Search says what helps.
