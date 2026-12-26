@@ -321,6 +321,19 @@ pub trait PhotosSource {
     fn file_items(&self, _ids: &[PhotoId]) -> Option<Vec<crate::source::DriveItem>> {
         None
     }
+    /// The names that lie beside the photo in its folder, as far as the library knows them: Rename refuses one of them.
+    fn beside(&self, id: PhotoId) -> Vec<String> {
+        let own = self.file_items(&[id]).and_then(|items| items.into_iter().next());
+        let Some(own) = own else { return Vec::new() };
+        // One by one: a photo that is not held makes `file_items` answer `None` for all it was asked about.
+        let others = self.every(None).into_iter().filter(|(other, _)| *other != id);
+        others
+            .filter_map(|(other, _)| self.file_items(&[other]))
+            .flatten()
+            .filter(|item| item.id != own.id && item.parent_id == own.parent_id)
+            .map(|item| item.name)
+            .collect()
+    }
     /// The photo's own file in the Beebeeb folder on this PC (read on open: a placeholder hydrates then), while sync is
     /// on and the photo has one. `None`: sync is off, the photo has no file there (a device backup), or nothing is
     /// connected that could say. Send a copy hands this path to the Share sheet and never writes a temp copy.
@@ -336,6 +349,19 @@ pub trait PhotosSource {
     fn days(&self, device: Option<usize>) -> Vec<Day>;
     /// Item `index` of day `day`.
     fn photo(&self, device: Option<usize>, day: usize, index: usize) -> Option<Photo>;
+    /// Every item of the days with its size, in their order. Asks for no picture and no length.
+    fn every(&self, device: Option<usize>) -> Vec<(PhotoId, u64)> {
+        let days = self.days(device);
+        days.iter()
+            .enumerate()
+            .flat_map(|(day, d)| (0..d.len).filter_map(move |index| self.photo(device, day, index)))
+            .map(|photo| (photo.id, photo.bytes))
+            .collect()
+    }
+    /// Is the photo in the library now? Unlike [`Self::viewing`], which is for the open photo, it asks for nothing.
+    fn holds(&self, id: PhotoId) -> bool {
+        self.viewing(id).is_some()
+    }
     /// A thumbnail as decoded pixels. `None`: not there yet (the tile shows its placeholder).
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels>;
     fn viewing(&self, id: PhotoId) -> Option<Viewing>;

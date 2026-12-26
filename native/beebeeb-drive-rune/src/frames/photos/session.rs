@@ -175,7 +175,7 @@ impl Ui {
     fn left_the_stage(&mut self, was: Viewing, next: Option<PhotoId>) {
         self.selected.remove(&was.id);
         let undo_offered = !self.say_trashed(&[was.id]).is_empty();
-        let next = next.filter(|next| self.source.viewing(*next).is_some());
+        let next = next.filter(|next| self.source.holds(*next));
         match (next, &mut self.viewer) {
             (Some(next), Some(viewer)) => {
                 viewer.id = next;
@@ -184,7 +184,7 @@ impl Ui {
             }
             // The last one: back to the grid, where Undo is still offered.
             _ => {
-                self.viewer = None;
+                self.leave_the_stage();
             }
         }
         self.relayout();
@@ -437,7 +437,7 @@ impl Ui {
                             .as_ref()
                             .is_some_and(|viewer| viewer.gone.is_none() && done.contains(&viewer.id))
                         {
-                            self.viewer = None;
+                            self.leave_the_stage();
                         }
                     }
                 }
@@ -614,6 +614,7 @@ impl Ui {
         self.menu = None;
         self.dialog = None;
         self.viewer = None;
+        self.back_to = None;
         self.toast = None;
         self.filter = None;
         self.later.open_trash = None;
@@ -884,12 +885,12 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         if ui
             .viewer
             .as_ref()
-            .is_some_and(|viewer: &Viewer| viewer.gone.is_none() && ui.source.viewing(viewer.id).is_none())
+            .is_some_and(|viewer: &Viewer| viewer.gone.is_none() && !ui.source.holds(viewer.id))
         {
-            ui.viewer = None;
+            ui.leave_the_stage();
         }
         let Ui { selected, source, .. } = ui;
-        selected.retain(|id, _| source.viewing(*id).is_some());
+        selected.retain(|id, _| source.holds(*id));
     }
     // On screen with nothing read and nothing on its way (the session moved on under an unchanged gate): read.
     if open && later && !pumped.busy && ui.source.loaded() == Loaded::Loading {

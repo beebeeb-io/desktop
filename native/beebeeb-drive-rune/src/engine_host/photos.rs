@@ -2223,6 +2223,26 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         })
     }
 
+    fn every(&self, device: Option<usize>) -> Vec<(PhotoId, u64)> {
+        let (Some(library), Some(days)) = (self.current(), self.days_of(device)) else {
+            return Vec::new();
+        };
+        let places = days.iter().flat_map(|day| &day.items);
+        places.map(|place| (library.ids[*place], library.photos[*place].bytes)).collect()
+    }
+
+    fn holds(&self, id: PhotoId) -> bool {
+        self.file_of(id).is_some()
+    }
+
+    fn beside(&self, id: PhotoId) -> Vec<String> {
+        let (Some(library), Some(photo)) = (self.current(), self.file_of(id)) else {
+            return Vec::new();
+        };
+        let others = library.photos.iter().filter(|other| other.id != photo.id && other.folders == photo.folders);
+        others.map(|other| other.name.clone()).collect()
+    }
+
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels> {
         let photo = self.file_of(id)?;
         let cut = match shape {

@@ -319,8 +319,9 @@ fn photos_across_by_menu_and_by_keys() {
     assert_eq!(rt.state.photos.across, 4, "the second choice");
     assert!(rt.state.photos.menu.is_none());
     assert_eq!(rt.state.photos.take_intents(), vec![Intent::RememberAcross(4)]);
-    // Seven photos a day, four across: two rows a day, the second without a heading.
-    assert!(has(&rt, "ph-tile-0-6") && has(&rt, "ph-line-1") && !has(&rt, "ph-tile-0-7"));
+    // Seven photos a day, four across: two rows a day, the second without a heading. A row has the number of its first
+    // photo.
+    assert!(has(&rt, "ph-tile-0-6") && has(&rt, "ph-line-4") && !has(&rt, "ph-tile-0-7"));
     let side = info(&rt, "ph-tile-0-0").rect[2];
     assert!((side - 254.25).abs() < 0.6, "four across is {side} wide");
     key(&mut rt, Key::Command('+'), true);
