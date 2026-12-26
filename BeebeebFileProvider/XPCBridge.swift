@@ -440,6 +440,30 @@ final class XPCBridge {
         }
     }
 
+    /// `item`, for a file that is being opened. One the app has no more can have been somebody else's: the app says so
+    /// when it is asked to open it. Any other one stays "not found".
+    private func itemToOpen(
+        _ identifier: NSFileProviderItemIdentifier,
+        stagedAt destinationURL: URL,
+        cancellation: IPCCancellation
+    ) throws -> BeebeebProviderItem {
+        do {
+            return try item(identifier: identifier)
+        } catch BeebeebIPCError.daemonRejected("not found") {
+            // Letter for letter the daemon's `NO_LONGER` (ipc_socket/shared_items.rs).
+            let ended = "This file is no longer shared with you."
+            do {
+                try hydrateFile(itemIdentifier: identifier, destinationURL: destinationURL, cancellation: cancellation)
+            } catch BeebeebIPCError.daemonRejected(ended) {
+                throw BeebeebIPCError.daemonRejected(ended)
+            } catch {
+                // Another reason says nothing of a share.
+            }
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw BeebeebIPCError.daemonRejected("not found")
+        }
+    }
+
     /// The contents of an item at `destinationURL`, and the item they are the contents of. The item can get another
     /// version while its contents are on their way: under that version the old contents would count as the new ones, stay
     /// on disk, and be the base of the next save. Then they are fetched again.
@@ -449,7 +473,7 @@ final class XPCBridge {
         cancellation: IPCCancellation,
         onProgress: @escaping (Int64, Int64) -> Void
     ) throws -> BeebeebProviderItem {
-        var asked = try item(identifier: itemIdentifier)
+        var asked = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
         for _ in 0..<3 {
             try hydrateFile(
                 itemIdentifier: itemIdentifier,
@@ -457,7 +481,7 @@ final class XPCBridge {
                 cancellation: cancellation,
                 onProgress: onProgress
             )
-            let now = try item(identifier: itemIdentifier)
+            let now = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
             if Self.contentsVersion(now) == Self.contentsVersion(asked) {
                 return now
             }
