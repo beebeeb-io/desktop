@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
 use beebeeb_office_protocol::office::{CellRange, EditOp};
 use rune::{Drag, Key, KeyEvent, Phase, TextEdit, Tx, el, text_input};
+use zeroize::Zeroizing;
 
 use crate::theme::scale::space;
 use crate::State;
@@ -528,6 +529,50 @@ pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
     if let Some((dr, dc)) = advance {
         go(s, tx, false, |v, from| shifted(v, from, dr, dc));
     }
+    true
+}
+
+/// Words the editor did not take for a cell after all (a formula with a mistake in it, a protected cell).
+pub struct Refused {
+    pub sheet: u32,
+    pub cell: Cell,
+    pub words: Zeroizing<String>,
+}
+
+thread_local! {
+    /// The last words refused, on their way from the source's answers to [`give_back`] (both on the window's thread).
+    static REFUSED: RefCell<Option<Refused>> = const { RefCell::new(None) };
+}
+
+/// The editor refused `words`; `None`: the document is closed, nothing of it stays here.
+pub(crate) fn set_refused(words: Option<Refused>) {
+    REFUSED.with(|refused| *refused.borrow_mut() = words);
+}
+
+/// Words the editor refused are in the cell's editor again, with a line saying so. The line alone when there is nothing to
+/// give back: an emptied cell, another sheet open, or another cell being typed in by now. `true`: there were some.
+pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
+    let Some(Refused { sheet, cell, words }) = REFUSED.with(|refused| refused.borrow_mut().take()) else {
+        return false;
+    };
+    ui.toast = Some(NOT_TAKEN.to_string());
+    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
+    let Body::Sheet(view) = &mut ui.file.body else { return true };
+    if words.is_empty() || typing || view.sheet != sheet {
+        return true;
+    }
+    select(view, cell, cell);
+    reveal(view, cell, room);
+    sheets_scroll::follow(view, tx);
+    on(&ui.office.grid, |g| {
+        g.edit.replace_text(words.to_string());
+        g.edit.focused = true;
+        g.editing = Some(Editing {
+            sheet,
+            cell,
+            in_bar: false,
+        });
+    });
     true
 }
 

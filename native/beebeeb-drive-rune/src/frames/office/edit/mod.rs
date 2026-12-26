@@ -189,6 +189,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     ui.office.edit = Some(edit);
+    changed |= sheet::give_back(ui, tx);
     if save {
         ui.office_save();
     }
