@@ -16,6 +16,7 @@ use super::source::{Action, ActionError};
 use crate::State;
 use crate::source::DriveItem;
 use rune::Tx;
+use std::collections::HashSet;
 
 /// What the window keeps of these changes. All of it is the session's (`reset::end_session`).
 #[derive(Default)]
@@ -83,9 +84,8 @@ pub(super) fn says_most(reasons: impl Iterator<Item = ActionError>) -> Option<Ac
 impl State {
     /// Does Make available offline read Remove from this PC? When everything selected already is kept.
     pub fn selection_is_kept(&self) -> bool {
-        let items = self.selected_items();
-        !items.is_empty()
-            && items.iter().all(DriveItem::is_kept)
+        let mut items = self.selected_here().peekable();
+        items.peek().is_some() && items.all(DriveItem::is_kept)
     }
 
     /// Make the selection available offline, or Remove from this PC when all of it already is.
@@ -109,8 +109,7 @@ impl State {
     /// Does anything selected have a copy on this PC (downloaded, or kept)? Then Free up space
     /// has something to remove.
     pub fn selection_is_on_this_pc(&self) -> bool {
-        self.selected_items()
-            .iter()
+        self.selected_here()
             .any(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
     }
 
@@ -171,7 +170,8 @@ impl State {
         } else {
             "online_only"
         };
-        for item in self.listing.items.iter_mut().filter(|item| ids.contains(&item.id)) {
+        let done: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for item in self.listing.items.iter_mut().filter(|item| done.contains(item.id.as_str())) {
             item.pc_status = Some(status.into());
         }
         match action {
@@ -183,19 +183,26 @@ impl State {
 
     /// The rows shown that have these ids.
     pub(super) fn rows_of(&self, ids: &[String]) -> Vec<DriveItem> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
         self.listing
             .items
             .iter()
-            .filter(|item| ids.contains(&item.id))
+            .filter(|item| ids.contains(item.id.as_str()))
             .cloned()
             .collect()
+    }
+
+    /// Is a row of these ids still shown?
+    pub(super) fn shows_any_of(&self, ids: &[String]) -> bool {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.listing.items.iter().any(|item| ids.contains(item.id.as_str()))
     }
 
     /// Is there something Try again of this action would ask for? The items it was left for, still shown.
     /// Nothing held (`None`: a board scene set the message): as before, the selection.
     pub(super) fn local_can_retry(&self, action: Action) -> bool {
         match &self.actions.local.retry {
-            Some((held, ids)) => *held == action && self.listing.items.iter().any(|item| ids.contains(&item.id)),
+            Some((held, ids)) => *held == action && self.shows_any_of(ids),
             None => true,
         }
     }

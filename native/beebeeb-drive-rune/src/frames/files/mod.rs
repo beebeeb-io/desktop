@@ -97,7 +97,7 @@ mod tests;
 #[cfg(test)]
 mod uploads_tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use crate::State;
@@ -422,6 +422,14 @@ impl State {
         rows.into_iter().filter(|&i| i < self.listing.items.len()).collect()
     }
 
+    /// The items of the selection, in no order and without a copy: what a frame or an open menu asks of a selection of
+    /// thousands of rows.
+    pub(super) fn selected_here(&self) -> impl Iterator<Item = &DriveItem> {
+        let lead = self.selected.filter(|row| !self.actions.selection.contains(row));
+        let rows = self.actions.selection.iter().copied().chain(lead);
+        rows.filter_map(|row| self.listing.items.get(row))
+    }
+
     /// A plain click, or an arrow: this row alone.
     pub fn select_only(&mut self, row: usize) {
         if row >= self.listing.items.len() {
@@ -683,12 +691,13 @@ impl State {
 
     /// Select the rows with these ids; the keyboard is on the last of them.
     pub(super) fn select_ids(&mut self, ids: &[String]) {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let rows: BTreeSet<usize> = self
             .listing
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| ids.contains(&item.id))
+            .filter(|(_, item)| ids.contains(item.id.as_str()))
             .map(|(i, _)| i)
             .collect();
         self.selected = rows.iter().next_back().copied();
