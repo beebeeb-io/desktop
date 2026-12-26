@@ -1642,7 +1642,10 @@ impl EngineBridge {
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;
-                        Some(item.seal_new_name(&name)?)
+                        // A shared folder's own place on this PC can have a mark after its name; its owner's name has none.
+                        let share = super::refused_deletes::is_share_root(&self.db, file_id);
+                        let name = if share { crate::shared_container::without_mark(&name, file_id) } else { &name };
+                        Some(item.seal_new_name(name)?)
                     }
                     (None, Some(queued)) => Some(self.queued_name_on_the_served_record(file_id, queued).await?),
                     (None, None) => None,

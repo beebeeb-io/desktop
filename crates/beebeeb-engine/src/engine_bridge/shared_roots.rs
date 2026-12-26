@@ -1331,7 +1331,6 @@ impl EngineBridge {
             if root.is_folder && !root.claimed {
                 display_name = crate::shared_container::shared_leaf(display_name, &root.file_id, &places);
             }
-            places.insert(root.file_id.clone(), crate::shared_container::place_of(&display_name));
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
@@ -1384,6 +1383,9 @@ impl EngineBridge {
                     contract.last_sync_at = now;
                 },
             )?;
+            // The path that was written: a rename made here that waits holds its own.
+            let leaf = root_path.rsplit('/').next().unwrap_or(&root_path);
+            places.insert(root.file_id.clone(), crate::shared_container::place_of(leaf));
             if !root.is_folder && !root.claimed {
                 record_name_readability(&self.db, &root.file_id, unreadable, false, &root_path)?;
             }
