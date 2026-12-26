@@ -41,6 +41,7 @@ impl EngineBridge {
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
             keys_of_pass: std::sync::Mutex::default(),
+            looked_through: std::sync::Mutex::default(),
             member_keys: std::sync::Mutex::default(),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             not_placed: std::sync::Mutex::default(),
