@@ -114,6 +114,17 @@ fn request_world(
     plaintext: &[u8],
     pin: ExpectedChunkFormat,
 ) -> (Fixture, Arc<Mutex<Vec<String>>>, Value) {
+    request_world_with_day(content, name_key, plaintext, pin, None)
+}
+
+/// [`request_world`], with the day a photo was taken in the record of the name the server has.
+fn request_world_with_day(
+    content: [u8; 32],
+    name_key: &beebeeb_core::kdf::FileKey,
+    plaintext: &[u8],
+    pin: ExpectedChunkFormat,
+    day: Option<i64>,
+) -> (Fixture, Arc<Mutex<Vec<String>>>, Value) {
     use beebeeb_core::opaque::derive_x25519_public;
 
     let master = MasterKey::from_bytes([7; 32]);
@@ -123,6 +134,10 @@ fn request_world(
     let (wrapped_private, wrap_nonce) =
         beebeeb_core::file_request::wrap_request_private(&master, b"", &r_priv).unwrap();
     let name = beebeeb_core::encrypt::encrypt_name_for(name_key, "report.txt", None, pin).unwrap();
+    let name = match day {
+        Some(day) => beebeeb_core::encrypt::add_name_day(name_key, &name, day).unwrap(),
+        None => name,
+    };
     let row = json!({
         "id": OWNER,
         "name_encrypted": name,
@@ -432,4 +447,30 @@ fn review_p3_2_rename_material_takes_the_string_key_and_pin_for_every_origin() {
         crate::owner_keys::rename_material(&master, OWNER, &record(None)).is_err(),
         "a name that was never resolved on this device fails closed"
     );
+}
+
+/// A new name of a request row, as it is sent, keeps the pin and the day of the name the server has, whichever of the
+/// two keys that one is under. Mutant: a seal from the pin this device keeps alone.
+#[test]
+fn a_new_name_of_a_request_row_is_sent_with_the_day_the_server_has() {
+    use beebeeb_core::kdf::{FileKey, derive_file_key};
+
+    const DAY: i64 = 1_718_444_096_000;
+    let derived = derive_file_key(&MasterKey::from_bytes([7; 32]), OWNER.as_bytes());
+    let content = [0x77u8; 32];
+    for name_key in [FileKey::from_bytes(content), FileKey::from_bytes(*derived.as_bytes())] {
+        let (fixture, _seen, row) =
+            request_world_with_day(content, &name_key, b"hello", ExpectedChunkFormat::V2, Some(DAY));
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(temp.path().join("db")).unwrap());
+        seed_rename_row(&db, OWNER, "report.txt");
+        let bridge = crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, db, Arc::new(fixture.api()));
+        run(bridge.prepare_owned_rows(std::slice::from_ref(&row))).unwrap();
+
+        let queued = queued_rename_name(&bridge, OWNER);
+        let sent = run(bridge.queued_name_on_the_served_record(OWNER, &queued)).unwrap();
+        let opened = beebeeb_core::encrypt::decrypt_name_metadata_with_key(&derived, &sent).unwrap();
+        assert_eq!(opened.name, "renamed.txt");
+        assert_eq!((opened.chunk_format, opened.taken_ms), (ExpectedChunkFormat::V2, Some(DAY)));
+    }
 }
