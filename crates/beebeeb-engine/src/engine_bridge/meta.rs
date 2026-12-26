@@ -786,7 +786,7 @@ pub fn write_hydrated_plaintext_checked(
 }
 
 #[cfg(unix)]
-fn write_hydrated_from_reader_checked(
+pub(super) fn write_hydrated_from_reader_checked(
     dest_path: &Path,
     allowed_roots: &[&Path],
     reader: &mut dyn std::io::Read,
@@ -937,7 +937,7 @@ pub fn write_hydrated_from_reader(
 
 /// Windows writes in place (no copy to rename over it): the last look is taken right before the place is opened.
 #[cfg(not(unix))]
-fn write_hydrated_from_reader_checked(
+pub(super) fn write_hydrated_from_reader_checked(
     dest_path: &Path,
     allowed_roots: &[&Path],
     reader: &mut dyn std::io::Read,
