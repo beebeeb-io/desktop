@@ -81,7 +81,9 @@ fn every_person_accessor_goes_through_the_choke_point() {
             "acct.session.lock()",
             &[
                 // lock_api.rs: the start restore's key loader, moved out of app.rs with its one lock.
-                ("app.rs", 3),
+                // The fourth is the sign-out's: with a credential store that answers no read it copies the token, to end
+                // that session on the server. It hands nothing to a person, and it runs from a locked screen too.
+                ("app.rs", 4),
                 // kept_key_proof.rs: the sign-in's kept-key install (the write moved here from app.rs), inside a
                 // `claim` (the session-write lock is held), only after the server confirmed the key.
                 // (three more are in the file's own tests, which read the session cell to assert on it.)
