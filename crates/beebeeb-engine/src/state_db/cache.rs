@@ -11,7 +11,8 @@ const DOWNLOADED_FILE: &str = "cache_bytes > 0 AND cache_path IS NOT NULL AND st
 const PINNED_SQL: &str = "pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned')";
 
 /// Every row without a pin of its own follows the folder it is in now, folder by folder down. A row whose folder has no
-/// row stays as it is. One statement per level of folders.
+/// row stays as it is. One statement per level of folders. The kept rows are found by indexes of their own
+/// (`kept_marks::create_table`), so each step reads what is kept and what is in a kept folder, never the whole account.
 fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     let kept = format!(
         "UPDATE files SET inherited_pin_state = 'pinned'
@@ -21,7 +22,7 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     let not_kept = format!(
         "UPDATE files SET inherited_pin_state = 'unpinned'
          WHERE pin_state = 'inherit' AND inherited_pin_state = 'pinned'
-           AND (parent_id IN (SELECT file_id FROM files WHERE NOT ({PINNED_SQL}))
+           AND (EXISTS (SELECT 1 FROM files p WHERE p.file_id = files.parent_id AND NOT ({PINNED_SQL}))
                 OR (parent_id IS NULL AND instr(trim(path, '/'), '/') = 0))"
     );
     for step in [kept, not_kept] {
@@ -33,7 +34,8 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
 /// One change row for each row whose keep is not what the log last said of it (`files.kept_told`; NULL: nothing yet, as of
 /// a row that is not kept); their ids. Whoever changed the keep: a version before 0.9.4 writes only the pins.
 fn log_kept_changes_conn<C: std::ops::Deref<Target = Connection>>(tx: &C) -> Result<Vec<String>> {
-    let untold = format!("({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)");
+    // Kept, or said to be: only such a row can differ, and both are read by index.
+    let untold = format!("({PINNED_SQL} OR kept_told = 1) AND ({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)");
     let changed: Vec<String> = tx
         .prepare_cached(&format!("SELECT file_id FROM files WHERE {untold} ORDER BY file_id"))?
         .query_map([], |row| row.get(0))?
