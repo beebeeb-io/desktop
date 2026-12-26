@@ -430,6 +430,13 @@ impl State {
         rows.filter_map(|row| self.listing.items.get(row))
     }
 
+    /// The one selected item, when exactly one is. For a draw and a menu: at most two rows are looked at.
+    pub(super) fn only_selected(&self) -> Option<&DriveItem> {
+        let mut items = self.selected_here();
+        let only = items.next()?;
+        items.next().is_none().then_some(only)
+    }
+
     /// A plain click, or an arrow: this row alone.
     pub fn select_only(&mut self, row: usize) {
         if row >= self.listing.items.len() {
