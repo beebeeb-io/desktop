@@ -607,9 +607,12 @@ mod macos {
 
     /// dm-41 / dm-215: ask the system to list the whole tree again once per [`REIMPORT_GENERATION`], not per app version.
     pub(super) fn reimport_once_if_changed(identity: &'static beebeeb_engine::identity::EngineIdentity) {
+        /// A lock and an unlock while the request is still running ask once, not twice.
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _ = std::thread::Builder::new()
             .name("finder-reimport".into())
             .spawn(move || {
+                let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
                 let Ok(dir) = beebeeb_engine::state_paths::beebeeb_state_dir_for(identity) else {
                     return;
                 };
