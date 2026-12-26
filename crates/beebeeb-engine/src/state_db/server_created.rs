@@ -82,7 +82,11 @@ impl StateDb {
             })?;
             rows.collect()
         };
-        for date in ["COALESCE(photo_taken_at, server_created_at)", "server_created_at"] {
+        // 0 is no date for any reader (`photo_date`): it may not hide the server's date.
+        for date in [
+            "COALESCE(NULLIF(photo_taken_at, 0), server_created_at)",
+            "server_created_at",
+        ] {
             match dated(date) {
                 Err(error) if is_no_such_column(&error) => {}
                 other => return other,
@@ -176,23 +180,25 @@ mod tests {
     fn the_overview_scan_gives_the_day_of_the_record_before_the_servers_date() {
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(dir.path().join("state.db")).unwrap();
-        for id in ["a", "b", "c"] {
+        for id in ["a", "b", "c", "d"] {
             db.upsert_file(&row(id, &format!("Camera/{id}.jpg"), 100)).unwrap();
         }
         db.set_server_created_at("a", 42).unwrap();
         db.set_photo_taken_at("a", Some(-7)).unwrap();
         db.set_server_created_at("b", 43).unwrap();
+        db.set_server_created_at("d", 44).unwrap();
+        db.set_photo_taken_at("d", Some(0)).unwrap();
         let dates = |db: &StateDb| -> Vec<Option<i64>> {
             let rows = db.file_overview_rows_dated().unwrap();
             rows.into_iter().map(|(_, _, at)| at).collect()
         };
-        assert_eq!(dates(&db), [Some(-7), Some(43), None]);
+        assert_eq!(dates(&db), [Some(-7), Some(43), None, Some(44)]);
         // Under an open handle, the database as a build without the record's day left it: the server's date alone.
         rusqlite::Connection::open(dir.path().join("state.db"))
             .unwrap()
             .execute("ALTER TABLE files DROP COLUMN photo_taken_at", [])
             .unwrap();
-        assert_eq!(dates(&db), [Some(42), Some(43), None]);
+        assert_eq!(dates(&db), [Some(42), Some(43), None, Some(44)]);
     }
 
     #[test]
