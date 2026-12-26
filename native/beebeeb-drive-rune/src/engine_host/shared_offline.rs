@@ -41,6 +41,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             .unwrap_or(Err(SharedKeepRefused::NotKept));
             let done = kept.map_err(|why| match why {
                 SharedKeepRefused::NotSignedIn => ShareChangeError::NotSignedIn,
+                SharedKeepRefused::NotInFinder => ShareChangeError::NotInFinder,
                 SharedKeepRefused::NotShared | SharedKeepRefused::NotKept => ShareChangeError::Refused,
             });
             let _ = answers.send(Answer::Changed(sent_for, session, done));

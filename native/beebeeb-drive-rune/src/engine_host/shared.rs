@@ -534,10 +534,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
                             ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
                         self.unmade = Some(match kind {
                             ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
                     }

@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 
 use crate::account::SessionGeneration;
-use crate::app::kept_api::NOT_SIGNED_IN;
+use crate::app::kept_api::{NOT_IN_FINDER, NOT_SIGNED_IN};
 use crate::app::{CredentialStores, Engine};
 use crate::finder_show::item_namespace;
 use crate::state_db::{Namespace, StateDb};
@@ -29,6 +29,8 @@ pub enum SharedKeepRefused {
     /// The id is not a row someone else shares with this account (an own file, a Backups file, an unknown id).
     /// Files' own Make available offline is the way for those.
     NotShared,
+    /// A Mac: Finder does not have the folder "Shared with me" now, so nothing of it can be kept there.
+    NotInFinder,
     /// The local state could not be read, is another account's, no sync folder is set, or the pin change failed.
     NotKept,
 }
@@ -57,6 +59,8 @@ impl<C: CredentialStores> Engine<C> {
         self.set_kept_in(Some(session), item_id, true).map_err(|why| {
             if why == NOT_SIGNED_IN {
                 SharedKeepRefused::NotSignedIn
+            } else if why == NOT_IN_FINDER {
+                SharedKeepRefused::NotInFinder
             } else {
                 SharedKeepRefused::NotKept
             }
