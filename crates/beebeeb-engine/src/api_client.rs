@@ -41,6 +41,7 @@ mod direct;
 pub mod range_io;
 pub use direct::{
     BodyBytes, BodyCap, ChunkApiError, ChunkOverLimit, ChunkUnreachable, GrantReply, OnBody, fetch_from_storage, now_ms,
+    storage_timeout,
 };
 mod headers;
 use headers::*;

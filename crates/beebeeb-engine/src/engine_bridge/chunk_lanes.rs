@@ -1,8 +1,8 @@
 //! Chunk lanes: the chunk PUTs of one upload session, up to [`UPLOAD_LANES`] at a time.
 //!
 //! Owns: the order chunks are sealed in (one after another, from the one writer), how many are in flight,
-//! the in-order record of what the server holds, and the retry of one chunk by its own lane. Must not: plan
-//! chunks (`plan_chunks`), seal frames (core's writer) or choose the session (`upload`, `backup_upload`).
+//! the in-order record of what the server holds, the largest piece ([`plan_for_lanes`]) and the retry of one chunk by
+//! its own lane. Must not: seal frames (core's writer) or choose the session (`upload`, `backup_upload`).
 //!
 //! - Byte budget: a chunk is sealed only when a lane is free, so at most `lanes` sealed buffers are in flight
 //!   and one more is being sealed: within (`lanes` + 1) × the frame size.
@@ -11,10 +11,13 @@
 //! - The account-wide pause: every send goes through `ApiClient::send_paced`, which waits on the shared
 //!   `RatePause`; a lane whose chunk was refused with a 429 sends it again only after that pause.
 //! - A transient failure (no answer, 502/503/504, a 429 that is not a policy refusal) is sent again by its own
-//!   lane, at most [`LANE_RETRIES`] times. Anything else is fatal: the other lanes are dropped (their requests
-//!   cancelled), the error is returned and the session stays as recorded.
-//! - A timed-out chunk says the lanes overrun the uplink: the upload drops to one lane for the rest of its
-//!   chunks, and the timed-out chunks are sent again one at a time, in order, once the others in flight are done.
+//!   lane, at most [`LANE_RETRIES`] times; once the server holds a chunk of this upload, for [`LANE_PATIENCE`]. An
+//!   upload that is given up starts over at its first byte, so a line that was gone for a while costs the wait and
+//!   not what was sent before it. Anything else is fatal: the other lanes are dropped (their requests cancelled), the
+//!   error is returned and the session stays as recorded.
+//! - A timed-out chunk says the lanes overrun the uplink: the upload drops to one lane, and the timed-out chunks are
+//!   sent again one at a time, in order, once the others in flight are done. Every chunk that then lands well within
+//!   its time ([`has_room`]) gives a lane back.
 //! - The frame is one shared buffer (`Bytes`): every attempt sends it as the body without a copy.
 //! - The upload limit is one count for every upload together ([`pace_upload`]): `send` waits for its turn before the
 //!   chunk goes out, when the chunks before it are acknowledged and on disk.
@@ -33,10 +36,19 @@ use super::EngineError;
 
 /// Chunks in flight at once for one upload.
 pub(super) const UPLOAD_LANES: usize = 4;
-/// Retries of one chunk by its lane after a transient failure.
+/// Retries of one chunk by its lane after a transient failure, while the server holds nothing of the upload yet.
 pub(super) const LANE_RETRIES: u32 = 3;
-/// The wait before a lane's first retry; doubled for each next one.
+/// The wait before a lane's first retry; doubled for each next one, up to [`LANE_RETRY_MAX`].
 const LANE_RETRY_BASE: Duration = Duration::from_millis(200);
+/// The longest wait between two tries of one chunk.
+const LANE_RETRY_MAX: Duration = Duration::from_secs(10);
+/// How long after its first failure a chunk is still sent again once the server holds one of this upload: well within
+/// the hour the server keeps an upload nobody sends to.
+const LANE_PATIENCE: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(45 * 60)
+};
 
 /// What a lane reports once a chunk is acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +75,16 @@ pub(super) struct LanePeak {
 /// [`UPLOAD_LANES`].
 pub(super) fn lanes_for(upload_kbps_limit: u64) -> usize {
     if upload_kbps_limit > 0 { 1 } else { UPLOAD_LANES }
+}
+
+/// The pieces an upload is sent in: core's plan with no piece above 32 MiB, as the web app sends them. The lanes hold
+/// one each, one more is being sealed and one read; of the plan's own 128 MiB that was most of a gigabyte for one large
+/// file, a progress that stood still for minutes, and as much to fetch for the first second of a film.
+pub(super) fn plan_for_lanes(request: &mut crate::api_client::DesktopUploadInitRequest) {
+    let plan =
+        beebeeb_types::plan_chunks_concurrent(request.file_size_bytes, beebeeb_types::ChunkProfile::Desktop, 8);
+    request.chunk_size_bytes = Some(plan.chunk_size_bytes);
+    request.chunk_count = Some(plan.chunk_count);
 }
 
 /// The upload limit as one count: the wait before a chunk is what every chunk before it, of any upload, still costs.
@@ -156,12 +178,50 @@ fn transport_retryable(e: &reqwest::Error) -> bool {
     }
 }
 
+/// Whether a chunk of `len` bytes that took `took` leaves room for one more lane: beside another one it takes at most
+/// twice as long, half the time it is given.
+fn has_room(len: usize, took: Duration) -> bool {
+    took < crate::api_client::storage_timeout(len as u64) / 4
+}
+
+/// The failed tries of one chunk.
+#[derive(Clone, Copy, Default)]
+struct Tried {
+    times: u32,
+    /// When the first of them failed.
+    since: Option<Instant>,
+}
+
+impl Tried {
+    /// Whether a chunk that failed once more is sent again; `held`: the server holds a chunk of this upload.
+    fn again(&self, held: bool) -> bool {
+        self.times < LANE_RETRIES || (held && self.since.is_some_and(|at| at.elapsed() < LANE_PATIENCE))
+    }
+
+    fn failed(&mut self) {
+        self.times = self.times.saturating_add(1);
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// The wait before the next try.
+    fn wait(&self) -> Duration {
+        LANE_RETRY_BASE
+            .saturating_mul(2u32.saturating_pow(self.times.saturating_sub(1)))
+            .min(LANE_RETRY_MAX)
+    }
+}
+
 /// How a lane's chunk ended.
 enum LaneEnd {
-    /// The server holds it; `pause` is the wait `send` owes before the next chunk.
-    Acked { index: u64, len: usize, pause: Duration },
+    /// The server holds it, after a send of `took`; `pause` is the wait `send` owes before the next chunk.
+    Acked {
+        index: u64,
+        len: usize,
+        pause: Duration,
+        took: Duration,
+    },
     /// It timed out: send it again on the one lane left.
-    TimedOut { index: u64, frame: Bytes, attempt: u32 },
+    TimedOut { index: u64, frame: Bytes, tried: Tried },
 }
 
 /// Send `chunk_count` chunks over up to `lanes` lanes.
@@ -183,64 +243,72 @@ where
     SendFut: Future<Output = anyhow::Result<Duration>>,
     Acked: FnMut(ChunkAcked) -> Result<(), EngineError>,
 {
-    let mut lanes = lanes.max(1);
+    let all_lanes = lanes.max(1);
+    let mut lanes = all_lanes;
     // Set by a lane whose chunk timed out; read before any new send. Declared before the lanes that borrow it.
     let timed_out = AtomicBool::new(false);
+    // Whether the server holds a chunk of this upload.
+    let held = AtomicBool::new(false);
     let mut in_flight = FuturesUnordered::new();
     let mut in_flight_bytes = 0usize;
     let mut peak = LanePeak::default();
     let mut next = 0u64;
     let mut done_set = BTreeSet::new();
     let mut committed = 0u64;
-    // Timed-out chunks waiting for the one lane, by index, with the attempts they have had.
-    let mut resend: BTreeMap<u64, (Bytes, u32)> = BTreeMap::new();
+    // Timed-out chunks waiting for the one lane, by index, with the tries they have had.
+    let mut resend: BTreeMap<u64, (Bytes, Tried)> = BTreeMap::new();
     let send = &send;
     let timed_out_flag = &timed_out;
-    let lane = move |index: u64, frame: Bytes, first_attempt: u32| async move {
+    let held_flag = &held;
+    let lane = move |index: u64, frame: Bytes, tried: Tried| async move {
         let len = frame.len();
-        let mut attempt = first_attempt;
+        let mut tried = tried;
         loop {
+            let started = Instant::now();
             // `Bytes::clone` shares the buffer: an attempt holds no copy of the frame.
             match send(index, frame.clone()).await {
-                Ok(pause) => return Ok(LaneEnd::Acked { index, len, pause }),
-                Err(e) if attempt < LANE_RETRIES && lane_retryable(&e) => {
+                Ok(pause) => {
+                    let took = started.elapsed();
+                    return Ok(LaneEnd::Acked { index, len, pause, took });
+                }
+                Err(e) if tried.again(held_flag.load(Ordering::Relaxed)) && lane_retryable(&e) => {
                     tracing::debug!(
                         chunk = index,
-                        attempt,
+                        attempt = tried.times,
                         reason = super::error_category(e.as_ref()),
                         "upload: chunk sent again by its lane"
                     );
-                    attempt += 1;
+                    tried.failed();
                     if lane_timed_out(&e) {
                         timed_out_flag.store(true, Ordering::Relaxed);
-                        return Ok(LaneEnd::TimedOut { index, frame, attempt });
+                        return Ok(LaneEnd::TimedOut { index, frame, tried });
                     }
-                    tokio::time::sleep(LANE_RETRY_BASE * 2u32.pow(attempt - 1)).await;
+                    tokio::time::sleep(tried.wait()).await;
                 }
                 Err(e) => return Err(e),
             }
         }
     };
     while next < chunk_count || !in_flight.is_empty() || !resend.is_empty() {
-        if timed_out.load(Ordering::Relaxed) && lanes > 1 {
-            tracing::debug!(lanes, "upload: a chunk timed out, the rest goes over one lane");
+        if timed_out.swap(false, Ordering::Relaxed) && lanes > 1 {
+            tracing::debug!(lanes, "upload: a chunk timed out, the next ones go over one lane");
             lanes = 1;
         }
         // The timed-out chunks first, in order; then new ones.
         while in_flight.len() < lanes {
             // A timed-out chunk's frame is still counted as held (it never left the budget).
-            let (index, frame, attempt) = if let Some((index, (frame, attempt))) = resend.pop_first() {
-                (index, frame, attempt)
+            let (index, frame, tried) = if let Some((index, (frame, tried))) = resend.pop_first() {
+                (index, frame, tried)
             } else if next < chunk_count {
                 let index = next;
                 next += 1;
                 let frame = Bytes::from(seal(index)?);
                 in_flight_bytes += frame.len();
-                (index, frame, 0)
+                (index, frame, Tried::default())
             } else {
                 break;
             };
-            in_flight.push(lane(index, frame, attempt));
+            in_flight.push(lane(index, frame, tried));
             peak.in_flight = peak.in_flight.max(in_flight.len());
             peak.in_flight_bytes = peak.in_flight_bytes.max(in_flight_bytes);
         }
@@ -249,13 +317,17 @@ where
         };
         // A fatal error returns here: dropping `in_flight` cancels the other lanes, and the session keeps the
         // committed run recorded so far.
-        let (index, len, pause) = match result.map_err(EngineError::from)? {
-            LaneEnd::Acked { index, len, pause } => (index, len, pause),
-            LaneEnd::TimedOut { index, frame, attempt } => {
-                resend.insert(index, (frame, attempt));
+        let (index, len, pause, took) = match result.map_err(EngineError::from)? {
+            LaneEnd::Acked { index, len, pause, took } => (index, len, pause, took),
+            LaneEnd::TimedOut { index, frame, tried } => {
+                resend.insert(index, (frame, tried));
                 continue;
             }
         };
+        held.store(true, Ordering::Relaxed);
+        if lanes < all_lanes && has_room(len, took) {
+            lanes += 1;
+        }
         in_flight_bytes -= len;
         done_set.insert(index);
         while done_set.remove(&committed) {

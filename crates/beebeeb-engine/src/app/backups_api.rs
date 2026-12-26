@@ -14,8 +14,7 @@
 //! What waits and what could not be backed up ([`Engine::backups_uploads`]) is a read of its own, counts from two
 //! small indexes and no disk: a page may ask it every few seconds while files wait.
 //!
-//! Not here (no engine function for them yet): other devices' backups, the running pass's progress, and a "back up
-//! now" trigger (the scheduler is the runner's own).
+//! Not here (no engine function for them yet): other devices' backups and the running pass's progress.
 //!
 //! Must not: log a folder's path or a name; walk a folder on the caller's thread for the switch; hold the state
 //! database while a folder is counted.
@@ -518,6 +517,15 @@ impl<C: CredentialStores> Engine<C> {
             })
             .map_err(BackupsError::Refused)?;
         again.map_err(|_| BackupsError::State)
+    }
+
+    /// "Back up now": the running engine passes every folder that is on at a tick of its own now, not at its next one, up
+    /// to half a minute later. Never waits; no engine: the ask is dropped (`scheduler::request_pass_now`).
+    pub fn back_up_now(&self) {
+        crate::backup::scheduler::request_pass_now();
+        if let Some(board) = self.host.transfer_board() {
+            board.ask_pull_now();
+        }
     }
 
     /// Start or stop backing up one known folder, or a folder the person chose ("Back up again" after its stop).
