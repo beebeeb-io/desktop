@@ -273,9 +273,8 @@ impl NotSynced {
             return None;
         }
         self.pulses = 0;
-        let now = unsent_at_rest(db, resting_upload_count(db));
+        let now = recount_not_synced(db);
         let before = self.counted.replace(now);
-        crate::sync_view::NOT_SYNCED.store(now, Ordering::Relaxed);
         // The first count of a run is new only when there is something to say.
         (before.unwrap_or(0) != now).then(|| tracker.note_change_now()).flatten()
     }
@@ -328,6 +327,15 @@ pub(super) fn resting_upload_count(db: &StateDb) -> u32 {
 pub(super) fn sync_in_flight_count(db: &StateDb, resting: u32) -> u32 {
     file_status_count(db, FileStatus::Downloading)
         .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
+}
+
+/// Count again what is not synced, now, for the next report's [`crate::sync_view::SyncView::not_synced`]: a change that
+/// was dropped (its rows gone) is no work any more, and the cached count is otherwise up to [`NOT_SYNCED_PULSES`]
+/// pulses old. Returns the count.
+pub(super) fn recount_not_synced(db: &StateDb) -> u32 {
+    let now = unsent_at_rest(db, resting_upload_count(db));
+    crate::sync_view::NOT_SYNCED.store(now, Ordering::Relaxed);
+    now
 }
 
 /// What is not synced and not on its way either: the uploads that rest, the changes that wait for the key of their
