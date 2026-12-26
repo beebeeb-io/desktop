@@ -28,7 +28,7 @@ use beebeeb_engine::state_db::RetryOutcome;
 use super::log;
 use crate::ui::status_line as line;
 use super::stamp::{Stamp, stamp};
-use crate::frames::files::source::{Action, ActionError, Change};
+use crate::frames::files::source::{Action, ActionError, Change, QUEUED_AGAIN};
 use crate::frames::files::uploads::{Upload, UploadState, Uploads};
 use crate::source::format_size;
 
@@ -131,6 +131,9 @@ pub struct UploadCalls<E: UploadsEngine> {
     word: Option<&'static str>,
     /// The engine's word moved while something moved or waited and no read could start yet.
     dirty: bool,
+    /// New files were seen that the window was not told of yet ([`Change::Queued`]), and when it was told last.
+    more: bool,
+    told: Option<Instant>,
 }
 
 impl<E: UploadsEngine> UploadCalls<E> {
@@ -150,6 +153,8 @@ impl<E: UploadsEngine> UploadCalls<E> {
             epoch: 0,
             word: None,
             dirty: false,
+            more: false,
+            told: None,
         }
     }
 
@@ -163,6 +168,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         self.in_flight.clear();
         self.pausing = false;
         self.dirty = false;
+        (self.more, self.told) = (false, None);
         self.changes.clear();
     }
 
@@ -324,6 +330,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         self.in_flight.clear();
         self.pausing = false;
         self.dirty = false;
+        (self.more, self.told) = (false, None);
         self.changes.clear();
         // Whatever is on its way now carries the earlier epoch: dropped.
         self.epoch += 1;
@@ -343,13 +350,8 @@ impl<E: UploadsEngine> UploadCalls<E> {
                         self.reading = false;
                         match result {
                             Ok(read) => {
-                                // The engine's pulse has the folder read again while files are on their way. It says
-                                // nothing of a file that is added while syncing is paused or there is no connection.
                                 let before = self.held.as_ref().map(|(_, held, _)| held);
-                                if self.engine.word() != Some(line::SYNCING) && holds_more(&read, before) {
-                                    self.changes.push(Change::Queued);
-                                    self.engine.wake();
-                                }
+                                self.more |= !pulse_tells(self.engine.word()) && holds_more(&read, before);
                                 self.held = Some((now.clone(), read, Instant::now()));
                             }
                             // Held as "tried now": the rows stay and the next wake does not ask again at once.
@@ -416,6 +418,12 @@ impl<E: UploadsEngine> UploadCalls<E> {
                 }
             }
         }
+        if self.more && self.told.is_none_or(|at| at.elapsed() >= QUEUED_AGAIN) {
+            (self.more, self.told) = (false, Some(Instant::now()));
+            self.changes.push(Change::Queued);
+            // The window reads the folder at its next poll.
+            self.engine.wake();
+        }
         let word = self.engine.word();
         let (busy, old) = self.held.as_ref().map_or((false, false), |(_, read, at)| {
             (
@@ -450,6 +458,12 @@ pub fn with_uploads(word: Option<&'static str>, sending: bool) -> Option<&'stati
         Some(line::UP_TO_DATE) if sending => Some(line::SYNCING),
         other => other,
     }
+}
+
+/// Whether the engine's pulse has the folder shown read again when a file is queued: not while syncing is paused or
+/// stopped, nor without a connection.
+fn pulse_tells(word: Option<&'static str>) -> bool {
+    matches!(word, Some(line::UP_TO_DATE | line::CHECKING | line::SYNCING))
 }
 
 /// Whether this read holds a new file that the one before did not.
