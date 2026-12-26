@@ -295,8 +295,7 @@ pub(super) fn platform_str() -> &'static str {
 /// This machine's hostname, or `"unknown"` if the OS won't tell us. Cross-
 /// platform via the `hostname` crate (already a dependency for the lock file).
 ///
-/// The device row's display name (`register_session`) uses it, and on macOS the
-/// backup source tag (spec §2: no macOS change). The Windows and Linux backup
+/// On macOS the backup source tag uses it (spec §2: no macOS change). The Windows and Linux backup
 /// uses [`device_name`], which has no fallback, so a lossy name never starts a
 /// `Backups/unknown` folder (spec D9, tasks 1888, 2226).
 pub fn hostname_or_unknown() -> String {
@@ -308,7 +307,7 @@ pub fn hostname_or_unknown() -> String {
 
 /// Spec D9 (tasks 1888, 2226): this machine's name, or `None` when the OS will not give one that is valid Unicode. The
 /// backup mirror and the backup source key use this: with `None` they make nothing, so a lossy name never starts a
-/// second `Backups/<device>` folder. [`hostname_or_unknown`] stays for the device row's display name and the lock file.
+/// second `Backups/<device>` folder. [`hostname_or_unknown`] stays for macOS.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn device_name() -> Option<String> {
     hostname::get().ok().and_then(|s| s.into_string().ok())
@@ -493,46 +492,11 @@ pub(super) fn build_heartbeat(
     }
 }
 
-/// Normalize a sync-root path so the SAME folder always produces the SAME key
-/// the server dedupes on (task 0833). `register_session` runs on every engine
-/// spawn (app restart, re-login, reconnect); without a stable key the server
-/// would append a new `client_sessions` row each time and the folder would show
-/// up multiple times in the device/sync list.
-///
-/// - **Windows:** the filesystem is case-insensitive and accepts both `\` and
-///   `/`, and the same folder can be reached via different drive-letter casing
-///   (`C:\X` vs `c:\x`). We canonicalize when possible (resolves `..`/symlinks
-///   and yields a consistent form; canonicalize can fail e.g. if the folder is
-///   temporarily missing, so we fall back to the raw path), strip the `\\?\`
-///   verbatim/UNC prefix `canonicalize` adds, then lowercase and convert `\` to
-///   `/` for a stable comparison key. The server can still resolve a normal
-///   path from this form.
-/// - **Unix:** the filesystem is case-sensitive, so we leave the path as-is
-///   (only resolving via canonicalize when it succeeds, to collapse `..` and
-///   symlinks; the case is preserved).
-pub(super) fn normalize_sync_path(sync_root: &Path) -> String {
-    let resolved = std::fs::canonicalize(sync_root).unwrap_or_else(|_| sync_root.to_path_buf());
-
-    #[cfg(windows)]
-    {
-        let s = resolved.to_string_lossy();
-        // Strip the verbatim/UNC prefix std::fs::canonicalize adds on Windows.
-        let s = s
-            .strip_prefix(r"\\?\UNC\")
-            .map(|rest| format!(r"\\{rest}"))
-            .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
-        s.replace('\\', "/").to_lowercase()
-    }
-
-    #[cfg(not(windows))]
-    {
-        resolved.to_string_lossy().into_owned()
-    }
-}
-
 /// Register THIS device + open ONE sync session, best-effort.
 ///
-/// Idempotent on the device (server UPSERTs on hostname+platform); the session
+/// Neither the computer's name nor the folder's place is sent.
+///
+/// Idempotent on the device (server UPSERTs on the platform); the session
 /// is opened once per engine spawn. Returns `Some((session_id, interval))` on
 /// success. **A failure here must NOT break login / the engine** — every error
 /// path logs and returns `None`, and the caller simply runs the engine without
@@ -540,11 +504,9 @@ pub(super) fn normalize_sync_path(sync_root: &Path) -> String {
 /// sync engine itself is unaffected.
 pub(super) async fn register_session(
     api: &ApiClient,
-    sync_root: &Path,
     auth_health: &AuthHealth,
 ) -> Option<(String, i32)> {
-    let hostname = hostname_or_unknown();
-    let device = match api.register_device(&hostname, platform_str(), bb_version()).await {
+    let device = match api.register_device(platform_str(), bb_version()).await {
         Ok(d) => {
             auth_health.note_api_answer(None);
             d
@@ -557,16 +519,8 @@ pub(super) async fn register_session(
         }
     };
 
-    let local_path = normalize_sync_path(sync_root);
     let session = match api
-        .create_session(
-            &device.id,
-            "Beebeeb Desktop",
-            "sync",
-            Some(&local_path),
-            "/",
-            DEFAULT_HEARTBEAT_INTERVAL_SECS,
-        )
+        .create_session(&device.id, "sync", DEFAULT_HEARTBEAT_INTERVAL_SECS)
         .await
     {
         Ok(s) => s,

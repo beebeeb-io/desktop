@@ -504,7 +504,7 @@ async fn run(
         let (hb_cancel_tx, mut hb_cancel_rx) = oneshot::channel::<()>();
         let registered_as = Arc::new(std::sync::OnceLock::new());
         let handle = tokio::spawn({
-            let (api, db, sync_root) = (api.clone(), db.clone(), sync_root.clone());
+            let (api, db) = (api.clone(), db.clone());
             let (telemetry, sync_paused) = (telemetry.clone(), sync_paused.clone());
             let (wire, auth_health) = (bridge.wire.clone(), auth_health.clone());
             let registered_as = registered_as.clone();
@@ -513,7 +513,7 @@ async fn run(
                 let registered = tokio::select! {
                     biased;
                     _ = &mut hb_cancel_rx => return,
-                    registered = register_session(&api, &sync_root, &auth_health) => registered,
+                    registered = register_session(&api, &auth_health) => registered,
                 };
                 phase_timing("plan ask", plan_started, usize::from(registered.is_some()));
                 let Some((session_id, interval)) = registered else {

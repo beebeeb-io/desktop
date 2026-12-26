@@ -520,13 +520,11 @@ pub const MAX_SEARCH_SHARD_BLOB_BYTES: usize = 160 * 1024;
 // `client_sync_sessions` GETs above) is what the BandwidthView polls. Server
 // contract: `repos/server/.../routes/clients.rs` under `/api/v1/clients`.
 
-// The wire shape stays whole: hostname, platform and bb_version are captured so
+// The wire shape stays whole: platform and bb_version are captured so
 // a caller could surface the device row; nothing reads them today.
 #[allow(dead_code)]
 pub struct RegisteredDevice {
     pub id: String,
-    #[serde(default)]
-    pub hostname: Option<String>,
     #[serde(default)]
     pub platform: Option<String>,
     #[serde(default)]
