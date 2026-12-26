@@ -65,6 +65,7 @@ use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, Save
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
 use beebeeb_engine::preview_store::PictureSlot;
+use beebeeb_engine::sync_view::Start;
 use zeroize::Zeroize;
 
 use super::log;
@@ -426,7 +427,8 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         file_id: &str,
         place: impl FnOnce(&beebeeb_engine::state_db::StateDb, &std::path::Path) -> Option<std::path::PathBuf>,
     ) -> Result<std::path::PathBuf, Elsewhere> {
-        if !engine.is_syncing() {
+        // The view, not the engine itself: a sync that is starting holds that one, and the window would wait for it.
+        if engine.view().start != Start::Running {
             return Err(Elsewhere::NeedsSync);
         }
         let Ok(sync_root) = engine.sync_root() else {
@@ -624,7 +626,7 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
     }
 
     fn is_syncing(&self) -> bool {
-        self.engine.is_syncing()
+        self.engine.view().start == Start::Running
     }
 
     /// What the Files window's own open does, for this one file by its id, through the same check
