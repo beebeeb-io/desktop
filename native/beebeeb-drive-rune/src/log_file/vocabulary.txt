@@ -176,6 +176,7 @@ cannot
 cap
 capped
 capture
+card
 carries
 category
 certain
@@ -1280,6 +1281,7 @@ streaming
 success
 support
 suspected
+suspended
 sweep
 switch
 switched
