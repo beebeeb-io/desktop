@@ -16,6 +16,11 @@ pub(super) const IN_FINDER: bool = cfg!(any(target_os = "macos", test, feature =
 pub(super) const LOOK_ONLY: &str =
     "What others share with you can only be looked at in Finder for now. Open it on the web to change it.";
 pub(super) const THIS_FOLDER: &str = "Beebeeb makes this folder for what others share with you. It can't be changed.";
+pub(super) const WAS_SHARED: &str =
+    "What was in this folder is no longer shared with you. Your copy stays on this Mac.";
+pub(super) const NOT_YET: &str = "This file isn't shared with you yet. Ask its owner to open Beebeeb and share it.";
+pub(super) const NO_LONGER: &str = "This file is no longer shared with you.";
+pub(super) const NOT_NOW: &str = "Beebeeb couldn't open this file now. Try again.";
 
 /// What one listing, one page of the change feed or one answer reads once.
 #[derive(Debug, Clone, Copy)]
@@ -211,4 +216,78 @@ pub(super) fn feed_change(
     } else {
         (there, Some(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE)))
     }))
+}
+
+pub(super) fn refused(op: &'static str, words: &str) -> IpcResponse {
+    log_refused_write(op, "shared_look_only");
+    IpcResponse::Error {
+        message: words.to_string(),
+    }
+}
+
+/// Why nothing is made in `parent_id`, the folder as the system named it.
+pub(super) fn refuses_new(db: &StateDb, parent_id: Option<&str>) -> Option<&'static str> {
+    let folder = parent_id?;
+    if IN_FINDER && folder == FP_SHARED_WITH_ME {
+        return Some(THIS_FOLDER);
+    }
+    if IN_FINDER && db.fp_was_shared(folder).unwrap_or(false) {
+        return Some(WAS_SHARED);
+    }
+    is_in_a_share(db, folder).then_some(LOOK_ONLY)
+}
+
+/// A replayed create that found no item: nothing is made in a share, and what was the folder "Shared with me" does not
+/// become a folder of the person's own with somebody else's files in it.
+pub(super) fn refuses_replay(db: &StateDb, container_id: &str, filename: &str, kind: &str) -> Option<&'static str> {
+    if is_file_provider_root(container_id) {
+        let was_it = kind == "folder" && crate::shared_container::is_container(filename);
+        return (IN_FINDER && was_it && matches!(db.fp_shared(), Ok(FpShared::Gone))).then_some(WAS_SHARED);
+    }
+    refuses_new(db, Some(container_id))
+}
+
+pub(super) fn refuses_delete(db: &StateDb, file_id: &str) -> Option<&'static str> {
+    let view = SharedView::read(db);
+    if file_id == FP_SHARED_WITH_ME {
+        // Not there any more: a delete of it is done, as for any item that is gone.
+        return view.shown().then_some(THIS_FOLDER);
+    }
+    let contract = db.get_file_contract_state(file_id).ok().flatten()?;
+    is_somebody_elses(db, view, &contract).then_some(LOOK_ONLY)
+}
+
+/// The whole answer to a change of the folder or of a shared item. `None`: go on. A tag or the date it was last opened
+/// changes nothing here and goes on: the answer then names the item as it is.
+pub(super) fn answer_modify(
+    db: &StateDb,
+    file_id: &str,
+    contents: bool,
+    name_changed: Option<bool>,
+    parent_changed: Option<bool>,
+) -> Option<IpcResponse> {
+    if IN_FINDER && file_id == FP_SHARED_WITH_ME {
+        // Always with the item: an answer without one takes the folder off the disk.
+        return Some(IpcResponse::WriteQueued {
+            item: Some(container_payload(db)),
+            ignored: false,
+            message: "unchanged".into(),
+        });
+    }
+    let contract = db.get_file_contract_state(file_id).ok().flatten()?;
+    if !is_somebody_elses(db, SharedView::read(db), &contract) {
+        return None;
+    }
+    (contents || name_changed != Some(false) || parent_changed != Some(false)).then(|| refused("modify", LOOK_ONLY))
+}
+
+/// What a person reads when a shared file did not open: never the text of the error, which can name the share. `category` is
+/// `hydrate_failure_category`'s. `None`: one of their own.
+pub(super) fn open_words(db: &StateDb, file_id: &str, category: &str) -> Option<&'static str> {
+    let shared = db.get_file_contract_state(file_id).ok().flatten()?.namespace == Namespace::SharedWithMe;
+    (IN_FINDER && shared).then_some(match category {
+        "not_found" | "forbidden" => NO_LONGER,
+        "other" => NOT_YET,
+        _ => NOT_NOW,
+    })
 }

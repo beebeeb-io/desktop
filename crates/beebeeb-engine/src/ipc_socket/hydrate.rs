@@ -206,7 +206,14 @@ pub(super) async fn hydrate_over_ipc(
             log_hydrate_rate(file_id.as_str(), last_done, began.elapsed(), outcome.is_ok());
             match outcome {
                 Ok(()) => HydrateOutcome::Reply(IpcResponse::Ok {}),
-                Err(e) => HydrateOutcome::Reply(hydrate_failure_reply(file_id.as_str(), e)),
+                Err(e) => {
+                    let category = hydrate_failure_category(&e);
+                    let reply = hydrate_failure_reply(file_id.as_str(), e);
+                    HydrateOutcome::Reply(match shared_open_words(&bridge.db, file_id, category).await {
+                        Some(words) => IpcResponse::Error { message: words.into() },
+                        None => reply,
+                    })
+                }
             }
         }
         None => {
@@ -258,6 +265,18 @@ pub fn hydrate_failure_reply(file_id: &str, error: anyhow::Error) -> IpcResponse
     IpcResponse::Error {
         message: error.to_string(),
     }
+}
+
+/// [`super::shared_items::open_words`], with its read on the blocking pool.
+pub(super) async fn shared_open_words(
+    db: &std::sync::Arc<crate::state_db::StateDb>,
+    file_id: &ItemId,
+    category: &'static str,
+) -> Option<&'static str> {
+    let (db, file_id) = (db.clone(), file_id.as_str().to_string());
+    super::server::on_blocking_pool(move || super::shared_items::open_words(&db, &file_id, category))
+        .await
+        .flatten()
 }
 
 /// Fixed category for a failed hydrate, for [`hydrate_failure_reply`].

@@ -227,8 +227,8 @@ fn contents_not_directly_in_the_staging_dir_are_refused_with_their_category_and_
 #[test]
 fn a_write_refused_after_its_contents_were_accepted_still_deletes_the_handed_over_copy() {
     let fx = IpcFixture::start_staged(|db| seed_read_only_shared_folder(db, "shared-read-only"));
-    // 1. The engine refuses: a new file in a read-only shared folder.
-    let engine_refused = staged_copy(&fx, b"a");
+    // 1. The folder refuses: a new file in a shared folder.
+    let folder_refused = staged_copy(&fx, b"a");
     // 2. The socket refuses: the "Shared with me" namespace root.
     let namespace_refused = staged_copy(&fx, b"b");
     // 3. The idempotency key is unusable.
@@ -239,12 +239,12 @@ fn a_write_refused_after_its_contents_were_accepted_still_deletes_the_handed_ove
             create_request_in(
                 "shared-read-only",
                 "a.txt",
-                &engine_refused.to_string_lossy(),
+                &folder_refused.to_string_lossy(),
                 Some("key-ro"),
             ),
         )
         .await;
-        assert!(reply.get("Error").is_some(), "the engine must refuse, got {reply}");
+        assert_eq!(reply["Error"]["message"], crate::ipc_socket::shared_items::LOOK_ONLY, "got {reply}");
         let reply = send_one(
             &fx,
             create_request_in(
@@ -255,17 +255,14 @@ fn a_write_refused_after_its_contents_were_accepted_still_deletes_the_handed_ove
             ),
         )
         .await;
-        assert!(
-            reply.get("Error").is_some(),
-            "the namespace root must refuse, got {reply}"
-        );
+        assert_eq!(reply["Error"]["message"], crate::ipc_socket::shared_items::THIS_FOLDER, "got {reply}");
         let reply = send_one(&fx, create_request("c.txt", &key_refused.to_string_lossy(), Some(""))).await;
         assert!(
             reply.get("Error").is_some(),
             "an empty key must be refused, got {reply}"
         );
     });
-    for copy in [&engine_refused, &namespace_refused, &key_refused] {
+    for copy in [&folder_refused, &namespace_refused, &key_refused] {
         assert!(
             !copy.exists(),
             "a refused request's handed-over copy must be deleted: {}",

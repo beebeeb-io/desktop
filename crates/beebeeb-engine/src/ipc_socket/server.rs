@@ -1,5 +1,6 @@
 //! `server` items split out of `ipc_socket.rs`.
 
+use super::shared_items;
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -480,6 +481,10 @@ impl Connection {
         let db = self.db.clone();
         on_blocking_response(move || {
             match find_file_provider_child(&db, container_id.as_str(), &filename, &kind) {
+                Ok(None) => match shared_items::refuses_replay(&db, container_id.as_str(), &filename, &kind) {
+                    Some(words) => shared_items::refused("create", words),
+                    None => IpcResponse::FileProviderChild { item: None },
+                },
                 Ok(item) => IpcResponse::FileProviderChild { item },
                 Err(_) => engine_busy(),
             }
@@ -535,13 +540,14 @@ impl Connection {
                 // `return`, silently dropping the connection).
                 (
                     IpcResponse::Error {
-                        message: "Shared with me is read-only at the namespace root".into(),
+                        message: shared_items::THIS_FOLDER.into(),
                     },
                     true,
                 )
             }
             Ok((contents_path, staged)) => {
                 let content_type = mime_of_finder_type(request.content_type, &request.filename);
+                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().to_string());
                 let target = crate::engine_bridge::FinderWriteTarget {
                     file_id: None,
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -577,6 +583,10 @@ impl Connection {
                     request.request_id,
                     fingerprint,
                     move || {
+                        if let Some(words) = shared_items::refuses_new(&work_db, asked_parent.as_deref()) {
+                            drop(staged);
+                            return shared_items::refused("create", words);
+                        }
                         // The engine reads the opened file, never the path.
                         let opened = staged.as_ref().map(StagedContents::file);
                         // Only the macOS File Provider path mints write tokens (spec §8.8),
@@ -626,6 +636,7 @@ impl Connection {
             Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
                 let content_type = mime_of_finder_type(request.content_type, &request.filename);
+                let asked_parent = request.parent_id.as_ref().map(|id| id.as_str().to_string());
                 let mut target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -653,6 +664,19 @@ impl Connection {
                     fingerprint,
                     move || {
                         let opened = staged.as_ref().map(StagedContents::file);
+                        let id = target.file_id.clone().unwrap_or_default();
+                        if let Some(reply) =
+                            shared_items::answer_modify(&work_db, &id, opened.is_some(), name_changed, parent_changed)
+                        {
+                            drop(staged);
+                            return reply;
+                        }
+                        // Into somebody else's folder nothing is moved: the item stays where it is, and what else was
+                        // asked is done.
+                        let parent_changed = match asked_parent.as_deref() {
+                            Some(parent) if shared_items::is_in_a_share(&work_db, parent) => Some(false),
+                            _ => parent_changed,
+                        };
                         keep_unchanged_place(&work_db, &mut target, name_changed, parent_changed);
                         // Only the macOS File Provider path mints write tokens (spec §8.8).
                         #[cfg(target_os = "macos")]
@@ -699,6 +723,9 @@ impl Connection {
         forget_dedup_for_item(&self.write_dedup, &file_id);
         let (db, bridge) = (self.db.clone(), self.bridge.clone());
         on_blocking_pool(move || {
+            if let Some(words) = shared_items::refuses_delete(&db, file_id.as_str()) {
+                return shared_items::refused("delete", words);
+            }
             let queued = if for_good {
                 bridge.queue_finder_delete_for_good(file_id.as_str(), base_version_identifier)
             } else {
@@ -744,8 +771,9 @@ impl Connection {
         {
             Ok(plaintext) => plaintext,
             Err(e) => {
+                let words = hydrate::shared_open_words(&self.db, &file_id, hydrate_failure_category(&e)).await;
                 return IpcResponse::Error {
-                    message: format!("thumbnail fetch failed: {e}"),
+                    message: words.map_or_else(|| format!("thumbnail fetch failed: {e}"), str::to_string),
                 };
             }
         };
@@ -831,7 +859,7 @@ const SLOW_LISTING_MS: u128 = 200;
 static LISTING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LISTING_READERS);
 
 /// Run synchronous state work on the blocking pool, never on an async worker. `None` when it panicked.
-async fn on_blocking_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn on_blocking_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
 }
 

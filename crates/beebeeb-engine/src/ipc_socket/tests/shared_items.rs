@@ -4,6 +4,9 @@ use super::super::shared_items::{LOOK_ONLY, THIS_FOLDER};
 use super::*;
 use crate::state_db::{FileChange, FpChangeKind};
 
+/// What is refused, and with which words.
+mod writes;
+
 const SHARED: Namespace = Namespace::SharedWithMe;
 const OWN: Namespace = Namespace::MyFiles;
 const EDIT: i64 = PERMISSION_READ | PERMISSION_WRITE;
