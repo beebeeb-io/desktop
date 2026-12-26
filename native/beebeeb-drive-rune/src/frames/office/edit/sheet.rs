@@ -142,6 +142,13 @@ pub fn typed(s: &State) -> String {
     with(s, |g| g.edit.text.clone())
 }
 
+/// Words are being typed in a cell that the workbook does not have yet.
+pub fn holds_typed(s: &State) -> bool {
+    let Some(ui) = s.viewer.ui.as_ref() else { return false };
+    let Body::Sheet(view) = &ui.file.body else { return false };
+    editing_in(&ui.office.grid).is_some() && typed_in(&ui.office.grid) != sheets::formula_text(view)
+}
+
 /// Drop what was typed, overwriting it first, and the pointer's hold: the file closed, or the editor is not shown.
 pub fn reset(s: &State) {
     with(s, reset_grid);
@@ -543,8 +550,43 @@ pub fn keep_typed(s: &mut State) {
     }
 }
 
-/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels. The
-/// rest are the field's. `true`: taken.
+/// Save, with words being typed in a cell: they become the cell's with one `SetCell`, and the save is asked when the
+/// editor answered it (`edit::poll`), so it holds them. `false`: no cell is being typed in.
+pub fn save_typed(ui: &mut viewers::Ui) -> bool {
+    let Some(at) = editing_in(&ui.office.grid) else { return false };
+    let text = typed_in(&ui.office.grid);
+    if text.len() > MAX_OP_TEXT_BYTES {
+        ui.toast = Some(TOO_LONG.to_string());
+        return true;
+    }
+    let op = EditOp::SetCell {
+        sheet: at.sheet,
+        row: at.cell.row,
+        col: at.cell.col,
+        text,
+    };
+    let (source, id) = ui.edit_source();
+    let id = id.to_string();
+    if !source.edit(&id, op) {
+        if !super::recovery::answer_first(ui) {
+            ui.toast = Some(NOT_TAKEN.to_string());
+        }
+        return true;
+    }
+    on(&ui.office.grid, |g| {
+        g.edit.clear();
+        g.edit.focused = false;
+        g.editing = None;
+        g.wants_focus = true;
+    });
+    if let Some(edit) = ui.office.edit.as_mut() {
+        edit.save_typed = Some((edit.revision, std::time::Instant::now()));
+    }
+    true
+}
+
+/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels, Save
+/// keeps the words and saves. The rest are the field's. `true`: taken.
 pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let back = ev.mods.shift;
     match ev.key {
@@ -553,6 +595,11 @@ pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if editing(s).is_some() => {
             cancel(s, tx);
             true
+        }
+        Key::Command('s') if !ev.mods.alt && !ev.mods.shift => {
+            let taken = viewers::ui(s).is_some_and(save_typed);
+            take_focus(s, tx);
+            taken
         }
         _ => false,
     }
@@ -774,7 +821,7 @@ pub fn current_cell_key(cell: Cell) -> String {
 /// The surface lying over the grid for the frame drawn with `geometry`, in a grid of `room` points of cells: the keys,
 /// the pointer, and the cell editor over the current cell while it is open there.
 pub fn layer(grid: &SheetGrid, view: &SheetView, geometry: Geometry, room: (f32, f32), t: &Theme) -> rune::El {
-    // Words typed on another sheet are not this one's: a tab was pressed, so they go.
+    // Words typed on another sheet are not this one's (a tab's press keeps them first, `sheets_tabs::open_sheet`).
     if editing_in(grid).is_some_and(|e| e.sheet != view.sheet) {
         on(grid, reset_grid);
     }
