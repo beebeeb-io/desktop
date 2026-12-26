@@ -6,7 +6,8 @@
 //! the pass's `exclude`, so core's walk reports each as a skip and uploads nothing from it. Copies already
 //! uploaded stay: nothing here deletes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -167,6 +168,7 @@ pub fn scan_for_pass(
         && let Some(cached) = last.get_mut(key)
     {
         cached.began = Some(began);
+        cached.known.extend(left_out.iter().cloned());
     }
     (kept, true)
 }
@@ -188,6 +190,8 @@ struct Cached {
     scan: SourceScan,
     skipped: Vec<SkippedFolder>,
     allowed: Vec<PathBuf>,
+    /// The folders its walk decided about: left out by a rule or for the pass, or backed up anyway (`note_paths`).
+    known: HashSet<PathBuf>,
 }
 
 static LAST: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
@@ -219,29 +223,36 @@ pub fn note_change() {
 
 /// The watcher named `paths`. When one is in a build or cache folder the kept scan does not know (a `node_modules` of a
 /// moment ago), the next pass walks before it plans: it sends nothing from that folder and makes no folder for it in the
-/// backup. Asked for every event, so by name first: the disk is read only for a `target` no scan knows.
+/// backup. Asked for every event, so by name first, and the disk only for a folder no scan knows, with no lock held.
 pub fn note_paths(paths: &[PathBuf]) {
-    let named = |dir: &Path| {
-        dir.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "target" || SKIPPED_NAMES.contains(&name))
+    let named = |name: &OsStr| name == "target" || SKIPPED_NAMES.iter().any(|skipped| name == *skipped);
+    let unknown = |kept: &Cached, path: &Path| -> Option<PathBuf> {
+        let inside = path.strip_prefix(&kept.scan.source).ok()?;
+        if !inside.iter().any(named) {
+            return None;
+        }
+        let dirs = || path.ancestors().take(inside.iter().count());
+        if dirs().any(|dir| kept.known.contains(dir)) {
+            return None;
+        }
+        // The outermost one: what is inside a folder that is left out is not looked at.
+        dirs().filter(|dir| dir.file_name().is_some_and(named)).last().map(Path::to_path_buf)
     };
-    let Ok(mut last) = LAST.lock() else { return };
-    for kept in last.values_mut().filter(|kept| kept.at.is_some()) {
-        let unknown = paths.iter().any(|path| {
-            let Ok(inside) = path.strip_prefix(&kept.scan.source) else {
-                return false;
-            };
-            // The outermost one: what is inside a folder that is left out is not looked at.
-            let outermost = path.ancestors().take(inside.components().count()).filter(|dir| named(dir)).last();
-            outermost.is_some_and(|dir| {
-                !kept.allowed.iter().any(|allowed| allowed == dir)
-                    && !kept.scan.skips.iter().any(|skip| dir.starts_with(skip))
-                    && (dir != path || dir.is_dir())
-                    && (!dir.ends_with("target") || skip_rule(dir, "target", None).is_some())
-            })
-        });
-        if unknown {
+    let found: Vec<(String, PathBuf)> = match LAST.lock() {
+        Ok(last) => last
+            .iter()
+            .filter(|(_, kept)| kept.at.is_some())
+            .filter_map(|(key, kept)| Some((key.clone(), paths.iter().find_map(|path| unknown(kept, path))?)))
+            .collect(),
+        Err(_) => return,
+    };
+    for (key, dir) in found {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        if dir.is_dir()
+            && skip_rule(&dir, &name, None).is_some()
+            && let Ok(mut last) = LAST.lock()
+            && let Some(kept) = last.get_mut(&key)
+        {
             kept.at = None;
         }
     }
@@ -258,6 +269,7 @@ pub fn skips_for_pass(
     match scan {
         Some((scan, skipped)) => {
             let allowed = allowed_folders();
+            let known = scan.skips.iter().chain(&allowed).cloned().collect();
             last.insert(
                 key.to_string(),
                 Cached {
@@ -266,6 +278,7 @@ pub fn skips_for_pass(
                     scan: scan.clone(),
                     skipped: skipped.clone(),
                     allowed,
+                    known,
                 },
             );
             Some((scan, skipped))
