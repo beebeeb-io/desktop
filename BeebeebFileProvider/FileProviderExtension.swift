@@ -652,9 +652,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             if Self.modifyRoute(newParent: item.parentItemIdentifier) == .serverTrash
                 && changedFields.rawValue & NSFileProviderItemFields.parentItemIdentifier.rawValue != 0
             {
+                let trashBase = try Self.saveBeforeTrash(
+                    changedFields: changedFields, contents: newContents, version: version,
+                    lookup: { try ipc.item(identifier: item.itemIdentifier) },
+                    save: { now, contents in
+                        try ipc.queueModifyItem(
+                            itemIdentifier: item.itemIdentifier,
+                            parentIdentifier: NSFileProviderItemIdentifier(now.parentIdentifier),
+                            filename: now.filename, kind: .file, contentsURL: contents,
+                            contentType: item.contentType?.identifier,
+                            baseVersionIdentifier: Self.versionIdentifier(version), changedFields: .contents
+                        ).item
+                    }
+                )
                 queueServerTrash(
                     identifier: item.itemIdentifier,
-                    baseVersion: version,
+                    baseVersion: trashBase,
                     forGood: false
                 ) { error in
                     let answer = Self.answerAfterTrash(error) { try self.ipc.item(identifier: item.itemIdentifier) }

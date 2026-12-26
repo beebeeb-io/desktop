@@ -51,4 +51,23 @@ extension FileProviderExtension {
             return (nil, error)
         }
     }
+
+    /// An edit that comes together with the move into the Trash goes into the app's queue first: the delete carries no
+    /// contents. Gives the version the delete names. An item in the Trash already takes no save (the app refuses it): the
+    /// system asks again after a lost answer, and the first call sent the contents.
+    static func saveBeforeTrash(
+        changedFields: NSFileProviderItemFields,
+        contents: URL?,
+        version: NSFileProviderItemVersion,
+        lookup: () throws -> BeebeebProviderItem,
+        save: (BeebeebProviderItem, URL) throws -> BeebeebProviderItem?
+    ) throws -> NSFileProviderItemVersion {
+        guard changedFields.contains(.contents), let contents else { return version }
+        let now: BeebeebProviderItem
+        do { now = try lookup() } catch BeebeebIPCError.daemonRejected("not found") { return version }
+        guard now.kind == .file, now.status != "trashing",
+              now.parentIdentifier != NSFileProviderItemIdentifier.trashContainer.rawValue else { return version }
+        guard let token = try save(now, contents)?.contentVersion else { return version }
+        return NSFileProviderItemVersion(contentVersion: Data(token.utf8), metadataVersion: version.metadataVersion)
+    }
 }
