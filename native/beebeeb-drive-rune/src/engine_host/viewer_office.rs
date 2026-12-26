@@ -41,6 +41,7 @@ use crate::engine_host::office_host::{
     Template, Wake,
 };
 use crate::frames::office::docs::{DocBody, DocView};
+use crate::frames::office::edit::sheet as cell_editor;
 use crate::frames::office::sheets::{self, SheetAnchor, SheetView};
 use crate::frames::office::slides::{DeckBody, DeckView, SlideThumb};
 use crate::frames::office::states::{self, OfficeState as ViewState, Reason, StateBody};
@@ -536,6 +537,8 @@ struct Model {
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
     inflight: Vec<Inflight>,
+    /// What the sheets are called.
+    names: cells::Names,
 }
 
 /// One held picture.
@@ -643,6 +646,9 @@ struct Measure {
 
 /// Stats are asked once typing pauses this long.
 const STATS_PAUSE: Duration = Duration::from_millis(300);
+
+/// How many cells' words are kept until they are known to be taken: a Delete over a selection sends the most at once.
+const TYPED_KEPT: usize = cell_editor::CLEAR_MAX;
 
 /// How long the editor's answer to a key is kept from the window while the pictures it redrew are on their way: the
 /// window then draws the caret and the new pixels in one frame, instead of the caret in one and the pixels in the next
@@ -892,6 +898,8 @@ pub(crate) struct OfficeView {
     failed: Vec<u64>,
     /// The copies asked and not answered yet, oldest first: a refusal of one is said ("Too much to copy at once").
     copies: Vec<u64>,
+    /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
+    typed: VecDeque<(u64, cell_editor::Refused)>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
     /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
@@ -1112,6 +1120,7 @@ impl OfficeView {
                 index: HashMap::new(),
                 asked: Vec::new(),
                 inflight: Vec::new(),
+                names: cells::Names::default(),
             }),
             pictures: RefCell::new(Pictures::default()),
             cap: TEXTURE_CAP_BYTES,
@@ -1120,6 +1129,7 @@ impl OfficeView {
             saved: Vec::new(),
             failed: Vec::new(),
             copies: Vec::new(),
+            typed: VecDeque::new(),
             tap: None,
             drafts_soon: false,
             offer: Cell::new(None),
@@ -1543,8 +1553,30 @@ impl OfficeView {
         let Some(host) = self.host.get_mut().as_mut() else {
             return false;
         };
-        if host.edit(op).is_none() {
+        // The answer never says a sheet's new name: the model keeps it.
+        let renamed = match &op {
+            EditOp::RenameSheet { sheet, name } => Some((*sheet, name.clone())),
+            _ => None,
+        };
+        let typed = match &op {
+            EditOp::SetCell { sheet, row, col, text } => Some(cell_editor::Refused {
+                sheet: *sheet,
+                cell: sheets::Cell { row: *row, col: *col },
+                words: Zeroizing::new(text.clone()),
+            }),
+            _ => None,
+        };
+        let Some(request) = host.edit(op) else {
             return false;
+        };
+        if let Some((sheet, name)) = renamed {
+            self.model.get_mut().rename(request, sheet, name);
+        }
+        if let Some(typed) = typed {
+            if self.typed.len() >= TYPED_KEPT {
+                self.typed.pop_front();
+            }
+            self.typed.push_back((request, typed));
         }
         self.model.get_mut().stale_inflight();
         let now = Instant::now();
@@ -1754,7 +1786,13 @@ impl OfficeView {
                             self.edit_out.push_back(EditAnswer::CopyTooLarge);
                         }
                     }
-                    None => self.failed.push(id),
+                    None => {
+                        self.model.get_mut().not_renamed(id);
+                        match self.typed.iter().position(|(sent, _)| *sent == id) {
+                            Some(at) => cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words)),
+                            None => self.failed.push(id),
+                        }
+                    }
                 },
                 // The restarted helper's content ids start again at 0 on what it reopened.
                 HostEdit::Restored { at } => {
@@ -1796,6 +1834,7 @@ impl OfficeView {
                     |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
                 );
                 self.model.get_mut().edited_cells(&edited.cells);
+                self.model.get_mut().names_at(edited.content);
             }
             OfficeKind::Docx => self.stale_pictures(edited, everything),
             _ => {
@@ -2358,11 +2397,14 @@ impl OfficeView {
         model.index.clear();
         model.asked.clear();
         model.inflight.clear();
+        model.names = cells::Names::default();
         for answer in self.edit_out.drain(..) {
             wipe_answer(answer);
         }
         self.saved.clear();
         self.failed.clear();
+        self.typed.clear();
+        cell_editor::set_refused(None);
     }
 
     /// The host's state, as the window draws it.
@@ -2472,6 +2514,7 @@ impl OfficeView {
                         open: false,
                     },
                 });
+                model.named();
                 if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS) {
                     if let Some(host) = self.host.get_mut()
                         && host.request_cells(0, range)
