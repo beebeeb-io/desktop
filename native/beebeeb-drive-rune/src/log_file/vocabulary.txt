@@ -1186,8 +1186,6 @@ shard
 shards
 share
 shared
-shared_items_changed
-shared_look_only
 shell
 shell_id
 show
