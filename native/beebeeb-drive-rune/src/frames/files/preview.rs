@@ -112,7 +112,7 @@ impl State {
         self.open_selection(tx);
     }
 
-    /// Open in another app…: Windows' app chooser; the file is decrypted for the app picked.
+    /// Open in another app…: the system's app chooser; the file is decrypted for the app picked.
     pub fn open_with(&mut self, tx: &mut Tx) {
         let Some(Dialog::Preview(panel)) = self.actions.dialog.clone() else {
             return;
@@ -121,6 +121,13 @@ impl State {
             return;
         }
         self.close_dialog(tx);
+        // A Mac's chooser is the viewer's: the file's page says how far Finder's copy is and what became of the press.
+        if cfg!(all(target_os = "macos", not(test))) && crate::frames::viewers::open_item(self, &panel.item) {
+            if let Some(ui) = crate::frames::viewers::ui(self) {
+                ui.intent(crate::frames::viewers::Intent::ChooseApp);
+            }
+            return;
+        }
         if let Err(why) = self.actions.source.open_with(&panel.item) {
             self.failed(Action::OpenWith, why, tx);
         }
