@@ -146,7 +146,8 @@ impl<C: CredentialStores> Places<C> {
     }
 
     /// Take in what the worker answered. An answer counts only for the session AND the account of its event, and only
-    /// for the folder asked last, never after a newer one. `true`: what is held is not what it was, so the marks may be drawn differently.
+    /// for the folder asked last, never after a newer one. `true`: what is held is not what it was, so the marks may be
+    /// drawn differently.
     pub fn pump(&mut self) -> bool {
         let now = stamp(&self.engine);
         let had = self.held.is_some();
