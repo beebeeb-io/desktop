@@ -1256,7 +1256,13 @@ impl EngineBridge {
         if !body["invites"].is_array() {
             anyhow::bail!("the answer has no list of shares");
         }
-        let roots = shared_roots_from_invite_response(&body);
+        let mut roots = shared_roots_from_invite_response(&body);
+        // An item shared by two invites is one item in Finder: the newest invite whose key is here speaks for it.
+        if cfg!(target_os = "macos") {
+            roots.sort_by_key(|root| root.claimed);
+            let mut seen = HashSet::new();
+            roots.retain(|root| seen.insert(root.file_id.clone()));
+        }
         let active_shared_root_ids: Vec<String> = roots.iter().map(|root| root.file_id.clone()).collect();
         let now = now_secs();
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
@@ -1265,6 +1271,21 @@ impl EngineBridge {
 
         for root in &roots {
             accepted |= self.db.get_file(&root.file_id)?.is_none();
+            // A file shared on its own that is also in a shared folder stays in that folder: two places in turn would be a
+            // change at every refresh. When that folder's share ends, the file goes to the top below, before the purge.
+            if cfg!(target_os = "macos")
+                && !root.is_folder
+                && let Some(contract) = self.db.get_file_contract_state(&root.file_id)?
+                && contract.is_shared()
+                && contract.parent_id.is_some()
+                && contract
+                    .shared_root_id
+                    .as_ref()
+                    .is_some_and(|share| *share != root.file_id && active_shared_root_ids.contains(share))
+                && !self.db.name_unreadable(&root.file_id)?
+            {
+                continue;
+            }
             let mut folder_material = None;
             if root.is_folder && !root.claimed {
                 let scope = self.owner_key_scope();
