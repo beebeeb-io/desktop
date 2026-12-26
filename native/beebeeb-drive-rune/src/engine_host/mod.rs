@@ -1527,7 +1527,8 @@ fn remove_open_copies(temp: &Path) {
 /// system's own ([`SystemMacOpen`]), a test's stand-in.
 #[cfg(target_os = "macos")]
 pub(crate) trait MacOpenSteps: Send + Sync {
-    /// The row is shared with the account, or not known on this Mac: it has no place in Finder (ruling 1701).
+    /// The row is shared with the account while "Shared with me" is not in Finder, or not known on this Mac: it has no
+    /// place in Finder.
     fn shared(&self, db: &StateDb, id: &str) -> bool;
     /// Finder setup is `Ready`.
     fn ready(&self) -> bool;
@@ -1544,9 +1545,10 @@ pub(crate) trait MacOpenSteps: Send + Sync {
 
 /// Dm-91: the path a Mac hands an app for the file `id` at `path`: Finder's copy, made present by the system. Never a
 /// copy the engine decrypts (RC20's review: a shared file, or an open during setup, left the whole file in plain
-/// text in the temp folder and still said "Couldn't open"). A shared file is refused ("not available on this
-/// computer yet": the in-app viewer or the web app shows it); an open during setup waits for setup and is refused
-/// the same way when Finder is still not there. Blocks: the launch worker's, outside the launch lock.
+/// text in the temp folder and still said "Couldn't open"). A shared file is refused while "Shared with me" is not in
+/// Finder ("not available on this computer yet": the in-app viewer or the web app shows it); an open during setup waits
+/// for setup and is refused the same way when Finder is still not there. Blocks: the launch worker's, outside the
+/// launch lock.
 #[cfg(target_os = "macos")]
 fn mac_copy_to_open<C: CredentialStores>(
     steps: &dyn MacOpenSteps,

@@ -226,8 +226,8 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn media_queue(&self, _session: SessionGeneration, _file_id: &str) -> Option<viewer_media::MediaQueue> {
         None
     }
-    /// macOS (dm-74): whether the file's copy is Finder's to show: the account's own file (never one shared with it,
-    /// ruling 1701) while Beebeeb is set up in Finder. Reads the local state: a worker's. Default: no.
+    /// macOS (dm-74): whether the file's copy is Finder's to show: the account's own file, or one shared with it
+    /// while "Shared with me" is in Finder, once Beebeeb is set up there. Reads the local state: a worker's. Default: no.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS calls it
     fn in_finder(&self, _file_id: &str) -> bool {
         false
@@ -491,8 +491,8 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
     /// macOS: Finder with the file selected, on a thread of its own.
     #[cfg(target_os = "macos")]
     fn mac_reveal(&self, file_id: &str) -> Elsewhere {
-        // dm-100: the same checks as Open with, so a file shared with the account is never shown in Finder
-        // (ruling 1701); the press is refused before Finder is asked anything.
+        // dm-100: the same checks as Open with, so a shared file is shown only while "Shared with me" is in
+        // Finder; else the press is refused before Finder is asked anything.
         let path = match Self::mac_open_with_checks(&self.engine, file_id) {
             Ok(path) => path,
             Err(why) => return why,
@@ -509,8 +509,8 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
 
     /// macOS (dm-73): Open with, on Finder's copy of the file (`open_with_apps::mac`): it is made present first, then
     /// opened with the default app or the app picked. The checks every hand-over passes come first, under the
-    /// account-bound handle ([`Self::mac_open_with_checks`]: sync is on, a file, a kind that may be opened, and never
-    /// a shared-with-me row, which is not asked of the File Provider: ruling 1701). What happens after this returns
+    /// account-bound handle ([`Self::mac_open_with_checks`]: sync is on, a file, a kind that may be opened, and in
+    /// Finder: a shared file only while "Shared with me" is there). What happens after this returns
     /// is said on the file's page (`unsupported::Note`) and logged.
     ///
     /// Dm-78: Finder setup that is not ready is no refusal here (RC13: setup was slow to start, and the press answered
@@ -548,7 +548,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
     }
 
     /// The checks a Mac's Open with and Show in Finder pass before anything is asked of Finder:
-    /// [`Self::elsewhere_path_of`]'s, and the file is one of the account's own ([`finder_hand_over`]). The path the
+    /// [`Self::elsewhere_path_of`]'s, and the file is one Finder has ([`finder_hand_over`]). The path the
     /// file opens from, or why not. Each refusal is logged by its kind.
     #[cfg(target_os = "macos")]
     fn mac_open_with_checks(engine: &Engine<C>, file_id: &str) -> Result<std::path::PathBuf, Elsewhere> {
@@ -561,28 +561,28 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         finder_hand_over(path, file_id, |id| {
             engine
                 .local_state_for_changes()
-                .and_then(|state| state.with(|db| beebeeb_engine::finder_show::item_namespace(db, id)))
+                .and_then(|state| state.with(|db| beebeeb_engine::finder_show::item_in_finder(db, id)))
                 .map_err(|_| "read item: no local state".to_string())
-                .and_then(|namespace| namespace)
+                .and_then(|in_finder| in_finder)
         })
     }
 }
 
-/// Ruling 1701 for every hand-over of a viewer's file to Finder (Show in Finder and Open with alike): the place the
-/// file opens from (`found`, its own refusal passed on as it is), and only for one of the account's own rows
-/// (`namespace_of` reads the row, [`beebeeb_engine::finder_show::finder_may_show`]). A file shared with the account, a
-/// row that is not known and a read that failed are refused, so Finder is never asked about them.
+/// The rule for every hand-over of a viewer's file to Finder (Show in Finder and Open with alike): the place the file
+/// opens from (`found`, its own refusal passed on as it is), and only for a file Finder has (`in_finder` reads it,
+/// [`beebeeb_engine::finder_show::finder_may_show`]). A shared file while "Shared with me" is not in Finder, a row that
+/// is not known and a read that failed are refused, so Finder is never asked about them.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS hands a file to Finder
 fn finder_hand_over<T>(
     found: Result<T, Elsewhere>,
     file_id: &str,
-    namespace_of: impl FnOnce(&str) -> Result<Option<beebeeb_engine::state_db::Namespace>, String>,
+    in_finder: impl FnOnce(&str) -> Result<Option<bool>, String>,
 ) -> Result<T, Elsewhere> {
     let found = found?;
-    match beebeeb_engine::finder_show::finder_may_show(file_id, namespace_of) {
+    match beebeeb_engine::finder_show::finder_may_show(file_id, in_finder) {
         Ok(()) => Ok(found),
         Err(_) => {
-            tracing::warn!("finder: refused, not one of the account's own files");
+            tracing::warn!("finder: refused, the file is not in Finder");
             Err(Elsewhere::Refused)
         }
     }
@@ -739,11 +739,11 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         if finder::not_ready_line(&super::finder_setup::view()).is_some() {
             return false;
         }
-        let own = self
+        let there = self
             .engine
             .local_state_for_changes()
             .and_then(|state| state.with(|db| finder::refuse_shared(db, file_id).is_ok()));
-        matches!(own, Ok(true))
+        matches!(there, Ok(true))
     }
 
     fn download_progress(&self, session: SessionGeneration, file_id: &str) -> Option<(u64, u64)> {
@@ -2137,30 +2137,27 @@ mod heic_open_tests {
     }
 }
 
-/// dm-100: Show in Finder from a viewer (and Open with) hands only the account's own file to Finder (ruling 1701).
+/// dm-100: Show in Finder from a viewer (and Open with) hands only a file that is in Finder to it.
 /// "viewers" in the name: the wave's done check (`cargo test viewers`) runs it.
 #[cfg(test)]
 mod viewers_finder_own_file_tests {
     use super::*;
-    use beebeeb_engine::state_db::Namespace;
 
     #[test]
-    fn show_in_finder_is_refused_for_a_shared_with_me_file_and_goes_on_for_an_own_file() {
+    fn show_in_finder_goes_on_for_what_is_in_finder_and_is_refused_for_a_shared_file_that_is_not() {
         let place = || Ok::<_, Elsewhere>("/Beebeeb/Notes/a.txt");
-        // Shared with the account: refused before Finder is asked, whatever place it has.
-        assert_eq!(
-            finder_hand_over(place(), "s1", |_| Ok(Some(Namespace::SharedWithMe))),
-            Err(Elsewhere::Refused)
-        );
-        assert_eq!(
-            finder_hand_over(place(), "namespace:shared_with_me", |_| panic!("no lookup")),
-            Err(Elsewhere::Refused)
-        );
-        // The account's own file: its place is shown.
-        for own in [Namespace::MyFiles, Namespace::Offline, Namespace::Conflicts] {
+        // The account's own file, a shared one and the folder "Shared with me", while Finder has them.
+        for id in ["f1", "s1", "namespace:shared_with_me"] {
             assert_eq!(
-                finder_hand_over(place(), "f1", |_| Ok(Some(own))),
+                finder_hand_over(place(), id, |_| Ok(Some(true))),
                 Ok("/Beebeeb/Notes/a.txt")
+            );
+        }
+        // Shared and not in Finder: refused before Finder is asked, whatever place it has.
+        for id in ["s1", "namespace:shared_with_me"] {
+            assert_eq!(
+                finder_hand_over(place(), id, |_| Ok(Some(false))),
+                Err(Elsewhere::Refused)
             );
         }
     }

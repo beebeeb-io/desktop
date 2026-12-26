@@ -12,10 +12,13 @@ use crate::theme::tokens::Theme;
 use crate::ui::settings_notice::{Tone, tile_sized};
 use rune::{El, el};
 
-/// What Leave does: on a Mac nothing of a share is in the sync folder.
+/// What Leave does: on a Mac a shared item can only be looked at, so no changed copy stays.
 #[cfg(target_os = "macos")]
-const LEAVE_BODY: &str =
-    "It leaves your Shared list and you can no longer open it. Whoever shared it can invite you again.";
+const LEAVE_BODY: &str = concat!(
+    "It leaves your Shared list and ",
+    beebeeb_engine::device_word!(),
+    ", and you can no longer open it. Whoever shared it can invite you again."
+);
 #[cfg(not(target_os = "macos"))]
 const LEAVE_BODY: &str = concat!(
     "It leaves your Shared list and ",

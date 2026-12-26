@@ -520,7 +520,7 @@ async fn show_in_finder_under_a_provisional_id_after_the_landing_reaches_the_ser
     let (dir, sync_root, server, bridge) = rule3_setup([112u8; 32]);
     let (p, s, _token) = landed_create(&bridge, &server, dir.path(), &sync_root, "shown.txt").await;
     let check =
-        |id: &str| crate::finder_show::finder_may_show(id, |id| crate::finder_show::item_namespace(&bridge.db, id));
+        |id: &str| crate::finder_show::finder_may_show(id, |id| crate::finder_show::item_in_finder(&bridge.db, id));
     assert_eq!(check(&s), Ok(()), "the server id, as before");
     assert_eq!(check(&p), Ok(()), "the provisional id reaches S");
     let mut contract = bridge.db.get_file_contract_state(&s).unwrap().unwrap();
@@ -536,6 +536,27 @@ async fn show_in_finder_under_a_provisional_id_after_the_landing_reaches_the_ser
         Err(crate::finder_show::SHARED_NOT_IN_FINDER.to_string()),
         "the server id's own row decides when no alias is followed"
     );
+    let folder = crate::finder_show::SHARED_WITH_ME_PSEUDO_FOLDER;
+    assert_eq!(
+        check(folder),
+        Err(crate::finder_show::SHARED_NOT_IN_FINDER.to_string()),
+        "the folder \"Shared with me\" is not in Finder yet"
+    );
+    assert!(bridge.db.settle_fp_shared(true).unwrap(), "the folder comes");
+    assert_eq!(check(folder), Ok(()), "the folder is in Finder");
+    assert_eq!(check(&s), Ok(()), "and what is shared with it");
+    assert_eq!(check(&p), Ok(()), "also under the provisional id");
+    let row = bridge.db.get_file(&s).unwrap().unwrap();
+    bridge.db.set_status(&s, crate::state_db::FileStatus::Trashing).unwrap();
+    assert_eq!(
+        check(&s),
+        Err(crate::finder_show::SHARED_NOT_IN_FINDER.to_string()),
+        "on its way to its owner's Trash"
+    );
+    bridge.db.set_status(&s, row.status).unwrap();
+    assert!(bridge.db.settle_fp_shared(false).unwrap(), "the folder goes");
+    assert_eq!(check(folder), Err(crate::finder_show::SHARED_NOT_IN_FINDER.to_string()));
+    assert_eq!(check(&s), Err(crate::finder_show::SHARED_NOT_IN_FINDER.to_string()));
     assert_eq!(
         check("3f2a9c1e-0000-4000-8000-00000000dead"),
         Err(crate::finder_show::ITEM_NOT_KNOWN.to_string()),
