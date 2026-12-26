@@ -80,9 +80,10 @@ impl Fit {
         })
     }
 
-    /// The width of a list's `rows` (`Cx::layout_size`, the last frame's), as [`Fit::of`] reads it.
+    /// The columns for the width of a list's `rows` in the last frame. The view reads which columns fit, not the width:
+    /// a window being resized has another width in every frame, and the same columns in nearly all of them.
     pub fn of_list<S>(cx: &Cx<S>) -> Fit {
-        Fit::of(cx.layout_size("rows").map(|[w, _]| w))
+        cx.layout_with("rows", |[_, _, w, _]| Fit::of(Some(w))).unwrap_or(Fit::ALL)
     }
 
     /// This fit without the Shared column where the source knows nothing about sharing.

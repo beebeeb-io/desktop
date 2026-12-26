@@ -7,7 +7,7 @@
 //! folders seen as a grid are kept here by id, for as long as the app runs.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use rune::{El, Key, KeyEvent, PointerPress, Tx, col, row};
@@ -85,21 +85,34 @@ impl GridUi {
         changed
     }
 
-    /// A picture asked for earlier whose tile is now more than [`grid_tiles::KEEP_ROWS`] lines out of view is let go.
-    fn release_far(&self, items: &[DriveItem]) {
+    /// A picture asked for earlier in this folder whose tile is now more than [`grid_tiles::KEEP_ROWS`] lines out of view
+    /// is let go. Looks at the pictures asked for and the lines around the view, never at the whole folder: this runs
+    /// with every draw.
+    fn release_far(&self, folder: &Option<String>, items: &[DriveItem]) {
         let mut asked = self.asked.lock().unwrap();
-        if asked.is_empty() {
+        let Some(asked) = asked.get_mut(folder).filter(|asked| !asked.is_empty()) else {
             return;
-        }
+        };
         let near = self.near_lines();
         let columns = self.columns.max(1);
         let band = grid_tiles::KEEP_ROWS * columns;
-        let (from, to) = ((near.start * columns).saturating_sub(band), (near.end * columns + band).min(items.len()));
-        for item in items[..from.min(items.len())].iter().chain(&items[to..]) {
-            if asked.remove(&item.id) {
-                self.thumbs.release(&item.id);
+        let to = (near.end * columns + band).min(items.len());
+        let from = (near.start * columns).saturating_sub(band).min(to);
+        let kept: HashSet<&str> = items[from..to].iter().map(|item| item.id.as_str()).collect();
+        asked.retain(|id| {
+            let keep = kept.contains(id.as_str());
+            if !keep {
+                self.thumbs.release(id);
             }
-        }
+            keep
+        });
+    }
+
+    /// The width of the tiles' box as laid out: the number of columns it gives. `true`: another number than before, so
+    /// the view must be built again. The box also reports every step of a scroll, which changes nothing here.
+    fn set_width(&mut self, w: f32) -> bool {
+        let columns = grid_tiles::columns(w + 2.0 * grid_tiles::PAD_X);
+        std::mem::replace(&mut self.columns, columns) != columns
     }
 }
 
@@ -112,8 +125,8 @@ pub struct GridUi {
     pub(crate) columns: usize,
     /// The lines in view (set by the virtual list after each layout).
     visible: Mutex<std::ops::Range<usize>>,
-    /// The pictures this grid asked its source for, not yet released.
-    asked: Mutex<HashSet<String>>,
+    /// The pictures this grid asked its source for, not yet released, by the folder they were asked in.
+    asked: Mutex<HashMap<Option<String>, HashSet<String>>>,
 }
 
 impl Default for GridUi {
@@ -123,7 +136,7 @@ impl Default for GridUi {
             folders: HashSet::new(),
             columns: 1,
             visible: Mutex::new(0..5),
-            asked: Mutex::new(HashSet::new()),
+            asked: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -242,6 +255,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// The tiles' box was laid out, or moved with a scroll: only another number of columns builds the view again.
+fn on_width(s: &mut State, [_, _, w, _]: [f32; 4], tx: &mut Tx) {
+    if !s.global.grid.set_width(w) {
+        tx.live_only();
+    }
+}
+
 /// Where an item stands now, found by its id (a row's handlers never trust the index it was built at).
 fn index_of(s: &State, id: &str) -> Option<usize> {
     s.listing.items.iter().position(|it| it.id == id)
@@ -268,7 +288,7 @@ fn line(s: &State, i: usize, t: &Theme) -> El {
             };
             let asks = pictured(item) && line_near;
             if asks {
-                g.asked.lock().unwrap().insert(item.id.clone());
+                g.asked.lock().unwrap().entry(s.listing.folder.id.clone()).or_default().insert(item.id.clone());
             }
             let length = asks.then(|| thumbs.video_length(&item.id)).flatten();
             let mut tile = grid_tiles::tile(
@@ -349,9 +369,7 @@ pub fn skeleton_tiles(columns: usize, known: Option<usize>, t: &Theme) -> El {
         .role("list")
         .label("Opening the folder")
         .w_full()
-        .on_layout(|s: &mut State, [_, _, w, _]| {
-            s.global.grid.columns = grid_tiles::columns(w + 2.0 * grid_tiles::PAD_X);
-        });
+        .on_layout_tx(on_width);
     // The known count, at most a window's worth; not known: one line of tiles (dm-173).
     let count = known.map_or(columns, |n| n.clamp(1, SKELETON_LINES * columns));
     for l in 0..count.div_ceil(columns) {
@@ -391,16 +409,11 @@ pub fn grid_body(s: &State, t: &Theme) -> Option<El> {
     let count = s.listing.items.len();
     let columns = g.columns.max(1);
     let lines = count.div_ceil(columns);
-    g.release_far(&s.listing.items);
+    g.release_far(&s.listing.folder.id, &s.listing.items);
     let t = *t;
-    // The first id and the last id stand for the keys: a reordered or replaced folder re-reads them.
-    let version = (
-        lines,
-        columns,
-        s.listing.items.first().map(|i| i.id.clone()),
-        s.listing.items.last().map(|i| i.id.clone()),
-        s.listing.folder.id.clone(),
-    );
+    // A line's key is its first item's id, so those ids are the version: a folder sorted another way, or with an item
+    // that came, went or moved anywhere in it, has its keys read again (and a line is found by the key it has).
+    let version = (lines, s.listing.items.iter().step_by(columns).map(|i| i.id.as_str()).collect::<Vec<_>>());
     let mut rows = col()
         .role("listbox")
         .label(s.listing.folder.name.clone())
@@ -408,9 +421,7 @@ pub fn grid_body(s: &State, t: &Theme) -> Option<El> {
         .focusable(true)
         .no_focus_ring()
         .on_key(on_key)
-        .on_layout(|s: &mut State, [_, _, w, _]| {
-            s.global.grid.columns = grid_tiles::columns(w + 2.0 * grid_tiles::PAD_X);
-        });
+        .on_layout_tx(on_width);
     if let Some(i) = s.selected.filter(|&i| i < count) {
         rows = rows.active_descendant(format!("grid-{i}"));
     }
