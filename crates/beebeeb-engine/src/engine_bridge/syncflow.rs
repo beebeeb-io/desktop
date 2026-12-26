@@ -1124,6 +1124,7 @@ pub(super) async fn apply_ops_page(
         .filter(|op| in_or_out(op))
         .filter_map(|op| Some((op.payload["id"].as_str()?, op.seq_id)))
         .collect();
+    let few_restores = ops.iter().filter(|op| op.op_type == "file_restore").count() <= RESTORES_ASKED_EACH;
     for original in ops {
         if bridge.applied_ahead.holds(original.seq_id) {
             if left_out.is_empty() {
@@ -1187,6 +1188,14 @@ pub(super) async fn apply_ops_page(
             }
             Err(error) => return Err(error.into()),
         };
+        let restored = if few_restores
+            && original.op_type == "file_restore"
+            && last_in_or_out.get(item.as_str()) == Some(&original.seq_id)
+        {
+            restored_file(bridge, &item).await
+        } else {
+            None
+        };
         bridge.owner_key_scope().check()?;
         // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
         if beside && bridge.waits_for_the_queue(original)? {
@@ -1203,10 +1212,13 @@ pub(super) async fn apply_ops_page(
         };
         let overtaken =
             in_or_out(original) && last_in_or_out.get(item.as_str()).is_some_and(|last| *last > original.seq_id);
-        let Some(op) = prepared.filter(|_| !overtaken) else {
+        let Some(mut op) = prepared.filter(|_| !overtaken) else {
             done(&mut max_seq);
             continue;
         };
+        if let Some(row) = restored {
+            op.payload = row;
+        }
         let before = if beside { bridge.item_as_listed(&item)? } else { None };
         match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
@@ -1280,6 +1292,28 @@ fn is_about_its_item(error: &EngineError) -> bool {
     };
     error_http_status(error)
         .is_some_and(|status| status == 500 || ((400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429)))
+}
+
+/// How many restores of one page are looked up one by one. With more of them a list of the whole account is asked for.
+const RESTORES_ASKED_EACH: usize = 20;
+
+/// A restore names its item and nothing else. This is the restored file `id` as the account has it now, so that one file
+/// needs no list of the whole account. `None` (the list is asked for, as always): this PC holds no row of it, it is a
+/// folder, it is in the Trash again or not whole, or the server did not say.
+async fn restored_file(bridge: &EngineBridge, id: &str) -> Option<serde_json::Value> {
+    if bridge.db().get_file(id).ok().flatten()?.is_dir() {
+        return None;
+    }
+    let asked = [serde_json::json!({ "id": id })];
+    let prepared = bridge.prepare_owned_rows(&asked).await.ok()?.pop().filter(|prepared| prepared.readable)?;
+    let mut row = prepared.row;
+    let version = row["download_version"]["version_number"].as_i64()?;
+    let whole = row["is_folder"].as_bool() == Some(false)
+        && row["is_trashed"].as_bool() == Some(false)
+        && row["is_uploading"].as_bool() != Some(true)
+        && row["name_encrypted"].is_string();
+    row["version_number"] = version.into();
+    whole.then_some(row)
 }
 
 /// 0.9.4: the changes up to `through`, the number of a list that is about to be applied. The list moves the cursor past
@@ -2060,8 +2094,9 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
 ///   * `file_rename` / `folder_rename` → update the leaf name (re-derives path),
 ///   * `file_move`   / `folder_move`   → re-parent the row,
 ///   * `file_trash`  / `file_delete`   → remove the local mirror row,
-///   * `file_restore`                  → request a re-snapshot ({id}-only payload
-///     can't rebuild the row; the authoritative snapshot re-materialises it).
+///   * `file_restore`                  → out of the Trash; a file with its row as the account
+///     has it (`restored_file`), else a re-snapshot is requested ({id}-only payload can't
+///     rebuild the row; the authoritative snapshot re-materialises it).
 ///
 /// Each op payload is `{ id, … }`. For create/update/rename/move we synthesise a
 /// `serde_json::Value` row and feed it through the SAME `process_metadata_row`
@@ -2229,11 +2264,24 @@ pub(super) fn apply_sync_op(
                 put_back_unsent(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
-            bridge.db().request_resnapshot()?;
-            tracing::info!(
-                file_id = %id,
-                "sync_tick: file_restore op — scheduling re-snapshot to re-materialise the row"
-            );
+            // 0.9.6: the file itself came with the op (`restored_file`): it says all a list would say of it.
+            let is_live = bridge
+                .db()
+                .get_file(id)?
+                .is_some_and(|row| row.status != crate::state_db::FileStatus::Trashing);
+            if is_live && payload["name_encrypted"].is_string() {
+                if let ParentPath::At(parent_rel) = parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?
+                    && process_metadata_row(bridge, payload, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()
+                {
+                    applied.push(id.to_string());
+                }
+            } else {
+                bridge.db().request_resnapshot()?;
+                tracing::info!(
+                    file_id = %id,
+                    "sync_tick: file_restore op — scheduling re-snapshot to re-materialise the row"
+                );
+            }
         }
         "file_rename" | "folder_rename" => {
             // Re-key the leaf name. Build a row carrying the NEW name_encrypted so
