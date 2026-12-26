@@ -260,6 +260,7 @@ pub struct Uploads {
     pub paused: bool,
 }
 
+#[cfg(test)]
 impl Uploads {
     pub fn of(&self, id: &str) -> Option<&Upload> {
         self.items.iter().find(|u| u.id == id)
