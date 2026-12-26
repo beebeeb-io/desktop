@@ -176,6 +176,8 @@ impl State {
         }
         self.listing = merged;
         self.list_error = None;
+        let shown = self.listing.folder.id.clone();
+        self.actions.source.folder_read_again(shown.as_deref());
         self.remember_listing();
         // Each id's row, read once: with every row of a large folder chosen, a search per id would stop the window.
         let row_of: HashMap<&str, usize> = self

@@ -564,6 +564,9 @@ pub trait FilesSource: Send + 'static {
     fn look_for_backups(&mut self) {}
     /// The window now shows this folder (`None`: the top of Files): read what the source needs for it.
     fn folder_shown(&mut self, _folder: Option<&str>) {}
+    /// The rows of the folder shown were read again and differ: what the source read beside them is read again; what it has
+    /// holds until then.
+    fn folder_read_again(&mut self, _folder: Option<&str>) {}
     /// Why `item` (with no item: anything in `folder`) cannot be moved, renamed or deleted, with
     /// the core's words for it (DW-0425). `None`: it can.
     fn protection(&self, _folder: Option<&str>, _item: Option<&DriveItem>) -> Option<super::protected::Protection> {

@@ -2123,6 +2123,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.places.shown(folder);
     }
 
+    fn folder_read_again(&mut self, folder: Option<&str>) {
+        self.places.again(folder);
+    }
+
     fn protection(
         &self,
         folder: Option<&str>,

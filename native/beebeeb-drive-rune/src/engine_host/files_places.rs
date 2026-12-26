@@ -2,7 +2,8 @@
 //! behind `folder_shown`, `protection`, `read_only` (a shared folder to look at only), `in_share`, `not_shared_yet` and
 //! `backup_entry`.
 //!
-//! - When the window shows a folder it tells the source (`folder_shown`, once per folder and per session); the
+//! - When the window shows a folder it tells the source (`folder_shown`, once per folder and per session, and
+//!   `folder_read_again` when its rows were read again and differ: what is held stays until that answer is in); the
 //!   source reads, on a worker, the place of that folder and of its rows in the Backups tree
 //!   ([`Engine::backup_places_for`]: the app rule is asked there, never re-derived here) and holds that ONE answer.
 //! - `protection` and `backup_entry` only look at what is held, on every frame and for every row: nothing is read,
@@ -29,8 +30,9 @@ use crate::source::DriveItem;
 #[path = "files_places_tests.rs"]
 mod tests;
 
-/// What a worker sends back: the stamp of its event and what the engine said.
+/// What a worker sends back: the number of its read, the stamp of its event and what the engine said.
 struct Answer {
+    number: u64,
     pressed: Stamp,
     places: Result<BackupPlaces, LocalStateRefused>,
 }
@@ -51,6 +53,9 @@ pub struct Places<C: CredentialStores> {
     asked: Option<Option<String>>,
     /// The one answer held: the folder shown and its rows.
     held: Option<BackupPlaces>,
+    /// How many reads were asked for, and the newest whose answer was taken in.
+    asked_no: u64,
+    taken_no: u64,
     /// Tests only: the next read waits on the first, on its worker, before it asks the engine anything, and says on
     /// the second that its answer is in the inbox.
     #[cfg(test)]
@@ -68,6 +73,8 @@ impl<C: CredentialStores> Places<C> {
             seen: None,
             asked: None,
             held: None,
+            asked_no: 0,
+            taken_no: 0,
             #[cfg(test)]
             next_call: None,
         }
@@ -88,9 +95,25 @@ impl<C: CredentialStores> Places<C> {
         self.look(&pressed);
         self.held = None;
         self.asked = None;
+        self.read(folder, pressed);
+    }
+
+    /// The rows of the folder shown were read again and differ: what is held stays until the new answer is in.
+    pub fn again(&mut self, folder: Option<&str>) {
+        if self.asked != Some(folder.map(str::to_string)) {
+            return;
+        }
+        let pressed = stamp(&self.engine);
+        self.look(&pressed);
+        self.read(folder, pressed);
+    }
+
+    fn read(&mut self, folder: Option<&str>, pressed: Stamp) {
         if !self.engine.has_session() {
             return;
         }
+        self.asked_no += 1;
+        let number = self.asked_no;
         let (engine, answers) = (self.engine.clone(), self.answers.clone());
         let folder_id = folder.map(str::to_string);
         #[cfg(test)]
@@ -108,7 +131,7 @@ impl<C: CredentialStores> Places<C> {
                 log("files: a read of the Backups places ended early");
                 Err(LocalStateRefused::Unreadable)
             });
-            let _ = answers.send(Answer { pressed, places });
+            let _ = answers.send(Answer { number, pressed, places });
             #[cfg(test)]
             if let Some((_, ended)) = &hooks {
                 let _ = ended.send(());
@@ -123,7 +146,7 @@ impl<C: CredentialStores> Places<C> {
     }
 
     /// Take in what the worker answered. An answer counts only for the session AND the account of its event, and only
-    /// for the folder asked last. `true`: what is held is not what it was, so the marks may be drawn differently.
+    /// for the folder asked last, never after a newer one. `true`: what is held is not what it was, so the marks may be drawn differently.
     pub fn pump(&mut self) -> bool {
         let now = stamp(&self.engine);
         let had = self.held.is_some();
@@ -136,11 +159,13 @@ impl<C: CredentialStores> Places<C> {
                 continue;
             }
             match answer.places {
-                Ok(places) if self.asked.as_ref() == Some(&places.folder) => {
+                Ok(places) if self.asked.as_ref() == Some(&places.folder) && answer.number > self.taken_no => {
+                    self.taken_no = answer.number;
                     drawn |= self.held.as_ref() != Some(&places);
                     self.held = Some(places);
                 }
-                // A read that failed holds nothing: `protection` says nothing and the engine refuses a change.
+                // A read that failed, or an older one: what is held stays as it is. With nothing held `protection` says
+                // nothing and the engine refuses a change.
                 _ => {}
             }
         }

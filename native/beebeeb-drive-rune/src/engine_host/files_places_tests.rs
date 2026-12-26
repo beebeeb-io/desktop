@@ -339,6 +339,30 @@ fn an_arrival_is_said_once_and_the_same_answer_again_is_not_one() {
     assert!(source.arrived());
 }
 
+/// The key of an item arrives while its folder is open: the marks follow the list, and hold until the new answer is in.
+#[test]
+fn marks_are_read_again_with_the_list() {
+    let (world, mut source) = first_signed_in("again");
+    let db = StateDb::open(world._dir.path().join("state.db")).unwrap();
+    for id in [PLAIN, PLAIN_FILE] {
+        let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+        contract.namespace = beebeeb_engine::state_db::Namespace::SharedWithMe;
+        db.set_file_contract_state(&contract).unwrap();
+    }
+    db.set_name_unreadable(PLAIN_FILE, true).unwrap();
+    read_now(&mut source, Some(PLAIN));
+    assert!(source.places.not_shared_yet(PLAIN_FILE) && source.places.in_share(Some(PLAIN)));
+
+    db.set_name_unreadable(PLAIN_FILE, false).unwrap();
+    let ended = watch_next_call(&mut source);
+    source.folder_read_again(Some(PLAIN));
+    assert!(source.places.in_share(Some(PLAIN)), "what is held stays until the answer is in");
+    ended.recv_timeout(WAIT).expect("the read ended");
+    source.changes();
+    assert!(!source.places.not_shared_yet(PLAIN_FILE));
+    assert!(source.places.in_share(Some(PLAIN)));
+}
+
 #[test]
 fn an_answer_for_a_folder_no_longer_asked_is_dropped() {
     let (_world, mut source) = first_signed_in("stale-folder");
