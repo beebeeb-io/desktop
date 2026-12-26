@@ -120,6 +120,11 @@ impl EditUi {
         self.content != self.saved_content
     }
 
+    /// A Save was pressed over words being typed in a cell, and the editor has not answered them yet: it is still to be asked.
+    pub fn save_waits(&self) -> bool {
+        self.save_typed.is_some_and(|(_, asked)| asked.elapsed() < SAVE_WAIT)
+    }
+
     /// The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing of the
     /// old one's caret or undo holds. A helper restart that reopened the saved document (`content`, the reopened
     /// snapshot's content id, is the last landed save's) opens the saved copy again: nothing is unsaved until the
@@ -191,7 +196,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     ui.office.edit = Some(edit);
     changed |= sheet::give_back(ui, tx);
     if save {
-        ui.office_save();
+        ui.office_save_kept();
     }
     clipboard::flush_clip(s, tx);
     changed

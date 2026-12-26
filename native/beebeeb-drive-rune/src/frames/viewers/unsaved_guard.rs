@@ -245,7 +245,7 @@ fn saving(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
         // The text's own save: another change of the file under way (Available offline) is not it.
         (ui.editor.as_ref().is_some_and(|e| e.sent.is_some()) && ui.source.saving())
-            || ui.office.edit.as_ref().is_some_and(|e| e.saving)
+            || ui.office.edit.as_ref().is_some_and(|e| e.saving || e.save_waits())
     })
 }
 
