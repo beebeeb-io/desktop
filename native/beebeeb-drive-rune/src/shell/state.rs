@@ -386,8 +386,8 @@ pub fn init_on_engine_with<C: CredentialStores>(
     s
 }
 
-/// [`init_on_engine_with`] with nothing read ahead (the tests' windows).
-#[cfg(test)]
+/// [`init_on_engine_with`] with nothing read ahead (the tests' windows, and `examples/bench_large.rs`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn init_on_engine<C: CredentialStores>(shell: Shell, engine: Arc<Engine<C>>) -> State {
     init_on_engine_with(shell, engine, None)
 }
