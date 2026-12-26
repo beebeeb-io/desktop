@@ -78,6 +78,13 @@ impl<C: CredentialStores> EngineTraySource<C> {
         }
     }
 
+    /// Asks Beebeeb for the account's storage, so the flyout knows it when it first opens. Nothing of this PC is read.
+    pub fn ask_storage(&self) {
+        if gate_of(self.live.engine.view().gate) == Gate::Ready {
+            let _ = self.storage();
+        }
+    }
+
     /// What the flyout is drawn from, read now. The engine's queued reports are taken first.
     pub fn facts(&self) -> Facts {
         self.live.drain();

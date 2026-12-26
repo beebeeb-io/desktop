@@ -92,6 +92,10 @@ pub struct Ui {
 impl Ui {
     pub fn new(source: Box<dyn TraySource>) -> Ui {
         let snapshot = source.snapshot();
+        Ui::showing(source, snapshot)
+    }
+
+    fn showing(source: Box<dyn TraySource>, snapshot: Snapshot) -> Ui {
         Ui {
             source,
             snapshot,
@@ -103,6 +107,23 @@ impl Ui {
             thumb_shown: Live::new(0.0),
             covered: None,
         }
+    }
+
+    /// The flyout on `source`, told of the shell's tray state and read by the click that opens it
+    /// (`shell::host::Shell::toggle_flyout`), not at the start: nobody sees it before that.
+    fn not_read_yet(mut source: Box<dyn TraySource>, shell: &TrayInputs) -> Ui {
+        source.follow(shell);
+        let mut ui = Ui::showing(
+            source,
+            Snapshot {
+                status: Status::Checking,
+                changes: Changes::Loading,
+                explorer_ready: false,
+                button: None,
+            },
+        );
+        ui.followed = Some(shell.clone());
+        ui
     }
 
     /// The flyout on the board's fixture, as DW-1202 draws it.
@@ -317,8 +338,9 @@ pub fn on_engine<C: beebeeb_engine::app::CredentialStores>(
     live: Option<std::sync::Arc<crate::engine_host::LiveEngine<C>>>,
 ) -> FlyoutState {
     if let Some(live) = live {
-        flyout.tray = Ui::new(Box::new(crate::engine_host::EngineTraySource::new(live)));
-        flyout.tray.follow(&flyout.inputs);
+        let source = crate::engine_host::EngineTraySource::new(live);
+        source.ask_storage();
+        flyout.tray = Ui::not_read_yet(Box::new(source), &flyout.inputs);
     }
     flyout
 }
