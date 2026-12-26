@@ -144,8 +144,7 @@ pub fn typed(s: &State) -> String {
 }
 
 /// Words are being typed in a cell that the workbook does not have yet.
-pub fn holds_typed(s: &State) -> bool {
-    let Some(ui) = s.viewer.ui.as_ref() else { return false };
+pub fn holds_typed(ui: &viewers::Ui) -> bool {
     let Body::Sheet(view) = &ui.file.body else { return false };
     editing_in(&ui.office.grid).is_some() && typed_in(&ui.office.grid) != sheets::formula_text(view)
 }
@@ -595,14 +594,14 @@ pub fn keep_typed(s: &mut State) {
     }
 }
 
-/// Save, with words being typed in a cell: they become the cell's with one `SetCell`, and the save is asked when the
-/// editor answered it (`edit::poll`), so it holds them. `false`: no cell is being typed in.
-pub fn save_typed(ui: &mut viewers::Ui) -> bool {
+/// The words being typed in a cell become the cell's, with one `SetCell`. Words the helper does not take stay in the
+/// editor, with a line saying why. `true`: they are sent.
+pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
     let Some(at) = editing_in(&ui.office.grid) else { return false };
     let text = typed_in(&ui.office.grid);
     if text.len() > MAX_OP_TEXT_BYTES {
         ui.toast = Some(TOO_LONG.to_string());
-        return true;
+        return false;
     }
     let op = EditOp::SetCell {
         sheet: at.sheet,
@@ -616,7 +615,7 @@ pub fn save_typed(ui: &mut viewers::Ui) -> bool {
         if !super::recovery::answer_first(ui) {
             ui.toast = Some(NOT_TAKEN.to_string());
         }
-        return true;
+        return false;
     }
     on(&ui.office.grid, |g| {
         g.edit.clear();
@@ -624,7 +623,18 @@ pub fn save_typed(ui: &mut viewers::Ui) -> bool {
         g.editing = None;
         g.wants_focus = true;
     });
-    if let Some(edit) = ui.office.edit.as_mut() {
+    true
+}
+
+/// Save, with words being typed in a cell: they go to the cell first, and the save is asked when the editor answered
+/// them (`edit::poll`), so it holds them. `false`: no cell is being typed in.
+pub fn save_typed(ui: &mut viewers::Ui) -> bool {
+    if editing_in(&ui.office.grid).is_none() {
+        return false;
+    }
+    if keep_typed_in(ui)
+        && let Some(edit) = ui.office.edit.as_mut()
+    {
         edit.save_typed = Some((edit.revision, std::time::Instant::now()));
     }
     true
