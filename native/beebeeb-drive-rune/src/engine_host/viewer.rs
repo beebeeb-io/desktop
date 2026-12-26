@@ -1435,6 +1435,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             log("viewer: could not start a thread for an open file");
             Body::Failed
         };
+        // A kind the app has no viewer of its own for: its page names the app that opens it, once the system said which.
+        if shows == Shows::Nothing {
+            let engine = self.engine.clone();
+            crate::frames::viewers::unsupported::ask_for_the_app(&opening.name, move || engine.wake());
+        }
         let edit = opening.edit;
         self.open = Some(opening);
         Ok(file_of(file_id, facts, body, edit))

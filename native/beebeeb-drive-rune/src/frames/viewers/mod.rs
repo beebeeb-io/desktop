@@ -1211,7 +1211,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             }
         }
     let Some(ui) = ui(s) else { return had || new_file };
-    let changed = ui.pump() | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open);
+    let changed =
+        ui.pump() | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
     // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
     // mounted again from the top, and the caret's line is shown.
     if gate_open && ui.caret_to_show {
