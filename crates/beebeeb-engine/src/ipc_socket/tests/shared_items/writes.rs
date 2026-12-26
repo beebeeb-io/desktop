@@ -339,3 +339,19 @@ fn a_shared_file_that_does_not_open_says_why_in_fixed_words() {
     db.delete_file("loose").unwrap();
     assert_eq!(open_words(&db, "loose", "other"), Some(NO_LONGER), "its share ended");
 }
+
+/// Until its key comes a share is answered like one that is gone.
+#[test]
+fn a_share_that_waits_for_its_key_is_not_called_ended() {
+    let (_dir, db) = state(true);
+    for (id, path) in [
+        ("waits", "Shared with me/Opening shared file\u{2026}"),
+        ("waits-3f2a", "Shared with me/Opening shared file\u{2026} (3f2a)"),
+    ] {
+        item(&db, id, path, None, SHARED, ItemKind::File, PERMISSION_READ);
+        for (category, words) in [("not_found", NOT_YET), ("forbidden", NOT_YET), ("share_ended", NO_LONGER)] {
+            assert_eq!(open_words(&db, id, category), Some(words), "{id}: {category}");
+        }
+    }
+    assert_eq!(open_words(&db, "loose", "not_found"), Some(NO_LONGER), "it has its own name");
+}

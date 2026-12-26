@@ -389,7 +389,17 @@ pub(super) fn open_words(db: &StateDb, file_id: &str, category: &str) -> Option<
             return Ok(None);
         }
         Ok(match contract_of(db, file_id)? {
-            Some(contract) => (contract.namespace == Namespace::SharedWithMe).then_some(words),
+            Some(contract) if contract.namespace != Namespace::SharedWithMe => None,
+            // Beebeeb answers as for a file that is gone while the share waits for its key.
+            Some(contract)
+                if matches!(category, "not_found" | "forbidden")
+                    && read_now(db.get_file(&contract.file_id))?.is_some_and(|row| {
+                        crate::engine_bridge::is_opening_name(&super::payloads::filename_from_path(&row.path))
+                    }) =>
+            {
+                Some(NOT_YET)
+            }
+            Some(_) => Some(words),
             None => was_shared(db, file_id)?.then_some(NO_LONGER),
         })
     };

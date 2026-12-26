@@ -324,7 +324,7 @@ pub(super) fn is_placeholder_name(name: &str) -> bool {
 }
 
 /// Whether `name` only stands in until the share's key comes: [`shared_claimed_name`], also beside another.
-pub(super) fn is_opening_name(name: &str) -> bool {
+pub(crate) fn is_opening_name(name: &str) -> bool {
     [ItemKind::File, ItemKind::Folder].iter().any(|kind| is_or_beside(name, shared_claimed_name(kind)))
 }
 

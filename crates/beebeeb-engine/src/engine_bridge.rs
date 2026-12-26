@@ -664,6 +664,7 @@ pub use meta_2::shared_roots_from_invite_response;
 
 mod meta_2;
 pub(crate) use meta_2::decrypt_shared_name_with_key;
+pub(crate) use meta_2::is_opening_name;
 pub use meta_2::parse_base_version_number;
 use meta_2::*;
 
