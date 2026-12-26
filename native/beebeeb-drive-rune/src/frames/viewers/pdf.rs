@@ -439,22 +439,27 @@ fn page(ui: &Ui) -> El {
         .fill(Color::WHITE)
         .box_shadow(kit::drop(4.0, 18.0, Color::BLACK.alpha(0.16)))
         .child(el().key(PAGE_TOP).absolute(0.0, 0.0).size(1.0, 1.0).opacity(0.0));
-    let mut sheet = match ui.source.picture(&ui.file.id, Picture::Page(ui.media.page)) {
+    // At 100 % the whole page is shown: the largest box at the page's own ratio (as rendered, so a /Rotate or a
+    // landscape box is already turned) that the area holds, width and height.
+    let sized = |sheet: El, ratio: f32| {
+        if fits(ui) { sheet.aspect_fit(ratio) } else { sheet.w(width).h(width / ratio) }
+    };
+    let picture = ui.source.picture(&ui.file.id, Picture::Page(ui.media.page));
+    // Said whether the page is here or on its way: the pages kept are the ones nearest to it.
+    ui.source.pages_beside(&ui.file.id, ui.media.page);
+    let mut sheet = match picture {
         Some(pixels) => {
             let (w, h) = pixels.size();
-            let ratio = w.max(1) as f32 / h.max(1) as f32;
-            if fits(ui) {
-                // At 100 % the whole page is shown: the largest box at the page's own ratio (as rendered, so a
-                // /Rotate or a landscape box is already turned) that the area holds, width and height.
-                sheet.aspect_fit(ratio).pixels_fit(&pixels, SurfaceFit::Fill)
-            } else {
-                sheet.w(width).h(width / ratio).pixels_fit(&pixels, SurfaceFit::Fill)
-            }
+            sized(sheet, w.max(1) as f32 / h.max(1) as f32).pixels_fit(&pixels, SurfaceFit::Fill)
         }
-        // No picture of this page: a blank page of the board's shape. A source that renders pages says what
-        // is the matter with this one: on its way, or not renderable.
+        // No picture of this page: a blank page in the box its picture will have, or of the board's shape where the
+        // source does not know it. A source that renders pages says what is the matter with this one: on its way, or
+        // not renderable.
         None => {
-            let sheet = sheet.w(width).h(560.0 * scale);
+            let sheet = match ui.source.page_shape(&ui.file.id, ui.media.page) {
+                Some(ratio) => sized(sheet, ratio),
+                None => sheet.w(width).h(560.0 * scale),
+            };
             let words = match ui.page_state(ui.media.page) {
                 super::source::PageState::Ready | super::source::PageState::LacksText => None,
                 super::source::PageState::Rendering => Some(PAGE_RENDERING),

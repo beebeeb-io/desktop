@@ -35,6 +35,11 @@ thread_local! {
     static CACHE: RefCell<Option<(u64, Pixels)>> = const { RefCell::new(None) };
 }
 
+/// The file is left: the picture of its text is let go.
+pub(super) fn forget() {
+    let _ = CACHE.try_with(|c| c.take());
+}
+
 /// The editor body's scroll, as its viewport reports it: the offset, the viewport height and the furthest offset.
 pub fn note_scroll(at: ScrollPos) {
     SCROLL.with(|s| s.set([at.offset[1], at.viewport[1], at.max[1]]));
@@ -91,7 +96,7 @@ pub fn build(text: &str, file_name: &str, t: &Theme) -> (usize, Vec<u8>) {
     let lines = text.split('\n').count();
     let rows = rows_for(lines);
     let mut buf = vec![0u8; rows * WIDTH as usize * 4];
-    let mut spans = crate::text_kit::highlight::spans(file_name, text, t.dark);
+    let mut spans = super::editor_view::colours(file_name, text, t.dark).to_vec();
     spans.sort_by_key(|s| s.start);
     let plain = rgba(t.text_tertiary);
     let opacity = if t.dark { LETTER_DARK } else { LETTER_LIGHT };

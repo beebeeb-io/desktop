@@ -246,10 +246,53 @@ const MISSING: u8 = 2;
 /// `bytes` (a HEIC, a RAW) as the pixels a viewer draws, at most [`MAX_IMAGE_PX`] a side, through the helper.
 /// BLOCKS like [`decode_picture`].
 pub fn helper_pixels(bytes: &[u8]) -> Result<rune::Pixels, ImageRefusal> {
-    let decoded = decode_picture(bytes, MAX_IMAGE_PX)?;
+    let mut decoded = decode_picture(bytes, MAX_IMAGE_PX)?;
     let pixels = rune::Pixels::new();
-    pixels.set(decoded.width, decoded.height, decoded.rgba.to_vec());
+    pixels.set(decoded.width, decoded.height, std::mem::take(&mut *decoded.rgba));
     Ok(pixels)
+}
+
+/// macOS: `bytes` (a HEIC, or a camera's RAW by its `name`), upright, at most 3,840 a side (the service's limit). The
+/// media helper reads neither on a Mac: ImageIO in the confined service does (`thumbs::mac`), never this process.
+/// `None`: not decoded there. BLOCKS: the service. Never call it on the window's thread.
+#[cfg(target_os = "macos")]
+pub fn mac_picture(bytes: &[u8], name: &str) -> Option<DecodedPicture> {
+    use super::thumbs::mac;
+    use beebeeb_office_protocol::office::PictureKind;
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = match ext.as_str() {
+        "heif" => PictureKind::Heif,
+        "dng" => PictureKind::Dng,
+        "cr2" => PictureKind::Cr2,
+        "cr3" => PictureKind::Cr3,
+        "nef" => PictureKind::Nef,
+        "arw" => PictureKind::Arw,
+        "raf" => PictureKind::Raf,
+        "orf" => PictureKind::Orf,
+        "rw2" => PictureKind::Rw2,
+        // A HEIC, also one that carries another picture's name.
+        _ if looks_like_heif(bytes) => PictureKind::Heic,
+        _ => return None,
+    };
+    match mac::decode_at_why(bytes, kind, beebeeb_office_protocol::check::MAX_PICTURE_PX) {
+        Ok(made) => Some(DecodedPicture {
+            width: made.width,
+            height: made.height,
+            rgba: made.rgba,
+        }),
+        Err(why) => {
+            // No service in this app: known from now on, so the next one is not downloaded for it.
+            if why == mac::PictureWhy::NoService
+                && let Some(kind) = HelperPicture::of_bytes(bytes)
+            {
+                kind.known().store(MISSING, std::sync::atomic::Ordering::Relaxed);
+            }
+            None
+        }
+    }
 }
 
 /// Decodes `bytes` (a HEIC, a camera's RAW) to at most `max_px` on its longest side through the helper. Never
