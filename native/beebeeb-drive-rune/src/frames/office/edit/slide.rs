@@ -76,7 +76,11 @@ pub fn send(s: &mut State, op: EditOp) -> bool {
     let Some(ui) = viewers::ui(s) else { return false };
     let (source, id) = ui.edit_source();
     let id = id.to_string();
-    source.edit(&id, op)
+    let taken = source.edit(&id, op);
+    if !taken {
+        super::recovery::answer_first(ui);
+    }
+    taken
 }
 
 fn send_hit(s: &mut State, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {

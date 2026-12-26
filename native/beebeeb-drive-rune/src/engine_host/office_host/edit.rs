@@ -194,6 +194,19 @@ pub(crate) fn wipe_edit_event(event: &mut EditEvent) -> usize {
     }
 }
 
+/// Whether `op` can change the document. The others move the caret or the selection only: nothing of them is there to
+/// snapshot, to seal at a lock, or to lose at a sign-out.
+pub fn can_change(op: &EditOp) -> bool {
+    !matches!(
+        op,
+        EditOp::Move { .. }
+            | EditOp::SelectAll
+            | EditOp::SelectCells { .. }
+            | EditOp::SelectShape { .. }
+            | EditOp::ClearShape
+    )
+}
+
 /// What the window asked of an editing session.
 pub(crate) enum EditCommand {
     /// `Edit`, `Hit`, `Copy` or `Layouts`.
@@ -426,8 +439,8 @@ impl OfficeHost {
         events
     }
 
-    /// Whether a sign-out counts this document as unsaved ([`super::super::unsaved_count`]). Every edit counts there,
-    /// also one that leaves the content as it was (a click in a cell) or takes it back (Undo). `as_saved`: the caller
+    /// Whether a sign-out counts this document as unsaved ([`super::super::unsaved_count`]). Every edit that can change
+    /// the document counts there ([`can_change`]), also one that takes a change back (Undo). `as_saved`: the caller
     /// took every answer so far, and the content is the saved one. With no edit still on its way that is all of it,
     /// and it counts no more. Edits are sent from the caller's thread only, so none can come in between.
     pub fn counts_unsaved(&mut self, as_saved: bool) -> bool {
@@ -524,15 +537,23 @@ impl<S: Starter> Worker<S> {
         !matches!(self.mode, Mode::View) && matches!(self.phase, Phase::Pages { .. } | Phase::Sheets) && self.run.is_some()
     }
 
-    /// A request of the window. While a save is out it waits (in order); out of an open editing session it is dropped.
+    /// A request of the window. While a save is out it waits (in order); out of an open editing session (the helper is
+    /// starting again) it is not sent and says so.
     pub(super) fn edit_command(&mut self, command: EditCommand) {
         if !self.editable() {
-            return;
+            return self.not_sent(&command);
         }
-        if matches!(&command, EditCommand::Image { .. })
-            || matches!(&command, EditCommand::Send { message: Message::Edit(_), .. })
-        {
-            self.note_edit();
+        match &command {
+            EditCommand::Image { .. } => self.note_edit(),
+            EditCommand::Send {
+                message: Message::Edit(edit),
+                ..
+            } if can_change(&edit.op) => self.note_edit(),
+            EditCommand::Send {
+                message: Message::Edit(_),
+                ..
+            } => self.note_move(),
+            _ => {}
         }
         let Some(run) = self.run.as_mut() else {
             return;
@@ -560,6 +581,21 @@ impl<S: Starter> Worker<S> {
                     }
                 }
             }
+        }
+    }
+
+    /// A request no helper was asked: answered `Failed`, as the requests that were out when the helper went away are.
+    /// Without an answer the window would wait for it, and a sign-out count it, for good.
+    fn not_sent(&mut self, command: &EditCommand) {
+        let (EditCommand::Send { id, .. } | EditCommand::Image { id, .. } | EditCommand::Save { id, .. }) = command;
+        let id = *id;
+        if !self.is_own_id(id) {
+            self.push_edit(EditEvent::Failed {
+                id,
+                why: EditFailure::Failed,
+            });
+        } else if self.rs.flush_id == Some(id) {
+            self.flush_complete();
         }
     }
 

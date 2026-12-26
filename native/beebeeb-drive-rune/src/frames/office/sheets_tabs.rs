@@ -200,7 +200,9 @@ fn commit_rename(s: &mut State, tx: &mut Tx) {
         None => false,
     };
     if !taken {
-        say(s, "Renaming a sheet isn't available in this editor yet");
+        if !viewers::ui(s).is_some_and(crate::frames::office::edit::recovery::answer_first) {
+            say(s, "Renaming a sheet isn't available in this editor yet");
+        }
         reset();
         return;
     }

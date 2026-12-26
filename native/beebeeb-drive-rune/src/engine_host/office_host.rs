@@ -58,9 +58,9 @@ pub use beebeeb_office_protocol::office::{
     Purpose, Rect, SheetInfo, Template,
 };
 pub use worker::edit::EditEvent;
-// Re-exported for the window; the window proof (`beebeeb-office-page`) compiles this file alone and names neither.
+// Re-exported for the window; the window proof (`beebeeb-office-page`) compiles this file alone and names none of them.
 #[allow(unused_imports)]
-pub use worker::edit::{EditFailure, EditRefused};
+pub use worker::edit::{EditFailure, EditRefused, can_change};
 #[allow(unused_imports)]
 pub use worker::restart::{READ_ONLY_WORDS, RESTORED_WORDS};
 pub(crate) use worker::edit::Mode;

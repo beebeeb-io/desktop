@@ -75,7 +75,8 @@ pub fn unlocked_words(count: usize, name: Option<&str>) -> Option<String> {
     }
 }
 
-/// What to show: the editor's own state first (a stopped editor is more urgent than an offer).
+/// What to show: the editor's own state first (a stopped editor is more urgent than an offer), but a kept editing that
+/// waits for its answer goes before "nothing was lost": the document takes no change until it is answered.
 pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Banner> {
     if let Some(edit) = edit {
         if edit.stopped {
@@ -83,7 +84,7 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
                 at: edit.restored.clone(),
             });
         }
-        if let Some(at) = &edit.restored {
+        if let Some(at) = edit.restored.as_ref().filter(|_| !(edit.restored_clean && offer.is_some())) {
             let at = at.clone();
             return Some(if edit.restored_by_you {
                 Banner::Brought { at }
@@ -107,6 +108,19 @@ pub fn words(banner: &Banner, name: &str) -> String {
         Banner::ReadOnly { at: None } => read_only_words().to_string(),
         Banner::Offer { at } => offer_words(name, at),
     }
+}
+
+/// A change the editor did not take, or one about to be typed: while a kept editing of the file waits for its answer the
+/// document takes none, because its draft would take the kept one's place. `true`: that is why, and the person was told.
+pub fn answer_first(ui: &mut viewers::Ui) -> bool {
+    let waits = matches!(
+        banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref()),
+        Some(Banner::Offer { .. })
+    );
+    if waits {
+        ui.toast = Some(viewers::text_draft::ANSWER_FIRST.to_string());
+    }
+    waits
 }
 
 /// The gap above the banner's row.

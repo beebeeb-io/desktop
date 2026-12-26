@@ -88,7 +88,7 @@ pub fn send(s: &mut State, tx: &mut Tx, op: EditOp, asked: &'static str) {
     if let Some(ui) = viewers::ui(s) {
         let (source, id) = ui.edit_source();
         let id = id.to_string();
-        if !source.edit(&id, op) {
+        if !source.edit(&id, op) && !super::recovery::answer_first(ui) {
             ui.intent(Intent::Office(asked));
         }
     }

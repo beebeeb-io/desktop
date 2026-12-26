@@ -104,10 +104,11 @@ impl Model {
         self.asked.retain(|asked| !touches(asked, range));
     }
 
-    /// The editor changed these ranges: their blocks are no longer asked, the cells held in them are overwritten and
-    /// dropped (the next draw asks again, and the answer replaces the block whole), and the sheet grows to hold
-    /// them.
+    /// The editor changed these ranges: the cells held in them are overwritten and dropped, their blocks are no longer
+    /// asked (the next draw asks again, and the answer replaces the block whole; the cells around the changed ones stay
+    /// on screen until then), and the sheet grows to hold them.
     pub(super) fn edited_cells(&mut self, changed: &[(u32, CellRange)]) {
+        let mut here = Vec::new();
         for (sheet, range) in changed {
             let (rows, cols) = (
                 range.row.saturating_add(range.rows),
@@ -124,16 +125,11 @@ impl Model {
                 continue;
             }
             view.extent = (view.extent.0.max(rows), view.extent.1.max(cols));
-            let dropped: Vec<CellRange> = self
-                .asked
-                .iter()
-                .filter(|asked| touches(asked, range))
-                .copied()
-                .collect();
             self.asked.retain(|asked| !touches(asked, range));
-            self.remove_cells(|row, col| {
-                range.contains(row, col) || dropped.iter().any(|block| block.contains(row, col))
-            });
+            here.push(*range);
+        }
+        if !here.is_empty() {
+            self.remove_cells(|row, col| here.iter().any(|range| range.contains(row, col)));
         }
     }
 

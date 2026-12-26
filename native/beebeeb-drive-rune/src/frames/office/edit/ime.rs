@@ -88,6 +88,7 @@ fn insert(ui: &mut Ui, text: &str) {
         }
         let (piece, tail) = rest.split_at(end);
         if !source.edit(&id, EditOp::InsertText(piece.to_string())) {
+            super::recovery::answer_first(ui);
             return;
         }
         rest = tail;

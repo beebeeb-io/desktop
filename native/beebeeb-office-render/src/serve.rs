@@ -109,7 +109,8 @@ struct Queue {
 /// The document and what is kept of it between requests.
 struct Session {
     doc: Doc,
-    /// Worked out on the first `Outline`, then kept for the pages after it.
+    /// Worked out on the first `Outline`, then kept for the pages after it. An edit forgets it: the headings, and the
+    /// pages they start on, follow the text.
     outline: Option<Vec<OutlineEntry>>,
     /// The page sizes the app holds, for the check on every `Edited` (empty for a workbook).
     pages: Vec<PageSize>,
@@ -406,9 +407,9 @@ fn answer(id: u32, ask: Ask, session: &mut Session, answers: &mut Answers<'_>, m
 fn answer_edit(id: u32, ask: Ask, session: &mut Session, answers: &mut Answers<'_>, memory: &dyn Memory) -> Step {
     let Session {
         doc: Doc::Edit(doc),
+        outline,
         pages,
         saves,
-        ..
     } = session
     else {
         release_grants(&ask, memory);
@@ -417,6 +418,8 @@ fn answer_edit(id: u32, ask: Ask, session: &mut Session, answers: &mut Answers<'
     match ask {
         Ask::Edit(edit) => {
             let done = doc.apply(edit.op);
+            // Whether it was done or not: an op that failed half way may have changed the document.
+            *outline = None;
             send_edited(id, done, pages, answers)
         }
         Ask::Hit(hit) => {
@@ -435,6 +438,7 @@ fn answer_edit(id: u32, ask: Ask, session: &mut Session, answers: &mut Answers<'
                 Err(code) => return answers.error(id, code),
             };
             let done = doc.insert_image(bytes, image.png);
+            *outline = None;
             send_edited(id, done, pages, answers)
         }
         Ask::SaveSize => match doc.save() {

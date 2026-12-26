@@ -290,6 +290,7 @@ pub(crate) fn on_session_end(ending: SessionEnding) {
                 let _tap = lock(&draft.tap);
                 lock(&draft.typed).ended = true;
             }
+            super::recovery::end_drafts();
         }
     }
     office_host::on_session_end(ending);
@@ -314,10 +315,13 @@ pub(crate) fn keep_without_plan() {
     office_host::keep_without_plan();
 }
 
-/// Before the process may end: what is unsaved in every open editor is sealed when this returns, as far as it can be.
+/// Before the process may end: what is unsaved in every open editor is sealed when this returns, as far as it can be,
+/// and the readable copy of a file macOS shows is gone from the disk.
 pub(crate) fn seal_for_quit() {
     seal_all();
     office_host::on_session_end(SessionEnding::Lock);
+    #[cfg(target_os = "macos")]
+    crate::engine_host::viewer::viewer_media::mac_preview::remove_for_quit();
 }
 
 /// How many open editors hold edits no save has stored: what a sign-out asks about.
