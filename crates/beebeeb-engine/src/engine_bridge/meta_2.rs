@@ -527,6 +527,12 @@ pub(super) fn shared_file_follows_its_folder(
         return Ok(());
     };
     let path = format!("{}/{leaf}", parent_rel_path.trim_matches('/'));
+    // As in [`apply_shared_metadata_file_row`]: the folder it came to can have another item of that name.
+    let path = if cfg!(target_os = "macos") {
+        db.free_shared_place(path, file_id, row.is_dir())?
+    } else {
+        path
+    };
     if row.path.trim_matches('/') == path && row.parent_id.as_deref() == Some(parent_id) {
         return Ok(());
     }
