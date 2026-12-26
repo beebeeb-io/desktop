@@ -86,6 +86,8 @@ pub struct EngineBridge {
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
+    /// How the last look through each shared folder left it ([`shared_roots::LookedThrough`]).
+    looked_through: std::sync::Mutex<HashMap<String, shared_roots::LookedThrough>>,
     /// Which own folders are shared, for the notes of new and moved items.
     pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::publish::MemberKeyPasses>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from

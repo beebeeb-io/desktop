@@ -724,6 +724,7 @@ async fn run(
         state: Arc::clone(&loop_state),
         paused: Arc::clone(&sync_paused),
         tracker: tracker.clone(),
+        app: app.clone(),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -750,7 +751,11 @@ async fn run(
         } else {
             None
         };
-        let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at).await;
+        let at_rest = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at);
+        // A Mac looks at what changed elsewhere while it waits too: the change is in Finder as soon as its row is here. (A
+        // new file's entry on Windows waits for the tick's own passes.)
+        let looks = cfg!(target_os = "macos") && pulled_this_run && crate::power::current().is_none();
+        let wake = if looks { beside.beside(PullLock::Free, at_rest).await } else { at_rest.await };
         loop_state.set_busy(true);
         match wake {
             Wake::Cancel => break,
@@ -1713,8 +1718,9 @@ use telemetry::*;
 mod beside_pull;
 use beside_pull::{BesidePull, PullLock};
 
-mod soon; // A change made here, and a wake-up from sleep, do not wait for the next tick.
+mod soon; // A change made here, a wake-up from sleep and a window that opens do not wait for the next tick.
 use soon::run_soon;
+pub use soon::window_in_front;
 
 mod lifecycle;
 pub(crate) use lifecycle::with_startup_guard;
