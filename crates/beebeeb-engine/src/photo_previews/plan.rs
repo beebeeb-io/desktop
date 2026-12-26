@@ -27,7 +27,7 @@ use beebeeb_core::item_id::{ItemClass, item_class};
 
 use super::encode::decodable;
 use super::{PreviewSetting, PreviewState};
-use crate::drive_v2::model::{leaf_name, live_rows};
+use crate::drive_v2::model::leaf_name;
 use crate::state_db::{FileStatus, StateDb};
 
 /// A photo of the local state, as the plan reads it. Holds a path: its `Debug` prints none.
@@ -57,12 +57,14 @@ impl std::fmt::Debug for LocalPhoto {
     }
 }
 
-/// Every photo this PC could decode in `db`, newest first. `None`: the local state could not be read.
+/// Every photo this PC could decode in `db`, newest first. `None`: the local state could not be read. Reads the rows of
+/// the photos and not every row of the account: a run starts at every unlock.
 pub fn local_photos(db: &StateDb) -> Option<Vec<LocalPhoto>> {
-    let mut rows: Vec<_> = live_rows(db)
+    let mut rows: Vec<_> = db
+        .photo_rows(decodable)
         .ok()?
         .into_iter()
-        .filter(|row| !row.is_dir())
+        .map(|photo| photo.entry)
         .filter_map(|row| {
             let name = leaf_name(&row);
             decodable(&name).then_some((row, name))

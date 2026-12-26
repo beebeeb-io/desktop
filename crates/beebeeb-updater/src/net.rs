@@ -12,8 +12,10 @@ use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
 
 use crate::machine::{Http, Response, Unreachable};
 
-/// One request, body included, may take this long. A slower download is cut and resumed from where it stopped.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// One step of a request, its answer's head or one read of its body, may take this long (the blocking client bounds each
+/// step, never the whole download). A download that stands still, as after a sleep or on another network, is cut and
+/// goes on from where it stopped.
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct HttpsClient {
@@ -26,7 +28,7 @@ fn builder() -> reqwest::blocking::ClientBuilder {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(STEP_TIMEOUT)
 }
 
 impl HttpsClient {

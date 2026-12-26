@@ -12,8 +12,47 @@
 //! The key holds the user id and the folder's file id, nothing else: never an email, a name or a path. A user id is
 //! the server's id (no `:` in it), so the prefix `photo_folder:{user id}:` names one account's rows and no other's;
 //! the prefix is matched as a plain string, never as a `LIKE` pattern (a `_` or `%` in it would be a wildcard).
+//!
+//! Beside them: the rows Photos shows ([`StateDb::photo_rows`]).
 
 use super::*;
+
+/// One photo or video as its row says it ([`StateDb::photo_rows`]).
+pub struct PhotoRow {
+    pub entry: FileEntry,
+    pub pinned: bool,
+    /// The date Photos shows it by, as [`StateDb::file_overview_rows_dated`] gives it.
+    pub dated: Option<i64>,
+    pub version: i64,
+}
+
+/// The live ones, by the rule of `drive_v2::model::live_rows`: a row on its way to Trash is left out; a row the server
+/// did not confirm shows only where no confirmed row has its path, and of those the best one.
+fn live(rows: Vec<PhotoRow>) -> Vec<PhotoRow> {
+    let path_of = |row: &PhotoRow| row.entry.path.trim_matches('/').to_lowercase();
+    let (served, unsent): (Vec<PhotoRow>, Vec<PhotoRow>) = rows
+        .into_iter()
+        .filter(|row| row.entry.status != FileStatus::Trashing)
+        .partition(|row| row.entry.remote_updated_at > 0);
+    if unsent.is_empty() {
+        return served;
+    }
+    let taken: HashSet<String> = served.iter().map(path_of).collect();
+    let mut best: BTreeMap<String, PhotoRow> = BTreeMap::new();
+    for row in unsent {
+        let path = path_of(&row);
+        if taken.contains(&path) {
+            continue;
+        }
+        let rank = |row: &PhotoRow| (row.entry.status != FileStatus::Local, std::cmp::Reverse(row.entry.file_id.clone()));
+        if best.get(&path).is_none_or(|held| rank(&row) > rank(held)) {
+            best.insert(path, row);
+        }
+    }
+    let mut live = served;
+    live.extend(best.into_values());
+    live
+}
 
 /// The start of every row of the account `user_id`, the separator after the id included.
 fn prefix(user_id: &str) -> String {
@@ -25,6 +64,59 @@ fn key(user_id: &str, file_id: &str) -> String {
 }
 
 impl StateDb {
+    /// The live files whose path `is_photo` says yes to, in one pass, each with what Photos shows of it. Two
+    /// statements: the paths alone (`idx_files_path` holds them, the table itself is not read for it), then the rows of
+    /// those files by their place in the table. So a library costs its photos and not every row of the account.
+    /// `is_photo` gets the whole path without the slashes around it, and may say yes to too much: the caller asks the
+    /// name again.
+    pub fn photo_rows(&self, is_photo: impl Fn(&str) -> bool) -> Result<Vec<PhotoRow>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut places = String::from("[");
+        {
+            let mut stmt = conn.prepare("SELECT rowid, path FROM files ORDER BY path ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                // Borrowed from the page: nothing is copied for a row that is no photo.
+                let Ok(path) = row.get_ref(1)?.as_str() else {
+                    continue;
+                };
+                if is_photo(path.trim_matches('/')) {
+                    if places.len() > 1 {
+                        places.push(',');
+                    }
+                    places.push_str(&row.get::<_, i64>(0)?.to_string());
+                }
+            }
+        }
+        places.push(']');
+        let dated = |date: &str| -> Result<Vec<PhotoRow>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_OVERVIEW_COLUMNS}, {date}, current_version FROM files
+                  WHERE rowid IN (SELECT value FROM json_each(?1))"
+            ))?;
+            let rows = stmt.query_map(params![places], |row| {
+                let (entry, pinned) = file_overview_row(row)?;
+                Ok(PhotoRow { entry, pinned, dated: row.get(11)?, version: row.get(12)? })
+            })?;
+            rows.collect()
+        };
+        // A database an earlier version made, opened for reading before its columns were added: by what it has, as
+        // `file_overview_rows_dated` reads it.
+        let mut rows = None;
+        for date in ["COALESCE(photo_taken_at, server_created_at)", "server_created_at", "NULL"] {
+            match dated(date) {
+                Err(error) if is_no_such_column(&error) => {}
+                read => {
+                    rows = Some(read?);
+                    break;
+                }
+            }
+        }
+        let mut rows = live(rows.unwrap_or_default());
+        rows.retain(|row| !row.entry.is_dir());
+        Ok(rows)
+    }
+
     /// The folders the account `user_id` added to Photo sources, in the order they were added, each with whether
     /// Photos shows it. Never another account's rows.
     pub fn photo_folders(&self, user_id: &str) -> Result<Vec<(String, bool)>> {
@@ -76,6 +168,16 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let removed = conn.execute("DELETE FROM sync_state WHERE key = ?1", params![key(user_id, file_id)])?;
         Ok(removed > 0)
+    }
+}
+
+/// Whether a read failed because the database does not have the column yet: the message comes with the statement when it
+/// is prepared, and with the failure when it runs.
+fn is_no_such_column(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => message.contains("no such column"),
+        rusqlite::Error::SqlInputError { msg, .. } => msg.contains("no such column"),
+        _ => false,
     }
 }
 

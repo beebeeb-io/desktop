@@ -779,7 +779,7 @@ mod reread {
         fn invite_answer(&mut self) -> Option<(String, InviteResult)> {
             None
         }
-        fn refresh(&mut self) {
+        fn refresh(&mut self, _shown: bool) {
             let mut held = self.1.borrow_mut();
             held.refreshed += 1;
             held.dirty = true;

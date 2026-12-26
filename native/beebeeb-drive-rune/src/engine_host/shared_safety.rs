@@ -199,7 +199,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         calls.states.clear();
         calls.compared.clear();
         calls.key_changed.clear();
-        while calls.rx.try_recv().is_ok() {}
+        while let Ok(done) = calls.rx.try_recv() {
+            // The read of the marks is over, also when nobody takes its answer: the next one may start.
+            if matches!(done, Done::Trust(..)) {
+                calls.trusting = false;
+            }
+        }
     }
 
     /// Take in the answers. `true`: something the view draws changed.

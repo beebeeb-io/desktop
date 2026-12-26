@@ -95,6 +95,8 @@ pub struct EngineSettingsSource<C: CredentialStores> {
     /// What is held may not be what Beebeeb holds (or nothing is held for whoever is here): a read is started by
     /// the next poll that finds a session in memory and no read under way.
     read_wanted: bool,
+    /// A change of the person's may have landed without an answer: what is held is a guess until the next read.
+    unsure: bool,
     /// Words for the account that pressed, said by the first poll that finds its session in memory (a lock may be
     /// in between); dropped when another account, or none, is here.
     told_later: Option<(Option<String>, &'static str)>,
@@ -334,6 +336,7 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
             reading: false,
             unreached: false,
             read_wanted: false,
+            unsure: false,
             told_later: None,
             writing: false,
             generation: 0,
@@ -431,6 +434,7 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
         self.region = Region::Unknown;
         self.region_of = None;
         self.read_at = None;
+        self.unsure = false;
         self.relist();
     }
 
@@ -565,6 +569,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                             self.read_at = Some(Instant::now());
                             self.region = Region::Known(region);
                             self.region_of = asked.1;
+                            self.unsure = false;
                             self.relist();
                         }
                         Err(kind) => {
@@ -572,8 +577,13 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                                 log(format!("settings: the storage location did not load ({kind})"));
                             }
                             self.unreached = kind.asks_again();
-                            // A read that failed is not a read: the next opening asks again.
-                            self.forget_region();
+                            // A read that failed is not a read: the next opening asks again. No way to Beebeeb says
+                            // nothing about the place: what was read for this account stays drawn, unless a change of
+                            // theirs may have landed since.
+                            self.read_at = None;
+                            if !self.unreached || self.unsure || self.region_of != asked.1 {
+                                self.forget_region();
+                            }
                         }
                     }
                 }
@@ -613,6 +623,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                                 _ => {
                                     if mine {
                                         self.read_wanted = true;
+                                        self.unsure = true;
                                     } else {
                                         self.outdated(&pressed.1);
                                     }

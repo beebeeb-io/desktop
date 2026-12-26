@@ -204,10 +204,12 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             }
             return;
         }
+        // Once over the rows, not once per item: both can be thousands.
+        if let Some(listing) = self.listing.as_mut() {
+            let gone: std::collections::HashSet<&str> = result.deleted.iter().map(String::as_str).collect();
+            listing.rows.retain(|listed| !gone.contains(listed.row.id.as_str()));
+        }
         for id in &result.deleted {
-            if let Some(listing) = self.listing.as_mut() {
-                listing.rows.retain(|listed| &listed.row.id != id);
-            }
             self.restored.insert(id.clone(), self.reads);
         }
         self.purge_end = Some(match result.error {

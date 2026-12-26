@@ -632,11 +632,7 @@ fn an_older_version_on_the_chosen_channel_is_said_and_never_offered() {
     assert!(words(&rig.part).starts_with("0.9.1 is the newest version"));
 
     rig.part.set_channel(Channel::Stable);
-    assert_eq!(
-        about(&rig.part).channel,
-        Channel::Beta,
-        "shown once the settings file took it"
-    );
+    assert_eq!(about(&rig.part).channel, Channel::Stable, "the choice shows at the press");
     assert_eq!(about(&rig.part).check, UpdateCheck::Checking);
     assert!(settle(&mut rig.part).is_empty(), "saved without a word");
     let shown = about(&rig.part);

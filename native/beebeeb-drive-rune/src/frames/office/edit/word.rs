@@ -258,7 +258,7 @@ pub fn on_key(s: &mut State, tx: &mut Tx, ev: &KeyEvent) -> bool {
         return false;
     };
     if !send(s, op) {
-        return false;
+        return viewers::ui(s).is_some_and(super::recovery::answer_first);
     }
     // What a key changes is the editor's answer to it, which draws the caret and the new pixels together: this handler
     // changed nothing a frame would show, so none is drawn for it (a frame here waits for the display and holds the

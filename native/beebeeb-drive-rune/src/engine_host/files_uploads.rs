@@ -41,6 +41,9 @@ const STALE: Duration = Duration::from_secs(1);
 
 /// What the calls need of the engine: the real handle, or a double in a test.
 pub trait UploadsEngine: Send + Sync + 'static {
+    /// Whether a cancelled upload's copy has a Recycle Bin to go to (`uploads_api::move_to_recycle_bin`). Without one
+    /// Cancel is not offered: all it could do is leave the file as it is.
+    const RECYCLES: bool = true;
     fn stamp(&self) -> Stamp;
     fn has_session(&self) -> bool;
     fn uploads_for(&self, session: SessionGeneration) -> Result<UploadsRead, LocalStateRefused>;
@@ -54,6 +57,7 @@ pub trait UploadsEngine: Send + Sync + 'static {
 }
 
 impl<C: CredentialStores> UploadsEngine for Engine<C> {
+    const RECYCLES: bool = cfg!(target_os = "windows");
     fn stamp(&self) -> Stamp {
         stamp(self)
     }
@@ -166,6 +170,8 @@ impl<E: UploadsEngine> UploadCalls<E> {
     pub fn ask(&mut self) {
         let now = self.engine.stamp();
         self.look(&now);
+        // One that is out may have started before what this one is asked for: read again once it landed.
+        self.dirty |= self.reading;
         self.start_read(now);
     }
 
@@ -265,7 +271,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         let row = self
             .row_of(id)
             .filter(|_| self.held.as_ref().is_some_and(|h| h.0 == pressed));
-        let Some(row) = row.filter(|row| row.new_file) else {
+        let Some(row) = row.filter(|row| E::RECYCLES && row.new_file) else {
             return Err(ActionError::Unavailable);
         };
         let (change, file) = (row.change_id.clone(), row.file_id.clone());
@@ -292,9 +298,10 @@ impl<E: UploadsEngine> UploadCalls<E> {
                 .is_some_and(|row| matches!(row.stands, UploadStands::Stopped { retryable: true, .. }))
     }
 
-    /// Whether the row of this upload may be cancelled: held, this stamp, a new file.
+    /// Whether the row of this upload may be cancelled: held, this stamp, a new file, and a Recycle Bin for its copy.
     pub fn cancels(&self, id: &str) -> bool {
-        self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())
+        E::RECYCLES
+            && self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())
             && self.row_of(id).is_some_and(|row| row.new_file)
     }
 
@@ -335,7 +342,16 @@ impl<E: UploadsEngine> UploadCalls<E> {
                     if mine {
                         self.reading = false;
                         match result {
-                            Ok(read) => self.held = Some((now.clone(), read, Instant::now())),
+                            Ok(read) => {
+                                // The engine's pulse has the folder read again while files are on their way. It says
+                                // nothing of a file that is added while syncing is paused or there is no connection.
+                                let before = self.held.as_ref().map(|(_, held, _)| held);
+                                if self.engine.word() != Some(line::SYNCING) && holds_more(&read, before) {
+                                    self.changes.push(Change::Queued);
+                                    self.engine.wake();
+                                }
+                                self.held = Some((now.clone(), read, Instant::now()));
+                            }
                             // Held as "tried now": the rows stay and the next wake does not ask again at once.
                             Err(_) => {
                                 log("files: the uploads could not be read");
@@ -434,6 +450,15 @@ pub fn with_uploads(word: Option<&'static str>, sending: bool) -> Option<&'stati
         Some(line::UP_TO_DATE) if sending => Some(line::SYNCING),
         other => other,
     }
+}
+
+/// Whether this read holds a new file that the one before did not.
+fn holds_more(read: &UploadsRead, before: Option<&UploadsRead>) -> bool {
+    fn new_files(read: &UploadsRead) -> impl Iterator<Item = &str> {
+        read.rows.iter().filter(|row| row.new_file).map(|row| row.file_id.as_str())
+    }
+    let known: HashSet<&str> = before.into_iter().flat_map(new_files).collect();
+    new_files(read).any(|id| !known.contains(id))
 }
 
 /// The panel's and the status line's words for one read; `None`: nothing to show.

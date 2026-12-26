@@ -237,11 +237,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
             launch.feedback_dir = None;
         }
     }
-    // macOS has no `--autostart`: the OS says it in the launch Apple event.
-    #[cfg(target_os = "macos")]
-    if !launch.tooling && !launch.quit_for_update {
-        launch.autostart |= login_launch(read_login_item_flag());
-    }
+    // macOS has no `--autostart`: the OS says it in the launch Apple event, which is not here yet (`started_at_login`).
     launch
 }
 
@@ -260,6 +256,14 @@ fn is_code_word(word: &str) -> bool {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS calls it
 pub fn login_launch(flag: Option<bool>) -> bool {
     flag == Some(true)
+}
+
+/// macOS: the login started the app. The launch Apple event is the current one only in the event loop's first turn
+/// (`applicationDidFinishLaunching`, where Rune asks `shell::run` for its windows): asked before the loop runs, or after
+/// that turn, the answer is no.
+#[cfg(target_os = "macos")]
+pub fn started_at_login() -> bool {
+    login_launch(read_login_item_flag())
 }
 
 /// `keyAEPropData` (`prdt`) of the current Apple event holds `keyAELaunchedAsLogInItem` (`lgit`).

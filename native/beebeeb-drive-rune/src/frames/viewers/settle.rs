@@ -156,9 +156,8 @@ impl Ui {
                     id,
                     name,
                     version,
-                    body,
                     newer: None,
-                    ..self.file.clone()
+                    ..self.file.with_body(body)
                 };
                 let file = sized_as_sent(file, sent);
                 self.office_answer(Seen::Landed);
@@ -177,9 +176,8 @@ impl Ui {
             // Labelled with the version it was saved from: the text on screen is based on that one.
             Settled::Queued { body, version } => {
                 let file = OpenFile {
-                    body,
                     version,
-                    ..self.file.clone()
+                    ..self.file.with_body(body)
                 };
                 let file = sized_as_sent(file, sent);
                 // mac-263: a live document stays as it is (page, zoom, caret); only the version changes.
@@ -191,9 +189,8 @@ impl Ui {
             }
             Settled::Uploading { body, version } => {
                 let file = OpenFile {
-                    body,
                     version,
-                    ..self.file.clone()
+                    ..self.file.with_body(body)
                 };
                 let file = sized_as_sent(file, sent);
                 if let Err(file) = self.keep_live_office(file) {
@@ -204,9 +201,8 @@ impl Ui {
             }
             Settled::OnlyHere { body, version } => {
                 let file = OpenFile {
-                    body,
                     version,
-                    ..self.file.clone()
+                    ..self.file.with_body(body)
                 };
                 let file = sized_as_sent(file, sent);
                 if let Err(file) = self.keep_live_office(file) {
@@ -217,10 +213,9 @@ impl Ui {
             }
             Settled::Opened { body, version } => {
                 let file = OpenFile {
-                    body,
                     version,
                     newer: None,
-                    ..self.file.clone()
+                    ..self.file.with_body(body)
                 };
                 self.outcome(SaveOutcome::Opened(file));
             }

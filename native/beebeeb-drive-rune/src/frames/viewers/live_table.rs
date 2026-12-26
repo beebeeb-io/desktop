@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::El;
 
@@ -11,27 +12,39 @@ use crate::theme::tokens::Theme;
 
 const MAX_ROWS: usize = 1_000;
 
+/// The parsed table and its columns' shares of the width: measured over every cell, so once per text too.
+type Shown = Rc<(TableDoc, Vec<f32>)>;
+
 thread_local! {
-    static CACHE: RefCell<Option<(u64, TableDoc)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<(u64, Shown)>> = const { RefCell::new(None) };
+}
+
+/// The file is left: its rows are let go.
+pub(super) fn forget() {
+    let _ = CACHE.try_with(|c| c.take());
 }
 
 pub fn view(source: &str, ui: &Ui, t: &Theme) -> El {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     let key = h.finish();
-    let doc = CACHE.with(|c| {
+    let shown = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         match &*c {
             Some((k, d)) if *k == key => d.clone(),
             _ => {
-                let d = parse(source);
+                let doc = parse(source);
+                let shares = table::shares(&doc);
+                let d = Rc::new((doc, shares));
                 *c = Some((key, d.clone()));
                 d
             }
         }
     });
     // The rows are the previewed text's own, not the editor file's (`ui.table_rows()` reads that one).
-    table::body_in(ui, &doc, t, "live-preview-table", doc.rows.iter().collect())
+    let rows = shown.clone();
+    let (doc, shares) = &*shown;
+    table::body_in(ui, doc, shares, t, "live-preview-table", doc.rows.len(), move |r| rows.0.rows.get(r).cloned())
 }
 
 /// The separator from the first line: tab, else ',' or ';' (whichever there is more of; ',' on a tie).

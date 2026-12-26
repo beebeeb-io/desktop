@@ -1495,7 +1495,11 @@ fn a_changed_page_count_or_size_updates_the_body_in_place() {
     };
     assert_eq!(doc.view.pages, 3);
     assert_eq!(doc.view.page_sizes_pt.last(), Some(&(700.0, 842.0)));
-    assert_eq!(view.held_pictures().0, 0, "the pictures of the old pages went");
+    assert_eq!(
+        view.is_stale(page_key(0)),
+        Some(true),
+        "page one has the size it had: it stays up until it is drawn again"
+    );
     // Same count, another size: not ignored.
     fake.set(HostState::Pages {
         pages: 3,
@@ -1559,8 +1563,8 @@ fn an_edited_drops_the_cell_blocks_it_changed_and_a_re_asked_block_replaces_the_
     view.poll();
     assert_eq!(
         cells_of(&mut view),
-        vec![(70, 1, "far".to_string())],
-        "the block it touched is dropped"
+        vec![(0, 0, "a".to_string()), (70, 1, "far".to_string())],
+        "the cell it changed is dropped, the ones around it stay until their block comes again"
     );
     // The next draw asks the block again; the answer replaces it whole (A1 is empty now).
     view.wants_cells(0, 0, 0, 10, 4);

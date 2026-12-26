@@ -8,7 +8,8 @@
 //! `screen_lock::{AttemptState, next_try, wait_after_ms, LOCAL_CHECK_OFF_AT, stretch, enroll, verify}`. A core
 //! follow-up task, after 0.9.0's test build, exposes that order as a core function over a store and a transport
 //! trait; this copy is then deleted. Until then each step below is pinned by a test, and the copy is reviewed against
-//! core's function of the same name.
+//! core's function of the same name. One thing differs, and no answer with it: the stretch for the record (about a
+//! second) runs on a thread of its own ([`Stretching`]), beside the proof and not after it.
 //!
 //! Every method BLOCKS on the handle's runtime: call it from a worker thread, never from the UI thread.
 //!
@@ -16,7 +17,7 @@
 //! nothing (the server's limit, an ended session, an offline check without a record) as a wrong try; let a local
 //! record decide while the server can be reached; check two passwords at once.
 
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
@@ -115,13 +116,41 @@ pub enum StartSettingRefused {
     NotSaved,
 }
 
+/// A typed password being stretched for the check record on a thread of its own (core's stretch: about a second, and
+/// its memory). Its copy of the password is wiped when the stretch ends. Dropped before it is taken, the stretch is
+/// wiped as it ends.
+pub(super) struct Stretching(mpsc::Receiver<Option<PendingScreenCheck>>);
+
+impl Stretching {
+    /// `None`: no thread could start.
+    fn begin(password: &Zeroizing<String>) -> Option<Self> {
+        let (done, stretched) = mpsc::sync_channel(1);
+        let password = password.clone();
+        std::thread::Builder::new()
+            .name("lock-record".into())
+            .spawn(move || {
+                let stretch = screen_lock::stretch(&password).ok();
+                drop(password);
+                // Nobody waits any more: the stretch comes back with the error, and is wiped as it drops.
+                let _ = done.send(stretch);
+            })
+            .ok()?;
+        Some(Self(stretched))
+    }
+
+    /// The stretch, waited for. `None`: it could not run.
+    fn finish(self) -> Option<PendingScreenCheck> {
+        self.0.recv().ok().flatten()
+    }
+}
+
 /// This handle's password-check state: one check at a time, and the sign-in's stretched password waiting for its
 /// account.
 #[derive(Default)]
 pub(super) struct LockPassword {
     one_at_a_time: Mutex<()>,
     /// The typed password's stretch, with the canonical email of the sign-in it came from.
-    pending: Mutex<Option<(String, PendingScreenCheck)>>,
+    pending: Mutex<Option<(String, Stretching)>>,
 }
 
 impl LockPassword {
@@ -139,9 +168,11 @@ impl LockPassword {
 
 /// What the server said about one typed password.
 enum OnlineProof {
-    /// `None`: the server named no password counter with its answer.
+    /// `password_counter: None`: the server named none with its answer. `stretch`: this password's, for the record,
+    /// begun beside the proof.
     Proven {
         password_counter: Option<u64>,
+        stretch: Option<Stretching>,
     },
     /// Judged and refused: the OPAQUE finish failed on this PC, or the server refused the proof.
     Wrong,
@@ -506,9 +537,17 @@ impl<C: CredentialStores> Engine<C> {
             .await
             .unwrap_or(OnlineProof::Unreachable);
         match online {
-            OnlineProof::Proven { password_counter } => {
+            OnlineProof::Proven {
+                password_counter,
+                stretch,
+            } => {
                 // The server has just accepted this exact password: the record is made again from it, every time.
-                let record = screen_lock::enroll(password, owner, password_counter.unwrap_or(0)).ok();
+                let counter = password_counter.unwrap_or(0);
+                let record = match stretch.and_then(Stretching::finish) {
+                    Some(stretch) => stretch.seal(owner, counter).ok(),
+                    // Two at once did not fit in the memory (or no thread could start): made now, on its own.
+                    None => screen_lock::enroll(password, owner, counter).ok(),
+                };
                 replace_screen_check(vault, record);
                 Ok(Judgement::Accepted)
             }
@@ -645,6 +684,9 @@ impl<C: CredentialStores> Engine<C> {
         let Ok(server_message) = STANDARD.decode(&answer.server_message) else {
             return Some(OnlineProof::Failed);
         };
+        // The record's stretch runs beside OPAQUE's own, about a second each. Only a password the server accepts is
+        // sealed into a record; for any other answer the stretch is dropped.
+        let stretch = Stretching::begin(password);
         // OPAQUE's finish fails alike for a wrong password and a record made for another one: that is the judgement.
         // A finish that could not run judged nothing.
         let finish = match client_login_finish_judged(
@@ -675,6 +717,7 @@ impl<C: CredentialStores> Engine<C> {
         Some(match serde_json::from_str::<ProofFinishAnswer>(&finished) {
             Ok(proven) if proven.proven => OnlineProof::Proven {
                 password_counter: proven.password_counter,
+                stretch,
             },
             _ => OnlineProof::Failed,
         })
@@ -682,20 +725,18 @@ impl<C: CredentialStores> Engine<C> {
 
     // ── the record's lifecycle at sign-in ────────────────────────────────────────────────────────────────────
 
-    /// A password sign-in was just accepted by the server: stretch the typed password for the screen-lock check
-    /// (about a second, on the caller's worker; core: "a stretch that cannot run means no record, not a failed
-    /// sign-in"). Kept until the install, or until the session is forgotten, and only ever sealed into the sign-in of
-    /// the same `email`: a stretch left by a sign-in that stopped at its second factor never reaches another one.
+    /// A password sign-in: stretch the typed password for the screen-lock check, on a thread of its own (this returns
+    /// at once; core: "a stretch that cannot run means no record, not a failed sign-in"). Kept until the install, or
+    /// until the session is forgotten, and only ever sealed into the sign-in of the same `email`: a stretch left by a
+    /// sign-in that stopped at its second factor never reaches another one.
     pub(super) fn stretch_for_sign_in(&self, email: &str, password: &Zeroizing<String>) {
-        let pending = screen_lock::stretch(password)
-            .ok()
-            .map(|stretch| (email.to_string(), stretch));
+        let pending = Stretching::begin(password).map(|stretch| (email.to_string(), stretch));
         *self.lock_password.pending.lock().unwrap_or_else(|p| p.into_inner()) = pending;
     }
 
     /// The stretched password of the sign-in in progress for `email`, if any. Taken always (a stretch is used for
     /// one install at most); returned only for the sign-in it came from.
-    pub(super) fn take_pending_screen_check(&self, email: &str) -> Option<PendingScreenCheck> {
+    pub(super) fn take_pending_screen_check(&self, email: &str) -> Option<Stretching> {
         let taken = self
             .lock_password
             .pending
@@ -707,11 +748,14 @@ impl<C: CredentialStores> Engine<C> {
 
     /// A strong install just stored `profile`'s session: the check record of the password that was proven replaces
     /// any older one (none when the sign-in carried no stretch), and the wrong-try count is reset. The counter is
-    /// the account's `password_counter` (0 when the server names none), as core's `seal_screen_check` does.
-    pub(super) fn install_screen_check(&self, pending: Option<PendingScreenCheck>, profile: &AccountProfile) {
+    /// the account's `password_counter` (0 when the server names none), as core's `seal_screen_check` does. Waits for
+    /// a stretch that still runs.
+    pub(super) fn install_screen_check(&self, pending: Option<Stretching>, profile: &AccountProfile) {
         let vault = self.vault();
         let owner = profile.user_id.trim();
-        let record = pending.and_then(|pending| pending.seal(owner, profile.password_counter.unwrap_or(0)).ok());
+        let record = pending
+            .and_then(Stretching::finish)
+            .and_then(|stretch| stretch.seal(owner, profile.password_counter.unwrap_or(0)).ok());
         replace_screen_check(&vault, record);
         let _ = vault.clear_lock_flag(LockFlag::Attempts);
     }

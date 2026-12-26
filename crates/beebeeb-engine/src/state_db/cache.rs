@@ -11,7 +11,8 @@ const DOWNLOADED_FILE: &str = "cache_bytes > 0 AND cache_path IS NOT NULL AND st
 const PINNED_SQL: &str = "pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned')";
 
 /// Every row without a pin of its own follows the folder it is in now, folder by folder down. A row whose folder has no
-/// row stays as it is. One statement per level of folders.
+/// row stays as it is. One statement per level of folders. The kept rows are found by indexes of their own
+/// (`kept_marks::create_table`), so each step reads what is kept and what is in a kept folder, never the whole account.
 fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     let kept = format!(
         "UPDATE files SET inherited_pin_state = 'pinned'
@@ -21,7 +22,7 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
     let not_kept = format!(
         "UPDATE files SET inherited_pin_state = 'unpinned'
          WHERE pin_state = 'inherit' AND inherited_pin_state = 'pinned'
-           AND (parent_id IN (SELECT file_id FROM files WHERE NOT ({PINNED_SQL}))
+           AND (EXISTS (SELECT 1 FROM files p WHERE p.file_id = files.parent_id AND NOT ({PINNED_SQL}))
                 OR (parent_id IS NULL AND instr(trim(path, '/'), '/') = 0))"
     );
     for step in [kept, not_kept] {
@@ -33,7 +34,8 @@ fn settle_inherited_conn(conn: &Connection) -> Result<()> {
 /// One change row for each row whose keep is not what the log last said of it (`files.kept_told`; NULL: nothing yet, as of
 /// a row that is not kept); their ids. Whoever changed the keep: a version before 0.9.4 writes only the pins.
 fn log_kept_changes_conn<C: std::ops::Deref<Target = Connection>>(tx: &C) -> Result<Vec<String>> {
-    let untold = format!("({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)");
+    // Kept, or said to be: only such a row can differ, and both are read by index.
+    let untold = format!("({PINNED_SQL} OR kept_told = 1) AND ({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)");
     let changed: Vec<String> = tx
         .prepare_cached(&format!("SELECT file_id FROM files WHERE {untold} ORDER BY file_id"))?
         .query_map([], |row| row.get(0))?
@@ -80,9 +82,11 @@ impl StateDb {
         // only the root and never reach descendants, so a folder pin would never
         // propagate. Look up the root's path R first; descendants are
         // `path = R` (the root itself) OR rows whose path starts with `R || '/'`.
-        // The prefix test is `substr(path, 1, length(R) + 1) = R || '/'` — a
-        // metacharacter-safe equality (NOT `LIKE`, whose `%`/`_` in R would
-        // misbehave). If the root id is unknown, this is a no-op returning [].
+        // The prefix test is the range from `R || '/'` up to `R || '0'` ('0' is
+        // the character after '/'): metacharacter-safe (NOT `LIKE`, whose `%`/`_`
+        // in R would misbehave), and read through the path index, so a pin reads
+        // its own folder and not every row of the account. If the root id is
+        // unknown, this is a no-op returning [].
         let Some(root_path) = ({
             let mut stmt = tx.prepare("SELECT path FROM files WHERE file_id = ?1")?;
             let mut rows = stmt.query(params![root_file_id])?;
@@ -99,7 +103,7 @@ impl StateDb {
             let mut stmt = tx.prepare(
                 "
                 SELECT file_id FROM files
-                WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'
+                WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')
                 ORDER BY file_id ASC
                 ",
             )?;
@@ -125,7 +129,7 @@ impl StateDb {
         tx.execute(
             "UPDATE files
              SET inherited_pin_state = ?2, last_sync_at = ?3
-             WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'
+             WHERE path >= ?1 || '/' AND path < ?1 || '0'
                AND file_id != ?4",
             params![root_path, state_str, now, root_file_id],
         )?;
@@ -135,7 +139,7 @@ impl StateDb {
                 // Everything in a kept folder is kept, also what was taken out of an earlier keep of it.
                 tx.execute(
                     "UPDATE files SET pin_state = 'inherit'
-                     WHERE substr(path, 1, length(?1) + 1) = ?1 || '/' AND file_id != ?2 AND pin_state = 'unpinned'",
+                     WHERE path >= ?1 || '/' AND path < ?1 || '0' AND file_id != ?2 AND pin_state = 'unpinned'",
                     params![root_path, root_file_id],
                 )?;
             }
@@ -188,9 +192,10 @@ impl StateDb {
     /// and encode the hierarchy only in `path`, so a `parent_id` walk would
     /// match only the root. We look up the root's path R, then take rows where
     /// `path = R` (the root itself, when it is a cloud-only file) OR
-    /// `substr(path, 1, length(R) + 1) = R || '/'` (strict descendants) — a
-    /// metacharacter-safe prefix equality (NOT `LIKE`). An unknown root id
-    /// returns []. The row mapper mirrors [`Self::list_files`].
+    /// the path is in the range from `R || '/'` up to `R || '0'` (strict
+    /// descendants): metacharacter-safe (NOT `LIKE`), and read through the path
+    /// index. An unknown root id returns []. The row mapper mirrors
+    /// [`Self::list_files`].
     #[cfg(windows)]
     pub fn cloud_only_file_descendants(&self, root_file_id: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -209,7 +214,7 @@ impl StateDb {
             SELECT file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at,
                    parent_id, item_kind
             FROM files
-            WHERE (path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/')
+            WHERE (path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0'))
               AND status = 'cloud_only'
               AND item_kind != 'folder'
               AND size_bytes > 0
@@ -237,7 +242,7 @@ impl StateDb {
     /// macOS Trash view keeps its marker even after its content lands).
     pub fn mark_cached(&self, file_id: &str, cache_path: &str, cache_bytes: i64, opened_at: i64) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE files
              SET cache_path = ?2,
                  cache_bytes = ?3,
@@ -247,8 +252,8 @@ impl StateDb {
                     ELSE 'local'
                  END
              WHERE file_id = ?1",
-            params![file_id, cache_path, cache_bytes.max(0), opened_at],
-        )?;
+        )?
+        .execute(params![file_id, cache_path, cache_bytes.max(0), opened_at])?;
         Ok(())
     }
     /// Win-16: the files the downloaded limit makes online only on Windows, oldest opened first, until what the
@@ -375,14 +380,14 @@ impl StateDb {
                 break;
             }
             // Not `modified_at`: it is the file's date, and an eviction changes no file. The status says what happened.
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE files
                  SET cache_path = NULL,
                      cache_bytes = 0,
                      status = 'cloud_only'
                  WHERE file_id = ?1",
-                params![file_id],
-            )?;
+            )?
+            .execute(params![file_id])?;
             total = total.saturating_sub(bytes);
             evicted.push(file_id);
         }
@@ -463,16 +468,17 @@ impl StateDb {
         let tx = conn.transaction()?;
         let mut updated = 0usize;
         for file_id in file_ids {
-            updated += tx.execute(
-                "UPDATE files
-                 SET cache_path = NULL,
-                     cache_bytes = 0,
-                     status = 'cloud_only'
-                 WHERE file_id = ?1
-                   AND status = 'local'
-                   AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))",
-                params![file_id],
-            )?;
+            updated += tx
+                .prepare_cached(
+                    "UPDATE files
+                     SET cache_path = NULL,
+                         cache_bytes = 0,
+                         status = 'cloud_only'
+                     WHERE file_id = ?1
+                       AND status = 'local'
+                       AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))",
+                )?
+                .execute(params![file_id])?;
         }
         tx.commit()?;
         Ok(updated)

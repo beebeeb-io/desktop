@@ -14,7 +14,8 @@ pub enum Host {
     /// Windows: also no `\ < > " | ? *`, no reserved device name (`CON`, `NUL`, `COM1`, …), and
     /// dots at the end are dropped, as File Explorer drops them.
     Windows,
-    /// A Mac (or anything else): the board's rule alone.
+    /// A Mac (or anything else): the board's rule, and no `\` and no control character, which the engine refuses on every
+    /// computer.
     Other,
 }
 
@@ -34,7 +35,7 @@ impl Host {
 pub enum NameError {
     /// Nothing but spaces (on Windows: nothing but spaces and dots).
     Empty,
-    /// A `/` or a `:` in it; on Windows also `\ < > " | ? *`.
+    /// A `/`, a `:` or a `\` in it; on Windows also `< > " | ? *`.
     Character(char),
     /// A character nobody sees: a control character (a tab, a line break, NUL) or one that
     /// turns the reading direction round, which can make a name read as another name.
@@ -140,14 +141,14 @@ pub fn check_on<'a>(
     }
     let refused = |c: char| match host {
         Host::Windows => matches!(c, '/' | ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*'),
-        Host::Other => matches!(c, '/' | ':'),
+        Host::Other => matches!(c, '/' | ':' | '\\'),
     };
     if let Some(c) = name.chars().find(|c| refused(*c)) {
         return Err(NameError::Character(c));
     }
     let hidden = |c: char| match host {
         Host::Windows => c.is_control() || turns_direction(c),
-        Host::Other => c == '\0',
+        Host::Other => c.is_control(),
     };
     if name.chars().any(hidden) {
         return Err(NameError::Hidden);
@@ -178,6 +179,22 @@ pub fn taken<'a>(name: &str, others: impl IntoIterator<Item = (&'a str, bool)>) 
             name: taken.to_string(),
             folder,
         })
+}
+
+/// [`taken`] of many names: what the first of them that the folder already has says. The folder's names are lowered once,
+/// not once for each name: a thousand items go into a folder of thousands with the press.
+pub fn first_taken<'a, 'b>(
+    names: impl IntoIterator<Item = &'b str>,
+    others: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Option<NameError> {
+    let mut here = std::collections::HashMap::new();
+    for (other, folder) in others {
+        here.entry(other.to_lowercase()).or_insert((other, folder));
+    }
+    names.into_iter().find_map(|name| here.get(&name.to_lowercase())).map(|(taken, folder)| NameError::Taken {
+        name: taken.to_string(),
+        folder: *folder,
+    })
 }
 
 /// Where the extension starts: `Contract draft.pdf` → 14, so typing keeps `.pdf` (DW-0410).

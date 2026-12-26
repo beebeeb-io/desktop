@@ -91,17 +91,17 @@ impl StateDb {
                 continue;
             }
             // As `set_status`: a row made online only has no bytes here.
-            let changed = tx.execute(
-                &format!(
+            let changed = tx
+                .prepare_cached(&format!(
                     "UPDATE files SET status = 'cloud_only', cache_path = NULL, cache_bytes = 0
                       WHERE file_id = ?1 AND path = ?2 AND status = 'local' AND item_kind = 'file'
                         AND namespace = 'my_files' AND {NOTHING_OPEN_SQL}
                         AND NOT EXISTS (SELECT 1 FROM files p WHERE p.file_id = files.parent_id AND p.status = 'trashing')"
-                ),
-                params![file.file_id, file.path],
-            )?;
+                ))?
+                .execute(params![file.file_id, file.path])?;
             if changed == 1 {
-                tx.execute("DELETE FROM held_edits WHERE file_id = ?1", params![file.file_id])?;
+                tx.prepare_cached("DELETE FROM held_edits WHERE file_id = ?1")?
+                    .execute(params![file.file_id])?;
                 record_file_change_conn(&tx, &file.file_id, FpChangeKind::Modified, None)?;
                 back += 1;
             }

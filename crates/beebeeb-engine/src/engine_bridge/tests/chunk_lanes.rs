@@ -383,16 +383,16 @@ async fn a_timed_out_request() -> anyhow::Error {
     anyhow::Error::new(error)
 }
 
-/// After a chunk times out, the lanes overran the link: the chunk goes again alone, and so does the rest.
+/// After a chunk times out it goes again, once, and the lanes come back as the next chunks land well within their time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chunk_lanes_a_timed_out_chunk_drops_the_upload_to_one_lane() {
+async fn chunk_lanes_a_timed_out_chunk_goes_again_and_the_lanes_come_back() {
     let active = AtomicUsize::new(0);
     let timed_out = AtomicBool::new(false);
     // (chunk, other sends running when it started, started after the timeout)
     let starts = Mutex::new(Vec::new());
     let mut acks: Vec<ChunkAcked> = Vec::new();
     send_in_lanes(
-        10,
+        24,
         UPLOAD_LANES,
         |index| Ok(vec![index as u8; 64]),
         |index, _frame| {
@@ -422,38 +422,24 @@ async fn chunk_lanes_a_timed_out_chunk_drops_the_upload_to_one_lane() {
         },
     )
     .await
-    .expect("the upload completes on one lane");
+    .expect("the upload completes");
     let starts = starts.into_inner().unwrap();
     assert!(
         starts.iter().any(|&(_, others, after)| !after && others > 0),
         "four lanes before the timeout: {starts:?}"
     );
-    // The flag is set inside the failing send, before the scheduler has seen the error: a lane may still
-    // start one chunk in that gap. The scheduler's reaction is observed at the resend of chunk 1: that is the
-    // first send it makes after the timeout, and from there on every send is alone and in order.
-    let resend = starts
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.0 == 1)
-        .nth(1)
-        .map(|(at, _)| at)
-        .unwrap_or_else(|| panic!("chunk 1 was never sent again: {starts:?}"));
-    let before_max = starts[..resend].iter().map(|s| s.0).max().unwrap();
-    let after = &starts[resend..];
     assert!(
-        after.iter().all(|&(_, others, _)| others == 0),
-        "every send from the resend on is alone: {starts:?}"
+        starts
+            .iter()
+            .any(|&(_, others, after)| after && others + 1 == UPLOAD_LANES),
+        "and four again after it: {starts:?}"
     );
-    assert!(
-        after[1..].iter().map(|s| s.0).eq(before_max + 1..10),
-        "after the resend the rest follows in order, each once: {starts:?}"
-    );
-    assert_eq!(
-        starts.iter().filter(|s| s.0 == 1).count(),
-        2,
-        "chunk 1: once timed out, once more"
-    );
-    assert_eq!(acks.last().map(|a| (a.committed, a.done)), Some((10, 10)));
+    assert!(starts.iter().all(|&(_, others, _)| others < UPLOAD_LANES), "never more: {starts:?}");
+    for index in 0..24 {
+        let sent = starts.iter().filter(|s| s.0 == index).count();
+        assert_eq!(sent, if index == 1 { 2 } else { 1 }, "chunk {index}: only the timed-out one goes twice");
+    }
+    assert_eq!(acks.last().map(|a| (a.committed, a.done)), Some((24, 24)));
 }
 
 /// A wait that `send` owes is taken after the ack is persisted: a cut during the wait loses no acknowledged chunk.

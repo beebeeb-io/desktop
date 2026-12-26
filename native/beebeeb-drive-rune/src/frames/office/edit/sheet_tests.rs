@@ -658,7 +658,7 @@ fn office_sheets_the_formula_bar_escape_cancels() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn office_sheets_a_tab_press_drops_words_typed_on_the_other_sheet() {
+fn office_sheets_another_sheet_under_the_editor_drops_its_words() {
     let mut rig = rig();
     rig.click(7, 1);
     rig.text("s");

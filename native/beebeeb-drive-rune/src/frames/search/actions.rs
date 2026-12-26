@@ -81,18 +81,24 @@ pub fn sorted(s: &State, hits: Arc<[Hit]>) -> Arc<[Hit]> {
         return hits;
     };
     let facts = |hit: &Hit| {
-        let known = s.actions.source.item_of(&hit.id);
-        let item = known.clone().unwrap_or_else(|| {
-            crate::frames::item::display_item(&hit.id, &hit.name, hit.kind == Kind::Folder, hit.pc)
-        });
-        let changed = known
-            .map(|k| k.modified_at)
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| hit.changed.clone());
+        let item = crate::frames::item::display_item(&hit.id, &hit.name, hit.kind == Kind::Folder, hit.pc);
+        // From the answer itself: a draw asks this of every result, and Files reads its item from the disk.
+        let (size, changed) = match s.frames.find.source.size_and_time(&hit.id) {
+            Some((size, at)) => (size, (at, String::new())),
+            None => {
+                let known = s.actions.source.item_of(&hit.id);
+                let size = known.as_ref().and_then(|k| k.size).unwrap_or(0);
+                let changed = known
+                    .map(|k| k.modified_at)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| hit.changed.clone());
+                (size, (0, changed))
+            }
+        };
         (
-            hit.name.to_lowercase(),
+            crate::frames::files::long_list::sort_key(&hit.name),
             crate::frames::files::source::kind_of(&item),
-            item.size.unwrap_or(0),
+            size,
             changed,
         )
     };
@@ -102,13 +108,15 @@ pub fn sorted(s: &State, hits: Arc<[Hit]>) -> Arc<[Hit]> {
         if sort.folders_first && fa != fb {
             return fb.cmp(&fa);
         }
-        let order = match sort.by {
+        let by = match sort.by {
             SortBy::Name => a.0.cmp(&b.0),
-            SortBy::Type => a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)),
-            SortBy::Size => a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)),
-            SortBy::DateChanged => a.3.cmp(&b.3).then_with(|| a.0.cmp(&b.0)),
+            SortBy::Type => a.1.cmp(b.1),
+            // Largest first, newest first: what the menu's first Order choice says of these.
+            SortBy::Size => b.2.cmp(&a.2),
+            SortBy::DateChanged => b.3.cmp(&a.3),
         };
-        if sort.reversed { order.reverse() } else { order }
+        let by = if sort.reversed { by.reverse() } else { by };
+        by.then_with(|| a.0.cmp(&b.0))
     });
     keyed.into_iter().map(|(_, hit)| hit).collect::<Vec<_>>().into()
 }
@@ -230,7 +238,7 @@ fn open_result_menu(s: &mut State, id: &str) -> bool {
 }
 
 fn result_entries(s: &State, id: &str) -> Vec<Entry> {
-    let folder = item_of(s, id).is_some_and(|i| i.is_folder);
+    let folder = super::hit(s, id).is_some_and(|hit| hit.kind == Kind::Folder);
     vec![
         Entry::keyed("open", "Open", "Enter"),
         Entry::item("show-in-files", "Show in Files"),

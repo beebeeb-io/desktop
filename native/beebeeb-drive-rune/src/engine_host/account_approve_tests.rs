@@ -237,6 +237,16 @@ fn approve_with_a_lock_at_the_relay(server: &Server, engine: &TestEngine, source
     assert_eq!(asked(server, "POST /api/v1/auth/cli-authorize"), 1, "the keys left");
 }
 
+/// Waits until Windows Hello was asked `times` times in all (at most 10 s): a retry asks Beebeeb about the request first.
+fn prompted(source: &mut Source, prompts: &Prompts, times: usize) {
+    let began = Instant::now();
+    while prompts.asked() < times {
+        assert_eq!(source.approval_answer(), None, "nothing ended yet");
+        assert!(began.elapsed() < Duration::from_secs(10), "no prompt came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn asked(server: &Server, route: &str) -> usize {
     server.fake.routes().iter().filter(|r| r.as_str() == route).count()
 }
@@ -622,6 +632,7 @@ fn a_retry_approves_only_the_request_the_review_shows() {
 
     // The retry: Beebeeb is asked again, says the same, and Windows Hello is asked.
     source.begin_approval(&id, CODE, wrong());
+    prompted(&mut source, &prompts, 2);
     assert_eq!(asked(&server, "GET /api/v1/auth/cli-pubkey"), 2, "asked again");
     assert_eq!(prompts.asked(), 2, "the request on screen: Windows Hello is asked");
     prompts.answer(HelloResult::Verified);

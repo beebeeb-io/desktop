@@ -256,6 +256,9 @@ pub enum Loaded {
 pub struct Pumped {
     /// Something the window draws changed: read the days again.
     pub changed: bool,
+    /// With `changed`: pictures arrived and nothing else moved. The window is drawn again; the days, the selection and
+    /// the open photo are as they were.
+    pub only_pictures: bool,
     /// Something is still on its way: look again soon.
     pub busy: bool,
     pub answered: Vec<Answered>,
@@ -288,6 +291,9 @@ pub trait PhotosSource {
     fn refresh(&mut self) {}
     /// The same, said just before [`Self::opened`]: what is held is not fresh, however short ago it was read.
     fn outdated(&mut self) {}
+    /// Nobody opened Photos yet in this session and the window has nothing else to do: have the library and the newest
+    /// pictures at hand, so the first opening shows them at once. Said once.
+    fn ahead(&mut self) {}
     /// The gate or the account changed: nothing of the earlier one is kept.
     fn forget(&mut self) {}
     /// Take in what arrived since the last call (the window's poll).
@@ -315,6 +321,19 @@ pub trait PhotosSource {
     fn file_items(&self, _ids: &[PhotoId]) -> Option<Vec<crate::source::DriveItem>> {
         None
     }
+    /// The names that lie beside the photo in its folder, as far as the library knows them: Rename refuses one of them.
+    fn beside(&self, id: PhotoId) -> Vec<String> {
+        let own = self.file_items(&[id]).and_then(|items| items.into_iter().next());
+        let Some(own) = own else { return Vec::new() };
+        // One by one: a photo that is not held makes `file_items` answer `None` for all it was asked about.
+        let others = self.every(None).into_iter().filter(|(other, _)| *other != id);
+        others
+            .filter_map(|(other, _)| self.file_items(&[other]))
+            .flatten()
+            .filter(|item| item.id != own.id && item.parent_id == own.parent_id)
+            .map(|item| item.name)
+            .collect()
+    }
     /// The photo's own file in the Beebeeb folder on this PC (read on open: a placeholder hydrates then), while sync is
     /// on and the photo has one. `None`: sync is off, the photo has no file there (a device backup), or nothing is
     /// connected that could say. Send a copy hands this path to the Share sheet and never writes a temp copy.
@@ -330,6 +349,19 @@ pub trait PhotosSource {
     fn days(&self, device: Option<usize>) -> Vec<Day>;
     /// Item `index` of day `day`.
     fn photo(&self, device: Option<usize>, day: usize, index: usize) -> Option<Photo>;
+    /// Every item of the days with its size, in their order. Asks for no picture and no length.
+    fn every(&self, device: Option<usize>) -> Vec<(PhotoId, u64)> {
+        let days = self.days(device);
+        days.iter()
+            .enumerate()
+            .flat_map(|(day, d)| (0..d.len).filter_map(move |index| self.photo(device, day, index)))
+            .map(|photo| (photo.id, photo.bytes))
+            .collect()
+    }
+    /// Is the photo in the library now? Unlike [`Self::viewing`], which is for the open photo, it asks for nothing.
+    fn holds(&self, id: PhotoId) -> bool {
+        self.viewing(id).is_some()
+    }
     /// A thumbnail as decoded pixels. `None`: not there yet (the tile shows its placeholder).
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels>;
     fn viewing(&self, id: PhotoId) -> Option<Viewing>;

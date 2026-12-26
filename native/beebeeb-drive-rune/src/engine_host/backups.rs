@@ -16,7 +16,7 @@
 //!   was left out; otherwise it says what it knows in words ([`Status::Plain`]).
 //! - A folder OneDrive moved: which one to back up (`moved_folders`, `Engine::choose_backup_source_for`). It is not
 //!   backed up before the answer, and nothing here says it starts on its own.
-//! - "Back up now": `scheduler::request_pass_now`, which the runner's next tick honours; only while a folder is on.
+//! - "Back up now": `Engine::back_up_now`, which starts a tick of the runner; only while a folder is on.
 //! - What could not back up: the folders that turned themselves off, with core's words for why ("Try again" switches the
 //!   folder on again, which clears the stop), and the files that could not be backed up, with the engine's words for why
 //!   ("Try again" has the next pass read the file again, `Engine::retry_not_backed_up_for`).
@@ -146,7 +146,7 @@ pub trait BackupsEngine: DevicesEngine + Send + Sync + 'static {
     fn offline(&self) -> bool {
         false
     }
-    /// Ask the runner for a pass now (`scheduler::request_pass_now`). Never waits. Does nothing while sync is not
+    /// Ask the runner for a pass now (`Engine::back_up_now`). Never waits. Does nothing while sync is not
     /// running: no runner would ever clear the ask.
     fn request_pass(&self);
     /// Sync runs now (a runner exists to take a pass). Never waits.
@@ -223,7 +223,7 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     }
     fn request_pass(&self) {
         if self.sync_running() {
-            beebeeb_engine::backup::scheduler::request_pass_now();
+            self.back_up_now();
         }
     }
     fn sync_running(&self) -> bool {
@@ -701,6 +701,9 @@ fn run<E: BackupsEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
             };
             let words = named.map_or(NOT_SWITCHED, kept);
             let _ = answers.send(Answer::Refused { generation, words });
+        } else if on {
+            // Its first backup starts now, as that of a folder that was just added (`backup_folders.rs`).
+            engine.request_pass();
         }
     }
     let (read, uploads) = if still_for(engine, &account) {
@@ -1131,6 +1134,10 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                     && let Some(why) = &row.stop_words
                 {
                     folder.last_backup = Some(format!("off: {why}"));
+                }
+                // A chosen folder whose disk is out: not switched off, and backed up again once it is back.
+                if row.state == FolderState::Unavailable {
+                    folder.last_backup = Some(concat!("not on ", beebeeb_engine::device_word!(), " now").into());
                 }
                 if folder.on {
                     let left = self.uploads_of(&row.key);

@@ -47,42 +47,70 @@ impl State {
             return;
         }
         let sort = self.actions.sort;
-        let id_of = |s: &State, row: usize| s.listing.items.get(row).map(|i| i.id.clone());
-        let lead = self.selected.and_then(|i| id_of(self, i));
-        let anchor = self.actions.anchor.and_then(|i| id_of(self, i));
-        let selected: Vec<String> = self.actions.selection.iter().filter_map(|&i| id_of(self, i)).collect();
-        self.listing.items.sort_by(|a, b| compare(sort, a, b));
-        let row_of = |s: &State, id: &String| s.listing.items.iter().position(|i| &i.id == id);
-        self.selected = lead.and_then(|id| row_of(self, &id));
-        self.actions.anchor = anchor.and_then(|id| row_of(self, &id));
-        self.actions.selection = selected.iter().filter_map(|id| row_of(self, id)).collect();
+        // A folder opened again, one row renamed: the rows mostly stand so already.
+        if self.listing.items.is_sorted_by(|a, b| compare(sort, a, b).is_le()) {
+            return;
+        }
+        let items = std::mem::take(&mut self.listing.items);
+        // One key per name, not two per comparison: a folder of thousands of rows is sorted within the frame of the press.
+        let keys: Vec<String> = match sort.by {
+            SortBy::Name => items.iter().map(|item| long_list::sort_key(&item.name)).collect(),
+            _ => Vec::new(),
+        };
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| {
+            compare_by(sort, &items[a], &items[b], || match (keys.get(a), keys.get(b)) {
+                (Some(a), Some(b)) => a.cmp(b),
+                _ => long_list::compare_names(&items[a].name, &items[b].name),
+            })
+        });
+        // Where each row stands now, by where it stood.
+        let mut now = vec![0; items.len()];
+        for (row, &before) in order.iter().enumerate() {
+            now[before] = row;
+        }
+        let mut items: Vec<Option<DriveItem>> = items.into_iter().map(Some).collect();
+        self.listing.items = order.iter().filter_map(|&before| items[before].take()).collect();
+        let row_of = |before: usize| now.get(before).copied();
+        self.selected = self.selected.and_then(row_of);
+        self.actions.anchor = self.actions.anchor.and_then(row_of);
+        self.actions.selection = self.actions.selection.iter().filter_map(|&before| row_of(before)).collect();
     }
 }
 
 /// Which of two rows comes first in a folder of this sort ([`State::apply_sort`]). A row that the read after a check
 /// brings in stands where this puts it (`reread.rs`).
 pub(super) fn compare(sort: Sort, a: &DriveItem, b: &DriveItem) -> std::cmp::Ordering {
+    compare_by(sort, a, b, || long_list::compare_names(&a.name, &b.name))
+}
+
+/// [`compare`], with the order of the two names from `names`: asked only where it decides.
+fn compare_by(
+    sort: Sort,
+    a: &DriveItem,
+    b: &DriveItem,
+    names: impl Fn() -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let kind = |i: &DriveItem| {
-        i.name
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_lowercase())
-            .unwrap_or_default()
-    };
+    fn kind(item: &DriveItem) -> impl Iterator<Item = char> + '_ {
+        let ext = item.name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        ext.chars().flat_map(char::to_lowercase)
+    }
     let pinned = b.is_protected.cmp(&a.is_protected);
     let folders = if sort.folders_first {
         b.is_folder.cmp(&a.is_folder)
     } else {
         Ordering::Equal
     };
-    let name = long_list::sort_key(&a.name).cmp(&long_list::sort_key(&b.name));
-    let by = match sort.by {
-        SortBy::Name => name,
-        // Newest first, largest first: the board's first Order choice for these.
-        SortBy::DateChanged => b.modified_at.cmp(&a.modified_at),
-        SortBy::Size => b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)),
-        SortBy::Type => kind(a).cmp(&kind(b)),
+    let by = || {
+        let by = match sort.by {
+            SortBy::Name => names(),
+            // Newest first, largest first: the board's first Order choice for these.
+            SortBy::DateChanged => b.modified_at.cmp(&a.modified_at),
+            SortBy::Size => b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)),
+            SortBy::Type => kind(a).cmp(kind(b)),
+        };
+        if sort.reversed { by.reverse() } else { by }
     };
-    let by = if sort.reversed { by.reverse() } else { by };
-    pinned.then(folders).then(by).then(name)
+    pinned.then(folders).then_with(by).then_with(&names)
 }

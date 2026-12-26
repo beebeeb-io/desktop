@@ -1,4 +1,5 @@
-//! The live preview of a md file: the reader's body, parsed once per source (cached by a hash of it).
+//! The live preview of a md file: the reader's body, parsed once per source (cached by a hash of it). The reader of a
+//! note takes its blocks here too.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -18,7 +19,8 @@ thread_local! {
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn blocks_of(source: &str) -> Rc<Vec<Block>> {
+/// The blocks of `source`: parsed when it is another text than the last one asked for.
+pub(in super::super) fn blocks_of(source: &str) -> Rc<Vec<Block>> {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     let hash = h.finish();
@@ -33,6 +35,11 @@ fn blocks_of(source: &str) -> Rc<Vec<Block>> {
         *c.borrow_mut() = Some((hash, b.clone()));
         b
     })
+}
+
+/// The file is left: its blocks are let go.
+pub(super) fn forget() {
+    let _ = PARSED.try_with(|c| c.take());
 }
 
 pub fn view(source: &str, _ui: &Ui, t: &Theme) -> El {

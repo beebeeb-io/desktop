@@ -54,7 +54,10 @@ pub fn toolbar(s: &State, t: &Theme, trailing_inset: f32) -> El {
                         kit::label(format!("crumb-{i}"), crumb.name.clone(), CRUMB, t.text_tertiary)
                             .role("link")
                             .focusable(true)
-                            .on_press(move |s: &mut State| s.open_crumb(i)),
+                            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.open_crumb(i);
+                                s.place_list(tx);
+                            }),
                     )
                     .child(kit::glyph(
                         format!("crumb-sep-{i}"),
@@ -102,14 +105,16 @@ pub fn toolbar(s: &State, t: &Theme, trailing_inset: f32) -> El {
             name: "Files".into(),
             back: (
                 s.can_go_back(),
-                press(|s, _| {
+                press(|s, tx| {
                     s.back();
+                    s.place_list(tx);
                 }),
             ),
             forward: (
                 s.can_go_forward(),
-                press(|s, _| {
+                press(|s, tx| {
                     s.forward();
+                    s.place_list(tx);
                 }),
             ),
             title,

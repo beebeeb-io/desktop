@@ -13,6 +13,10 @@
 //! server require the step-up for a signed-in cancel (D-P40-11). The time to undo is Beebeeb's
 //! (the date the source names), never a length of time written here.
 //!
+//! A press that needs Beebeeb goes to the source ([`AccountSource::deletion_call`]) and the page waits for the answer
+//! ([`settle`], from the window's poll): meanwhile its button is dimmed, its field takes nothing, and a dialog over the
+//! page stays until the answer. A page that is left drops the wait; the source says what still matters.
+//!
 //! States: Offline is the grey notice at the top and the page stays readable; a wrong password or code is said under
 //! the field, in the error's ink. Loading and error of the page itself are `state_pane`'s (the lane's `mod.rs`):
 //! this page is drawn only when the source answers.
@@ -29,18 +33,86 @@ use rune::{col, row, Cx, El};
 
 use super::form::{self, Form, Problem};
 use super::forms::{button, code_error, refused, send_again};
-use super::source::{AccountSource, CodeRefused, Deletion, Password, Purpose, Refused};
+use super::source::{
+    AccountSource, CodeRefused, Deletion, DeletionAnswered, DeletionCall, DeletionRefused, DeletionStarted, Password,
+    Refused, StepUp,
+};
 use super::{icons, AccountUi, Dialog, Pane};
 
-pub fn pane(pane: Pane, source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
+pub fn pane(pane: Pane, source: &dyn AccountSource, f: &Form, local: &Local, t: &Theme) -> El {
     let email = source.identity().email;
+    let out = local.waits();
     match (pane, source.deletion()) {
-        (Pane::DeleteFactor, _) if f.confirmation.is_some() => second_factor(source, f, t),
-        (Pane::DeleteLink, Deletion::LinkSent) => link_sent(source, f, &email, t),
+        // While the link is asked for, the request has the confirmation.
+        (Pane::DeleteFactor, _) if f.confirmation.is_some() || out => second_factor(source, f, out, t),
+        (Pane::DeleteLink, Deletion::LinkSent) => link_sent(source, f, &email, out, t),
         (Pane::DeleteScheduled | Pane::DeleteLink, Deletion::Scheduled { on, store_renews }) => {
             scheduled(source, &on, store_renews, &email, t)
         }
-        _ => what_goes(source, f, t),
+        _ => what_goes(source, f, out, t),
+    }
+}
+
+/// What a press on these pages waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The password of step 1.
+    Password,
+    /// The confirmation link.
+    Link,
+    /// "I've opened the link".
+    LinkUsed,
+    /// The password asked over the page, then the change with it.
+    Ask(DeletionAsk),
+}
+
+/// What a press got: an answer that is there already is taken in; else the page waits for it ([`settle`]).
+fn started(ui: &mut AccountUi, step: Step, started: DeletionStarted) -> Option<&'static str> {
+    match started {
+        DeletionStarted::Now(answered) => take_in(ui, step, answered),
+        DeletionStarted::Later(serial) => {
+            // What the page said about the press before goes with the new one.
+            ui.form.problem = None;
+            ui.pages.delete.out = Some((serial, step));
+            None
+        }
+    }
+}
+
+/// An answer came (the window's poll). One no page waits for any more goes back to the source.
+pub(super) fn settle(ui: &mut AccountUi, serial: u64, answered: DeletionAnswered) -> Option<&'static str> {
+    match ui.pages.delete.out {
+        Some((waits_for, step)) if waits_for == serial => {
+            ui.pages.delete.out = None;
+            take_in(ui, step, answered)
+        }
+        _ => {
+            ui.source.as_deref_mut()?.deletion_unseen(answered);
+            None
+        }
+    }
+}
+
+/// The answer of the press `step`: the frame to show next (`None`: stay).
+fn take_in(ui: &mut AccountUi, step: Step, answered: DeletionAnswered) -> Option<&'static str> {
+    match (step, answered) {
+        (Step::Password, DeletionAnswered::Password(answer)) => password_checked(ui, answer),
+        (Step::Link, DeletionAnswered::Link(answer)) => link_asked(ui, answer),
+        (Step::LinkUsed, DeletionAnswered::LinkUsed(used)) => link_looked(ui, used),
+        (Step::Ask(ask), DeletionAnswered::Password(Ok(confirmation))) => ask_with(ui, ask, confirmation),
+        (Step::Ask(ask), DeletionAnswered::Password(Err(why))) => ask_ended(ui, ask, Err(why)),
+        (Step::Ask(ask), DeletionAnswered::Ended(answer)) => ask_ended(ui, ask, answer),
+        // An answer of another shape than its press: nothing to say.
+        _ => None,
+    }
+}
+
+/// Where a field's typing goes: nowhere while its press is out.
+fn typed_into(out: bool, own: fn(&mut State) -> &mut rune::TextEdit) -> fn(&mut State) -> &mut rune::TextEdit {
+    if out {
+        |s: &mut State| &mut s.account.form.sink
+    } else {
+        own
     }
 }
 
@@ -109,7 +181,7 @@ fn up(label: &'static str, frame: &'static str) -> Back {
 }
 
 /// Step 1 of 4 (DW-A58): what goes, the time to undo, the password.
-fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
+fn what_goes(source: &dyn AccountSource, f: &Form, out: bool, t: &Theme) -> El {
     let goes = |key: &str, icon: &'static rune::Icon, title: &str, value: &str| {
         grid::row(key, grid::Row::new(icon, title, End::Value(value.into())), t)
     };
@@ -129,7 +201,7 @@ fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
             input_key: form::CURRENT_KEY,
         },
         &f.current,
-        |s: &mut State| &mut s.account.form.current,
+        typed_into(out, |s: &mut State| &mut s.account.form.current),
         t,
     );
     let mut body = Vec::new();
@@ -161,8 +233,8 @@ fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
         password.push(said("field-0-msg", message.1, t));
     }
     body.push(grid::group("group-password", None, password, None, t));
-    // Faded and silent until a password is typed: no empty password is ever sent.
-    let empty = f.current.text.is_empty();
+    // Faded and silent until a password is typed: no empty password is ever sent. And while the press is out.
+    let empty = f.current.text.is_empty() || out;
     let (cancel, _) = button(0, "Cancel", Look::Plain, false, t);
     let (next, _) = button(1, "Continue", Look::Danger, empty, t);
     let next = next.label("Continue, destructive");
@@ -190,9 +262,20 @@ fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
 
 /// Checks the password by the OPAQUE step-up; the confirmation waits for step 2.
 pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
-    let f = &mut ui.form;
+    if ui.pages.delete.waits() {
+        return None;
+    }
     let source = ui.source.as_deref_mut()?;
-    match source.step_up(Password::from_field(&f.current.text), Purpose::DeleteAccount) {
+    let call = DeletionCall::Password(Password::from_field(&ui.form.current.text));
+    let got = source.deletion_call(call);
+    started(ui, Step::Password, got)
+}
+
+/// The password of step 1 was checked.
+fn password_checked(ui: &mut AccountUi, answer: Result<StepUp, Refused>) -> Option<&'static str> {
+    let f = &mut ui.form;
+    let source = ui.source.as_deref()?;
+    match answer {
         Ok(confirmation) => {
             f.confirmation = Some(confirmation);
             // Without two-factor there is no code to ask (the server asks one only of a 2FA account, and takes
@@ -219,9 +302,9 @@ pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
 }
 
 /// Step 2 of 4 (DW-A80): the second factor, so a stolen password alone can't delete the account.
-fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
+fn second_factor(source: &dyn AccountSource, f: &Form, out: bool, t: &Theme) -> El {
     let count = if f.backup_code { 8 } else { 6 };
-    let complete = form::code(f, count).len() == count;
+    let complete = form::code(f, count).len() == count && !out;
     let (back, _) = button(0, "Back", Look::Plain, false, t);
     let (next, _) = button(1, "Continue", Look::Danger, !complete, t);
     let next = next.label("Continue, destructive");
@@ -243,6 +326,9 @@ fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
     )
     .on_press(|s: &mut State| {
         let ui = &mut s.account;
+        if ui.pages.delete.waits() {
+            return;
+        }
         let backup = !ui.form.backup_code;
         ui.form.code = rune::TextEdit::new("").secure().revealed(true);
         ui.form.backup_code = backup;
@@ -259,7 +345,7 @@ fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
         } else {
             "6-digit code"
         },
-        |s: &mut State| &mut s.account.form.code,
+        typed_into(out, |s: &mut State| &mut s.account.form.code),
         t,
     );
     let mut body = Vec::new();
@@ -308,6 +394,9 @@ fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
 /// Sends the confirmation link: the step-up's confirmation and the second factor together, from the code page, from
 /// the password page (an account without two-factor) or from the notice about a store's plan over either.
 pub(super) fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
+    if ui.pages.delete.waits() {
+        return None;
+    }
     let f = &mut ui.form;
     let code = form::code(f, if f.backup_code { 8 } else { 6 });
     let source = ui.source.as_deref_mut()?;
@@ -316,7 +405,19 @@ pub(super) fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
         return Some("DW-A58");
     };
     let known = ui.pages.delete.word_of(&source.identity().email);
-    match source.request_deletion(confirmation, &code, known) {
+    let got = source.deletion_call(DeletionCall::Link {
+        confirmation,
+        code: &code,
+        store_renewal_known: known,
+    });
+    started(ui, Step::Link, got)
+}
+
+/// The link was asked for.
+fn link_asked(ui: &mut AccountUi, answer: Result<(), DeletionRefused>) -> Option<&'static str> {
+    let f = &mut ui.form;
+    let source = ui.source.as_deref()?;
+    match answer {
         Ok(()) => Some("DW-A81"),
         Err(not_asked) => match not_asked.confirmation {
             // Told first: the notice opens over the page, and what was typed stays for "I know, go on".
@@ -380,22 +481,37 @@ fn store_link(t: &Theme) -> El {
     })
 }
 
-/// The notice before the deletion is asked for (`Dialog::StoreRenewal`). Enter is Cancel, never "I know, go on".
-fn store_notice(f: &Form, t: &Theme) -> El {
+/// The notice before the deletion is asked for (`Dialog::StoreRenewal`). Enter is Cancel, never "I know, go on". While
+/// the request is out (`out`) nothing closes it: the answer does.
+fn store_notice(f: &Form, out: bool, t: &Theme) -> El {
     let mut body = vec![row().key("store-link").w_full().child(store_link(t))];
     if f.problem == Some(Problem::Offline) {
         body.push(said("store-msg", "Beebeeb can't be reached. Nothing was deleted.", t));
     }
     // Keys of their own: the page under the dialog has btn-0 and btn-1.
-    let (go_on, _) = button(4, "I know, go on", Look::Danger, false, t);
-    let (cancel, _) = button(5, "Cancel", Look::Plain, false, t);
+    let (go_on, _) = button(4, "I know, go on", Look::Danger, out, t);
+    let (cancel, _) = button(5, "Cancel", Look::Plain, out, t);
     let close = |s: &mut State| {
+        if s.account.pages.delete.waits() {
+            return;
+        }
         s.account.dialog = None;
         // Cancel after a try that reached nothing: the next press is told again.
         s.account.pages.delete.forget_word();
         form::arrive(&mut s.account);
     };
     let title = "Delete your Beebeeb account?";
+    let cancel = if out {
+        cancel
+    } else {
+        cancel.default_button().on_press(close)
+    };
+    let go_on = go_on.label("I know, go on, destructive");
+    let go_on = if out {
+        go_on
+    } else {
+        go_on.on_press(super::act(know_go_on))
+    };
     crate::ui::skin::current()
         .dialog_destructive(
             title,
@@ -403,10 +519,8 @@ fn store_notice(f: &Form, t: &Theme) -> El {
             title,
             Some(STORE_PLAN_FIRST),
             body,
-            cancel.default_button().on_press(close),
-            go_on
-                .label("I know, go on, destructive")
-                .on_press(super::act(know_go_on)),
+            cancel,
+            go_on,
             t,
         )
         .modal(false, close)
@@ -414,7 +528,7 @@ fn store_notice(f: &Form, t: &Theme) -> El {
 
 /// "I know, go on": the only press that gives the word. The same request goes again with it.
 fn know_go_on(ui: &mut AccountUi) -> Option<&'static str> {
-    if ui.dialog != Some(Dialog::StoreRenewal) {
+    if ui.dialog != Some(Dialog::StoreRenewal) || ui.pages.delete.waits() {
         return None;
     }
     ui.pages.delete.known_for = Some(ui.source.as_deref()?.identity().email);
@@ -422,10 +536,10 @@ fn know_go_on(ui: &mut AccountUi) -> Option<&'static str> {
 }
 
 /// Step 3 of 4 (DW-A81): nothing is deleted until the link in the email is used.
-fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, t: &Theme) -> El {
+fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, out: bool, t: &Theme) -> El {
     let mut keys = Keys::new();
-    let (opened, _) = button(0, "I've opened the link", Look::Primary, false, t);
-    let (cancel, _) = button(1, "Cancel deletion", Look::Plain, false, t);
+    let (opened, _) = button(0, "I've opened the link", Look::Primary, out, t);
+    let (cancel, _) = button(1, "Cancel deletion", Look::Plain, out, t);
     let mut body = Vec::new();
     body.extend(offline_notice(source, t));
     body.push(steps(3, 4, "Confirm by email", t));
@@ -452,22 +566,19 @@ fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, t: &Theme) -> El
         );
     }
     body.push(send_again(source, false, t));
-    body.push(grid::buttons_under(
-        "buttons-delete",
-        opened.on_press(super::act(|ui: &mut AccountUi| {
-            let source = ui.source.as_deref_mut()?;
-            if source.deletion_link_used() {
-                return Some("DW-A82");
-            }
-            // "Not used" only on Beebeeb's own answer: a check that failed is said by the source (a toast).
-            let answered = !source.notice_failed();
-            ui.form.problem = answered.then_some(Problem::LinkNotUsed);
-            None
-        })),
-        vec![
+    let (opened, cancel) = if out {
+        (opened, cancel)
+    } else {
+        (
+            opened.on_press(super::act(look_at_the_link)),
             // The password first (D-P40-11): the dialog over this page does the cancel.
             cancel.on_press(|s: &mut State| super::ask(s, Dialog::DeletionPassword(DeletionAsk::Cancel))),
-        ],
+        )
+    };
+    body.push(grid::buttons_under(
+        "buttons-delete",
+        opened,
+        vec![cancel],
         t,
     ));
     grid::page(
@@ -477,6 +588,26 @@ fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, t: &Theme) -> El
         body,
         t,
     )
+}
+
+/// "I've opened the link": Beebeeb is asked.
+fn look_at_the_link(ui: &mut AccountUi) -> Option<&'static str> {
+    if ui.pages.delete.waits() {
+        return None;
+    }
+    let got = ui.source.as_deref_mut()?.deletion_call(DeletionCall::LinkUsed);
+    started(ui, Step::LinkUsed, got)
+}
+
+/// Beebeeb said whether the link was used.
+fn link_looked(ui: &mut AccountUi, used: bool) -> Option<&'static str> {
+    if used {
+        return Some("DW-A82");
+    }
+    // "Not used" only on Beebeeb's own answer: a check that failed is said by the source (a toast).
+    let answered = !ui.source.as_deref()?.notice_failed();
+    ui.form.problem = answered.then_some(Problem::LinkNotUsed);
+    None
 }
 
 /// Step 4 of 4 (DW-A82): scheduled, when, and how to undo it.
@@ -557,17 +688,18 @@ pub enum DeletionAsk {
 
 /// The password asked over DW-A81 and DW-A82 (`Dialog::DeletionPassword`), and the notice about a store's plan over
 /// the steps before the link; else nothing.
-pub fn overlay(dialog: Option<&Dialog>, f: &Form, t: &Theme) -> Option<El> {
+pub fn overlay(dialog: Option<&Dialog>, f: &Form, local: &Local, t: &Theme) -> Option<El> {
     match dialog {
-        Some(Dialog::DeletionPassword(ask)) => Some(password_ask(*ask, f, t)),
-        Some(Dialog::StoreRenewal) => Some(store_notice(f, t)),
+        Some(Dialog::DeletionPassword(ask)) => Some(password_ask(*ask, f, local.waits(), t)),
+        Some(Dialog::StoreRenewal) => Some(store_notice(f, local.waits(), t)),
         _ => None,
     }
 }
 
 /// The ask: the account password, then the change. The board draws no password here (D-P40-11, `FRAMES.md`). On the
-/// skin's dialog: a sheet under the title bar on macOS, centred on Windows; Enter presses the action.
-fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
+/// skin's dialog: a sheet under the title bar on macOS, centred on Windows; Enter presses the action. While its press is
+/// out (`out`) nothing closes it: the answer does.
+fn password_ask(ask: DeletionAsk, f: &Form, out: bool, t: &Theme) -> El {
     let message = match f.problem {
         Some(Problem::WrongPassword) => Some("Incorrect password. Nothing changed."),
         Some(Problem::Locked) => Some("Unlock first. Nothing changed."),
@@ -597,7 +729,7 @@ fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
             input_key: form::CURRENT_KEY,
         },
         &f.current,
-        |s: &mut State| &mut s.account.form.current,
+        typed_into(out, |s: &mut State| &mut s.account.form.current),
         t,
     );
     let mut body = vec![grid::group(
@@ -616,20 +748,24 @@ fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
         body.push(said("field-0-msg", message, t));
     }
     // Keys of their own: the page under the dialog has btn-0 and btn-1.
-    let empty = f.current.text.is_empty();
+    let empty = f.current.text.is_empty() || out;
     let (go, _) = button(4, action, Look::Primary, empty, t);
-    let (back, _) = button(5, "Back", Look::Plain, false, t);
+    let (back, _) = button(5, "Back", Look::Plain, out, t);
     let go = if empty {
         go
     } else {
         go.default_button().on_press(super::act(confirm_ask))
     };
     let close = |s: &mut State| {
+        if s.account.pages.delete.waits() {
+            return;
+        }
         s.account.dialog = None;
         form::arrive(&mut s.account);
     };
+    let back = if out { back } else { back.on_press(close) };
     crate::ui::skin::current()
-        .dialog(title, 440.0, title, Some(rest), body, back.on_press(close), go, t)
+        .dialog(title, 440.0, title, Some(rest), body, back, go, t)
         .modal(false, close)
 }
 
@@ -639,6 +775,9 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
     let Some(Dialog::DeletionPassword(ask)) = ui.dialog else {
         return None;
     };
+    if ui.pages.delete.waits() {
+        return None;
+    }
     let f = &mut ui.form;
     if f.current.text.is_empty() {
         f.problem = Some(Problem::WrongPassword);
@@ -646,14 +785,22 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
         return None;
     }
     let source = ui.source.as_deref_mut()?;
-    let answer = match source.step_up(Password::from_field(&f.current.text), Purpose::DeleteAccount) {
-        Ok(confirmation) => match ask {
-            DeletionAsk::Cancel => source.cancel_deletion_request(confirmation),
-            DeletionAsk::Undo => source.undo_deletion(confirmation),
-        },
-        Err(why) => Err(why),
-    };
+    let got = source.deletion_call(DeletionCall::Password(Password::from_field(&f.current.text)));
     f.current = form::secure();
+    started(ui, Step::Ask(ask), got)
+}
+
+/// The password was proven: the cancel or the undo with it.
+fn ask_with(ui: &mut AccountUi, ask: DeletionAsk, confirmation: StepUp) -> Option<&'static str> {
+    let got = ui.source.as_deref_mut()?.deletion_call(match ask {
+        DeletionAsk::Cancel => DeletionCall::Cancel(confirmation),
+        DeletionAsk::Undo => DeletionCall::Undo(confirmation),
+    });
+    started(ui, Step::Ask(ask), got)
+}
+
+/// How the ask's press ended.
+fn ask_ended(ui: &mut AccountUi, ask: DeletionAsk, answer: Result<Deletion, Refused>) -> Option<&'static str> {
     match answer {
         Ok(Deletion::None) => {
             ui.dialog = None;
@@ -735,9 +882,20 @@ pub struct Local {
     /// code or a password asked again too), and is gone once the notice is closed or the steps before the link are left
     /// (`AccountUi::show`).
     known_for: Option<String>,
+    /// The press that is out, with the number of its call: only that call's answer is taken in. Gone when the page is left
+    /// (`AccountUi::show`).
+    out: Option<(u64, Step)>,
 }
 
 impl Local {
+    /// Whether a press is out: no second one is made.
+    pub(super) fn waits(&self) -> bool {
+        self.out.is_some()
+    }
+    /// The page was left: what is out is nobody's to take in.
+    pub(super) fn leave(&mut self) {
+        self.out = None;
+    }
     /// Whether the word was given in this try, for the account `email`.
     fn word_of(&self, email: &str) -> bool {
         self.known_for.as_deref() == Some(email)

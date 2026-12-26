@@ -770,7 +770,7 @@ fn fa2_the_loop_answers_a_try_again_before_the_pull_and_wakes_for_the_wait() {
         .expect("a new run starts with no wait");
     let wait = run
         .find(&squeeze(
-            "let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at).await;",
+            "let at_rest = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at);",
         ))
         .expect("the loop's wait takes the end of the first list's wait");
     assert!(fresh < wait);

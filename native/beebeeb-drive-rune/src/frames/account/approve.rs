@@ -172,6 +172,10 @@ pub struct Approve {
     pub problem: Option<Problem>,
     /// Windows Hello is up and its answer has not come.
     pub waiting: bool,
+    /// The typed code is being looked up: Continue waits. An edit of the code drops the wait.
+    pub looking: bool,
+    /// Deny was pressed and Beebeeb has not answered: the dialog takes no press.
+    pub denying: bool,
     /// A scene: draw the field as the board draws one that holds the keyboard.
     pub pictured: bool,
     /// How long the field's text was after the last edit (a Backspace on the hyphen).
@@ -191,9 +195,18 @@ impl Default for Approve {
             typed_here: false,
             problem: None,
             waiting: false,
+            looking: false,
+            denying: false,
             pictured: false,
             len_before: 0,
         }
+    }
+}
+
+impl Approve {
+    /// Beebeeb was asked and has not answered: the window looks again soon.
+    pub(super) fn asks(&self) -> bool {
+        self.looking || self.denying
     }
 }
 
@@ -253,6 +266,7 @@ pub fn edited(s: &mut State, _tx: &mut Tx) {
     let ui = &mut s.account;
     ui.approve.pictured = false;
     ui.approve.problem = None;
+    ui.approve.looking = false;
     tidy(&mut ui.approve);
     ui.approve.typed_here = ui.dialog == Some(Dialog::ApproveReview);
     recheck(ui);
@@ -266,20 +280,34 @@ fn recheck(ui: &mut AccountUi) {
         return;
     };
     if whole(a) {
-        a.matches =
-            matches!(source.find_sign_in_request(&a.code.text), Lookup::Found(found) if found.id() == request.id());
+        a.matches = source.is_code_of(request.id(), &a.code.text);
     }
 }
 
 /// Continue on DW-A12: look the code up, and open the review.
 fn look_up(ui: &mut AccountUi) -> Option<&'static str> {
     ui.approve.pictured = false;
+    if ui.approve.looking {
+        return None;
+    }
     if !whole(&ui.approve) {
         ui.approve.problem = Some(Problem::NotFound);
         return None;
     }
     let source = ui.source.as_mut()?;
-    match source.find_sign_in_request(&ui.approve.code.text) {
+    match source.look_up_sign_in(&ui.approve.code.text) {
+        Some(lookup) => looked_up(ui, lookup),
+        None => {
+            ui.approve.problem = None;
+            ui.approve.looking = true;
+            None
+        }
+    }
+}
+
+/// The code that was typed was looked up.
+fn looked_up(ui: &mut AccountUi, lookup: Lookup) -> Option<&'static str> {
+    match lookup {
         Lookup::Found(request) => {
             ui.approve.request = Some(request);
             ui.approve.matches = true;
@@ -341,7 +369,7 @@ pub fn notification_clicked(s: &mut State, request: &str) -> bool {
 /// Approve on DW-A13: Windows Hello is asked (DW-A14). The keys leave only after it succeeds.
 pub(super) fn approve(s: &mut State) {
     let ui = &mut s.account;
-    if !ui.approve.matches || ui.approve.waiting {
+    if !ui.approve.matches || ui.approve.waiting || ui.approve.denying {
         return;
     }
     let (Some(request), Some(source)) = (ui.approve.request.as_ref(), ui.source.as_mut()) else {
@@ -375,6 +403,9 @@ pub fn press_approve_tx(s: &mut State, _tx: &mut Tx) {
 /// Deny (the button, and Esc): the request ends with nothing shared. A prompt that is up goes first.
 fn deny(s: &mut State) {
     let ui = &mut s.account;
+    if ui.approve.denying {
+        return;
+    }
     let (Some(request), Some(source)) = (ui.approve.request.as_ref(), ui.source.as_mut()) else {
         return;
     };
@@ -382,7 +413,18 @@ fn deny(s: &mut State) {
         source.cancel_approval(request.id());
         ui.approve.waiting = false;
     }
-    let end = match source.deny_sign_in(request.id()) {
+    let ended = source.deny_in_review(request.id());
+    // A denial needs no password: what was typed goes with the press.
+    ui.approve.password = super::form::secure();
+    match ended {
+        Some(ended) => denied_as(ui, ended),
+        None => ui.approve.denying = true,
+    }
+}
+
+/// Beebeeb answered the denial.
+fn denied_as(ui: &mut AccountUi, ended: Denial) {
+    let end = match ended {
         Denial::Denied => Dialog::ApproveDenied,
         Denial::Expired => Dialog::ApproveExpired { handled: false },
         Denial::AlreadyHandled => Dialog::ApproveExpired { handled: true },
@@ -410,8 +452,31 @@ pub fn poll(s: &mut State) -> bool {
     // An answer names its request. One that is not for the wait that is open (a prompt that was
     // left, a lock, a request that is not the one on screen) is taken and dropped, whatever shows.
     let answer = source.approval_answer();
+    let looked = source.lookup_answer();
+    let denied = source.denial_answer();
     if !ours(ui.pane) {
         return false;
+    }
+    // Only the page that still waits for its lookup takes the answer; the source holds the request either way.
+    if ui.pane == Pane::ApproveCode
+        && ui.approve.looking
+        && let Some(lookup) = looked
+    {
+        ui.approve.looking = false;
+        if let Some(frame) = looked_up(ui, lookup) {
+            super::go(s, frame);
+        }
+        return true;
+    }
+    if ui.approve.denying {
+        // The denial says how the request ended: nothing else does while it is out.
+        let ended = denied.filter(|(id, _)| ui.approve.request.as_ref().is_some_and(|shown| shown.id() == id));
+        let Some((_, ended)) = ended else {
+            return false;
+        };
+        ui.approve.denying = false;
+        denied_as(ui, ended);
+        return true;
     }
     if ui.dialog == Some(Dialog::ApproveUnsure { denying: false }) {
         // The result was not known. Only "approved", for this request, settles it: any other
@@ -630,8 +695,8 @@ fn code_page(a: &Approve, inert: bool, t: &Theme) -> El {
     if let Some(words) = error {
         card = card.child(red_note("field-0-msg", words, t));
     }
-    let mut go_on = set::button(if inert { "btn-behind" } else { "btn-0" }, "Continue", None, Look::Primary, Size::Medium, false, t);
-    if !inert {
+    let mut go_on = set::button(if inert { "btn-behind" } else { "btn-0" }, "Continue", None, Look::Primary, Size::Medium, a.looking, t);
+    if !inert && !a.looking {
         go_on = go_on.default_button().on_press(super::act(look_up));
     }
     grid::page(
@@ -749,8 +814,8 @@ const REVIEW_SUB: &str = "Someone asked to sign in to your Beebeeb account. Only
 
 /// The review's buttons as (Deny, Approve): Approve is the only amber; Deny is not styled as destructive.
 fn review_foot(a: &Approve, waiting: bool, t: &Theme) -> (El, El) {
-    let live = a.matches && !waiting;
-    let mut yes = foot_button(0, "Approve", Look::Primary, !a.matches, t);
+    let live = a.matches && !waiting && !a.denying;
+    let mut yes = foot_button(0, "Approve", Look::Primary, !a.matches || a.denying, t);
     if live {
         // Approve never holds the keyboard when the review opens, and it is the default (the board: "Enter is
         // Approve only when the code matches") only once the code was typed here, under the facts. A review that
@@ -761,12 +826,15 @@ fn review_foot(a: &Approve, waiting: bool, t: &Theme) -> (El, El) {
             yes = yes.default_button();
         }
     }
-    let mut no = foot_button(1, "Deny", Look::Plain, false, t);
-    if waiting {
+    let mut no = foot_button(1, "Deny", Look::Plain, a.denying, t);
+    if waiting && !a.denying {
         // While Windows Hello is up Deny is the one thing this dialog can do.
         no = no.autofocus();
     }
-    (no.on_press(deny), yes)
+    if !a.denying {
+        no = no.on_press(deny);
+    }
+    (no, yes)
 }
 
 /// DW-A13: everything the server knows about the request, the code, Approve and Deny.
@@ -889,10 +957,24 @@ fn result(
     primary: Button<'_>,
     t: &Theme,
 ) -> El {
+    result_out(title, words, body, plain, primary, false, t)
+}
+
+/// [`result`], whose primary button waits for its answer while `out`.
+fn result_out(
+    title: &str,
+    words: &str,
+    body: Vec<El>,
+    plain: Option<Button<'_>>,
+    primary: Button<'_>,
+    out: bool,
+    t: &Theme,
+) -> El {
     let cancel = plain.map(|(label, go)| foot_button(1, label, Look::Plain, false, t).on_press(go));
-    let action = foot_button(0, primary.0, Look::Primary, false, t)
-        .default_button()
-        .on_press(primary.1);
+    let mut action = foot_button(0, primary.0, Look::Primary, out, t);
+    if !out {
+        action = action.default_button().on_press(primary.1);
+    }
     shell(ShellSpec { alert: true, name: title, title, sub: Some(words), body, cancel, action }, t)
 }
 
@@ -960,15 +1042,16 @@ fn expired(handled: bool, t: &Theme) -> El {
 }
 
 /// No board frame of its own before this one. The server could not be reached, so this PC cannot say how the request
-/// ended, and says exactly that: never "nothing was approved".
-fn unsure(denying: bool, request: &SignInRequest, t: &Theme) -> El {
+/// ended, and says exactly that: never "nothing was approved". `out`: "Try again" was pressed and is not answered yet.
+fn unsure(denying: bool, request: &SignInRequest, out: bool, t: &Theme) -> El {
     if denying {
-        return result(
+        return result_out(
             "Not denied",
             "Beebeeb can't be reached, so the request is still open. It closes by itself 5 minutes after it was asked.",
             Vec::new(),
             Some(("Close", to_account)),
             ("Try again", |s: &mut State| deny(s)),
+            out,
             t,
         );
     }
@@ -1010,7 +1093,7 @@ pub fn review_pane(_source: &dyn AccountSource, a: &Approve, dialog: Option<&Dia
         (Some(Dialog::ApproveApproved), Some(request)) => Some(approved(request, t)),
         (Some(Dialog::ApproveDenied), Some(request)) => Some(denied(request, t)),
         (Some(Dialog::ApproveExpired { handled }), _) => Some(expired(*handled, t)),
-        (Some(Dialog::ApproveUnsure { denying }), Some(request)) => Some(unsure(*denying, request, t)),
+        (Some(Dialog::ApproveUnsure { denying }), Some(request)) => Some(unsure(*denying, request, a.denying, t)),
         (Some(Dialog::ApproveTooLate), Some(request)) => Some(too_late(request, t)),
         _ => None,
     };

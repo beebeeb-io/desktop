@@ -158,6 +158,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     } else {
         ui.asked = None;
+        // What was kept from here is said by the results themselves the next time.
+        ui.kept.clear();
         // Closed: the source stops rebuilding its index by itself and polling.
         ui.source.closed();
     }

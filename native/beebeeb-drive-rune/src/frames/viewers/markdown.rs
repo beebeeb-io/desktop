@@ -4,8 +4,10 @@
 //! HTML in the note is shown as the text it is, never run (the board's rule). A paragraph or a
 //! list item is a wrapping row of words, so inline code keeps its own box and a link is a link.
 
+use std::rc::Rc;
+
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use rune::{El, Span, TextStyle, col, row};
+use rune::{El, Span, TextStyle, col, el, row};
 
 use super::{style, ui};
 use crate::State;
@@ -282,82 +284,123 @@ fn flow(key: String, pieces: &[Piece], t: &Theme) -> El {
 }
 
 /// The note, rendered: a column at most 620 wide on the content ground.
-pub fn body(blocks: &[Block], t: &Theme) -> El {
+pub fn body(blocks: &Rc<Vec<Block>>, t: &Theme) -> El {
     body_in(blocks, t, "viewer-body")
 }
 
-/// [`body`] rooted at `root_key` (the live preview roots elsewhere than the editor).
-pub fn body_in(blocks: &[Block], t: &Theme, root_key: &str) -> El {
-    let mut md = col().key("md").w_full().max_w(620.0).gap(scale::space::S12);
+/// How many blocks (a list counts its items) a note is drawn with whole. A longer one builds only the blocks in and
+/// near the window, so it opens, scrolls and redraws as a short one does.
+const DRAWN_WHOLE: usize = 200;
+/// How tall a block that was not in view yet is taken to be.
+const BLOCK_H: f32 = 44.0;
+
+/// The number of each block in its key (`md-p-3`): counted per kind; a list's is its first item's.
+fn numbers(blocks: &[Block]) -> Vec<usize> {
     let (mut h1, mut h2, mut p, mut li, mut pre) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    for block in blocks {
-        match block {
-            Block::Heading(1, words) => {
-                let key = if h1 == 0 {
-                    "md-h1".to_string()
-                } else {
-                    format!("md-h1-{h1}")
-                };
-                h1 += 1;
-                md = md.child(
-                    kit::label(key, plain(words), style::MD_H1, t.text)
-                        .role("heading")
-                        .level(1)
-                        .wrap()
-                        .w_full(),
-                );
-            }
-            Block::Heading(level, words) => {
-                md = md.child(
-                    kit::label(format!("md-h2-{h2}"), plain(words), style::TITLE, t.text)
-                        .role("heading")
-                        .level(*level as u32)
-                        .wrap()
-                        .w_full()
-                        .mt(4.0),
-                );
-                h2 += 1;
-            }
-            Block::Para(pieces) => {
-                md = md.child(flow(format!("md-p-{p}"), pieces, t));
-                p += 1;
-            }
-            Block::List(items) => {
-                let mut list = col()
-                    .key(format!("md-list-{li}"))
-                    .role("list")
-                    .w_full()
-                    .pl(20.0)
-                    .gap(scale::space::S4);
-                for item in items {
-                    list = list.child(flow(format!("md-li-{li}"), item, t).role("listitem"));
-                    li += 1;
-                }
-                md = md.child(list);
-            }
-            Block::Code(text) => {
-                md = md.child(
-                    col()
-                        .key(format!("md-pre-{pre}"))
-                        .w_full()
-                        .px(scale::space::S12)
-                        .py(scale::space::S8)
-                        .radius(tokens::radius::MD)
-                        .fill(t.field)
-                        .child(
-                            kit::label(
-                                format!("md-pre-{pre}-text"),
-                                text.clone(),
-                                style::CODE,
-                                t.text_secondary,
-                            )
-                            .wrap()
-                            .w_full(),
-                        ),
-                );
-                pre += 1;
-            }
+    let next = |count: &mut usize, by: usize| {
+        let n = *count;
+        *count += by;
+        n
+    };
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Heading(1, _) => next(&mut h1, 1),
+            Block::Heading(..) => next(&mut h2, 1),
+            Block::Para(_) => next(&mut p, 1),
+            Block::List(items) => next(&mut li, items.len()),
+            Block::Code(_) => next(&mut pre, 1),
+        })
+        .collect()
+}
+
+/// One block, with its number `n` in its key.
+fn block_el(block: &Block, n: usize, t: &Theme) -> El {
+    match block {
+        Block::Heading(1, words) => {
+            let key = if n == 0 { "md-h1".to_string() } else { format!("md-h1-{n}") };
+            kit::label(key, plain(words), style::MD_H1, t.text)
+                .role("heading")
+                .level(1)
+                .wrap()
+                .w_full()
         }
+        Block::Heading(level, words) => kit::label(format!("md-h2-{n}"), plain(words), style::TITLE, t.text)
+            .role("heading")
+            .level(*level as u32)
+            .wrap()
+            .w_full()
+            .mt(4.0),
+        Block::Para(pieces) => flow(format!("md-p-{n}"), pieces, t),
+        Block::List(items) => {
+            let mut list = col()
+                .key(format!("md-list-{n}"))
+                .role("list")
+                .w_full()
+                .pl(20.0)
+                .gap(scale::space::S4);
+            for (i, item) in items.iter().enumerate() {
+                list = list.child(flow(format!("md-li-{}", n + i), item, t).role("listitem"));
+            }
+            list
+        }
+        Block::Code(text) => col()
+            .key(format!("md-pre-{n}"))
+            .w_full()
+            .px(scale::space::S12)
+            .py(scale::space::S8)
+            .radius(tokens::radius::MD)
+            .fill(t.field)
+            .child(
+                kit::label(format!("md-pre-{n}-text"), text.clone(), style::CODE, t.text_secondary)
+                    .wrap()
+                    .w_full(),
+            ),
+    }
+}
+
+/// A long note's rows: one a block, a list's items each their own (block, item), with the space under each.
+fn rows_of(blocks: &[Block]) -> Vec<(usize, Option<usize>, f32)> {
+    let mut rows = Vec::new();
+    for (at, block) in blocks.iter().enumerate() {
+        match block {
+            Block::List(items) => {
+                for i in 0..items.len() {
+                    let last = i + 1 == items.len();
+                    rows.push((at, Some(i), if last { scale::space::S12 } else { scale::space::S4 }));
+                }
+            }
+            _ => rows.push((at, None, scale::space::S12)),
+        }
+    }
+    rows
+}
+
+pub fn body_in(blocks: &Rc<Vec<Block>>, t: &Theme, root_key: &str) -> El {
+    let numbers = numbers(blocks);
+    let rows = rows_of(blocks);
+    let mut md = col().key("md").w_full().max_w(620.0);
+    if rows.len() <= DRAWN_WHOLE {
+        md = md
+            .gap(scale::space::S12)
+            .children(blocks.iter().zip(&numbers).map(|(block, n)| block_el(block, *n, t)));
+    } else {
+        let (blocks, t) = (blocks.clone(), *t);
+        md = md.growth(rune::GrowthSpec::default()).virtual_rows(
+            rows.len(),
+            BLOCK_H,
+            |_: &State, i| std::borrow::Cow::Owned(format!("md-row-{i}")),
+            move |_: &State, i| {
+                let Some((at, item, under)) = rows.get(i).copied() else { return el() };
+                let row = col().w_full().pb(under);
+                match (&blocks[at], item) {
+                    (Block::List(items), Some(i)) => row.pl(20.0).child(
+                        flow(format!("md-li-{}", numbers[at] + i), &items[i], &t).role("listitem"),
+                    ),
+                    (block, _) => row.child(block_el(block, numbers[at], &t)),
+                }
+            },
+        );
     }
     col()
         .key(root_key.to_string())

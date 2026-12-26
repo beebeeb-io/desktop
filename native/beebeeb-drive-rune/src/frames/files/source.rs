@@ -269,6 +269,8 @@ pub enum Change {
     Trash { action: Action, items: Vec<TrashOutcome> },
     /// The upload with this id was cancelled (copy in the Recycle Bin, change dropped).
     Cancelled { id: String },
+    /// New files wait to be sent that did not a moment ago (dropped here, pasted): the folder shown is read again.
+    Queued,
     /// A link (`Action::CopyLink`, `Action::ShareLink`) was asked for: the link Beebeeb accepted, for the
     /// clipboard, or why there is none. Only from a source that answers later.
     Link {

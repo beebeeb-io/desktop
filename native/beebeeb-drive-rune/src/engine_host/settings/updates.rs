@@ -852,8 +852,9 @@ impl UpdatesPart {
         (report.serial == serial && failed).then_some(version)
     }
 
-    /// Writes the channel to this PC's settings file on a worker; the menu shows it, and the new channel is checked,
-    /// only once the file took it. A refusal keeps the old channel and says so. Not while the press's order runs.
+    /// Writes the channel to this PC's settings file on a worker. The menu shows it at the press ([`Self::fill`]); the
+    /// new channel is checked only once the file took it. A refusal brings the old channel back and says so. Not while
+    /// the press's order runs.
     pub(crate) fn set_channel(&mut self, channel: Channel) {
         if self.updating().is_some() || self.gives_up_at.is_some() {
             self.toast_next = Some(UPDATE_UNDER_WAY);
@@ -976,11 +977,11 @@ impl UpdatesPart {
         }
     }
 
-    /// About's update rows: the check's words, the channel the settings file holds, an older channel build (said,
-    /// never offered), and the notes of a NEWER version on offer, with what the dialog's button does now. An older
-    /// version's notes are never put here: DW-0789b's button would offer it.
+    /// About's update rows: the check's words, the channel the settings file holds (or is about to: the person's last
+    /// choice), an older channel build (said, never offered), and the notes of a NEWER version on offer, with what the
+    /// dialog's button does now. An older version's notes are never put here: DW-0789b's button would offer it.
     pub(crate) fn fill(&self, about: &mut About) {
-        about.channel = self.channel;
+        about.channel = self.saving.unwrap_or(self.channel);
         about.check = self.check();
         about.older = self.older();
         if let Some(offer) = self.upgrade() {

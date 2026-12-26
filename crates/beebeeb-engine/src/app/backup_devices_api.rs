@@ -244,6 +244,9 @@ pub fn summary_of(manifest: &DeviceManifest, folders: usize) -> DeviceSummary {
     }
 }
 
+/// How many device folders are read side by side: each is a listing and a small file.
+const DEVICES_AT_ONCE: usize = 6;
+
 /// One device folder: its manifest read and parsed, whether it is this PC's, and the manifest itself (for core's
 /// choice of this PC's folder).
 async fn read_device<T: DeviceTree>(
@@ -314,14 +317,17 @@ pub(crate) async fn read_devices<T: DeviceTree>(
     pc_name: Option<&str>,
 ) -> Result<(Vec<BackupDevice>, bool), AccountCallError> {
     let (children, complete) = tree.children(root_id).await.map_err(|error| call_error(&error))?;
+    let folders: Vec<&BackupChild> = children
+        .iter()
+        .filter(|child| child.is_folder && this_pc != Some(child.id.as_str()))
+        .collect();
     let mut read = Vec::new();
-    for folder in children.iter().filter(|child| child.is_folder) {
-        if this_pc == Some(folder.id.as_str()) {
-            continue;
-        }
-        let (device, mine, manifest) = read_device(tree, &folder.id, me).await;
-        if !mine {
-            read.push((folder, device, manifest));
+    for some in folders.chunks(DEVICES_AT_ONCE) {
+        let answers = futures_util::future::join_all(some.iter().map(|folder| read_device(tree, &folder.id, me))).await;
+        for (folder, (device, mine, manifest)) in some.iter().copied().zip(answers) {
+            if !mine {
+                read.push((folder, device, manifest));
+            }
         }
     }
     let adopted = match (this_pc, me) {

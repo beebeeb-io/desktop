@@ -454,12 +454,12 @@ impl Connection {
         let response = on_blocking_pool(move || {
             let _permit = permit;
             let read = std::time::Instant::now();
-            let items = list_file_provider_items(&db, container_id.as_str());
+            let items = read_container_items(&db, container_id.as_str());
             (items, read.elapsed().as_millis())
         })
         .await;
         match response {
-            Some((items, ms)) => {
+            Some((Ok(items), ms)) => {
                 if ms + waited_ms > SLOW_LISTING_MS {
                     eprintln!("finder: listing rows={} ms={ms} waited_ms={waited_ms}", items.len());
                     tracing::info!(
@@ -471,15 +471,18 @@ impl Connection {
                 }
                 IpcResponse::FileProviderItems { items }
             }
-            None => engine_busy(),
+            Some((Err(_), _)) | None => engine_busy(),
         }
     }
 
     /// mac-258: one child by name and kind, for the `.mayAlreadyExist` check.
     async fn find_child(&self, container_id: ContainerId, filename: String, kind: String) -> IpcResponse {
         let db = self.db.clone();
-        on_blocking_response(move || IpcResponse::FileProviderChild {
-            item: find_file_provider_child(&db, container_id.as_str(), &filename, &kind),
+        on_blocking_response(move || {
+            match find_file_provider_child(&db, container_id.as_str(), &filename, &kind) {
+                Ok(item) => IpcResponse::FileProviderChild { item },
+                Err(_) => engine_busy(),
+            }
         })
         .await
     }
@@ -538,6 +541,7 @@ impl Connection {
                 )
             }
             Ok((contents_path, staged)) => {
+                let content_type = mime_of_finder_type(request.content_type, &request.filename);
                 let target = crate::engine_bridge::FinderWriteTarget {
                     file_id: None,
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -549,7 +553,7 @@ impl Connection {
                     rel_path: None,
                     kind: request.kind,
                     contents_path,
-                    content_type: request.content_type,
+                    content_type,
                     base_version_identifier: None,
                 };
                 let fingerprint = format!(
@@ -621,6 +625,7 @@ impl Connection {
         match admit_write_contents(&self.contents_policy, "modify", request.contents_path) {
             Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
+                let content_type = mime_of_finder_type(request.content_type, &request.filename);
                 let mut target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
                     parent_id: normalize_parent_id(request.parent_id).map(ParentId::into_string),
@@ -629,7 +634,7 @@ impl Connection {
                     rel_path: None,
                     kind: request.kind,
                     contents_path,
-                    content_type: request.content_type,
+                    content_type,
                     base_version_identifier: request.base_version_identifier,
                 };
                 let fingerprint = format!(
@@ -693,7 +698,7 @@ impl Connection {
         // converges, so the row alone cannot say "deleted" (task 1684).
         forget_dedup_for_item(&self.write_dedup, &file_id);
         let (db, bridge) = (self.db.clone(), self.bridge.clone());
-        on_blocking_response(move || {
+        on_blocking_pool(move || {
             let queued = if for_good {
                 bridge.queue_finder_delete_for_good(file_id.as_str(), base_version_identifier)
             } else {
@@ -702,6 +707,7 @@ impl Connection {
             write_outcome_response("delete", &db, queued.map(crate::engine_bridge::FpWrite::plain))
         })
         .await
+        .unwrap_or_else(write_unanswered)
     }
 
     async fn fetch_thumbnail(&self, file_id: ItemId, dest_path: String, max_dimension: u32) -> IpcResponse {
@@ -772,9 +778,12 @@ impl Connection {
         let db = self.db.clone();
         on_blocking_response(move || {
             match db.list_file_changes_paged(since_anchor.as_deref().map(str::as_bytes), page) {
-                Ok(Some((changes, anchor))) => IpcResponse::FileProviderChanges {
-                    changes: file_provider_change_payloads(&db, changes),
-                    next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Some((changes, anchor))) => match super::listing::read_change_payloads(&db, changes) {
+                    Ok(changes) => IpcResponse::FileProviderChanges {
+                        changes,
+                        next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    },
+                    Err(_) => engine_busy(),
                 },
                 Ok(None) => IpcResponse::FileProviderChanges {
                     changes: Vec::new(),
@@ -794,14 +803,13 @@ impl Connection {
 
     async fn sync_anchor(&self) -> IpcResponse {
         let db = self.db.clone();
-        on_blocking_response(move || IpcResponse::FileProviderSyncAnchor {
+        on_blocking_response(move || match db.fp_last_anchor() {
             // The persistent cursor survives extension process death (it
             // lives in state.db); nil only when nothing ever changed.
-            anchor: db
-                .fp_last_anchor()
-                .ok()
-                .flatten()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(anchor) => IpcResponse::FileProviderSyncAnchor {
+                anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            },
+            Err(_) => engine_busy(),
         })
         .await
     }
@@ -831,7 +839,7 @@ async fn on_blocking_response(work: impl FnOnce() -> IpcResponse + Send + 'stati
     on_blocking_pool(work).await.unwrap_or_else(engine_busy)
 }
 
-fn engine_busy() -> IpcResponse {
+pub(super) fn engine_busy() -> IpcResponse {
     IpcResponse::Error {
         message: "the engine could not answer; try again".into(),
     }
@@ -866,5 +874,7 @@ async fn run_write(
     work: impl FnOnce() -> IpcResponse + Send + 'static,
 ) -> IpcResponse {
     let runtime = tokio::runtime::Handle::current();
-    on_blocking_response(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work))).await
+    on_blocking_pool(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work)))
+        .await
+        .unwrap_or_else(write_unanswered)
 }

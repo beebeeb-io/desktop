@@ -1,5 +1,6 @@
 import Foundation
 import FileProvider
+import UniformTypeIdentifiers
 
 /// Task 1697: the replica's crash-recovery state, in the shared App Group
 /// container. Two things must survive extension process death:
@@ -128,7 +129,33 @@ enum WorkingSetStore {
         return false
     }
 
+    /// The folders whose changes the system wants, or nil when that is not known yet (fail-open: Apple's documented
+    /// "working set is the entire dataset" fallback: every change is reported until the system named its folders).
+    static func foldersForFiltering() -> Set<String>? {
+        let stored = loadState().materializedContainers
+        guard !stored.isEmpty else { return nil }
+        listedLock.lock()
+        defer { listedLock.unlock() }
+        return stored.union(listed)
+    }
+
+    /// The system lists this folder: it has it from now on, and says so only later (`materializedItemsDidChange`). A
+    /// change that comes in between would be passed over for good.
+    static func noteListed(_ container: NSFileProviderItemIdentifier) {
+        listedLock.lock()
+        defer { listedLock.unlock() }
+        listed.insert(container.rawValue)
+    }
+
+    private static let listedLock = NSLock()
+    /// The folders the system listed since this process started.
+    nonisolated(unsafe) private static var listed: Set<String> = []
+
     // MARK: - Persistence
+
+    /// One load, change and save of the state at a time: the anchor and the folders are recorded by calls that run beside
+    /// each other, and neither may put back what the other had before.
+    private static let stateLock = NSLock()
 
     private static func groupContainerURL() -> URL? {
         // Mirrors XPCBridge.resolveGroupContainer; the literal must stay in
@@ -181,7 +208,9 @@ enum WorkingSetStore {
     /// the old filter would hide folders the new tree has; an empty set means "report everything".
     @discardableResult
     static func reset(at url: URL) -> Bool {
-        save(State(lastAnchor: nil, materializedContainers: []), to: url)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return save(State(lastAnchor: nil, materializedContainers: []), to: url)
     }
 
     static func loadState() -> State {
@@ -191,12 +220,21 @@ enum WorkingSetStore {
         return load(from: url)
     }
 
-    @discardableResult
-    static func persist(_ state: State) -> Bool {
-        guard let url = stateURL() else {
-            return false
+    /// The stored folders become `folders` of the ones that are stored. Answers them, and whether they are others than
+    /// before.
+    static func setFolders(_ folders: (Set<String>) -> Set<String>) -> (folders: Set<String>, changed: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var state = loadState()
+        let next = folders(state.materializedContainers)
+        guard next != state.materializedContainers else {
+            return (next, false)
         }
-        return save(state, to: url)
+        state.materializedContainers = next
+        if let url = stateURL() {
+            save(state, to: url)
+        }
+        return (next, true)
     }
 
     /// Record an anchor delivered to the system (or read back from the
@@ -205,6 +243,8 @@ enum WorkingSetStore {
     /// resolves the real container.
     @discardableResult
     static func recordAnchor(_ anchor: String, to url: URL) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         var state = load(from: url)
         guard let seq = decodeAnchor(Data(anchor.utf8)) else {
             return false
@@ -229,5 +269,136 @@ enum WorkingSetStore {
 private extension Array where Element == String {
     func asSet() -> Set<String> {
         Set(self)
+    }
+}
+
+/// The observer we pass to the SYSTEM's materialized-set enumerator. Collects
+/// the folders, which are what the filter tracks.
+final class MaterializedSetCollector: NSObject, NSFileProviderEnumerationObserver {
+    private let lock = NSLock()
+    private var folderIdentifiers: Set<String> = []
+    private(set) var nextPage: NSFileProviderPage?
+    private(set) var finished = false
+    private(set) var failed = false
+
+    // Task 1697 review fix: the page-completion channel the pagination loop
+    // waits on. A FRESH semaphore per page: a stale signal from a page whose
+    // wait timed out can never release a later page's wait.
+    private var pageCompletion: DispatchSemaphore?
+
+    /// The folders among everything the system holds of the domain, and whether it named them all: a page that does not
+    /// come within 5 seconds, an error, or more than a minute of pages ends it early.
+    ///
+    /// The roles are REVERSED on this enumerator (Apple, NSFileProviderManager.h): WE call enumerateItems on the system's
+    /// enumerator and observe what it reports. Start from an empty page per the header (the sort-page constants do not
+    /// apply).
+    static func folders(of enumerator: NSFileProviderEnumerator) -> (folders: Set<String>, complete: Bool) {
+        let collector = MaterializedSetCollector()
+        let end = DispatchTime.now() + .seconds(60)
+        var page = NSFileProviderPage(Data())
+        while DispatchTime.now() < end {
+            // Page completion is signalled by the COLLECTOR when the system's finish callback lands, NOT when
+            // `enumerateItems(for:startingAt:)` returns: delivery is asynchronous.
+            collector.beginPage()
+            let asked = page
+            DispatchQueue.global(qos: .utility).async {
+                enumerator.enumerateItems(for: collector, startingAt: asked)
+            }
+            guard collector.waitPageCompletion(timeout: .seconds(5)) == .success else {
+                break
+            }
+            guard let next = collector.nextPage, !collector.finished else {
+                return (collector.collectedFolderIdentifiers(), !collector.failed)
+            }
+            page = next
+        }
+        return (collector.collectedFolderIdentifiers(), false)
+    }
+
+    /// Arms the wait for the CURRENT page. Call before dispatching
+    /// `enumerateItems(for:startingAt:)`.
+    func beginPage() {
+        pageCompletion = DispatchSemaphore(value: 0)
+    }
+
+    /// Blocks until the system reports the page complete
+    /// (`finishEnumerating(upTo:)` / `finishEnumeratingWithError`) or the
+    /// timeout elapses. Without a begun page this reports `.timedOut`.
+    func waitPageCompletion(timeout: DispatchTimeInterval) -> DispatchTimeoutResult {
+        pageCompletion?.wait(timeout: .now() + timeout) ?? .timedOut
+    }
+
+    /// Deliverer-side hook: state is published FIRST so the woken waiter
+    /// observes a consistent page result (the signal/wait edge provides the
+    /// memory ordering).
+    private func signalPageCompletion() {
+        pageCompletion?.signal()
+    }
+
+    func didEnumerate(_ items: [NSFileProviderItem]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for item in items where item.contentType?.conforms(to: .folder) == true {
+            folderIdentifiers.insert(item.itemIdentifier.rawValue)
+        }
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        self.nextPage = nextPage
+        finished = nextPage == nil
+        signalPageCompletion()
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        // Not every folder was named: `folders(of:)` says so, and the ones known before are kept.
+        failed = true
+        finished = true
+        nextPage = nil
+        signalPageCompletion()
+    }
+
+    func collectedFolderIdentifiers() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return folderIdentifiers
+    }
+}
+
+/// The readings of the system's materialized set, one at a time. The system tells of every change of it, thousands of them
+/// while a folder is copied in, and each reading goes through the whole set: the calls of one second, and those that come
+/// during a reading, share the next one.
+final class MaterializedRuns: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [() -> Void] = []
+    private var running = false
+
+    /// `done` is called after a reading that began after this call.
+    func ask(_ done: @escaping () -> Void, read: @escaping () -> Void) {
+        lock.lock()
+        waiting.append(done)
+        let starts = !running
+        running = true
+        lock.unlock()
+        if starts {
+            next(read)
+        }
+    }
+
+    private func next(_ read: @escaping () -> Void) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [self] in
+            lock.lock()
+            let served = waiting
+            waiting = []
+            lock.unlock()
+            read()
+            served.forEach { $0() }
+            lock.lock()
+            let again = !waiting.isEmpty
+            running = again
+            lock.unlock()
+            if again {
+                next(read)
+            }
+        }
     }
 }

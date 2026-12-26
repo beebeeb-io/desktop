@@ -23,7 +23,8 @@ pub enum IpcError {
     Stage { dest: PathBuf, source: anyhow::Error },
     /// The write was not queued and the system must hand it over again: the
     /// extension reports a transient error, so it keeps the change (spec §8.4,
-    /// §8.7 S6, 2026-10-10 §15 question 3, and a full disk/database).
+    /// §8.7 S6, 2026-10-10 §15 question 3, a full disk/database, and one that
+    /// did not answer).
     RetryLater { category: &'static str, message: String },
     /// The write named an item the state holds no row and no alias for.
     UnknownItem { requested_id: String, message: String },
@@ -71,6 +72,16 @@ impl IpcError {
             return Self::RetryLater {
                 category: write_refusal_category(&error),
                 message: "the disk or Beebeeb's local database is full".into(),
+            };
+        }
+        // The disk or the state database did not answer this time: nothing was queued, and the next try can work.
+        if matches!(
+            crate::engine_bridge::error_category(error.as_ref()),
+            "io" | "database_busy" | "database_io" | "database_cannot_open"
+        ) {
+            return Self::RetryLater {
+                category: write_refusal_category(&error),
+                message: "Beebeeb could not read or write its files just now".into(),
             };
         }
         // LD-0113: core's words go to Finder in the reply; the log keeps the category only.

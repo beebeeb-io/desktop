@@ -613,7 +613,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
             changed |= self.take_in(answer);
         }
         // The password check never answered (API cut, a hung call): the step ends in "couldn't check", never stays on
-        // "Checking…". The worker's late answer, if it comes, is dropped (`take_in`).
+        // "Checking…". The worker's late answer, if it comes, is not said (`take_in`).
         let overdue = self
             .offer
             .as_ref()
@@ -710,8 +710,16 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
                     return true;
                 }
                 // A password check that was already ended as "couldn't check" (`CHECK_LIMIT`): its late answer is
-                // dropped, the step has moved on.
+                // not said, the step has moved on. A yes did change what is stored: the step for that change is done,
+                // and the page reads what is stored now instead of showing what it held.
                 if proved == Proved::Password && !self.offer.as_ref().is_some_and(|offer| offer.checking) {
+                    if result.is_ok() {
+                        if self.offer.as_ref().is_some_and(|offer| offer.change == change) {
+                            self.offer = None;
+                        }
+                        self.held = None;
+                        self.read();
+                    }
                     return true;
                 }
                 // What the page held was stale: the engine wants a proof for a change it thought needed none.

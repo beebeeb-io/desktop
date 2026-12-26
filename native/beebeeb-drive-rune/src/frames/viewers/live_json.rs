@@ -3,11 +3,13 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::{El, col, row};
 use serde_json::Value;
 
 use super::super::{Ui, style};
+use crate::State;
 use crate::theme::file_icon_colors::tint_color;
 use crate::theme::file_icons::Tint;
 use crate::theme::scale;
@@ -39,7 +41,12 @@ pub(super) struct Row {
 type Parsed = Result<Vec<Row>, String>;
 
 thread_local! {
-    static CACHE: RefCell<Option<(u64, Parsed)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<(u64, Rc<Parsed>)>> = const { RefCell::new(None) };
+}
+
+/// The file is left: its rows are let go.
+pub(super) fn forget() {
+    let _ = CACHE.try_with(|c| c.take());
 }
 
 fn count(v: &Value) -> usize {
@@ -85,7 +92,7 @@ pub(super) fn parse(source: &str) -> Parsed {
     }
 }
 
-fn cached(source: &str) -> Parsed {
+fn cached(source: &str) -> Rc<Parsed> {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     let id = h.finish();
@@ -96,32 +103,53 @@ fn cached(source: &str) -> Parsed {
         {
             return p.clone();
         }
-        let p = parse(source);
+        let p = Rc::new(parse(source));
         *c = Some((id, p.clone()));
         p
     })
 }
 
+/// How many rows are drawn whole; of a longer file only the rows in and near the window are built.
+const DRAWN_WHOLE: usize = 200;
+/// A row's height: its type's own line.
+const ROW_H: f32 = 21.0;
+
+/// Row `i` of the tree.
+fn row_el(i: usize, r: &Row, t: &Theme) -> El {
+    let color = match r.kind {
+        Kind::Container => t.text,
+        Kind::Str => tint_color(Tint::Markdown, t.dark),
+        Kind::Num => tint_color(Tint::Code, t.dark),
+        Kind::Lit => tint_color(Tint::Data, t.dark),
+        Kind::More => t.text_secondary,
+    };
+    let mut line = row().key(format!("live-json-row-{i}")).pl(r.depth as f32 * INDENT);
+    if let Some(k) = &r.key {
+        line = line.child(kit::label(format!("live-json-key-{i}"), format!("{k}: "), style::CODE, t.text_secondary));
+    }
+    line.child(kit::label(format!("live-json-val-{i}"), r.text.clone(), style::CODE, color))
+}
+
 pub fn view(source: &str, _ui: &Ui, t: &Theme) -> El {
-    let body = match cached(source) {
-        Err(msg) => col().child(kit::label("live-json-error", msg, style::CODE, t.text_secondary)),
+    let parsed = cached(source);
+    let body = match &*parsed {
+        Err(msg) => col().child(kit::label("live-json-error", msg.clone(), style::CODE, t.text_secondary)),
+        Ok(rows) if rows.len() <= DRAWN_WHOLE => {
+            col().children(rows.iter().enumerate().map(|(i, r)| row_el(i, r, t)))
+        }
         Ok(rows) => {
-            let mut c = col();
-            for (i, r) in rows.iter().enumerate() {
-                let color = match r.kind {
-                    Kind::Container => t.text,
-                    Kind::Str => tint_color(Tint::Markdown, t.dark),
-                    Kind::Num => tint_color(Tint::Code, t.dark),
-                    Kind::Lit => tint_color(Tint::Data, t.dark),
-                    Kind::More => t.text_secondary,
-                };
-                let mut line = row().key(format!("live-json-row-{i}")).pl(r.depth as f32 * INDENT);
-                if let Some(k) = &r.key {
-                    line = line.child(kit::label(format!("live-json-key-{i}"), format!("{k}: "), style::CODE, t.text_secondary));
-                }
-                c = c.child(line.child(kit::label(format!("live-json-val-{i}"), r.text.clone(), style::CODE, color)));
-            }
-            c
+            let (kept, t) = (parsed.clone(), *t);
+            col().child(
+                col().key("live-json-rows").w_full().growth(rune::GrowthSpec::default()).virtual_rows(
+                    rows.len(),
+                    ROW_H,
+                    |_: &State, i| std::borrow::Cow::Owned(format!("live-json-row-{i}")),
+                    move |_: &State, i| match kept.as_ref().as_ref().ok().and_then(|rows| rows.get(i)) {
+                        Some(r) => row_el(i, r, &t),
+                        None => row(),
+                    },
+                ),
+            )
         }
     };
     body.key("live-preview-json")

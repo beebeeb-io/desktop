@@ -16,6 +16,7 @@
 //! Must not: log a name, a path or an id; answer "outside the tree" because nothing is known yet (nothing known is
 //! `None`, and the engine decides); name a device's kind or status it does not know (this PC's is the only one).
 
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 
 use beebeeb_engine::app::backup_places_api::{BackupPlace, BackupPlaces};
@@ -34,12 +35,39 @@ mod tests;
 struct Answer {
     number: u64,
     pressed: Stamp,
-    places: Result<BackupPlaces, LocalStateRefused>,
+    places: Result<Held, LocalStateRefused>,
 }
 
-/// `folder` is the one that was read, or a row of it.
-fn holds(held: &BackupPlaces, folder: Option<&str>) -> bool {
-    folder == held.folder.as_deref() || held.rows.iter().any(|(id, _)| Some(id.as_str()) == folder)
+/// The one answer held, and where in it each row stands: a menu over a whole selection asks for every one of its rows.
+struct Held {
+    places: BackupPlaces,
+    row_of: HashMap<String, usize>,
+}
+
+impl Held {
+    fn new(places: BackupPlaces) -> Self {
+        let row_of = places.rows.iter().enumerate().map(|(row, (id, _))| (id.clone(), row)).collect();
+        Self { places, row_of }
+    }
+
+    /// The place of the row with this id; `None`: the read does not hold it.
+    fn place_of(&self, id: &str) -> Option<&BackupPlace> {
+        let (_, place) = self.places.rows.get(*self.row_of.get(id)?)?;
+        Some(place)
+    }
+
+    /// `folder` is the one that was read, or a row of it.
+    fn holds(&self, folder: Option<&str>) -> bool {
+        folder == self.places.folder.as_deref() || folder.is_some_and(|id| self.row_of.contains_key(id))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = BackupPlaces;
+
+    fn deref(&self) -> &BackupPlaces {
+        &self.places
+    }
 }
 
 /// See the module's doc.
@@ -52,7 +80,7 @@ pub struct Places<C: CredentialStores> {
     /// The folder the last event asked for (`Some(None)`: the top of Files); only its answer is held.
     asked: Option<Option<String>>,
     /// The one answer held: the folder shown and its rows.
-    held: Option<BackupPlaces>,
+    held: Option<Held>,
     /// How many reads were asked for, and the newest whose answer was taken in.
     asked_no: u64,
     taken_no: u64,
@@ -130,7 +158,8 @@ impl<C: CredentialStores> Places<C> {
             .unwrap_or_else(|_| {
                 log("files: a read of the Backups places ended early");
                 Err(LocalStateRefused::Unreadable)
-            });
+            })
+            .map(Held::new);
             let _ = answers.send(Answer { number, pressed, places });
             #[cfg(test)]
             if let Some((_, ended)) = &hooks {
@@ -162,7 +191,7 @@ impl<C: CredentialStores> Places<C> {
             match answer.places {
                 Ok(places) if self.asked.as_ref() == Some(&places.folder) && answer.number > self.taken_no => {
                     self.taken_no = answer.number;
-                    drawn |= self.held.as_ref() != Some(&places);
+                    drawn |= self.held.as_ref().map(|held| &held.places) != Some(&places.places);
                     self.held = Some(places);
                 }
                 // A read that failed, or an older one: what is held stays as it is. With nothing held `protection` says
@@ -174,7 +203,7 @@ impl<C: CredentialStores> Places<C> {
     }
 
     /// What is held, only while it is the session's and the account's that are here now.
-    fn current(&self) -> Option<&BackupPlaces> {
+    fn current(&self) -> Option<&Held> {
         let now = stamp(&self.engine);
         self.held
             .as_ref()
@@ -185,8 +214,8 @@ impl<C: CredentialStores> Places<C> {
     pub fn protection(&self, folder: Option<&str>, item: Option<&DriveItem>) -> Option<Protection> {
         let held = self.current()?;
         let place = match item {
-            Some(item) => match held.rows.iter().find(|(id, _)| *id == item.id) {
-                Some((_, place)) => place.clone(),
+            Some(item) => match held.place_of(&item.id) {
+                Some(place) => place.clone(),
                 // A row the read does not hold, in the folder it read (the list was read again after a sync): it
                 // takes the folder's own place. Never "outside" inside the tree.
                 None if item.parent_id.as_deref() == held.folder.as_deref() => held.of_folder.clone(),
@@ -194,7 +223,7 @@ impl<C: CredentialStores> Places<C> {
             },
             None if folder == held.folder.as_deref() => held.of_folder.clone(),
             // A drop on a row: the row is the destination.
-            None => held.rows.iter().find(|(id, _)| Some(id.as_str()) == folder)?.1.clone(),
+            None => held.place_of(folder?)?.clone(),
         };
         match place {
             BackupPlace::Outside => None,
@@ -207,12 +236,12 @@ impl<C: CredentialStores> Places<C> {
     /// `folder` (the one shown, or a row of it) is shared to be looked at only: nothing in it can be added or changed.
     pub fn read_only(&self, folder: Option<&str>) -> bool {
         self.current()
-            .is_some_and(|held| held.shared_read_only && holds(held, folder))
+            .is_some_and(|held| held.shared_read_only && held.holds(folder))
     }
 
     /// `folder` (the one shown, or a row of it) is one somebody else shared, or is in one.
     pub fn in_share(&self, folder: Option<&str>) -> bool {
-        self.current().is_some_and(|held| held.in_share && holds(held, folder))
+        self.current().is_some_and(|held| held.in_share && held.holds(folder))
     }
 
     /// The row with this id is somebody else's and not shared with this account yet: its name does not open here.
@@ -224,8 +253,8 @@ impl<C: CredentialStores> Places<C> {
     /// device's manifest, which is not read), so every other row draws as the folder it is.
     pub fn backup_entry(&self, item: &DriveItem) -> Option<BackupEntry> {
         let held = self.current()?;
-        match held.rows.iter().find(|(id, _)| *id == item.id) {
-            Some((_, BackupPlace::Device { this_pc: true, .. })) => Some(BackupEntry {
+        match held.place_of(&item.id) {
+            Some(BackupPlace::Device { this_pc: true, .. }) => Some(BackupEntry {
                 kind: BackupKind::Laptop,
                 status: Some(concat!(beebeeb_engine::device_word_cap!()).into()),
                 managed: false,

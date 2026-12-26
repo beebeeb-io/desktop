@@ -242,7 +242,9 @@ impl State {
 
     /// The same as [`State::protects`], of the selection.
     pub fn protects_selection(&self) -> bool {
-        self.protects(&self.selected_items())
+        let folder = self.listing.folder.id.as_deref();
+        self.selected_here()
+            .any(|item| item.is_protected || self.actions.source.protection(folder, Some(item)).is_some())
     }
 
     /// In Backups one row is selected at a time: its folders "can't be selected for a bulk

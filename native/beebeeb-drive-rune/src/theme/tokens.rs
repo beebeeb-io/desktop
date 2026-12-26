@@ -258,8 +258,14 @@ pub fn theme(dark: bool) -> Theme {
     super::contrast::system_contrast().unwrap_or_else(|| base(dark))
 }
 
-/// The board's light or dark tokens, never the contrast theme.
+/// The board's light or dark tokens, never the contrast theme. Made once: every icon of every row asks for them.
 pub fn base(dark: bool) -> Theme {
+    static LIGHT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+    *(if dark { &DARK } else { &LIGHT }).get_or_init(|| made(dark))
+}
+
+fn made(dark: bool) -> Theme {
     let black = Color::BLACK;
     let white = Color::WHITE;
     if dark {

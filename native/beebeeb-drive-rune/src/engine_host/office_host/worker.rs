@@ -54,14 +54,8 @@ pub(super) fn spawn<S: Starter>(
     bytes: Option<Zeroizing<Vec<u8>>>,
     scratch: Option<beebeeb_engine::app::office_scratch::ScratchStore>,
 ) -> bool {
-    // An editing session keeps what it was opened with, for a restart; large copies spill sealed to scratch.
-    let held = match mode {
-        Mode::View => None,
-        Mode::Edit(_) => Some(Held::with_scratch(bytes.clone(), scratch)),
-        Mode::New(..) => Some(Held::with_scratch(None, scratch)),
-    };
     let worker = Worker {
-        held,
+        held: None,
         rs: restart::State::new(cadence),
         starter,
         mode,
@@ -77,7 +71,7 @@ pub(super) fn spawn<S: Starter>(
     };
     thread::Builder::new()
         .name("office-host".to_owned())
-        .spawn(move || worker.run())
+        .spawn(move || worker.run(scratch))
         .is_ok()
 }
 
@@ -251,9 +245,22 @@ impl Drop for PanicGuard {
 }
 
 impl<S: Starter> Worker<S> {
-    fn run(mut self) {
+    fn run(mut self, scratch: Option<beebeeb_engine::app::office_scratch::ScratchStore>) {
         // Dropped before `self` on an unwind: the guard ends the helper while the worker's handles still exist.
         let _guard = PanicGuard(self.shared.clone());
+        // An editing session keeps what it was opened with, for a restart; large copies spill sealed to scratch. The
+        // copy is made here: the window's thread waits for no document and for no disk.
+        self.held = match self.mode {
+            Mode::View => None,
+            Mode::Edit(_) => {
+                let opened = match &self.doc {
+                    Doc::Bytes(bytes) => Some(bytes.clone()),
+                    _ => None,
+                };
+                Some(Held::with_scratch(opened, scratch))
+            }
+            Mode::New(..) => Some(Held::with_scratch(None, scratch)),
+        };
         self.start_helper();
         while !self.done() {
             let input = match self.next_due() {

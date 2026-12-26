@@ -103,14 +103,13 @@ impl State {
         // Until then each is marked as on its way, with its place and its folder (review of 2468, L318, L320).
         if self.actions.source.answers_later() {
             let folder = self.listing.folder.id.clone();
-            for item in items {
-                let place = self.listing.items.iter().position(|row| row.id == item.id).unwrap_or(0);
-                self.actions.trash.moving.push(Moving {
-                    place,
-                    item,
-                    folder: folder.clone(),
-                });
-            }
+            let rows = self.listing.items.iter().enumerate();
+            let places: HashMap<&str, usize> = rows.map(|(place, row)| (row.id.as_str(), place)).collect();
+            self.actions.trash.moving.extend(items.into_iter().map(|item| Moving {
+                place: places.get(item.id.as_str()).copied().unwrap_or(0),
+                item,
+                folder: folder.clone(),
+            }));
             return;
         }
         self.actions.undo = self.take_out(&ids);
@@ -165,24 +164,36 @@ impl State {
     /// The rows with these ids leave the list. What left, with the places they had: what Undo puts back.
     fn take_out(&mut self, ids: &[String]) -> Vec<(usize, DriveItem)> {
         let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let rows: Vec<usize> = (0..self.listing.items.len())
-            .filter(|&i| ids.contains(self.listing.items[i].id.as_str()))
-            .collect();
-        let mut out: Vec<(usize, DriveItem)> = rows.iter().rev().map(|&i| (i, self.listing.items.remove(i))).collect();
-        out.reverse();
+        // One pass: taken out one by one, each would move every row after it.
+        let mut out = Vec::new();
+        let mut stay = Vec::with_capacity(self.listing.items.len());
+        for (place, item) in std::mem::take(&mut self.listing.items).into_iter().enumerate() {
+            if ids.contains(item.id.as_str()) {
+                out.push((place, item));
+            } else {
+                stay.push(item);
+            }
+        }
+        self.listing.items = stay;
         out
     }
 
     /// Rows that were taken out stand in the list again, in the order the folder has now. A row that is shown
     /// already (the folder was read again since) is not shown twice.
     fn put_back(&mut self, rows: Vec<(usize, DriveItem)>) {
-        for (i, item) in rows {
-            if self.listing.items.iter().any(|row| row.id == item.id) {
-                continue;
+        let mut shown: HashSet<String> = self.listing.items.iter().map(|row| row.id.clone()).collect();
+        let mut rows: Vec<_> = rows.into_iter().filter(|(_, item)| shown.insert(item.id.clone())).collect();
+        rows.sort_by_key(|(place, _)| *place);
+        let mut rows = rows.into_iter().peekable();
+        let mut items = Vec::with_capacity(shown.len());
+        for row in std::mem::take(&mut self.listing.items) {
+            while let Some((_, item)) = rows.next_if(|(place, _)| *place <= items.len()) {
+                items.push(item);
             }
-            let at = i.min(self.listing.items.len());
-            self.listing.items.insert(at, item);
+            items.push(row);
         }
+        items.extend(rows.map(|(_, item)| item));
+        self.listing.items = items;
         // The rows may have been put in another order since: the old places mean nothing then.
         self.apply_sort();
     }
@@ -213,9 +224,10 @@ impl State {
             .collect();
         // One the person is asked about first is not a failure: its question says it.
         let asks = |item: &TrashOutcome| item.left == Some(ActionError::AskFirst);
+        let asked_first: HashSet<&str> = items.iter().filter(|item| asks(item)).map(|item| item.id.as_str()).collect();
         let left: Vec<&TrashOutcome> = items.iter().filter(|item| item.left.is_some() && !asks(item)).collect();
         // What is selected now, by id: it may have been chosen since the press, and stays.
-        let chosen: Vec<String> = self.selected_items().into_iter().map(|item| item.id).collect();
+        let chosen: Vec<String> = self.selected_here().map(|item| item.id.clone()).collect();
         let answered: HashSet<&str> = items.iter().map(|outcome| outcome.id.as_str()).collect();
         // `changed`: rows left or came back in the folder shown. `say`: there is a "done" to say.
         let (changed, say) = if action == Action::Trash {
@@ -233,13 +245,15 @@ impl State {
             }
             // A row that is no longer shown (another folder since): Beebeeb moved it all the same, so it is said and
             // Undo is for it too, with the place and the folder it had at the press (L318).
+            let in_trash: HashSet<&str> = done.iter().map(String::as_str).collect();
+            let mut gone: HashSet<String> = moved.iter().map(|(_, item)| item.id.clone()).collect();
             for moving in pressed {
                 let id = moving.item.id.clone();
-                if items.iter().any(|item| item.id == id && asks(item)) {
+                if asked_first.contains(id.as_str()) {
                     self.actions.trash.ask.push(moving);
                     continue;
                 }
-                if done.contains(&id) && !moved.iter().any(|(_, item)| item.id == id) {
+                if in_trash.contains(id.as_str()) && gone.insert(id.clone()) {
                     self.actions.trash.from.insert(id, moving.folder);
                     moved.push((moving.place, moving.item));
                 }
@@ -247,9 +261,7 @@ impl State {
             let any = !moved.is_empty();
             // Undo is for every row moved since the last Undo or change of folder, not only this answer's: a
             // partial move and its Try again are undone together (L317).
-            self.actions
-                .undo
-                .retain(|(_, held)| !moved.iter().any(|(_, item)| item.id == held.id));
+            self.actions.undo.retain(|(_, held)| !gone.contains(&held.id));
             moved.retain(|(_, item)| self.actions.source.can_restore(&item.id));
             if any {
                 self.actions.trash.for_good = moved.is_empty();
@@ -269,11 +281,12 @@ impl State {
                 }
             }
             // Not put back: still in Trash, and still what Undo is for, but for what it cannot reach.
-            let out_of_reach = |id: &str| {
-                left.iter()
-                    .any(|item| item.id == id && matches!(item.left, Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
-            };
-            kept.retain(|(_, item)| !out_of_reach(&item.id));
+            let out_of_reach: HashSet<&str> = left
+                .iter()
+                .filter(|item| matches!(item.left, Some(ActionError::OutOfReach | ActionError::OwnersTrash)))
+                .map(|item| item.id.as_str())
+                .collect();
+            kept.retain(|(_, item)| !out_of_reach.contains(item.id.as_str()));
             self.actions.undo.extend(kept);
             // Put back in Beebeeb, but moved from another folder than the one shown now: it is back in its own
             // folder, and nothing is put in this one (review of 2468, L318).
@@ -328,9 +341,8 @@ impl State {
     /// Is a move to Trash of one of these on its way (accepted, not answered)? Rename and Move to are refused on
     /// it, with the words of a change still on its way (review of 2468, L320).
     pub(super) fn trash_on_its_way(&self, items: &[DriveItem]) -> bool {
-        items
-            .iter()
-            .any(|item| self.actions.trash.moving.iter().any(|moving| moving.item.id == item.id))
+        let moving: HashSet<&str> = self.actions.trash.moving.iter().map(|moving| moving.item.id.as_str()).collect();
+        items.iter().any(|item| moving.contains(item.id.as_str()))
     }
 
     /// Only the rows Undo holds, or an Undo waits for, keep the folder they were moved from.
@@ -349,7 +361,7 @@ impl State {
     /// shown. Nothing held (`None`: a board scene set the message, a protected item): as before, the selection.
     pub(super) fn trash_can_retry(&self) -> bool {
         match &self.actions.trash.again {
-            Some(ids) => self.listing.items.iter().any(|item| ids.contains(&item.id)),
+            Some(ids) => self.shows_any_of(ids),
             None => true,
         }
     }

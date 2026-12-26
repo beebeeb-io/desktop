@@ -207,7 +207,7 @@ fn a_save_makes_a_section_of_exactly_len_and_hands_out_its_bytes() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(&got[1], EditEvent::Edited { id, .. } if *id == edit), "{got:?}");
-    assert_eq!(log.live(), 1, "the save's section is dropped: the document's stays");
+    assert_eq!(log.live(), 0, "the save's section is dropped, and the document's went when the editor was open");
 }
 
 #[test]

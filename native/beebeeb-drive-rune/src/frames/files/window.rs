@@ -31,13 +31,7 @@ pub fn pc_summary(s: &State) -> String {
     if s.global.source.status().finder_off {
         return crate::frames::global::finder_off::STATUS_WORDS.to_string();
     }
-    let count = |status: &str| {
-        s.listing
-            .items
-            .iter()
-            .filter(|i| i.place() == Some(status))
-            .count()
-    };
+    let (on_this_pc, offline, online) = places_of(s);
     let grouped = |n: usize| super::protected::grouped(i64::try_from(n).unwrap_or(i64::MAX));
     let counts = format!(
         concat!(
@@ -45,15 +39,27 @@ pub fn pc_summary(s: &State) -> String {
             beebeeb_engine::device_word!(),
             " \u{00B7} {} available offline \u{00B7} {} online only"
         ),
-        grouped(count("on_this_pc")),
-        grouped(count("available_offline")),
-        grouped(s.listing.items.iter().filter(|i| i.is_online_only()).count())
+        grouped(on_this_pc),
+        grouped(offline),
+        grouped(online)
     );
     if s.global.source.status().loading.is_some() {
         format!("Listed so far: {counts}")
     } else {
         counts
     }
+}
+
+/// How many of the rows are on this PC, available offline and online only: one walk over them.
+pub(super) fn places_of(s: &State) -> (usize, usize, usize) {
+    s.listing.items.iter().fold((0, 0, 0), |(here, offline, online), item| {
+        let place = item.place();
+        (
+            here + usize::from(place == Some("on_this_pc")),
+            offline + usize::from(place == Some("available_offline")),
+            online + usize::from(item.is_online_only()),
+        )
+    })
 }
 
 fn pick(s: &mut State, index: usize, tx: &mut Tx) {

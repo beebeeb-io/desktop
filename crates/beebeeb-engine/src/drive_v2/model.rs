@@ -3,7 +3,7 @@
 //!
 //! The list never loads from the network (DW-0401 Rules): it is the copy on this PC.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
@@ -367,6 +367,14 @@ fn by_name(a: &DriveItem, b: &DriveItem) -> Ordering {
 
 /// Folders first, always; then the chosen key, ties by name.
 pub fn sort_items(items: &mut [DriveItem], sort: Sort) {
+    if sort.key == SortKey::Name {
+        // `by_name`, each name lowercased once: a folder can hold tens of thousands.
+        let key = |item: &DriveItem| (item.name.to_lowercase(), item.name.clone(), item.id.clone());
+        return match sort.dir {
+            SortDir::Desc => items.sort_by_cached_key(|item| (!item.is_folder, Reverse(key(item)))),
+            SortDir::Asc => items.sort_by_cached_key(|item| (!item.is_folder, key(item))),
+        };
+    }
     items.sort_by(|a, b| {
         let folders = b.is_folder.cmp(&a.is_folder);
         if folders != Ordering::Equal {
@@ -626,8 +634,18 @@ pub fn children_of(
     limit: usize,
 ) -> Result<(Vec<DriveItem>, usize), DriveError> {
     let folder = resolve_folder(db, folder_id)?;
-    let want_parent = folder.as_ref().map(|f| f.file_id.as_str());
-    // Fetch all children with contract joined (no per-row query), then filter, sort, page in Rust.
+    let (_, items) = listed(db, folder.as_ref().map(|f| f.file_id.as_str()), sort)?;
+    let total = items.len();
+    let page: Vec<DriveItem> = items.into_iter().skip(offset).take(limit).collect();
+    Ok((page, total))
+}
+
+/// Every row of a folder that is not being trashed, with its contract and how many items it holds.
+type ChildRows = Vec<(FileEntry, FileContractState, i64)>;
+
+/// The rows of the folder `want_parent` (`None`: the root) as the local state has them, and the listing made of them.
+fn listed(db: &StateDb, want_parent: Option<&str>, sort: Sort) -> Result<(ChildRows, Vec<DriveItem>), DriveError> {
+    // Fetch all children with contract joined (no per-row query), then filter and sort in Rust.
     let (rows, _sql_total) = db.children_paged(want_parent, 0, i64::MAX).map_err(DriveError::db)?;
     // LD-0113, as the web lists it: a device's manifest is never listed, each row carries its place in the
     // Backups tree, and the Backups root is the first row.
@@ -651,9 +669,7 @@ pub fn children_of(
     }
     sort_items(&mut items, sort);
     backups_root_first(&mut items);
-    let total = items.len();
-    let page: Vec<DriveItem> = items.into_iter().skip(offset).take(limit).collect();
-    Ok((page, total))
+    Ok((rows, items))
 }
 
 /// What one read of a folder gives the window (mac-267): its rows, the folder itself and its crumbs.
@@ -678,13 +694,14 @@ pub fn folder_read(
 ) -> Result<FolderRead, DriveError> {
     db.with_lock_held(|| {
         let started = std::time::Instant::now();
-        let (mut rows, _total) = children_of(db, folder_id, Sort::default(), 0, usize::MAX)?;
+        let folder = resolve_folder(db, folder_id)?;
+        let id = folder.as_ref().map(|f| f.file_id.as_str());
+        let (children, mut rows) = listed(db, id, Sort::default())?;
         let children_ms = started.elapsed().as_millis();
         if let Some(sync_root) = sync_root {
-            super::case_place::mark_shared_places(db, sync_root, &mut rows);
+            super::case_place::mark_shared_places_in_folder(db, sync_root, id, &children, &mut rows);
         }
         let places_ms = started.elapsed().as_millis() - children_ms;
-        let folder = resolve_folder(db, folder_id)?;
         let crumbs = crumbs(db, folder.as_ref())?;
         let crumbs_ms = started.elapsed().as_millis() - children_ms - places_ms;
         Ok(FolderRead {

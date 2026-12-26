@@ -202,6 +202,8 @@ pub enum Notice {
     NotOnThisPc,
     /// View files met a request that has no folder of its own.
     NoFolder,
+    /// An invitation did not end well after its dialog was closed: the words the dialog has for it.
+    NotInvited(&'static str),
 }
 
 /// How an invitation sent with [`SharedSource::start_invite`] ended (DW-0514).
@@ -421,6 +423,11 @@ pub trait SharedSource {
     fn only_yours_failed(&self) -> bool {
         false
     }
+    /// A number that changes whenever [`Self::only_yours`] does; `None`: the source cannot say, so nothing worked out from
+    /// it is kept.
+    fn only_yours_mark(&self) -> Option<u64> {
+        None
+    }
     /// Share exactly these items of the folder `root_id`, as the question showed it (`shown`). Answered through
     /// [`Self::take_shared_answer`]. `false`: nothing was started.
     fn share_these(&mut self, _root_id: &str, _item_ids: &[String], _shown: &OnlyYours) -> bool {
@@ -473,10 +480,11 @@ pub trait SharedSource {
     }
     /// The Shared section opened: read the lists if they are missing or old.
     fn opened(&mut self) {}
-    /// A sync check finished: what this PC knows of the account may have changed. A source that reads late reads
-    /// the lists again when someone looked at them in this session, or while there are items only the person can open yet
+    /// A sync check finished: what this PC knows of the account may have changed. `shown`: the lists are on the screen. A
+    /// source that reads late reads lists that are not here yet once, those on the screen again, and the others now and
+    /// then when someone looked at them in this session, or while there are items only the person can open yet
     /// ([`Self::shared_by_itself`]); otherwise the next opening reads.
-    fn refresh(&mut self) {}
+    fn refresh(&mut self, _shown: bool) {}
     /// Take in what arrived since the last call (the window's poll).
     fn pump(&mut self) -> Pumped {
         Pumped::default()

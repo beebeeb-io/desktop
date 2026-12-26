@@ -59,12 +59,73 @@ pub fn shares(doc: &TableDoc) -> Vec<f32> {
 }
 
 pub fn body(ui: &Ui, doc: &TableDoc, t: &Theme) -> El {
-    body_in(ui, doc, t, "viewer-body", ui.table_rows())
+    let rows: Vec<Vec<String>> = ui.table_rows().into_iter().cloned().collect();
+    body_in(ui, doc, &shares(doc), t, "viewer-body", rows.len(), move |r| rows.get(r).cloned())
 }
 
-/// [`body`] rooted at `root_key` (the live preview roots elsewhere than the editor).
-pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: Vec<&Vec<String>>) -> El {
-    let shares = shares(doc);
+/// Row `r` of the table: `values` in `columns` (numeric or not, and the share of the width), its cell outlined when it
+/// is the `selected` one.
+fn table_row(
+    r: usize,
+    mut values: Vec<String>,
+    columns: &[(bool, f32)],
+    selected: Option<(usize, usize)>,
+    t: &Theme,
+) -> El {
+    let mut line = row().key(format!("csv-row-{r}")).role("row").w_full().h(ROW_H);
+    for (c, (numeric, share)) in columns.iter().enumerate() {
+        let selected = selected == Some((r, c));
+        let value = values.get_mut(c).map(std::mem::take).unwrap_or_default();
+        let mut cell = kit::label(
+            format!("csv-{r}-{c}"),
+            value,
+            if *numeric { CELL_MONO } else { CELL },
+            t.text,
+        )
+        .role("cell")
+        .checked(selected)
+        .w_frac(*share)
+        .h(ROW_H)
+        .px(PAD)
+        .pt(6.875)
+        .align(if *numeric { Align::End } else { Align::Start })
+        .border_sides([0.0, 0.0, kit::HAIR, 0.0], t.separator)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            if let Some(ui) = super::ui(s) {
+                ui.select_cell(r, c);
+            }
+        });
+        if selected {
+            // Outlined, neutral: never Amber.
+            cell = cell.box_shadow(rune::Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 2.0,
+                color: t.text,
+                inset: true,
+            });
+        }
+        line = line.child(cell);
+    }
+    line
+}
+
+/// How many rows a table is drawn with whole; of a longer one only the rows in and near the window are built.
+const DRAWN_WHOLE: usize = 60;
+
+/// [`body`] rooted at `root_key` (the live preview roots elsewhere than the editor), its columns as wide as `shares`
+/// says. `row_at` gives the values of the row shown at a place.
+pub fn body_in(
+    ui: &Ui,
+    doc: &TableDoc,
+    shares: &[f32],
+    t: &Theme,
+    root_key: &str,
+    count: usize,
+    row_at: impl Fn(usize) -> Option<Vec<String>> + 'static,
+) -> El {
     let mut head = row().key("csv-head").role("row").w_full().h(HEAD_H);
     for (c, column) in doc.columns.iter().enumerate() {
         let sorted = ui.media.sort.filter(|(by, _)| *by == c).map(|(_, ascending)| ascending);
@@ -88,52 +149,32 @@ pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: V
                 }),
         );
     }
-    let mut rows = col()
+    let columns: Vec<(bool, f32)> = doc.columns.iter().map(|c| c.numeric).zip(shares.iter().copied()).collect();
+    let theme = *t;
+    let draw = move |r: usize, selected| table_row(r, row_at(r).unwrap_or_default(), &columns, selected, &theme);
+    let rows = col()
         .key("csv-rows")
         .w_full()
         .shrink()
         .min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: false });
-    for (r, values) in table_rows.into_iter().enumerate() {
-        let mut line = row().key(format!("csv-row-{r}")).role("row").w_full().h(ROW_H);
-        for (c, column) in doc.columns.iter().enumerate() {
-            let selected = ui.media.cell == Some((r, c));
-            let value = values.get(c).cloned().unwrap_or_default();
-            let mut cell = kit::label(
-                format!("csv-{r}-{c}"),
-                value,
-                if column.numeric { CELL_MONO } else { CELL },
-                t.text,
-            )
-            .role("cell")
-            .checked(selected)
-            .w_frac(shares[c])
-            .h(ROW_H)
-            .px(PAD)
-            .pt(6.875)
-            .align(if column.numeric { Align::End } else { Align::Start })
-            .border_sides([0.0, 0.0, kit::HAIR, 0.0], t.separator)
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| {
-                if let Some(ui) = super::ui(s) {
-                    ui.select_cell(r, c);
-                }
-            });
-            if selected {
-                // Outlined, neutral: never Amber.
-                cell = cell.box_shadow(rune::Shadow {
-                    x: 0.0,
-                    y: 0.0,
-                    blur: 0.0,
-                    spread: 2.0,
-                    color: t.text,
-                    inset: true,
-                });
-            }
-            line = line.child(cell);
-        }
-        rows = rows.child(line);
-    }
+    let rows = if count <= DRAWN_WHOLE {
+        rows.children((0..count).map(|r| draw(r, ui.media.cell)))
+    } else {
+        rows.child(
+            col()
+                .key("csv-list")
+                .w_full()
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    ROW_H,
+                    |_: &State, r| std::borrow::Cow::Owned(format!("csv-row-{r}")),
+                    move |s: &State, r| draw(r, s.viewer.ui.as_ref().and_then(|ui| ui.media.cell)),
+                )
+                .virtual_rows_version(count),
+        )
+    };
     let table = col()
         .key(TABLE_KEY)
         .role("grid")

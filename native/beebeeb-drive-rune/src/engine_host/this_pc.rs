@@ -218,11 +218,29 @@ pub(crate) struct Snapshot {
     /// chosen against: `(queue id, exits, version)`. A settle asks only what this lists.
     pub settles: Vec<(String, Vec<Exit>, Option<i64>)>,
     pub kept: Vec<Kept>,
-    /// Per kept item (top-most), the files it holds and their state at the read: what a row's progress counts.
+    /// Per kept item (top-most), the files it holds and their state at the read: what a row's progress counts. Emptied once
+    /// that is counted ([`Snapshot::count_copies`]): it can be the whole account.
     pub kept_files: std::collections::HashMap<String, Vec<(String, FileStatus)>>,
     /// The copies coming down when the read was made, by file id: `(done, total)` bytes. Asked of the engine's transfer
     /// board (never of the database), so a row's bar moves while the copy runs.
     pub downloads: std::collections::HashMap<String, (u64, u64)>,
+    /// What the rows say of their copies ([`copy_state`]), only of the items that say something.
+    pub copies: std::collections::HashMap<String, CopyState>,
+    /// The kept files coming down ([`downloading`]).
+    pub coming_down: Option<(u32, u64, u64)>,
+}
+
+impl Snapshot {
+    /// Counts what the rows and the status line say of the copies, once, on the worker: every draw looks it up.
+    fn count_copies(&mut self) {
+        self.copies = self
+            .kept
+            .iter()
+            .filter_map(|k| Some((k.id.clone(), copy_state(self, &k.id)?)))
+            .collect();
+        self.coming_down = downloading(self);
+        self.kept_files = Default::default();
+    }
 }
 
 /// How many of each, never a name, a place or an id: a snapshot that reaches a log line or a failed assertion says
@@ -588,6 +606,7 @@ fn read_for<E: ThisPcEngine>(engine: &E, whose: &Whose) -> Result<Snapshot, NoRe
                     .into_iter()
                     .map(|(id, done, total)| (id, (done, total)))
                     .collect();
+                snapshot.count_copies();
                 snapshot
             })
             .map_err(|_| {
@@ -688,7 +707,7 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
         settles,
         kept,
         kept_files,
-        downloads: Default::default(),
+        ..Snapshot::default()
     })
 }
 
@@ -1138,11 +1157,11 @@ impl<E: ThisPcEngine> ThisPcSource for EngineThisPcSource<E> {
     }
 
     fn copy_state(&self, id: &str) -> Option<CopyState> {
-        copy_state(self.held()?, id)
+        self.held()?.copies.get(id).cloned()
     }
 
     fn downloading(&self) -> Option<(u32, u64, u64)> {
-        downloading(self.held()?)
+        self.held()?.coming_down
     }
 
     fn try_keep_again(&mut self, id: &str) {

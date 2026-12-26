@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn beebeeb_fp_kept_folder_state_for_path(path: *const c_char) -> i32;
     fn beebeeb_fp_signal_working_set(out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_signal_container(identifier: *const c_char, out_error: *mut BeebeebFpErrorC) -> i32;
+    fn beebeeb_fp_signal_reachable(out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_reimport(out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_list_domains(ids: *mut c_char, len: usize, out_error: *mut BeebeebFpErrorC) -> i32;
 }
@@ -220,12 +221,15 @@ pub(crate) fn with_finder_copy(item_id: &str, read: &mut dyn FnMut(&std::path::P
         Ok(_gate) => {
             let waited = began.elapsed();
             let resolved = resolve_item(item_id);
-            // Dm-212: where the Finder copy's time goes. Numbers only, nothing of the item.
-            tracing::info!(
-                ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                finder_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "finder copy: resolved"
-            );
+            // Dm-212: where the Finder copy's time goes. Numbers only, nothing of the item. Only one that took long: the
+            // mark of every row of a list asks here too.
+            if began.elapsed() >= Duration::from_millis(100) {
+                tracing::info!(
+                    ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    finder_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "finder copy: resolved"
+                );
+            }
             resolved
         }
         Err(_) => return false,
@@ -386,10 +390,14 @@ pub(crate) fn extension_connected() -> bool {
     beebeeb_engine::ipc_socket::peer_connected()
 }
 
+/// How long the working set's signal waits for the gate. The marks of a list's rows take it one after another, for a
+/// moment each: the signal goes in between two of them. Told off instead, Finder would hear of a change a tick later.
+const SIGNAL_GATE_WAIT: Duration = Duration::from_millis(100);
+
 /// One best-effort working-set signal, through the gate. `0` is signaled, or the domain is not registered (nothing to
 /// signal is not a failure). A failure is returned for the caller to count; it never fails the sync tick.
 pub(crate) fn signal_working_set() -> Result<WorkingSetSignalOutcome, FpError> {
-    let _gate = Gate::try_enter()?;
+    let _gate = Gate::enter_waiting(SIGNAL_GATE_WAIT)?;
     match call(beebeeb_fp_signal_working_set)? {
         0 => Ok(WorkingSetSignalOutcome::Delivered),
         other => Err(FpError::app(
@@ -426,10 +434,25 @@ pub(crate) fn signal_container(container: &Container) -> Result<(), FpError> {
     }
 }
 
+/// The app answers again: the system hands over at once what it holds back since the extension could not reach the app,
+/// instead of at its own next try. Through the gate, which it waits for: this is said once per start.
+#[cfg_attr(test, allow(dead_code))] // a test build never touches the system's domain
+pub(crate) fn signal_reachable() -> Result<(), FpError> {
+    let _gate = Gate::enter_waiting(Duration::from_secs(3))?;
+    match call(beebeeb_fp_signal_reachable)? {
+        0 => Ok(()),
+        other => Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            format!("beebeeb_fp_signal_reachable returned {other}"),
+        )),
+    }
+}
+
 /// dm-41: ask the system to list the whole tree again (`reimportItemsBelowItemWithIdentifier:` root), through the gate.
-/// Called once when the stored db identity or app generation changes. Never fails the caller's start.
+/// Called once when the stored db identity or app generation changes. Never fails the caller's start. From a thread of its
+/// own: it waits for a call in flight, because it is asked only once, whatever it answers.
 pub(crate) fn reimport() -> Result<(), FpError> {
-    let _gate = Gate::try_enter()?;
+    let _gate = Gate::enter_waiting(Duration::from_secs(30))?;
     match call(beebeeb_fp_reimport)? {
         0 => Ok(()),
         other => Err(FpError::app(

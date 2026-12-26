@@ -1039,10 +1039,9 @@ async fn test_sync_tick_nested_create_and_move_match_fresh_snapshot_path() {
 }
 
 #[tokio::test]
-async fn test_sync_tick_trash_then_restore_keeps_row_via_resnapshot() {
-    // HIGH regression (issue 3/7): a trash op deletes the local row; the
-    // following restore op ({id}-only payload) cannot rebuild it, so it must
-    // schedule a re-snapshot that re-materialises the row on the next tick.
+async fn test_sync_tick_trash_then_restore_keeps_row_without_a_list() {
+    // HIGH regression (issue 3/7): the restore op is {id}-only, so it cannot say what the file is now. The one file is
+    // asked for, not the list of the whole account.
     let dir = tempfile::tempdir().unwrap();
     let mk = [8u8; 32];
     let file = "e1110000-0000-4000-8000-000000000001";
@@ -1055,49 +1054,36 @@ async fn test_sync_tick_trash_then_restore_keeps_row_via_resnapshot() {
     // Ops: trash then restore. Highest seq = 3.
     let ops = serde_json::json!({
         "since": 1,
+        "head_seq": 3,
         "ops": [
             { "seq_id": 2, "op_type": "file_trash", "payload": { "id": file } },
             { "seq_id": 3, "op_type": "file_restore", "payload": { "id": file } },
         ],
     });
-    // The restore scheduled a re-snapshot, so the NEXT tick bootstraps from
-    // this fresh snapshot (which includes the restored, no-longer-trashed row).
-    let resnap = serde_json::json!({
-        "seq_id": 3,
-        "nodes": [ snap_node(&mk, file, "doc.txt", None, false, 10) ],
-    });
+    // The file as `GET /files/{id}` says it: renamed meanwhile, and at its second version.
+    let mut restored = snap_node(&mk, file, "renamed.txt", None, false, 20);
+    restored["is_uploading"] = false.into();
+    restored["download_version"] = serde_json::json!({ "version_number": 2 });
 
     let server = SyncMockServer::start(vec![
         ("200 OK".into(), boot),
         ("200 OK".into(), ops),
-        ("200 OK".into(), resnap),
+        ("200 OK".into(), restored),
     ]);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), mk);
 
     sync_tick(&bridge, dir.path()).await.unwrap(); // bootstrap
     sync_tick(&bridge, dir.path()).await.unwrap(); // ops: trash + restore
-    // the trash put the row in the TRASH VIEW (`Trashing`) and
-    // the restore flipped it straight back out (`CloudOnly`) — the row
-    // never disappeared; a re-snapshot is still pending to refresh its
-    // authoritative metadata.
-    assert!(
-        bridge.db().get_file(file).unwrap().is_some(),
-        "the trash-then-restore round trip keeps the row (1698 trash view)"
-    );
-    assert_eq!(
-        bridge.db().get_file(file).unwrap().unwrap().status,
-        FileStatus::CloudOnly,
-        "restore un-trashes the row"
-    );
-    sync_tick(&bridge, dir.path()).await.unwrap(); // re-snapshot re-materialises the row
 
     let requests = server.finish();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[2].path, "/api/v1/sync/snapshot", "tick3 = forced re-snapshot");
-    assert!(
-        bridge.db().get_file(file).unwrap().is_some(),
-        "re-snapshot re-materialised the restored row — it is NOT permanently invisible"
-    );
+    assert_eq!(requests[2].path, format!("/api/v1/files/{file}"), "the one file, not the list");
+    let row = bridge.db().get_file(file).unwrap().expect("the round trip keeps the row (1698 trash view)");
+    assert_eq!(row.status, FileStatus::CloudOnly, "restore un-trashes the row");
+    assert_eq!(row.path, "renamed.txt", "as the account has it now");
+    assert_eq!(bridge.db().get_file_contract_state(file).unwrap().unwrap().current_version, 2);
+    assert!(bridge.db().peek_resnapshot_request().unwrap().is_none(), "no list is asked for");
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(3));
 }
 
 #[tokio::test]

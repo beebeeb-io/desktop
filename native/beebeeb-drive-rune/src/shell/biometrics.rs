@@ -25,6 +25,15 @@ pub fn available() -> bool {
     }
 }
 
+/// Asks [`available`] on a thread of its own, at a start or a wake that may show the lock screen: that screen has the
+/// answer by the time it asks for a finger, and the window waits for nothing. Nothing is asked of the person.
+pub fn ask_ahead() {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let _ = std::thread::Builder::new().name("touch-id-there".into()).spawn(available);
+    }
+}
+
 /// What opens the lock, as the Lock Beebeeb row names it: "Touch ID" (Windows: "Windows Hello"), or "Account password"
 /// where this computer cannot confirm by touch.
 pub fn unlock_how() -> &'static str {

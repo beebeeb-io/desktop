@@ -349,6 +349,12 @@ pub trait DriveSettings {
     }
     /// Load the folder list again (DW-0784c, Try again).
     fn reload_keep(&mut self) {}
+    /// Keep on this PC opened: a source that has to read the whole file list for its tree reads it now, and not before.
+    fn keep_opened(&mut self) {}
+    /// A folder list landed since the last call. Taken once.
+    fn keep_landed(&mut self) -> bool {
+        false
+    }
     /// What the person changed in Keep on this PC, and nothing else: `keep` are the folders
     /// newly kept (each with everything in it, also what is added later), `release` the
     /// folders newly NOT kept (their downloaded copies leave this PC). Top-most ids only.

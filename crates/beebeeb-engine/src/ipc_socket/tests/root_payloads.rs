@@ -553,6 +553,7 @@ fn mac258_find_child_matches_what_the_listing_matches() {
                         )
                     });
                 let got = find_file_provider_child(&db, container, name, kind)
+                    .unwrap()
                     .map(|item| (item.identifier, item.parent_identifier, item.content_version));
                 assert_eq!(got, expected, "{container} / {name:?} / {kind}");
                 found += usize::from(got.is_some());
@@ -565,11 +566,17 @@ fn mac258_find_child_matches_what_the_listing_matches() {
             .iter()
             .any(|item| item.filename == "gone.txt")
     );
-    assert!(find_file_provider_child(&db, FP_TRASH_APPLE, "gone.txt", "file").is_none());
+    assert!(
+        find_file_provider_child(&db, FP_TRASH_APPLE, "gone.txt", "file")
+            .unwrap()
+            .is_none()
+    );
     // It checked something: root file + folder, both twins and the folder's file.
     assert_eq!(found, 5, "five children are found");
     assert_eq!(
-        find_file_provider_child(&db, "r-folder", "twin", "file").map(|item| item.identifier),
+        find_file_provider_child(&db, "r-folder", "twin", "file")
+            .unwrap()
+            .map(|item| item.identifier),
         Some("p-twin-file".to_string())
     );
 }

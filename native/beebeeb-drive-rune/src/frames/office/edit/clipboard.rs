@@ -99,7 +99,9 @@ pub fn flush_clip(s: &mut State, tx: &mut Tx) -> bool {
     {
         let (source, id) = ui.edit_source();
         let id = id.to_string();
-        source.edit(&id, EditOp::Delete { back: false, word: false });
+        if !source.edit(&id, EditOp::Delete { back: false, word: false }) {
+            super::recovery::answer_first(ui);
+        }
     }
     written
 }
@@ -122,5 +124,7 @@ fn paste(s: &mut State, content: &ClipboardContent, tx: &mut Tx) {
     }
     let (source, id) = ui.edit_source();
     let id = id.to_string();
-    source.edit(&id, EditOp::Paste { text });
+    if !source.edit(&id, EditOp::Paste { text }) {
+        super::recovery::answer_first(ui);
+    }
 }

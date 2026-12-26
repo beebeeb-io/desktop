@@ -24,6 +24,10 @@ const LEFT_OUT_AT_ONCE: usize = 200;
 const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// At most this many shares are asked about in one refresh, the longest ago first.
 const TRASH_ASKED_AT_ONCE: usize = 20;
+/// How often a shared folder in which nothing changed is listed all the same ([`EngineBridge::nothing_new_in`]).
+const LISTED_ANYWAY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How many folders of a share are asked for side by side.
+const LISTS_AT_ONCE: usize = 4;
 /// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
 /// Beebeeb was asked). In memory only.
 static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
@@ -98,6 +102,16 @@ impl ContentAsks {
 
 /// Beebeeb did not answer whether the content of a version opens.
 struct NotAnswered;
+
+/// How the last look through a shared folder left it. Only of one after which nothing in it waits for the next.
+pub(super) struct LookedThrough {
+    /// When it was listed.
+    at: Instant,
+    /// What was here after that ([`EngineBridge::share_as_it_is`]).
+    here: [u8; 32],
+    /// What Beebeeb had in it, asked before the list. `None`: not asked, or the look changed something here.
+    digest: Option<String>,
+}
 
 /// How long the keys of a share are used without asking for them again.
 const KEYS_KEPT_FOR: Duration = Duration::from_secs(60);
@@ -861,8 +875,64 @@ impl EngineBridge {
             .unwrap_or_else(|| crate::shared_container::beside(shared_placeholder_name(&item_kind), &root.file_id))
     }
 
+    /// The rows of all that is in the shared folder `root`, with what the look through it reads beside the lists: the share,
+    /// where the folder is and the keys, as one number. `None`: something in it waits for the next list. That is a change
+    /// made here that is still in the queue, as a refused one is put right by the list; an item that was deleted here and
+    /// is named all the same ([`Self::is_out_of_the_trash`]); one the list leaves out ([`Self::drop_left_out`]).
+    fn share_as_it_is(
+        &self,
+        root: &SharedRootMapping,
+        root_path: &str,
+        folder_keys_response: &serde_json::Value,
+    ) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        if LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&root.file_id) {
+            return None;
+        }
+        if self.db.get_file(&root.file_id).ok()?.is_none_or(|row| row.status == FileStatus::Trashing) {
+            return None;
+        }
+        let rows = self.db.rows_inside(&root.file_id).ok()?;
+        let inside: HashSet<&str> =
+            rows.iter().map(|row| row.file_id.as_str()).chain([root.file_id.as_str()]).collect();
+        let of_it = |id: &Option<String>| id.as_deref().is_some_and(|id| inside.contains(id));
+        let queued = self.db.operations_queued_since(&HashSet::new()).ok()?;
+        if queued.iter().any(|op| of_it(&op.file_id) || of_it(&op.parent_id)) {
+            return None;
+        }
+        let named = LISTED_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if named.keys().any(|deleted| inside.contains(deleted.as_str())) {
+            return None;
+        }
+        drop(named);
+        let mut h = Sha256::new();
+        h.update(format!("{root:?}\n{root_path:?}\n{folder_keys_response}\n"));
+        for row in &rows {
+            h.update(format!("{row:?}\n"));
+        }
+        Some(h.finalize().into())
+    }
+
+    /// Whether the shared folder `root` needs no list now: what is `here` is as the last look left it, and Beebeeb has in it
+    /// what it had then. With it what Beebeeb has in it, one request for the whole folder, asked only when nothing changed
+    /// here. The last look is forgotten, unless the answer is yes: the next one says how it is then.
+    async fn nothing_new_in(&self, root: &str, here: Option<[u8; 32]>) -> (bool, Option<String>) {
+        let looked = || self.looked_through.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = looked().remove(root);
+        let Some(last) = last.filter(|last| here == Some(last.here)) else {
+            return (false, None);
+        };
+        let digest = crate::folder_digest::digest_now(&self.api, root, &Default::default()).await.ok();
+        let nothing_new = digest.is_some() && digest == last.digest && last.at.elapsed() < LISTED_ANYWAY_EVERY;
+        if nothing_new {
+            looked().insert(root.to_string(), last);
+        }
+        (nothing_new, digest)
+    }
+
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
-    /// Returns the items the list names, when every folder of it was read to its end.
+    /// Returns the items the list names, when every folder of it was read to its end, and whether one of them is still to be
+    /// asked about.
     async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
@@ -871,8 +941,8 @@ impl EngineBridge {
         folder_keys_response: &serde_json::Value,
         now: i64,
         back: &mut usize,
-    ) -> Result<Option<HashSet<String>>, EngineError> {
-        let (mut named, mut whole) = (HashSet::new(), true);
+    ) -> Result<Option<(HashSet<String>, bool)>, EngineError> {
+        let (mut named, mut whole, mut asks_again) = (HashSet::new(), true, false);
         let key_map = folder_keys_map(folder_keys_response);
         // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
         let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
@@ -880,13 +950,23 @@ impl EngineBridge {
         let mut queue: VecDeque<(Option<String>, String, String, bool)> =
             VecDeque::from([(None, root.file_id.clone(), root_path, root_is_live)]);
 
-        while let Some((api_parent_id, db_parent_id, parent_path, folder_is_live)) = queue.pop_front() {
-            let children = self
-                .api
-                .list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
-                .await?;
+        let mut lists = VecDeque::new();
+        loop {
+            // The folders in the queue have their rows, so the lists of some can come in together. They are taken in one after
+            // the other.
+            if lists.is_empty() {
+                let folders: Vec<_> = queue.drain(..queue.len().min(LISTS_AT_ONCE)).collect();
+                let asked = folders.iter().map(|(api_parent_id, ..)| {
+                    self.api.list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
+                });
+                let answers = futures_util::future::join_all(asked).await;
+                lists.extend(folders.into_iter().zip(answers));
+            }
+            let Some(((_, db_parent_id, parent_path, folder_is_live), children)) = lists.pop_front() else {
+                break;
+            };
 
-            for child in children {
+            for child in children? {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
                     whole = false;
                     continue;
@@ -911,6 +991,7 @@ impl EngineBridge {
                 let Ok(child_file_key) =
                     self.key_of_shared_version(&child_id, &child, from_share, listed, &mut asks).await
                 else {
+                    asks_again = true;
                     if !is_folder {
                         shared_file_follows_its_folder(&self.db, &child_id, root, &db_parent_id, &parent_path)?;
                     }
@@ -943,7 +1024,7 @@ impl EngineBridge {
             }
         }
 
-        Ok(whole.then_some(named))
+        Ok(whole.then_some((named, asks_again)))
     }
 
     /// What the owner of the shared folder `root` deleted or moved out of it goes here too, also when it is
@@ -1195,6 +1276,10 @@ impl EngineBridge {
                         );
                         // Nothing in it can be fetched as long as its keys do not open: the copies here stay. A request
                         // that failed, a stop or an account change says nothing of the keys.
+                        self.looked_through
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&root.file_id);
                         let error = land_error_to_anyhow(e);
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
@@ -1291,20 +1376,48 @@ impl EngineBridge {
             row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material {
+                // A share at rest is one request, not one for each folder in it and a write for each item.
+                let here = self.share_as_it_is(root, &root_path, &folder_keys_response);
+                let (nothing_new, digest) = self.nothing_new_in(&root.file_id, here).await;
+                if nothing_new {
+                    continue;
+                }
                 let children = self
-                    .refresh_shared_folder_children(root, root_path, &folder_key, &folder_keys_response, now, &mut back)
+                    .refresh_shared_folder_children(
+                        root,
+                        root_path.clone(),
+                        &folder_key,
+                        &folder_keys_response,
+                        now,
+                        &mut back,
+                    )
                     .await;
                 let settled = match children {
-                    Ok(Some(named)) => self.drop_left_out(&root.file_id, &named),
-                    Ok(None) => Ok(()),
+                    Ok(Some((named, asks_again))) => {
+                        self.drop_left_out(&root.file_id, &named).map(|()| !asks_again)
+                    }
+                    Ok(None) => Ok(false),
                     Err(error) => Err(error),
                 };
-                if let Err(e) = settled {
-                    tracing::warn!(
-                        invite_id = %root.invite_id,
-                        error = %e,
-                        "shared folder child refresh failed"
-                    );
+                match settled {
+                    Ok(true) => {
+                        if let Some(left) = self.share_as_it_is(root, &root_path, &folder_keys_response) {
+                            let digest = digest.filter(|_| here == Some(left));
+                            let look = LookedThrough { at: Instant::now(), here: left, digest };
+                            self.looked_through
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(root.file_id.clone(), look);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            invite_id = %root.invite_id,
+                            error = %e,
+                            "shared folder child refresh failed"
+                        );
+                    }
                 }
             }
         }

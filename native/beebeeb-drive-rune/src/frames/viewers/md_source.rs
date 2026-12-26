@@ -82,8 +82,3 @@ pub fn line(text: &str) -> Vec<Run> {
     flush(&mut plain, &mut out);
     out
 }
-
-/// Every line of the note.
-pub fn lines(source: &str) -> Vec<Vec<Run>> {
-    source.lines().map(line).collect()
-}

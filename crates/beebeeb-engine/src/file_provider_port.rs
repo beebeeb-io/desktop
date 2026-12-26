@@ -44,8 +44,8 @@ impl Container {
 
 /// The shell's File Provider bridge, as far as the engine uses it.
 pub trait FileProviderPort: Send + Sync + 'static {
-    /// Signal the replica's working set, through the one bridge gate. A busy gate answers at once with the error
-    /// [`is_gate_busy`] recognises; any other error is the OS failing. Never blocks on a gate another call holds.
+    /// Signal the replica's working set, through the one bridge gate. A gate that stays busy answers after a moment (a
+    /// tenth of a second) with the error [`is_gate_busy`] recognises; any other error is the OS failing.
     fn signal_working_set(&self) -> Result<WorkingSetSignalOutcome, FpError>;
 
     /// Fix-all 2, item 12: signal ONE container's enumerator (a folder's listing, the top's, the trash's), through the

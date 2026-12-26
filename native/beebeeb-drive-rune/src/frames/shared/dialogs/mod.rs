@@ -288,7 +288,7 @@ impl super::SharedUi {
 
     /// The share with people of this id.
     pub fn share(&self, id: &str) -> Option<PeopleShare> {
-        self.source.people_shares().into_iter().find(|p| p.id == id)
+        self.snapshot().people.iter().find(|p| p.id == id).cloned()
     }
 
     /// One person of a share.
@@ -462,13 +462,16 @@ impl super::SharedUi {
 
     /// An invitation's answer (the window's poll). The dialog that sent it closes only on an answer that reached
     /// Beebeeb (People shows the share, when it has a list); a changed key or a refusal keeps it open, with its
-    /// words. An answer whose dialog was closed in the meantime: a refusal says so over the lists.
+    /// words. An answer whose dialog was closed in the meantime: the same words over the lists.
     pub fn invite_answered(&mut self, share: &str, result: InviteResult) {
         let waiting =
             self.fields.sending && matches!(&self.dialog, Some(Dialog::Invite { share: s, .. }) if s == share);
         if !waiting {
-            if !result.sent() {
-                self.notice = Some(Notice::ChangeRefused);
+            // Its own words: they say what did go out, which "Nothing was changed" would not.
+            match result {
+                InviteResult::KeyChanged => self.notice = Some(Notice::NotInvited(KEY_CHANGED)),
+                InviteResult::Refused(words) => self.notice = Some(Notice::NotInvited(words)),
+                _ => {}
             }
             return;
         }

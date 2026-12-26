@@ -97,7 +97,13 @@ pub fn toolbar(s: &State, bar: Bar, t: &Theme) -> El {
         tb::Bar {
             name: "Photos".into(),
             // Back leaves an open photo; in the grid there is nowhere to go back to.
-            back: (bar.back, tb::press(|s, _| s.photos.close_viewer())),
+            back: (
+                bar.back,
+                tb::press(|s, tx| {
+                    s.photos.close_viewer();
+                    s.photos.come_back(tx);
+                }),
+            ),
             forward: (false, None),
             title,
             slot: Some(bar.middle),

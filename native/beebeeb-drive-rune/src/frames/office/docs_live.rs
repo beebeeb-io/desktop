@@ -69,6 +69,42 @@ pub fn asked_pages(doc: &DocBody, screen_h: f32) -> (u32, u32) {
     (lo, hi.max(lo))
 }
 
+/// Page `n`, `top` points below the stage's top, when it is on the screen: its pictures are asked before those of the
+/// pages above and below it. The renderer draws in the order it is asked, and after a jump (a heading, a match, the
+/// scroll bar) the page above the screen is one nobody looks at. The page held under the tiles comes first: one picture
+/// shows the page whole. Each key is asked once a frame ([`Asks::get`]), so [`paper_live`] finds these answers kept.
+pub(super) fn ask_on_screen(n: u32, doc: &DocBody, live: &Live, top: f32) {
+    if top >= live.screen.1 || top + box_pt(doc, n).1 <= 0.0 {
+        return;
+    }
+    if !uses_tiles(doc.view.zoom, live.dpi) {
+        live.asks.get(OfficePicture::Page {
+            page: n - 1,
+            zoom_pct: doc.view.zoom,
+            dpi: live.dpi,
+        });
+        return;
+    }
+    let Some(grid) = TileGrid::of(doc, n, live.dpi) else {
+        return;
+    };
+    live.asks.get(OfficePicture::Backdrop {
+        page: n - 1,
+        dpi: live.dpi,
+    });
+    for row in grid.rows_in(-top, live.screen.1 - top) {
+        for col in 0..grid.cols {
+            live.asks.get(OfficePicture::Tile {
+                page: n - 1,
+                zoom_pct: doc.view.zoom,
+                dpi: live.dpi,
+                col,
+                row,
+            });
+        }
+    }
+}
+
 /// Page `n` drawn from the renderer, its box as the file sizes it. Below the tile scale one whole picture; at or above
 /// it the tiles that touch the asked band, each at its own place (integer pixels over the device factor), over the
 /// held page at the lowest scale while any tile of this scale is still on its way. `top`: where the page starts, in
@@ -98,13 +134,10 @@ pub(super) fn paper_live(n: u32, doc: &DocBody, live: &Live, top: f32) -> El {
     };
     // The band, in this page's own points from its top: one screen above the first page, one below the screen.
     let (band_top, band_bottom) = (-live.screen.1 - top, 2.0 * live.screen.1 - top);
-    let side = TILE_PX as f32 * grid.fy;
     let mut page = shell(n, doc).h(h);
     let mut tiles = Vec::new();
     // Only the rows that touch the band: the page's size is the file's, so the loop never walks every row of it.
-    let first = (band_top / side).floor().max(0.0) as u32;
-    let last = ((band_bottom / side).ceil().max(0.0) as u32).min(grid.rows);
-    for row_ in first..last {
+    for row_ in grid.rows_in(band_top, band_bottom) {
         for col_ in 0..grid.cols {
             tiles.push((
                 col_,
@@ -175,6 +208,14 @@ impl TileGrid {
             fx: w / raster.0 as f32,
             fy: h / raster.1 as f32,
         })
+    }
+
+    /// The rows of tiles that touch the band from `top` to `bottom`, in points from the page's top.
+    fn rows_in(&self, top: f32, bottom: f32) -> std::ops::Range<u32> {
+        let side = TILE_PX as f32 * self.fy;
+        let first = (top / side).floor().max(0.0) as u32;
+        let last = ((bottom / side).ceil().max(0.0) as u32).min(self.rows);
+        first..last
     }
 
     /// Where tile (`col`, `row`) is drawn in the page's box, `[x, y, w, h]` in layout points: its pixels of the

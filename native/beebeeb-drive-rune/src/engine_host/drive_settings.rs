@@ -32,9 +32,13 @@
 //! was pressed in (`Engine::session_turn`, read on the window's thread at the press): a session that moved on
 //! before the worker ran changes nothing, and says so.
 //!
-//! Thread rule: nothing here waits on the window's thread but the handle's `view()` (never waits). One worker per
-//! source does every read and every change in the order asked and sends each answer down one channel, which
-//! [`DriveSettings::pump`] drains every frame.
+//! Thread rule: nothing here waits on the window's thread but the handle's `view()` (never waits). Two workers per
+//! source, each in the order asked: one does every change and the reads of this PC, the other the account's figures (the
+//! use, the insights, the Trash), which wait for Beebeeb or walk the file list, so no change waits behind them. Each answer
+//! goes down one channel, which [`DriveSettings::pump`] drains every frame.
+//!
+//! A switch or a limit shows the person's choice at the press ([`Pressed`]); the answer that follows every change says
+//! what was stored, so a change that did not happen goes back, with its words.
 //!
 //! Whose answer (review of desktop#377, P2-5; the model is `engine_host/this_pc.rs`): every job carries the account
 //! it was asked for and a generation, and every answer the generation and the account it is for (none when the
@@ -49,13 +53,14 @@
 //! keeps local data. Nothing is read from it unless its recorded owner is the signed-in account
 //! ([`DriveEngine::owns`]); otherwise the local sizes and the folder tree answer empty.
 //!
-//! When it reads (P2-3): the figures worked out from the file list (Insights, the local sizes, the folder tree) read every
-//! row of the account, so only for the pane that is shown: when it opens and what is held is older than
-//! [`INSIGHTS_FRESH_FOR`] or from before a sync that ended, and again when a sync ends while it is shown. What is held
-//! stays drawn until the new figures land. With Settings closed, or the window closed to the tray, a sync only marks them
-//! old; the open pane is read when the window shows again. A sync that ends during a read has it done once more. The use,
-//! Open at login and the preview store's figures are small and are read at a sign-in and an unlock. Not at launch, no
-//! periodic timer. A lock, a sign-out or another account drops them all.
+//! When it reads (P2-3): Insights reads every row of the account and the local sizes are sums over them, so only for the
+//! pane that is shown: when it opens and what is held is older than [`INSIGHTS_FRESH_FOR`] or from before a sync that
+//! ended, and again when a sync ends while it is shown. What is held stays drawn until the new figures land. The folder
+//! tree reads every row too, and only Keep on this PC draws it: it is read when that dialog opens
+//! ([`DriveSettings::keep_opened`]), never for a pane. With Settings closed, or the window closed to the tray, a sync only
+//! marks them old; the open pane is read when the window shows again. A sync that ends during a read has it done once
+//! more. The use, Open at login and the preview store's figures are small and are read at a sign-in and an unlock. Not at
+//! launch, no periodic timer. A lock, a sign-out or another account drops them all.
 //!
 //! Must not: log a name, a path or an id; keep a name in memory while the vault is locked or no one is signed in;
 //! draw a value it has not read.
@@ -562,10 +567,10 @@ struct OnThisPc {
 }
 
 enum Ask {
-    /// The local sizes, the settings, Open at login and the folder tree.
-    Read,
-    /// The local sizes and the last change, without the folder tree: Bandwidth shows nothing else of this PC.
+    /// The local sizes, the settings beside them and the last change: Sync, Storage and Bandwidth show them.
     Sizes,
+    /// The folder tree, for Keep on this PC alone: it reads every row of the file list.
+    Tree,
     /// The account's use and its quota alone: Storage's bar, ahead of the insights' walk of the file list.
     Usage,
     Insights,
@@ -603,8 +608,21 @@ struct Job {
     account: String,
     session: SessionGeneration,
     generation: u64,
+    /// Which job of the source this is, counted from 1: its answers carry it ([`Pressed`]).
+    number: u64,
     /// When it was asked: the worker says how long it waited behind the jobs before it.
     asked: Instant,
+}
+
+/// The job of the last press on each control that shows the person's choice before it is stored: an answer that was asked
+/// for before that press is not drawn over it. The press's own answer follows, with what is stored.
+#[derive(Clone, Copy, Default)]
+struct Pressed {
+    at_login: u64,
+    metered: u64,
+    limits: u64,
+    previews: u64,
+    keep: u64,
 }
 
 enum Answer {
@@ -633,12 +651,15 @@ enum Answer {
     Speed(SpeedTest),
     /// Where the last export ended.
     Bundle(Bundle),
+    /// The job is over, whichever way it ended: its last answer.
+    Done,
 }
 
-/// A worker's answer: the generation it was asked in and the account it is for (`None`: the account that asked was
-/// no longer signed in with the vault open when the work ended).
+/// A worker's answer: the generation it was asked in, its job's number (0: the speed test's, which is no job) and the
+/// account it is for (`None`: the account that asked was no longer signed in with the vault open when the work ended).
 struct Tagged {
     generation: u64,
+    number: u64,
     whose: Option<String>,
     answer: Answer,
 }
@@ -647,7 +668,13 @@ struct Tagged {
 pub struct EngineDriveSettings<E: DriveEngine> {
     engine: Arc<E>,
     platform: Arc<dyn Platform>,
-    jobs: Option<mpsc::Sender<Job>>,
+    /// The two workers' queues: the changes and the reads of this PC, and the account's figures.
+    jobs: [Option<mpsc::Sender<Job>>; 2],
+    /// How many jobs were sent: the number of the last one.
+    sent: u64,
+    pressed: Pressed,
+    /// Pause or Resume was pressed and is not through yet: what was asked, and its job.
+    pausing: Option<(bool, u64)>,
     pending: Arc<AtomicUsize>,
     answers: mpsc::Sender<Tagged>,
     inbox: mpsc::Receiver<Tagged>,
@@ -712,11 +739,16 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     shown_due: bool,
     /// Diagnostics > App activity: sampled only while that pane is shown (`app_activity`).
     activity: app_activity::AppActivity,
-    /// When the local sizes and the folder tree were last answered, and whether that read is out.
-    local_at: Option<Instant>,
-    local_reading: bool,
-    /// A sync ended since that read was asked for.
-    local_old: bool,
+    /// When the local sizes were last answered, the job of the read that is out, and whether a sync ended since it was
+    /// asked for.
+    sizes_at: Option<Instant>,
+    sizes_out: Option<u64>,
+    sizes_old: bool,
+    /// The same of the folder tree, and whether one landed since the window last asked ([`DriveSettings::keep_landed`]).
+    tree_at: Option<Instant>,
+    tree_out: Option<u64>,
+    tree_old: bool,
+    tree_landed: bool,
     /// The preview store's figures as last read (`None`: not read, or the store does not answer).
     previews_fig: Option<PreviewFigures>,
     /// Thumbnails and previews (`drive_previews`): off until the app's start hands it the engine.
@@ -812,7 +844,10 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         let source = Self {
             engine,
             platform,
-            jobs: None,
+            jobs: [None, None],
+            sent: 0,
+            pressed: Pressed::default(),
+            pausing: None,
             pending: Arc::default(),
             answers,
             inbox,
@@ -850,9 +885,13 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             shown: true,
             shown_due: false,
             activity: app_activity::AppActivity::new(),
-            local_at: None,
-            local_reading: false,
-            local_old: false,
+            sizes_at: None,
+            sizes_out: None,
+            sizes_old: false,
+            tree_at: None,
+            tree_out: None,
+            tree_old: false,
+            tree_landed: false,
             previews_fig: None,
             previews: super::drive_previews::PreviewsHost::off(),
             thumb_repair: None,
@@ -880,19 +919,26 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         self
     }
 
-    /// The local sizes, the settings and the folder tree: asked when they are not held or are old, never twice.
-    fn ask_local(&mut self) {
+    /// The local sizes and the settings beside them: asked when they are not held or are old, never twice.
+    fn ask_sizes(&mut self) {
         let fresh =
-            !self.local_old && self.local_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
+            !self.sizes_old && self.sizes_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
         if !fresh {
-            self.read_local_again();
+            self.read_sizes_again();
         }
     }
 
-    fn read_local_again(&mut self) {
-        if !self.local_reading {
-            self.local_reading = self.send(Ask::Read);
-            self.local_old &= !self.local_reading;
+    fn read_sizes_again(&mut self) {
+        if self.sizes_out.is_none() && self.send(Ask::Sizes) {
+            self.sizes_out = Some(self.sent);
+            self.sizes_old = false;
+        }
+    }
+
+    fn read_tree_again(&mut self) {
+        if self.tree_out.is_none() && self.send(Ask::Tree) {
+            self.tree_out = Some(self.sent);
+            self.tree_old = false;
         }
     }
 
@@ -907,7 +953,10 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             Ask::Trash => self.trash_unreached = false,
             _ => {}
         }
-        if self.jobs.is_none() {
+        // What waits for Beebeeb or walks the file list has a worker of its own.
+        let figures = matches!(ask, Ask::Usage | Ask::Insights | Ask::Trash);
+        let worker = usize::from(figures);
+        if self.jobs[worker].is_none() {
             let (tx, rx) = mpsc::channel::<Job>();
             let (engine, platform, answers, pending, os) = (
                 self.engine.clone(),
@@ -916,22 +965,30 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
                 self.pending.clone(),
                 self.os,
             );
+            let name = if figures { "drive-settings-figures" } else { "drive-settings" };
             let started = std::thread::Builder::new()
-                .name("drive-settings".into())
+                .name(name.into())
                 .spawn(move || {
                     // Ends when the source is dropped (its sender with it).
                     for job in rx {
+                        let (generation, number) = (job.generation, job.number);
                         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             run(&*engine, &*platform, os, &answers, job)
                         }));
                         if done.is_err() {
                             log("drive settings: a read or a change ended early");
                         }
+                        let _ = answers.send(Tagged {
+                            generation,
+                            number,
+                            whose: None,
+                            answer: Answer::Done,
+                        });
                         pending.fetch_sub(1, Ordering::SeqCst);
                     }
                 });
             match started {
-                Ok(_) => self.jobs = Some(tx),
+                Ok(_) => self.jobs[worker] = Some(tx),
                 Err(_) => {
                     log("drive settings: could not start its worker");
                     return false;
@@ -939,15 +996,17 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             }
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
+        self.sent += 1;
         let job = Job {
             ask,
             account,
             // The session of the press: read here, on the window's thread, before any worker runs.
             session: self.engine.session(),
             generation: self.generation,
+            number: self.sent,
             asked: Instant::now(),
         };
-        let sent = self.jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok());
+        let sent = self.jobs[worker].as_ref().is_some_and(|tx| tx.send(job).is_ok());
         if !sent {
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
@@ -967,10 +1026,13 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
     }
 
     /// Send a change the person asked for; one that cannot be asked (no one signed in with the vault open) is said.
-    fn change(&mut self, ask: Ask) {
-        if !self.mine() || !self.send(ask) {
+    /// `true`: it is under way, as job [`Self::sent`].
+    fn change(&mut self, ask: Ask) -> bool {
+        let sent = self.mine() && self.send(ask);
+        if !sent {
             self.toast = Some(CHANGE_LOCKED);
         }
+        sent
     }
 
     fn unlocked(&self) -> bool {
@@ -1028,14 +1090,9 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
                 self.ask_insights();
             }
         }
-        // Bandwidth's status line says the last change, and nothing else of this PC.
-        if pane == Pane::Bandwidth {
-            self.send(Ask::Sizes);
-        }
-        // The local sizes, the last change and the folder tree: Sync and Storage show them. After the
-        // insights on Storage: the rows by type do not wait for the tree.
-        if matches!(pane, Pane::Sync | Pane::Storage) {
-            self.ask_local();
+        // The local sizes: Sync and Storage show them; Bandwidth's status line says the last change.
+        if matches!(pane, Pane::Sync | Pane::Storage | Pane::Bandwidth) {
+            self.ask_sizes();
         }
     }
 
@@ -1165,6 +1222,7 @@ fn run_speed_test<E: DriveEngine>(
     let report = |test: SpeedTest| {
         let _ = answers.send(Tagged {
             generation,
+            number: 0,
             whose: still_for(engine, account).then(|| account.to_string()),
             answer: Answer::Speed(test),
         });
@@ -1208,6 +1266,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         account,
         session,
         generation,
+        number,
         asked,
     } = job;
     let waited = asked.elapsed();
@@ -1215,6 +1274,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         let whose = still_for(engine, &account).then(|| account.clone());
         let _ = answers.send(Tagged {
             generation,
+            number,
             whose,
             answer,
         });
@@ -1222,7 +1282,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
     let refuse = |words| send(Answer::Refused(words));
     let reads = matches!(
         ask,
-        Ask::Read | Ask::Sizes | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
+        Ask::Tree | Ask::Sizes | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
     );
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
@@ -1230,14 +1290,14 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         return refuse(CHANGE_LOCKED);
     }
     match ask {
-        Ask::Read => {
+        Ask::Tree => {
             let started = Instant::now();
-            read_local(engine, platform, &account, &send);
-            took("the local sizes and the folder tree", waited, started);
+            read_tree(engine, &account, &send);
+            took("the folder tree", waited, started);
         }
         Ask::Sizes => {
             let started = Instant::now();
-            reads::read_sizes(engine, &account, &send);
+            read_sizes(engine, &account, &send);
             took("the local sizes", waited, started);
         }
         Ask::Usage => {
@@ -1297,7 +1357,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             // What the file holds now, changed or not: the pane never keeps a limit the engine did not take.
             send(Answer::Bandwidth(read_bandwidth(engine, &account)));
             if change.downloaded_copies_bytes.is_some() {
-                read_local(engine, platform, &account, &send);
+                read_sizes(engine, &account, &send);
             }
         }
         Ask::Previews => send(Answer::Previews(read_previews(engine, session))),
@@ -1376,7 +1436,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
                     refuse(FREE_UP_FAILED);
                 }
             }
-            read_local(engine, platform, &account, &send);
+            read_sizes(engine, &account, &send);
         }
         Ask::Keep(keep, release) => {
             if !engine.syncing() {
@@ -1396,7 +1456,8 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
                     refuse(KEEP_FAILED);
                 }
             }
-            read_local(engine, platform, &account, &send);
+            // The tree is read when the dialog opens again (`apply_keep` let go of the one from before).
+            read_sizes(engine, &account, &send);
         }
     }
 }
@@ -1457,7 +1518,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
 
     fn window_shown(&mut self, shown: bool) {
         // A read that ended while the window was closed left what it could not do again: done when it shows.
-        self.shown_due |= shown && !self.shown && (self.insights_old || self.local_old);
+        self.shown_due |= shown && !self.shown && (self.insights_old || self.sizes_old);
         self.shown = shown;
     }
 
@@ -1487,9 +1548,15 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.insights_at = None;
             self.insights_reading = false;
             self.insights_old = false;
-            self.local_at = None;
-            self.local_reading = false;
-            self.local_old = false;
+            self.sizes_at = None;
+            self.sizes_out = None;
+            self.sizes_old = false;
+            self.tree_at = None;
+            self.tree_out = None;
+            self.tree_old = false;
+            self.tree_landed = false;
+            self.pressed = Pressed::default();
+            self.pausing = None;
             self.repair = Repair::Idle;
             self.speed = SpeedTest::Idle;
             self.bundle = Bundle::None;
@@ -1523,7 +1590,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.reported = view.reported;
             if ended && self.mine() {
                 self.insights_old = true;
-                self.local_old = true;
+                self.sizes_old = true;
+                self.tree_old = true;
                 self.ask_open_pane();
             }
         }
@@ -1532,12 +1600,17 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }
         while let Ok(Tagged {
             generation,
+            number,
             whose,
             answer,
         }) = self.inbox.try_recv()
         {
             if generation != self.generation {
                 // Asked before the gate or the account changed: dropped, never drawn.
+                continue;
+            }
+            if matches!(answer, Answer::Done) {
+                changed |= self.job_over(number);
                 continue;
             }
             changed = true;
@@ -1562,18 +1635,13 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                         self.insights = Insights::Failed(INSIGHTS_FAILED.into());
                     }
                 }
-                // The local read is over (`Keep` is its last answer, whichever way it ended).
-                Answer::Keep(keep) => {
-                    self.local_reading = false;
-                    if mine {
-                        self.local_at = Some(Instant::now());
-                        self.keep = keep;
-                        if self.local_old && self.shown && matches!(self.open, Some(Pane::Sync | Pane::Storage)) {
-                            self.read_local_again();
-                        }
-                    }
-                }
                 _ if !mine => {}
+                // A tree read before the last Apply shows the choice from before it.
+                Answer::Keep(keep) if number >= self.pressed.keep => {
+                    self.tree_at = Some(Instant::now());
+                    self.tree_landed = true;
+                    self.keep = keep;
+                }
                 Answer::Freed(bytes) => self.said = Some(freed_words(bytes)),
                 Answer::Trash(count, bytes) => {
                     self.trash_unreached = no_way(&count);
@@ -1587,11 +1655,18 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                         self.usage = Some(usage);
                     }
                 }
-                Answer::Bandwidth(read) => self.bandwidth = read,
-                Answer::Metered(read) => self.metered_pause = read,
                 Answer::OnThisPc(on_pc) => self.on_pc = on_pc,
-                Answer::Previews(fig) => self.previews_fig = fig,
-                Answer::OpenAtLogin(on) => self.open_at_login = on,
+                Answer::Bandwidth(read) if number >= self.pressed.limits => self.bandwidth = read,
+                Answer::Metered(read) if number >= self.pressed.metered => self.metered_pause = read,
+                Answer::Previews(fig) if number >= self.pressed.previews => self.previews_fig = fig,
+                Answer::OpenAtLogin(on) if number >= self.pressed.at_login => self.open_at_login = on,
+                // Asked for before the last press on that control: the press's own answer follows.
+                Answer::Keep(_)
+                | Answer::Bandwidth(_)
+                | Answer::Metered(_)
+                | Answer::Previews(_)
+                | Answer::OpenAtLogin(_)
+                | Answer::Done => {}
                 Answer::Repaired(repair) => self.repair = repair,
                 Answer::Speed(test) => self.speed_test_reported(test),
                 Answer::Bundle(bundle) => self.bundle = bundle,
@@ -1722,26 +1797,40 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     /// engine's eviction works to it. Previews: the store's own cap, which the store trims to at once.
     fn set_limit(&mut self, which: Kept, gb: u32) {
         match which {
-            Kept::Downloaded => self.change(Ask::Limits(TransferLimitsChange {
-                downloaded_copies_bytes: Some(i64::from(gb) * 1_000_000_000),
-                ..TransferLimitsChange::default()
-            })),
-            Kept::Previews => self.change(Ask::PreviewCap(u64::from(gb) * PREVIEW_GB)),
+            Kept::Downloaded => {
+                self.change(Ask::Limits(TransferLimitsChange {
+                    downloaded_copies_bytes: Some(i64::from(gb) * 1_000_000_000),
+                    ..TransferLimitsChange::default()
+                }));
+            }
+            Kept::Previews => {
+                let cap = u64::from(gb) * PREVIEW_GB;
+                if self.change(Ask::PreviewCap(cap)) {
+                    self.pressed.previews = self.sent;
+                    if let Some(figures) = &mut self.previews_fig {
+                        figures.cap = cap;
+                    }
+                }
+            }
         }
     }
 
     /// Downloaded copies: the engine's Free up space (never a kept file, never an unsent change). Previews: no engine
     /// call here: it empties the preview store (the previews kept on the server stay).
     fn clear(&mut self, which: Kept) {
-        match which {
-            Kept::Downloaded => self.change(Ask::FreeUp),
-            Kept::Previews => self.change(Ask::PreviewClear),
-        }
+        self.change(match which {
+            Kept::Downloaded => Ask::FreeUp,
+            Kept::Previews => Ask::PreviewClear,
+        });
     }
 
     fn sync(&self) -> SyncPane {
-        let view = self.engine.view();
+        let mut view = self.engine.view();
         let mine = self.mine();
+        // Pause and Resume show at the press.
+        if let Some((paused, _)) = self.pausing.filter(|_| mine) {
+            view.paused = paused;
+        }
         let on_pc = self.on_pc.filter(|_| mine);
         let says = super::sync::sync_line(&view, on_pc.and_then(|p| p.last_change), chrono::Local::now());
         SyncPane {
@@ -1779,12 +1868,17 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     }
 
     fn set_open_at_login(&mut self, on: bool) {
-        self.change(Ask::OpenAtLogin(on));
+        if self.change(Ask::OpenAtLogin(on)) {
+            self.pressed.at_login = self.sent;
+            self.open_at_login = Some(on);
+        }
     }
 
-    /// The handle's view says paused at once when the settings file took it.
+    /// Shown at the press; the handle's view says it once the settings file took it.
     fn set_paused(&mut self, paused: bool) {
-        self.change(Ask::Pause(paused));
+        if self.change(Ask::Pause(paused)) {
+            self.pausing = Some((paused, self.sent));
+        }
     }
 
     /// The engine lifts its metered hold until the connection changes; `sync()` says so after its next tick.
@@ -1837,7 +1931,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     /// No metered-network detection exists: no switch is drawn (`shows`), and a press that arrives anyway changes
     /// nothing and says so.
     fn set_sync_on_metered(&mut self, on: bool) {
-        self.change(Ask::Metered(!on));
+        if self.change(Ask::Metered(!on)) {
+            self.pressed.metered = self.sent;
+            self.metered_pause = Some(!on);
+        }
     }
 
     /// The engine's tick reads and honours the setting (`power::decide`).
@@ -1909,19 +2006,29 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     }
 
     /// Stored in this PC's settings file through the engine, under the session of the press; the engine's upload
-    /// and download paths read it for every transfer. The pane shows the limit the file holds after the change.
+    /// and download paths read it for every transfer. The pane shows the choice at the press, then the limit the file
+    /// holds after the change.
     fn set_speed_limit(&mut self, direction: Direction, limit: Option<u32>) {
-        let limit = Some(kib_per_s(limit));
-        self.change(Ask::Limits(match direction {
+        let limit = kib_per_s(limit);
+        let sent = self.change(Ask::Limits(match direction {
             Direction::Upload => TransferLimitsChange {
-                upload_kib_per_s: limit,
+                upload_kib_per_s: Some(limit),
                 ..TransferLimitsChange::default()
             },
             Direction::Download => TransferLimitsChange {
-                download_kib_per_s: limit,
+                download_kib_per_s: Some(limit),
                 ..TransferLimitsChange::default()
             },
         }));
+        if sent {
+            self.pressed.limits = self.sent;
+            if let Some((limits, _)) = &mut self.bandwidth {
+                match direction {
+                    Direction::Upload => limits.upload_kib_per_s = limit,
+                    Direction::Download => limits.download_kib_per_s = limit,
+                }
+            }
+        }
     }
 
     /// What is held, only while it is the signed-in account's (P2-5): a locked vault lends the locked sentence, an
@@ -1950,22 +2057,41 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         match &self.keep {
             _ if !self.mine() => Keep::Failed,
             held @ Keep::Ready { .. } => held.clone(),
-            _ if self.local_reading => Keep::Loading,
+            _ if self.tree_out.is_some() => Keep::Loading,
             held => held.clone(),
         }
     }
 
     fn reload_keep(&mut self) {
-        self.read_local_again();
+        self.read_tree_again();
+    }
+
+    /// The tree reads every row of the file list, so only now, and only when none is held or it is old.
+    fn keep_opened(&mut self) {
+        let fresh = !self.tree_old
+            && self.tree_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR)
+            && matches!(self.keep, Keep::Ready { .. })
+            && self.mine();
+        if !fresh {
+            self.read_tree_again();
+        }
+    }
+
+    fn keep_landed(&mut self) -> bool {
+        std::mem::take(&mut self.tree_landed)
     }
 
     /// Only the folders named: each newly kept or newly released folder alone, through the pin change. Refused
-    /// while sync does not run (the tree then still shows the old choice).
+    /// while sync does not run. The tree from before it goes: the dialog reads what is stored when it opens again.
     fn apply_keep(&mut self, keep: &[String], release: &[String]) {
         if keep.is_empty() && release.is_empty() {
             return;
         }
-        self.change(Ask::Keep(keep.to_vec(), release.to_vec()));
+        if self.change(Ask::Keep(keep.to_vec(), release.to_vec())) {
+            self.pressed.keep = self.sent;
+            self.keep = Keep::Failed;
+            self.tree_out = None;
+        }
     }
 
     fn photo_previews(&self) -> crate::frames::settings::previews::PhotoPreviews {
@@ -2031,6 +2157,31 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
 }
 
 impl<E: DriveEngine> EngineDriveSettings<E> {
+    /// Job `number` is over, whichever way it ended. `true`: something drawn changed by that alone.
+    fn job_over(&mut self, number: u64) -> bool {
+        if self.sizes_out == Some(number) {
+            self.sizes_out = None;
+            self.sizes_at = Some(Instant::now());
+            // A sync ended while they were worked out: read once more.
+            if self.sizes_old
+                && self.shown
+                && matches!(self.open, Some(Pane::Sync | Pane::Storage | Pane::Bandwidth))
+            {
+                self.read_sizes_again();
+            }
+        }
+        // The view says it now, or that it did not happen.
+        let paused = self.pausing.is_some_and(|(_, job)| job == number);
+        if paused {
+            self.pausing = None;
+        }
+        let tree = self.tree_out == Some(number);
+        if tree {
+            self.tree_out = None;
+        }
+        paused || tree
+    }
+
     /// No job is waiting or running.
     pub(crate) fn idle(&self) -> bool {
         self.pending.load(Ordering::SeqCst) == 0

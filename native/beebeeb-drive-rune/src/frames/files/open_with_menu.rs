@@ -89,12 +89,11 @@ pub fn viewer_shows(s: &State, name: &str) -> bool {
 /// (their menu is Open, Preview, Show in File Explorer and Details only: `menus::file_menu`). `None`: the menu is as
 /// before, and no submenu is drawn or picked.
 pub fn offered_for(s: &State) -> Option<DriveItem> {
-    match &s.selected_items()[..] {
-        [only] if !only.is_folder && !only.is_protected && !s.protects_selection() && viewer_shows(s, &only.name) => {
-            Some(only.clone())
-        }
-        _ => None,
-    }
+    s.only_selected()
+        .filter(|only| {
+            !only.is_folder && !only.is_protected && !s.protects_selection() && viewer_shows(s, &only.name)
+        })
+        .cloned()
 }
 
 /// The file menu with Open With (DW-1562): Open reads "Open (Beebeeb)", and "Open With ›" follows it. Unchanged for

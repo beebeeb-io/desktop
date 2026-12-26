@@ -249,8 +249,12 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
 
     assert!(opened(&mut source).is_empty());
     assert_eq!(source.loaded(), Loaded::Ready);
-    assert_eq!(asked(&fake.fake)[..4], PATHS);
-    assert_eq!(asked(&fake.fake)[4..], ["GET /api/v1/shares/folder-links"]);
+    // Asked at the same time: they arrive in any order.
+    let mut read = asked(&fake.fake);
+    read.sort();
+    let mut lists = [PATHS.as_slice(), &["GET /api/v1/shares/folder-links"]].concat();
+    lists.sort();
+    assert_eq!(read, lists);
 
     let invitations = source.invitations();
     assert_eq!(invitations.len(), 1);
@@ -336,7 +340,7 @@ fn lists_that_say_the_same_ask_no_redraw_and_different_ones_do() {
     opened(&mut source);
     let rev = source.rev();
 
-    // The lists alone: opening the section also reads which files only the person can open, and says so while it reads.
+    // The lists alone: opening the section also reads which files only the person can open.
     source.read_at = None;
     source.read();
     assert!(!settle_changed(&mut source), "the same lists and the same marks");

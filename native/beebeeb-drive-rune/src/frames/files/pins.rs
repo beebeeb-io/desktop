@@ -15,11 +15,8 @@ pub use beebeeb_engine::api_client::MAX_PINS;
 impl State {
     /// The one selected row when Pin / Unpin applies to it: a folder of the account's, not a protected one (Backups).
     pub fn pin_target(&self) -> Option<DriveItem> {
-        let items = self.selected_items();
-        match items.as_slice() {
-            [item] if item.is_folder && !self.protects(&items) => Some(item.clone()),
-            _ => None,
-        }
+        let item = self.only_selected()?;
+        (item.is_folder && !self.protects(std::slice::from_ref(item))).then(|| item.clone())
     }
 
     /// `Some(pinned)` when the selection can be pinned or unpinned: for the menu's and the pane's words.

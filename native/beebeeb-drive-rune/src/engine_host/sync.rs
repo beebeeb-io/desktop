@@ -66,6 +66,9 @@ impl StartWorker {
             .name("start-sync".into())
             .spawn(move || {
                 let _done = done;
+                // The folders picked for Backups, opened beside the app's start: sync reads one only once they are.
+                #[cfg(target_os = "macos")]
+                crate::shell::platform::macos_panels::backup_folders_are_open();
                 start();
             })
             .map(|_| true)

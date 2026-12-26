@@ -3,16 +3,16 @@
 //! the deletion's panes, its state, the request, the link's use, the cancel and the undo. The engine's calls are
 //! `beebeeb_engine::app::bindings::account_deletion` (core's flow, Beebeeb's routes).
 //!
-//! - The step-up (DW-A58, and the password asked over DW-A81 and DW-A82) proves the password at once
+//! - The step-up (DW-A58, and the password asked over DW-A81 and DW-A82) proves the password first
 //!   ([`Engine::step_up_for`]), so a wrong one is said on the page that asked it. Core's request runs its OWN step-up
 //!   (Beebeeb consumes a step-up's token before it reads the second factor, so a token would be gone after a wrong
 //!   code): the typed password is KEPT for the request, as `account_password.rs` keeps it for a change, together
 //!   with the step-up's token for a cancel or an undo.
 //! - What is kept is for ONE confirmation (its handle and purpose), under the session and account it was typed in,
 //!   for [`KEPT_FOR`] at most. It is dropped at once when that session or account moves on (a lock, a sign-out,
-//!   another account: [`watch`] looks every [`WATCH_EVERY`], also while no account page is drawn), when the request
-//!   was asked, when it is used for a cancel or an undo, and on a new step-up. It is wiped when dropped
-//!   ([`Zeroizing`]; the token by core).
+//!   another account: [`watch`] looks every [`WATCH_EVERY`], also while no account page is drawn and while the request
+//!   is out), when the request was asked, when it is used for a cancel or an undo, and on a new step-up. It is wiped
+//!   when dropped ([`Zeroizing`]; the token by core).
 //! - A wrong code keeps it (the same handle, the same four minutes) and hands the confirmation back: the person
 //!   retypes the code, not the password.
 //! - A plan a store renews is told first ([`CodeRefused::StoreRenews`]): what is kept stays as after a wrong code, so
@@ -24,13 +24,17 @@
 //! - Beebeeb cancels only a SCHEDULED deletion; a link that was not used yet cannot be stopped (no route does it; it
 //!   expires by itself): a cancel then answers [`Deletion::LinkSent`] and the page says nothing is scheduled.
 //!
-//! Thread rule: the trait's deletion methods answer at once, so each engine call is made on the calling thread and
-//! is bounded by the engine (`DELETION_WITHIN`), as the step-up of `account_actions.rs` is. Every press stamps the
-//! session and the account; an answer that lands under another one is dropped (nothing kept, nothing said).
+//! Thread rule: the pages' calls ([`EngineAccountSource::account_deletion_call`]) run on a worker and their answers are
+//! taken in by the window's poll ([`EngineAccountSource::account_deletion_answer`]), so the window never waits for the
+//! password's proof or for Beebeeb. The trait's methods that answer at once make the same calls ([`run`]) on the
+//! calling thread. The engine bounds each call (`DELETION_WITHIN`). Every press stamps the session and the account; an
+//! answer that lands under another one is dropped (nothing kept, nothing said). A call that panicked is answered as one
+//! that did not work.
 //!
 //! Must not: log a password, a code, a token, an email or a server's words; keep the password past [`KEPT_FOR`].
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use beebeeb_engine::app::account_actions_api::{ActionError, StepUpGrant};
 use beebeeb_engine::app::bindings::account_deletion::{DeletionError, DeletionState};
@@ -85,19 +89,101 @@ struct Kept {
     made: Instant,
 }
 
+impl Kept {
+    /// Whether it is what was kept for `confirmation`: its own handle and purpose, under the session and account it was
+    /// typed in (`now`), within [`KEPT_FOR`].
+    fn is_for(&self, confirmation: &StepUp, now: &Stamp) -> bool {
+        confirmation.purpose() == Purpose::DeleteAccount
+            && confirmation.handle() == self.handle
+            && self.made.elapsed() < KEPT_FOR
+            && self.pressed == *now
+    }
+}
+
+/// A press's call on its way to the engine ([`run`]): what it needs, copied.
+enum Call {
+    Password {
+        pressed: Stamp,
+        password: Zeroizing<String>,
+        handle: u64,
+        kept: Arc<Mutex<Option<Kept>>>,
+        wanted: Arc<AtomicU64>,
+    },
+    Link {
+        pressed: Stamp,
+        password: Zeroizing<String>,
+        confirmation: StepUp,
+        code: Zeroizing<String>,
+        store_renewal_known: bool,
+    },
+    LinkUsed {
+        pressed: Stamp,
+    },
+    Cancel {
+        pressed: Stamp,
+        grant: StepUpGrant,
+    },
+}
+
+/// Beebeeb's state of the deletion, as it answered.
+type StateRead = Result<DeletionState, DeletionError>;
+
+/// What a [`Call`] came back with, taken in on the window's thread ([`EngineAccountSource::account_deletion_came`]).
+enum Came {
+    Password(Result<StepUp, Refused>),
+    Link {
+        pressed: Stamp,
+        confirmation: StepUp,
+        answer: Result<(), DeletionError>,
+        /// Read after a request refused as already scheduled.
+        stands: Option<StateRead>,
+    },
+    LinkUsed {
+        pressed: Stamp,
+        state: StateRead,
+    },
+    Cancel {
+        pressed: Stamp,
+        answer: Result<(), DeletionError>,
+        /// Read after a cancel Beebeeb did not take, or whose end is not known.
+        stands: Option<StateRead>,
+    },
+}
+
 /// What this file keeps between a press and its answer. The adapter holds one (`EngineAccountSource::account_deletion`).
-#[derive(Default)]
 pub(super) struct DeletionCalls {
-    /// Shared with the [`watch`] of the step-up that made it.
+    /// Shared with the worker that proves the password, and with the [`watch`] of the step-up that made it.
     kept: Arc<Mutex<Option<Kept>>>,
+    /// The step-up whose password may be kept, by its handle (0: none). Read and written under the lock of `kept`.
+    wanted: Arc<AtomicU64>,
     /// The handles made so far (one per step-up).
     made: u64,
+    /// The number of the pages' call that was started last.
+    serial: u64,
     /// The deletion as Beebeeb last answered it, with the session and account it was asked under.
     known: Option<(Stamp, Deletion)>,
     /// The request whose link WENT OUT while the session turned (a lock during the round trip): the stamp it was made
     /// under. Told once after the unlock ([`account_deletion_tell_late`]); wiped unsaid for a sign-out, a closed vault
     /// or another account (`keeps_late`, as `account_approve.rs` keeps a late approval).
     late: Option<Stamp>,
+    tx: mpsc::Sender<(u64, Came)>,
+    rx: mpsc::Receiver<(u64, Came)>,
+}
+
+impl Default for DeletionCalls {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            kept: Arc::default(),
+            wanted: Arc::default(),
+            made: 0,
+            serial: 0,
+            known: None,
+            late: None,
+            tx,
+            rx,
+        }
+    }
 }
 
 fn held<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -129,6 +215,130 @@ fn watch<C: CredentialStores + 'static>(engine: Arc<Engine<C>>, kept: Arc<Mutex<
             }
         })
         .is_ok()
+}
+
+/// Keeps `this` under its [`watch`]. `false`: nothing is kept (another step-up was asked since, what is kept was dropped
+/// meanwhile, or no watch could start).
+fn keep<C: CredentialStores + 'static>(
+    engine: &Arc<Engine<C>>,
+    kept: &Arc<Mutex<Option<Kept>>>,
+    wanted: &AtomicU64,
+    this: Kept,
+) -> bool {
+    let handle = this.handle;
+    {
+        let mut slot = held(kept);
+        if wanted.load(Ordering::SeqCst) != handle {
+            return false;
+        }
+        *slot = Some(this);
+    }
+    let watched = watch(engine.clone(), kept.clone(), handle);
+    if !watched {
+        *held(kept) = None;
+    }
+    watched
+}
+
+/// `call`, or `or` when it panicked.
+fn guarded<T>(or: T, call: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or(or)
+}
+
+/// Beebeeb's state of the deletion, for the session of the press `pressed`.
+fn read<C: CredentialStores>(engine: &Engine<C>, pressed: &Stamp) -> StateRead {
+    guarded(Err(DeletionError::Failed), || engine.account_deletion_for(pressed.0))
+}
+
+/// Makes the engine's calls of `call`. BLOCKS: a worker runs it for the pages, the calling thread for the trait's
+/// methods that answer at once.
+fn run<C: CredentialStores + 'static>(engine: &Arc<Engine<C>>, call: Call) -> Came {
+    match call {
+        Call::Password {
+            pressed,
+            password,
+            handle,
+            kept,
+            wanted,
+        } => {
+            let typed = Zeroizing::new(password.to_string());
+            let proven = guarded(Err(ActionError::Offline), || engine.step_up_for(pressed.0, typed));
+            Came::Password(match proven {
+                Ok(grant) => {
+                    let this = Kept {
+                        password,
+                        grant: Some(grant),
+                        pressed,
+                        handle,
+                        made: Instant::now(),
+                    };
+                    // The session or the account moved on while the password was proven: nothing is kept.
+                    if this.pressed == stamp(engine) && keep(engine, &kept, &wanted, this) {
+                        Ok(StepUp::granted(Purpose::DeleteAccount, handle))
+                    } else {
+                        Err(Refused::Offline)
+                    }
+                }
+                Err(error) => {
+                    log(format!("account: the password was not confirmed ({})", error.words()));
+                    Err(match error {
+                        ActionError::WrongPassword => Refused::WrongPassword,
+                        // Nothing was confirmed, and nothing changed: said as "could not be reached".
+                        _ => Refused::Offline,
+                    })
+                }
+            })
+        }
+        Call::Link {
+            pressed,
+            password,
+            confirmation,
+            code,
+            store_renewal_known,
+        } => {
+            let answer = guarded(Err(DeletionError::Unconfirmed), || {
+                engine.request_account_deletion_for(pressed.0, password, &code, store_renewal_known)
+            });
+            // The page moves to the schedule Beebeeb has (`delete.rs`).
+            let stands = (answer == Err(DeletionError::AlreadyScheduled)).then(|| read(engine, &pressed));
+            Came::Link {
+                pressed,
+                confirmation,
+                answer,
+                stands,
+            }
+        }
+        Call::LinkUsed { pressed } => {
+            let state = read(engine, &pressed);
+            Came::LinkUsed { pressed, state }
+        }
+        Call::Cancel { pressed, grant } => {
+            let answer = guarded(Err(DeletionError::Unconfirmed), || {
+                engine.cancel_account_deletion_for(pressed.0, grant)
+            });
+            // Nothing Beebeeb may still cancel, or a cancel whose end is not known: what stands is read again.
+            let stands = matches!(
+                answer,
+                Err(DeletionError::NotScheduled | DeletionError::Unconfirmed)
+            )
+            .then(|| read(engine, &pressed));
+            Came::Cancel {
+                pressed,
+                answer,
+                stands,
+            }
+        }
+    }
+}
+
+/// The answer of a call no worker could start for: nothing was sent.
+fn nothing_sent(call: &Call) -> DeletionAnswered {
+    match call {
+        Call::Password { .. } => DeletionAnswered::Password(Err(Refused::Offline)),
+        Call::Link { .. } => DeletionAnswered::Link(Err(refused(CodeRefused::Offline, None))),
+        Call::LinkUsed { .. } => DeletionAnswered::LinkUsed(false),
+        Call::Cancel { .. } => DeletionAnswered::Ended(Err(Refused::Offline)),
+    }
 }
 
 /// The deletion as the pages say it.
@@ -178,8 +388,111 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         })
     }
 
-    /// The step-up of [`Purpose::DeleteAccount`]: the password is proven now and kept (see the module's doc).
-    pub(super) fn account_deletion_step_up(&mut self, password: Password<'_>) -> Result<StepUp, Refused> {
+    /// A page's press: its call goes to a worker, and its answer comes through [`Self::account_deletion_answer`]. What
+    /// is refused before anything is sent is answered at once.
+    pub(super) fn account_deletion_call(&mut self, call: DeletionCall<'_>) -> DeletionStarted {
+        let call = match self.account_deletion_prepare(call) {
+            Ok(call) => call,
+            Err(answered) => return DeletionStarted::Now(answered),
+        };
+        let nothing = nothing_sent(&call);
+        let calls = &mut self.account_deletion;
+        calls.serial += 1;
+        let serial = calls.serial;
+        let (engine, tx) = (self.engine.clone(), calls.tx.clone());
+        let started = std::thread::Builder::new()
+            .name("account-deletion".into())
+            .spawn(move || {
+                let came = run(&engine, call);
+                let _ = tx.send((serial, came));
+                engine.wake_host();
+            });
+        if started.is_ok() {
+            return DeletionStarted::Later(serial);
+        }
+        log("account: could not start a thread for the deletion");
+        self.account_deletion_forget();
+        if matches!(nothing, DeletionAnswered::LinkUsed(_)) {
+            self.say(Said::failed(NOT_CHECKED, None, false));
+        }
+        DeletionStarted::Now(nothing)
+    }
+
+    /// The answer of the pages' call that was started last, once, with its number. An older one's page was left, and
+    /// another press was made since: it is nobody's.
+    pub(super) fn account_deletion_answer(&mut self) -> Option<(u64, DeletionAnswered)> {
+        while let Ok((serial, came)) = self.account_deletion.rx.try_recv() {
+            let answered = self.account_deletion_came(came);
+            if serial == self.account_deletion.serial {
+                return Some((serial, answered));
+            }
+            self.account_deletion_unseen(answered);
+        }
+        None
+    }
+
+    /// No page waited for `answered` any more: what was kept for it goes. A link that went out is told on an account page
+    /// ([`Self::account_deletion_tell_late`]).
+    pub(super) fn account_deletion_unseen(&mut self, answered: DeletionAnswered) {
+        match answered {
+            DeletionAnswered::Password(Ok(confirmation))
+            | DeletionAnswered::Link(Err(DeletionRefused {
+                confirmation: Some(confirmation),
+                ..
+            })) => self.account_deletion_forget_for(&confirmation),
+            DeletionAnswered::Link(Ok(())) => self.account_deletion.late = Some(stamp(&self.engine)),
+            _ => {}
+        }
+    }
+
+    /// One call, made and waited for here: the trait's methods that answer at once.
+    fn account_deletion_now(&mut self, call: DeletionCall<'_>) -> DeletionAnswered {
+        match self.account_deletion_prepare(call) {
+            Ok(call) => {
+                let came = run(&self.engine, call);
+                self.account_deletion_came(came)
+            }
+            Err(answered) => answered,
+        }
+    }
+
+    /// What a press needs, copied for the engine under the stamp of the press. `Err`: refused, nothing is sent.
+    fn account_deletion_prepare(&mut self, call: DeletionCall<'_>) -> Result<Call, DeletionAnswered> {
+        match call {
+            DeletionCall::Password(password) => self
+                .account_deletion_prepare_password(password)
+                .map_err(|why| DeletionAnswered::Password(Err(why))),
+            DeletionCall::Link {
+                confirmation,
+                code,
+                store_renewal_known,
+            } => match self.account_deletion_copy(&confirmation) {
+                Some((pressed, password)) => Ok(Call::Link {
+                    pressed,
+                    password,
+                    confirmation,
+                    code: Zeroizing::new(code.to_owned()),
+                    store_renewal_known,
+                }),
+                None => Err(DeletionAnswered::Link(Err(refused(CodeRefused::NotConfirmed, None)))),
+            },
+            DeletionCall::LinkUsed => Ok(Call::LinkUsed {
+                pressed: stamp(&self.engine),
+            }),
+            // A cancel needs no password: it is wiped here, with what was kept.
+            DeletionCall::Cancel(confirmation) | DeletionCall::Undo(confirmation) => {
+                match self
+                    .account_deletion_take(&confirmation)
+                    .and_then(|mut kept| Some((kept.pressed.clone(), kept.grant.take()?)))
+                {
+                    Some((pressed, grant)) => Ok(Call::Cancel { pressed, grant }),
+                    None => Err(DeletionAnswered::Ended(Err(Refused::NotConfirmed))),
+                }
+            }
+        }
+    }
+
+    fn account_deletion_prepare_password(&mut self, password: Password<'_>) -> Result<Call, Refused> {
         self.account_deletion_forget();
         if !self.engine.has_session() {
             return Err(Refused::Offline);
@@ -190,76 +503,112 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         if text.is_empty() {
             return Err(Refused::WrongPassword);
         }
-        let pressed = stamp(&self.engine);
-        let grant = self
-            .engine
-            .step_up_for(pressed.0, Zeroizing::new(text.to_string()))
-            .map_err(|error| {
-                log(format!("account: the password was not confirmed ({})", error.words()));
-                match error {
-                    ActionError::WrongPassword => Refused::WrongPassword,
-                    // Nothing was confirmed, and nothing changed: said as "could not be reached".
-                    _ => Refused::Offline,
-                }
-            })?;
-        // The session or the account moved on while the password was proven: nothing is kept.
-        if stamp(&self.engine) != pressed {
-            return Err(Refused::Offline);
+        let calls = &mut self.account_deletion;
+        calls.made += 1;
+        let handle = DELETION_HANDLES + calls.made;
+        {
+            let _slot = held(&calls.kept);
+            calls.wanted.store(handle, Ordering::SeqCst);
         }
-        self.account_deletion.made += 1;
-        let handle = DELETION_HANDLES + self.account_deletion.made;
-        *held(&self.account_deletion.kept) = Some(Kept {
+        Ok(Call::Password {
+            pressed: stamp(&self.engine),
             password: Zeroizing::new(text.to_string()),
-            grant: Some(grant),
-            pressed,
             handle,
-            made: Instant::now(),
-        });
-        if !watch(self.engine.clone(), self.account_deletion.kept.clone(), handle) {
-            self.account_deletion_forget();
-            return Err(Refused::Offline);
+            kept: calls.kept.clone(),
+            wanted: calls.wanted.clone(),
+        })
+    }
+
+    /// Takes in what a call came back with, on the window's thread: what is known is noted, what must be said is said.
+    fn account_deletion_came(&mut self, came: Came) -> DeletionAnswered {
+        match came {
+            Came::Password(answer) => DeletionAnswered::Password(answer),
+            Came::Link {
+                pressed,
+                confirmation,
+                answer,
+                stands,
+            } => DeletionAnswered::Link(self.account_deletion_asked(pressed, confirmation, answer, stands)),
+            Came::LinkUsed { pressed, state } => {
+                DeletionAnswered::LinkUsed(match self.account_deletion_read(pressed, state) {
+                    Read::Known(deletion) => matches!(deletion, Deletion::Scheduled { .. }),
+                    // Said as a check that failed (a toast), so the page never says "not used" for an answer it did
+                    // not get.
+                    Read::NotKnown => {
+                        self.say(Said::failed(NOT_CHECKED, None, false));
+                        false
+                    }
+                    Read::Moved => false,
+                })
+            }
+            Came::Cancel {
+                pressed,
+                answer,
+                stands,
+            } => DeletionAnswered::Ended(self.account_deletion_ended(pressed, answer, stands)),
         }
-        Ok(StepUp::granted(Purpose::DeleteAccount, handle))
     }
 
-    /// Whatever is kept is dropped (and wiped).
+    /// The step-up of [`Purpose::DeleteAccount`]: the password is proven and kept (see the module's doc).
+    pub(super) fn account_deletion_step_up(&mut self, password: Password<'_>) -> Result<StepUp, Refused> {
+        match self.account_deletion_now(DeletionCall::Password(password)) {
+            DeletionAnswered::Password(answer) => answer,
+            _ => Err(Refused::Offline),
+        }
+    }
+
+    /// Whatever is kept is dropped (and wiped), and what a worker is still proving is not kept.
     pub(super) fn account_deletion_forget(&mut self) {
-        *held(&self.account_deletion.kept) = None;
+        let mut slot = held(&self.account_deletion.kept);
+        self.account_deletion.wanted.store(0, Ordering::SeqCst);
+        *slot = None;
     }
 
-    /// What was kept for `confirmation`, taken: only for its own handle and purpose, under the session and account
-    /// it was typed in, within [`KEPT_FOR`]. Anything else is dropped.
+    /// What is kept for `confirmation` is dropped; what a later step-up kept stays.
+    fn account_deletion_forget_for(&mut self, confirmation: &StepUp) {
+        let mut slot = held(&self.account_deletion.kept);
+        if slot.as_ref().is_some_and(|kept| kept.handle == confirmation.handle()) {
+            *slot = None;
+        }
+    }
+
+    /// What was kept for `confirmation`, taken ([`Kept::is_for`]). Anything else is dropped.
     fn account_deletion_take(&mut self, confirmation: &StepUp) -> Option<Kept> {
         let now = stamp(&self.engine);
         let kept = held(&self.account_deletion.kept).take()?;
-        (confirmation.purpose() == Purpose::DeleteAccount
-            && confirmation.handle() == kept.handle
-            && kept.made.elapsed() < KEPT_FOR
-            && kept.pressed == now)
-            .then_some(kept)
+        kept.is_for(confirmation, &now).then_some(kept)
     }
 
-    /// The request was not asked for and the proof of the password still stands: kept again (the same handle, the
-    /// same four minutes), and the confirmation handed back, so the person retypes the code and not the password.
-    fn account_deletion_back(&mut self, kept: Kept, confirmation: StepUp, why: CodeRefused) -> DeletionRefused {
-        let handle = kept.handle;
-        *held(&self.account_deletion.kept) = Some(kept);
-        if watch(self.engine.clone(), self.account_deletion.kept.clone(), handle) {
-            refused(why, Some(confirmation))
-        } else {
-            self.account_deletion_forget();
-            refused(why, None)
+    /// The password kept for `confirmation`, copied for one request ([`Kept::is_for`]); what is kept stays under its
+    /// [`watch`] until the answer says whether only the code is typed again. Anything else is dropped.
+    fn account_deletion_copy(&mut self, confirmation: &StepUp) -> Option<(Stamp, Zeroizing<String>)> {
+        let now = stamp(&self.engine);
+        let mut slot = held(&self.account_deletion.kept);
+        let copy = slot
+            .as_ref()
+            .filter(|kept| kept.is_for(confirmation, &now))
+            .map(|kept| (kept.pressed.clone(), Zeroizing::new(kept.password.to_string())));
+        if copy.is_none() {
+            *slot = None;
         }
+        copy
     }
 
-    /// Beebeeb's state of the deletion, kept for the session and account of this press.
-    fn account_deletion_read(&mut self) -> Read {
-        let pressed = stamp(&self.engine);
-        let answer = self.engine.account_deletion_for(pressed.0);
+    /// The request was not asked for and the proof of the password still stands: it stays kept (the same handle, the
+    /// same four minutes), and the confirmation is handed back, so the person retypes the code and not the password.
+    fn account_deletion_back(&self, confirmation: StepUp, why: CodeRefused) -> DeletionRefused {
+        let stands = held(&self.account_deletion.kept)
+            .as_ref()
+            .is_some_and(|kept| kept.handle == confirmation.handle());
+        refused(why, stands.then_some(confirmation))
+    }
+
+    /// Beebeeb's state of the deletion, kept for the session and account of the press it was read for.
+    fn account_deletion_read(&mut self, pressed: Stamp, state: StateRead) -> Read {
         if stamp(&self.engine) != pressed {
             return Read::Moved;
         }
-        match answer {
+        match state {
             Ok(state) => {
                 let deletion = shown(&state);
                 self.account_deletion.known = Some((pressed, deletion.clone()));
@@ -287,16 +636,24 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         code: &str,
         store_renewal_known: bool,
     ) -> Result<(), DeletionRefused> {
-        let Some(kept) = self.account_deletion_take(&confirmation) else {
-            return Err(refused(CodeRefused::NotConfirmed, None));
-        };
-        let pressed = kept.pressed.clone();
-        let answer = self.engine.request_account_deletion_for(
-            pressed.0,
-            Zeroizing::new(kept.password.to_string()),
+        match self.account_deletion_now(DeletionCall::Link {
+            confirmation,
             code,
             store_renewal_known,
-        );
+        }) {
+            DeletionAnswered::Link(answer) => answer,
+            _ => Err(refused(CodeRefused::NotConfirmed, None)),
+        }
+    }
+
+    /// How the request ended. `stands`: Beebeeb's state, read after a request it refused as already scheduled.
+    fn account_deletion_asked(
+        &mut self,
+        pressed: Stamp,
+        confirmation: StepUp,
+        answer: Result<(), DeletionError>,
+        stands: Option<StateRead>,
+    ) -> Result<(), DeletionRefused> {
         // A late answer: the session or the account moved on while it was out. Nothing is kept; if the link went out
         // under a turn of this same account that stays open (a lock), it is told after the unlock.
         let now = stamp(&self.engine);
@@ -304,11 +661,13 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             if matches!(answer, Ok(()) | Err(DeletionError::SentThenMoved)) && keeps_late(&pressed, &now, self.open()) {
                 self.account_deletion.late = Some(pressed);
             }
+            self.account_deletion_forget_for(&confirmation);
             return Err(refused(CodeRefused::NotConfirmed, None));
         }
         let error = match answer {
             Ok(()) => {
-                // Asked: what was kept goes with `kept`; nothing is scheduled until the link is used.
+                // Asked: what was kept goes; nothing is scheduled until the link is used.
+                self.account_deletion_forget_for(&confirmation);
                 self.account_deletion.known = Some((pressed, Deletion::LinkSent));
                 return Ok(());
             }
@@ -317,30 +676,34 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         log(format!("account: the deletion was not asked for ({})", error.words()));
         Err(match error {
             DeletionError::WrongCode | DeletionError::SecondFactorRequired => {
-                self.account_deletion_back(kept, confirmation, CodeRefused::Wrong)
+                self.account_deletion_back(confirmation, CodeRefused::Wrong)
             }
             DeletionError::Offline
             | DeletionError::Unconfirmed
             | DeletionError::Failed
-            | DeletionError::TooManyTries => self.account_deletion_back(kept, confirmation, CodeRefused::Offline),
+            | DeletionError::TooManyTries => self.account_deletion_back(confirmation, CodeRefused::Offline),
             DeletionError::TooSoon => {
                 self.say(Said::failed(LINK_TOO_SOON, None, false));
-                self.account_deletion_back(kept, confirmation, CodeRefused::NotConfirmed)
+                self.account_deletion_back(confirmation, CodeRefused::NotConfirmed)
             }
             DeletionError::EmailNotSent => {
                 self.say(Said::failed(EMAIL_NOT_SENT, None, false));
-                self.account_deletion_back(kept, confirmation, CodeRefused::NotConfirmed)
+                self.account_deletion_back(confirmation, CodeRefused::NotConfirmed)
             }
             // The page tells it, and the person may go on with what is kept.
-            DeletionError::StoreRenews => self.account_deletion_back(kept, confirmation, CodeRefused::StoreRenews),
+            DeletionError::StoreRenews => self.account_deletion_back(confirmation, CodeRefused::StoreRenews),
             // Nothing the code can change: what was kept is dropped, and the page says why.
             DeletionError::SubscriptionActive => {
                 self.say(Said::failed(PLAN_FIRST, None, false));
+                self.account_deletion_forget_for(&confirmation);
                 refused(CodeRefused::NotConfirmed, None)
             }
             // The page moves to the schedule Beebeeb has (`delete.rs`).
             DeletionError::AlreadyScheduled => {
-                self.account_deletion_read();
+                if let Some(state) = stands {
+                    self.account_deletion_read(pressed, state);
+                }
+                self.account_deletion_forget_for(&confirmation);
                 refused(CodeRefused::NotConfirmed, None)
             }
             DeletionError::WrongPassword
@@ -348,7 +711,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             | DeletionError::NotConfirmed
             | DeletionError::NotScheduled
             | DeletionError::NotSignedIn
-            | DeletionError::SessionEnded => refused(CodeRefused::NotConfirmed, None),
+            | DeletionError::SessionEnded => {
+                self.account_deletion_forget_for(&confirmation);
+                refused(CodeRefused::NotConfirmed, None)
+            }
         })
     }
 
@@ -374,14 +740,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
     /// "I've opened the link" (DW-A81): `true` only when Beebeeb says the deletion is scheduled. A check that failed is
     /// said as one (a toast), so the page never says "not used" for an answer it did not get.
     pub(super) fn account_deletion_deletion_link_used(&mut self) -> bool {
-        match self.account_deletion_read() {
-            Read::Known(deletion) => matches!(deletion, Deletion::Scheduled { .. }),
-            Read::NotKnown => {
-                self.say(Said::failed(NOT_CHECKED, None, false));
-                false
-            }
-            Read::Moved => false,
-        }
+        matches!(
+            self.account_deletion_now(DeletionCall::LinkUsed),
+            DeletionAnswered::LinkUsed(true)
+        )
     }
 
     /// Cancel deletion (DW-A81), with the password asked over the page.
@@ -389,27 +751,25 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         &mut self,
         confirmation: StepUp,
     ) -> Result<Deletion, Refused> {
-        self.account_deletion_cancel(confirmation)
+        match self.account_deletion_now(DeletionCall::Cancel(confirmation)) {
+            DeletionAnswered::Ended(answer) => answer,
+            _ => Err(Refused::NotConfirmed),
+        }
     }
 
-    /// Undo deletion (DW-A82), with the password asked over the page.
+    /// Undo deletion (DW-A82), with the password asked over the page: the same signed-in cancel.
     pub(super) fn account_deletion_undo_deletion(&mut self, confirmation: StepUp) -> Result<Deletion, Refused> {
-        self.account_deletion_cancel(confirmation)
+        self.account_deletion_cancel_deletion_request(confirmation)
     }
 
-    /// The signed-in cancel with the step-up's token. `Ok`: how the deletion stands after it, as Beebeeb says.
-    fn account_deletion_cancel(&mut self, confirmation: StepUp) -> Result<Deletion, Refused> {
-        let Some(mut kept) = self.account_deletion_take(&confirmation) else {
-            return Err(Refused::NotConfirmed);
-        };
-        let pressed = kept.pressed.clone();
-        let grant = kept.grant.take();
-        // A cancel needs no password: it is wiped now.
-        drop(kept);
-        let Some(grant) = grant else {
-            return Err(Refused::NotConfirmed);
-        };
-        let answer = self.engine.cancel_account_deletion_for(pressed.0, grant);
+    /// How the signed-in cancel ended. `Ok`: how the deletion stands after it, as Beebeeb says. `stands`: Beebeeb's
+    /// state, read after a cancel it did not take or whose end is not known.
+    fn account_deletion_ended(
+        &mut self,
+        pressed: Stamp,
+        answer: Result<(), DeletionError>,
+        stands: Option<StateRead>,
+    ) -> Result<Deletion, Refused> {
         // A late answer: nothing is kept or said for a session or an account that is over.
         if stamp(&self.engine) != pressed {
             return Err(Refused::NotConfirmed);
@@ -422,24 +782,25 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             Err(error) => error,
         };
         log(format!("account: the deletion was not cancelled ({})", error.words()));
-        match error {
-            // Nothing Beebeeb may still cancel, or a cancel whose end is not known: what stands is read again.
-            DeletionError::NotScheduled | DeletionError::Unconfirmed => match self.account_deletion_read() {
-                // Beebeeb said it takes nothing, and the schedule stands: the time to undo it has passed.
-                Read::Known(deletion @ Deletion::Scheduled { .. }) if error == DeletionError::NotScheduled => {
-                    self.say(Said::failed(TOO_LATE_TO_UNDO, None, false));
-                    Ok(deletion)
-                }
-                // The cancel's answer was lost and the schedule stands: it did not land. Nothing changed; the dialog
-                // stays for another try (never "it can no longer be undone").
-                Read::Known(Deletion::Scheduled { .. }) => Err(Refused::Offline),
-                Read::Known(deletion) => Ok(deletion),
-                Read::NotKnown if error == DeletionError::Unconfirmed => Err(Refused::Unconfirmed),
-                Read::NotKnown => Err(Refused::Offline),
-                Read::Moved => Err(Refused::NotConfirmed),
-            },
-            DeletionError::NotConfirmed | DeletionError::WrongPassword => Err(Refused::NotConfirmed),
-            _ => Err(Refused::Offline),
+        let Some(state) = stands else {
+            return Err(match error {
+                DeletionError::NotConfirmed | DeletionError::WrongPassword => Refused::NotConfirmed,
+                _ => Refused::Offline,
+            });
+        };
+        match self.account_deletion_read(pressed, state) {
+            // Beebeeb said it takes nothing, and the schedule stands: the time to undo it has passed.
+            Read::Known(deletion @ Deletion::Scheduled { .. }) if error == DeletionError::NotScheduled => {
+                self.say(Said::failed(TOO_LATE_TO_UNDO, None, false));
+                Ok(deletion)
+            }
+            // The cancel's answer was lost and the schedule stands: it did not land. Nothing changed; the dialog stays
+            // for another try (never "it can no longer be undone").
+            Read::Known(Deletion::Scheduled { .. }) => Err(Refused::Offline),
+            Read::Known(deletion) => Ok(deletion),
+            Read::NotKnown if error == DeletionError::Unconfirmed => Err(Refused::Unconfirmed),
+            Read::NotKnown => Err(Refused::Offline),
+            Read::Moved => Err(Refused::NotConfirmed),
         }
     }
 }

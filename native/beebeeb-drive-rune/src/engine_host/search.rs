@@ -38,12 +38,13 @@
 //!
 //! Thread rule: the index is brought up to date on a worker, and a query runs on a worker too, with a limit; the next
 //! query cancels the one on its way. Its result answers only the query that asked (the words, the pill and the
-//! preparation it ran on), and `search` says `Searching` until the first one for these words and pill lands; a run
-//! again after a refresh leaves the earlier result up until it lands. The window is woken when either lands.
+//! preparation it ran on), and `search` says `Searching` until the first one for these words and pill lands. An earlier
+//! result stays up until then, for at most [`STAYS_FOR`], so typing on shows no empty page per letter; a run again after a
+//! refresh leaves it up until it lands. The window is woken when either lands.
 //!
 //! Must not: log a query, a recent search, a name or a path; keep a name or a search of a session that ended.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -75,6 +76,9 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 /// At most this many results are shown.
 pub const SHOWN: usize = 100;
+
+/// How long the result of the words before these stays up while these are answered.
+pub const STAYS_FOR: Duration = Duration::from_millis(500);
 
 /// Why there is no index to search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +139,11 @@ pub trait SearchHost: Send + Sync + 'static {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<DesktopSearchResult>>, LocalStateRefused>;
+    /// Which of these files are kept on this computer (disk work: a query's worker calls it). Empty when it cannot be
+    /// read: their place is then said as the index has it.
+    fn kept(&self, _ids: &[String]) -> HashSet<String> {
+        HashSet::new()
+    }
     /// How far the first listing of the files has come while a first sign-in still gets them (DW-0802b): `None`
     /// when it is not known or the list is whole. In memory, never waits.
     fn listing(&self) -> Option<Loading> {
@@ -218,6 +227,16 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
             Searched::Found(results) => Ok(Some(results)),
             Searched::NotBuilt => Err(LocalStateRefused::NothingSynced),
             Searched::Cancelled => Ok(None),
+        }
+    }
+
+    fn kept(&self, ids: &[String]) -> HashSet<String> {
+        let read = self
+            .local_state_for_search()
+            .and_then(|state| state.with(|db| db.sizes_and_kept(ids)));
+        match read {
+            Ok(Ok(of)) => of.into_iter().filter(|(_, (_, kept))| *kept).map(|(id, _)| id).collect(),
+            _ => HashSet::new(),
         }
     }
 
@@ -360,6 +379,9 @@ pub struct EngineSearchSource<H: SearchHost> {
     asked: Option<(u64, Asked)>,
     /// Tells the worker of that query to stop.
     cancel: Arc<AtomicBool>,
+    /// Since when an answer is waited for that is not here yet, through every query typed over meanwhile, and whether the
+    /// window was told that the earlier result no longer stands ([`STAYS_FOR`]).
+    waits: Option<(Instant, bool)>,
     /// The last result, and the query it answers.
     found: Option<(Asked, Arc<[Hit]>)>,
     /// What the engine said of each file of that result: what `details` answers from.
@@ -412,6 +434,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
             wanted: None,
             asked: None,
             cancel: Arc::default(),
+            waits: None,
             found: None,
             facts: Vec::new(),
             shared: None,
@@ -526,6 +549,12 @@ impl<H: SearchHost> EngineSearchSource<H> {
     fn drop_found(&mut self) {
         self.found = None;
         self.facts = Vec::new();
+        self.waits = None;
+    }
+
+    /// The result of other words still stands: the answer to these is not waited for long yet.
+    fn earlier_stands(&self) -> bool {
+        self.waits.is_none_or(|(since, _)| since.elapsed() < STAYS_FOR)
     }
 
     /// Bring the index up to date on a worker, for the session of the moment. `pressed`: a person asked for it.
@@ -597,6 +626,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
         let here = self.found.as_ref().is_some_and(|(of, _)| *of == asked);
         if here {
             self.cancel_query();
+            self.waits = None;
             return;
         }
         if self.asked.as_ref().is_some_and(|(_, of)| *of == asked) {
@@ -605,6 +635,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
         let of = held.of.clone();
         self.cancel_query();
         self.cancel = Arc::default();
+        self.waits.get_or_insert_with(|| (Instant::now(), false));
         self.jobs += 1;
         let (host, answers, job, sent) = (self.host.clone(), self.answers.clone(), self.jobs, asked.clone());
         let cancel = self.cancel.clone();
@@ -615,12 +646,18 @@ impl<H: SearchHost> EngineSearchSource<H> {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let found = host.query(query, limit, &|| cancel.load(Ordering::SeqCst))?;
                 Ok(found.map(|results| {
-                    results
+                    let mut shown = results
                         .into_iter()
                         .map(|result| (hit_of(&result), result))
                         .filter(|(hit, _)| narrow.keeps(hit.kind))
                         .take(SHOWN)
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    let ids: Vec<String> = shown.iter().map(|(hit, _)| hit.id.clone()).collect();
+                    let kept = host.kept(&ids);
+                    for (hit, result) in shown.iter_mut().filter(|(hit, _)| kept.contains(&hit.id)) {
+                        hit.pc = pc_of(&result.status, true);
+                    }
+                    shown
                 }))
             }))
             .unwrap_or(Err(LocalStateRefused::Unreadable));
@@ -775,6 +812,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
                         let (hits, facts): (Vec<_>, Vec<_>) = found.into_iter().unzip();
                         self.found = Some((asked, hits.into()));
                         self.facts = facts;
+                        self.waits = None;
                     }
                     // As a refused preparation: nothing is searchable until the next one.
                     Err(refused) => {
@@ -890,6 +928,8 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         if query.is_empty() {
             self.wanted = None;
             self.cancel_query();
+            // The recent searches show now: the next words begin without a result.
+            self.drop_found();
             return;
         }
         self.wanted = Some((query.to_string(), narrow));
@@ -902,6 +942,13 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         let mut changed = self.follow();
         while let Ok(landed) = self.inbox.try_recv() {
             self.take_in(landed);
+            changed = true;
+        }
+        if let Some((since, told)) = &mut self.waits
+            && !*told
+            && since.elapsed() >= STAYS_FOR
+        {
+            *told = true;
             changed = true;
         }
         // A refusal that passes (the first sync, a list that could not be read) is built again after a short wait.
@@ -975,13 +1022,25 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
                 hits: Arc::clone(hits),
                 loading: self.listing_now(),
             },
+            // Of the words before these, for a moment. Never an earlier "no results": that says something of these.
+            Some((_, hits)) if !hits.is_empty() && self.earlier_stands() => Answer::Found {
+                hits: Arc::clone(hits),
+                loading: self.listing_now(),
+            },
             _ => Answer::Searching,
         }
+    }
+
+    fn size_and_time(&self, id: &str) -> Option<(i64, i64)> {
+        let record = self.facts.iter().find(|record| record.file_id == id)?;
+        Some((record.size_bytes, record.modified_at))
     }
 
     fn details(&self, id: &str) -> Option<Details> {
         self.current()?;
         let record = self.facts.iter().find(|record| record.file_id == id)?;
+        let (_, hits) = self.found.as_ref()?;
+        let pc = hits.iter().find(|hit| hit.id == id).and_then(|hit| hit.pc);
         let now = session_of(&*self.host)?;
         let shared = self
             .shared
@@ -990,16 +1049,19 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
             .and_then(|(_, words)| words.get(id))
             .cloned()
             .unwrap_or_default();
-        let mut details = details_of(record);
+        let mut details = details_of(record, pc);
         details.shared = shared;
         Some(details)
     }
 }
 
-/// The PC column of a record: online only, or on this PC. Anything else (syncing, an error): not said.
-fn pc_of(status: &str) -> Option<PcState> {
+/// The PC column of a record: online only, or on this PC, and whether it is kept there, as in Files
+/// (`drive_v2::model::local_state`). Anything else (syncing, an error): not said.
+fn pc_of(status: &str, kept: bool) -> Option<PcState> {
     match status {
+        "cloud_only" if kept && cfg!(target_os = "macos") => Some(PcState::Keeping),
         "cloud_only" => Some(PcState::OnlineOnly),
+        "local" if kept => Some(PcState::AvailableOffline),
         "local" => Some(PcState::Downloaded),
         _ => None,
     }
@@ -1022,18 +1084,21 @@ fn hit_of(record: &DesktopSearchResult) -> Hit {
         changed: when(record.modified_at, Local::now()),
         size: crate::source::format_size(record.size_bytes.max(0)),
         place: place_of(&record.rel_path),
-        pc: pc_of(&record.status),
+        pc: pc_of(&record.status, false),
     }
 }
 
-/// The details panel's facts: only what the engine's result says. Who it is shared with, its versions and the device that
-/// changed it are not known here, and stay empty; whether it is kept offline is not in the index either (`false`).
-fn details_of(record: &DesktopSearchResult) -> Details {
+/// The details panel's facts: only what the engine's result says, and `pc`, its row's place. Who it is shared with, its
+/// versions and the device that changed it are not known here, and stay empty.
+fn details_of(record: &DesktopSearchResult, pc: Option<PcState>) -> Details {
     let mime = mime_for_name(&record.name);
     let size = crate::source::format_size(record.size_bytes.max(0));
-    let offline_note = match pc_of(&record.status) {
+    // The words of Files' own card (`files::row_facts`).
+    let offline_note = match pc {
         Some(PcState::OnlineOnly) => format!("Online only now \u{00B7} {size}"),
-        Some(_) => format!("Downloaded \u{00B7} {size}"),
+        Some(PcState::Downloaded) => format!("Downloaded \u{00B7} {size}"),
+        Some(PcState::AvailableOffline) => format!("Kept on {} \u{00B7} {size}", beebeeb_engine::device_word!()),
+        Some(PcState::Keeping) => format!("Not on {} yet \u{00B7} {size}", beebeeb_engine::device_word!()),
         None => size.clone(),
     };
     let item = crate::source::DriveItem {
@@ -1061,7 +1126,7 @@ fn details_of(record: &DesktopSearchResult) -> Details {
         versions: None,
         shared: String::new(),
         offline_note,
-        kept_offline: false,
+        kept_offline: matches!(pc, Some(PcState::AvailableOffline | PcState::Keeping)),
         // No picture of the file is read here: the page preview, never a sample picture.
         picture: false,
     }

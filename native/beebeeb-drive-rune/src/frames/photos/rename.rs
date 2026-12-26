@@ -52,34 +52,6 @@ impl Draft {
     }
 }
 
-/// More photos than this and the siblings are left to the source (it refuses a taken name itself).
-const SIBLINGS_UP_TO: usize = 5000;
-
-/// The names that lie beside the photo's file: every photo held in the same folder.
-fn siblings(s: &State, id: PhotoId, parent: &Option<String>, own: &str) -> Vec<(String, bool)> {
-    let src = &s.photos.source;
-    let mut ids = Vec::new();
-    for (day, d) in src.days(None).iter().enumerate() {
-        for index in 0..d.len {
-            if let Some(photo) = src.photo(None, day, index)
-                && photo.id != id
-            {
-                ids.push(photo.id);
-            }
-        }
-        if ids.len() > SIBLINGS_UP_TO {
-            return Vec::new();
-        }
-    }
-    // One by one: a photo that is not held makes `file_items` answer `None` for all it was asked about.
-    ids.iter()
-        .filter_map(|id| src.file_items(&[*id]))
-        .flatten()
-        .filter(|item| item.id != own && item.parent_id == *parent)
-        .map(|item| (item.name, item.is_folder))
-        .collect()
-}
-
 pub fn open(s: &mut State, tx: &mut Tx, id: PhotoId) {
     let Some(item) = s.photos.source.file_items(&[id]).and_then(|items| items.into_iter().next()) else {
         s.photos.toast = Some(Toast::Words(NOT_HERE));
@@ -89,7 +61,7 @@ pub fn open(s: &mut State, tx: &mut Tx, id: PhotoId) {
         s.photos.toast = Some(Toast::Words(words(Action::Rename, ActionError::Protected)));
         return;
     }
-    let others = siblings(s, id, &item.parent_id, &item.id);
+    let others = s.photos.source.beside(id).into_iter().map(|name| (name, false)).collect();
     let mut edit = TextEdit::new(item.name.clone());
     edit.set_selection(0, names::stem_len(&item.name, false));
     s.photos.menu = None;

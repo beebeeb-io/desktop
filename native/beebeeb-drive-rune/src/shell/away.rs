@@ -22,7 +22,8 @@
 //!   counts the idle before a sleep and the sleep (decision 2539). No broadcast is needed. A resume for the same wake
 //!   measures it better (the poll's measure also counts input made between its last run and the sleep as idle), so it
 //!   replaces the gap: one said before the poll finds the gap means the gap is not held, one said after it drops the
-//!   held gap, and a found gap waits at most [`RESUME_GRACE`] for it before it is said.
+//!   held gap, and a found gap waits at most [`RESUME_GRACE`] for it before it is said. A Mac says no wake
+//!   ([`WAKE_IS_SAID`]): there the poll that finds the gap says it.
 //! - **The cover** (the owner's ruling D-B2-3, privacy). A wake covers the window's content at once:
 //!   [`AwayLock::covers`], which the window draws as the lock screen (`shell::registry::view`). Whichever comes first
 //!   covers: the poll that finds a gap, the tray's resume (a wake Windows announced, also one said before the poll
@@ -80,6 +81,12 @@ pub const AWAY_GAP: Duration = Duration::from_secs(120);
 ///
 /// [`TrayEvent::Resumed`]: super::platform::TrayEvent::Resumed
 pub const RESUME_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether something here says a wake by itself ([`TrayEvent::Resumed`]). Nothing does on a Mac: waiting for it there would
+/// only keep the cover on for [`RESUME_GRACE`] after every sleep.
+///
+/// [`TrayEvent::Resumed`]: super::platform::TrayEvent::Resumed
+const WAKE_IS_SAID: bool = cfg!(any(not(target_os = "macos"), test));
 
 /// When the poll last ran while the engine was open, on two clocks, and the idle it measured then.
 #[derive(Clone, Copy, Debug)]
@@ -448,6 +455,7 @@ impl AwayLock {
             // D-B2-3: the content is covered from this frame, until a look said this wake.
             if self.wake_covers() {
                 self.cover = Cover::Held;
+                super::biometrics::ask_ahead();
             }
         }
         self.seen = Some(Seen { at: now, wall, idle });
@@ -455,9 +463,11 @@ impl AwayLock {
         if self.without || self.looking {
             return locked;
         }
-        // A gap just found waits for a resume of the same wake, which would replace it.
+        // A gap just found waits for a resume of the same wake, which would replace it, where one can come; the look of a
+        // wake that failed waits this long everywhere before the wake is said again.
         if let Some(grace_ends) = self
             .gap_found_at
+            .filter(|_| WAKE_IS_SAID || self.failed_wake)
             .map(|found| found + RESUME_GRACE)
             .filter(|grace_ends| *grace_ends > now)
         {

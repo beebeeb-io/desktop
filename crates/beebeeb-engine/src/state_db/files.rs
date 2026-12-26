@@ -178,7 +178,7 @@ impl StateDb {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO owned_key_records (file_id, record) VALUES (?1, ?2)
-                 ON CONFLICT(file_id) DO UPDATE SET record = excluded.record",
+                 ON CONFLICT(file_id) DO UPDATE SET record = excluded.record WHERE record IS NOT excluded.record",
             )?;
             for row in rows {
                 let record =
@@ -222,9 +222,14 @@ impl StateDb {
     }
     /// Insert or update a row keyed by `file_id`. ON CONFLICT replaces
     /// the entire row except the primary key.
+    ///
+    /// The row and its line in the change log are one commit here, as in every writer below: one write to the disk in place
+    /// of four, and a stop in between never leaves a change that Finder is not told of.
     pub fn upsert_file(&self, e: &FileEntry) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        upsert_file_conn(&conn, e)
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_file_conn(&tx, e)?;
+        tx.commit()
     }
     /// Spec 2026-10-09 §7.2 (final review): insert or update a row and write its contract
     /// (parent, namespace, kind and the rest) in ONE transaction. Where a row is listed is
@@ -749,47 +754,51 @@ impl StateDb {
     /// `file_id` doesn't exist; callers should pair with `upsert_file`
     /// when they want create-or-update semantics.
     pub fn set_status(&self, file_id: &str, status: FileStatus) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Task 1697: a status flip changes the item's metadata (isUploaded
         // gating etc.) — record it so the replica's metadata version moves.
         // A no-op flip records nothing (compare first).
-        let old_status: Option<String> = conn
-            .query_row("SELECT status FROM files WHERE file_id = ?1", params![file_id], |row| {
-                row.get(0)
-            })
+        let old_status: Option<String> = tx
+            .prepare_cached("SELECT status FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |row| row.get(0))
             .optional()?;
         // Win-16: a row made online only has no bytes here, so its counted bytes go with it (the size-mismatch fix
         // and a streamed fetch that did not land whole flip rows back this way). Any other flip keeps them: an edit's
         // upload leaves the bytes on disk, and its landing puts the row back to `local` without counting them again.
-        conn.execute(
+        tx.prepare_cached(
             "UPDATE files SET status = ?1,
                  cache_path = CASE WHEN ?1 = 'cloud_only' THEN NULL ELSE cache_path END,
                  cache_bytes = CASE WHEN ?1 = 'cloud_only' THEN 0 ELSE cache_bytes END
              WHERE file_id = ?2",
-            params![status.as_str(), file_id],
-        )?;
+        )?
+        .execute(params![status.as_str(), file_id])?;
         if old_status.as_deref() != Some(status.as_str()) {
-            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
-        Ok(())
+        tx.commit()
     }
     /// [`Self::set_status`], only while the row's status is `expected`: a writer that set the
     /// status itself (a hydrate's `Downloading`) never writes over a status another writer set
     /// meanwhile (spec §9.2). One statement. A flip is recorded for the system. Returns whether
     /// the row changed.
     pub fn set_status_if(&self, file_id: &str, expected: FileStatus, status: FileStatus) -> Result<bool> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Win-16: as [`Self::set_status`], a row made online only loses its counted bytes.
-        let changed = conn.execute(
-            "UPDATE files SET status = ?3,
-                 cache_path = CASE WHEN ?3 = 'cloud_only' THEN NULL ELSE cache_path END,
-                 cache_bytes = CASE WHEN ?3 = 'cloud_only' THEN 0 ELSE cache_bytes END
-             WHERE file_id = ?1 AND status = ?2",
-            params![file_id, expected.as_str(), status.as_str()],
-        )? == 1;
+        let changed = tx
+            .prepare_cached(
+                "UPDATE files SET status = ?3,
+                     cache_path = CASE WHEN ?3 = 'cloud_only' THEN NULL ELSE cache_path END,
+                     cache_bytes = CASE WHEN ?3 = 'cloud_only' THEN 0 ELSE cache_bytes END
+                 WHERE file_id = ?1 AND status = ?2",
+            )?
+            .execute(params![file_id, expected.as_str(), status.as_str()])?
+            == 1;
         if changed && expected != status {
-            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
+        tx.commit()?;
         Ok(changed)
     }
     /// Whether a change of the shared item `file_id` waits here, or a trash of a folder it is in: what is in a folder that
@@ -910,7 +919,8 @@ impl StateDb {
         rows.sort_by_key(|row| std::cmp::Reverse(row.path.trim_matches('/').split('/').count()));
         let mut gone = Vec::new();
         let parent_of = |file_id: &str| -> Result<Option<String>> {
-            tx.query_row("SELECT parent_id FROM files WHERE file_id = ?1", params![file_id], |at| at.get(0))
+            tx.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
+                .query_row(params![file_id], |at| at.get(0))
         };
         for row in rows {
             let Some(inside) = only_deleted_in_conn(&tx, root, &row.file_id, deleted)? else {
@@ -929,7 +939,8 @@ impl StateDb {
             if went == 1 {
                 for item in inside {
                     let folder = parent_of(&item.file_id)?;
-                    tx.execute("DELETE FROM files WHERE file_id = ?1", params![item.file_id])?;
+                    tx.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
+                        .execute(params![item.file_id])?;
                     record_file_change_conn(&tx, &item.file_id, FpChangeKind::Deleted, folder)?;
                     gone.push(item);
                 }
@@ -950,8 +961,9 @@ impl StateDb {
         object_version_id: Option<&str>,
         size: Option<i64>,
     ) -> Result<bool> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let changed = conn.execute(
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE files SET current_version = ?2, current_object_version_id = ?3,
                               size_bytes = COALESCE(?4, size_bytes)
              WHERE file_id = ?1 AND namespace = 'shared_with_me' AND item_kind = 'file'
@@ -961,23 +973,26 @@ impl StateDb {
             params![file_id, version, object_version_id, size],
         )? == 1;
         if changed {
-            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
+        tx.commit()?;
         Ok(changed)
     }
     /// §9.1 (m-8): a Finder write's attempt marks its row `Uploading`, except a `Trashing` row,
     /// which keeps its trash presentation. One statement, so a trash applied meanwhile is never
     /// overwritten. A flip is recorded for the system, as [`Self::set_status`] does.
     pub fn set_uploading_unless_trashing(&self, file_id: &str) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let flipped = conn.execute(
-            "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status NOT IN ('uploading', 'trashing')",
-            params![file_id],
-        )?;
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let flipped = tx
+            .prepare_cached(
+                "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status NOT IN ('uploading', 'trashing')",
+            )?
+            .execute(params![file_id])?;
         if flipped == 1 {
-            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
-        Ok(())
+        tx.commit()
     }
     /// Task 1640 (review F1): bytes of a version nobody can name are (or may be) on disk: a
     /// download that named no version. The file's content is not known: never agreed, never sent.
@@ -1113,15 +1128,17 @@ impl StateDb {
     /// from corrupting the column.
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn set_size_bytes(&self, file_id: &str, size_bytes: i64) -> Result<usize> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let updated = conn.execute(
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE files SET size_bytes = ?1 WHERE file_id = ?2",
             params![size_bytes.max(0), file_id],
         )?;
         // Task 1697: a size change moves the metadata version — record it.
         if updated > 0 {
-            record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
         }
+        tx.commit()?;
         Ok(updated)
     }
     /// How many rows (files and folders) have `status`, counted in `idx_status` alone (task 2243). The windows poll it
@@ -1540,8 +1557,10 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
              ON CONFLICT(path) DO UPDATE SET completed = 1",
             params![file_id],
         )?;
-        conn.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![file_id])?;
-        conn.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
+        conn.prepare_cached("DELETE FROM operation_queue WHERE file_id = ?1")?
+            .execute(params![file_id])?;
+        conn.prepare_cached("DELETE FROM files WHERE file_id = ?1")?
+            .execute(params![file_id])?;
     }
     drop_orphaned_upload_resumes(conn)?;
     Ok(())

@@ -1116,8 +1116,11 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         tracing::info!(done, ms, "quit: engine stop");
     }
 
+    /// Sync starts again as at the app's start; a stop that outlived the quit's budget ends first (the engine's own turn).
     fn resume_after_cancelled_quit(&self) {
-        log("NotWired(resume_after_cancelled_quit)");
+        if self.start_sync().is_err() {
+            log("sync was not started after a shutdown that did not go on");
+        }
     }
 
     /// The away lock: the engine compares and locks (`engine_host/away.rs`).

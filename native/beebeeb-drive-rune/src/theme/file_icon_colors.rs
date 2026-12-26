@@ -32,19 +32,19 @@ fn hex(s: &str) -> rune::Color {
 }
 
 pub fn tint_color(tint: Tint, dark: bool) -> rune::Color {
-    let t = tokens::theme(dark);
+    let t = || tokens::theme(dark);
     match tint {
-        Tint::Folder => t.accent,
+        Tint::Folder => t().accent,
         Tint::Pdf => hex("#dc2626"),
         Tint::Word => hex("#2563eb"),
         Tint::Excel => hex("#16a34a"),
         Tint::PowerPoint => hex("#ea580c"),
-        Tint::Image => t.accent_deep,
+        Tint::Image => t().accent_deep,
         Tint::Video => hex("#9333ea"),
         Tint::Audio => hex("#db2777"),
         Tint::Code => hex("#0d9488"),
         Tint::Archive => hex(if dark { "#a14e20" } else { "#92400e" }),
-        Tint::Data | Tint::Default => t.text_tertiary,
+        Tint::Data | Tint::Default => t().text_tertiary,
         Tint::Markdown => hex("#0f766e"),
         Tint::Design => hex("#a855f7"),
     }

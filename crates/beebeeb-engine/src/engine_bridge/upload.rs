@@ -357,6 +357,7 @@ impl EngineBridge {
                     plaintext_size,
                     op.base_version,
                 );
+                super::chunk_lanes::plan_for_lanes(&mut init_request);
                 if !is_create {
                     // From the row as the server holds it now, as core's client does: the counter
                     // of the new version must follow the SERVED one (`row_material` remembers it),
@@ -1056,7 +1057,7 @@ impl EngineBridge {
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
                     progress.update(crate::transfer_progress::uploaded_bytes(
-                        acked.committed,
+                        acked.done,
                         chunk_size as u64,
                         payload_total,
                     ));
@@ -1455,13 +1456,7 @@ impl EngineBridge {
         pin: beebeeb_core::chunk_stream::ExpectedChunkFormat,
     ) -> Result<(), EngineError> {
         let uploads = prepare_thumbnail_uploads_with_pin(payload_path, mime_type, file_key, pin)?;
-        for upload in uploads {
-            self.api
-                .upload_thumbnail(server_file_id.as_str(), upload.variant.label(), &upload.encrypted)
-                .await
-                .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
-        }
-        Ok(())
+        send_thumbnails(&self.api, server_file_id.as_str(), &uploads).await
     }
 
     /// The journal row that defers a create's native stamping past the landing, or `None`
@@ -1511,6 +1506,21 @@ impl EngineBridge {
             review: None,
         }))
     }
+}
+
+/// The thumbnails of one file, side by side: each is one small request, and the file's lane waits for the last of them.
+pub(super) async fn send_thumbnails(
+    api: &ApiClient,
+    server_file_id: &str,
+    uploads: &[PreparedThumbnailUpload],
+) -> Result<(), EngineError> {
+    futures_util::future::try_join_all(uploads.iter().map(|upload| async move {
+        api.upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
+            .await
+            .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))
+    }))
+    .await?;
+    Ok(())
 }
 
 /// The leaf of the save-as-new item a request row's edit becomes: the row's

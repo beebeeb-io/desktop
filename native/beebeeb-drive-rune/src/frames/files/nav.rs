@@ -55,6 +55,7 @@ pub fn up_depth(s: &State) -> usize {
 pub fn back(s: &mut State, tx: &mut Tx) -> bool {
     let moved = s.back();
     if moved {
+        s.place_list(tx);
         focus_list(s, tx);
     }
     moved
@@ -64,6 +65,7 @@ pub fn back(s: &mut State, tx: &mut Tx) -> bool {
 pub fn forward(s: &mut State, tx: &mut Tx) -> bool {
     let moved = s.forward();
     if moved {
+        s.place_list(tx);
         focus_list(s, tx);
     }
     moved
@@ -76,6 +78,7 @@ pub fn up(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     };
     s.open_crumb(index);
+    s.place_list(tx);
     focus_list(s, tx);
     true
 }

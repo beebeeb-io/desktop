@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::backup_protect::BackupsTree;
-use beebeeb_engine::drive_v2::model as drive_model;
 use beebeeb_engine::engine_status::{EngineStatusView, REASON_AUTH, REASON_ENGINE_ERROR};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::state_db::{FileStatus, LocalActivityKind, ParkExit, StateDb};
@@ -76,6 +75,13 @@ impl<C: CredentialStores> EngineTraySource<C> {
             not_shared: None,
             update: None,
             storage: Arc::default(),
+        }
+    }
+
+    /// Asks Beebeeb for the account's storage, so the flyout knows it when it first opens. Nothing of this PC is read.
+    pub fn ask_storage(&self) {
+        if gate_of(self.live.engine.view().gate) == Gate::Ready {
+            let _ = self.storage();
         }
     }
 
@@ -328,7 +334,10 @@ pub(super) fn say_how_far(local: &mut Local, so_far: &[(String, u64, u64)]) {
 /// so a file the database has as uploading or downloading is listed as on its way. Every read is bounded:
 /// counts, and at most `MAX_ROWS + HIDDEN_SLACK` rows of each kind. A read that fails counts as nothing.
 pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
-    let counts = drive_model::sync_counts(db);
+    // Not `sync_counts`: it also counts what is on this PC and what is online only, which is every item there is.
+    let with_status = |status| db.count_by_status(status).unwrap_or(0);
+    // Nothing of these is on its way, whatever their row says.
+    let resting = db.resting_uploads().unwrap_or_default();
     let hold = db.queue_hold_summary().ok();
     let count = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
     let mut gave_up = hold.as_ref().map_or(0, |hold| count(hold.gave_up));
@@ -349,8 +358,6 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     let mut rows: Vec<Row> = Vec::new();
     if moving {
         let newest = db.newest_file_rows(read).unwrap_or_default();
-        // Nothing of these is on its way, whatever their row says.
-        let resting = db.resting_uploads().unwrap_or_default();
         rows.extend(newest.into_iter().filter_map(|(entry, _)| {
             let bytes = u64::try_from(entry.size_bytes).unwrap_or(0);
             let kind = match entry.status {
@@ -441,10 +448,10 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     rows.truncate(MAX_ROWS);
 
     Local {
-        // Not wired: the engine counts files and folders together (`sync_counts`); counting the files alone
+        // Not wired: the engine counts files and folders together (`count_by_status`); counting the files alone
         // reads every row, too slow for each refresh of the flyout.
         files: None,
-        conflicts: counts.conflicts,
+        conflicts: with_status(FileStatus::Conflict),
         gave_up: gave_up.saturating_add(not_synced),
         undecided,
         unsent: hold.as_ref().map_or(0, |hold| count(hold.waiting)),
@@ -454,7 +461,8 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
                 .filter(|group| group.reason == "quota")
                 .fold(0, |held, group| held.saturating_add(count(group.count)))
         }),
-        moving: counts.moving,
+        moving: with_status(FileStatus::Downloading)
+            + with_status(FileStatus::Uploading).saturating_sub(resting.len() as u32),
         rows,
     }
 }

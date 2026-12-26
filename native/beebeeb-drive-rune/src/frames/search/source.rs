@@ -126,6 +126,11 @@ pub trait SearchSource {
     fn search(&self, query: &str, narrow: Narrow) -> Answer;
     /// The details panel's facts of the result with this id; `None`: not known, and no panel.
     fn details(&self, id: &str) -> Option<Details>;
+    /// The size in bytes of the result with this id and when it changed (unix seconds), for the order of the results: a draw
+    /// asks it of every result, so from what is held. `None`: not known here.
+    fn size_and_time(&self, _id: &str) -> Option<(i64, i64)> {
+        None
+    }
     /// Try again after search was unavailable: a source that builds an index builds it again now. Never from a draw.
     fn rebuild(&mut self) {}
     /// Search opened: a source that reads late reads now, when what it holds is old. Never from a draw.
@@ -133,7 +138,7 @@ pub trait SearchSource {
     /// Search is closed: nothing is built or retried on its behalf until it opens again.
     fn closed(&mut self) {}
     /// The words in the field or the pill changed: a source that answers late starts on this query now, and
-    /// `search` says `Searching` until it has it. Never from a draw.
+    /// `search` says `Searching` until it has it, or gives the result before it for a moment. Never from a draw.
     fn ask(&mut self, _query: &str, _narrow: Narrow) {}
     /// What arrived since the last poll (`frames::search::poll`).
     fn pump(&mut self) -> Pumped {

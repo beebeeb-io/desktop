@@ -277,6 +277,33 @@ pub fn is_alt_enter(ev: &KeyEvent) -> bool {
     ev.key == rune::Key::Enter && m.alt && !m.cmd && !m.ctrl && !m.shift && !m.logo
 }
 
+/// The window was laid out: its size, for what fits itself to it. In the view only what stands open reads it (a menu, a
+/// dialog, a preview that needs a connection): with none of them a window being resized is not built a second time in
+/// every frame.
+#[allow(dead_code)] // for the windows of Files, Search and Shared
+pub fn on_window_size(s: &mut State, [_, _, w, h]: [f32; 4], tx: &mut Tx) {
+    s.actions.window = (w, h);
+    let open = s.actions.menu.is_some()
+        || s.actions.dialog.is_some()
+        || s.frames.shared.dialog.is_some()
+        || s.global.blocked_preview.is_some();
+    if !open {
+        tx.live_only();
+    }
+}
+
+/// Alt+Shift+P: the details panel, as the menus say. On a Mac the Option key makes another sign of the letter (a US
+/// keyboard types "∏"), so there the key is known by what it types alone.
+#[allow(dead_code)] // for the keys of Files, Search and the viewers
+pub fn is_details_key(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    let p = match &ev.key {
+        rune::Key::Text(t) => t.eq_ignore_ascii_case("p") || (cfg!(target_os = "macos") && tx.key_base() == Some('p')),
+        _ => false,
+    };
+    p && m.alt && m.shift && !m.cmd && !m.ctrl && !m.logo
+}
+
 /// Space, alone.
 pub fn is_space(ev: &KeyEvent) -> bool {
     plain(ev) && matches!(&ev.key, rune::Key::Text(t) if t == " ")
