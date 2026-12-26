@@ -1718,8 +1718,9 @@ use telemetry::*;
 mod beside_pull;
 use beside_pull::{BesidePull, PullLock};
 
-mod soon; // A change made here, and a wake-up from sleep, do not wait for the next tick.
+mod soon; // A change made here, a wake-up from sleep and a window that opens do not wait for the next tick.
 use soon::run_soon;
+pub use soon::window_in_front;
 
 mod lifecycle;
 pub(crate) use lifecycle::with_startup_guard;
