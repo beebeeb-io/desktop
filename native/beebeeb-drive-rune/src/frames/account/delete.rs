@@ -88,19 +88,50 @@ pub(super) fn settle(ui: &mut AccountUi, serial: u64, answered: DeletionAnswered
         }
         _ => {
             let left = ui.pages.delete.left.take_if(|(waits_for, _)| *waits_for == serial);
-            let source = ui.source.as_deref_mut()?;
-            match (left, answered) {
-                (Some((_, ask)), DeletionAnswered::Password(Ok(confirmation))) => {
-                    // The person confirmed it with the password: leaving the page takes nothing back.
-                    if let DeletionStarted::Now(answered) = source.deletion_call(ask_call(ask, confirmation)) {
-                        source.deletion_unseen(answered);
+            let Some((_, ask)) = left else {
+                ui.source.as_deref_mut()?.deletion_unseen(answered);
+                return None;
+            };
+            let answered = match answered {
+                // The person confirmed it with the password: leaving the page takes nothing back.
+                DeletionAnswered::Password(Ok(confirmation)) => {
+                    match ui.source.as_deref_mut()?.deletion_call(ask_call(ask, confirmation)) {
+                        DeletionStarted::Later(serial) => {
+                            ui.pages.delete.left = Some((serial, ask));
+                            return None;
+                        }
+                        DeletionStarted::Now(answered) => answered,
                     }
                 }
-                (_, answered) => source.deletion_unseen(answered),
-            }
-            None
+                answered => answered,
+            };
+            left_ended(ui, ask, answered)
         }
     }
+}
+
+/// How a cancel or an undo ended whose page was left.
+fn left_ended(ui: &mut AccountUi, ask: DeletionAsk, answered: DeletionAnswered) -> Option<&'static str> {
+    let ended = match answered {
+        DeletionAnswered::Ended(ended) => ended,
+        DeletionAnswered::Password(Err(why)) => Err(why),
+        _ => return None,
+    };
+    let words = match (ask, ended) {
+        (_, Ok(Deletion::None)) => {
+            // The deletion's page is open again: it says so, as if it was never left.
+            let here = matches!(ui.pane, Pane::DeleteLink | Pane::DeleteScheduled) && !ui.pages.delete.waits();
+            return if here { ask_ended(ui, ask, Ok(Deletion::None)) } else { None };
+        }
+        (_, Ok(Deletion::LinkSent)) => return None,
+        // NotConfirmed too: the session can have turned while the cancel was out, and it may have landed.
+        (DeletionAsk::Undo, Err(Refused::Unconfirmed | Refused::NotConfirmed)) => "Undoing the deletion could not be confirmed",
+        (DeletionAsk::Cancel, Err(Refused::Unconfirmed | Refused::NotConfirmed)) => "Cancelling the deletion could not be confirmed",
+        (DeletionAsk::Undo, _) => "The deletion of your account was not undone",
+        (DeletionAsk::Cancel, _) => "The deletion of your account was not cancelled",
+    };
+    ui.pages.delete.not_done = Some(words);
+    None
 }
 
 /// The answer of the press `step`: the frame to show next (`None`: stay).
@@ -788,6 +819,7 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
     if ui.pages.delete.waits() {
         return None;
     }
+    ui.pages.delete.not_done = None;
     let f = &mut ui.form;
     if f.current.text.is_empty() {
         f.problem = Some(Problem::WrongPassword);
@@ -900,14 +932,22 @@ pub struct Local {
     /// The press that is out, with the number of its call: only that call's answer is taken in. Gone when the page is left
     /// (`AccountUi::show`).
     out: Option<(u64, Step)>,
-    /// The cancel or undo whose page was left while its password was being checked: it still goes out.
+    /// The cancel or undo whose page was left while its password was being checked: it still goes out. Held until the
+    /// cancel or undo itself is answered.
     left: Option<(u64, DeletionAsk)>,
+    /// A left cancel or undo that did not go through, said wherever the person is (late::over).
+    pub(super) not_done: Option<&'static str>,
 }
 
 impl Local {
     /// Whether a press is out: no second one is made.
     pub(super) fn waits(&self) -> bool {
         self.out.is_some()
+    }
+    /// The session ended: nothing that was left is for the next one.
+    pub(super) fn forget_left(&mut self) {
+        self.left = None;
+        self.not_done = None;
     }
     /// The page was left: no page takes in what is out. A cancel or undo the person confirmed goes on ([`settle`]).
     pub(super) fn leave(&mut self) {

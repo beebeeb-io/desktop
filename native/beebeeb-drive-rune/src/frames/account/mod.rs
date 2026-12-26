@@ -424,6 +424,7 @@ pub fn end_flows(s: &mut State) {
     // A sign-out that waited for its answer: the session it was for is over, its late answer is the source's to drop.
     ui.signing_out = security_overview::SigningOut::default();
     ui.show(Pane::root(ui.pane.section()).unwrap_or(Pane::Account));
+    ui.pages.delete.forget_left();
 }
 
 /// The window went to the notification area: a deletion that waits on the notice about a store's plan, or goes on
