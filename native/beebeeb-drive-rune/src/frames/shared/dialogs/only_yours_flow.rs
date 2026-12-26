@@ -242,8 +242,8 @@ impl SharedUi {
         }
     }
 
-    /// Not now: written down for what the question shows of this folder (what still uploads was no choice), then the
-    /// next folder, or the dialog closes. Returns the line that says so.
+    /// Not now: written down for what the question shows of this folder (what still uploads, or has a name that can't be
+    /// read yet, was no choice), then the next folder, or the dialog closes. Returns the line that says so.
     fn only_yours_not_now(&mut self) -> Option<String> {
         self.fields.access_menu = None;
         let held = &self.fields.only_yours;
@@ -256,7 +256,8 @@ impl SharedUi {
                 .shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading))
+                // Can be shared later: that was no choice. What never can be here is not shown again.
+                .filter(|item| !matches!(item.can_share, Err(WhyNot::Uploading | WhyNot::NameUnreadable)))
                 .map(|item| item.id.clone())
                 .chain(ask.left_out.iter().cloned())
                 .collect();

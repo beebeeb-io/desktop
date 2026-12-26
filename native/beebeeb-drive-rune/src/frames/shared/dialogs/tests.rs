@@ -1188,6 +1188,12 @@ fn the_question_takes_enter_and_escape_as_not_now_and_share_sends_the_choice() {
     let mut rt = runtime(super::only_yours::dw_0535);
     press(&mut rt, Key::Escape);
     assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2", "f4"]))]);
+    // Nor was one whose name can't be read yet.
+    let mut rt = runtime(super::only_yours::dw_0535);
+    rt.state.frames.shared.fields.only_yours.asks[0].shown.items[3].can_share =
+        Err(beebeeb_engine::app::shares_api::WhyNot::NameUnreadable);
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2"]))]);
     // Two folders (DW-0534): every folder is written down, one after the other.
     let mut rt = runtime(super::only_yours::dw_0534);
     press(&mut rt, Key::Escape);
