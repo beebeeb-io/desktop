@@ -144,7 +144,7 @@ impl<C: CredentialStores> Engine<C> {
         let now = unix_now();
         let (queue, sizes, queued) = state
             .with(
-                |db| -> Result<(Vec<UnsentChange>, HashMap<String, i64>, i64), rusqlite::Error> {
+                |db| {
                     let page = db.unsent_changes(0, PAGE, now)?;
                     let wanted: Vec<UnsentChange> = page
                         .items
@@ -152,7 +152,7 @@ impl<C: CredentialStores> Engine<C> {
                         .filter(|c| !c.backup && c.file_id.is_some() && matches!(c.kind, "new_file" | "edit"))
                         .collect();
                     let ids: Vec<String> = wanted.iter().filter_map(|c| c.file_id.clone()).collect();
-                    Ok((wanted, db.sizes_of(&ids)?, page.total))
+                    Ok::<_, rusqlite::Error>((wanted, db.sizes_of(&ids)?, page.total))
                 },
             )?
             .map_err(|_| LocalStateRefused::Unreadable)?;

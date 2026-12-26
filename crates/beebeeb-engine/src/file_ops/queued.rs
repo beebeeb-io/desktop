@@ -454,11 +454,18 @@ pub fn duplicate(
     };
     // Every file of the tree is checked before the first create: no partial copy for a file that is too large.
     check_copyable(db, entry)?;
+    // A file's bytes can take minutes to come: its copy is named after that. Another copy of the same file can have
+    // taken a name meanwhile.
+    let held = if entry.is_dir() { None } else { Some(held_bytes(&bytes_of(entry)?)?) };
     let mut names = Names::default();
     for attempt in 1..1000 {
         let candidate = copy_name(&name, attempt);
         if names.taken(db, parent.as_ref(), &candidate) {
             continue;
+        }
+        if let Some(held) = &held {
+            ids.push(create_file_from(bridge, parent.as_ref(), &candidate, held, &mut names)?);
+            return Ok(());
         }
         copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, ids, &mut names)?;
         return Ok(());
@@ -495,11 +502,9 @@ fn copy_tree(
 ) -> Result<(), DriveError> {
     let db = bridge.db();
     if !entry.is_dir() {
-        // The bytes can take minutes to come: the folder's names are read after that, never those from before. Another
-        // copy of the same file can have taken this one meanwhile.
+        // Names read before the bytes came are read again when that took long ([`NAMES_STAND_FOR`]).
         let held = held_bytes(&bytes_of(entry)?)?;
-        ids.push(create_file_from(bridge, parent, name, &held, &mut Names::default())?);
-        names.add(parent, name);
+        ids.push(create_file_from(bridge, parent, name, &held, names)?);
         return Ok(());
     }
     let id = create_folder_in(bridge, parent, name, names)?;
