@@ -454,12 +454,12 @@ impl Connection {
         let response = on_blocking_pool(move || {
             let _permit = permit;
             let read = std::time::Instant::now();
-            let items = list_file_provider_items(&db, container_id.as_str());
+            let items = read_container_items(&db, container_id.as_str());
             (items, read.elapsed().as_millis())
         })
         .await;
         match response {
-            Some((items, ms)) => {
+            Some((Ok(items), ms)) => {
                 if ms + waited_ms > SLOW_LISTING_MS {
                     eprintln!("finder: listing rows={} ms={ms} waited_ms={waited_ms}", items.len());
                     tracing::info!(
@@ -471,15 +471,18 @@ impl Connection {
                 }
                 IpcResponse::FileProviderItems { items }
             }
-            None => engine_busy(),
+            Some((Err(_), _)) | None => engine_busy(),
         }
     }
 
     /// mac-258: one child by name and kind, for the `.mayAlreadyExist` check.
     async fn find_child(&self, container_id: ContainerId, filename: String, kind: String) -> IpcResponse {
         let db = self.db.clone();
-        on_blocking_response(move || IpcResponse::FileProviderChild {
-            item: find_file_provider_child(&db, container_id.as_str(), &filename, &kind),
+        on_blocking_response(move || {
+            match find_file_provider_child(&db, container_id.as_str(), &filename, &kind) {
+                Ok(item) => IpcResponse::FileProviderChild { item },
+                Err(_) => engine_busy(),
+            }
         })
         .await
     }
@@ -695,7 +698,7 @@ impl Connection {
         // converges, so the row alone cannot say "deleted" (task 1684).
         forget_dedup_for_item(&self.write_dedup, &file_id);
         let (db, bridge) = (self.db.clone(), self.bridge.clone());
-        on_blocking_response(move || {
+        on_blocking_pool(move || {
             let queued = if for_good {
                 bridge.queue_finder_delete_for_good(file_id.as_str(), base_version_identifier)
             } else {
@@ -704,6 +707,7 @@ impl Connection {
             write_outcome_response("delete", &db, queued.map(crate::engine_bridge::FpWrite::plain))
         })
         .await
+        .unwrap_or_else(write_unanswered)
     }
 
     async fn fetch_thumbnail(&self, file_id: ItemId, dest_path: String, max_dimension: u32) -> IpcResponse {
@@ -833,7 +837,7 @@ async fn on_blocking_response(work: impl FnOnce() -> IpcResponse + Send + 'stati
     on_blocking_pool(work).await.unwrap_or_else(engine_busy)
 }
 
-fn engine_busy() -> IpcResponse {
+pub(super) fn engine_busy() -> IpcResponse {
     IpcResponse::Error {
         message: "the engine could not answer; try again".into(),
     }
@@ -868,5 +872,7 @@ async fn run_write(
     work: impl FnOnce() -> IpcResponse + Send + 'static,
 ) -> IpcResponse {
     let runtime = tokio::runtime::Handle::current();
-    on_blocking_response(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work))).await
+    on_blocking_pool(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work)))
+        .await
+        .unwrap_or_else(write_unanswered)
 }
