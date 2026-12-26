@@ -24,7 +24,7 @@ use super::tray_tip_window::{self, TipState};
 use super::window_state::{self, Observed, SavedWindows};
 use super::{registry, surfaces};
 use crate::State;
-use crate::frames::files::reread::ReadFor;
+use crate::frames::files::reread::{Opening, ReadFor};
 use crate::frames::global::sync_off::SyncOff;
 use crate::ui::sidebar::SidebarSection;
 
@@ -761,12 +761,13 @@ pub(crate) fn follow_notification_clicks(s: &mut State) {
     }
 }
 
-/// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
-/// (`history::nav`): the menu is told only when the answer changes.
+/// macOS: the menu bar's pause item follows the engine's state, and View › Back, Forward and Enclosing Folder follow the
+/// arrows of the window in front (`history::nav`): the menu is told only when the answer changes.
 #[cfg(target_os = "macos")]
 fn follow_menu(s: &State) {
     if let Some(main) = &s.shell.wiring.main {
-        super::macos_menu::set_nav(main, super::history::nav(s));
+        let (paused, nav) = (s.shell.tray_inputs.paused, super::history::nav(s));
+        super::macos_menu::follow(main, super::macos_menu::Shown { paused, nav });
     }
 }
 
@@ -790,7 +791,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::update_notice::follow(s);
-    changed |= super::crash_notice::poll(s);
+    changed |= super::crash_notice::poll(s, tx);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
     // The account switcher's list, when a request of it ended.
@@ -1255,7 +1256,11 @@ fn on_gate_change(s: &mut State) {
         super::state::load(s.source.as_ref(), None)
     } else {
         // A gate that opened in the running app: its root is read on the worker ([`take_folder_read`]); until it
-        // answers the window holds the empty root, never the earlier session's rows.
+        // answers the window holds the empty root, never the earlier session's rows, and says nothing of how many
+        // items it has, as at a folder's opening.
+        if ready {
+            s.folder_reads.opening = Some(Opening { cached: false, known: None });
+        }
         let root = crate::source::Crumb {
             id: None,
             name: "Files".into(),
@@ -1416,6 +1421,9 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
     let Some((asked, read, error)) = s.folder_reads.take() else {
         return s.lose_read();
     };
+    if asked.kind == ReadFor::Gate {
+        s.folder_reads.opening = None;
+    }
     if !super::session_gate::open(s) || asked.account.as_deref() != s.shell.app.account() {
         return false;
     }

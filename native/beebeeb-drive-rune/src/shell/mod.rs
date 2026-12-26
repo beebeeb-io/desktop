@@ -331,6 +331,10 @@ pub fn run() {
         }
     };
     let plan = instance::plan(&launch, claim, identity);
+    // The window's graphics device is made beside the opening of the engine, not after it (a Mac; nothing elsewhere).
+    if matches!(plan, Plan::BeTheApp) {
+        rune::prewarm_gpu();
+    }
     // The real engine: only for the one instance that is the app (after the claim, so a second launch never
     // opens a second handle), never in a tooling run and never beside `--db` (a dev build's read-only look at
     // one state.db). A handle that cannot be opened ends the start: the window never shows the fixture's
@@ -344,6 +348,17 @@ pub fn run() {
     } else {
         None
     };
+    // A start behind the lock screen: whether this Mac can ask for a finger is known by the time that screen does.
+    if real_engine
+        .as_ref()
+        .is_some_and(|(opened, _)| opened.gate == beebeeb_engine::signin::gate::GateState::ScreenLocked)
+    {
+        biometrics::ask_ahead();
+    }
+    // What the window opens on is read while the window itself is still being made.
+    let first_reads = real_engine
+        .as_ref()
+        .and_then(|(opened, _)| state::FirstReads::start(&opened.engine));
     // Every system: what a run before this one kept of unsent changes, and nobody was told of, is told in this one.
     if let Some((opened, _)) = &real_engine {
         opened.engine.recall_lost_folder_word();
@@ -516,14 +531,10 @@ pub fn run() {
             main_app = main_app.turn_scope(|_| {}, |s| crate::frames::viewers::unsaved_guard::publish(s));
         }
         flyout_app = flyout_app.keep_running();
-        tray_tip_app = tray_tip_app.keep_running();
+        // Made when the guide opens it, once per account: a start does not make a hidden one.
+        tray_tip_app = tray_tip_app.windowless();
         if !show_window {
             main_app = main_app.windowless();
-            // A start with no window has no Dock icon (menu-bar-and-windows.md §3 rule 5).
-            #[cfg(target_os = "macos")]
-            {
-                main_app = main_app.accessory();
-            }
         }
     }
     let (main, flyout_handle, tray_tip_handle) = (main_app.handle(), flyout_app.handle(), tray_tip_app.handle());
@@ -547,8 +558,6 @@ pub fn run() {
         capture_file,
         hide_from_capture,
     };
-    #[cfg(target_os = "macos")]
-    let menu_actions = actions.clone();
     let (shell_actions, shell_platform) = (actions.clone(), platform.clone());
     let init_engine = real_engine
         .as_ref()
@@ -582,7 +591,7 @@ pub fn run() {
         match (source, init_engine) {
             (Some(source), _) => state::init_from(shell, source, None),
             (None, Some((engine, live))) => {
-                let mut s = state::init_on_engine(shell, engine.clone());
+                let mut s = state::init_on_engine_with(shell, engine.clone(), first_reads);
                 // The first run on this PC, when it is still to do (`engine_host::setup`).
                 state::wire_first_run(&mut s, engine, &live);
                 s
@@ -604,9 +613,6 @@ pub fn run() {
             Err(error) => host::log(format!("start at login was not checked ({error})")),
         }
         // Runs on the UI thread once the event loop is up, window or not.
-        // macOS: the app menu's pause item follows the engine's state (Resume Sync while paused).
-        #[cfg(target_os = "macos")]
-        macos_menu::follow_pause(main.clone(), menu_actions);
         #[cfg(target_os = "macos")]
         {
             let handle = main.clone();
@@ -640,6 +646,15 @@ pub fn run() {
     }
 
     rune::run_windows(move |displays| {
+        // A Mac says only here that the login started the app: the b in the menu bar and nothing else, so no window and no
+        // Dock icon (menu-bar-and-windows.md §3 rule 5).
+        #[cfg(target_os = "macos")]
+        let main_app = if !tooling && (!show_window || instance::started_at_login()) {
+            main.set_dock_icon(false);
+            main_app.windowless()
+        } else {
+            main_app
+        };
         // The displays as the window may use them: the taskbar's room and the frame left out.
         let work_areas = work_area::os_work_areas();
         let monitors = work_area::usable(&surfaces::monitors(displays), &work_areas);

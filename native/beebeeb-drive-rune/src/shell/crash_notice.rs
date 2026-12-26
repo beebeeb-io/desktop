@@ -21,7 +21,7 @@ use crate::ui::{banner, global_icons, kit};
 pub const WORDS: &str = "Beebeeb closed unexpectedly last time";
 
 /// The poll: the record found at start comes into the window once.
-pub fn poll(s: &mut State) -> bool {
+pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(record) = crash::take_at_start() {
         // Said once: the file goes now (Send a report keeps the text in memory), so it never comes back next start.
         let _ = std::fs::remove_file(&record.path);
@@ -29,21 +29,26 @@ pub fn poll(s: &mut State) -> bool {
         SHOWN_AT.set(None);
         return true;
     }
-    // It waits for what stands before it: its time starts at the first poll that finds it shown, however long ago the
-    // poll before that was (an idle window polls seldom).
-    if !shows(s) {
+    // It waits for what stands before it, and for the window (a start at login opens none): its time starts at the first
+    // poll that finds it shown, however long ago the poll before that was (an idle window polls seldom).
+    if !shows(s) || !s.shell.main_is_visible() {
         SHOWN_AT.set(None);
         return false;
     }
     // Auto-hide: it does not stand over content for minutes.
-    match SHOWN_AT.get() {
-        None => SHOWN_AT.set(Some(std::time::Instant::now())),
-        Some(at) if at.elapsed() >= AUTO_HIDE => {
-            s.crash = None;
-            return true;
+    let left = match SHOWN_AT.get() {
+        None => {
+            SHOWN_AT.set(Some(std::time::Instant::now()));
+            AUTO_HIDE
         }
-        Some(_) => {}
+        Some(at) => AUTO_HIDE.saturating_sub(at.elapsed()),
+    };
+    if left.is_zero() {
+        s.crash = None;
+        return true;
     }
+    // The poll that hides it is asked for: an idle window has none for up to a minute.
+    tx.wake_after(left);
     false
 }
 

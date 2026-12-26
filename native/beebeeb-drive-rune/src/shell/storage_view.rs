@@ -12,9 +12,10 @@ use beebeeb_engine::app::settings_api::AccountCallError;
 
 use super::app::GateState;
 use super::state::State;
+use crate::frames::files::reread::Waker;
 use crate::source::StorageSummary;
 
-/// Reads the signed-in account's storage (the same source the app start asks); it may block on the network.
+/// Reads the signed-in account's storage; it may block on the network, so it never runs on the window's thread.
 pub type StorageReader = Arc<dyn Fn() -> Result<StorageSummary, AccountCallError> + Send + Sync>;
 
 /// A read in flight, stamped with the account that asked for it.
@@ -55,16 +56,20 @@ pub fn start_read(s: &mut State) {
     if s.shell.app.gate() != GateState::Ready {
         return;
     }
-    let (send, answer) = mpsc::channel();
-    s.storage_pending = Some(Pending { account, answer });
     // The answer wakes the window, as a folder read's does.
-    let wake = s.folder_reads.waker.clone();
+    s.storage_pending = Some(ask(reader, account, s.folder_reads.waker.clone()));
+}
+
+/// Asks for the figure of `account` on a thread of its own; `wake` is called once it answered.
+pub fn ask(reader: StorageReader, account: String, wake: Option<Waker>) -> Pending {
+    let (send, answer) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = send.send(reader());
         if let Some(wake) = wake {
             wake();
         }
     });
+    Pending { account, answer }
 }
 
 /// Beebeeb was reached (`shell::ask_again`): the figure that could not be read without it is read now, the app
