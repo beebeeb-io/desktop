@@ -273,10 +273,12 @@ impl NotSynced {
             return None;
         }
         self.pulses = 0;
+        // What a report may have carried since the last count: a queue step that dropped a change counts by itself.
+        let said = crate::sync_view::NOT_SYNCED.load(Ordering::Relaxed);
         let now = recount_not_synced(db);
-        let before = self.counted.replace(now);
+        let before = self.counted.replace(now).unwrap_or(0);
         // The first count of a run is new only when there is something to say.
-        (before.unwrap_or(0) != now).then(|| tracker.note_change_now()).flatten()
+        (before != now || said != now).then(|| tracker.note_change_now()).flatten()
     }
 }
 

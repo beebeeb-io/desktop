@@ -390,6 +390,9 @@ pub struct DesktopConfig {
     /// reads it at launch, before the reconciler's first check, and removes first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub finder_removal_owed: bool,
+    /// The person turned Beebeeb off in Finder while signed in: no start and no unlock adds it, only "Turn on", or a new sign-in after a sign-out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finder_turned_off: bool,
     /// The last failure, for "Copy details" across a relaunch. Kept last: it serializes as a
     /// TOML table, and a table belongs after the plain values. The `toml` crate we use reorders
     /// on its own (swapping the two fields changes no test result), so this is for the reader and
@@ -549,6 +552,7 @@ impl Default for DesktopConfig {
             kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,
             finder_removal_owed: false,
+            finder_turned_off: false,
             finder_last_failure: None,
         }
     }

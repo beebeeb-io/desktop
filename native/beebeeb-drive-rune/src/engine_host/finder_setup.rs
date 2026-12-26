@@ -74,6 +74,10 @@ pub(crate) trait Session: Send + Sync + 'static {
     fn window_visible(&self) -> bool {
         window_on_screen()
     }
+    /// The person turned Beebeeb off in Finder while signed in.
+    fn turned_off(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -95,6 +99,25 @@ static CURRENT: OnceLock<Running> = OnceLock::new();
 /// back from there at launch before the driver's first check ([`restore_removal_owed`]), so a quit between a failed
 /// removal and the next sign-in never lets that sign-in reuse the old domain.
 static REMOVAL_OWED: AtomicBool = AtomicBool::new(false);
+/// The person turned Beebeeb off in Finder while signed in: no start and no unlock adds it, only "Turn on", or a new
+/// sign-in after a sign-out. Mirrored in `DesktopConfig::finder_turned_off`, read back at launch in `start_real`.
+static TURNED_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Marks or lifts the "Turn off" choice, in memory and in the settings file at `config`. Memory first, so this run
+/// holds the choice even when the write fails.
+fn set_turned_off(config: Option<&Path>, off: bool) {
+    TURNED_OFF.store(off, Ordering::SeqCst);
+    let saved = config.map(|path| {
+        beebeeb_engine::config::DesktopConfig::try_update_at(path, |cfg| {
+            let changed = cfg.finder_turned_off != off;
+            cfg.finder_turned_off = off;
+            (changed, ())
+        })
+    });
+    if !matches!(saved, Some(Ok(_))) {
+        tracing::warn!("finder setup: the Turn off choice could not be saved");
+    }
+}
 
 fn removal_owed_now() -> bool {
     REMOVAL_OWED.load(Ordering::SeqCst)
@@ -354,11 +377,17 @@ pub fn repair() -> Result<(), String> {
 
 /// Settings "Turn on": lifts the hold and checks.
 pub fn turn_on() {
+    if let Some(running) = current() {
+        set_turned_off(running.config_path.as_deref(), false);
+    }
     trigger(Trigger::KeysArrived);
 }
 
 /// Settings "Turn off": removes the location (keeping unsynced files) and holds.
 pub fn turn_off() -> Result<(), String> {
+    if let Some(running) = current() {
+        set_turned_off(running.config_path.as_deref(), true);
+    }
     remove(Trigger::SignOut)
 }
 
@@ -408,6 +437,9 @@ fn lifecycle_tail(_n: usize) -> Vec<String> {
 pub fn session_changed() {
     let Some(running) = current() else { return };
     let now = (running.facts)();
+    if !now.auth && TURNED_OFF.load(Ordering::SeqCst) {
+        set_turned_off(running.config_path.as_deref(), false);
+    }
     let before = std::mem::replace(&mut *LAST_FACTS.lock().unwrap_or_else(PoisonError::into_inner), now);
     match edge(before, now) {
         Some(Edge::KeysArrived) => trigger(Trigger::KeysArrived),
@@ -480,10 +512,10 @@ mod macos {
 
     impl<S: Session> FpHost for FinderHost<S> {
         fn vault_unlocked(&self) -> bool {
-            self.session.facts().keys
+            !self.session.turned_off() && self.session.facts().keys
         }
         fn auth_present(&self) -> bool {
-            self.session.facts().auth
+            !self.session.turned_off() && self.session.facts().auth
         }
         fn removal_owed(&self) -> bool {
             self.session.removal_owed()
@@ -579,6 +611,7 @@ mod macos {
         // Before the driver exists: its `Launch` check must already see a debt a previous run saved (dm-90).
         restore_untold(config.as_ref());
         restore_removal_owed(config.as_ref());
+        TURNED_OFF.store(config.as_ref().is_some_and(|cfg| cfg.finder_turned_off), Ordering::SeqCst);
         let persisted = config.and_then(|cfg| cfg.finder_last_failure);
         *LAST_FACTS.lock().unwrap_or_else(PoisonError::into_inner) = session.facts();
         let (sent, received) = std::sync::mpsc::channel();
@@ -669,6 +702,9 @@ impl<C: beebeeb_engine::app::CredentialStores + 'static> Session for LiveSession
     /// `start_engine`'s refusal work from what this says.
     fn removal_owed(&self) -> bool {
         removal_owed_now()
+    }
+    fn turned_off(&self) -> bool {
+        TURNED_OFF.load(Ordering::SeqCst)
     }
     fn config_path(&self) -> Option<PathBuf> {
         beebeeb_engine::config::DesktopConfig::path_for(self.identity).ok()

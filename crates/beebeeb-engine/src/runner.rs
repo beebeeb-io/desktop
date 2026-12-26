@@ -1644,8 +1644,8 @@ async fn queue_step(
             if outcome.dropped {
                 // The windows read their lists again; not a completed transfer, so nothing is said to be synced. Counted
                 // again now, so the report this tick ends with does not say "Sync stopped" for a change that is gone.
-                tracker.note_change();
                 recount_not_synced(db);
+                tracker.note_change();
             }
             let completed = outcome.completed_op_ids.len() as u32;
             // Task 1697 review fix (T3): ONE signal per tick
@@ -1692,8 +1692,8 @@ async fn mid_tick_step(beside: BesidePull, send_phase: Arc<SendPhaseLink>) {
             #[cfg(target_os = "macos")]
             owe_working_set_signal(&outcome.invalidated_item_ids);
             if outcome.dropped {
-                beside.tracker.note_change();
                 recount_not_synced(beside.bridge.db());
+                beside.tracker.note_change();
             }
             tracing::debug!(
                 completed = outcome.completed_op_ids.len(),
