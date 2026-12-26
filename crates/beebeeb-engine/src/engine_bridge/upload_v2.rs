@@ -784,8 +784,13 @@ impl EngineBridge {
         {
             return Ok(Some(ContentRecord::of(&opened)));
         }
-        let found = self.request_row_keys(&row).await.ok();
-        Ok(found.map(|found| ContentRecord::of(&found.name)))
+        match self.request_row_keys(&row).await {
+            Ok(found) => Ok(Some(ContentRecord::of(&found.name))),
+            Err(error) if matches!(error_http_status(&error), Some(403 | 404 | 410)) => Ok(None),
+            // A request that failed is the queue's to judge, as any other.
+            Err(error) if error_http_status(&error).is_some() || has_transport_cause(&error) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The server holds `sealed` as `file_id`'s name: remember its counter and the name itself

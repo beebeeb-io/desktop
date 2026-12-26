@@ -321,7 +321,7 @@ mod upgrade;
 pub use scope::{AccountScope, normalize_wrap};
 
 #[allow(unused_imports)]
-pub(crate) use requests::{RequestKeys, rename_material};
+pub(crate) use requests::{OPENED_DAY, OPENED_NAME, RequestKeys, rename_material};
 #[allow(unused_imports)]
 pub use requests::{RequestName, RequestNameKey, block_malformed_row, request_envelope, request_upload_fields};
 
@@ -883,6 +883,11 @@ impl crate::engine_bridge::EngineBridge {
             }
             record.member_added |= !row["uploaded_by"].is_null();
             record.blocked_fingerprint = None;
+            // Only this pass writes these two; what the server sent under their names is dropped.
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove(OPENED_NAME);
+                fields.remove(OPENED_DAY);
+            }
             // Review 4 P2-1: a malformed envelope makes only this row unreadable.
             let outcome = self
                 .resolve_envelope(&master, &row, &mut requests, &mut record, id)
@@ -897,6 +902,15 @@ impl crate::engine_bridge::EngineBridge {
                 }));
                 continue;
             };
+            // The name and the day core opened go along with the row, in memory only.
+            if let crate::owner_keys::requests::EnvelopeOutcome::Resolved { metadata, .. } = &outcome
+                && let Some(fields) = row.as_object_mut()
+            {
+                fields.insert(OPENED_NAME.to_string(), metadata.name.clone().into());
+                if let Some(day) = metadata.taken_ms {
+                    fields.insert(OPENED_DAY.to_string(), day.into());
+                }
+            }
             // Review 4 P2-2: carrying but unresolved is never an owner row.
             let unresolved_request = matches!(&outcome, crate::owner_keys::requests::EnvelopeOutcome::Unresolved);
             let mut candidate = (!malformed && !unresolved_request && class.is_some())
@@ -1040,7 +1054,7 @@ impl crate::engine_bridge::EngineBridge {
         {
             return Ok(found);
         }
-        let mut keys = RequestKeys::load(self.api()).await;
+        let mut keys = RequestKeys::load(self.api()).await?;
         let found = keys.row_keys(&master, row);
         *self
             .request_keys
