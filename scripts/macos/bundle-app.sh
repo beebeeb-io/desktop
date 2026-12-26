@@ -106,6 +106,10 @@ trap 'rm -rf "$FP_DIR"' EXIT
 scripts/build-fileprovider-extension.sh --out "$FP_DIR/BeebeebFileProvider.appex" --helper-out "$FP_DIR/BeebeebFileProviderCtl"
 cp -R "$FP_DIR/BeebeebFileProvider.appex" "$CONTENTS/PlugIns/BeebeebFileProvider.appex"
 cp "$FP_DIR/BeebeebFileProviderCtl" "$CONTENTS/MacOS/BeebeebFileProviderCtl"
+# The extension has the app's version: that is how macOS sees after an update that the extension is another one too.
+for key in CFBundleShortVersionString CFBundleVersion; do
+  plutil -replace "$key" -string "$VERSION" "$CONTENTS/PlugIns/BeebeebFileProvider.appex/Contents/Info.plist"
+done
 if [[ "$IDENTITY" == test ]]; then
   # The test app's extension must not collide with the real one.
   plutil -replace CFBundleIdentifier -string "$BUNDLE_ID.FileProvider" "$CONTENTS/PlugIns/BeebeebFileProvider.appex/Contents/Info.plist"
