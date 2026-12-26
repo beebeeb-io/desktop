@@ -171,10 +171,9 @@ pub struct LibraryPhoto {
     /// Modified, in Unix seconds: when the row last changed (a new version, a rename). The change moves it; it is not
     /// when the photo was taken.
     pub modified_at: i64,
-    /// When the photo was taken, in Unix seconds, as Beebeeb keeps it: the creation time the uploading device gave (an
-    /// iPhone's backup sends the capture time), as the last list carried it. `None`: no list read yet carried one;
-    /// the photo is then dated by `modified_at` ([`LibraryPhoto::date`]). The capture time inside the encrypted file is
-    /// not read for this: nothing is decrypted to date a photo.
+    /// When the photo was taken, in Unix seconds (negative before 1970): the day in the file's encrypted record, else
+    /// the server's creation time of it. `None`: neither is known yet; the photo is then dated by `modified_at`
+    /// ([`LibraryPhoto::date`]). Both were stored when the row came in: nothing is opened to read the library.
     pub taken_at: Option<i64>,
     pub video: bool,
     /// Kept on this PC (Available offline), by its own pin or a folder's.
@@ -211,7 +210,7 @@ impl LibraryPhoto {
 
     /// Whether [`LibraryPhoto::date`] is a taken date (`true`) or the modified time standing in for one.
     pub fn date_is_taken(&self) -> bool {
-        self.taken_at.is_some_and(|at| at > 0)
+        self.taken_at.is_some_and(|at| at != 0)
     }
 }
 
@@ -917,8 +916,8 @@ pub(crate) fn at_or_under(path: &str, folder: &str) -> bool {
 /// longer exists is ignored). `None`: it could not be read.
 fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
     let roots: Vec<String> = db.backups_roots().ok()?.into_iter().map(|(_, path)| path).collect();
-    // One scan: the rows, whether each is pinned, and the creation time the server last gave each (the stored column
-    // Photos dates a photo by: no file is opened and nothing decrypted for it).
+    // One scan: the rows, whether each is pinned, and the stored date of each (the day in its record, else the server's
+    // creation time): no file is opened and nothing decrypted for it.
     let (live, pinned): (Vec<(crate::state_db::FileEntry, Option<i64>)>, HashSet<String>) = {
         let rows = live_rows_dated(db).ok()?;
         let pinned = rows
@@ -947,7 +946,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
         .filter(|(row, _)| !hidden_paths.iter().any(|folder| at_or_under(&row.path, folder)))
         .filter_map(|(row, created)| {
             let name = leaf_name(&row);
-            is_photo_or_video(&name).then_some((row, name, created.filter(|at| *at > 0)))
+            is_photo_or_video(&name).then_some((row, name, created.filter(|at| *at != 0)))
         })
         .collect();
     // Newest first by the date Photos dates a photo by (taken, else modified), ties by path.

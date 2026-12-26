@@ -335,19 +335,23 @@ impl StateDb {
         // path); NULL/0 otherwise. Only `set_name_unreadable` writes it.
         ensure_column(conn, "files", "name_unreadable", "INTEGER")?;
         // fa2-photos: the server's `created_at` of a row, in Unix seconds, as the last list or snapshot that carried it
-        // said (`set_server_created_at`). For a photo another device backed up it is the capture time that device gave
-        // at the upload (the iOS backup sends the asset's creation date); for a file uploaded with none it is the time
-        // the server made the row. NULL: no list read since this column exists carried it (an older database, a row
-        // an op made: an op names no creation time). Photos groups and sorts by it, so a thumbnail replaced or any
-        // other server op never moves a photo; the row's `modified_at` is only the fallback.
+        // or a `file_dates` op said (`set_server_created_at`): when the server made the row, or the date the uploading
+        // device gave for it. NULL: no list read since this column exists carried it (an older database, a row an op
+        // made).
+        // `photo_taken_at`: the day a photo was taken, in Unix seconds, from the encrypted record of the file
+        // (`set_photo_taken_at`). NULL: the record has none, or no list was read since this column exists. Photos
+        // groups and sorts by it, else by `server_created_at`, so a thumbnail replaced or any other server op never
+        // moves a photo; the row's `modified_at` is only the fallback.
         let had_created_at = has_column(conn, "files", "server_created_at")?;
         ensure_column(conn, "files", "server_created_at", "INTEGER")?;
-        if !had_created_at {
-            // A database that already holds rows has none of their creation times: one fresh list fills them.
+        let had_taken_at = has_column(conn, "files", "photo_taken_at")?;
+        ensure_column(conn, "files", "photo_taken_at", "INTEGER")?;
+        if !had_created_at || !had_taken_at {
+            // A database that already holds rows has none of these dates for them: one fresh list fills them.
             let rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?;
             if rows {
                 tracing::info!(
-                    "state db: the creation time column was added to a database with rows; asking for one fresh list for it"
+                    "state db: a date column was added to a database with rows; asking for one fresh list for it"
                 );
                 Self::request_resnapshot_conn(conn)?;
             }

@@ -1,6 +1,7 @@
 //! fa2-photos: the dates of a photo's row.
 //!
-//! The server's `created_at` is kept from every list that carries it, and no operation moves it. A thumbnail the server
+//! The server's `created_at` is kept from every list that carries it, and of the operations only `file_dates` moves it.
+//! The day in the photo's encrypted record goes before it. A thumbnail the server
 //! stored (it sends `{id, has_thumbnail}`, names no version and bumps no time of the row) leaves the row's own times
 //! alone, in the live tick's real path (`prepare_owned_sync_op`, then `apply_sync_op`); a new version still takes this
 //! PC's clock, as before. The lane's run 2 (2026-12-14) showed a photo taken on 2026-11-08 under "Today 21:25" after its
@@ -155,4 +156,109 @@ async fn a_new_version_still_takes_this_pcs_clock() {
     assert_eq!(row.size_bytes, 1_300_000);
     // And still the same capture time.
     assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(TAKEN));
+}
+
+/// 2015-06-15 09:34:56 UTC, in the record of the photo.
+const DAY: i64 = 1_434_360_896;
+const UPLOADED_TEXT: &str = "2026-11-08T09:30:00+00:00";
+
+/// The photo's sealed name with `day` in its record, under the key of `master`.
+fn sealed_with(master: [u8; 32], name: &str, day: Option<i64>) -> String {
+    crate::content_record::ContentRecord {
+        taken_ms: day.map(|secs| secs * 1_000),
+        ..crate::content_record::ContentRecord::UNRECORDED
+    }
+    .seal_name(&file_key_for(&master, PHOTO), name, Some("image/heic"))
+    .unwrap()
+}
+
+fn list_named(bridge: &EngineBridge, sealed: &str, created_at: &str) {
+    let mut row = node();
+    row["name_encrypted"] = serde_json::json!(sealed);
+    row["created_at"] = serde_json::json!(created_at);
+    process_metadata_row(bridge, &row, "", NOW, RowSource::Snapshot, &mut Vec::new()).unwrap();
+}
+
+fn dates_op(sealed: &str) -> SyncOp {
+    SyncOp {
+        seq_id: 14,
+        op_type: "file_dates".into(),
+        payload: serde_json::json!({ "id": PHOTO, "name_encrypted": sealed, "created_at": UPLOADED_TEXT }),
+    }
+}
+
+/// The date Photos shows the photo by.
+fn shown(db: &StateDb) -> i64 {
+    let rows = crate::drive_v2::model::live_rows_dated(db).unwrap();
+    let (row, _, taken) = rows.iter().find(|(row, _, _)| row.file_id == PHOTO).unwrap();
+    crate::drive_v2::model::photo_date(row.modified_at, *taken)
+}
+
+#[test]
+fn the_day_of_the_record_goes_before_the_servers_date_and_a_list_without_a_day_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bridge) = bridge_in(dir.path());
+    list(&bridge);
+    assert_eq!((db.photo_taken_at(PHOTO).unwrap(), shown(&db)), (None, TAKEN));
+    list_named(&bridge, &sealed_with(KEY, "IMG_0001.heic", Some(DAY)), UPLOADED_TEXT);
+    assert_eq!(db.photo_taken_at(PHOTO).unwrap(), Some(DAY));
+    assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(LISTED));
+    assert_eq!(shown(&db), DAY);
+    // Renamed by an app that writes no day: the day stays.
+    list_named(&bridge, &sealed_with(KEY, "Harbour.heic", None), UPLOADED_TEXT);
+    assert_eq!(db.photo_taken_at(PHOTO).unwrap(), Some(DAY));
+    assert_eq!(shown(&db), DAY);
+    // A day before 1970 is a day like any other.
+    list_named(&bridge, &sealed_with(KEY, "Harbour.heic", Some(-86_400)), UPLOADED_TEXT);
+    assert_eq!(shown(&db), -86_400);
+}
+
+#[tokio::test]
+async fn a_dates_op_changes_the_dates_and_nothing_else_of_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bridge) = bridge_in(dir.path());
+    // An id that is not here makes no row.
+    let sealed = sealed_with(KEY, "Another name.heic", Some(DAY));
+    tick(&bridge, dir.path(), dates_op(&sealed)).await;
+    assert!(db.get_file(PHOTO).unwrap().is_none());
+
+    list(&bridge);
+    let before = db.get_file(PHOTO).unwrap().unwrap();
+    let applied = crate::engine_bridge::syncflow::apply_sync_op(
+        &bridge,
+        dir.path(),
+        &dates_op(&sealed),
+        NOW,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(applied, [PHOTO]);
+    assert_eq!(db.photo_taken_at(PHOTO).unwrap(), Some(DAY));
+    assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(LISTED));
+    let after = db.get_file(PHOTO).unwrap().unwrap();
+    assert_eq!(
+        (after.path, after.modified_at, after.remote_updated_at, after.size_bytes),
+        (before.path, before.modified_at, before.remote_updated_at, before.size_bytes)
+    );
+}
+
+#[tokio::test]
+async fn a_dates_op_without_a_day_or_that_does_not_open_leaves_the_photo_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bridge) = bridge_in(dir.path());
+    list(&bridge);
+    for sealed in [
+        sealed_with(KEY, "IMG_0001.heic", None),
+        sealed_with([38u8; 32], "IMG_0001.heic", Some(DAY)),
+    ] {
+        tick(&bridge, dir.path(), dates_op(&sealed)).await;
+        assert_eq!(db.photo_taken_at(PHOTO).unwrap(), None);
+        assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(TAKEN));
+    }
+    // With a day known here the server's date may move: the photo is shown by its day.
+    tick(&bridge, dir.path(), dates_op(&sealed_with(KEY, "IMG_0001.heic", Some(DAY)))).await;
+    db.set_server_created_at(PHOTO, TAKEN).unwrap();
+    tick(&bridge, dir.path(), dates_op(&sealed_with(KEY, "IMG_0001.heic", None))).await;
+    assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(LISTED));
+    assert_eq!(shown(&db), DAY);
 }

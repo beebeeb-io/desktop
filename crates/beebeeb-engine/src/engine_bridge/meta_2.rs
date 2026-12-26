@@ -982,9 +982,9 @@ const STAMPED_NOW_GAP_SECS: i64 = 86_400;
 /// when the row is unusable (empty id / undecryptable name).
 ///
 /// fa2-photos: a row that carries the server's `created_at` (a snapshot node, a canonical row) has it kept
-/// ([`StateDb::set_server_created_at`]) whatever the decision above was, even for a row it skips: it is the one date of
-/// a photo that no later operation changes, so Photos dates a photo by it. A row an op made carries none and leaves
-/// the stored one as it is.
+/// ([`StateDb::set_server_created_at`]) whatever the decision above was, even for a row it skips. A row an op made
+/// carries none and leaves the stored one as it is. The day a photo or video was taken is read from its encrypted
+/// record in the same way ([`StateDb::set_photo_taken_at`]): Photos dates a photo by it, else by the server's date.
 pub(super) fn process_metadata_row(
     bridge: &EngineBridge,
     f: &serde_json::Value,
@@ -994,13 +994,37 @@ pub(super) fn process_metadata_row(
     _conflicts: &mut Vec<ConflictDetected>,
 ) -> Result<Option<(String, ItemKind)>, EngineError> {
     let placed = process_metadata_row_decided(bridge, f, parent_rel_path, now_secs, source, _conflicts)?;
-    if placed.is_some()
+    if let Some((path, kind)) = &placed
         && let Some(id) = f["id"].as_str()
-        && let Some(created) = json_timestamp_secs(f, &["created_at"]).filter(|at| *at > 0)
     {
-        bridge.db().set_server_created_at(id, created)?;
+        if let Some(created) = json_timestamp_secs(f, &["created_at"]).filter(|at| *at > 0) {
+            bridge.db().set_server_created_at(id, created)?;
+        }
+        // Only what Photos shows: a list costs one more opened record per photo, not per file.
+        if *kind != ItemKind::Folder
+            && crate::drive_v2::model::is_photo_or_video(path.rsplit('/').next().unwrap_or(path))
+            && let Some(sealed) = f["name_encrypted"].as_str()
+            && let Some(day) = day_in_record(bridge, id, sealed)
+        {
+            bridge.db().set_photo_taken_at(id, day)?;
+        }
     }
     Ok(placed)
+}
+
+/// The day the encrypted record `sealed` of file `id` says the photo was taken, in Unix seconds (`Some(None)`: it says
+/// none). `None`: the record opens with neither the account's own key for `id` nor the key this PC holds for it (an
+/// item somebody else put in a folder of this account).
+pub(super) fn day_in_record(bridge: &EngineBridge, id: &str, sealed: &str) -> Option<Option<i64>> {
+    let master = bridge.api().master_key();
+    let own = beebeeb_core::kdf::MasterKey::from_bytes(*master);
+    let opened = beebeeb_core::encrypt::decrypt_name_metadata(&own, id, sealed)
+        .ok()
+        .or_else(|| {
+            let (key, _, _) = owned_material(bridge.db(), master, id).ok()?;
+            beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).ok()
+        })?;
+    Some(opened.taken_ms.map(|ms| ms.div_euclid(1_000)))
 }
 
 /// `f` with this PC's own version, size and time in place of the older ones it names; `None`: it names no older version.

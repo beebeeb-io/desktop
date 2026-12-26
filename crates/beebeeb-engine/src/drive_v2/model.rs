@@ -409,8 +409,8 @@ pub fn live_rows_pinned(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, DriveErr
         .collect())
 }
 
-/// [`live_rows_pinned`] with each row's `server_created_at` (the server's creation time, `None` while no list carried
-/// it), from the same read: Photos dates a photo by it.
+/// [`live_rows_pinned`] with the date Photos shows each row by, from the same read: the day in the file's encrypted
+/// record, else the server's creation time; `None` while neither is known.
 pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>)>, DriveError> {
     Ok(live_of(db.file_overview_rows_dated().map_err(DriveError::db)?))
 }
@@ -738,15 +738,24 @@ pub fn recent(db: &StateDb, limit: usize) -> Result<Vec<DriveItem>, DriveError> 
     Ok(out)
 }
 
-/// The date a photo is listed by: the server's creation time when a list carried it (for a backed-up photo the capture
-/// time its device gave), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did.
-pub fn photo_date(modified_at: i64, server_created_at: Option<i64>) -> i64 {
-    server_created_at.filter(|at| *at > 0).unwrap_or(modified_at)
+/// The date a photo is listed by: `taken_at` as [`live_rows_dated`] gives it (the day it was taken, else the server's
+/// creation time), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did. A day
+/// before 1970 is negative and counts like any other.
+pub fn photo_date(modified_at: i64, taken_at: Option<i64>) -> i64 {
+    taken_at.filter(|at| *at != 0).unwrap_or(modified_at)
+}
+
+/// [`row_date`] of a photo's date, which is negative for a day before 1970.
+fn photo_day(secs: i64) -> String {
+    match chrono::DateTime::from_timestamp(secs, 0) {
+        Some(day) if secs < 0 => day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        _ => row_date(secs),
+    }
 }
 
 /// `drive_photos`: images and videos, newest first, a page at a time. The cursor is an offset.
-/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the capture time inside the encrypted file is
-/// not in the mirror, the creation time the uploading device gave is.
+/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the day in the file's encrypted record, which
+/// was read when its row came in, else the server's creation time.
 pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveError> {
     let start: usize = match cursor {
         None => 0,
@@ -766,7 +775,7 @@ pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveErro
     for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: row_date(date),
+            taken_at: photo_day(date),
             item,
         });
     }

@@ -2296,6 +2296,22 @@ pub(super) fn apply_sync_op(
                 crate::backup_protect::system_role_changed(bridge.db(), id);
             }
         }
+        // The dates of a photo alone: `{id, name_encrypted, created_at}`. The record has the day it was taken, and
+        // `created_at` is the server's own date. No other column is written and the name stays. A record that does not
+        // open, or that has no day while none is known here, leaves both dates, so the photo keeps its place.
+        "file_dates" => {
+            if held.as_ref().is_some_and(|row| !row.is_dir())
+                && let Some(sealed) = payload["name_encrypted"].as_str()
+                && let Some(day) = day_in_record(bridge, id, sealed)
+                && (day.is_some() || bridge.db().photo_taken_at(id)?.is_some())
+            {
+                bridge.db().set_photo_taken_at(id, day)?;
+                if let Some(created) = json_timestamp_secs(payload, &["created_at"]).filter(|at| *at > 0) {
+                    bridge.db().set_server_created_at(id, created)?;
+                }
+                applied.push(id.to_string());
+            }
+        }
         other => {
             tracing::debug!(op_type = other, "sync_tick: ignoring unknown op_type");
         }
