@@ -79,6 +79,8 @@ pub const WISH_LIVES: Duration = Duration::from_secs(2);
 /// Tests hold a fetch on its worker: a wish outlives that.
 #[cfg(test)]
 pub const WISH_LIVES: Duration = Duration::from_secs(20);
+/// Wishes last repeated this shortly after each other are of one draw: the last draw's are the tiles on screen now.
+const ONE_DRAW: Duration = Duration::from_millis(100);
 /// How long an idle worker sleeps before it looks whether the store is still there.
 const IDLE: Duration = Duration::from_millis(500);
 
@@ -166,12 +168,15 @@ impl Inner {
         }
     }
 
-    /// The next wish to fetch: the one wished first that a draw still repeats. A wish no draw repeated for
-    /// `WISH_LIVES` is for a tile that left the screen: dropped, unfetched ([`Self::expired`]).
+    /// The next wish to fetch: the one wished first of those the last draw repeated, so the tiles a scroll passed by
+    /// wait for the ones it came to. A wish no draw repeated for `WISH_LIVES` is for a tile that left the screen:
+    /// dropped, unfetched ([`Self::expired`]).
     /// While the store is full, a wish for a picture the key does not hold is dropped too (a held one is refreshed).
     fn next_wish(&mut self, now: Instant) -> Option<(Key, Stamp)> {
         loop {
-            match self.wishes.pop_front()? {
+            let last = self.wishes.iter().map(|(_, _, at)| *at).max()?;
+            let next = self.wishes.iter().position(|(_, _, at)| last.duration_since(*at) <= ONE_DRAW)?;
+            match self.wishes.remove(next)? {
                 (key, _, at) if now.duration_since(at) >= WISH_LIVES => self.expired(&key),
                 (key, _, _)
                     if self.full
@@ -241,16 +246,21 @@ impl Inner {
         self.pictures() > MAX_PICTURES || self.bytes > MAX_BYTES
     }
 
-    /// The picture no draw looked at for longest, if no draw looked at it since `WISH_LIVES` ago.
+    /// The picture that goes first for room, of those no draw looked at since `WISH_LIVES` ago: a whole one of a photo
+    /// that was open (each takes the room of dozens of tiles, and the grid is where the person goes back to), then the
+    /// one not looked at for longest.
     fn stale(&self, now: Instant) -> Option<Key> {
         self.held
             .iter()
             .filter_map(|(key, held)| match held {
-                Held::Picture { used, .. } if now.duration_since(*used) >= WISH_LIVES => Some((*used, key.clone())),
+                Held::Picture { used, .. } if now.duration_since(*used) >= WISH_LIVES => {
+                    let whole = matches!(key.1, Ask::Picture(ThumbCut::Whole | ThumbCut::WholeMedium));
+                    Some(((!whole, *used), key))
+                }
                 _ => None,
             })
-            .min_by_key(|(used, _)| *used)
-            .map(|(_, key)| key)
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, key)| key.clone())
     }
 
     /// Is there room for one more picture, now or by dropping one no draw looks at any more?
@@ -309,9 +319,16 @@ impl Inner {
             self.wishes.push_front((key, stamped, now));
             return true;
         }
-        // The line is full: this one waits for a later draw (the ones wished first are fetched first).
+        // The line is full: a wish the last draw did not repeat gives way. All of them on screen: this one waits for a
+        // later draw.
         if self.wishes.len() >= MAX_WISHES {
-            return false;
+            let oldest = self.wishes.iter().enumerate().min_by_key(|(_, (_, _, at))| *at);
+            match oldest.map(|(place, (_, _, at))| (place, *at)) {
+                Some((place, at)) if now.duration_since(at) > ONE_DRAW => {
+                    self.wishes.remove(place);
+                }
+                _ => return false,
+            }
         }
         self.wishes.push_back((key, stamped, now));
         true
@@ -479,7 +496,9 @@ impl<C: CredentialStores> EngineThumbStore<C> {
         }
         if inner.wish(key, stamped, now, answer.is_some()) {
             self.start_workers(&mut inner);
-            if open {
+            // The open file's own worker waits at the same bell and takes nothing of the others': woken alone, it would
+            // leave their wish lying.
+            if open || inner.lane {
                 self.wake.notify_all();
             } else {
                 self.wake.notify_one();
