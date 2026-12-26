@@ -6,6 +6,8 @@ set -uo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 PASS=0 FAILN=0
+# The one identity the fake `security` lists: 40 times A.
+FAKE_IDENTITY="$(printf 'A%.0s' {1..40})"
 ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad() { FAILN=$((FAILN + 1)); printf 'FAIL %s\n' "$1"; }
 
@@ -65,7 +67,9 @@ new_repo() { # <dir>
 #!/usr/bin/env bash
 echo "bundle-app $* HR=${BEEBEEB_MACOS_HARDENED_RUNTIME:-} V=${BEEBEEB_RELEASE_VERSION:-} UPK=${TAURI_SIGNING_PRIVATE_KEY:-unset}" >>"$FAKE_LOG"
 while [[ $# -gt 0 ]]; do [[ "$1" == --out ]] && OUT="$2"; shift; done
-mkdir -p "$OUT/Beebeeb.app/Contents"
+mkdir -p "$OUT/Beebeeb.app/Contents/MacOS" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS"
+cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/MacOS/beebeeb-drive"
+cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
 cat >"$OUT/Beebeeb.app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${FAKE_BUNDLE_VERSION:-$BEEBEEB_RELEASE_VERSION}</string></dict></plist>
 P
@@ -98,7 +102,7 @@ rel() {
   [[ -n "${PRE:-}" ]] && eval "$PRE"
   LOG="$T/$name.log"; : >"$LOG"; : >"$T/key"
   OUT="$(cd "$R" && env PATH="$FB:$PATH" FAKE_LOG="$LOG" HOME="$T/home" CARGO_TARGET_DIR="$T/$name.tgt" \
-    BB_RELEASE_WORK="$T/$name.work" APPLE_SIGNING_IDENTITY=FAKE_SIGNING_IDENTITY_FIXTURE \
+    BB_RELEASE_WORK="$T/$name.work" APPLE_SIGNING_IDENTITY="$FAKE_IDENTITY" \
     MACOS_APP_PROVISION_PROFILE="$T/key" MACOS_FILE_PROVIDER_PROVISION_PROFILE="$T/key" BB_NOTARY_KEY_PATH="$T/key" \
     BB_NOTARY_KEY_ID=K BB_NOTARY_ISSUER=I BB_POLL_INTERVAL=0 TAURI_SIGNING_PRIVATE_KEY=secret "${envs[@]}" \
     scripts/macos/release-macos-local.sh "${ARGS[@]}" 2>&1)"; RC=$?
