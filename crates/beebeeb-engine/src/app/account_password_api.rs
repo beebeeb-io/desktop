@@ -129,6 +129,7 @@ impl<C: CredentialStores> Engine<C> {
         let moved_to = self
             .runtime
             .block_on(self.change_password_step(session, current, new))?;
+        self.settle_shared_card(); // The token on the card ended with the old password.
         // The running engine holds the token that was just ended: it starts again on the new one. A refusal here is
         // not the change's: the password is changed and stored; sync waits for the next start.
         if syncing {

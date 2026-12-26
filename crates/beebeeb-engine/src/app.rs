@@ -347,6 +347,8 @@ pub struct Engine<C: CredentialStores> {
     explorer: Mutex<explorer_api::ExplorerSeat>,
     /// M11: what became of the changes a lost sync folder's database held (`lost_folder_keep`), for the window.
     lost_folder: Mutex<Option<LostFolderWord>>,
+    /// What this app leaves for our other apps on this Mac, and finds of theirs (`bindings::continue_as`).
+    shared_card: bindings::continue_as::SharedCard,
     /// Test builds only: where the account-bound handle reads (`Engine::use_local_state_for_test`).
     #[cfg(any(test, feature = "test-support"))]
     local_state_for_test: Mutex<Option<PathBuf>>,
@@ -458,6 +460,7 @@ impl<C: CredentialStores> Engine<C> {
             recent_searches_due: Mutex::default(),
             explorer: Mutex::new(explorer_api::ExplorerSeat::new(identity)),
             lost_folder: Mutex::new(None),
+            shared_card: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             local_state_for_test: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -484,6 +487,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The end of a transition: the view's gate is the gate now, and the window is woken to read it.
     fn publish(&self) {
+        self.settle_shared_card();
         self.ask_plan(false);
         let gate = self.gate();
         let now = self.acct.session_generation();

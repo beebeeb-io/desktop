@@ -278,6 +278,7 @@ const TEST_REAL_ALLOWED: [(&str, usize, &str); 19] = [
 /// Rule 3: every production read of an identity accessor in the engine, `(file, accessor, reads)`.
 const CONSUMERS: &[(&str, &str, usize)] = &[
     ("app.rs", "refusal_on", 1),
+    ("app/bindings/continue_as.rs", "bundle_identifier", 2),
     ("backup/device.rs", "backup_device_name_suffix", 1),
     ("backup/device.rs", "backup_device_salt", 1),
     ("backup/device.rs", "is_real", 1),

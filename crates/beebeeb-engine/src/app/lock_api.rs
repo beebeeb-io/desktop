@@ -475,6 +475,7 @@ impl<C: CredentialStores> Engine<C> {
             })
         });
         if locked.is_some() {
+            self.withdraw_shared_card(); // The stored token stands until a sign-out; no other app may go on with it.
             self.publish();
         }
         locked

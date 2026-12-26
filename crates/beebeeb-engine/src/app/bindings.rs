@@ -7,6 +7,7 @@
 pub mod account_deletion;
 pub mod approve_sign_in;
 pub mod backup_folders;
+pub mod continue_as;
 pub mod device_request;
 pub mod file_request;
 mod link_session;
