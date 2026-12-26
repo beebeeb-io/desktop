@@ -556,8 +556,6 @@ pub fn run() {
         capture_file,
         hide_from_capture,
     };
-    #[cfg(target_os = "macos")]
-    let menu_actions = actions.clone();
     let (shell_actions, shell_platform) = (actions.clone(), platform.clone());
     let init_engine = real_engine
         .as_ref()
@@ -613,9 +611,6 @@ pub fn run() {
             Err(error) => host::log(format!("start at login was not checked ({error})")),
         }
         // Runs on the UI thread once the event loop is up, window or not.
-        // macOS: the app menu's pause item follows the engine's state (Resume Sync while paused).
-        #[cfg(target_os = "macos")]
-        macos_menu::follow_pause(main.clone(), menu_actions);
         #[cfg(target_os = "macos")]
         {
             let handle = main.clone();

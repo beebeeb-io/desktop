@@ -7,7 +7,7 @@
 //!
 //! View › Back, Forward and Enclosing Folder (⌘[, ⌘], ⌘↑: Finder's own keys, set as Finder sets them, a character and ⌘,
 //! so AppKit matches them on every keyboard layout as it matches Finder's) take the step of the window's own toolbar
-//! arrow (`shell::history`), and are on or off as that arrow is; the window's poll tells the menu (`set_nav`).
+//! arrow (`shell::history`), and are on or off as that arrow is; the window's poll tells the menu ([`follow`]).
 
 use rune::{MenuItem, Shortcut, Tx};
 
@@ -212,8 +212,7 @@ actions!(
     ReportProblem,
 );
 /// What the menu bar shows of the app's own items besides their fixed words: the pause item's words, and which of View ›
-/// Back, Forward and Enclosing Folder can be taken now. Two writers change it (the pause thread, the window's poll):
-/// each sets the menu from the whole of it, never from its own half over the other's old one ([`SHOWN`]).
+/// Back, Forward and Enclosing Folder can be taken now. The window's poll says both ([`follow`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
     pub paused: bool,
@@ -267,7 +266,7 @@ pub fn items(shown: Shown) -> Vec<MenuItem<State>> {
     out
 }
 
-/// What the bar shows now (one bar per process). A writer holds the lock across its `set_menu`, so the two never cross.
+/// What the bar shows now (one bar per process).
 #[cfg(target_os = "macos")]
 static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown {
     paused: false,
@@ -292,35 +291,16 @@ pub fn install(app: rune::App<State>, paused: bool) -> rune::App<State> {
         .fold(app.standard_menus(), |app, item| app.menu_item(item))
 }
 
-/// Sets the menu again with `change` made to what it shows, when that changes anything (`set_menu` rebuilds the items).
+/// Keeps the bar true: the pause item's words to the engine (the status bar, the tray, Settings and a persisted pause all
+/// reach it), and View › Back, Forward and Enclosing Folder to the window in front (`history::nav`: what its toolbar's
+/// arrows can do). Called by the window's poll on its thread, which every report of the engine wakes, for a hidden window
+/// too; it sets the menu only when the answer changed (`set_menu` rebuilds the items).
 #[cfg(target_os = "macos")]
-fn show(main: &rune::AppHandle<State>, change: impl FnOnce(&mut Shown)) {
+pub fn follow(main: &rune::AppHandle<State>, now: Shown) {
     let mut shown = SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut next = *shown;
-    change(&mut next);
-    if next != *shown && main.set_menu(items(next)).is_ok() {
-        *shown = next;
+    if now != *shown && main.set_menu(items(now)).is_ok() {
+        *shown = now;
     }
-}
-
-/// Keeps the pause item's words true to the engine: a thread reads the pause state each second and, when it
-/// changed (the status bar, the tray, Settings or a persisted pause all reach it), sets the menu again.
-#[cfg(target_os = "macos")]
-pub fn follow_pause(main: rune::AppHandle<State>, actions: std::sync::Arc<dyn super::actions::ShellActions>) {
-    let _ = std::thread::Builder::new().name("menu-pause".into()).spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let paused = actions.tray_inputs().paused;
-            show(&main, |shown| shown.paused = paused);
-        }
-    });
-}
-
-/// Keeps View › Back, Forward and Enclosing Folder on or off as the window in front says (`history::nav`: what its toolbar's
-/// arrows can do). Called by the window's poll on its thread; it sets the menu only when the answer changed.
-#[cfg(target_os = "macos")]
-pub fn set_nav(main: &rune::AppHandle<State>, nav: Nav) {
-    show(main, |shown| shown.nav = nav);
 }
 
 #[cfg(test)]

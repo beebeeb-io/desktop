@@ -761,12 +761,13 @@ pub(crate) fn follow_notification_clicks(s: &mut State) {
     }
 }
 
-/// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
-/// (`history::nav`): the menu is told only when the answer changes.
+/// macOS: the menu bar's pause item follows the engine's state, and View › Back, Forward and Enclosing Folder follow the
+/// arrows of the window in front (`history::nav`): the menu is told only when the answer changes.
 #[cfg(target_os = "macos")]
 fn follow_menu(s: &State) {
     if let Some(main) = &s.shell.wiring.main {
-        super::macos_menu::set_nav(main, super::history::nav(s));
+        let (paused, nav) = (s.shell.tray_inputs.paused, super::history::nav(s));
+        super::macos_menu::follow(main, super::macos_menu::Shown { paused, nav });
     }
 }
 
