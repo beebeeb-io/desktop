@@ -58,8 +58,8 @@ func runSharedItemsChecks() {
             return FileProviderExtension.mayAlreadyExistAction(existing: existing, contents: contents)
         }
         for (shared, different) in [
-            (true, FileProviderExtension.MayAlreadyExistAction.refuse), (false, .uploadNewVersion),
-        ] {
+            (true, .refuse), (false, .uploadNewVersion),
+        ] as [(Bool, FileProviderExtension.MayAlreadyExistAction)] {
             try expect(try action(same, shared: shared, version: "7:\(hash)") == .returnExisting, "the same bytes, shared \(shared)")
             try expect(try action(edited, shared: shared, version: "7:\(hash)") == different, "other bytes, shared \(shared)")
             try expect(try action(longer, shared: shared, version: "7:\(hash)") == different, "another size, shared \(shared)")
