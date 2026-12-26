@@ -932,6 +932,8 @@ async fn run(
                 let pull_and_passes = loop_state.pull.lock().await;
 
                 let mut shared_roots_changed = false;
+                #[cfg(target_os = "macos")]
+                let log_before = db.fp_change_tip();
                 // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
                 // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
                 // first.
@@ -955,6 +957,24 @@ async fn run(
                     Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "shared root refresh failed");
+                    }
+                }
+                // Also after a refresh that failed: it may have written a part of it, and the setting may be another one.
+                // A setting that cannot be read changes nothing.
+                #[cfg(target_os = "macos")]
+                if let Ok(log_before) = log_before {
+                    if let Ok(config) = crate::config::DesktopConfig::load_for(bridge.identity)
+                        && let Err(error) = db.settle_fp_shared(config.finder_shows_shared)
+                    {
+                        tracing::warn!(
+                            reason = crate::engine_bridge::error_category(&error),
+                            "the folder of shared items could not be told to Finder; next tick retries"
+                        );
+                    }
+                    let told = db.fp_changed_after(log_before).unwrap_or_default();
+                    if !told.is_empty() {
+                        shared_roots_changed = true;
+                        signal_working_set_owing(&mut owed_working_set_signal, &db, "shared_items_changed", &told);
                     }
                 }
                 let pull_started = std::time::Instant::now();
@@ -1379,8 +1399,8 @@ async fn run(
                         );
                         set_telemetry_state(&telemetry, "error");
                         // A failed tick reaches none of the signal sites after the tick. Only the
-                        // shared-roots signal runs earlier in the same iteration, and a delivered
-                        // signal pays the debt, so at most one signal is delivered per tick. A
+                        // two signals of the shared items run earlier in the same iteration, and
+                        // a delivered signal pays the debt, so nothing is told twice. A
                         // pending debt (the startup resets, or a signal a busy gate dropped) is
                         // paid here.
                         signal_owed_debt_after_a_failed_tick(&mut owed_working_set_signal, &db);

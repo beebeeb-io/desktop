@@ -92,6 +92,9 @@ pub struct DesktopConfig {
     /// data divergence — the worst kind of failure mode.
     #[serde(default = "default_true")]
     pub notify_conflicts: bool,
+    /// The folder "Shared with me" in Finder. Not on the Settings page: a way back when it gives trouble on somebody's Mac.
+    #[serde(default = "default_true")]
+    pub finder_shows_shared: bool,
     /// Notify the user once a sync settles to "all caught up". Off
     /// by default — most users don't want a chime on every settle,
     /// only on the noteworthy events.
@@ -500,6 +503,7 @@ impl Default for DesktopConfig {
             download_kbps_limit: 0,
             pause_sync: false,
             notify_conflicts: true,
+            finder_shows_shared: true,
             notify_sync_complete: false,
             notify_quota_warnings: true,
             notify_allow: true,
