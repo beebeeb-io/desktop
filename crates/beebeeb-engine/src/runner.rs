@@ -718,6 +718,9 @@ async fn run(
     ));
     // A forced abort of this task ends the sender too: it holds the bridge.
     let _mid_tick_abort = AbortWorkerOnDrop(mid_tick_sender.abort_handle());
+    let _soon = AbortWorkerOnDrop(
+        tokio::spawn(run_soon(Arc::clone(&send_phase), transfers.clone(), Arc::clone(&sync_paused))).abort_handle(),
+    );
 
     loop {
         loop_state.set_busy(false);
@@ -1675,6 +1678,9 @@ use telemetry::*;
 
 mod beside_pull;
 use beside_pull::{BesidePull, PullLock};
+
+mod soon; // A change made here, and a wake-up from sleep, do not wait for the next tick.
+use soon::run_soon;
 
 mod lifecycle;
 pub(crate) use lifecycle::with_startup_guard;

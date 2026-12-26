@@ -195,6 +195,7 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+pub(crate) use operations::new_change_is_due;
 mod beside_pull; // The change log read while a long queue step sends.
 pub use beside_pull::OpsPage;
 mod send_lanes; // Several queued changes at once: which may start beside which.

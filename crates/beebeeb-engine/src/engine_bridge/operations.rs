@@ -2,6 +2,50 @@
 
 use super::*;
 
+/// How long a change made here rests before a queue step is asked for it, in seconds: what comes right after it (the name
+/// of a new folder, a file a program puts aside and deletes again) is then folded into what was not sent.
+const RESTS_SECS: i64 = 2;
+/// How often a queue step is asked for the contents of one file, in seconds. What is saved in between goes with the next
+/// tick, so a program that saves every few seconds does not make a version each time.
+const SAVED_AGAIN_SECS: i64 = 30;
+
+/// The changes made here that no queue step was asked for yet. In memory only: the ticks send them as well.
+#[derive(Default)]
+struct NewChanges {
+    /// When each may be sent (unix seconds).
+    due: std::collections::BTreeSet<i64>,
+    /// When a step was last asked for the contents of a file, by its id.
+    saved: HashMap<String, i64>,
+}
+
+static NEW_CHANGES: std::sync::LazyLock<std::sync::Mutex<NewChanges>> = std::sync::LazyLock::new(Default::default);
+
+/// A change made here is being queued: the runner sends it once it rested, not at its next tick.
+fn note_new_change(op: &PendingOperation) {
+    let now = now_secs();
+    let mut new = NEW_CHANGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if op.kind == OperationKind::UploadVersion
+        && let Some(file_id) = &op.file_id
+    {
+        new.saved.retain(|_, at| (now - *at).abs() < SAVED_AGAIN_SECS);
+        if new.saved.contains_key(file_id) {
+            return;
+        }
+        new.saved.insert(file_id.clone(), now);
+    }
+    // A rename in the sync folder on Windows waits for what a safe save still does (`queue_local_rename_guarded`).
+    let is_a_place = matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile);
+    let rests = if cfg!(target_os = "windows") && is_a_place { RENAME_SETTLE_SECS + 1 } else { RESTS_SECS };
+    new.due.insert(op.next_retry_at.max(now) + rests);
+}
+
+/// Whether a change made here may be sent since this was last asked. The runner's look every second (`runner/soon.rs`).
+pub(crate) fn new_change_is_due(now: i64) -> bool {
+    let mut new = NEW_CHANGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let later = new.due.split_off(&(now + 1));
+    !std::mem::replace(&mut new.due, later).is_empty()
+}
+
 /// The ops that CREATE an item of this device's own: only these owe the
 /// owner-only copy. A version, rename or move of an existing item does not.
 fn creates_an_item(kind: &OperationKind, metadata: &serde_json::Value) -> bool {
@@ -95,15 +139,20 @@ impl EngineBridge {
         // what the change does to its row is written in it too.
         match self.db.enqueue_finder_change(&op, row)? {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed).into()),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id,
-                file_id,
-                kind,
-                ignored: false,
-                // L15/A14b: an owner write into a shared folder says it stays
-                // owner-only instead of the plain queue copy.
-                message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                if op.kind == OperationKind::TrashFile {
+                    note_new_change(&op);
+                }
+                Ok(FinderWriteOutcome::Queued {
+                    op_id,
+                    file_id,
+                    kind,
+                    ignored: false,
+                    // L15/A14b: an owner write into a shared folder says it stays
+                    // owner-only instead of the plain queue copy.
+                    message: owner_only.unwrap_or("queued for encrypted sync").to_string(),
+                })
+            }
         }
     }
 
@@ -151,6 +200,10 @@ impl EngineBridge {
             created_at: now,
             updated_at: now,
         };
+        // A delete can still be made to wait by whoever queues it (`enqueue_finder_operation`).
+        if op.kind != OperationKind::TrashFile {
+            note_new_change(&op);
+        }
         Ok(op)
     }
 
