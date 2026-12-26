@@ -32,8 +32,9 @@ pub fn reveal(s: &mut State, tx: &mut Tx, id: &str) -> bool {
     }
     s.actions.reveal = Some(id.to_string());
     if let Some(y) = s.apply_reveal() {
-        tx.scroll_to_y("rows", y);
+        s.folder_reads.place = Some(y);
     }
+    s.place_list(tx);
     true
 }
 
@@ -49,9 +50,22 @@ impl State {
             return None;
         }
         let top = LIST_TOP + row as f32 * ROW_H;
-        let (shown, scrolled) = (self.actions.window.1.max(ROW_H), self.actions.list_scroll.get());
-        // Already in view: leave the list where it is.
-        (top < scrolled || top + ROW_H > scrolled + shown * 0.6).then(|| (top - ROW_H).max(0.0))
+        let shown = match self.actions.list_scroll.height() {
+            drawn if drawn >= ROW_H => drawn,
+            _ => self.actions.window.1.max(ROW_H) * 0.6,
+        };
+        let scrolled = self.list_place();
+        let (above, below) = (scrolled - top, top + ROW_H - (scrolled + shown));
+        if above <= 0.0 && below <= 0.0 {
+            // Already in view: leave the list where it is.
+            return None;
+        }
+        // Cut by an edge of the list: moved by what is cut. Farther away: one row above it shows too.
+        Some(match above.max(below) {
+            cut if cut >= ROW_H => (top - ROW_H).max(0.0),
+            _ if above > 0.0 => top,
+            cut => scrolled + cut,
+        })
     }
 }
 

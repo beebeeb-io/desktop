@@ -66,7 +66,10 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
         // Where it is scrolled to, for the read after a check (`reread.rs`: the rows in view stay where they are).
         .on_scroll_offset({
             let scroll = s.actions.list_scroll.clone();
-            move |at: rune::ScrollPos| scroll.set(at.offset[1])
+            move |at: rune::ScrollPos| {
+                scroll.set(at.offset[1]);
+                scroll.set_height(at.viewport[1]);
+            }
         })
         // A right-click on the empty space: the menu of the list (DW-1103). A row's own right-click
         // opens the file menu and is heard first.

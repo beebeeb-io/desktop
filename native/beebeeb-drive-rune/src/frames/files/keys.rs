@@ -249,13 +249,7 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_file_menu(menu_point(s));
             true
         }
-        Key::Backspace if goes_back(m, cfg!(target_os = "macos")) => {
-            let moved = s.back();
-            if moved {
-                focus_list(s, tx);
-            }
-            moved
-        }
+        Key::Backspace if goes_back(m, cfg!(target_os = "macos")) => super::nav::back(s, tx),
         Key::Escape if !s.selected_rows().is_empty() => {
             s.clear_selection();
             true
