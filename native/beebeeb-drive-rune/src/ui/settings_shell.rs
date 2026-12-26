@@ -217,9 +217,10 @@ fn item_min_w(column_w: f32) -> f32 {
 /// Order and whole children are kept. `min_w` is the column's floor (`COLUMN_W`).
 pub fn flow(children: Vec<El>, min_w: f32) -> El {
     let lead = LEAD.with(|l| l.replace(0)).min(children.len());
-    let column_w = rune::memo::layout_with("set-col", |r| r[2]);
-    let item_w = column_w.map_or(CARD_MIN_W, item_min_w);
-    let two = column_w.is_some_and(|w| w >= 2.0 * CARD_MIN_W + FLOW_GAP);
+    // What the width decides, not the width: a window being resized has another one in every frame, and the pane is only
+    // built again where a decision changes.
+    let item_w = rune::memo::layout_with("set-col", |r| item_min_w(r[2])).unwrap_or(CARD_MIN_W);
+    let two = rune::memo::layout_with("set-col", |r| r[2] >= 2.0 * CARD_MIN_W + FLOW_GAP) == Some(true);
     let mut column = col()
         .key("set-col")
         .w_full()
@@ -242,6 +243,8 @@ pub fn flow(children: Vec<El>, min_w: f32) -> El {
         .map(|k| rune::memo::layout_with(&format!("set-item-{k}"), |r| (r[3] - FLOW_GAP).max(0.0)))
         .collect();
     let full = full_rows(&heights, if two { 2 } else { 1 });
+    // The width itself is only a card's that takes a whole row.
+    let column_w = full.contains(&true).then(|| rune::memo::layout_with("set-col", |r| r[2])).flatten();
     for (i, child) in children.into_iter().enumerate() {
         if i < lead {
             column = column.child(child);

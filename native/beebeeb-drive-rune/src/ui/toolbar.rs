@@ -223,13 +223,20 @@ pub fn search_box(input_key: &'static str, placeholder: &'static str, input: El,
     search_field_box(input, t)
 }
 
+/// An answer about where last frame's layout put `key` (`[x, y, w, h]`). The view reads the answer, never the rect: while
+/// the window is resized the rects are other ones in every frame, and a view that reads a rect is built and laid out up
+/// to three times in each of them. An answer that holds costs nothing.
+fn laid_out<T: PartialEq + 'static>(key: &str, answer: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+    rune::memo::window_layout_with(key, answer)
+}
+
 /// The search field gives way as the toolbar tightens (dm-203): at full width the Ctrl+F keycap shows; under
 /// [`KEYCAP_FITS`] the keycap is gone (never a clipped fragment) and the field shrinks to its icon; the input stays in
 /// the tree (focus must not drop), clipped to nothing.
 pub const KEYCAP_FITS: f32 = 150.0;
-/// The field's room as laid out last frame; none before the first (the field is drawn whole).
-fn search_room() -> Option<f32> {
-    rune::memo::layout_with("search-box", |r| r[2])
+/// Whether the field has the keycap's room, as laid out last frame; none before the first (the field is drawn whole).
+fn search_has_keycap_room() -> Option<bool> {
+    laid_out("search-box", |r| keycap_shows(Some(r[2])))
 }
 
 /// Whether the keycap shows at `room` points wide.
@@ -239,7 +246,7 @@ pub fn keycap_shows(room: Option<f32>) -> bool {
 
 fn search_field_box(input: El, t: &Theme) -> El {
     let squeezed = squeezed() | icon_only();
-    let show_keycap = !squeezed && keycap_shows(search_room());
+    let show_keycap = !squeezed && search_has_keycap_room().unwrap_or(true);
     let mut field = row()
         .key("search-box")
         .role("search")
@@ -284,13 +291,15 @@ thread_local! {
 /// The search field is its icon alone (no clipped fragment of its placeholder) once its room is under 100 pt, and
 /// keeps that until the spacer has 80 pt (so the field is back at 100 or more). Read from last frame's layout.
 fn icon_only() -> bool {
-    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
-    let (Some(search), Some(spacer)) = (rect("search-box"), rect("toolbar-spacer")) else {
+    let (Some(small), Some(no_room_back)) = (
+        laid_out("search-box", |r| r[2] < 100.0),
+        laid_out("toolbar-spacer", |r| r[2] < 80.0),
+    ) else {
         ICON.with(|c| c.set(false));
         return false;
     };
     let was = ICON.with(|c| c.get());
-    let now = if was { spacer[2] < 80.0 } else { search[2] < 100.0 };
+    let now = if was { no_room_back } else { small };
     ICON.with(|c| c.set(now));
     now
 }
@@ -308,14 +317,15 @@ thread_local! {
 const COMPACT_BACK: f32 = 160.0;
 
 pub fn chips_compact() -> bool {
-    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
-    // Only the viewer has the chips.
-    let (Some(search), Some(spacer), Some(_)) = (rect("search-box"), rect("toolbar-spacer"), rect("ph-seg")) else {
+    // Only the viewer has the chips: elsewhere nothing more is asked.
+    let room = laid_out("ph-seg", |_| ())
+        .and_then(|()| Some((search_has_keycap_room()?, laid_out("toolbar-spacer", |r| r[2] < COMPACT_BACK)?)));
+    let Some((keycap_room, no_room_back)) = room else {
         COMPACT.with(|c| c.set(false));
         return false;
     };
     let was = COMPACT.with(|c| c.get());
-    let now = if was { spacer[2] < COMPACT_BACK } else { !keycap_shows(Some(search[2])) };
+    let now = if was { no_room_back } else { !keycap_room };
     COMPACT.with(|c| c.set(now));
     now
 }
@@ -325,14 +335,19 @@ pub fn chips_compact() -> bool {
 /// stays an icon (rigid) and the title takes the squeeze. It leaves that state only when the spacer has room again
 /// (the row fits with the title whole). Read from last frame's layout and kept, so there is no flip-flop.
 fn squeezed() -> bool {
-    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
-    let (Some(search), Some(bar), Some(spacer)) = (rect("search-box"), rect("toolbar"), rect("toolbar-spacer")) else {
+    let (Some(at_icon), Some(()), Some(no_room_back)) = (
+        laid_out("search-box", |r| r[2] <= ICON_ONLY + 0.5),
+        laid_out("toolbar", |_| ()),
+        laid_out("toolbar-spacer", |r| r[2] < 0.5),
+    ) else {
         SQUEEZED.with(|s| s.set(false));
         return false;
     };
     let was = SQUEEZED.with(|s| s.get());
-    let overflow = search[2] <= ICON_ONLY + 0.5 && search[0] + search[2] > bar[0] + bar[2] - 12.0 + 0.5;
-    let now = if was { spacer[2] < 0.5 } else { overflow };
+    // Past the toolbar's end: asked only with the field at its icon and no room left, the one place where it can be so.
+    let ends = |key: &str| laid_out(key, |r| r[0] + r[2]);
+    let past = || ends("search-box").zip(ends("toolbar")).is_some_and(|(field, bar)| field > bar - 12.0 + 0.5);
+    let now = no_room_back && (was || (at_icon && past()));
     SQUEEZED.with(|s| s.set(now));
     now
 }
