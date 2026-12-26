@@ -32,8 +32,9 @@ Modules 70–105, sorted by path.
 | `setup_api_tests.rs` | The first run's settings and the sync-folder check with the engine's own parts: a real settings file in a folder of the test's own (`CONFIG_ | — |
 | `share_invite_api.rs` | "Invite someone" (DW-0514) for a host without a UI toolkit: share one of the account's own items with a person by their email address. | — |
 | `share_invite_api_tests.rs` | `Engine::invite_for` and `Engine::share_target_of` on a real handle, against a fake server on loopback that answers the invite routes in the | — |
-| `share_link_api.rs` | A link to one of the account's files, for a host without a UI toolkit (the native Files window's Copy link and its Share dialog): [`Engine:: | — |
+| `share_link_api.rs` | A link to one of the account's files, for a host without a UI toolkit (the native Files window's Copy link and its Share dialog): [`Engine:: | MIN_PASSPHRASE_LEN |
 | `share_link_api_tests.rs` | A link to a file at the engine (`Engine::share_link_for`), against the engine's own doubles: two invented accounts on the fake API on loopba | — |
+| `shared_names.rs` | The names of the approved incoming folders the sync side has not read: asked apart from the lists of Shared ([`Engine::shared_folder_names_f | — |
 | `shares_api.rs` | What the account shares and what is shared with it, for a host without a UI toolkit (the native Shared window): the invitations waiting for | — |
 | `shares_api_more_tests.rs` | `Engine::share_change`'s answer to a 403 (ported from the Tauri shell's `share_v2/reads_tests.rs::a_403_on_set_access_is_not_a_signed_out_se | — |
 | `shares_api_tests.rs` | `Engine::shares_overview` and `Engine::share_change` on a real handle against the engine's fake account on loopback, with the share routes a | — |
@@ -41,4 +42,3 @@ Modules 70–105, sorted by path.
 | `signin_api_tests.rs` | The wipe of a half-done password sign-in: what the engine holds between the password and the end of the sign-in goes when the sign-in ends, | — |
 | `signin_unreachable_tests.rs` | A sign-in while the API cannot be reached, said promptly and never as a wrong password or the generic failure: a gateway's 502/503/504 is "B | — |
 | `signup_api.rs` | Creating an account, for a host without a UI toolkit (the native sign-up screens, DW-A31 to DW-A44): the email code, the password and its br | — |
-| `signup_api_tests.rs` | The pure parts of creating an account: which addresses the engine keeps, the password's verdict and an attempt that was left. | — |

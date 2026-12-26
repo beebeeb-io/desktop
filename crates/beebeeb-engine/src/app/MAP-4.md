@@ -6,6 +6,7 @@ Modules 106–140, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `signup_api_tests.rs` | The pure parts of creating an account: which addresses the engine keeps, the password's verdict and an attempt that was left. | — |
 | `speed_test_api.rs` | The connection speed test (Settings > Bandwidth, DW-0786), one step per call, on Beebeeb's own endpoints: the same parameters as the `bb` co | — |
 | `state_owner.rs` | Is the local state on this computer the signed-in account's? | — |
 | `state_owner_tests.rs` | `owned_by` (and the handle's refusal while signed out) against a real state database in a folder of the test's own: the owner the engine sta | — |
@@ -40,4 +41,3 @@ Modules 106–140, sorted by path.
 | `viewer_edit_landing_tests.rs` | The fate of a viewer save's own upload (`viewer_edit_landing.rs`), against the local state alone. | — |
 | `viewer_edit_staging_tests.rs` | Sealed staging, end to end: an Office save goes through the sealed staged file to the fake server and lands as a new version with exactly th | — |
 | `viewer_edit_superseded_tests.rs` | What an answer to a refused Office save retires, and what it never does (`state_db/superseded.rs`), against the local state alone. | — |
-| `viewer_shared_tests.rs` | A change this account makes to an item somebody else shared with it: the item stays readable for its owner. | — |
