@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use super::SaveAnswer;
 
@@ -52,7 +54,11 @@ fn store_file() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Application Support/beebeeb-drive/bookmarks.txt"))
 }
 
+/// One change of the store at a time: a folder can be picked while the start still opens the ones of before.
+static STORE: Mutex<()> = Mutex::new(());
+
 fn remember_at(file: &Path, key: &str, data: Vec<u8>) -> std::io::Result<()> {
+    let _one = STORE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut map = std::fs::read_to_string(file)
         .map(|t| decode_bookmarks(&t))
         .unwrap_or_default();
@@ -75,12 +81,14 @@ pub(super) fn folder_key(path: &Path) -> String {
 
 pub(super) const FOLDER_PREFIX: &str = "folder:";
 
-/// Removes `key` from the store.
-fn forget_at(file: &Path, key: &str) -> std::io::Result<()> {
+/// Removes `key` from the store, while it still holds `data` (a folder picked again since then keeps its bookmark).
+fn forget_at(file: &Path, key: &str, data: &[u8]) -> std::io::Result<()> {
+    let _one = STORE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut map = std::fs::read_to_string(file)
         .map(|t| decode_bookmarks(&t))
         .unwrap_or_default();
-    if map.remove(key).is_some() {
+    if map.get(key).is_some_and(|held| held.as_slice() == data) {
+        map.remove(key);
         std::fs::write(file, encode_bookmarks(&map))?;
     }
     Ok(())
@@ -163,8 +171,8 @@ pub(super) fn resolve_all_at(
             FolderAtStart::Gone => out.dropped.push(key.clone()),
         }
     }
-    for key in &out.dropped {
-        let _ = forget_at(file, key);
+    for (key, data) in map.iter().filter(|(key, _)| out.dropped.contains(*key)) {
+        let _ = forget_at(file, key, data);
     }
     out
 }
@@ -279,7 +287,8 @@ fn bookmark_of(url: Id) -> Option<Vec<u8>> {
     (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
 }
 
-/// Resolves bookmark data to a path and starts its security scope (held until the process ends).
+/// Resolves bookmark data to a path and starts its security scope (held until the process ends, and so is its URL, on
+/// whatever thread this runs).
 fn resolve_bookmark(data: &[u8]) -> Option<PathBuf> {
     let nil: Id = std::ptr::null_mut();
     let ptr = data.as_ptr();
@@ -296,6 +305,7 @@ fn resolve_bookmark(data: &[u8]) -> Option<PathBuf> {
         return None;
     }
     let _ok = send!(u8; url, "startAccessingSecurityScopedResource");
+    let _kept = send!(Id; url, "retain");
     url_path(url)
 }
 
@@ -311,13 +321,35 @@ fn remember(key: &str, url: Id) {
     }
 }
 
-/// At start, before the engine reads any backup folder: reopens the security scope of every folder picked for
-/// Backups. One that cannot be reached this run (an unplugged drive, an unmounted share) keeps its bookmark and is
-/// logged as not available (no path), so the folder shows as unreadable and backs up again once it is back; only one
-/// gone from a mounted volume is dropped.
-pub fn resolve_backup_folders() {
-    let Some(file) = store_file() else { return };
-    let r = resolve_all_at(&file, resolve_bookmark, volume_mounted);
+/// The folders the start is opening ([`open_backup_folders`]), until [`backup_folders_are_open`] waited for them.
+static OPENING: Mutex<Option<JoinHandle<ResolvedFolders>>> = Mutex::new(None);
+
+/// At start: reopens the security scope of every folder picked for Backups, on a thread of its own. The system looks for
+/// each folder, also on a drive or a share that is not there now, and the window does not wait for that. The engine reads
+/// a backup folder only once this is done ([`backup_folders_are_open`]).
+pub fn open_backup_folders() {
+    let opening = std::thread::Builder::new().name("backup-folders".into()).spawn(resolve_backup_folders);
+    match opening {
+        Ok(opening) => *OPENING.lock().unwrap_or_else(PoisonError::into_inner) = Some(opening),
+        // No thread: they are opened here, before anything reads one.
+        Err(_) => drop(resolve_backup_folders()),
+    }
+}
+
+fn resolve_backup_folders() -> ResolvedFolders {
+    store_file()
+        .map(|file| resolve_all_at(&file, resolve_bookmark, volume_mounted))
+        .unwrap_or_default()
+}
+
+/// Waits until the folders picked for Backups are open, for the worker that starts sync. A folder that cannot be reached
+/// this run (an unplugged drive, an unmounted share) keeps its bookmark and is logged as not available (no path), so the
+/// folder shows as unreadable and backs up again once it is back; only one gone from a mounted volume is dropped.
+pub fn backup_folders_are_open() {
+    let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(Ok(r)) = opening.take().map(JoinHandle::join) else {
+        return;
+    };
     tracing::info!(
         "backup folder bookmarks: {} reopened, {} not available (kept), {} gone and dropped",
         r.ok.len(),
