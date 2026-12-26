@@ -104,9 +104,10 @@ struct WayInFinder {
 /// macOS: a press changed what is kept and the step has not taken it up yet.
 static PRESSED: AtomicBool = AtomicBool::new(false);
 
-/// macOS: a press changed what is kept. The runner's next nudge starts the step at once.
+/// macOS: a press changed what is kept. The runner's next nudge starts the step at once. Also when the folder "Shared with
+/// me" came to Finder or left it: Finder's copies went with it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn kept_changed_by_a_press() {
+pub(crate) fn kept_changed_by_a_press() {
     PRESSED.store(true, Ordering::SeqCst);
 }
 

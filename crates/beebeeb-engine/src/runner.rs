@@ -963,13 +963,16 @@ async fn run(
                 // A setting that cannot be read changes nothing.
                 #[cfg(target_os = "macos")]
                 if let Ok(log_before) = log_before {
-                    if let Ok(config) = crate::config::DesktopConfig::load_for(bridge.identity)
-                        && let Err(error) = db.settle_fp_shared(config.finder_shows_shared)
-                    {
-                        tracing::warn!(
-                            reason = crate::engine_bridge::error_category(&error),
-                            "the folder of shared items could not be told to Finder; next tick retries"
-                        );
+                    if let Ok(config) = crate::config::DesktopConfig::load_for(bridge.identity) {
+                        match db.settle_fp_shared(config.finder_shows_shared) {
+                            // Every kept file is looked at once more: Finder's copies come and go with the folder.
+                            Ok(true) => crate::engine_bridge::kept_changed_by_a_press(),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                reason = crate::engine_bridge::error_category(&error),
+                                "the folder of shared items could not be told to Finder; next tick retries"
+                            ),
+                        }
                     }
                     let told = db.fp_changed_after(log_before).unwrap_or_default();
                     if !told.is_empty() {
