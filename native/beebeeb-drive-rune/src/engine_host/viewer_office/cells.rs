@@ -12,6 +12,27 @@ pub(super) struct Inflight {
     stale: bool,
 }
 
+/// What the sheets are called. The helper names them once, at the open; an edit's answer says what changed, never a
+/// name, so a new name is kept here, with the content id it holds from: an undo goes back to an earlier id.
+#[derive(Default)]
+pub(super) struct Names {
+    now: Vec<String>,
+    from: Vec<(u64, Vec<String>)>,
+    /// The newest content id answered.
+    newest: u64,
+    /// New names sent and not answered: the request, the sheet and its name.
+    asked: Vec<(u64, u32, String)>,
+}
+
+/// A sheet's name is the document's: overwritten when it goes.
+impl Drop for Names {
+    fn drop(&mut self) {
+        self.now.iter_mut().for_each(Zeroize::zeroize);
+        self.from.iter_mut().flat_map(|(_, names)| names).for_each(Zeroize::zeroize);
+        self.asked.iter_mut().for_each(|(_, _, name)| name.zeroize());
+    }
+}
+
 /// The two blocks share a cell.
 fn touches(a: &CellRange, b: &CellRange) -> bool {
     let end = |start: u32, len: u32| u64::from(start) + u64::from(len);
@@ -35,6 +56,67 @@ pub(super) fn covers(outer: &CellRange, inner: &CellRange) -> bool {
 }
 
 impl Model {
+    /// The workbook opened: its sheets are called what the helper says.
+    pub(super) fn named(&mut self) {
+        let mut names = Names::default();
+        if let Body::Sheet(view) = &self.body {
+            names.now.clone_from(&view.tabs);
+            names.from.push((0, view.tabs.clone()));
+        }
+        self.names = names;
+    }
+
+    /// Sheet `sheet` was given `name` (sent as `request`): its tab says it from now on.
+    pub(super) fn rename(&mut self, request: u64, sheet: u32, name: String) {
+        self.names.asked.push((request, sheet, name));
+        self.put_names();
+    }
+
+    /// The editor refused `request`: a sheet it named is called what it was.
+    pub(super) fn not_renamed(&mut self, request: u64) {
+        let before = self.names.asked.len();
+        self.names.asked.retain(|(asked, ..)| *asked != request);
+        if self.names.asked.len() != before {
+            self.put_names();
+            self.dirty = true;
+        }
+    }
+
+    /// The editor answered content id `content`: a new one has the names asked, an earlier one (undo, redo) its own.
+    pub(super) fn names_at(&mut self, content: u64) {
+        let names = &mut self.names;
+        let fresh = content > names.newest;
+        names.newest = names.newest.max(content);
+        if names.asked.is_empty() && names.from.len() < 2 {
+            return;
+        }
+        if fresh {
+            for (_, sheet, name) in names.asked.drain(..) {
+                if let Some(held) = names.now.get_mut(sheet as usize) {
+                    std::mem::replace(held, name).zeroize();
+                }
+            }
+            if names.from.last().is_none_or(|(_, held)| *held != names.now) {
+                names.from.push((content, names.now.clone()));
+            }
+        } else if let Some((_, held)) = names.from.iter().rev().find(|(id, _)| *id <= content) {
+            names.now.clone_from(held);
+        }
+        self.put_names();
+    }
+
+    fn put_names(&mut self) {
+        let Body::Sheet(view) = &mut self.body else {
+            return;
+        };
+        view.tabs.clone_from(&self.names.now);
+        for (_, sheet, name) in &self.names.asked {
+            if let Some(tab) = view.tabs.get_mut(*sheet as usize) {
+                tab.clone_from(name);
+            }
+        }
+    }
+
     /// The block of the active sheet to ask for the cells from (`first_row`, `first_col`), `rows` × `cols`: on the
     /// block grid, inside the sheet, cut to `office_host::MAX_ASKED_CELLS`. `None`: nothing of it is in the sheet.
     pub(super) fn block(&self, first_row: u32, first_col: u32, rows: u32, cols: u32) -> Option<CellRange> {

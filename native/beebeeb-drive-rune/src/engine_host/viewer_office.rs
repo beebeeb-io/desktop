@@ -536,6 +536,8 @@ struct Model {
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
     inflight: Vec<Inflight>,
+    /// What the sheets are called.
+    names: cells::Names,
 }
 
 /// One held picture.
@@ -1112,6 +1114,7 @@ impl OfficeView {
                 index: HashMap::new(),
                 asked: Vec::new(),
                 inflight: Vec::new(),
+                names: cells::Names::default(),
             }),
             pictures: RefCell::new(Pictures::default()),
             cap: TEXTURE_CAP_BYTES,
@@ -1543,8 +1546,16 @@ impl OfficeView {
         let Some(host) = self.host.get_mut().as_mut() else {
             return false;
         };
-        if host.edit(op).is_none() {
+        // The answer never says a sheet's new name: the model keeps it.
+        let renamed = match &op {
+            EditOp::RenameSheet { sheet, name } => Some((*sheet, name.clone())),
+            _ => None,
+        };
+        let Some(request) = host.edit(op) else {
             return false;
+        };
+        if let Some((sheet, name)) = renamed {
+            self.model.get_mut().rename(request, sheet, name);
         }
         self.model.get_mut().stale_inflight();
         let now = Instant::now();
@@ -1754,7 +1765,10 @@ impl OfficeView {
                             self.edit_out.push_back(EditAnswer::CopyTooLarge);
                         }
                     }
-                    None => self.failed.push(id),
+                    None => {
+                        self.model.get_mut().not_renamed(id);
+                        self.failed.push(id);
+                    }
                 },
                 // The restarted helper's content ids start again at 0 on what it reopened.
                 HostEdit::Restored { at } => {
@@ -1796,6 +1810,7 @@ impl OfficeView {
                     |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
                 );
                 self.model.get_mut().edited_cells(&edited.cells);
+                self.model.get_mut().names_at(edited.content);
             }
             OfficeKind::Docx => self.stale_pictures(edited, everything),
             _ => {
@@ -2358,6 +2373,7 @@ impl OfficeView {
         model.index.clear();
         model.asked.clear();
         model.inflight.clear();
+        model.names = cells::Names::default();
         for answer in self.edit_out.drain(..) {
             wipe_answer(answer);
         }
@@ -2472,6 +2488,7 @@ impl OfficeView {
                         open: false,
                     },
                 });
+                model.named();
                 if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS) {
                     if let Some(host) = self.host.get_mut()
                         && host.request_cells(0, range)
