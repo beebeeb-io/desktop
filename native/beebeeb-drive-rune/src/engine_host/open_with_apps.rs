@@ -232,21 +232,6 @@ pub(crate) mod mac {
         Some((path, name))
     }
 
-    /// Shows `file` in Finder through `NSWorkspace`.
-    pub(crate) fn reveal(file: &Path) -> Result<(), crate::frames::files::source::ActionError> {
-        use objc2_app_kit::NSWorkspace;
-        use objc2_foundation::{NSArray, NSString, NSURL};
-        let Some(text) = file.to_str() else {
-            return Err(crate::frames::files::source::ActionError::Failed);
-        };
-        let url = NSURL::fileURLWithPath(&NSString::from_str(text));
-        #[cfg(not(test))]
-        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
-        #[cfg(test)]
-        let _ = (url, NSWorkspace::sharedWorkspace, NSArray::<NSURL>::new);
-        Ok(())
-    }
-
     /// Which app opens the file.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Pick {
