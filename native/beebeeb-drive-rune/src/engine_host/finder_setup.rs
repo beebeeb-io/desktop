@@ -641,8 +641,6 @@ pub fn start<C>(
 {
     #[cfg(all(target_os = "macos", not(test)))]
     macos::start_real(Arc::new(LiveSession { engine, identity }));
-    #[cfg(all(target_os = "macos", not(test)))]
-    macos::reimport_once_if_changed(identity);
 }
 
 /// The real session, over the engine.
@@ -686,7 +684,11 @@ impl<C: beebeeb_engine::app::CredentialStores + 'static> Session for LiveSession
     /// between (a save made while Beebeeb was closed) goes on now. Best effort: the system tries again by itself too.
     fn finish_ready(&self) -> Result<(), FpError> {
         #[cfg(all(target_os = "macos", not(test)))]
-        let _ = crate::shell::platform::macos::macos_fp::bridge::signal_reachable();
+        {
+            let _ = crate::shell::platform::macos::macos_fp::bridge::signal_reachable();
+            // Now, not at the start: the system lists the tree at once, and here it gets its answers.
+            macos::reimport_once_if_changed(self.identity);
+        }
         Ok(())
     }
     fn stop_engine(&self) -> Result<(), FpError> {

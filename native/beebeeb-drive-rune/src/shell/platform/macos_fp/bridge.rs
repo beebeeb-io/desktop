@@ -449,9 +449,10 @@ pub(crate) fn signal_reachable() -> Result<(), FpError> {
 }
 
 /// dm-41: ask the system to list the whole tree again (`reimportItemsBelowItemWithIdentifier:` root), through the gate.
-/// Called once when the stored db identity or app generation changes. Never fails the caller's start.
+/// Called once when the stored db identity or app generation changes. Never fails the caller's start. From a thread of its
+/// own: it waits for a call in flight, because it is asked only once, whatever it answers.
 pub(crate) fn reimport() -> Result<(), FpError> {
-    let _gate = Gate::try_enter()?;
+    let _gate = Gate::enter_waiting(Duration::from_secs(30))?;
     match call(beebeeb_fp_reimport)? {
         0 => Ok(()),
         other => Err(FpError::app(
