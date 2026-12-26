@@ -109,8 +109,9 @@ impl State {
     /// Does anything selected have a copy on this PC (downloaded, or kept)? Then Free up space
     /// has something to remove.
     pub fn selection_is_on_this_pc(&self) -> bool {
-        self.selected_here()
-            .any(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
+        // Only where the engine can free a selection (Windows today): elsewhere the press would only be refused.
+        (cfg!(test) || beebeeb_engine::free_up_space::SELECTION_RECLAIM)
+            && self.selected_here().any(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))
     }
 
     /// Free up space: the copies of the selection on this PC go; the items stay in Beebeeb and

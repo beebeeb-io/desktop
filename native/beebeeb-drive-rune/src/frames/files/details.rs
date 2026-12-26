@@ -120,8 +120,9 @@ pub fn details_pane(
         // the second click of a double-click lands on the pane that just opened and the row never opens.
         return el().key("detail-pane-empty").w(PANE_W_EMPTY).h_full();
     };
-    // Free up space, under the Available offline card: where the item has a copy on this PC.
-    let on_this_pc = matches!(item.place(), Some("on_this_pc" | "available_offline"));
+    // Free up space, under the Available offline card: where the item has a copy on this PC and the engine can free it.
+    let on_this_pc = (cfg!(test) || beebeeb_engine::free_up_space::SELECTION_RECLAIM)
+        && matches!(item.place(), Some("on_this_pc" | "available_offline"));
     let kind_line = if d.size.is_empty() {
         d.kind.clone()
     } else {
