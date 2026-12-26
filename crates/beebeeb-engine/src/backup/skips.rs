@@ -217,6 +217,36 @@ pub fn note_change() {
     }
 }
 
+/// The watcher named `paths`. When one is in a build or cache folder the kept scan does not know (a `node_modules` of a
+/// moment ago), the next pass walks before it plans: it sends nothing from that folder and makes no folder for it in the
+/// backup. Asked for every event, so by name first: the disk is read only for a `target` no scan knows.
+pub fn note_paths(paths: &[PathBuf]) {
+    let named = |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "target" || SKIPPED_NAMES.contains(&name))
+    };
+    let Ok(mut last) = LAST.lock() else { return };
+    for kept in last.values_mut().filter(|kept| kept.at.is_some()) {
+        let unknown = paths.iter().any(|path| {
+            let Ok(inside) = path.strip_prefix(&kept.scan.source) else {
+                return false;
+            };
+            // The outermost one: what is inside a folder that is left out is not looked at.
+            let outermost = path.ancestors().take(inside.components().count()).filter(|dir| named(dir)).last();
+            outermost.is_some_and(|dir| {
+                !kept.allowed.iter().any(|allowed| allowed == dir)
+                    && !kept.scan.skips.iter().any(|skip| dir.starts_with(skip))
+                    && (dir != path || dir.is_dir())
+                    && (!dir.ends_with("target") || skip_rule(dir, "target", None).is_some())
+            })
+        });
+        if unknown {
+            kept.at = None;
+        }
+    }
+}
+
 /// The skip set of a pass for the category `key`. `scan` is what the pre-scan returned now (`None`: it failed, e.g.
 /// its blocking task did not join). A failed scan keeps the last known set and never falls back to empty: with none
 /// known, `None` comes back and the pass must not run (it would upload `node_modules`).
