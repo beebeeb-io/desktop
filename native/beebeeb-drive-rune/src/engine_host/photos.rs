@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::photos_api::{LibraryPhoto, ThumbCut};
+use beebeeb_engine::app::preview_grade_api::kept_matches;
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::state_db::date_is_known;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
@@ -138,6 +139,9 @@ enum Answer {
     OriginalProgress(u64, u64, u64),
     /// The original with this job number: decoded, or what failed.
     OriginalDone(u64, Box<OriginalOutcome>),
+    /// The look at the stored preview of this file, with this number, found the one kept on this PC: decoded, and its
+    /// words. It shows while the look asks the account about it.
+    PreviewKept(u64, String, Pixels, String),
     /// dm-159: the look at the stored preview of this file, with this number, is done.
     Preview(u64, String, Box<Looked>),
 }
@@ -309,15 +313,28 @@ fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool
     }
 }
 
+/// How a stored preview is said: "4K HEIC".
+fn preview_words(picture: &StoredPicture) -> String {
+    format!("{} {}", px_label(picture.px), format_label(picture.format))
+}
+
 /// The look at one photo's stored preview, on a worker: the account's setting, the server's facts of the photo, the
 /// stored preview (from the store, else fetched) decoded, and whether the original is on this PC. Any failure is
 /// `Unknown` (nothing is said); a preview that does not decode leaves the thumbnail.
+/// `show`: called first with the preview kept on this PC for this version of the photo, before the account is asked.
 fn look_at<C: CredentialStores>(
     engine: &Engine<C>,
     session: SessionGeneration,
     file_id: &str,
     states: &Mutex<StatesHeld>,
+    show: impl FnOnce(Pixels, String),
 ) -> Looked {
+    let shown = engine.kept_preview_for(session, file_id).and_then(|mut kept| {
+        show(decode_stored(&kept)?, preview_words(&kept));
+        // Only what says which preview it is stays, not its bytes.
+        kept.bytes = Default::default();
+        Some(kept)
+    });
     let unknown = Looked {
         verdict: Verdict::Unknown,
         stored: None,
@@ -349,10 +366,13 @@ fn look_at<C: CredentialStores>(
         engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX),
         Ok(Some(_))
     );
-    let wanted = state.filter(|state| state.has_preview);
+    // The one that shows already and is still the account's is not read and decoded again.
+    let wanted = state
+        .filter(|state| state.has_preview)
+        .filter(|state| !shown.as_ref().is_some_and(|shown| kept_matches(shown, state)));
     let stored = wanted.and_then(|state| {
         let picture = engine.stored_preview_for(session, file_id, state).ok()?;
-        let words = format!("{} {}", px_label(picture.px), format_label(picture.format));
+        let words = preview_words(&picture);
         Some((decode_stored(&picture)?, words))
     });
     let failed = wanted.is_some() && stored.is_none();
@@ -934,7 +954,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
                     if let Some(fake) = fake {
                         return fake;
                     }
-                    look_at(&engine, session, &file_id, &states)
+                    look_at(&engine, session, &file_id, &states, |pixels, words| {
+                        let _ = answers.send(Answer::PreviewKept(number, file_id.clone(), pixels, words));
+                        engine.wake_host();
+                    })
                 }))
                 .unwrap_or(Looked {
                     verdict: Verdict::Unknown,
@@ -1805,6 +1828,19 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                         .is_some_and(|job| job.number == number && job.pixels.is_none())
                     {
                         progress = Some((number, done, total));
+                    }
+                }
+                Answer::PreviewKept(number, file_id, pixels, words) => {
+                    let hold = self.preview.get_mut().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(view) = hold.as_mut().filter(|view| {
+                        view.loading == Some(number)
+                            && view.file_id == file_id
+                            && view.stamp == now
+                            && view.pixels.is_none()
+                    }) {
+                        view.pixels = Some(pixels);
+                        view.words = words;
+                        self.dirty = true;
                     }
                 }
                 Answer::Preview(number, file_id, looked) => preview_arrived.push((number, file_id, looked)),
