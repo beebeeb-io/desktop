@@ -651,6 +651,8 @@ async fn run(
     // Working-set signals a busy bridge gate dropped: owed to the next tick.
     // It opens with the rows the startup reconcile reset, which no signal has carried yet.
     let mut first_tick_logged = false;
+    // Whether this run asked for the other devices' changes once.
+    let mut pulled_this_run = false;
     let mut owed_working_set_signal = OwedWorkingSetSignal::owing(reset_item_ids);
     let mut search_index = crate::desktop_search::IncrementalLocalIndex::new();
     // Fix-all 2 item 16: the push of the search index keeps its place in `state.db`, so the request cap or a restart
@@ -885,6 +887,7 @@ async fn run(
                 // LD-0113: the backup passes. Each reads a backed-up folder in place and queues its uploads
                 // (`origin = 'backup'`), which this tick's queue sends; nothing is written under the sync root.
                 // An unreadable config runs no pass, as the mirror did.
+                let mut backups_after_pull = None;
                 match crate::config::DesktopConfig::load_for(identity) {
                     Ok(cfg) => {
                         // The folders of the account this local data is bound to, and no other's (S13, P3-8).
@@ -900,15 +903,14 @@ async fn run(
                         crate::backup_protect::set_own_backups(crate::backup::own_backups_for(&db, &sources));
                         // w31: the passes themselves wait until the account's first file list is here (see
                         // `first_list_owed`); what is protected is still said, as on every tick.
-                        let scheduler_started = std::time::Instant::now();
-                        let source_count = sources.len();
-                        if !awaiting_first_list {
-                            backup_scheduler
-                                .tick(&bridge, &sync_root, sources, std::time::Instant::now())
-                                .await;
-                        }
-                        if !first_tick_logged {
-                            phase_timing("backup start", scheduler_started, source_count);
+                        if !awaiting_first_list && !pulled_this_run {
+                            // The first pass of a run lists the whole backup: what changed elsewhere goes first.
+                            backups_after_pull = Some(sources);
+                        } else if !awaiting_first_list {
+                            // A pass walks the folders and makes the new ones at the server one by one, minutes for a
+                            // large backup: the other devices' changes keep coming in meanwhile.
+                            let passes = backup_scheduler.tick(&bridge, &sync_root, sources, std::time::Instant::now());
+                            beside.beside(PullLock::Free, passes).await;
                         }
                     }
                     Err(error) => tracing::debug!(%error, "backup: config unreadable; no pass this tick"),
@@ -947,6 +949,7 @@ async fn run(
                 #[cfg(target_os = "windows")]
                 let early_placeholders = awaiting_first_list.then(|| crate::windows_cf::EarlyPasses::start(&sync_root));
                 let pulled = sync_tick_outcome(&bridge, &sync_root).await;
+                pulled_this_run = true;
                 #[cfg(target_os = "windows")]
                 if let Some(early) = early_placeholders {
                     early.stop().await;
@@ -1171,6 +1174,12 @@ async fn run(
                         }
                         #[cfg(target_os = "macos")]
                         step_ended("finder items", 0);
+                        if let Some(sources) = backups_after_pull {
+                            let source_count = sources.len();
+                            let passes = backup_scheduler.tick(&bridge, &sync_root, sources, std::time::Instant::now());
+                            beside.beside(PullLock::Free, passes).await;
+                            step_ended("backup start", source_count);
+                        }
                         let step = queue_step(
                             &bridge,
                             &sync_root,
