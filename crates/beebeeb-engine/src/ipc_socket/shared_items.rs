@@ -234,7 +234,7 @@ pub(super) fn feed_change(
 }
 
 pub(super) fn refused(op: &'static str, words: &str) -> IpcResponse {
-    log_refused_write(op, "shared_look_only");
+    tracing::warn!(op, reason = "shared_look_only", "Finder write refused");
     IpcResponse::Error {
         message: words.to_string(),
     }
