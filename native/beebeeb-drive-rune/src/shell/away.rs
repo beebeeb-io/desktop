@@ -291,7 +291,7 @@ impl AwayLock {
 
     /// Whether a wake covers here: something an idle time says could lock (app lock on, as the engine last answered;
     /// `true` until it answered) and an engine with the automatic lock.
-    fn wake_covers(&self) -> bool {
+    pub(super) fn wake_covers(&self) -> bool {
         self.could_lock && !self.without
     }
 

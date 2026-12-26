@@ -1637,6 +1637,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         TrayEvent::Presence(true) => {}
         TrayEvent::ShutdownCancelled => {
+            crate::log_file::crash::quit_cancelled();
             if std::mem::take(&mut s.shell.stopped_for_quit) {
                 s.shell.actions.resume_after_cancelled_quit();
             }
@@ -1644,6 +1645,8 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
         // It asks as every quit does; who asked may not wait for the answer, so what is unsaved is sealed first.
         TrayEvent::CloseRequested => {
+            // Before the seal, so the words being typed in a cell are in it.
+            crate::frames::office::edit::sheet::keep_typed(s);
             seal_drafts(s);
             if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
                 quit_now(tx);
@@ -1651,10 +1654,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
-            // The lock seals what is typed: the last letters too.
-            if let Some(ui) = &s.viewer.ui {
-                ui.note_draft();
-            }
+            note_last_letters(s);
             let shell = &mut s.shell;
             shell
                 .away
@@ -1663,9 +1663,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
         TrayEvent::Resumed { away } => {
-            if let Some(ui) = &s.viewer.ui {
-                ui.note_draft();
-            }
+            note_last_letters(s);
             let shell = &mut s.shell;
             shell
                 .away
@@ -1819,6 +1817,17 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
         eprintln!("{}", phases_line(to_hook, millis(hook_end - started), 0, 0, millis(hook_end - origin)));
         log_quit_phases(to_hook, millis(hook_end - started), 0, millis(hook_end - origin));
         end_process(0);
+    }
+}
+
+/// The app may lock now, and the lock seals what is typed: the last letters too, also those in a cell. Those of a cell
+/// become the cell's only where the app has its lock on; without it the person goes on typing where they were.
+fn note_last_letters(s: &mut State) {
+    if s.shell.away.wake_covers() {
+        crate::frames::office::edit::sheet::keep_typed(s);
+    }
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
     }
 }
 
