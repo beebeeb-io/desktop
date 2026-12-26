@@ -812,6 +812,10 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|e| store::keychain_error("store session", e))?;
         if let Err(error) = vault.store_account_email(email) {
             tracing::warn!(%error, "could not store the account email (the session stays unnamed until the next start)");
+            // An address already there can be another account's: it never stands beside this session.
+            if let Err(error) = vault.remove_account_email() {
+                tracing::warn!(%error, "could not remove the earlier account email");
+            }
         }
         if let Err(error) = vault.bind_session_owner(&profile.user_id) {
             tracing::warn!(%error, "could not record the session's owner in the credential store (it stays unknown)");
@@ -1237,7 +1241,7 @@ impl<C: CredentialStores> Engine<C> {
     /// (best effort), the token, the key and their owners leave the credential store, memory is cleared. Nothing
     /// on disk is deleted but the account's recent searches; the state stays bound to this account, so another
     /// account cannot sync into it.
-    /// `Err`: an engine task may still run (its end unconfirmed, now or until a restart), or the store was not cleared.
+    /// `Err`: an engine task may still run (its end unconfirmed, now or until a restart), or the store was not cleared; then the session is ended on the server all the same.
     pub fn sign_out_keeping_local_data(&self) -> Result<(), String> {
         let result = self.sign_out_keeping_local_data_step();
         self.publish();
@@ -1300,18 +1304,8 @@ impl<C: CredentialStores> Engine<C> {
                 .map(|token| Zeroizing::new(token.expose_for_request().to_string()));
             self.forget_session(SessionTransition::SignOut);
             credential_stores::clear_legacy_flat(self.identity, &self.stores);
-            vault
-                .clear_session()
-                .map_err(|e| store::keychain_error("clear the stored session", e))?;
-            if let Ok(mut email) = self.acct.auth_email.lock() {
-                *email = None;
-            }
-            if let Ok(mut profile) = self.acct.cached_profile.lock() {
-                *profile = None;
-            }
-            self.remember_session_user_id(None);
-            self.acct.auth_health.note_result(None);
-            self.set_auth_present(false);
+            let cleared = vault.clear_session().map_err(|e| store::keychain_error("clear the stored session", e));
+            // Also when the store refused: the token has left memory, so nothing here could end that session later.
             if let Some(token) = token {
                 // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
                 session_revoke::revoke_detached(
@@ -1321,6 +1315,16 @@ impl<C: CredentialStores> Engine<C> {
                     self.owed.clone(),
                 );
             }
+            cleared?;
+            if let Ok(mut email) = self.acct.auth_email.lock() {
+                *email = None;
+            }
+            if let Ok(mut profile) = self.acct.cached_profile.lock() {
+                *profile = None;
+            }
+            self.remember_session_user_id(None);
+            self.acct.auth_health.note_result(None);
+            self.set_auth_present(false);
             Ok(())
         }
     }

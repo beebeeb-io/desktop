@@ -456,6 +456,11 @@ impl<S: AuthSecretStore> AuthVault<S> {
         self.store.save_account_email(email)
     }
 
+    /// Remove the stored address. Fine when there is none.
+    pub fn remove_account_email(&self) -> AuthResult<()> {
+        self.store.delete_account_email()
+    }
+
     /// Read the persisted account email, or `None` if none was stored (e.g. a
     /// session created before email persistence existed). On a store that does
     /// not support email persistence (the Unsupported error), treat it as

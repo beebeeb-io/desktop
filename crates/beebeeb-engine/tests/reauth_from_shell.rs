@@ -430,10 +430,9 @@ fn a_kept_key_proof_that_cannot_complete_changes_nothing() {
     });
 }
 
-/// Task 2544: a sign-out ends at the server the session it took off this computer, also when its clear failed.
+/// A sign-out ends at the server the session it took off this computer, also when its clear failed.
 #[cfg(not(target_os = "macos"))]
 #[test]
-#[ignore = "task 2544: un-ignore with its fix"]
 fn a_sign_out_whose_clear_fails_still_ends_the_session_it_took_off_this_computer() {
     in_own_process(
         "a_sign_out_whose_clear_fails_still_ends_the_session_it_took_off_this_computer",
@@ -449,12 +448,7 @@ fn a_sign_out_whose_clear_fails_still_ends_the_session_it_took_off_this_computer
                 pc::stored_token(&s).is_none(),
                 "the premise: the token left this computer"
             );
-            assert!(
-                pc::logouts_from(&s, from)
-                    .iter()
-                    .any(|token| token == &s.account.session_token),
-                "the session that token belongs to is ended at the server"
-            );
+            assert!(pc::is_ended(&s, from, &s.account.session_token), "the session that token belongs to is ended at the server");
         },
     );
 }
