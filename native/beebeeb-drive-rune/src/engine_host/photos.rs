@@ -1658,9 +1658,14 @@ pub(super) fn day_title(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+/// Whether Photos has a date to show: a known one, or a day before 1970, which is negative.
+fn has_day(date: i64) -> bool {
+    date < 0 || date_is_known(date)
+}
+
 /// The title of the day a photo of this date stands under; one whose date is not known yet comes last, under its own.
 fn photo_day(date: i64, today: NaiveDate) -> String {
-    if date_is_known(date) {
+    if has_day(date) {
         day_title(local(date).date_naive(), today)
     } else {
         "Date not known yet".into()
@@ -2208,7 +2213,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             } else {
                 Kind::Photo
             },
-            taken: if date_is_known(photo.date()) {
+            taken: if has_day(photo.date()) {
                 format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M"))
             } else {
                 photo_day(photo.date(), today)
