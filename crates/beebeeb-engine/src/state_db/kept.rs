@@ -8,6 +8,11 @@ use super::*;
 const KEPT_SQL: &str = "(pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
      AND status != 'trashing'";
 
+/// On a Mac Finder holds a file another person shares only while it has the folder "Shared with me": while the mark of
+/// `fp_shared.rs` names a version.
+const IN_FINDER_SQL: &str = "(namespace != 'shared_with_me'
+     OR EXISTS(SELECT 1 FROM sync_state WHERE key = 'fp_shared' AND value != 'gone'))";
+
 /// How much this PC keeps: the top-most kept items (a kept folder counts once, not its contents) and the bytes of
 /// every kept file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,8 +99,8 @@ impl StateDb {
     /// On a Mac: the kept files the engine holds no copy of, at most `limit`, for Finder to download: first the files
     /// the person marked themself, smallest first, then the files kept through a folder, oldest row first. So one file
     /// marked after a big folder does not wait for the whole folder. Also an empty file (Finder shows it as online only
-    /// too) and one whose last download failed. Not one with something queued or an edit held, and not one another
-    /// person shares: Finder does not hold those.
+    /// too) and one whose last download failed. Not one with something queued or an edit held, and one another
+    /// person shares only while Finder has the folder "Shared with me".
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
         let missing = "status IN ('cloud_only', 'error')";
@@ -118,7 +123,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid, file_id, path, size_bytes FROM files
-             WHERE rowid > ?1 AND {KEPT_SQL} AND ({condition}) AND item_kind = 'file' AND {status} AND namespace != 'shared_with_me'
+             WHERE rowid > ?1 AND {KEPT_SQL} AND ({condition}) AND item_kind = 'file' AND {status} AND {IN_FINDER_SQL}
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
                AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
              ORDER BY {order} LIMIT ?2"
@@ -143,7 +148,7 @@ impl StateDb {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT file_id, path, status NOT IN ('cloud_only', 'downloading', 'error') FROM files
              WHERE path > ?1 || '/' AND path < ?1 || '0' AND {KEPT_SQL} AND item_kind = 'file'
-               AND namespace != 'shared_with_me'"
+               AND {IN_FINDER_SQL}"
         ))?;
         let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
@@ -325,6 +330,36 @@ mod tests {
         assert_eq!(named(100), ["small", "big", "in-1", "in-2", "in-3", "in-4", "in-5"]);
         assert_eq!(named(3), ["small", "big", "in-1"]);
         assert_eq!(named(1), ["small"]);
+    }
+
+    /// A Mac: a kept file another person shares is Finder's to download only while Finder has the folder "Shared with
+    /// me". An own file always is.
+    #[test]
+    fn a_kept_shared_file_is_finders_only_with_the_folder() {
+        let (_dir, db) = db();
+        put(&db, "own", "own.txt", 5, false, FileStatus::CloudOnly);
+        for (id, path, parent, folder) in [
+            ("share", "Shared with me/Notes", None, true),
+            ("in", "Shared with me/Notes/in.txt", Some("share"), false),
+        ] {
+            put_in(&db, id, path, parent, folder);
+            let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+            contract.namespace = Namespace::SharedWithMe;
+            db.set_file_contract_state(&contract).unwrap();
+        }
+        for id in ["own", "in"] {
+            db.set_recursive_pin(id, true, 1).unwrap();
+        }
+        let asked = || -> Vec<String> {
+            let rows = db.kept_files_for_finder(100).unwrap();
+            rows.into_iter().map(|row| row.file_id).collect()
+        };
+        let below = || db.kept_files_below("Shared with me/Notes").unwrap().len();
+        assert_eq!((asked(), below()), (vec!["own".to_string()], 0), "never shown");
+        assert!(db.settle_fp_shared(true).unwrap());
+        assert_eq!((asked(), below()), (vec!["own".to_string(), "in".to_string()], 1), "shown");
+        assert!(db.settle_fp_shared(false).unwrap());
+        assert_eq!((asked(), below()), (vec!["own".to_string()], 0), "gone again");
     }
 
     fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {

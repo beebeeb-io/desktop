@@ -278,12 +278,7 @@ pub fn item_from(entry: &FileEntry, contract: Option<&FileContractState>, child_
         modified_at: row_date(entry.modified_at),
         mime,
         shared,
-        // What another person shares is not in Finder, so a Mac never says it is kept (`app::kept_api`).
-        local: local_state(
-            &entry.status,
-            is_folder,
-            is_pinned(contract) && !(shared_with_me && crate::file_provider_port::local_copies_are_finders()),
-        ),
+        local: local_state(&entry.status, is_folder, is_pinned(contract)),
         read_only,
         has_thumbnail: !is_folder && has_thumbnail(&name),
         name_unreadable: None,

@@ -121,8 +121,12 @@ fn shared_newer_not_opened_in(db: &StateDb, item_ids: &[String]) -> rusqlite::Re
 /// `sizes_and_kept` query. An alias is followed to the row it became before either check (as [`item_namespace`]
 /// does), and the id is returned as asked.
 fn shared_kept_in(db: &StateDb, item_ids: &[String]) -> Result<HashSet<String>, String> {
-    // A Mac keeps none of these (`kept_api::NOT_IN_FINDER`), whatever an earlier build recorded.
-    if crate::file_provider_port::local_copies_are_finders() {
+    // A Mac keeps none of these while Finder does not have the folder "Shared with me" (`kept_api::NOT_IN_FINDER`),
+    // whatever is recorded.
+    if crate::file_provider_port::local_copies_are_finders()
+        && db.fp_shared().map_err(|error| format!("read the shared folder: {error}"))?
+            != crate::state_db::fp_shared::FpShared::Shown
+    {
         return Ok(HashSet::new());
     }
     let mut resolved: Vec<(&String, String)> = Vec::new();

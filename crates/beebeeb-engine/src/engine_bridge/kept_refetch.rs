@@ -377,6 +377,11 @@ impl EngineBridge {
             at = parent_of(&folder)?;
             folders.push(folder);
         }
+        // What another person shares hangs under the folder "Shared with me": last here, so asked for first. Finder
+        // knows nothing in it before it has listed it.
+        if self.db.get_file_contract_state(id)?.is_some_and(|contract| contract.is_shared()) {
+            folders.push(crate::state_db::fp_shared::FP_SHARED_WITH_ME.to_string());
+        }
         let mut way = WayInFinder {
             depth: folders.len(),
             ..Default::default()
@@ -896,6 +901,69 @@ mod tests {
                 }
             });
         });
+    }
+
+    /// macOS: the way to a file another person shares begins with the folder "Shared with me"; to one shared by itself it
+    /// is that folder alone, and the file is asked for again at once.
+    #[test]
+    fn on_a_mac_the_way_to_a_shared_file_begins_with_the_folder_shared_with_me() {
+        use crate::file_provider_port::*;
+        use crate::state_db::{Namespace, fp_shared::FP_SHARED_WITH_ME};
+        /// Takes the request for the folder "Shared with me" and for nothing else.
+        #[derive(Default)]
+        struct OnlyTheFolder(Mutex<Vec<String>>);
+        impl FileProviderPort for OnlyTheFolder {
+            fn signal_working_set(
+                &self,
+            ) -> Result<WorkingSetSignalOutcome, crate::finder_setup::error::FpError> {
+                Ok(WorkingSetSignalOutcome::Delivered)
+            }
+            fn request_download(&self, item_id: &str) -> bool {
+                self.0.lock().unwrap().push(item_id.into());
+                item_id == FP_SHARED_WITH_ME
+            }
+        }
+        let asked_for = |kept: &str| {
+            let (_dir, bridge) = bridge();
+            for (id, path, parent, kind) in [
+                ("share", "Shared with me/Notes", None, ItemKind::Folder),
+                ("in", "Shared with me/Notes/in.txt", Some("share"), ItemKind::File),
+                ("alone", "Shared with me/alone.txt", None, ItemKind::File),
+            ] {
+                let entry = FileEntry {
+                    file_id: id.into(),
+                    path: path.into(),
+                    status: FileStatus::CloudOnly,
+                    size_bytes: 10,
+                    modified_at: 1,
+                    content_hash: None,
+                    remote_updated_at: 1,
+                    parent_id: parent.map(str::to_string),
+                    item_kind: kind,
+                };
+                bridge
+                    .db
+                    .upsert_file_with_contract(&entry, |contract| {
+                        contract.item_kind = entry.item_kind.clone();
+                        contract.parent_id = entry.parent_id.clone();
+                        contract.namespace = Namespace::SharedWithMe;
+                    })
+                    .unwrap();
+            }
+            assert!(bridge.db.settle_fp_shared(true).unwrap());
+            bridge.db.set_recursive_pin(kept, true, 1).unwrap();
+            let port = Arc::new(OnlyTheFolder::default());
+            with_finder_copies(Default::default(), || {
+                with_port(port.clone(), || {
+                    let state = KeptRefetch::default();
+                    assert_eq!(bridge.ask_finder_for_kept(&state, false, &|| true).unwrap(), 0);
+                });
+            });
+            let asked = port.0.lock().unwrap().clone();
+            asked
+        };
+        assert_eq!(asked_for("in"), ["in", FP_SHARED_WITH_ME, "share"]);
+        assert_eq!(asked_for("alone"), ["alone", FP_SHARED_WITH_ME, "alone"]);
     }
 
     /// macOS: a keep and its release each tell Finder at once, and neither queues a fetch of the engine's own.
