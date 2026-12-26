@@ -701,6 +701,9 @@ fn run<E: BackupsEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
             };
             let words = named.map_or(NOT_SWITCHED, kept);
             let _ = answers.send(Answer::Refused { generation, words });
+        } else if on {
+            // Its first backup starts now, as that of a folder that was just added (`backup_folders.rs`).
+            engine.request_pass();
         }
     }
     let (read, uploads) = if still_for(engine, &account) {
