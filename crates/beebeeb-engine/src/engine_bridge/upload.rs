@@ -1032,6 +1032,7 @@ impl EngineBridge {
                             session.is_create,
                             &name,
                             mime.as_deref(),
+                            None,
                         )?;
                         self.db.set_upload_completion_name(op_id, &sealed)?;
                         completion_name = Some(sealed);

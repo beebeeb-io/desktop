@@ -53,7 +53,8 @@ pub(super) fn previous_counter(record: Option<u64>, remembered: Option<u64>) -> 
 ///
 /// `record` is the item's current record (`ContentRecord::UNRECORDED` for a create). A create
 /// records the format its content was written in; a replacement keeps the file's pin (v2 is never
-/// recorded on a file with v1 history) and follows its counter.
+/// recorded on a file with v1 history) and follows its counter. A file keeps its day; one without takes
+/// `taken_ms`, the day of the new content.
 // The seal inputs are independent values from different owners; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seal_completion_name(
@@ -65,6 +66,7 @@ pub(super) fn seal_completion_name(
     is_create: bool,
     name: &str,
     mime: Option<&str>,
+    taken_ms: Option<i64>,
 ) -> Result<String, EngineError> {
     let pin = if is_create {
         ExpectedChunkFormat::recorded_for(writer.format())
@@ -76,7 +78,11 @@ pub(super) fn seal_completion_name(
         db.highest_file_version(file_id)?,
     );
     let version = writer.version_commitment_after(counter)?;
-    Ok(ContentRecord::pin_only(pin).seal_name_for_version(name_key, name, mime, version)?)
+    Ok(ContentRecord {
+        taken_ms: record.taken_ms.or(taken_ms),
+        ..ContentRecord::pin_only(pin)
+    }
+    .seal_name_for_version(name_key, name, mime, version)?)
 }
 
 /// The plaintext name and MIME type a completion name seals: what the queued sealed name holds
@@ -103,9 +109,14 @@ pub(super) fn completion_plain_name(
 /// device, so the queued name carries the previous version's commitment and publishing it would
 /// make the new version unreadable). A name that already carries the current record, and one this
 /// device cannot open under the item's key (a request row's, a blocked row's), is sent as queued.
+/// A day in the queued name stays when the current record has none.
 pub(super) fn reseal_queued_name(key: &FileKey, current: ContentRecord, queued: &str) -> String {
     let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(key, queued) else {
         return queued.to_string();
+    };
+    let current = ContentRecord {
+        taken_ms: current.taken_ms.or(opened.taken_ms),
+        ..current
     };
     if ContentRecord::of(&opened) == current {
         return queued.to_string();
@@ -128,7 +139,7 @@ pub(super) enum PublishStep {
 }
 
 /// This upload's commitment (the record of `sent`) on the plaintext name `onto` carries, so a
-/// rename the server already holds is kept. `sent` itself when `onto` does not open under the key.
+/// rename the server already holds is kept, and so is its day (ours when it has none). `sent` itself when `onto` does not open under the key.
 fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String {
     use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
     let (Ok(ours), Ok(theirs)) = (
@@ -137,18 +148,22 @@ fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String
     ) else {
         return sent.to_string();
     };
-    ContentRecord::of(&ours)
-        .seal_name(name_key, &theirs.name, theirs.mime_type.as_deref())
+    let ours = ContentRecord {
+        taken_ms: theirs.taken_ms.or(ours.taken_ms),
+        ..ContentRecord::of(&ours)
+    };
+    ours.seal_name(name_key, &theirs.name, theirs.mime_type.as_deref())
         .unwrap_or_else(|_| sent.to_string())
 }
 
 /// The stored completion name `sent` of an edit that did not rename its file, on the name `served` the server has for the
-/// file now. `None`: that is the same name, or it does not open under the key, and `sent` goes as it is stored.
+/// file now, or with the day it has there and not here. `None`: neither differs, or it does not open under the key, and `sent` goes as it is stored.
 fn stored_name_onto_served(name_key: &FileKey, sent: &str, served: &str) -> Option<String> {
     use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
     let ours = decrypt_file_metadata_with_key(name_key, sent).ok()?;
     let theirs = decrypt_file_metadata_with_key(name_key, served).ok()?;
-    (ours.name != theirs.name).then(|| commitment_carried_onto(name_key, sent, served))
+    let day_only_there = ours.taken_ms.is_none() && theirs.taken_ms.is_some();
+    (ours.name != theirs.name || day_only_there).then(|| commitment_carried_onto(name_key, sent, served))
 }
 
 /// A FRESH `complete` answer names the row as that transaction left it. The name this upload sent:
@@ -245,12 +260,11 @@ pub(super) fn restore_metadata(
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("version counter overflow"))?;
             let commitment = VersionCommitment::new(restored_version.version_id, counter)?;
-            let sealed = ContentRecord::pin_only(restored.chunk_format).seal_name_for_version(
-                key,
-                &current.name,
-                current.mime_type.as_deref(),
-                commitment,
-            )?;
+            let sealed = ContentRecord {
+                taken_ms: current.taken_ms.or(restored.taken_ms),
+                ..ContentRecord::pin_only(restored.chunk_format)
+            }
+            .seal_name_for_version(key, &current.name, current.mime_type.as_deref(), commitment)?;
             Ok(Some((sealed, counter)))
         }
         None if current.version.is_none() && remembered.is_none() => Ok(None),
@@ -744,6 +758,10 @@ impl EngineBridge {
             && let Ok((derived, ..)) = own_derived_material(self.api.master_key(), id)
             && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&derived, queued)
         {
+            let current = ContentRecord {
+                taken_ms: current.taken_ms.or(opened.taken_ms),
+                ..current
+            };
             return Ok(current.seal_name(&key, &opened.name, opened.mime_type.as_deref())?);
         }
         Ok(reseal_queued_name(&key, current, queued))

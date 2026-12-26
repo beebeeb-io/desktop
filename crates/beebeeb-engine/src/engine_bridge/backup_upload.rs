@@ -510,6 +510,7 @@ impl EngineBridge {
                         !op.replace,
                         &name,
                         mime.as_deref(),
+                        None,
                     )?;
                     // Stored BEFORE the first chunk is sent: a retry that finds every chunk acknowledged completes
                     // with it, without the writer.
