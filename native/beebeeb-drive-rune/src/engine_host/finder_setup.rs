@@ -682,7 +682,11 @@ impl<C: beebeeb_engine::app::CredentialStores + 'static> Session for LiveSession
             Ok(SyncStart::NoSession) | Err(_) => Err(FpError::app(app_code::ENGINE_START, "the engine did not start")),
         }
     }
+    /// The engine answers and the location is there, after a start or an unlock: what Finder could not hand over in
+    /// between (a save made while Beebeeb was closed) goes on now. Best effort: the system tries again by itself too.
     fn finish_ready(&self) -> Result<(), FpError> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let _ = crate::shell::platform::macos::macos_fp::bridge::signal_reachable();
         Ok(())
     }
     fn stop_engine(&self) -> Result<(), FpError> {

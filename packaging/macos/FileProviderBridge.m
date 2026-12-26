@@ -768,6 +768,37 @@ int beebeeb_fp_signal_container(const char *identifier, BeebeebFpError *out_erro
     }
 }
 
+// The app answers again (it was started or unlocked). While it did not, the extension answered `serverUnreachable`, and the
+// system holds back every item that got that, a save among them, until it hears this or its own next try is due.
+// Returns: 0 = told (or domain not registered: nothing is held back), -1 = error.
+int beebeeb_fp_signal_reachable(BeebeebFpError *out_error) {
+    @autoreleasepool {
+        NSFileProviderManager *manager = [NSFileProviderManager managerForDomain:BeebeebDomain()];
+        if (manager == nil) {
+            return 0;
+        }
+        NSError *resolved = [NSError errorWithDomain:NSFileProviderErrorDomain
+                                                code:NSFileProviderErrorServerUnreachable
+                                            userInfo:nil];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSError *found_error = nil;
+        [manager signalErrorResolved:resolved completionHandler:^(NSError *error) {
+            found_error = error;
+            dispatch_semaphore_signal(semaphore);
+        }];
+        long wait_result = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        if (wait_result != 0) {
+            BeebeebFillBridgeError(BeebeebBridgeSignalTimeout, @"Timed out telling the system that Beebeeb answers again", out_error);
+            return -1;
+        }
+        if (found_error != nil) {
+            BeebeebFillError(found_error, out_error);
+            return -1;
+        }
+        return 0;
+    }
+}
+
 // dm-41: ask the system to forget what it knows below the root and list the whole tree again
 // (reimportItemsBelowItemWithIdentifier: root). Called once when the db identity or app generation
 // changes. Returns: 0 = asked (or domain not registered: nothing to reimport), -1 = error.
