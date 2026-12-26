@@ -196,6 +196,7 @@ impl BackupScheduler {
             return;
         }
         self.watcher = None;
+        super::skips::set_watched(false);
         // A folder just switched on starts its backup on the next tick, not at the next 10-minute pass.
         if wanted.iter().any(|path| !self.watched.contains(path)) {
             self.last_full = None;
@@ -206,7 +207,11 @@ impl BackupScheduler {
         }
         let changed = Arc::clone(&self.changed);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|e| !e.kind.is_access())
+            if event.as_ref().is_ok_and(|e| e.kind.is_access()) {
+                return;
+            }
+            super::skips::note_change();
+            if event.is_ok()
                 && let Ok(mut at) = changed.lock()
             {
                 *at = Some(Instant::now());
@@ -227,6 +232,7 @@ impl BackupScheduler {
             sources = wanted.len(),
             "backup: watching the backed-up folders"
         );
+        super::skips::set_watched(watching == wanted.len());
         self.watcher = Some(watcher);
     }
 
