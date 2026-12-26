@@ -11,7 +11,7 @@
 //! The module is loaded from `dialogs/mod.rs` (`#[path]`), since `frames/shared/mod.rs` is not this piece's file.
 //! `FRAMES` holds the scenes by frame id; registering it in `frames::scenes` is a one-line glue that is still open.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use beebeeb_engine::app::shares_api::{Access, OnlyYours, OnlyYoursItem, Person, WhyNot};
 
@@ -50,7 +50,7 @@ pub const UNANSWERED_BODY: &str =
 pub struct Ask {
     pub shown: OnlyYours,
     /// The item ids ticked (shareable items only). Starts with every shareable item.
-    pub chosen: BTreeSet<String>,
+    pub chosen: HashSet<String>,
     /// Sample details for a scene ("2.4 MB", "Folder \u{00B7} 4 files"); empty for a real answer.
     pub detail: BTreeMap<String, String>,
     /// The person moved these into the folder (the "You moved ..." words).
@@ -67,7 +67,7 @@ pub struct Ask {
 
 /// Whether `item` lies inside `folder` in the shared folder's tree.
 fn inside(folder: &OnlyYoursItem, item: &OnlyYoursItem) -> bool {
-    folder.is_folder && item.rel_path.starts_with(&format!("{}/", folder.rel_path))
+    folder.is_folder && item.rel_path.strip_prefix(folder.rel_path.as_str()).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether all of `items` that can be shared were moved in, whether all were in the folder already, and whether only
@@ -98,21 +98,24 @@ impl Ask {
     }
     /// These were shared: they leave the list.
     pub fn take_shared(&mut self, ids: &[String]) {
+        let nth: HashMap<&String, usize> = ids.iter().enumerate().map(|(n, id)| (id, n)).collect();
         for id in ids {
             self.chosen.remove(id);
-            if let Some(at) = self.shown.items.iter().position(|i| &i.id == id) {
-                self.done.push(self.shown.items.remove(at));
-            }
         }
+        let (mut gone, left): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.shown.items).into_iter().partition(|i| nth.contains_key(&i.id));
+        gone.sort_by_key(|i| nth.get(&i.id).copied());
+        self.shown.items = left;
+        self.done.extend(gone);
     }
     /// Only a part went: the list is what is left of the choice, all of it ticked.
     pub fn keep_only(&mut self, ids: &[String]) {
+        self.chosen = ids.iter().cloned().collect();
         let (kept, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shown.items)
             .into_iter()
-            .partition(|i| ids.contains(&i.id));
+            .partition(|i| self.chosen.contains(&i.id));
         self.left_out.extend(out.into_iter().filter(|i| i.can_share.is_ok()).map(|i| i.id));
         self.shown.items = kept;
-        self.chosen = ids.iter().cloned().collect();
     }
     pub fn able(&self) -> Vec<&OnlyYoursItem> {
         self.shown.items.iter().filter(|i| i.can_share.is_ok()).collect()
@@ -120,9 +123,22 @@ impl Ask {
     pub fn unable(&self) -> Vec<&OnlyYoursItem> {
         self.shown.items.iter().filter(|i| i.can_share.is_err()).collect()
     }
-    /// How many listed folders stand above `item` in the list.
-    pub fn folders_above(&self, item: &OnlyYoursItem) -> usize {
-        self.shown.items.iter().filter(|f| inside(f, item)).count()
+    /// Of every listed item, in the list's order: how many listed folders stand above it, and whether one of those that
+    /// can be shared is left out of `chosen`. One walk, since what is in a folder follows it in path order.
+    pub fn places(&self) -> Vec<(usize, bool)> {
+        let mut above: Vec<(&OnlyYoursItem, bool)> = Vec::new();
+        let mut places = Vec::with_capacity(self.shown.items.len());
+        for item in &self.shown.items {
+            while above.last().is_some_and(|(folder, _)| !inside(folder, item)) {
+                above.pop();
+            }
+            let left_out = above.last().is_some_and(|(_, left_out)| *left_out);
+            places.push((above.len(), left_out));
+            if item.is_folder {
+                above.push((item, left_out || (item.can_share.is_ok() && !self.chosen.contains(&item.id))));
+            }
+        }
+        places
     }
     /// Whether a listed, sharable folder above `item` is left out of `chosen`.
     pub fn left_out_above(&self, item: &OnlyYoursItem) -> bool {
@@ -135,7 +151,9 @@ impl Ask {
         self.shown
             .items
             .iter()
-            .filter(|i| i.can_share.is_ok() && self.chosen.contains(&i.id) && !self.left_out_above(i))
+            .zip(self.places())
+            .filter(|(i, (_, left_out))| i.can_share.is_ok() && !left_out && self.chosen.contains(&i.id))
+            .map(|(i, _)| i)
             .collect()
     }
     pub fn chosen_ids(&self) -> Vec<String> {

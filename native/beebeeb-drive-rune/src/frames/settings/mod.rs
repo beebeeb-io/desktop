@@ -795,6 +795,10 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::ui::settings_shell::report_depth(s);
     crate::frames::viewers::unsaved_guard::publish(s);
+    // A closed gate takes the folders' names and the dialog that shows them with it.
+    if s.shell.app.gate() != crate::shell::app::GateState::Ready {
+        keep::forget(&mut s.settings);
+    }
     #[cfg(any(target_os = "windows", test))]
     let here = kept_here::poll(s, tx);
     #[cfg(not(any(target_os = "windows", test)))]
@@ -1100,7 +1104,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 /// A menu takes the arrows, Home, End and Enter. Everything else is Rune's (Tab, Space,
 /// Enter on the focused control).
 pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    sync(s);
+    // Only a route that moved without this lane is caught up with: a key opens no pane, and an opened pane is read again.
+    if routed(s) != Some(s.settings.pane.section()) {
+        sync(s);
+    }
     let ui = &mut s.settings;
     if ui.pane == Pane::StorageLocation {
         if ui.pages.storage_location.open {

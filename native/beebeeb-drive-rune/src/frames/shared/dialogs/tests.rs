@@ -717,7 +717,7 @@ fn share_invite_closes_only_on_an_answer_that_sent_and_says_why_nothing_was_shar
     rt.state.frames.shared.invite_answered(LISBON, InviteResult::Sent);
     assert_eq!(rt.state.frames.shared.notice, None);
     rt.state.frames.shared.invite_answered(LISBON, InviteResult::KeyChanged);
-    assert_eq!(rt.state.frames.shared.notice, Some(Notice::ChangeRefused));
+    assert_eq!(rt.state.frames.shared.notice, Some(Notice::NotInvited(super::KEY_CHANGED)));
 }
 
 #[test]
