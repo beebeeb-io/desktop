@@ -199,7 +199,9 @@ fn contents_not_directly_in_the_staging_dir_are_refused_with_their_category_and_
     fx.rt.block_on(async {
         for (path, category) in &cases {
             let reply = send_one(&fx, create_request("a.txt", &path.to_string_lossy(), None)).await;
-            let message = reply["Error"]["message"].as_str().unwrap_or_default();
+            // A copy that is gone is made again by the system's next try; any other refusal stands.
+            let answer = if *category == "missing" { "WriteRetryLater" } else { "Error" };
+            let message = reply[answer]["message"].as_str().unwrap_or_default();
             assert!(
                 message.contains(category),
                 "{category}: the refusal must name its category, got {reply}"

@@ -556,10 +556,16 @@ pub(super) fn admit_write_contents(
     }
 }
 
-/// The reply for a refused `contents_path`: the category, never the path.
+/// The reply for a refused `contents_path`: the category, never the path. A copy that is gone or cannot be read now (the
+/// app's start empties the staging directory, also of a copy that was just made for it) is made again by the system's
+/// next try; any other refusal stands.
 pub(super) fn contents_refusal_response(refusal: ContentsRefusal) -> IpcResponse {
-    IpcResponse::Error {
-        message: format!("Upload contents refused ({})", refusal.category()),
+    let message = format!("Upload contents refused ({})", refusal.category());
+    match refusal {
+        ContentsRefusal::Missing | ContentsRefusal::StagingUnavailable | ContentsRefusal::Unreadable => {
+            IpcResponse::WriteRetryLater { message }
+        }
+        _ => IpcResponse::Error { message },
     }
 }
 
