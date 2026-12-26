@@ -793,6 +793,7 @@ final class XPCBridge {
             pinned: (dictionary["pinned"] as? NSNumber)?.boolValue ?? false,
             addedBySomeoneElse: (dictionary["added_by_someone_else"] as? NSNumber)?.boolValue ?? false,
             fromAShare: (dictionary["from_a_share"] as? NSNumber)?.boolValue ?? false,
+            knownSHA256: dictionary["known_sha256"] as? String,
             // LD-0113: present only on a protected item (an older daemon sends none).
             isProtected: (dictionary["protected"] as? NSNumber)?.boolValue ?? false,
             protectedReason: dictionary["protected_reason"] as? String,

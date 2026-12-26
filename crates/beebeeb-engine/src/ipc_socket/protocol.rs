@@ -234,6 +234,10 @@ pub struct FileProviderItemPayload {
     /// never sends a replayed one.
     #[serde(default)]
     pub from_a_share: bool,
+    /// Of a shared file this Mac fetched: the SHA-256 (lower-case hex) of the current version, by which the extension
+    /// knows a replayed copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_sha256: Option<String>,
     /// LD-0113 §6.3: the Backups root, or this device's own backup of a folder it backs up now.
     /// Finder offers no delete, trash, rename or move for it (the daemon also drops those capability
     /// bits), and the extension refuses them as a second line. Older Swift decoders ignore it.

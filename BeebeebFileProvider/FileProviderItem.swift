@@ -43,6 +43,8 @@ struct BeebeebProviderItem: Codable {
     /// The item is one that others share with the person, or in a folder they share. The daemon decides it. What may be
     /// done with it comes in `capabilities` and the `protected` words, as for any other item.
     let fromAShare: Bool
+    /// Of a shared file this Mac fetched: the SHA-256 of its current version. The content version of such a file has none.
+    let knownSHA256: String?
     /// LD-0113 §6.3: the daemon's words for refusing the delete or trash, the rename and the move of
     /// a protected item (anything at or under the Backups root, Amendment 6).
     /// Present only on a protected item; core decides them, the daemon sends them.
@@ -130,6 +132,7 @@ struct BeebeebProviderItem: Codable {
         pinned: Bool = false,
         addedBySomeoneElse: Bool = false,
         fromAShare: Bool = false,
+        knownSHA256: String? = nil,
         isProtected: Bool = false,
         protectedReason: String? = nil,
         protectedRenameReason: String? = nil,
@@ -154,6 +157,7 @@ struct BeebeebProviderItem: Codable {
         self.pinned = pinned
         self.addedBySomeoneElse = addedBySomeoneElse
         self.fromAShare = fromAShare
+        self.knownSHA256 = knownSHA256
         self.isProtected = isProtected
         self.protectedReason = protectedReason
         self.protectedRenameReason = protectedRenameReason

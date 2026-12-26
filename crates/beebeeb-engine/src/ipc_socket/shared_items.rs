@@ -137,6 +137,9 @@ pub(super) fn present(
 ) {
     let suffix = if is_somebody_elses(db, view, contract) {
         payload.from_a_share = true;
+        if contract.local_base_version == contract.current_version {
+            payload.known_sha256.clone_from(&contract.local_hash);
+        }
         payload.added_by_someone_else = false;
         payload.capabilities = CAP_READ;
         refuse_all(payload, LOOK_ONLY);
@@ -174,6 +177,7 @@ pub(super) fn container_payload(db: &StateDb) -> FileProviderItemPayload {
         pinned: false,
         added_by_someone_else: false,
         from_a_share: false,
+        known_sha256: None,
         protected: false,
         protected_reason: None,
         protected_rename_reason: None,

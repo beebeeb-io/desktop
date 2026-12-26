@@ -358,6 +358,7 @@ pub(super) fn file_entry_payload(
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
         // `shared_items::present` says it, where the DB is at hand.
         from_a_share: false,
+        known_sha256: None,
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.
         protected: false,
         protected_reason: None,
@@ -423,6 +424,7 @@ pub(super) fn file_entry_payload_without_contract(
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
         // `shared_items::present` says it, where the DB is at hand.
         from_a_share: false,
+        known_sha256: None,
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.
         protected: false,
         protected_reason: None,

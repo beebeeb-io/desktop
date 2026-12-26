@@ -1108,7 +1108,8 @@ folder of theirs. It is `false` for the folder itself and for own items; absent
 reads as `false`. Such an item has the right to be read and nothing else, and
 `protected` with its reasons carries the words for what is refused. The extension
 marks the copy it hands over as a download, and never sends the contents of a
-replayed one.
+replayed one. `known_sha256` is there only for a shared file whose current
+version this Mac fetched; the extension compares a replayed copy with it.
 
 Switched off: `finder_shows_shared = false` in the app's settings file
 (`desktop.toml`; the default is `true`, and it is not on the Settings page). The

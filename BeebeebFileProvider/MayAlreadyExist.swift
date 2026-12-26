@@ -7,7 +7,7 @@ import Foundation
 //
 // Owns: deciding whether the server's item under the same parent, name and kind IS the item being
 // created. A folder is. A file is only when its bytes are the server's (size, then the SHA-256 the
-// daemon puts in the content version, `{version}:{sha256 hex}`). A file that differs, or that
+// daemon puts in the content version, `{version}:{sha256 hex}`, or sends as `known_sha256`). A file that differs, or that
 // cannot be shown equal, is uploaded as a new version of the server's item: an offline edit
 // replayed as a create reaches the server, and the server's earlier version stays in its history.
 // A file from a share that differs is refused instead: it stays on the disk, with an error.
@@ -79,7 +79,7 @@ extension FileProviderExtension {
         guard
             let size = (try? contents.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
             Int64(size) == existing.sizeBytes,
-            let serverHash = contentHash(ofContentVersion: existing.contentVersion),
+            let serverHash = contentHash(ofContentVersion: existing.contentVersion) ?? existing.knownSHA256?.lowercased(),
             let localHash = try? hashFile(contents)
         else { return different }
         return localHash.lowercased() == serverHash ? .returnExisting : different

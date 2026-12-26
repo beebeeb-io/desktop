@@ -65,6 +65,12 @@ func runSharedItemsChecks() {
             try expect(try action(longer, shared: shared, version: "7:\(hash)") == different, "another size, shared \(shared)")
             try expect(try action(same, shared: shared, version: "7") == different, "no known hash, shared \(shared)")
         }
+        // The daemon's own word for a shared file this Mac fetched: its content version has no hash.
+        let fetched = try decoded(["from_a_share": true, "size_bytes": 120, "content_version": "7", "known_sha256": hash])
+        try expect(
+            FileProviderExtension.mayAlreadyExistAction(existing: fetched, contents: same) == .returnExisting, "the bytes this Mac fetched"
+        )
+        try expect(FileProviderExtension.mayAlreadyExistAction(existing: fetched, contents: edited) == .refuse, "other than it fetched")
     }
 
     check("shared: a refused replay queues nothing and answers with the daemon's words; an error of the lookup goes through") {
