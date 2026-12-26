@@ -19,9 +19,9 @@
 use crate::account::SessionGeneration;
 use crate::app::photos_api::at_or_under;
 use crate::app::{CredentialStores, Engine, LocalStateRefused, OwnedState};
-use crate::drive_v2::model::{is_photo_or_video, leaf_name, live_rows};
+use crate::drive_v2::model::{is_photo_or_video, leaf_name};
 use crate::finder_show::item_namespace;
-use crate::state_db::{Namespace, StateDb};
+use crate::state_db::{FileStatus, Namespace, StateDb};
 
 /// One folder from Files that Photos shows (Photo sources). Holds a decrypted name: its `Debug` prints none.
 #[derive(Clone, PartialEq, Eq)]
@@ -116,19 +116,20 @@ fn folders_of(db: &StateDb, user_id: &str) -> Option<Vec<PhotoFolder>> {
     if added.is_empty() {
         return Some(Vec::new());
     }
-    let rows = live_rows(db).ok()?;
+    let photos = db.photo_rows(is_photo_or_video).ok()?;
     let mut out = Vec::with_capacity(added.len());
     for (id, shown) in added {
-        let Some(folder) = rows.iter().find(|row| row.is_dir() && row.file_id == id) else {
+        let folder = db.get_file(&id).ok()?;
+        let Some(folder) = folder.filter(|row| row.is_dir() && row.status != FileStatus::Trashing) else {
             continue;
         };
         let path = folder.path.trim_matches('/');
-        let items = rows
+        let items = photos
             .iter()
-            .filter(|row| !row.is_dir() && at_or_under(&row.path, path) && is_photo_or_video(&leaf_name(row)))
+            .filter(|photo| at_or_under(&photo.entry.path, path) && is_photo_or_video(&leaf_name(&photo.entry)))
             .count() as u64;
         out.push(PhotoFolder {
-            name: leaf_name(folder),
+            name: leaf_name(&folder),
             id,
             items,
             shown,

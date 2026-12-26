@@ -25,6 +25,7 @@ use crate::account::SessionGeneration;
 use crate::engine_bridge::error_http_status;
 use crate::photo_previews::{PreviewFormat, PreviewState, seal};
 use crate::preview_store::{PictureFormat, PictureSlot, StoreRefused, StoredPicture};
+use crate::state_db::FileStatus;
 
 #[cfg(test)]
 #[path = "preview_grade_api_tests.rs"]
@@ -41,7 +42,7 @@ fn picture_format(format: PreviewFormat) -> PictureFormat {
 }
 
 /// The kept picture is the one the server lists: same long edge, format and size.
-fn kept_matches(kept: &StoredPicture, expected: &PreviewState) -> bool {
+pub fn kept_matches(kept: &StoredPicture, expected: &PreviewState) -> bool {
     expected.has_preview
         && Some(kept.px) == expected.px
         && Some(kept.format) == expected.format.map(picture_format)
@@ -98,6 +99,24 @@ impl<C: CredentialStores> Engine<C> {
             .filter(|state| matches!(item_class(&state.id), Ok(ItemClass::Owner)))
             .map(|state| (state.id.clone(), state.clone()))
             .collect())
+    }
+
+    /// The preview kept on this PC for the version of `file_id` that is here, FOR `session`: it shows while the account is
+    /// asked about it. `None`: none is kept or it is of another version, or this PC is sending a change of the file.
+    /// No network.
+    pub fn kept_preview_for(&self, session: SessionGeneration, file_id: &str) -> Option<StoredPicture> {
+        let state = self.local_state().ok().filter(|state| state.session() == session)?;
+        // The viewer keeps it at the row's own time, a remake at the contract's version ([`crate::preview_store`]).
+        let (time, version) = state
+            .with_shared(|db| {
+                let row = db.get_file(file_id).ok().flatten()?;
+                let contract = db.get_file_contract_state(file_id).ok().flatten();
+                (row.status != FileStatus::Uploading)
+                    .then(|| (row.remote_updated_at, contract.map(|contract| contract.current_version)))
+            })
+            .ok()??;
+        self.stored_picture_for(session, file_id, PictureSlot::Preview)
+            .filter(|kept| kept.version > 0 && (kept.version == time || Some(kept.version) == version))
     }
 
     /// The stored preview of `file_id`, which the server lists as `expected`, FOR `session`: the store's entry when its
