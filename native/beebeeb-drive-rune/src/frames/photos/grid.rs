@@ -512,7 +512,8 @@ pub fn body(ui: &Ui, list: ListState, t: &Theme) -> El {
             )
     };
     let mut body = col().key("ph-body").child(crate::ui::focus::pane(head(ui, t), "ph-head"));
-    if says_unshowable(DECODES_HEIC_AND_RAW, ui.source.holds_unshowable()) {
+    // Asked of the library only where the answer is said.
+    if !DECODES_HEIC_AND_RAW && says_unshowable(DECODES_HEIC_AND_RAW, ui.source.holds_unshowable()) {
         body = body.child(unshowable_notice(t));
     }
     let mut body = body.child(content);

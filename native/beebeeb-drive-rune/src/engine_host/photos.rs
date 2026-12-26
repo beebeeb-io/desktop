@@ -27,8 +27,9 @@
 //! [`PhotosSource::pump`], per item. A photo Beebeeb moved to Trash leaves the library here at that answer (the
 //! local state follows later), and is put back at the answer of its Undo.
 //!
-//! When it reads: when the Photos section opens and the library is missing or older than [`FRESH_FOR`], after a
-//! change was answered, and when a sync check finished (`PhotosSource::refresh`). Never from a draw call: every accessor only reads what is here.
+//! When it reads: a moment after the window is there, with the pictures of the first screen (`PhotosSource::ahead`), when
+//! the Photos section opens and the library is missing or older than [`FRESH_FOR`], after a change was answered, and when
+//! a sync check finished (`PhotosSource::refresh`). Never from a draw call: every accessor only reads what is here.
 //!
 //! Session rule: the library carries the session it was read for; every accessor compares it with
 //! [`Engine::session_turn`] before it hands out a name or an id, and `forget` (the window's poll, on a gate or
@@ -70,7 +71,7 @@ use crate::media::StopReason;
 use crate::media::player::{MediaItem, PlayerHandle, Press, Refusal};
 use crate::source::DriveItem;
 use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
-use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
+use beebeeb_engine::preview_store::{PictureFormat, PictureSlot, StoredPicture};
 use beebeeb_media_protocol::KindHint;
 
 #[cfg(test)]
@@ -90,6 +91,10 @@ pub const FRESH_FOR: Duration = Duration::from_secs(30);
 
 /// How many neighbours the strip under an open photo shows on each side.
 const STRIP_REACH: usize = 4;
+
+/// How many of the newest photos are made ready before Photos is opened for the first time: a screen of the smallest
+/// tiles (seven across).
+const AHEAD: usize = 42;
 
 /// One day of one view of the library: its title and the places of its photos in `Library::photos`.
 struct DayOf {
@@ -114,6 +119,12 @@ struct Library {
     by_device: Vec<Vec<DayOf>>,
     /// The places of what shows, in order: the open photo's neighbours and its position.
     shown: Vec<usize>,
+    /// What `all` and each device add up to, and how many of `shown` lie in no device's backup: said at every draw.
+    totals: Totals,
+    device_totals: Vec<Totals>,
+    from_files: usize,
+    /// One photo of each name ending, by place: whether this PC can show a photo goes by the ending alone.
+    endings: Vec<usize>,
 }
 
 /// Never the photos: they hold decrypted names.
@@ -1244,26 +1255,35 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
             }
         }
-        // The same library as the pass that finished: no new pass (this read follows every sync check). The mark
-        // is read off the rows as they are: no copy and no sort of the library unless a pass is to start.
-        let mark = super::thumbs::prefetch::library_mark(photos.iter().map(|p| (&p.id, p.modified_at, p.versions, p.bytes)));
-        let fill = super::thumbs::prefetch::wanted(session, mark).then(|| {
-            // Newest first: the order the background fill (dm-156) keeps pictures in.
-            let mut order: Vec<_> = photos.iter().map(|p| (p.date(), p.id.clone(), p.video)).collect();
-            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            order
-                .into_iter()
-                .map(|(_, id, video)| super::thumbs::prefetch::FillPhoto { id, video })
-                .collect::<Vec<_>>()
-        });
         self.take_in(session, photos);
-        if let Some(fill) = fill {
-            // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
-            let thumbs = Arc::downgrade(&self.thumbs);
-            super::thumbs::prefetch::start(self.engine.clone(), session, fill, mark, move || {
-                thumbs.upgrade().is_some_and(|thumbs| thumbs.asking())
-            });
+        if self.asked {
+            self.start_fill();
+        } else if let Some(library) = &self.library {
+            // Read before anybody opened Photos: the pictures of its first screen that are kept on this PC are read now.
+            // The others wait for the person: nothing is asked of the server for a page nobody opened.
+            let newest = library.shown.iter().take(AHEAD).map(|place| &library.photos[*place].id);
+            for id in newest.filter(|id| self.engine.picture_is_stored_for(library.session, id, PictureSlot::Medium)) {
+                self.thumbs.picture(id, ThumbCut::Square);
+            }
         }
+    }
+
+    /// Starts the background fill (dm-156) over the library that is here, newest first. The same library as the pass
+    /// that finished: no new pass (a read follows every sync check). The mark is read off the rows as they are: nothing
+    /// is copied unless a pass is to start.
+    fn start_fill(&self) {
+        use super::thumbs::prefetch;
+        let Some(library) = &self.library else { return };
+        let mark = prefetch::library_mark(library.photos.iter().map(|p| (&p.id, p.modified_at, p.versions, p.bytes)));
+        if !prefetch::wanted(library.session, mark) {
+            return;
+        }
+        let order = library.photos.iter().map(|p| prefetch::FillPhoto { id: p.id.clone(), video: p.video }).collect();
+        // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
+        let thumbs = Arc::downgrade(&self.thumbs);
+        prefetch::start(self.engine.clone(), library.session, order, mark, move || {
+            thumbs.upgrade().is_some_and(|thumbs| thumbs.asking())
+        });
     }
 
     /// Takes `photos` in as the library of `session`, and cuts the days once. The library that is held already (the
@@ -1722,6 +1742,21 @@ fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: Nai
     out.into_iter().map(|(_, of)| of).collect()
 }
 
+/// What the photos at these places add up to.
+fn add_up(photos: &[LibraryPhoto], days: &[DayOf]) -> Totals {
+    let mut totals = Totals::default();
+    for place in days.iter().flat_map(|day| &day.items) {
+        let photo = &photos[*place];
+        if photo.video {
+            totals.videos += 1;
+        } else {
+            totals.photos += 1;
+        }
+        totals.bytes += photo.bytes;
+    }
+    totals
+}
+
 fn group(
     session: SessionGeneration,
     photos: Vec<LibraryPhoto>,
@@ -1737,7 +1772,7 @@ fn group(
     };
     let shown: Vec<usize> = (0..photos.len()).filter(|&place| !hidden(&photos[place])).collect();
     let all = days(&photos, shown.iter().copied(), today);
-    let by_device = devices
+    let by_device: Vec<Vec<DayOf>> = devices
         .iter()
         .map(|(name, _)| {
             let of = (0..photos.len()).filter(|&place| photos[place].device.as_deref() == Some(name.as_str()));
@@ -1745,7 +1780,18 @@ fn group(
         })
         .collect();
     let place = ids.iter().enumerate().map(|(place, id)| (*id, place)).collect();
+    let mut seen = HashSet::new();
+    let endings = (0..photos.len())
+        .filter(|&place| {
+            let ending = photos[place].name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase());
+            !photos[place].video && seen.insert(ending)
+        })
+        .collect();
     Library {
+        totals: add_up(&photos, &all),
+        device_totals: by_device.iter().map(|days| add_up(&photos, days)).collect(),
+        from_files: shown.iter().filter(|place| photos[**place].device.is_none()).count(),
+        endings,
         session,
         day: today,
         photos,
@@ -1800,7 +1846,18 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.look(&now);
         self.asked = true;
         let fresh = self.current().is_some() && self.read_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
-        if !fresh {
+        if fresh {
+            // Read ahead of this opening: the fill waited for it.
+            self.start_fill();
+        } else {
+            self.read();
+        }
+    }
+
+    fn ahead(&mut self) {
+        let now = stamp(&self.engine);
+        self.look(&now);
+        if self.library.is_none() && self.reading.is_none() {
             self.read();
         }
     }
@@ -1976,8 +2033,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             self.dirty = true;
         }
         let arrived = self.thumbs.take_arrived();
+        let dirty = std::mem::take(&mut self.dirty);
         Pumped {
-            changed: std::mem::take(&mut self.dirty) || arrived,
+            changed: dirty || arrived,
+            only_pictures: arrived && !dirty,
             busy: self.reading.is_some()
                 || self
                     .preview
@@ -1999,7 +2058,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         };
         self.devices
             .iter()
-            .map(|(name, shown)| {
+            .enumerate()
+            .map(|(place, (name, shown))| {
                 let lower = name.to_lowercase();
                 Device {
                     kind: if lower.contains("ipad") || lower.contains("tablet") {
@@ -2007,11 +2067,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                     } else {
                         DeviceKind::Phone
                     },
-                    photos: library
-                        .photos
-                        .iter()
-                        .filter(|photo| photo.device.as_deref() == Some(name.as_str()))
-                        .count() as u64,
+                    photos: library.device_totals.get(place).map_or(0, |of| of.photos + of.videos),
                     name: name.clone(),
                     shown: *shown,
                 }
@@ -2095,20 +2151,13 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     }
 
     fn totals(&self, device: Option<usize>) -> Totals {
-        let (Some(library), Some(days)) = (self.current(), self.days_of(device)) else {
+        let Some(library) = self.current() else {
             return Totals::default();
         };
-        let mut totals = Totals::default();
-        for place in days.iter().flat_map(|day| day.items.iter()) {
-            let photo = &library.photos[*place];
-            if photo.video {
-                totals.videos += 1;
-            } else {
-                totals.photos += 1;
-            }
-            totals.bytes += photo.bytes;
+        match device {
+            None => library.totals,
+            Some(place) => library.device_totals.get(place).copied().unwrap_or_default(),
         }
-        totals
     }
 
     /// The newest backup pass of the other devices (`photos_folders.rs`).
@@ -2130,11 +2179,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             .filter(|(_, shown)| *shown)
             .map(|(name, _)| name.as_str())
             .collect();
-        let others = library
-            .shown
-            .iter()
-            .filter(|place| library.photos[**place].device.is_none())
-            .count();
+        let others = library.from_files;
         let from_files = match others {
             0 => "none from your other folders".to_string(),
             n => format!("{n} from your other folders"),
@@ -2235,7 +2280,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let taken = local(photo.date());
         let today = Local::now().date_naive();
         // Its place among what shows; a photo of a hidden device is shown alone.
-        let at = library.shown.iter().position(|shown| *shown == place);
+        let at = library.shown.binary_search(&place).ok();
         let strip = match at {
             Some(at) => {
                 let from = at.saturating_sub(STRIP_REACH);
@@ -2495,9 +2540,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     fn holds_unshowable(&self) -> bool {
         self.current().is_some_and(|library| {
             library
-                .photos
+                .endings
                 .iter()
-                .any(|photo| !photo.video && original_refused_for(&photo.name).is_some())
+                .any(|place| original_refused_for(&library.photos[*place].name).is_some())
         })
     }
 

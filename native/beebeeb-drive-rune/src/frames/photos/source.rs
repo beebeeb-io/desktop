@@ -256,6 +256,9 @@ pub enum Loaded {
 pub struct Pumped {
     /// Something the window draws changed: read the days again.
     pub changed: bool,
+    /// With `changed`: pictures arrived and nothing else moved. The window is drawn again; the days, the selection and
+    /// the open photo are as they were.
+    pub only_pictures: bool,
     /// Something is still on its way: look again soon.
     pub busy: bool,
     pub answered: Vec<Answered>,
@@ -288,6 +291,9 @@ pub trait PhotosSource {
     fn refresh(&mut self) {}
     /// The same, said just before [`Self::opened`]: what is held is not fresh, however short ago it was read.
     fn outdated(&mut self) {}
+    /// Nobody opened Photos yet in this session and the window has nothing else to do: have the library and the newest
+    /// pictures at hand, so the first opening shows them at once. Said once.
+    fn ahead(&mut self) {}
     /// The gate or the account changed: nothing of the earlier one is kept.
     fn forget(&mut self) {}
     /// Take in what arrived since the last call (the window's poll).

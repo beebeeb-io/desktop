@@ -72,10 +72,16 @@ pub struct Later {
     /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open, and while
     /// Photos is not on screen.
     reread_due: bool,
+    /// When the window was first there for this session, until the source was asked to have Photos ready
+    /// (`PhotosSource::ahead`), and whether that is done, or Photos was opened before it.
+    ready_since: Option<std::time::Instant>,
+    ahead: bool,
 }
 
 /// How often the window looks again while something is on its way.
 const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(120);
+/// How long the window is there before Photos is made ready behind it: the first list and its pictures go first.
+const AHEAD_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Ui {
     /// Asks for a move to Trash. `true`: asked (or, for a fixture, made). A refusal is said at once.
@@ -615,7 +621,24 @@ impl Ui {
         self.later.ask.clear();
         self.later.undo.clear();
         self.later.several = 0;
+        self.later.ready_since = None;
+        self.later.ahead = false;
         self.relayout();
+    }
+
+    /// Once a session, a moment after the window is there and before anybody opened Photos: the source has the library
+    /// and the newest pictures ready. `shows`: signed in, unlocked, and the window on screen.
+    fn make_ready(&mut self, shows: bool, tx: &mut Tx) {
+        if self.later.ahead || !shows || !self.source.answers_later() {
+            return;
+        }
+        let there = self.later.ready_since.get_or_insert_with(std::time::Instant::now).elapsed();
+        if there < AHEAD_AFTER {
+            tx.wake_after(AHEAD_AFTER - there);
+            return;
+        }
+        self.later.ahead = true;
+        self.source.ahead();
     }
 }
 
@@ -770,6 +793,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     // Asked of the shell's gate with the engine as it is now; kept for the presses until the next poll.
     let closed = !crate::shell::session_gate::open(s);
     reread_if_free(s);
+    let shows = gate.0 == GateState::Ready && !closed && s.shell.main_is_shown();
     let ui = &mut s.photos;
     ui.later.closed = closed && ui.source.answers_later();
     let mut changed = false;
@@ -788,9 +812,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             ui.source.outdated();
         }
         ui.source.opened();
+        ui.later.ahead = true;
         changed = true;
     }
     ui.later.was_open = open;
+    ui.make_ready(shows, tx);
     let later = ui.source.answers_later();
     let mut left_over = Vec::new();
     if later {
@@ -827,7 +853,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     for answer in pumped.originals {
         ui.original_answered(answer);
     }
-    if pumped.changed {
+    // A picture that came in is drawn, and moves nothing: the days are cut again only when the library changed.
+    let moved = pumped.changed && !pumped.only_pictures;
+    if moved {
         ui.relayout();
         if later {
             ui.cursor = cursor_on.and_then(|id| ui.place_of(id));
@@ -850,7 +878,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     for answer in pumped.answered {
         ui.answered(answer);
     }
-    if pumped.changed && later {
+    if moved && later {
         // An open photo that is no longer in the library (it left some other way) closes, and a checked one is
         // no longer checked: a change asked for it would be refused for all of them.
         if ui
