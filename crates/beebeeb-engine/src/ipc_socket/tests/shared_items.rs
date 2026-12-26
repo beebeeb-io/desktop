@@ -10,6 +10,9 @@ mod writes;
 const SHARED: Namespace = Namespace::SharedWithMe;
 const OWN: Namespace = Namespace::MyFiles;
 const EDIT: i64 = PERMISSION_READ | PERMISSION_WRITE;
+/// Own items that are written to: only an id of the account's own form has a key.
+const MINE: &str = "00000000-0000-0000-0000-00000000cccc";
+const OTHER_OWN: &str = "00000000-0000-0000-0000-0000000077aa";
 
 struct Row<'a> {
     id: &'a str,
@@ -67,7 +70,7 @@ fn state(shown: bool) -> (tempfile::TempDir, StateDb) {
     item(&db, "deep", "Shared with me/Team/Deep", Some("team"), SHARED, ItemKind::Folder, PERMISSION_READ);
     item(&db, "loose", "Shared with me/loose.pdf", None, SHARED, ItemKind::File, 0);
     item(&db, "id-3f2a", "/shared with me", None, OWN, ItemKind::Folder, EDIT);
-    item(&db, "mine", "/mine.txt", None, OWN, ItemKind::File, EDIT);
+    item(&db, MINE, "/mine.txt", None, OWN, ItemKind::File, EDIT);
     if shown {
         assert!(db.settle_fp_shared(true).unwrap());
     }
@@ -117,7 +120,7 @@ fn assert_look_only(item: &FileProviderItemPayload) {
 fn without_the_mark_nothing_shared_is_there() {
     let (_dir, db) = state(false);
     let root = list_file_provider_items(&db, FP_ROOT_APPLE);
-    assert_eq!(ids(&root), ["id-3f2a", "mine"]);
+    assert_eq!(ids(&root), [MINE, "id-3f2a"]);
     assert_eq!(named(&root, "id-3f2a").filename, "shared with me");
     assert!(list_file_provider_items(&db, NAMESPACE_SHARED_WITH_ME).is_empty());
     let line = feed(&db, "team", FpChangeKind::Modified);
@@ -133,7 +136,7 @@ fn without_the_mark_nothing_shared_is_there() {
 fn with_the_mark_the_folder_is_in_the_root_once_and_holds_what_is_shared() {
     let (_dir, db) = state(true);
     let root = list_file_provider_items(&db, FP_ROOT_APPLE);
-    assert_eq!(ids(&root), ["id-3f2a", "mine", NAMESPACE_SHARED_WITH_ME]);
+    assert_eq!(ids(&root), [MINE, "id-3f2a", NAMESPACE_SHARED_WITH_ME]);
     let folder = named(&root, NAMESPACE_SHARED_WITH_ME);
     assert_eq!((folder.filename.as_str(), folder.kind.as_str()), ("Shared with me", "folder"));
     assert_eq!(folder.parent_identifier, FP_ROOT_APPLE);
@@ -174,7 +177,7 @@ fn a_shared_item_is_only_looked_at_and_the_same_on_every_way() {
         let found = find_file_provider_child(&db, container, &listed.filename, &listed.kind).unwrap().unwrap();
         assert_eq!(found.metadata_version, listed.metadata_version, "{id}: asked by its name");
     }
-    let mine = single(&db, "mine");
+    let mine = single(&db, MINE);
     assert!(!mine.from_a_share && !mine.protected);
     assert_ne!(mine.capabilities & CAP_WRITE, 0, "an own item is as it was");
 }

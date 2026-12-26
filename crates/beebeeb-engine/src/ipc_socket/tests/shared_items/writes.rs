@@ -133,11 +133,11 @@ fn a_replayed_create_finds_the_item_or_is_refused() {
 fn an_own_item_is_not_moved_to_where_others_share() {
     for parent in [NAMESPACE_SHARED_WITH_ME, "team", "deep"] {
         let daemon = Daemon::start();
-        let reply = daemon.modify("mine", parent, "renamed.txt", None, (true, true));
+        let reply = daemon.modify(MINE, parent, "renamed.txt", None, (true, true));
         let item = &reply["WriteQueued"]["item"];
-        assert_eq!(item["identifier"], "mine", "{parent}: {reply}");
+        assert_eq!(item["identifier"], MINE, "{parent}: {reply}");
         assert_eq!(item["parent_identifier"], FP_ROOT_APPLE, "{parent}");
-        assert_eq!(daemon.db.get_file("mine").unwrap().unwrap().parent_id, None, "{parent}");
+        assert_eq!(daemon.db.get_file(MINE).unwrap().unwrap().parent_id, None, "{parent}");
         let queued = daemon.queued();
         assert_eq!(queued.len(), 1, "{parent}");
         assert_eq!((&queued[0].kind, &queued[0].parent_id), (&OperationKind::RenameFile, &None), "{parent}");
@@ -177,10 +177,10 @@ fn the_id_from_before_the_landing_opens_no_way_to_a_shared_item() {
     assert_refused(&daemon.find("before-team", "other.txt", "file"), LOOK_ONLY);
     let delete = json!({ "QueueFinderDelete": { "file_id": "before-plan", "base_version_identifier": null } });
     assert_refused(&daemon.ask(delete), LOOK_ONLY);
-    let reply = daemon.modify("mine", "before-team", "mine.txt", None, (false, true));
+    let reply = daemon.modify(MINE, "before-team", "mine.txt", None, (false, true));
     assert_eq!(reply["WriteQueued"]["item"]["parent_identifier"], FP_ROOT_APPLE, "{reply}");
     assert!(daemon.queued().iter().all(|op| op.parent_id.is_none()));
-    assert_eq!(daemon.db.get_file("mine").unwrap().unwrap().parent_id, None);
+    assert_eq!(daemon.db.get_file(MINE).unwrap().unwrap().parent_id, None);
     assert_eq!(open_words(&daemon.db, "before-plan", "network"), Some(NOT_NOW));
 }
 
@@ -218,8 +218,8 @@ fn a_state_that_cannot_be_read_ends_no_write_and_changes_nothing() {
     again(daemon.create("team", &copy));
     assert!(!copy.exists(), "the handed-over copy is gone");
     again(daemon.modify("plan", "team", "other.txt", None, (true, false)));
-    again(daemon.modify("mine", "team", "mine.txt", None, (false, true)));
-    for id in ["plan", "mine", NAMESPACE_SHARED_WITH_ME] {
+    again(daemon.modify(MINE, "team", "mine.txt", None, (false, true)));
+    for id in ["plan", MINE, NAMESPACE_SHARED_WITH_ME] {
         again(daemon.ask(json!({ "QueueFinderDelete": { "file_id": id, "base_version_identifier": null } })));
     }
     let found = daemon.find("team", "other.txt", "file");
@@ -262,7 +262,7 @@ fn a_tag_on_a_shared_item_is_answered_with_the_item() {
 fn a_change_of_the_folder_itself_is_answered_with_the_folder() {
     let daemon = Daemon::start();
     for changed in [(false, false), (true, true)] {
-        let reply = daemon.modify(NAMESPACE_SHARED_WITH_ME, "mine", "Other", None, changed);
+        let reply = daemon.modify(NAMESPACE_SHARED_WITH_ME, MINE, "Other", None, changed);
         let item = &reply["WriteQueued"]["item"];
         assert_eq!(item["identifier"], NAMESPACE_SHARED_WITH_ME, "{reply}");
         assert_eq!(item["filename"], "Shared with me");
@@ -275,11 +275,11 @@ fn a_change_of_the_folder_itself_is_answered_with_the_folder() {
 fn a_save_of_an_own_item_called_like_the_folder_keeps_its_name() {
     let daemon = Daemon::start();
     daemon.db.delete_file("id-3f2a").unwrap();
-    item(&daemon.db, "id-77aa", "/Shared with me", None, OWN, ItemKind::File, EDIT);
-    let shown = single(&daemon.db, "id-77aa").filename;
+    item(&daemon.db, OTHER_OWN, "/Shared with me", None, OWN, ItemKind::File, EDIT);
+    let shown = single(&daemon.db, OTHER_OWN).filename;
     assert_ne!(shown, "Shared with me");
-    let reply = daemon.modify("id-77aa", FP_ROOT_APPLE, &shown, Some(&daemon.copy()), (false, false));
-    assert_eq!(reply["WriteQueued"]["item"]["identifier"], "id-77aa", "{reply}");
+    let reply = daemon.modify(OTHER_OWN, FP_ROOT_APPLE, &shown, Some(&daemon.copy()), (false, false));
+    assert_eq!(reply["WriteQueued"]["item"]["identifier"], OTHER_OWN, "{reply}");
     let queued = daemon.queued();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].kind, OperationKind::UploadVersion);
@@ -299,7 +299,7 @@ fn a_question_about_one_item_knows_only_what_is_in_finder() {
             "{id}"
         );
     }
-    assert!(matches!(file_status_response(&db, "mine"), IpcResponse::FileStatus(_)));
+    assert!(matches!(file_status_response(&db, MINE), IpcResponse::FileStatus(_)));
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn a_shared_file_that_does_not_open_says_why_in_fixed_words() {
     ] {
         assert_eq!(open_words(&db, "plan", category), Some(words), "{category}");
         assert!(!words.contains("plan") && !words.contains("team"), "{category}");
-        assert_eq!(open_words(&db, "mine", category), None, "{category}: an own file");
+        assert_eq!(open_words(&db, MINE, category), None, "{category}: an own file");
     }
     db.settle_fp_shared(false).unwrap();
     db.delete_file("loose").unwrap();
