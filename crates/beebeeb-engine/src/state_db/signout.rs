@@ -17,7 +17,7 @@ fn sign_out_sync_state_purge() -> String {
 
 /// An account's rows were just removed. Their names are still in the pages the file no longer uses, and in the log beside
 /// it: the file is written anew from the few rows that stay, and the log is emptied. Best effort, with a short wait: the
-/// rows are gone either way, and a reader that is still open or a full disk never fails a sign-out.
+/// rows are gone either way, and a reader at work or a full disk never fails a sign-out.
 fn leave_no_old_pages(conn: &Connection) {
     let wait: Result<i64> = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0));
     let done = conn

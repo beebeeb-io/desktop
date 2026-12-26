@@ -404,8 +404,9 @@ fn a_file_and_a_folder_with_a_name_windows_refuses_are_renamed_through_the_queue
     for id in [TOP, FOLDER] {
         assert!(bridge.db().has_queued_local_rename(id).unwrap(), "{id}");
     }
-    // The new name follows the same rules.
-    assert!(queued::rename(&bridge, &row(TOP), "still \"wrong\".txt").is_err());
+    // The new name follows the same rules: on a Mac those of Finder.
+    let named = queued::rename(&bridge, &row(TOP), "still \"wrong\".txt");
+    assert_eq!(named.is_ok(), cfg!(target_os = "macos"));
 }
 
 /// W22 (b): a move here of a file whose name in the account is one Windows refuses has no entry on disk to move, so it

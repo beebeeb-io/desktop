@@ -883,7 +883,7 @@ fn signing_this_app_out_removes_the_finder_location_before_the_session_ends_and_
     let worker = &worker[..worker.find("pub(super) fn sign_out_result").expect("its end")];
     let at = |needle: &str| worker.find(needle).unwrap_or_else(|| panic!("{needle} is not in the sign-out"));
     assert!(
-        at("finder_setup::sign_out()") < at("engine.sign_out_for(session)"),
+        at("finder_setup::sign_out)") < at("engine.sign_out_for(session)"),
         "the Finder removal comes before the session is dropped"
     );
     assert!(
