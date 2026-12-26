@@ -277,6 +277,18 @@ pub fn is_alt_enter(ev: &KeyEvent) -> bool {
     ev.key == rune::Key::Enter && m.alt && !m.cmd && !m.ctrl && !m.shift && !m.logo
 }
 
+/// Alt+Shift+P: the details panel, as the menus say. On a Mac the Option key makes another sign of the letter (a US
+/// keyboard types "∏"), so there the key is known by what it types alone.
+#[allow(dead_code)] // for the keys of Files, Search and the viewers
+pub fn is_details_key(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    let p = match &ev.key {
+        rune::Key::Text(t) => t.eq_ignore_ascii_case("p") || (cfg!(target_os = "macos") && tx.key_base() == Some('p')),
+        _ => false,
+    };
+    p && m.alt && m.shift && !m.cmd && !m.ctrl && !m.logo
+}
+
 /// Space, alone.
 pub fn is_space(ev: &KeyEvent) -> bool {
     plain(ev) && matches!(&ev.key, rune::Key::Text(t) if t == " ")
