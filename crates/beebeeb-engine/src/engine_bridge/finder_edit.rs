@@ -871,6 +871,7 @@ impl EngineBridge {
             }
         };
         prepared.staged.retain();
+        super::operations::note_new_contents(&file_id, now_secs());
         // L15/A14b: a version of an existing item never claims the owner-only
         // copy — the item may be foreign or already wrapped. A move into a
         // shared folder does, for an item of the person's own.

@@ -128,8 +128,12 @@ impl Ui {
     /// Save (the ribbon's Save, Ctrl+S): asked of the source, and drawn as what it answers. A
     /// document with nothing to save asks nothing; one whose save is on its way asks when that save answers.
     pub fn office_save(&mut self) {
-        if self.office.edit.is_some() {
-            self.office_ask(None);
+        if let Some(saving) = self.office.edit.as_ref().map(|edit| edit.saving) {
+            // Words being typed in a cell go into it first, and the save is asked when the editor has them. One that is on
+            // its way already asks for this one when it answers.
+            if !crate::frames::office::edit::sheet::save_typed(self) || saving {
+                self.office_ask(None);
+            }
             return;
         }
         if !self.word().is_some_and(|doc| doc.kept == office::Kept::Unsaved) {
@@ -137,6 +141,12 @@ impl Ui {
         }
         let outcome = self.source.save_document(&self.file.id, self.file.version);
         self.office_outcome(outcome);
+    }
+
+    /// The save that was pressed over words being typed in a cell, now that the editor has them. What is being typed by now
+    /// stays in its cell: it is the next save's.
+    pub(crate) fn office_save_kept(&mut self) {
+        self.office_ask(None);
     }
 
     /// DW-1554's three ways to keep the edit.
@@ -371,7 +381,8 @@ impl Ui {
         // A lock or sign-out closed the document (its pane says so, and its text was sealed as a recovery snapshot
         // or left with the key): nothing is on screen to keep, and a question about it would be drawn nowhere, so
         // Files and the gear would answer nothing.
-        if edit.stopped || !edit.unsaved() || matches!(self.file.body, Body::Stopped(_)) {
+        let unsaved = edit.unsaved() || crate::frames::office::edit::sheet::holds_typed(self);
+        if edit.stopped || !unsaved || matches!(self.file.body, Body::Stopped(_)) {
             return false;
         }
         if self.office.over.is_none() {
@@ -548,7 +559,9 @@ impl Ui {
             word_insert::Answer::Image(image) => {
                 let (source, id) = self.edit_source();
                 let id = id.to_string();
-                if !source.insert_image(&id, image.bytes, image.png) {
+                if !source.insert_image(&id, image.bytes, image.png)
+                    && !crate::frames::office::edit::recovery::answer_first(self)
+                {
                     self.toast = Some(word_insert::NOT_ADDED.to_string());
                 }
             }
@@ -559,7 +572,7 @@ impl Ui {
     fn office_edit(&mut self, op: EditOp) {
         let (source, id) = self.edit_source();
         let id = id.to_string();
-        if !source.edit(&id, op) {
+        if !source.edit(&id, op) && !crate::frames::office::edit::recovery::answer_first(self) {
             self.toast = Some(word_insert::NOT_DONE.to_string());
         }
     }
@@ -738,6 +751,8 @@ pub(super) fn discard_changes(s: &mut State) {
             save::dropped(edit);
         }
         ui.office.over = None;
+        // Words being typed in a cell go too: they would be asked about again.
+        crate::frames::office::edit::sheet::reset(s);
     }
     super::close(s);
 }

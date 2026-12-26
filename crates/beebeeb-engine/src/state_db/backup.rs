@@ -413,46 +413,59 @@ impl StateDb {
     // LD-0113 Task D4: `DesktopBackupHost` (`BackupHost::{enqueue_upload, records}`) is its production caller.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn backup_records(&self, category: &str) -> Result<Vec<BackupRecord>> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let Some(owner) = owner_key_conn(&conn)? else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = conn.prepare(
-            "SELECT key, size, modified_ms, remote_id, uploaded_at_ms, state FROM backup_records
-             WHERE account_owner = ?1 AND category = ?2 ORDER BY key",
-        )?;
-        let rows = stmt.query_map(params![owner, category], |row| {
-            let remote_id: String = row.get(3)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                remote_id,
-                row.get::<_, i64>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })?;
+        /// A folder of 300,000 files has as many records: they are read in parts, and whoever waits for the database gets
+        /// it between two of them. A record written meanwhile is read as it was or as it is, as with one read before it.
+        const AT_ONCE: usize = 5_000;
         let mut records = Vec::new();
-        for row in rows {
-            let (key, size, modified_ms, remote_id, uploaded_at_ms, state) = row?;
-            // A row whose remote id does not parse names no server file; it is not a record of anything.
-            let Ok(remote_id) = uuid::Uuid::parse_str(&remote_id) else {
-                tracing::warn!(category, "backup: a record names no server file id; it is not used");
-                continue;
-            };
-            records.push(BackupRecord {
-                key,
-                size: u64::try_from(size).unwrap_or(0),
-                modified_ms,
-                remote_id,
-                uploaded_at_ms,
-                state: match state.as_str() {
-                    "removed_elsewhere" => RecordState::RemovedElsewhere,
-                    _ => RecordState::BackedUp,
-                },
-            });
+        let mut read_for: Option<String> = None;
+        let mut after = String::new();
+        loop {
+            let mut read = 0usize;
+            {
+                let conn = self.0.lock().expect("state_db mutex poisoned");
+                let bound = owner_key_conn(&conn)?;
+                if read_for.is_some() && bound != read_for {
+                    // The account changed between two parts. Never an empty answer: a pass would take every file for new.
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+                let Some(owner) = bound else {
+                    return Ok(Vec::new());
+                };
+                let mut stmt = conn.prepare_cached(
+                    "SELECT key, size, modified_ms, remote_id, uploaded_at_ms, state FROM backup_records
+                     WHERE account_owner = ?1 AND category = ?2 AND key > ?3 ORDER BY key LIMIT ?4",
+                )?;
+                let mut rows = stmt.query(params![owner, category, after, AT_ONCE as i64])?;
+                while let Some(row) = rows.next()? {
+                    read += 1;
+                    let key: String = row.get(0)?;
+                    if read == AT_ONCE {
+                        after.clone_from(&key);
+                    }
+                    // A row whose remote id does not parse names no server file; it is not a record of anything.
+                    let Ok(remote_id) = uuid::Uuid::parse_str(&row.get::<_, String>(3)?) else {
+                        tracing::warn!(category, "backup: a record names no server file id; it is not used");
+                        continue;
+                    };
+                    records.push(BackupRecord {
+                        key,
+                        size: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                        modified_ms: row.get(2)?,
+                        remote_id,
+                        uploaded_at_ms: row.get(4)?,
+                        state: match row.get::<_, String>(5)?.as_str() {
+                            "removed_elsewhere" => RecordState::RemovedElsewhere,
+                            _ => RecordState::BackedUp,
+                        },
+                    });
+                }
+                read_for = Some(owner);
+            }
+            if read < AT_ONCE {
+                return Ok(records);
+            }
+            self.0.let_one_in();
         }
-        Ok(records)
     }
 
     /// The current owner's backup layout, if one was resolved.

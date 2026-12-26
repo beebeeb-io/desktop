@@ -190,7 +190,7 @@ impl<C: CredentialStores + 'static> Actions<C> {
                 if sign_out_refused_for_unsaved(discard_unsaved, crate::engine_host::viewer::viewer_office::text_draft::unsaved_count()) {
                     return Err(ActionError::UnsavedEdits);
                 }
-                let removed = within(FINDER_WITHIN, || crate::engine_host::finder_setup::sign_out());
+                let removed = within(FINDER_WITHIN, crate::engine_host::finder_setup::sign_out);
                 if !matches!(removed, Some(Ok(()))) {
                     // The removal's own message can name a location on this PC: it is not logged (win-24).
                     log("account: the Finder removal before the sign-out was not confirmed");

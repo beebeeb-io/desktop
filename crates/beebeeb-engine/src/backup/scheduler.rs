@@ -211,9 +211,9 @@ impl BackupScheduler {
                 return;
             }
             super::skips::note_change();
-            if event.is_ok()
-                && let Ok(mut at) = changed.lock()
-            {
+            let Ok(event) = event else { return };
+            super::skips::note_paths(&event.paths);
+            if let Ok(mut at) = changed.lock() {
                 *at = Some(Instant::now());
             }
         });

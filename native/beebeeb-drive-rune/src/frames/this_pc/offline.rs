@@ -340,7 +340,9 @@ fn rows(count: usize, t: &Theme) -> El {
                             }),
                         None => el().key("empty"),
                     },
-                ),
+                )
+                // The keys are the rows' numbers: they are read again only when there are more or fewer.
+                .virtual_rows_version(count),
         )
 }
 

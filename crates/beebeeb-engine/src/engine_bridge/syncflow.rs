@@ -1817,7 +1817,6 @@ fn apply_snapshot_rows(
                     tracing::debug!(
                         file_id = %file_id,
                         parent_id = %pid,
-                        parent_rel_path = %existing_parent,
                         "sync_tick: preserving existing parent path for snapshot node whose parent is absent"
                     );
                 }

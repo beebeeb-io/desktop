@@ -112,9 +112,7 @@ fn a_strong_unlock_with_no_key_here_replaces_the_token_and_asks_for_the_phrase()
                 "the new token is stored"
             );
             assert!(
-                pc::logouts_from(&s, from)
-                    .iter()
-                    .any(|token| token == "an-invented-token-of-the-keyless-session"),
+                pc::is_ended(&s, from, "an-invented-token-of-the-keyless-session"),
                 "the replaced session is ended at the server"
             );
             assert!(!s.entries().contains(&"vault key"), "no key is invented");
@@ -603,6 +601,21 @@ mod pc {
             .collect()
     }
 
+    /// Whether the fake got a logout of `token` from request `from` on. Waited for: a replaced session is ended by a
+    /// task of its own.
+    pub fn is_ended(s: &Setup, from: usize, token: &str) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if logouts_from(s, from).iter().any(|ended| ended == token) {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// After a strong unlock of the same account: the new token is stored, the replaced one was ended at the server
     /// and the new one was not, the kept key is in memory under the account's id, everything [`Kept`] lists is as
     /// `before`, and the unlock started no engine.
@@ -611,11 +624,8 @@ mod pc {
             stored_token(s).as_deref() == Some(s.account.session_token.as_str()),
             "the new token is stored"
         );
+        assert!(is_ended(s, from, replaced), "the replaced session is ended at the server");
         let ended = logouts_from(s, from);
-        assert!(
-            ended.iter().any(|token| token == replaced),
-            "the replaced session is ended at the server"
-        );
         assert!(
             !ended.iter().any(|token| token == &s.account.session_token),
             "the new session is not ended"

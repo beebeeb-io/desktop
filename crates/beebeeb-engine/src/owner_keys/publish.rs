@@ -341,15 +341,13 @@ pub(crate) fn provable_key(
     kind: ItemKind,
     made_here: bool,
 ) -> anyhow::Result<Option<FileKey>> {
-    if class_of(id)? != ItemClass::Owner
-        || db.get_owned_key_record(id)?.is_some_and(|record| record.request_row)
-    {
+    if class_of(id)? != ItemClass::Owner {
         return Ok(None);
     }
     let Some(record) = db.get_owned_key_record(id)? else {
         return Ok(made_here.then(|| beebeeb_core::kdf::derive_file_key(master, id.as_bytes())));
     };
-    if record.blocked_fingerprint.is_some() || !record.name_encrypted.starts_with('{') {
+    if record.request_row || record.blocked_fingerprint.is_some() || !record.name_encrypted.starts_with('{') {
         return Ok(None);
     }
     let resolved = keys::resolve_owned_key(master, id, kind, None, None, &record.name_encrypted, None);

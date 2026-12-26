@@ -150,6 +150,11 @@ pub fn note_quitting() {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The quit did not go on (Windows cancelled its shutdown): the app runs on, and a panic is a crash again.
+pub fn quit_cancelled() {
+    QUITTING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Whether a quit began in this run.
 pub fn quitting() -> bool {
     QUITTING.load(std::sync::atomic::Ordering::SeqCst)

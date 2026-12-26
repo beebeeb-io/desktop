@@ -421,13 +421,14 @@ fn decode_heic(bytes: &[u8], px: u32) -> Option<Pixels> {
 #[cfg(target_os = "macos")]
 fn decode_heic_why(bytes: &[u8], px: u32) -> Result<Pixels, Unshowable> {
     use beebeeb_office_protocol::office::PictureKind;
-    let thumbs =
+    let mut thumbs =
         super::thumbs::mac::decode_at_why(bytes, PictureKind::Heic, px.clamp(1, 3840)).map_err(|why| Unshowable {
             word: why.word(),
             always: !why.may_pass(),
         })?;
     let pixels = Pixels::new();
-    pixels.set(thumbs.width, thumbs.height, thumbs.rgba.to_vec());
+    // Moved to the window's picture, not copied.
+    pixels.set(thumbs.width, thumbs.height, std::mem::take(&mut *thumbs.rgba));
     Ok(pixels)
 }
 
@@ -564,17 +565,30 @@ fn decoders() -> &'static rune::ImageCache {
 /// The bytes as pixels, on this (a worker's) thread. What the file declares is held to the viewer's limits first.
 /// The decoder reads a copy of the bytes; it is overwritten once the decoder let go of it.
 fn decode(bytes: &[u8]) -> Option<Pixels> {
-    decode_why(bytes).ok()
+    decode_why(bytes, "").ok()
 }
 
 /// [`decode`] with the reason there is no picture: the bytes are here, and this says why nothing was made of them.
-fn decode_why(bytes: &[u8]) -> Result<Pixels, Unshowable> {
+/// `name`: the photo's, which says what camera's RAW it is (a Mac's decoder asks for that).
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
     use zeroize::Zeroize;
-    // A HEIC or a RAW is decoded by a confined helper, never in this process.
+    // A HEIC or a RAW is decoded by a confined helper, never in this process. The media helper reads neither on a Mac:
+    // ImageIO in the Office service does (at most 3,840 a side).
     #[cfg(target_os = "macos")]
-    if HelperPicture::of_bytes(bytes) == Some(HelperPicture::Heif) {
-        // The media helper reads neither on a Mac: ImageIO in the Office service does (at most 3,840 a side).
-        return decode_heic_why(bytes, 3840);
+    match HelperPicture::of_bytes(bytes) {
+        Some(HelperPicture::Heif) => return decode_heic_why(bytes, 3840),
+        Some(HelperPicture::Raw) if HelperPicture::of_name(name) == Some(HelperPicture::Raw) => {
+            // It does not say why there is none (busy with a document, or not one it reads): it may be asked again.
+            let mut made = super::media::mac_picture(bytes, name).ok_or(Unshowable {
+                word: "service",
+                always: false,
+            })?;
+            let pixels = Pixels::new();
+            pixels.set(made.width, made.height, std::mem::take(&mut *made.rgba));
+            return Ok(pixels);
+        }
+        _ => {}
     }
     if HelperPicture::of_bytes(bytes).is_some() {
         return super::media::helper_pixels(bytes).map_err(|why| {
@@ -600,6 +614,16 @@ fn decode_why(bytes: &[u8]) -> Result<Pixels, Unshowable> {
         });
     }
     match viewer_picture::check(bytes) {
+        // Far larger than any window: from half its size, for a quarter of the memory, as the viewer of Files draws it.
+        Ok(declared) if declared.drawn_at_half() => {
+            if let Some((width, height, mut rgba)) =
+                beebeeb_engine::app::viewer_api::picture_at_half(bytes, viewer_picture::SIDE_MAX)
+            {
+                let pixels = Pixels::new();
+                pixels.set(width, height, std::mem::take(&mut *rgba));
+                return Ok(pixels);
+            }
+        }
         Ok(_) => {}
         Err(viewer_picture::Refused::NotAPicture) => {
             return Err(Unshowable {
@@ -703,6 +727,7 @@ fn original_bytes<C: CredentialStores>(
 /// The bytes are wiped when this returns.
 fn show_original_bytes(
     got: Result<(zeroize::Zeroizing<Vec<u8>>, BytesFrom), OriginalFailed>,
+    name: &str,
     cancel: &std::sync::atomic::AtomicBool,
     began: Instant,
 ) -> OriginalOutcome {
@@ -714,7 +739,7 @@ fn show_original_bytes(
     if cancel.load(Ordering::SeqCst) {
         return OriginalOutcome::failed(OriginalFailed::Download("cancelled"), Some(from), count, began);
     }
-    match decode_why(&bytes) {
+    match decode_why(&bytes, name) {
         Ok(pixels) => OriginalOutcome {
             result: Ok(pixels),
             from: Some(from),
@@ -2105,7 +2130,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     /// has none). The same check as every hand-over of a file to another app.
     fn kept_path(&self, id: PhotoId) -> Option<std::path::PathBuf> {
         let file_id = self.file_of(id)?.id.clone();
-        if !self.engine.is_syncing() {
+        // As the published view says it: `Engine::is_syncing` waits for a start or a stop that is under way.
+        if self.engine.view().start != beebeeb_engine::sync_view::Start::Running {
             return None;
         }
         let root = self.engine.sync_root().ok()?;
@@ -2462,7 +2488,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         if photo.video || photo.bytes > ORIGINAL_MAX || self.original_refused(id).is_some() {
             return false;
         }
-        let file_id = photo.id.clone();
+        let (file_id, name) = (photo.id.clone(), photo.name.clone());
         let session = pressed.0;
         // Pressed again for the photo whose original is already here: shown at once, with nothing read and nothing
         // downloaded a second time (the person went back to the preview and came back). While it is still on its way
@@ -2512,7 +2538,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                     };
                     #[cfg(not(test))]
                     let got = original_bytes(&engine, session, &wanted, &progress, &flag);
-                    show_original_bytes(got, &flag, began)
+                    show_original_bytes(got, &name, &flag, began)
                 }))
                 .unwrap_or_else(|_| {
                     // The worker panicked: the bytes, if they came, are gone with it. Asked again, it may pass.

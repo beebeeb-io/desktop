@@ -428,9 +428,9 @@ impl FolderReads {
         self.place = None;
     }
 
-    /// Skeleton rows are drawn: an open is out and nothing of the folder is shown yet.
+    /// Skeleton rows are drawn: an open, or the read after an unlock, is out and nothing of the folder is shown yet.
     pub(crate) fn skeleton(&self) -> bool {
-        self.opening.is_some_and(|o| !o.cached) && self.pending.as_ref().is_some_and(|p| p.kind == ReadFor::Open)
+        self.opening.is_some_and(|o| !o.cached) && self.opening()
     }
 
     pub(crate) fn opening(&self) -> bool {

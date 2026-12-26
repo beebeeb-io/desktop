@@ -369,6 +369,9 @@ fn foot(s: &State, standing: Standing, t: &Theme) -> El {
             format_storage(storage.used_bytes),
             format_storage(storage.quota_bytes)
         )
+    } else if s.storage_pending.is_some() {
+        // Asked, and not answered yet.
+        "Calculating\u{2026}".to_string()
     } else {
         // No figure without the server (a `--db` source never asks it).
         "Unavailable".to_string()

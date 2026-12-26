@@ -27,6 +27,13 @@ enum BeebeebIPCError: LocalizedError {
     /// error's domain and code only, never a path (see `UploadStaging`).
     case uploadStagingFailed(String)
 
+    /// The app's `Error` reply to a question. When it could not read its own state just now (`engine_busy` in the app, by
+    /// its words, as "not found" is) the system has to ask again: TRANSIENT. Any other refusal stands.
+    static func answered(_ error: [String: Any], otherwise: String) -> BeebeebIPCError {
+        let message = error["message"] as? String ?? otherwise
+        return message == "the engine could not answer; try again" ? .invalidResponse(message) : .daemonRejected(message)
+    }
+
     var errorDescription: String? {
         switch self {
         case .daemonUnavailable:
@@ -326,7 +333,7 @@ final class XPCBridge {
             ])
 
             if let error = response["Error"] as? [String: Any] {
-                throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "daemon returned an error")
+                throw BeebeebIPCError.answered(error, otherwise: "daemon returned an error")
             }
             guard let payload = response["FileProviderItems"] as? [String: Any],
                   let rawItems = payload["items"] as? [[String: Any]] else {
@@ -388,7 +395,7 @@ final class XPCBridge {
         ])
 
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "item lookup failed")
+            throw BeebeebIPCError.answered(error, otherwise: "item lookup failed")
         }
         guard let payload = response["FileStatus"] as? [String: Any],
               let item = Self.decodeItem(payload) else {
@@ -682,7 +689,7 @@ final class XPCBridge {
         }
         let response = try sendRequest(["ListChanges": payload])
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "change enumeration failed")
+            throw BeebeebIPCError.answered(error, otherwise: "change enumeration failed")
         }
         // An answer without changes in it is not "nothing changed": the system would never ask for them again.
         guard response["FileProviderChanges"] is [String: Any] else {
@@ -717,7 +724,7 @@ final class XPCBridge {
     func syncAnchor() throws -> String? {
         let response = try sendRequest(["GetSyncAnchor": [String: Any]()])
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "anchor lookup failed")
+            throw BeebeebIPCError.answered(error, otherwise: "anchor lookup failed")
         }
         guard let payload = response["FileProviderSyncAnchor"] as? [String: Any] else {
             throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderSyncAnchor")

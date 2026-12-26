@@ -21,6 +21,9 @@ use crate::shell::tray::NotShared;
 const QUIET_SECS: i64 = 30;
 const LONGEST_SECS: i64 = 10 * 60;
 
+/// What was worked out, with the source's answers it was worked out from.
+type KnownFor = ((u64, Option<u64>), Arc<Known>);
+
 /// What the shell and the poll keep about the question beside its dialog.
 #[derive(Default)]
 pub struct Waiting {
@@ -29,7 +32,7 @@ pub struct Waiting {
     /// The source's items (`SharedSource::only_yours_mark`) that were all told about, when last looked at.
     all_told: Option<u64>,
     /// What the clock and the rows ask of the items, for the source's answers it was worked out from (`SharedUi::known`).
-    known: Mutex<Option<((u64, Option<u64>), Arc<Known>)>>,
+    known: Mutex<Option<KnownFor>>,
     /// A notification is due (`SharedUi::take_only_yours_notice`).
     notice: bool,
     /// The person asked for the question (the notification, "Review…"): it opens as soon as it can.

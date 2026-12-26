@@ -804,7 +804,9 @@ fn with_me(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
                         .on_secondary_press(menu(i)),
                     None => el().key("empty"),
                 },
-            ),
+            )
+            // The rows' keys are their places: they change with the number of rows alone.
+            .virtual_rows_version(items.len()),
     );
     let t = &t;
     body =
