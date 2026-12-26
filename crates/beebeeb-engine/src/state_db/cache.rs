@@ -377,14 +377,14 @@ impl StateDb {
                 break;
             }
             // Not `modified_at`: it is the file's date, and an eviction changes no file. The status says what happened.
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE files
                  SET cache_path = NULL,
                      cache_bytes = 0,
                      status = 'cloud_only'
                  WHERE file_id = ?1",
-                params![file_id],
-            )?;
+            )?
+            .execute(params![file_id])?;
             total = total.saturating_sub(bytes);
             evicted.push(file_id);
         }
@@ -465,16 +465,17 @@ impl StateDb {
         let tx = conn.transaction()?;
         let mut updated = 0usize;
         for file_id in file_ids {
-            updated += tx.execute(
-                "UPDATE files
-                 SET cache_path = NULL,
-                     cache_bytes = 0,
-                     status = 'cloud_only'
-                 WHERE file_id = ?1
-                   AND status = 'local'
-                   AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))",
-                params![file_id],
-            )?;
+            updated += tx
+                .prepare_cached(
+                    "UPDATE files
+                     SET cache_path = NULL,
+                         cache_bytes = 0,
+                         status = 'cloud_only'
+                     WHERE file_id = ?1
+                       AND status = 'local'
+                       AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))",
+                )?
+                .execute(params![file_id])?;
         }
         tx.commit()?;
         Ok(updated)
