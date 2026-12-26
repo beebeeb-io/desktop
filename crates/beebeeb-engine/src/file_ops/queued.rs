@@ -20,6 +20,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::{
     backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only,
@@ -99,7 +100,10 @@ fn checked_new_child(
 /// The names in the folders one press looks in, lowercased: read once for each folder, never once for each file that
 /// goes in. A folder that could not be read is asked again, and its names count as taken.
 #[derive(Default)]
-struct Names(HashMap<Option<String>, HashSet<String>>);
+pub struct Names(HashMap<Option<String>, (Instant, HashSet<String>)>);
+
+/// Many files take minutes to go in, and a name can come from elsewhere meanwhile: after this long they are read again.
+const NAMES_STAND_FOR: Duration = Duration::from_secs(2);
 
 impl Names {
     /// Whether something in `parent` has the name `name`.
@@ -108,10 +112,10 @@ impl Names {
         if crate::shared_container::has_the_name(id, name) {
             return true;
         }
-        let names = match self.0.entry(id.map(str::to_string)) {
-            Entry::Occupied(read) => read.into_mut(),
-            Entry::Vacant(unread) => match db.child_names_lowercase(id) {
-                Ok(names) => unread.insert(names),
+        let (_, names) = match self.0.entry(id.map(str::to_string)) {
+            Entry::Occupied(read) if read.get().0.elapsed() < NAMES_STAND_FOR => read.into_mut(),
+            unread => match db.child_names_lowercase(id) {
+                Ok(names) => unread.insert_entry((Instant::now(), names)).into_mut(),
                 Err(_) => return true,
             },
         };
@@ -120,7 +124,7 @@ impl Names {
 
     /// `name` goes into `parent` with this press.
     fn add(&mut self, parent: Option<&FileEntry>, name: &str) {
-        if let Some(names) = self.0.get_mut(&parent.map(|p| p.file_id.clone())) {
+        if let Some((_, names)) = self.0.get_mut(&parent.map(|p| p.file_id.clone())) {
             names.insert(name.to_lowercase());
         }
     }
@@ -519,9 +523,9 @@ pub fn copy_in(
     parent: Option<&FileEntry>,
     sources: &[PathBuf],
     ids: &mut Vec<String>,
+    names: &mut Names,
 ) -> Result<usize, DriveError> {
     refuse_if_shared_read_only(bridge.db(), parent)?;
-    let mut names = Names::default();
     let mut started = 0;
     for source in sources {
         let Ok(meta) = std::fs::symlink_metadata(source) else {
@@ -537,8 +541,8 @@ pub fn copy_in(
         if validate_name(&name).is_err() || is_ignored_finder_name(&name) {
             continue;
         }
-        let free = free_name(bridge.db(), parent, &name, &mut names)?;
-        copy_in_tree(bridge, source, parent, &free, ids, &mut names)?;
+        let free = free_name(bridge.db(), parent, &name, names)?;
+        copy_in_tree(bridge, source, parent, &free, ids, names)?;
         started += 1;
     }
     Ok(started)

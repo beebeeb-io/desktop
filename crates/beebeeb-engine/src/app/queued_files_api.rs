@@ -174,9 +174,20 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Files and folders of this PC into the folder `folder` (`None`: the top). How many top-level items went in.
     pub fn queued_copy_in(&self, folder: Option<&str>, sources: &[PathBuf]) -> Result<usize, DriveError> {
+        self.queued_copy_in_with(folder, sources, &mut queued::Names::default())
+    }
+
+    /// [`Self::queued_copy_in`] of a part of a drop. `names` goes along from part to part: the names in the folder are
+    /// read once for all of them, not once for each file.
+    pub fn queued_copy_in_with(
+        &self,
+        folder: Option<&str>,
+        sources: &[PathBuf],
+        names: &mut queued::Names,
+    ) -> Result<usize, DriveError> {
         self.queued_files(|bridge, ids| {
             let parent = file_ops::resolve_folder(bridge.db(), folder)?;
-            queued::copy_in(bridge, parent.as_ref(), sources, ids)
+            queued::copy_in(bridge, parent.as_ref(), sources, ids, names)
         })
     }
 }
