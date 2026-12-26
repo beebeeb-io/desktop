@@ -11,8 +11,8 @@ use super::kit;
 
 /// A press on a side of the view switch; the flag is "the grid".
 type ViewPress = Box<dyn Fn(&mut State, &mut rune::Tx, bool)>;
-/// The Open in File Explorer press, shared by the button and its reveal key.
-type ExplorerPress = std::rc::Rc<dyn Fn(&mut State, &mut rune::Tx)>;
+/// A press that more than one thing calls: the pointer and Return, the button and its reveal key.
+type SharedPress = std::rc::Rc<dyn Fn(&mut State, &mut rune::Tx)>;
 
 /// The search field's placeholder: one string for the field and for the gate's note.
 const SEARCH_PLACEHOLDER: &str = "Search names";
@@ -199,6 +199,18 @@ pub struct Bar {
     pub search: El,
     /// Room kept free at the trailing edge (at least the toolbar's own 12).
     pub trailing_inset: f32,
+}
+
+/// `button` with what a press on it does: the pointer, Space, and on Windows and Linux Return on the button in focus
+/// (Rune leaves Return on a button to the app, and not every window asks for it). On a Mac Space is the key, and a button
+/// that hears keys itself would be a Tab stop with the system's Keyboard navigation off too.
+fn pressed(button: El, press: impl Into<SharedPress>) -> El {
+    let press: SharedPress = press.into();
+    let run = move |s: &mut State, tx: &mut rune::Tx| press(s, tx);
+    if cfg!(target_os = "macos") {
+        return button.on_press_tx(run);
+    }
+    super::banner::pressable(button, run)
 }
 
 /// Open in File Explorer where the window shows no folder of its own (Shared, Photos, Trash, This
@@ -422,7 +434,7 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         )
         .shortcut_hint(hint);
         match press {
-            Some(press) => button.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx)),
+            Some(press) => pressed(button, press),
             None => button,
         }
     };
@@ -448,7 +460,8 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
             _ if bar.inert => seg.disabled(true).focusable(false),
             (_, Some(on_view)) => {
                 let on_view = on_view.clone();
-                seg.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| on_view(s, tx, grid))
+                let press: SharedPress = std::rc::Rc::new(move |s: &mut State, tx: &mut rune::Tx| on_view(s, tx, grid));
+                pressed(seg, press)
             }
             (_, None) => seg,
         }
@@ -493,7 +506,7 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
     } else if bar.sort != Sort::NotHere {
         sort_btn = sort_btn.expanded(bar.sort == Sort::Open);
         if let Some(press) = bar.on_sort {
-            sort_btn = sort_btn.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx));
+            sort_btn = pressed(sort_btn, press);
         }
     }
     let sort_btn = sort_btn.child(kit::glyph(
@@ -523,17 +536,17 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         panel_btn = panel_btn.disabled(true).focusable(false);
     } else if bar.details != Details::NotHere {
         panel_btn = panel_btn
-            .shortcut_hint("Alt+Shift+P")
+            .shortcut_hint(super::menu::keys_here("Alt+Shift+P"))
             .checked(bar.details == Details::Open);
         if let Some(press) = bar.on_details {
-            panel_btn = panel_btn.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx));
+            panel_btn = pressed(panel_btn, press);
         }
     }
 
     // Open in File Explorer (board b4ffef881): the last icon button, never dimmed.
-    let on_explorer: ExplorerPress = std::rc::Rc::from(bar.on_explorer);
+    let on_explorer: SharedPress = bar.on_explorer.into();
     let on_reveal = on_explorer.clone();
-    let mut explorer_btn = tool_button(
+    let explorer_btn = tool_button(
         "open-explorer",
         concat!("Open in ", beebeeb_engine::file_manager!()),
         &crate::theme::icons_settings::FOLDER,
@@ -541,8 +554,8 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         ToolState::Idle,
         t,
     )
-    .help(concat!("Open in ", beebeeb_engine::file_manager!()))
-    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| on_explorer(s, tx));
+    .help(concat!("Open in ", beebeeb_engine::file_manager!()));
+    let mut explorer_btn = pressed(explorer_btn, on_explorer);
     if bar.gate_closed {
         explorer_btn = explorer_btn.disabled(true).focusable(false);
     }
@@ -580,7 +593,7 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
     let new_btn = match (bar.new, bar.on_new) {
         // `.mk-new.is-off`: 40 %, out of reach.
         (New::Off, _) => new_btn.opacity(0.4),
-        (_, Some(press)) => new_btn.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| press(s, tx)),
+        (_, Some(press)) => pressed(new_btn, press),
         (_, None) => new_btn,
     };
 
@@ -611,9 +624,8 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
             ToolState::Idle,
             t,
         )
-        .help(crate::frames::show_in_folder::label())
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| on_reveal(s, tx));
-        return out.child(panel_btn).child(reveal);
+        .help(crate::frames::show_in_folder::label());
+        return out.child(panel_btn).child(pressed(reveal, on_reveal));
     }
     out.child(view_toggle)
         .child(sort_btn)
