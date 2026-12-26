@@ -491,8 +491,10 @@ fn copy_tree(
 ) -> Result<(), DriveError> {
     let db = bridge.db();
     if !entry.is_dir() {
+        // The bytes can take minutes to come: the folder's names are read after that, never those from before. Another
+        // copy of the same file can have taken this one meanwhile.
         let held = held_bytes(&bytes_of(entry)?)?;
-        ids.push(create_file_from(bridge, parent, name, &held, names)?);
+        ids.push(create_file_from(bridge, parent, name, &held, &mut Names::default())?);
         return Ok(());
     }
     let id = create_folder_in(bridge, parent, name, names)?;
