@@ -483,41 +483,59 @@ async fn run(
     //
     // Register THIS device + open ONE sync session, then spawn a producer task
     // that posts live telemetry on its own cadence. All best-effort: a failed
-    // registration logs and leaves `heartbeat` `None`, so the sync engine runs
+    // registration logs and ends the producer's task, so the sync engine runs
     // exactly as before, just without telemetry. The producer's cancel handle +
     // its `Arc<ApiClient>`/`Arc<StateDb>` clones live for the loop's lifetime;
     // teardown below (after the loop breaks) fires the cancel so the producer
     // stops — and drops its session token — on logout/lock/shutdown alongside
     // the rest of the engine.
     phase_timing("account binding", binding_started, 0);
-    let plan_started = std::time::Instant::now();
     let telemetry = Arc::new(Mutex::new(TelemetryState {
         engine_state: "running".to_string(),
         current_file: None,
     }));
-    // `session_id` is cloned into the producer task AND kept here so the
-    // teardown below can post a final "stopped" beat under the same session.
-    let mut heartbeat: Option<(oneshot::Sender<()>, JoinHandle<()>, String)> =
-        match register_session(&api, &sync_root, &auth_health).await {
-            Some((session_id, interval)) => {
-                let (hb_cancel_tx, hb_cancel_rx) = oneshot::channel::<()>();
-                let handle = spawn_heartbeat_producer(
-                    api.clone(),
-                    db.clone(),
-                    session_id.clone(),
+    // The registration asks the server twice. It runs in the producer's task, beside the start: a slow server, or none,
+    // holds up neither Finder's socket below nor the first tick.
+    // The session's id is kept here too, so the teardown below can post a final "stopped" beat under it.
+    let mut heartbeat: Option<(oneshot::Sender<()>, JoinHandle<()>, Arc<std::sync::OnceLock<String>>)> = {
+        let (hb_cancel_tx, mut hb_cancel_rx) = oneshot::channel::<()>();
+        let registered_as = Arc::new(std::sync::OnceLock::new());
+        let handle = tokio::spawn({
+            let (api, db, sync_root) = (api.clone(), db.clone(), sync_root.clone());
+            let (telemetry, sync_paused) = (telemetry.clone(), sync_paused.clone());
+            let (wire, auth_health) = (bridge.wire.clone(), auth_health.clone());
+            let registered_as = registered_as.clone();
+            async move {
+                let plan_started = std::time::Instant::now();
+                let registered = tokio::select! {
+                    biased;
+                    _ = &mut hb_cancel_rx => return,
+                    registered = register_session(&api, &sync_root, &auth_health) => registered,
+                };
+                phase_timing("plan ask", plan_started, usize::from(registered.is_some()));
+                let Some((session_id, interval)) = registered else {
+                    return;
+                };
+                let _ = registered_as.set(session_id.clone());
+                let producer = spawn_heartbeat_producer(
+                    api,
+                    db,
+                    session_id,
                     interval,
-                    telemetry.clone(),
-                    sync_paused.clone(),
-                    bridge.wire.clone(),
-                    auth_health.clone(),
+                    telemetry,
+                    sync_paused,
+                    wire,
+                    auth_health,
                     hb_cancel_rx,
                 );
-                Some((hb_cancel_tx, handle, session_id))
+                // An abort of this task ends the producer too: it owns the API client.
+                let _producer_abort = AbortWorkerOnDrop(producer.abort_handle());
+                let _ = producer.await;
             }
-            None => None,
-        };
+        });
+        Some((hb_cancel_tx, handle, registered_as))
+    };
 
-    phase_timing("plan ask", plan_started, usize::from(heartbeat.is_some()));
     // Windows forced runner abort must also abort the separately spawned
     // heartbeat future; dropping a JoinHandle alone would detach its API owner.
     #[cfg(target_os = "windows")]
@@ -1444,12 +1462,13 @@ async fn run(
     // server marks the device offline by its heartbeat TTL) and no 2 s waits on a peer (the File Provider extension
     // holds its IPC connection open while the domain is registered).
     let quitting = quit_in_progress();
-    if let Some((hb_cancel_tx, hb_handle, session_id)) = heartbeat.take() {
+    if let Some((hb_cancel_tx, hb_handle, registered_as)) = heartbeat.take() {
         let _ = hb_cancel_tx.send(());
         let hb_wait = if quitting { Duration::from_millis(100) } else { Duration::from_secs(1) };
         if tokio::time::timeout(hb_wait, hb_handle).await.is_err() {
             tracing::debug!("heartbeat producer did not stop within 1s; abandoning");
         }
+        let session_id = registered_as.get();
 
         // Task 2521: no last beat for a session Beebeeb no longer accepts. The stop that closes the
         // vault after its refusals sends nothing more with the refused token.
@@ -1457,7 +1476,7 @@ async fn run(
             tracing::debug!("no final 'stopped' heartbeat: the server no longer accepts this session");
         } else if quitting {
             tracing::debug!("no final 'stopped' heartbeat: the app is quitting");
-        } else {
+        } else if let Some(session_id) = session_id {
             let final_beat = HeartbeatBody {
                 status: "stopped".to_string(),
                 // Report the last known counts so the row's progress numbers don't
@@ -1470,7 +1489,7 @@ async fn run(
             // Best-effort + hard-bounded: swallow any error, never exceed ~1.5s.
             match tokio::time::timeout(
                 Duration::from_millis(1500),
-                api.post_heartbeat(&session_id, &final_beat),
+                api.post_heartbeat(session_id, &final_beat),
             )
             .await
             {
