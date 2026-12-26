@@ -264,11 +264,7 @@ impl EngineBridge {
                     conflict_name = format!("{stem} (conflict - {host} - {date}) {n}{ext}");
                 }
                 Err(e) => {
-                    return Err(anyhow::anyhow!(
-                        "rename {} -> {}: {e}",
-                        original.display(),
-                        conflict_path.display()
-                    ));
+                    return Err(anyhow::anyhow!("the version on this computer could not be put aside: {e}"));
                 }
             }
         }
