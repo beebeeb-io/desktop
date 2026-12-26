@@ -4,6 +4,10 @@
 //! struct. A frame lane that needs state of its own adds ONE field here (and its default in
 //! [`init`]); the shell's own state lives in [`State::shell`].
 
+use std::sync::Arc;
+
+use beebeeb_engine::app::{CredentialStores, Engine};
+use beebeeb_engine::signin::gate::GateState;
 use rune::TextEdit;
 
 use super::host::Shell;
@@ -110,10 +114,21 @@ pub fn load(source: &dyn DriveSource, folder_id: Option<&str>) -> (Listing, Opti
 /// `selected`: the board fixture has Contract draft.pdf (index 6) selected per the board; a real
 /// database starts with nothing selected.
 pub fn init_from(shell: Shell, source: Box<dyn DriveSource>, selected: Option<usize>) -> State {
-    let (listing, list_error) = load(source.as_ref(), None);
+    let top = load(source.as_ref(), None);
     let storage = source.storage();
+    opened_on(shell, source, selected, top, storage)
+}
+
+/// The window's state on what was read for it: the top of Files and the account's storage.
+fn opened_on(
+    shell: Shell,
+    source: Box<dyn DriveSource>,
+    selected: Option<usize>,
+    (listing, list_error): (Listing, Option<source::SourceError>),
+    storage: Option<source::StorageSummary>,
+) -> State {
     // The board's storage split: Files 24 GB, Photos the rest. Only when storage is known
-    // (the board fixture path); a live window overrides this to `None` in `init_on_engine`.
+    // (the board fixture path); a live window opens without one (`init_on_engine_with`).
     const BOARD_FILES_BYTES: i64 = 24_000_000_000;
     let storage_split = storage.map(|s| (BOARD_FILES_BYTES, (s.used_bytes - BOARD_FILES_BYTES).max(0)));
     State {
@@ -194,23 +209,92 @@ pub fn wire_first_run<C: beebeeb_engine::app::CredentialStores + 'static>(
     }));
 }
 
+/// What the window opens on, asked for the moment the engine is open, while the window itself is still being made: the
+/// top of Files, read on a thread of its own, and the account's storage, which Beebeeb answers.
+pub struct FirstReads {
+    account: Option<String>,
+    files: std::thread::JoinHandle<(Listing, Option<source::SourceError>)>,
+    storage: Option<super::storage_view::Pending>,
+}
+
+impl FirstReads {
+    /// `None`: the gate is closed, so there is nothing to read yet (the gate that opens reads it, `host::on_gate_change`).
+    pub fn start<C: CredentialStores>(engine: &Arc<Engine<C>>) -> Option<FirstReads> {
+        if engine.view().gate != GateState::Ready {
+            return None;
+        }
+        let account = account_of(engine);
+        let top = crate::engine_host::EngineDriveSource::new(engine.clone());
+        let files = std::thread::Builder::new()
+            .name("files-first".into())
+            .spawn(move || load(&top, None))
+            .ok()?;
+        let storage = account
+            .clone()
+            .map(|account| super::storage_view::ask(storage_reader(engine), account, Some(window_waker(engine))));
+        Some(FirstReads {
+            account,
+            files,
+            storage,
+        })
+    }
+
+    /// The top of Files, once it is read, and the storage still being asked. `None`: the session they were asked for is
+    /// not the open one any more, and nothing of them is shown.
+    #[allow(clippy::type_complexity)]
+    fn taken<C: CredentialStores>(
+        self,
+        engine: &Engine<C>,
+    ) -> Option<((Listing, Option<source::SourceError>), Option<super::storage_view::Pending>)> {
+        let top = self.files.join().ok()?;
+        let still_theirs = engine.view().gate == GateState::Ready && account_of(engine) == self.account;
+        still_theirs.then_some((top, self.storage))
+    }
+}
+
+/// Whose session it is, as `Shell::app` names it (`LiveEngine::session`).
+fn account_of<C: CredentialStores>(engine: &Engine<C>) -> Option<String> {
+    engine.account_email().or_else(|| engine.user_id())
+}
+
+/// The storage figure follows the account: cleared at a sign-out or another account, read again for the one that signs in.
+fn storage_reader<C: CredentialStores>(engine: &Arc<Engine<C>>) -> super::storage_view::StorageReader {
+    let engine = engine.clone();
+    Arc::new(move || {
+        engine.storage_info().map(|(used, quota)| source::StorageSummary {
+            used_bytes: used,
+            quota_bytes: quota,
+        })
+    })
+}
+
+/// A worker that sent its answer wakes the window, which takes it at once (no other event is needed).
+fn window_waker<C: CredentialStores>(engine: &Arc<Engine<C>>) -> crate::frames::files::reread::Waker {
+    let engine = engine.clone();
+    Arc::new(move || engine.wake_host())
+}
+
 /// The window on the real engine: Files and sign-in ask the handle. Every area not yet
 /// backed by the engine starts on its `Unwired` state (the shell's "not built yet" frame),
 /// never the board's sample data presented as the person's own.
-pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
+/// `first`: what was read while the app started ([`FirstReads`]); without it the top of Files is read here.
+pub fn init_on_engine_with<C: CredentialStores>(
     shell: Shell,
-    engine: std::sync::Arc<beebeeb_engine::app::Engine<C>>,
+    engine: Arc<Engine<C>>,
+    first: Option<FirstReads>,
 ) -> State {
     let drive: Box<dyn DriveSource> = Box::new(crate::engine_host::EngineDriveSource::new(engine.clone()));
-    let mut s = init_from(shell, drive, None);
+    let (top, storage) = first
+        .and_then(|first| first.taken(&engine))
+        .unwrap_or_else(|| (load(drive.as_ref(), None), None));
+    // The figure comes from Beebeeb: the window never waits for it (`storage_view::start_read`, below).
+    let mut s = opened_on(shell, drive, None, top, None);
     s.identity = AppIdentity::CURRENT;
     // Every later folder read of the Files window (a finished check, an opened folder, a gate that opened) is made on
     // a worker: a large account's folder takes long to read, and the window never waits for it (task 050).
     let reads = crate::engine_host::EngineDriveSource::new(engine.clone());
-    s.folder_reads.reader = Some(std::sync::Arc::new(move |folder: Option<&str>| load(&reads, folder)));
-    // A worker that sent its answer wakes the window, which takes it at once (no other event is needed).
-    let waking = engine.clone();
-    s.folder_reads.waker = Some(std::sync::Arc::new(move || waking.wake_host()));
+    s.folder_reads.reader = Some(Arc::new(move |folder: Option<&str>| load(&reads, folder)));
+    s.folder_reads.waker = Some(window_waker(&engine));
     s.actions =
         crate::frames::files::Actions::new(Box::new(crate::engine_host::EngineFilesSource::new(engine.clone())));
     // The banner's two fields S1 feeds from the engine's view (the session ended, offline).
@@ -267,17 +351,11 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
             )))
             .with_approval_window(s.shell.main_window_slot()),
     ));
-    s.storage_split = None;
-    // The figure follows the account: cleared at a sign-out or another account, read again for the one that signs in.
-    let storage_engine = engine.clone();
-    s.storage_reader = Some(std::sync::Arc::new(move || {
-        storage_engine
-            .storage_info()
-            .map(|(used, quota)| source::StorageSummary {
-                used_bytes: used,
-                quota_bytes: quota,
-            })
-    }));
+    s.storage_reader = Some(storage_reader(&engine));
+    s.storage_pending = storage;
+    if s.storage_pending.is_none() {
+        super::storage_view::start_read(&mut s);
+    }
     // The first-time guide's "done", once per account: the engine keeps it in the account's own local state.
     s.guide_marks = Box::new(crate::engine_host::guide::EngineGuideMarks::new(engine.clone()));
     // Shared reads the engine (`engine_host::shared`): from Beebeeb only, for the session in memory.
@@ -303,4 +381,10 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
     // This PC: the `Unwired` source while its constant is off (nothing of the adapter runs then).
     s.this_pc = crate::frames::this_pc::Ui::new(crate::engine_host::this_pc::source_for(engine));
     s
+}
+
+/// [`init_on_engine_with`] with nothing read ahead (the tests' windows).
+#[cfg(test)]
+pub fn init_on_engine<C: CredentialStores>(shell: Shell, engine: Arc<Engine<C>>) -> State {
+    init_on_engine_with(shell, engine, None)
 }

@@ -344,6 +344,10 @@ pub fn run() {
     } else {
         None
     };
+    // What the window opens on is read while the window itself is still being made.
+    let first_reads = real_engine
+        .as_ref()
+        .and_then(|(opened, _)| state::FirstReads::start(&opened.engine));
     // Every system: what a run before this one kept of unsent changes, and nobody was told of, is told in this one.
     if let Some((opened, _)) = &real_engine {
         opened.engine.recall_lost_folder_word();
@@ -582,7 +586,7 @@ pub fn run() {
         match (source, init_engine) {
             (Some(source), _) => state::init_from(shell, source, None),
             (None, Some((engine, live))) => {
-                let mut s = state::init_on_engine(shell, engine.clone());
+                let mut s = state::init_on_engine_with(shell, engine.clone(), first_reads);
                 // The first run on this PC, when it is still to do (`engine_host::setup`).
                 state::wire_first_run(&mut s, engine, &live);
                 s
