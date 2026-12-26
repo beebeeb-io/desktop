@@ -248,13 +248,15 @@ impl Inner {
 
     /// The picture that goes first for room, of those no draw looked at since `WISH_LIVES` ago: a whole one of a photo
     /// that was open (each takes the room of dozens of tiles, and the grid is where the person goes back to), then the
-    /// one not looked at for longest.
+    /// one not looked at for longest. The whole one of the photo that is open now waits its turn with the tiles: it is
+    /// on screen, also when nothing was drawn for a while.
     fn stale(&self, now: Instant) -> Option<Key> {
         self.held
             .iter()
             .filter_map(|(key, held)| match held {
                 Held::Picture { used, .. } if now.duration_since(*used) >= WISH_LIVES => {
-                    let whole = matches!(key.1, Ask::Picture(ThumbCut::Whole | ThumbCut::WholeMedium));
+                    let whole = matches!(key.1, Ask::Picture(ThumbCut::Whole | ThumbCut::WholeMedium))
+                        && self.first.as_deref() != Some(key.0.as_str());
                     Some(((!whole, *used), key))
                 }
                 _ => None,
