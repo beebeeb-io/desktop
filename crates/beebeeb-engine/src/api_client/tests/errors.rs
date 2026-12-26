@@ -297,3 +297,23 @@ async fn a_thumbnail_waits_out_the_shared_429_pause_before_it_is_sent() {
     assert!(started.elapsed() >= std::time::Duration::from_millis(900), "{:?}", started.elapsed());
     client.forget_rate_pause();
 }
+
+#[test]
+fn an_invalid_list_response_is_its_own_failure() {
+    assert_eq!(
+        DesktopApiError::InvalidListResponse.to_string(),
+        "the listing carries no list of files"
+    );
+}
+
+#[test]
+fn a_listing_without_a_list_is_never_an_empty_folder() {
+    use crate::api_client::files::files_of;
+    for body in [serde_json::json!({}), serde_json::json!({"files": null}), serde_json::json!({"files": {}})] {
+        assert!(matches!(
+            files_of(&body),
+            Err(DesktopApiError::InvalidListResponse)
+        ), "{body}");
+    }
+    assert_eq!(files_of(&serde_json::json!({"files": []})).unwrap(), Vec::<serde_json::Value>::new());
+}

@@ -1504,7 +1504,7 @@ impl EngineBridge {
             if let Some(path) = cache.cache_path {
                 if let Err(e) = std::fs::remove_file(&path)
                     && e.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(path = %path, error = %e, "failed to remove revoked shared cache file");
+                        tracing::warn!(reason = ?e.kind(), "failed to remove revoked shared cache file");
                     }
                 removed_cache_paths.push(path);
             }

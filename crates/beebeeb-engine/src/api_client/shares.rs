@@ -219,7 +219,7 @@ impl ApiClient {
                 .await?
                 .error_for_status()?;
             let body: serde_json::Value = resp.json().await?;
-            let files = body["files"].as_array().cloned().unwrap_or_default();
+            let files = files_of(&body)?;
             out.extend(files);
             if out.len() > HARD_CAP {
                 return Err(DesktopApiError::ListingTooLarge {
