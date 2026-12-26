@@ -15,7 +15,6 @@ use crate::ui::{kit as ui_kit, toast};
 use beebeeb_engine::app::shares_api::{OnlyYours, OnlyYoursItem};
 use rune::{Cx, El, col, el, row};
 use std::borrow::Cow;
-use std::rc::Rc;
 
 /// The key of the Share button on the question.
 const SHARE_KEY: &str = "only-share";
