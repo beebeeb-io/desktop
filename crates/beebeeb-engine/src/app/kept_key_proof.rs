@@ -12,6 +12,9 @@
 //! on file, kept stored but closed when the server says it is outdated. A key core says is not this account's is
 //! never sent.
 //!
+//! An account's own kept key (its slot, `AuthVault::kept_key`) is asked about as well when the working place is empty
+//! or holds another account's key, and only under that account's own token.
+//!
 //! Must not: log or return a key; load a key before the owner check passed; put a key in memory without a proof.
 
 use std::sync::atomic::Ordering;
@@ -24,7 +27,7 @@ use zeroize::Zeroizing;
 use super::lock_api::SessionMoved;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::keychain::{AuthSecretStore, AuthVault};
+use crate::keychain::{AuthSecretStore, AuthStoreError, AuthVault};
 use crate::signin::gate::{self, NextAfterSignIn};
 use crate::signin::{key_owner, recovery, store};
 
@@ -65,7 +68,10 @@ impl<C: CredentialStores> Engine<C> {
     /// The stored key of the account this sign-in is for, asked of the server under the NEW session's token.
     /// `Err` is the sentence to show: the server gave no answer, so nothing may be decided.
     pub(super) async fn prove_kept_key(&self, token: &str, user_id: &str, email: &str) -> Result<KeptKey, String> {
-        let Some(key) = self.read_kept_key(user_id, email) else {
+        let Some(key) = self
+            .read_kept_key(user_id, email)
+            .or_else(|| self.read_own_kept_key(user_id))
+        else {
             return Ok(KeptKey::NoneHere);
         };
         let master = beebeeb_core::kdf::MasterKey::from_bytes(*key);
@@ -96,6 +102,30 @@ impl<C: CredentialStores> Engine<C> {
             return None;
         }
         stored_key_bytes(&mut vault)
+    }
+
+    /// The key kept in `user_id`'s own slot, for a sign-in the working place has no key for: it is empty, or its key is
+    /// tagged with another account. These are the cases in which the session's owner tag brings the kept key back
+    /// (`AuthVault::bind_session_owner`), so what is proven here is what [`Self::install_kept_key`] then loads. A
+    /// working key without an owner is never replaced there, and a store that cannot say what it holds decides
+    /// nothing: both are `None`. Call it only with the user id the server named for this session's token.
+    pub(super) fn read_own_kept_key(&self, user_id: &str) -> Option<Zeroizing<[u8; 32]>> {
+        if user_id.trim().is_empty() {
+            return None;
+        }
+        let vault = self.vault();
+        let working_key_present = match vault.has_vault_key() {
+            Ok(present) => present,
+            Err(AuthStoreError::NotFound | AuthStoreError::Unsupported(_)) => false,
+            Err(_) => return None,
+        };
+        // Read for an empty place too: the restore needs the owner to be readable.
+        let owner = vault.vault_key_owner().ok()?;
+        if working_key_present && owner.is_none_or(|owner| key_owner::tag_is_account(&owner, user_id)) {
+            return None;
+        }
+        let kept = vault.kept_key(user_id).ok()??;
+        key_bytes(kept.expose_for_crypto())
     }
 
     /// The stored key of this same account, loaded through the guarded loader once the server confirmed it: the lock
@@ -221,7 +251,11 @@ impl<C: CredentialStores> Engine<C> {
 /// The 32 key bytes in the credential store, in a buffer wiped on drop.
 fn stored_key_bytes<S: AuthSecretStore>(vault: &mut AuthVault<S>) -> Option<Zeroizing<[u8; 32]>> {
     vault.unlock().ok()?;
-    let bytes = vault.master_key().ok()?;
+    key_bytes(vault.master_key().ok()?)
+}
+
+/// `bytes` as a vault key, in a buffer wiped on drop; `None` for any other length.
+fn key_bytes(bytes: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
     if bytes.len() != 32 {
         return None;
     }
@@ -336,6 +370,56 @@ mod tests {
     fn a_foreign_tag_is_none_here_even_with_the_same_email() {
         let engine = engine_with_key_and_email(Some("user-b"), Some("me@example.com"));
         assert!(engine.read_kept_key("user-a", "me@example.com").is_none());
+    }
+
+    /// user-a's key `[9; 32]` in its own slot, and the working place empty.
+    fn engine_with_a_kept_key_of_user_a() -> Arc<Engine<MemoryCredentials>> {
+        let engine = engine_with_key(Some("user-a"));
+        engine.vault().delete_vault_key_and_owner().unwrap();
+        engine
+    }
+
+    fn own_kept_key(engine: &Engine<MemoryCredentials>, user_id: &str) -> Option<[u8; 32]> {
+        engine.read_own_kept_key(user_id).map(|key| *key)
+    }
+
+    #[test]
+    fn an_accounts_own_kept_key_is_read_when_the_working_place_is_empty() {
+        let engine = engine_with_a_kept_key_of_user_a();
+        assert!(engine.read_kept_key("user-a", "me@example.com").is_none());
+        assert_eq!(own_kept_key(&engine, "user-a"), Some([9; 32]));
+    }
+
+    #[test]
+    fn an_accounts_own_kept_key_is_read_when_the_working_place_holds_another_accounts_key() {
+        let engine = engine_with_a_kept_key_of_user_a();
+        {
+            let vault = engine.vault();
+            vault
+                .store_wrapped_master_key(SecretBytes::new_master_key(&[7; 32]))
+                .unwrap();
+            vault.bind_vault_key_owner("user-b").unwrap();
+        }
+        assert!(engine.read_kept_key("user-a", "me@example.com").is_none());
+        assert_eq!(own_kept_key(&engine, "user-a"), Some([9; 32]));
+    }
+
+    #[test]
+    fn a_kept_key_is_never_read_for_another_user_id() {
+        let engine = engine_with_a_kept_key_of_user_a();
+        assert_eq!(own_kept_key(&engine, "user-b"), None);
+        assert_eq!(own_kept_key(&engine, " "), None);
+    }
+
+    #[test]
+    fn a_working_key_without_an_owner_is_left_alone() {
+        let engine = engine_with_a_kept_key_of_user_a();
+        engine
+            .vault()
+            .store_wrapped_master_key(SecretBytes::new_master_key(&[7; 32]))
+            .unwrap();
+        assert_eq!(own_kept_key(&engine, "user-a"), None);
+        assert_eq!(stored_key(&engine), Some([7; 32]));
     }
 
     #[test]

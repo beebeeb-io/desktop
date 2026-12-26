@@ -250,6 +250,10 @@ pub enum Call {
     PauseUploads(bool),
 }
 
+/// How soon after one [`Change::Queued`] the next may come: the files of a drop are queued one by one, and each time the
+/// folder shown is read.
+pub const QUEUED_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// What an accepted action changed since the window last asked.
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -269,6 +273,9 @@ pub enum Change {
     Trash { action: Action, items: Vec<TrashOutcome> },
     /// The upload with this id was cancelled (copy in the Recycle Bin, change dropped).
     Cancelled { id: String },
+    /// More waits to be sent than a moment ago (files dropped here, a folder renamed in Finder): the folder shown is
+    /// read again. Not said twice within [`QUEUED_AGAIN`].
+    Queued,
     /// A link (`Action::CopyLink`, `Action::ShareLink`) was asked for: the link Beebeeb accepted, for the
     /// clipboard, or why there is none. Only from a source that answers later.
     Link {
@@ -324,6 +331,15 @@ pub trait FilesSource: Send + 'static {
     /// Is the folder with this id someone else's, shared to be looked at only? What is in it opens and can be kept on
     /// this PC; it is not renamed, moved, duplicated or deleted. Default: no such folder.
     fn read_only(&self, _folder: Option<&str>) -> bool {
+        false
+    }
+    /// Is the folder with this id one someone else shared, or in one? Default: no such folder.
+    fn in_share(&self, _folder: Option<&str>) -> bool {
+        false
+    }
+    /// Is the item with this id someone else's and not shared with this account yet? It has no name and no content
+    /// here. Default: no such item.
+    fn not_shared_yet(&self, _id: &str) -> bool {
         false
     }
     /// The sort this folder was left with (DW-0404: "Each folder remembers its own sort").
@@ -555,6 +571,9 @@ pub trait FilesSource: Send + 'static {
     fn look_for_backups(&mut self) {}
     /// The window now shows this folder (`None`: the top of Files): read what the source needs for it.
     fn folder_shown(&mut self, _folder: Option<&str>) {}
+    /// The rows of the folder shown were read again and differ: what the source read beside them is read again; what it has
+    /// holds until then.
+    fn folder_read_again(&mut self, _folder: Option<&str>) {}
     /// Why `item` (with no item: anything in `folder`) cannot be moved, renamed or deleted, with
     /// the core's words for it (DW-0425). `None`: it can.
     fn protection(&self, _folder: Option<&str>, _item: Option<&DriveItem>) -> Option<super::protected::Protection> {

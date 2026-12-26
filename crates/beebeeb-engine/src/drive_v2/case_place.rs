@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use super::dto::{DriveItem, LocalState};
 use super::DriveError;
 use crate::engine_bridge::{entry_place, names_another, rows_where_they_are};
-use crate::state_db::{FileEntry, FileStatus, PrunedRow, StateDb};
+use crate::state_db::{FileContractState, FileEntry, FileStatus, PrunedRow, StateDb};
 
 /// How the volume under the account's folder compares names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +235,8 @@ pub struct PlaceCheck<'a> {
     /// When set: the places more than one live row holds ([`StateDb::doubled_live_places`]); a row at any other place
     /// shares no exact path, so its two reads are skipped.
     doubled: Option<HashSet<(String, bool)>>,
+    /// When set: whether any entry is not at its row's place, read once with the rows of the pass.
+    moved: Option<bool>,
 }
 
 impl<'a> PlaceCheck<'a> {
@@ -247,6 +249,7 @@ impl<'a> PlaceCheck<'a> {
             held: None,
             twins: None,
             doubled: None,
+            moved: None,
         }
     }
 
@@ -271,14 +274,21 @@ impl<'a> PlaceCheck<'a> {
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
         // 0.9.4: asked where the entry is on disk, which is not always the row's path (`state_db::moved_places`): an item
         // renamed elsewhere to a name Windows refuses keeps its entry, and its bytes, under the old one.
-        let moved = self.db.any_moved_place().map_err(DriveError::db)?;
-        let on_disk = self.db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+        let moved = match self.moved {
+            Some(moved) => moved,
+            None => self.db.any_moved_place().map_err(DriveError::db)?,
+        };
+        let on_disk = if moved {
+            self.db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?
+        } else {
+            entry.path.clone()
+        };
         if cfg!(target_os = "windows") && !entry.path.is_empty() && !has_place_on_windows(&on_disk) {
             return Ok(Some(Clash::NotAllowed));
         }
         let may_share = moved
             || self.doubled.as_ref().is_none_or(|doubled| {
-                doubled.contains(&(entry.path.trim_matches('/').to_string(), entry.is_dir()))
+                !doubled.is_empty() && doubled.contains(&(entry.path.trim_matches('/').to_string(), entry.is_dir()))
             });
         if may_share && shares_its_exact_path(self.db, entry)? {
             return Ok(Some(Clash::SameName));
@@ -287,7 +297,7 @@ impl<'a> PlaceCheck<'a> {
             && self
                 .twins
                 .as_ref()
-                .is_some_and(|twins| !twins.contains(&self.rule.fold(&entry.path)))
+                .is_some_and(|twins| twins.is_empty() || !twins.contains(&self.rule.fold(&entry.path)))
         {
             return Ok(None);
         }
@@ -379,18 +389,58 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
             let Ok((children, _)) = db.children_paged(entry.parent_id.as_deref(), 0, -1) else {
                 return;
             };
-            let mut seen = HashSet::new();
-            for (child, _, _) in &children {
-                let folded = rule.fold(&child.path);
-                if !seen.insert(folded.clone()) {
-                    twins.insert(folded);
-                }
-            }
+            add_case_twins(&mut twins, &children, rule);
         }
         places = places.with_twins(twins);
     }
+    mark_clashes(&mut places, items, |id| entries.get(id));
+}
+
+/// [`mark_shared_places`] for the listing of ONE folder (`None`: the top) whose rows the caller has just read: every one
+/// of `children` that is not being trashed, listed or not. Nothing of them is read again, and what the whole folder has
+/// one answer for is asked once, not once per row. For a caller that holds the local state (`model::folder_read`).
+pub(super) fn mark_shared_places_in_folder(
+    db: &StateDb,
+    sync_root: &Path,
+    folder: Option<&str>,
+    children: &[(FileEntry, FileContractState, i64)],
+    items: &mut [DriveItem],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let rule = CaseRule::host();
+    let mut places = PlaceCheck::new(db, sync_root, rule);
+    places.moved = db.any_moved_place().ok();
+    if let Ok(doubled) = db.doubled_live_places_in_folder(folder).or_else(|_| db.doubled_live_places()) {
+        places = places.with_doubled(doubled);
+    }
+    if rule == CaseRule::Insensitive {
+        let mut twins = HashSet::new();
+        add_case_twins(&mut twins, children, rule);
+        places = places.with_twins(twins);
+    }
+    let entries: HashMap<&str, &FileEntry> =
+        children.iter().map(|(entry, _, _)| (entry.file_id.as_str(), entry)).collect();
+    mark_clashes(&mut places, items, |id| entries.get(id).copied());
+}
+
+/// The folded places that more than one of `children` (the rows of one folder) holds.
+fn add_case_twins(twins: &mut HashSet<String>, children: &[(FileEntry, FileContractState, i64)], rule: CaseRule) {
+    let mut seen = HashSet::with_capacity(children.len());
+    for (child, _, _) in children {
+        let folded = rule.fold(&child.path);
+        if seen.contains(&folded) {
+            twins.insert(folded);
+        } else {
+            seen.insert(folded);
+        }
+    }
+}
+
+fn mark_clashes<'e>(places: &mut PlaceCheck<'_>, items: &mut [DriveItem], entry_of: impl Fn(&str) -> Option<&'e FileEntry>) {
     for item in items {
-        let Some(entry) = entries.get(&item.id) else {
+        let Some(entry) = entry_of(&item.id) else {
             continue;
         };
         match places.clash(entry) {

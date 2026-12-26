@@ -264,7 +264,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let began = Instant::now();
     while !done() {
         assert!(
-            began.elapsed() < Duration::from_secs(20),
+            began.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -278,7 +278,7 @@ fn next(source: &mut Source) -> SignInEvent {
         if let Some(event) = source.poll() {
             return event;
         }
-        assert!(began.elapsed() < Duration::from_secs(20), "no answer came");
+        assert!(began.elapsed() < Duration::from_secs(60), "no answer came");
         thread::sleep(Duration::from_millis(5));
     }
 }

@@ -239,6 +239,9 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if change.parked {
         return Some(parked_words(change.park, &change.exits));
     }
+    if change.in_trash {
+        return Some(concat!("In the Trash, and only on ", device_word!(), ". Put it back to send it."));
+    }
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
@@ -260,6 +263,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "waiting_for_key" | "waiting_for_folder" if change.new_in_share => NEW_IN_SHARE,
         "waiting_for_key" => WILL_TRY_AGAIN,
         "waiting_for_folder" => "Waiting for its folder to upload.",
+        "other_upload" => "Another upload of this file isn’t finished yet. Beebeeb tries again by itself.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
         _ => return None,
     })
@@ -319,8 +323,12 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 
 /// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
 /// move was listed nowhere), or was uploaded but not marked as synced. So does every new item in a folder somebody else
-/// shared that could not go, also one that waits for its folder.
+/// shared that could not go, also one that waits for its folder. Never a new file that is in the Trash here: the person
+/// put it there.
 pub fn is_problem(change: &UnsentChange) -> bool {
+    if change.in_trash {
+        return false;
+    }
     change.blocked.is_some()
         || change.parked
         || change.new_in_share
@@ -587,6 +595,11 @@ fn not_sent_here_words(why: NotSentHere) -> &'static str {
             ". Nothing was lost."
         ),
         NotSentHere::ReadOnlyShare => NO_PERMISSION,
+        NotSentHere::UnfinishedName => concat!(
+            "Not sent: this file got a name that programs use for unfinished files. In Beebeeb it still has its old name. Give it another name on ",
+            device_word!(),
+            ", or upload it as a new file. Nothing was lost."
+        ),
     }
 }
 
@@ -609,7 +622,7 @@ pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
                 // A new file in a folder that cannot be synced would not be sent either: the person moves it.
                 exits: match file.why {
                     NotSentHere::NoFolder | NotSentHere::ReadOnlyShare => Vec::new(),
-                    NotSentHere::LeftBehind | NotSentHere::NoItem => vec![Exit::UploadAsNew],
+                    NotSentHere::LeftBehind | NotSentHere::NoItem | NotSentHere::UnfinishedName => vec![Exit::UploadAsNew],
                 },
                 version: None,
                 still_called: None,

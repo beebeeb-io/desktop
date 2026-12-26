@@ -231,7 +231,9 @@ pub(crate) fn account_dir(state_dir: &Path, account_id: &str) -> PathBuf {
     state_dir.join(FOLDER).join(hashed(&["account", account_id]))
 }
 
-/// `data` at `path`: a new name, synced, then renamed over the old one.
+/// `data` at `path`: a new name, then renamed over the old one. The disk is not asked to flush it: a tile waits for this
+/// write, and so does every other keep. An entry that a power cut left short does not open: it is deleted at its next
+/// look and fetched again.
 fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut new = path.as_os_str().to_owned();
     new.push(NEW_SUFFIX);
@@ -239,7 +241,8 @@ fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&new)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        // Closed before the rename: Windows renames no file that is open here.
+        drop(file);
         fs::rename(&new, path)
     })();
     if written.is_err() {

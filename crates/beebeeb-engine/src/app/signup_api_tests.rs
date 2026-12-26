@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{key_made, own_https_address, SignupAttempt, SignupCodeProblem, SignupHint};
+use super::{device_name_to_send, key_made, own_https_address, SignupAttempt, SignupCodeProblem, SignupHint};
 
 fn address(text: &str) -> Option<String> {
     own_https_address(Some(&json!(text)))
@@ -101,4 +101,18 @@ fn cancelling_forgets_that_the_key_was_recorded() {
     *super::locked(&attempt.phrase_recorded) = true;
     attempt.cancel();
     assert!(!*super::locked(&attempt.phrase_recorded));
+}
+
+#[test]
+fn a_device_name_is_made_fit_for_the_server() {
+    let sent = |typed: &str| device_name_to_send(typed);
+    assert_eq!(sent("Study").as_deref(), Some("Study"));
+    assert_eq!(sent("  My study PC \t").as_deref(), Some("My study PC"));
+    assert_eq!(sent("Stu\u{7}dy\r\n\u{85}").as_deref(), Some("Study"));
+    assert_eq!(sent(&"é".repeat(70)), Some("é".repeat(64)), "characters, not bytes");
+    let cut_at_a_space = format!("{} tail", "a".repeat(63));
+    assert_eq!(sent(&cut_at_a_space), Some("a".repeat(63)));
+    for nothing in ["", "   ", "\n\t", " \u{0} "] {
+        assert_eq!(sent(nothing), None);
+    }
 }

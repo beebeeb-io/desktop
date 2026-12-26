@@ -184,6 +184,7 @@ impl EngineBridge {
                     true,
                     name,
                     Some(mime),
+                    None,
                 )?);
             }
             self.backup_api()

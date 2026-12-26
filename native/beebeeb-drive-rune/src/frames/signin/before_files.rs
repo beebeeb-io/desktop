@@ -19,7 +19,7 @@
 //! DW-0009 shows no file name anywhere, and it is in the capture-exclusion decision as a whole
 //! (`FrameGroup::Locked`, `shell::registry`).
 
-use crate::frames::GateNotice;
+use crate::frames::{GateNotice, SECOND_PRESS_AFTER};
 use crate::shell::app::{Event, GateState, Screen};
 use crate::shell::host;
 use crate::shell::registry::{FeedbackPolicy, Frame, FrameGroup};
@@ -83,6 +83,13 @@ pub const FRAMES: &[crate::frames::signin::Scene<State>] = &[
 /// What a gate button says when the engine cannot be asked (no sign-in source in this window).
 const NOT_AVAILABLE: &str = "Not available yet";
 
+/// What the first Sign out says while this computer keeps unsaved changes of closed files; the second one goes on.
+const KEPT_GO: &str = concat!(
+    "Unsaved changes kept on ",
+    beebeeb_engine::device_word!(),
+    " are deleted when you sign out. Press Sign out again to go on."
+);
+
 #[cfg(test)]
 #[path = "gates_tests.rs"]
 mod gates_tests;
@@ -111,9 +118,26 @@ fn recheck(s: &mut State) {
     ask_source(s, CHECK_PLAN, |source| source.recheck_gate());
 }
 
-/// "Sign out" on the no-plan screen: the existing sign-out of this app.
+/// "Sign out" on the no-plan screen: the existing sign-out of this app. With unsaved changes kept on this computer the
+/// first press says that they go ([`KEPT_GO`]); a press while that stands there goes on, but not in the first
+/// [`SECOND_PRESS_AFTER`].
 fn sign_out(s: &mut State) {
+    let gate = s.shell.app.gate();
+    let told = s.frames.gate_notice.as_ref().is_some_and(|n| n.message == KEPT_GO && n.gate == gate);
+    // The second half of a double click is no answer: the words were not read yet.
+    if told && s.frames.kept_told.is_some_and(|at| at.elapsed() < SECOND_PRESS_AFTER) {
+        return;
+    }
+    if !told && !crate::frames::viewers::office_over::recovery_pending(s).is_empty() {
+        s.frames.gate_notice = Some(GateNotice {
+            message: KEPT_GO,
+            gate,
+        });
+        s.frames.kept_told = Some(std::time::Instant::now());
+        return;
+    }
     s.frames.gate_notice = None;
+    s.frames.kept_told = None;
     // An open editor with unsaved changes asks first (Save, Discard and sign out, Cancel).
     if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::GateSignOut) {
         return;

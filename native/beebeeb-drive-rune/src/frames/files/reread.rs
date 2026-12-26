@@ -15,29 +15,44 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use crate::source::{Listing, SourceError};
+use crate::source::{DriveItem, Listing, SourceError};
 use crate::ui::file_list::ROW_H;
 use crate::State;
 
 /// The space above the list's first row inside its scroll viewport (`list::rows`: `.py(4.0)`).
 pub(super) const LIST_TOP: f32 = 4.0;
 
-/// How far down the Files list is scrolled, in points, as its viewport last said (`list::rows`, `on_scroll_offset`).
+/// How far down the Files list is scrolled, in points, as its viewport last said (`list::rows`, `on_scroll_offset`),
+/// and how high that viewport is.
 /// A viewport says it while a frame draws, which cannot change the state: it is kept beside it.
 #[derive(Clone, Default)]
-pub struct ListScroll(Arc<AtomicU32>);
+pub struct ListScroll(Arc<(AtomicU32, AtomicU32)>);
 
 impl ListScroll {
     pub fn set(&self, y: f32) {
-        self.0.store(y.to_bits(), Ordering::Relaxed);
+        self.0.0.store(y.to_bits(), Ordering::Relaxed);
     }
 
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.0.0.load(Ordering::Relaxed))
+    }
+
+    pub fn set_height(&self, h: f32) {
+        self.0.1.store(h.to_bits(), Ordering::Relaxed);
+    }
+
+    /// 0: no list was drawn yet.
+    pub fn height(&self) -> f32 {
+        f32::from_bits(self.0.1.load(Ordering::Relaxed))
     }
 }
 
 impl State {
+    /// How far down the list stands: where an open is still to put it, else what its viewport last said.
+    pub(super) fn list_place(&self) -> f32 {
+        self.folder_reads.place.unwrap_or_else(|| self.actions.list_scroll.get())
+    }
+
     /// Something is open over the rows that a read would move under it: a name typed in a row (its field stands on a
     /// row), a menu (opened for these rows), files dragged over the list (the row under them), a dialog of the Files
     /// window or of the shell, the message of a protected folder. The read of a finished check waits until it closed.
@@ -105,6 +120,23 @@ impl State {
             self.actions.anchor = None;
             return (!same, None);
         }
+        // A protected folder keeps the order its owner gives it (`sorting.rs`): as read.
+        let owners_order = self
+            .actions
+            .source
+            .protection(read.folder.id.as_deref(), None)
+            .is_some();
+        // What most checks find: the same rows, in the places they had. The selection and the rows in view stand as they
+        // are; only an item still waiting to be shown (`reveal`) can be found now.
+        if self.list_error.is_none()
+            && self.listing.folder == read.folder
+            && self.listing.path == read.path
+            && (self.listing.items == read.items || !owners_order && same_rows(&self.listing.items, &read.items))
+        {
+            let waited = self.actions.reveal.is_some();
+            let scroll = self.apply_reveal();
+            return (waited && self.actions.reveal.is_none(), scroll);
+        }
         let id_of = |s: &State, row: usize| s.listing.items.get(row).map(|item| item.id.clone());
         let focus = self.selected.and_then(|row| id_of(self, row));
         let anchor = self.actions.anchor.and_then(|row| id_of(self, row));
@@ -116,7 +148,7 @@ impl State {
             .collect();
         // The first row in view (list view, scrolled off its top), or the first after it that is still there: its row
         // before the read, and its item.
-        let scrolled = self.actions.list_scroll.get();
+        let scrolled = self.list_place();
         let held = if scrolled > 0.0 && !crate::frames::global::grid::on(self) {
             let first = ((scrolled - LIST_TOP).max(0.0) / ROW_H) as usize;
             let kept: HashSet<&str> = read.items.iter().map(|item| item.id.as_str()).collect();
@@ -126,12 +158,6 @@ impl State {
         } else {
             None
         };
-        // A protected folder keeps the order its owner gives it (`sorting.rs`): as read.
-        let owners_order = self
-            .actions
-            .source
-            .protection(read.folder.id.as_deref(), None)
-            .is_some();
         let Listing { folder, path, items } = read;
         let items = if owners_order {
             items
@@ -164,19 +190,10 @@ impl State {
             rows.extend(kept);
             rows
         };
-        let merged = Listing { folder, path, items };
-        if self.list_error.is_none() && self.listing == merged {
-            // The same rows in the same places: the selection and the rows in view stand as they are. The cache does not: a
-            // change made in the window (a move, a rename) is in the rows shown and not in it. Only an item still waiting
-            // to be shown (`reveal`) can be found now.
-            self.remember_listing();
-            let waited = self.actions.reveal.is_some();
-            let scroll = self.apply_reveal();
-            return (waited && self.actions.reveal.is_none(), scroll);
-        }
-        self.listing = merged;
+        self.listing = Listing { folder, path, items };
         self.list_error = None;
-        self.remember_listing();
+        let shown = self.listing.folder.id.clone();
+        self.actions.source.folder_read_again(shown.as_deref());
         // Each id's row, read once: with every row of a large folder chosen, a search per id would stop the window.
         let row_of: HashMap<&str, usize> = self
             .listing
@@ -202,6 +219,15 @@ impl State {
         });
         (true, scroll)
     }
+}
+
+/// Whether a read holds the rows shown, each as it is, whatever the order of the two.
+fn same_rows(shown: &[DriveItem], read: &[DriveItem]) -> bool {
+    if shown.len() != read.len() {
+        return false;
+    }
+    let read: HashMap<&str, &DriveItem> = read.iter().map(|item| (item.id.as_str(), item)).collect();
+    shown.iter().all(|row| read.get(row.id.as_str()).is_some_and(|now| *now == row))
 }
 
 /// Reads a folder (`None`: the root) as the window holds it (`shell::state::load`). It may take long on a large
@@ -231,8 +257,24 @@ pub struct PendingRead {
     pub(crate) read_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
+impl PendingRead {
+    /// The line of an open whose rows showed with the press, as the shell says it of the others (`take_folder_read`):
+    /// milliseconds and a count only.
+    pub(crate) fn log_shown(&self, rows: usize, read: bool) {
+        let from = if read { "local" } else { "none" };
+        let complete_ms = self.read_ms.load(Ordering::Relaxed);
+        let first_rows_ms = self.asked_at.elapsed().as_millis() as u64;
+        tracing::info!(rows, from, first_rows_ms, complete_ms, "files: folder shown");
+    }
+}
+
+/// How long the press of a folder waits for its rows before skeleton rows stand in for them.
+pub(super) const SOON: std::time::Duration = std::time::Duration::from_millis(12);
+
 /// The folders read earlier in this session, last 32 (their last rows show at once when one opens again).
 pub const CACHE_FOLDERS: usize = 32;
+/// How many rows those folders hold together, at most (some tens of megabytes); the folder left last always stays.
+const CACHE_ROWS: usize = 60_000;
 
 /// A per-session cache of folder listings, kept for one account; the oldest goes first.
 #[derive(Default)]
@@ -243,6 +285,16 @@ pub struct ListingCache {
 }
 
 impl ListingCache {
+    /// The rows of a folder left earlier, taken out: they are the window's now, and come back when it is left again.
+    pub(crate) fn take(&mut self, account: Option<&str>, folder: Option<&str>) -> Option<Listing> {
+        if self.account.as_deref() != account {
+            return None;
+        }
+        let at = self.folders.iter().position(|l| l.folder.id.as_deref() == folder)?;
+        Some(self.folders.remove(at))
+    }
+
+    #[cfg(test)]
     pub(crate) fn get(&self, account: Option<&str>, folder: Option<&str>) -> Option<Listing> {
         if self.account.as_deref() != account {
             return None;
@@ -257,8 +309,9 @@ impl ListingCache {
         }
         self.folders.retain(|l| l.folder.id != listing.folder.id);
         self.folders.push(listing);
-        if self.folders.len() > CACHE_FOLDERS {
-            self.folders.remove(0);
+        let mut rows: usize = self.folders.iter().map(|l| l.items.len()).sum();
+        while self.folders.len() > CACHE_FOLDERS || (rows > CACHE_ROWS && self.folders.len() > 1) {
+            rows -= self.folders.remove(0).items.len();
         }
     }
 
@@ -293,6 +346,11 @@ pub struct FolderReads {
     pub(crate) opening: Option<Opening>,
     /// The folders read in this session; dropped with the session (`drop_pending`).
     pub(crate) cache: ListingCache,
+    /// How far down each folder left was scrolled, for Back and Forward; dropped with the session.
+    pub(crate) places: HashMap<Option<String>, f32>,
+    /// Where the list of the folder opened last is still to be put (`State::place_list`, `State::take_opened`): the lists
+    /// of two folders are one viewport, which stays where the folder left had it.
+    pub(crate) place: Option<f32>,
     /// The kind of a read whose worker died without answering, until the window has said so ([`State::lose_read`]).
     pub(crate) lost: Option<ReadFor>,
 }
@@ -352,19 +410,35 @@ impl FolderReads {
         }
     }
 
+    /// [`FolderReads::take`], waiting for the answer for as long as `soon`.
+    pub(crate) fn take_within(
+        &mut self,
+        soon: std::time::Duration,
+    ) -> Option<(PendingRead, Listing, Option<SourceError>)> {
+        let (listing, error) = self.pending.as_ref()?.answer.recv_timeout(soon).ok()?;
+        self.pending.take().map(|p| (p, listing, error))
+    }
+
     /// Forgets the read out: its answer, when it comes, is dropped.
     pub(crate) fn drop_pending(&mut self) {
         self.pending = None;
         self.opening = None;
         self.cache = ListingCache::default();
+        self.places.clear();
+        self.place = None;
     }
 
-    /// Skeleton rows are drawn: an open is out and nothing of the folder is shown yet.
+    /// Skeleton rows are drawn: an open, or the read after an unlock, is out and nothing of the folder is shown yet.
     pub(crate) fn skeleton(&self) -> bool {
-        self.opening.is_some_and(|o| !o.cached) && self.pending.as_ref().is_some_and(|p| p.kind == ReadFor::Open)
+        self.opening.is_some_and(|o| !o.cached) && self.opening()
     }
 
     pub(crate) fn opening(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.kind != ReadFor::Reread)
+    }
+
+    /// An open is out and the window showed nothing of its folder yet: Back and Forward do not know it.
+    pub(crate) fn unseen(&self) -> bool {
+        self.opening() && !self.opening.is_some_and(|o| o.cached)
     }
 }

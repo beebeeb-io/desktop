@@ -86,6 +86,39 @@ async fn a_refused_new_file_in_the_trash_keeps_its_bytes_until_it_is_deleted_for
     drop(server.finish());
 }
 
+/// A Mac: once there is room, the refused file that is in the Trash is not sent: it waits there with its copy, and is no
+/// problem in the list. Put back, it is sent.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_refused_new_file_in_the_trash_is_not_sent_once_there_is_room() {
+    let (dir, sync_root, server, bridge) = rule3_setup([206u8; 32]);
+    let now = now_secs();
+    let id = fp_create(&bridge, dir.path(), "new.txt", b"new").outcome_file_id();
+    refuse(&server, Refused::Init, &id, ("413 Payload Too Large", json!({ "error": "quota_exceeded" })));
+    bridge.process_due_operations(&sync_root, now).await.unwrap();
+    let create = queued(&bridge, &id).remove(0);
+    let staged = create.payload_path.clone().unwrap();
+    bridge.queue_finder_delete(&id, None).unwrap();
+    stop_refusing(&server, &id);
+    let inits = server.state.lock().unwrap().inits.len();
+    bridge.process_due_operations(&sync_root, now + 100_000).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().inits.len(), inits, "it is not sent from the Trash");
+    assert_eq!(queued(&bridge, &id).len(), 2, "the upload and the delete both stay");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"new", "with the only copy");
+    let listed = |bridge: &EngineBridge| {
+        let page = bridge.db.unsent_changes(0, 10, now).unwrap();
+        page.items.into_iter().find(|item| item.id == create.op_id).expect("the upload is listed")
+    };
+    let item = listed(&bridge);
+    assert!(item.in_trash && !item.retryable, "{item:?}");
+    assert_eq!(bridge.db.retry_unsent_change(&create.op_id, now).unwrap(), crate::state_db::RetryOutcome::Held);
+    assert!(bridge.db.undo_unsent_trash(&id, &HashSet::new()).unwrap(), "it is put back");
+    assert!(!listed(&bridge).in_trash);
+    bridge.process_due_operations(&sync_root, now + 200_000).await.unwrap();
+    assert!(queued(&bridge, &id).is_empty(), "sent");
+    assert_eq!(server.finish().inits.len(), inits + 1, "once");
+}
+
 /// The account has the file already, only its landing here is still to come: the delete waits and is sent after it.
 #[tokio::test]
 async fn a_new_file_the_account_has_is_never_dropped() {

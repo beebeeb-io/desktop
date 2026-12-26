@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use super::Ui;
 use crate::State;
 use crate::engine_host::office_host;
+use crate::frames::office::edit::sheet;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::banner;
 use crate::ui::account_set::{self as set, Look, Size};
@@ -87,8 +88,9 @@ pub(crate) struct Leave {
 /// How long an update waits for that upload; after it the update goes on, and its row says what is still uploading.
 const LANDS_WITHIN: Duration = Duration::from_secs(60);
 
-/// "Discard and continue" on an update: exactly what was unsaved at the answer may go when the app quits for the
-/// update. Kept with the open document (`Ui::consent`), so it ends when that closes; a save asked after it ends it too.
+/// "Discard and continue" on an update, or its Update after the editor stopped: exactly what was unsaved at the answer
+/// may go when the app quits for the update. Kept with the open document (`Ui::consent`), so it ends when that closes; a
+/// save asked after it ends it too.
 pub(crate) enum Consent {
     Text(Zeroizing<String>),
     Office {
@@ -96,6 +98,8 @@ pub(crate) enum Consent {
         sent: u64,
         content: u64,
         restored: Option<String>,
+        /// The words being typed in a cell.
+        typed: Option<u64>,
         /// No other office document held unsaved edits.
         alone: bool,
     },
@@ -106,10 +110,12 @@ impl Consent {
         if ui.dirty() {
             return ui.editor.as_ref().map(|e| Consent::Text(Zeroizing::new(e.edit.text.clone())));
         }
-        ui.office.edit.as_ref().filter(|e| !e.stopped && e.unsaved()).map(|e| Consent::Office {
+        let typed = sheet::typed_mark(ui);
+        ui.office.edit.as_ref().filter(|e| e.unsaved() || typed.is_some()).map(|e| Consent::Office {
             sent: office_host::edits_sent(),
             content: e.content,
             restored: e.restored.clone(),
+            typed,
             alone: office_host::unsaved_count() <= 1,
         })
     }
@@ -122,9 +128,11 @@ impl Consent {
                 sent,
                 content,
                 restored,
+                typed,
                 ..
             } => {
                 *sent == office_host::edits_sent()
+                    && sheet::typed_mark(ui) == *typed
                     && ui.office.edit.as_ref().is_some_and(|e| e.content == *content && e.restored == *restored)
             }
         }
@@ -150,8 +158,19 @@ pub(crate) fn end_consent(s: &mut State) {
 /// What the answer to a question does (the buttons' presses).
 pub(crate) type Press = fn(&mut State, &mut Tx);
 
-/// The open document holds changes no save has landed.
+/// The open document holds changes no save has landed, or words are being typed in a cell of it.
 pub(crate) fn holds(s: &State) -> bool {
+    unsaved(s) || typing(s)
+}
+
+/// Words are being typed in a cell of the open document: the editor does not have them yet, and no draft does.
+fn typing(s: &State) -> bool {
+    let ui = s.viewer.ui.as_ref();
+    ui.is_some_and(|ui| ui.office.edit.as_ref().is_some_and(|e| !e.stopped) && sheet::holds_typed(ui))
+}
+
+/// The open document's editor holds changes no save has landed.
+fn unsaved(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
         ui.dirty()
             || ui
@@ -244,7 +263,7 @@ fn saving(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
         // The text's own save: another change of the file under way (Available offline) is not it.
         (ui.editor.as_ref().is_some_and(|e| e.sent.is_some()) && ui.source.saving())
-            || ui.office.edit.as_ref().is_some_and(|e| e.saving)
+            || ui.office.edit.as_ref().is_some_and(|e| e.saving || e.save_waits())
     })
 }
 
@@ -263,7 +282,7 @@ fn locked(s: &State) -> bool {
 
 /// Every unsaved change is sealed on this PC as it is now: a quit loses nothing.
 fn kept_as_draft(s: &State) -> bool {
-    !holds(s) || s.viewer.ui.as_ref().is_some_and(super::Ui::draft_safe)
+    !unsaved(s) || s.viewer.ui.as_ref().is_some_and(super::Ui::draft_safe)
 }
 
 /// The Office editor stopped with changes no save has landed.
@@ -292,7 +311,7 @@ fn refused_for_the_editor(s: &mut State) -> bool {
 fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
     let device = beebeeb_engine::device_word!();
     if leave.then == Then::Quit && locked(s) && !leave.saving {
-        return Some(if kept_as_draft(s) {
+        return Some(if kept_as_draft(s) && !typing(s) {
             (format!("Your unsaved changes are kept on {device}. Open the file again to restore them."), true)
         } else {
             ("Unlock Beebeeb to save your changes. Nothing was closed.".to_string(), false)
@@ -330,6 +349,12 @@ fn no_save_question(title: &str, words: &str, go: bool, t: &Theme) -> El {
 fn on_go(s: &mut State, tx: &mut Tx) {
     let Some(leave) = s.viewer.leave.clone() else { return };
     if no_save_words(s, &leave).is_some_and(|(_, go)| go) {
+        // The updater's gate counts the stopped document too. What this PC kept of it stays: the question said so.
+        if leave.then == Then::Update
+            && let Some(ui) = s.viewer.ui.as_mut()
+        {
+            ui.consent = Consent::of(ui);
+        }
         proceed(s, tx, leave.then, true);
     }
 }
@@ -383,7 +408,9 @@ pub(crate) fn words(name: &str, saving: bool) -> String {
 /// An end of the editor was asked for. `true`: there are unsaved changes, so the question is up over the window and
 /// the caller stops; `false`: nothing is unsaved, the caller goes on.
 pub(crate) fn ask(s: &mut State, then: Then) -> bool {
-    if !holds(s) && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
+    // The updater counts the document of an editor that stopped, so its Update asks about that one too.
+    let update_over_stopped = then == Then::Update && !holds(s) && stopped(s);
+    if !holds(s) && !update_over_stopped && !(then == Then::GateSignOut && (stopped(s) || refused_for_the_editor(s))) {
         return false;
     }
     if then == Then::Quit && (locked(s) || super::covered_without_plan(s)) {
@@ -394,7 +421,8 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             // The window can be covered before the engine is locked, and a disk that was full may have room again.
             text_draft::seal_for_quit();
         }
-        if kept_as_draft(s) {
+        // Words in a cell that the editor did not take are in no draft.
+        if kept_as_draft(s) && !typing(s) {
             s.viewer.leave = None;
             return false;
         }
@@ -417,6 +445,9 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             landing: None,
         });
     }
+    if update_over_stopped {
+        say_stopped(s);
+    }
     // An open dialog would be drawn over the question.
     if s.shell.app.dialog().is_some() {
         crate::shell::host::dispatch(s, crate::shell::app::Event::Escape);
@@ -426,11 +457,14 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
 }
 
 /// The update is checked and waits for the app to quit. `false`: it quits now; what may go for the update is dropped
-/// for good. `true`: something else is unsaved, and that is asked, on a Mac until `by`.
+/// for good, but what this PC kept of an editor that stopped stays. `true`: something else is unsaved, and that is
+/// asked, on a Mac until `by`.
 pub(crate) fn holds_restart(s: &mut State, by: Option<Instant>) -> bool {
     // A question that is already up is newer than the consent.
     if s.viewer.leave.is_none() && consented(s) {
-        drop_for_good(s, "update prompt");
+        if !stopped(s) {
+            drop_for_good(s, "update prompt");
+        }
         return false;
     }
     let then = if by.is_some() { Then::FinishUpdate } else { Then::Quit };

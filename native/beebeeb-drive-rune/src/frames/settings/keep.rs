@@ -196,13 +196,14 @@ impl KeepDraft {
     pub fn changes(&self) -> Vec<(Folder, Change)> {
         let stored: &[Folder] = &self.base;
         fn walk(folders: &[Folder], stored: &[Folder], out: &mut Vec<(Folder, Change)>) {
-            for f in folders {
-                let was = find(stored, &f.id).is_some_and(|s| s.kept);
-                match (was, f.kept) {
+            for (i, f) in folders.iter().enumerate() {
+                // The draft is a copy of what it opened on: a folder stands at the same place in both.
+                let was = stored.get(i).filter(|s| s.id == f.id).or_else(|| find(stored, &f.id));
+                match (was.is_some_and(|s| s.kept), f.kept) {
                     (true, false) if f.check() == Check::Off => out.push((f.clone(), Change::Leaves)),
                     (false, true) => out.push((f.clone(), Change::Downloads)),
                     (true, true) => {}
-                    _ => walk(&f.children, find(stored, &f.id).map_or(&[], |s| &s.children), out),
+                    _ => walk(&f.children, was.map_or(&[], |s| &s.children), out),
                 }
             }
         }
@@ -227,8 +228,10 @@ impl KeepDraft {
     }
 }
 
-/// Open the dialog on the stored choices (a fresh draft).
+/// Open the dialog on the stored choices (a fresh draft). The source reads its folder list now, when what it holds is
+/// old: what it holds shows meanwhile, else that it loads.
 pub fn open(ui: &mut SettingsUi) {
+    ui.drive.keep_opened();
     ui.more.keep = match ui.drive.keep() {
         Keep::Ready { folders, total_mb } => KeepDraft::of(folders, total_mb),
         Keep::Failed | Keep::Loading => KeepDraft::default(),
@@ -246,6 +249,27 @@ fn adopted(ui: &mut SettingsUi) -> &mut KeepDraft {
         ui.more.keep = KeepDraft::of(folders, total_mb);
     }
     &mut ui.more.keep
+}
+
+/// A folder list landed (`DriveSettings::keep_landed`): the open dialog shows it, unless the person has touched the one
+/// they see (opened or checked a folder), which stays theirs.
+pub fn landed(ui: &mut SettingsUi) {
+    if ui.dialog == Some(Dialog::Keep)
+        && ui.more.keep.folders == ui.more.keep.base
+        && let Keep::Ready { folders, total_mb } = ui.drive.keep()
+    {
+        ui.more.keep = KeepDraft::of(folders, total_mb);
+    }
+}
+
+/// The gate closed: no folder's name stays, and the dialog that shows them is not open when it opens again.
+pub fn forget(ui: &mut SettingsUi) {
+    if matches!(ui.dialog, Some(Dialog::Keep | Dialog::KeepConfirm)) {
+        ui.dialog = None;
+    }
+    if !ui.more.keep.base.is_empty() {
+        ui.more.keep = KeepDraft::default();
+    }
 }
 
 /// The question (DW-0784b) was asked for by its frame id. Without a choice that removes
@@ -296,6 +320,9 @@ const SIZE: TextStyle = crate::theme::scale::text::READ;
 /// A dialog row is 36 high, its content 16 from the card's edge: the End of a row ends at -16.
 const ROW_H: f32 = 36.0;
 const ROW_PAD: f32 = 16.0;
+/// The tree shows ten rows at once, what the smallest window has room for: more scroll inside its frame, so the sum and
+/// the buttons stay in sight.
+const TREE_MAX_H: f32 = 10.0 * ROW_H;
 /// The widths of the two dialogs.
 const KEEP_W: f32 = 600.0;
 const STOP_W: f32 = 440.0;
@@ -516,6 +543,38 @@ fn numbers(skin: Skin, first: usize) -> (usize, usize) {
     }
 }
 
+/// The tree of `draft` with the sum under it, and whether anything in it is changed.
+fn choices(draft: &KeepDraft, t: &Theme) -> (Vec<El>, bool) {
+    let changes = draft.changes();
+    let mut rows = Vec::new();
+    tree_rows(&draft.folders, 0, &changes, &mut rows, t);
+    let mut list = col().key("tree-rows").role("tree").label("Folders").w_full();
+    for r in rows {
+        list = list.child(r);
+    }
+    let list = el()
+        .key("tree-scroll")
+        .w_full()
+        .max_h(TREE_MAX_H)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(list);
+    let on_pc = draft.kept_mb();
+    let sum = format!(
+        concat!(
+            "After Apply: {} on ",
+            beebeeb_engine::device_word!(),
+            " · {} online only. Changes that haven't uploaded yet stay on ",
+            beebeeb_engine::device_word!(),
+            " until they have."
+        ),
+        size(on_pc),
+        size((draft.total_mb - on_pc).max(0.0))
+    );
+    let note = kit::label("dlg-sum", sum, dialog_sub(), t.text_secondary).wrap();
+    let framed = framed(el().key("tree-clip").w_full().child(list), t);
+    (vec![framed, note], !changes.is_empty())
+}
+
 /// The dialog (SYN-09, KEP-01..03, KEP-05). `first`: the number of its first button, after the pane's own.
 pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
     let skin = skin::current();
@@ -527,15 +586,20 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
         ". Everything else downloads when you open it."
     );
     let (cancel_n, action_n) = numbers(skin, first);
-    let (body, changed) = match ui.drive.keep() {
-        Keep::Loading => (
+    // The tree and its sums are the draft's: what the person saw when it opened. The source is asked only while there is
+    // none (its answer is a copy of the whole list): a list that arrived after that is shown as it is, and adopted at
+    // the first press.
+    let held = if draft.base.is_empty() { Some(ui.drive.keep()) } else { None };
+    let (body, changed) = match held {
+        None => choices(draft, t),
+        Some(Keep::Loading) => (
             vec![framed(
                 state_card(Tone::Neutral, &ic::SYNC, "Loading your folders…", None, None, t),
                 t,
             )],
             false,
         ),
-        Keep::Failed => {
+        Some(Keep::Failed) => {
             let again = try_again("tree-state", t).on_press(|s: &mut State| {
                 s.settings.drive.reload_keep();
                 open(&mut s.settings);
@@ -557,7 +621,7 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             );
             (vec![b], false)
         }
-        Keep::Ready { folders, .. } if folders.is_empty() => {
+        Some(Keep::Ready { folders, .. }) if folders.is_empty() => {
             let b = framed(
                 state_card(
                     Tone::Neutral,
@@ -579,39 +643,7 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             return single(skin, name, name, sub, vec![b], close, t)
                 .modal(false, |s: &mut State| s.settings.dialog = None);
         }
-        Keep::Ready { folders, total_mb } => {
-            // The tree and its sums are the draft's: what the person saw when it opened. (A
-            // list that arrived after that is shown as it is, and adopted at the first press.)
-            let arrived;
-            let draft = if draft.base.is_empty() {
-                arrived = KeepDraft::of(folders, total_mb);
-                &arrived
-            } else {
-                draft
-            };
-            let changes = draft.changes();
-            let total_mb = draft.total_mb;
-            let mut rows = Vec::new();
-            tree_rows(&draft.folders, 0, &changes, &mut rows, t);
-            let mut list = col().key("tree-rows").role("tree").label("Folders").w_full();
-            for r in rows {
-                list = list.child(r);
-            }
-            let on_pc = draft.kept_mb();
-            let sum = format!(
-                concat!(
-                    "After Apply: {} on ",
-                    beebeeb_engine::device_word!(),
-                    " · {} online only. Changes that haven't uploaded yet stay on ",
-                    beebeeb_engine::device_word!(),
-                    " until they have."
-                ),
-                size(on_pc),
-                size((total_mb - on_pc).max(0.0))
-            );
-            let note = kit::label("dlg-sum", sum, dialog_sub(), t.text_secondary).wrap();
-            (vec![framed(list, t), note], !changes.is_empty())
-        }
+        Some(Keep::Ready { folders, total_mb }) => choices(&KeepDraft::of(folders, total_mb), t),
     };
     // Apply is dimmed until something changed.
     let mut apply_button = dialogs::button(action_n, "Apply", Weight::Primary, t);

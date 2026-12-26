@@ -375,6 +375,83 @@ async fn an_edit_with_a_move_that_cannot_be_keeps_the_edit_in_place() {
     assert!(patched_parents(&server.finish(), FILE).iter().all(Option::is_none));
 }
 
+/// While the bytes of a save are copied, another file is renamed: the rename does not wait for the save, and both are
+/// queued.
+#[test]
+fn a_rename_goes_on_while_a_big_save_is_copied() {
+    const RENAMED: &str = "0a930000-0000-4000-8000-000000000002";
+    let (dir, _sync_root, server, bridge) = rule3_setup([178u8; 32]);
+    let bridge = Arc::new(bridge); // Shared with the competing thread.
+    seed_row_in_folder(&bridge, &server, FILE);
+    seed_uploaded_row(&bridge, &server, RENAMED);
+    let other = Arc::clone(&bridge);
+    let (done, renamed) = std::sync::mpsc::channel();
+    bridge.seams.arm("modify:copied", move || {
+        run_competing(move || {
+            move_file(&other, RENAMED, "renamed.txt", None);
+            done.send(ops(&other, FILE).is_empty()).unwrap();
+        });
+    });
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", DOCS, b"edited", "1");
+    assert!(renamed.try_recv().unwrap(), "the rename was done before the save was queued");
+    assert_eq!(place(&bridge, RENAMED), at("renamed.txt", None));
+    let rename = ops(&bridge, RENAMED);
+    assert_eq!(rename.len(), 1);
+    assert_ne!(rename[0].kind, OperationKind::UploadVersion);
+    let save = ops(&bridge, FILE);
+    assert_eq!(save.len(), 1);
+    assert_eq!(save[0].kind, OperationKind::UploadVersion);
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    drop(server.finish());
+}
+
+/// The folder a save names goes to the Trash while the bytes are copied: the save is queued in the folder the file is in.
+#[test]
+fn a_file_moved_while_it_is_copied_is_saved_where_it_is_now() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([179u8; 32]);
+    let bridge = Arc::new(bridge); // Shared with the competing thread.
+    seed_row_in_folder(&bridge, &server, FILE);
+    let other = Arc::clone(&bridge);
+    bridge.seams.arm("modify:copied", move || {
+        run_competing(move || {
+            other.queue_finder_delete(OTHER, None).unwrap();
+        });
+    });
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    assert_eq!(status(&bridge, OTHER), FileStatus::Trashing);
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    let save = ops(&bridge, FILE);
+    assert_eq!(save.len(), 1);
+    assert_eq!(save[0].kind, OperationKind::UploadVersion);
+    assert_eq!(save[0].parent_id.as_deref(), Some(DOCS));
+    assert_eq!(metadata(&save[0])["parent_changed"], false);
+    drop(server.finish());
+}
+
+/// The file itself is renamed and moved while the bytes of its save are copied: the save follows it, and the last folder
+/// the server hears is the new one.
+#[tokio::test]
+async fn a_save_follows_its_file_that_was_moved_while_it_was_copied() {
+    let (dir, sync_root, server, bridge) = rule3_setup([180u8; 32]);
+    let bridge = Arc::new(bridge); // Shared with the competing thread.
+    seed_row_in_folder(&bridge, &server, FILE);
+    let other = Arc::clone(&bridge);
+    bridge.seams.arm("modify:copied", move || {
+        run_competing(move || {
+            move_file(&other, FILE, "renamed.txt", Some(OTHER));
+        });
+    });
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", DOCS, b"edited", "1");
+    assert_eq!(place(&bridge, FILE), at("Other/renamed.txt", Some(OTHER)));
+    let save = ops(&bridge, FILE).pop().unwrap();
+    assert_eq!(save.kind, OperationKind::UploadVersion);
+    assert_eq!(save.parent_id.as_deref(), Some(OTHER));
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, FILE).is_empty(), "both were sent");
+    let patched = patched_parents(&server.finish(), FILE);
+    assert_eq!(patched.into_iter().flatten().next_back(), Some(serde_json::json!(OTHER)));
+}
+
 /// The server refuses the move of an edit for good: the file goes back to its folder, and the edit is still to be sent,
 /// there.
 #[tokio::test]

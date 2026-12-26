@@ -89,6 +89,23 @@ fn spawn<C: CredentialStores + 'static>(
         .is_ok()
 }
 
+/// How long a sign-out waits for Finder to let go. With the engine's own stop after it (10 seconds at most), the whole
+/// stays within the 20 seconds the window names.
+const FINDER_WITHIN: Duration = Duration::from_secs(8);
+
+/// `call` on a thread of its own, waited for at most `limit`: one that takes longer goes on by itself (a Finder removal
+/// notes what it still owes). `None`: no answer in that time, or no thread.
+fn within<T: Send + 'static>(limit: Duration, call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, answer) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("account-sign-out-finder".into())
+        .spawn(move || {
+            let _ = done.send(call());
+        })
+        .ok()?;
+    answer.recv_timeout(limit).ok()
+}
+
 impl<C: CredentialStores + 'static> Actions<C> {
     pub(super) fn new(engine: Arc<Engine<C>>) -> Self {
         Self {
@@ -173,8 +190,8 @@ impl<C: CredentialStores + 'static> Actions<C> {
                 if sign_out_refused_for_unsaved(discard_unsaved, crate::engine_host::viewer::viewer_office::text_draft::unsaved_count()) {
                     return Err(ActionError::UnsavedEdits);
                 }
-                let removed = crate::engine_host::finder_setup::sign_out();
-                if removed.is_err() {
+                let removed = within(FINDER_WITHIN, crate::engine_host::finder_setup::sign_out);
+                if !matches!(removed, Some(Ok(()))) {
                     // The removal's own message can name a location on this PC: it is not logged (win-24).
                     log("account: the Finder removal before the sign-out was not confirmed");
                 }

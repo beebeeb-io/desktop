@@ -100,6 +100,9 @@ pub mod office_host;
 #[cfg(test)]
 mod office_host_tests;
 pub mod open;
+// The copies Open made for other apps go after 7 days (`open_copies`); a Mac makes none.
+#[cfg(not(target_os = "macos"))]
+mod open_copies;
 // DW-1562's Open With: one lock around every process the app starts (#460 F11), and the apps Windows reports.
 pub(crate) mod launch;
 #[cfg(test)]
@@ -695,6 +698,13 @@ impl<C: CredentialStores> LiveEngine<C> {
         self.first_run.read(&*self.engine);
     }
 
+    /// At the app's start on Windows, once: from then on the old copies Open made for other apps are removed
+    /// (`open_copies`). A Mac makes none, so nothing starts there.
+    pub fn start_open_copies(&self) {
+        #[cfg(not(target_os = "macos"))]
+        open_copies::start();
+    }
+
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
     /// first run: `shell::run` calls it on its own, once, for the instance that is the app.
     pub fn start_finder_setup(&self) {
@@ -804,6 +814,14 @@ impl<C: CredentialStores + 'static> crate::frames::account::switcher::Switcher f
 
     fn sign_out(&self, id: &str) -> Result<(), String> {
         self.engine.sign_out_parked_account(id).map_err(|why| why.words().to_string())
+    }
+
+    fn keeps_unsaved(&self, id: &str) -> bool {
+        self.engine.keeps_unsaved_aside(id)
+    }
+
+    fn wake_window(&self) {
+        self.engine.wake_host();
     }
 }
 
@@ -1098,8 +1116,11 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         tracing::info!(done, ms, "quit: engine stop");
     }
 
+    /// Sync starts again as at the app's start; a stop that outlived the quit's budget ends first (the engine's own turn).
     fn resume_after_cancelled_quit(&self) {
-        log("NotWired(resume_after_cancelled_quit)");
+        if self.start_sync().is_err() {
+            log("sync was not started after a shutdown that did not go on");
+        }
     }
 
     /// The away lock: the engine compares and locks (`engine_host/away.rs`).
@@ -1488,7 +1509,7 @@ fn fetch_for_open<C: CredentialStores>(
 
 /// The folder below the system's temp folder where [`fetch_for_open`] puts its copies (and, on a Mac, where an
 /// older build put them: [`remove_open_copies`]).
-const OPEN_COPIES: &str = "beebeeb-open";
+pub(super) const OPEN_COPIES: &str = "beebeeb-open";
 
 /// Dm-91: at the app's start on a Mac, the folder of decrypted copies an older build's Open left in `temp` is removed
 /// (an Open on a Mac never makes one now). Nothing there is the only copy of anything: each is a download. Never logs
@@ -1822,6 +1843,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.places.read_only(folder)
     }
 
+    fn in_share(&self, folder: Option<&str>) -> bool {
+        self.places.in_share(folder)
+    }
+
+    fn not_shared_yet(&self, id: &str) -> bool {
+        self.places.not_shared_yet(id)
+    }
+
     fn sort_of(&self, folder: Option<&str>) -> Option<crate::frames::files::Sort> {
         self.facts.sort_of(folder)
     }
@@ -2097,6 +2126,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.places.shown(folder);
     }
 
+    fn folder_read_again(&mut self, folder: Option<&str>) {
+        self.places.again(folder);
+    }
+
     fn protection(
         &self,
         folder: Option<&str>,
@@ -2140,8 +2173,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             *self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) = None;
             self.edit_on_worker("files-upload", move |engine, later, still| {
                 // One file at a time, so a refusal part-way knows what is already in the folder.
+                let mut names = file_ops::queued::Names::default();
                 for (copied, file) in files.iter().enumerate() {
-                    let made = engine.queued_copy_in(folder.as_deref(), std::slice::from_ref(file));
+                    let made =
+                        engine.queued_copy_in_with(folder.as_deref(), std::slice::from_ref(file), &mut names);
                     later.uploads_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Err(why) = made {
                         if still() {

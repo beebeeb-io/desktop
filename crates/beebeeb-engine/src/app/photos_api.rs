@@ -25,7 +25,7 @@
 //! BLOCKS: every call here is a worker's (the state database, the network, a decode). Must not: log or return a
 //! name, a path, a key or a pixel outside the answer types.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,7 @@ use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::{AccountRuntime, SessionGeneration};
 use crate::api_client::ApiClient;
-use crate::drive_v2::model::{is_photo_or_video, leaf_name, live_rows_dated, mime_for_name, photo_date};
+use crate::drive_v2::model::{is_photo_or_video, leaf_name, mime_for_name, photo_date};
 use crate::drive_v2::photo_meta::{self, PhotoMeta};
 use crate::engine_bridge::{
     EngineBridge, ThumbnailNotYet, UnknownItem, error_http_status, local_file_path_under_sync_root,
@@ -171,10 +171,9 @@ pub struct LibraryPhoto {
     /// Modified, in Unix seconds: when the row last changed (a new version, a rename). The change moves it; it is not
     /// when the photo was taken.
     pub modified_at: i64,
-    /// When the photo was taken, in Unix seconds, as Beebeeb keeps it: the creation time the uploading device gave (an
-    /// iPhone's backup sends the capture time), as the last list carried it. `None`: no list read yet carried one;
-    /// the photo is then dated by `modified_at` ([`LibraryPhoto::date`]). The capture time inside the encrypted file is
-    /// not read for this: nothing is decrypted to date a photo.
+    /// When the photo was taken, in Unix seconds (negative before 1970): the day in the file's encrypted record, else
+    /// the server's creation time of it. `None`: neither is known yet; the photo is then dated by `modified_at`
+    /// ([`LibraryPhoto::date`]). Both were stored when the row came in: nothing is opened to read the library.
     pub taken_at: Option<i64>,
     pub video: bool,
     /// Kept on this PC (Available offline), by its own pin or a folder's.
@@ -211,7 +210,7 @@ impl LibraryPhoto {
 
     /// Whether [`LibraryPhoto::date`] is a taken date (`true`) or the modified time standing in for one.
     pub fn date_is_taken(&self) -> bool {
-        self.taken_at.is_some_and(|at| at > 0)
+        self.taken_at.is_some_and(|at| at != 0)
     }
 }
 
@@ -917,55 +916,42 @@ pub(crate) fn at_or_under(path: &str, folder: &str) -> bool {
 /// longer exists is ignored). `None`: it could not be read.
 fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
     let roots: Vec<String> = db.backups_roots().ok()?.into_iter().map(|(_, path)| path).collect();
-    // One scan: the rows, whether each is pinned, and the creation time the server last gave each (the stored column
-    // Photos dates a photo by: no file is opened and nothing decrypted for it).
-    let (live, pinned): (Vec<(crate::state_db::FileEntry, Option<i64>)>, HashSet<String>) = {
-        let rows = live_rows_dated(db).ok()?;
-        let pinned = rows
-            .iter()
-            .filter(|(_, p, _)| *p)
-            .map(|(row, _, _)| row.file_id.clone())
-            .collect();
-        (
-            rows.into_iter().map(|(row, _, created)| (row, created)).collect(),
-            pinned,
-        )
-    };
-    // Each hidden folder's path, from its own row.
-    let hidden_paths: Vec<String> = if hidden.is_empty() {
-        Vec::new()
-    } else {
-        live.iter()
-            .filter(|(row, _)| row.is_dir() && hidden.contains(&row.file_id))
-            .map(|(row, _)| row.path.trim_matches('/').to_string())
-            .filter(|path| !path.is_empty())
-            .collect()
-    };
-    let mut rows: Vec<_> = live
+    // Each hidden folder's path, from its own row. One that cannot be read: no library, as its photos would show.
+    let mut hidden_paths: Vec<String> = Vec::new();
+    for id in hidden {
+        if let Some(row) = db.get_file(id).ok()?
+            && row.is_dir()
+            && row.status != FileStatus::Trashing
+        {
+            let path = row.path.trim_matches('/');
+            if !path.is_empty() {
+                hidden_paths.push(path.to_string());
+            }
+        }
+    }
+    // The rows of the photos alone, each with whether it is pinned, its version and its stored date (the day in its
+    // record, else the server's creation time): no file is opened and nothing decrypted for it.
+    let mut rows: Vec<_> = db
+        .photo_rows(is_photo_or_video)
+        .ok()?
         .into_iter()
-        .filter(|(row, _)| !row.is_dir())
-        .filter(|(row, _)| !hidden_paths.iter().any(|folder| at_or_under(&row.path, folder)))
-        .filter_map(|(row, created)| {
-            let name = leaf_name(&row);
-            is_photo_or_video(&name).then_some((row, name, created.filter(|at| *at > 0)))
+        .filter(|row| !hidden_paths.iter().any(|folder| at_or_under(&row.entry.path, folder)))
+        .filter_map(|mut row| {
+            let name = leaf_name(&row.entry);
+            row.dated = row.dated.filter(|at| *at != 0);
+            is_photo_or_video(&name).then_some((row, name))
         })
         .collect();
     // Newest first by the date Photos dates a photo by (taken, else modified), ties by path.
-    rows.sort_by(|a, b| {
-        photo_date(b.0.modified_at, b.2)
-            .cmp(&photo_date(a.0.modified_at, a.2))
-            .then_with(|| a.0.path.cmp(&b.0.path))
+    rows.sort_by(|(a, _), (b, _)| {
+        photo_date(b.entry.modified_at, b.dated)
+            .cmp(&photo_date(a.entry.modified_at, a.dated))
+            .then_with(|| a.entry.path.cmp(&b.entry.path))
     });
-    // One read of every row's version, not one contract query per photo. Pinned comes with `live_rows`.
-    let versions: HashMap<String, i64> = db
-        .list_tree_rows()
-        .ok()?
-        .into_iter()
-        .map(|row| (row.file_id, row.current_version))
-        .collect();
     let not_ours = db.not_ours_to_trash().ok()?;
     let mut photos = Vec::with_capacity(rows.len());
-    for (row, name, taken_at) in rows {
+    for (photo, name) in rows {
+        let row = photo.entry;
         let mut folders: Vec<String> = row
             .path
             .split('/')
@@ -979,12 +965,12 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
             folders,
             bytes: u64::try_from(row.size_bytes).unwrap_or(0),
             modified_at: row.modified_at,
-            taken_at,
-            kept: pinned.contains(&row.file_id),
+            taken_at: photo.dated,
+            kept: photo.pinned,
             on_this_pc: row.status == FileStatus::Local,
             uploading: row.status == FileStatus::Uploading,
             device: photo_meta::backup_device(&roots, &row.path),
-            versions: versions.get(&row.file_id).copied().unwrap_or(1).max(1),
+            versions: photo.version.max(1),
             can_trash: !not_ours.contains_key(&row.file_id),
             shared_itself: not_ours.get(&row.file_id).copied().unwrap_or(false),
             id: row.file_id,

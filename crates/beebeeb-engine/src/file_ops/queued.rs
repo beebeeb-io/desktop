@@ -16,8 +16,11 @@
 //! disk, at the new name ([`refuse_anothers_place`], [`online_only_where_nothing_is`]).
 //! The bridge itself refuses a read-only share and the Backups tree again for a rename and a move, as for Finder's.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::{
     backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only,
@@ -74,7 +77,12 @@ fn refuse_unplaced(folder: Option<&FileEntry>) -> Result<(), DriveError> {
 }
 
 /// A name that is free in `parent` (case-insensitive, from the state), after every check a create has.
-fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<(String, String), DriveError> {
+fn checked_new_child(
+    db: &StateDb,
+    parent: Option<&FileEntry>,
+    name: &str,
+    names: &mut Names,
+) -> Result<(String, String), DriveError> {
     let name = validate_name(name)?;
     refuse_if_shared_read_only(db, parent)?;
     refuse_unplaced(parent)?;
@@ -82,14 +90,44 @@ fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Re
     if backup_protect::protected_destination(db, &rel).is_some() {
         return Err(DriveError::ReadOnly);
     }
-    if taken(db, parent, &name) {
+    if names.taken(db, parent, &name) {
         return Err(DriveError::NameTaken);
     }
+    names.add(parent, &name);
     Ok((name, rel))
 }
 
-fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
-    taken_in(db, parent.map(|p| p.file_id.as_str()), name)
+/// The names in the folders one press looks in, lowercased: read once for each folder, never once for each file that
+/// goes in. A folder that could not be read is asked again, and its names count as taken.
+#[derive(Default)]
+pub struct Names(HashMap<Option<String>, (Instant, HashSet<String>)>);
+
+/// Many files take minutes to go in, and a name can come from elsewhere meanwhile: after this long they are read again.
+const NAMES_STAND_FOR: Duration = Duration::from_secs(2);
+
+impl Names {
+    /// Whether something in `parent` has the name `name`.
+    fn taken(&mut self, db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
+        let id = parent.map(|p| p.file_id.as_str());
+        if crate::shared_container::has_the_name(id, name) {
+            return true;
+        }
+        let (_, names) = match self.0.entry(id.map(str::to_string)) {
+            Entry::Occupied(read) if read.get().0.elapsed() < NAMES_STAND_FOR => read.into_mut(),
+            unread => match db.child_names_lowercase(id) {
+                Ok(names) => unread.insert_entry((Instant::now(), names)).into_mut(),
+                Err(_) => return true,
+            },
+        };
+        names.contains(&name.to_lowercase())
+    }
+
+    /// `name` goes into `parent` with this press.
+    fn add(&mut self, parent: Option<&FileEntry>, name: &str) {
+        if let Some((_, names)) = self.0.get_mut(&parent.map(|p| p.file_id.clone())) {
+            names.insert(name.to_lowercase());
+        }
+    }
 }
 
 fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
@@ -116,7 +154,16 @@ fn create_target(parent: Option<&FileEntry>, name: &str, rel: String, kind: Find
 
 /// New folder in `parent` (`None`: the top). Returns the folder's id.
 pub fn create_folder(bridge: &EngineBridge, parent: Option<&FileEntry>, name: &str) -> Result<String, DriveError> {
-    let (name, rel) = checked_new_child(bridge.db(), parent, name)?;
+    create_folder_in(bridge, parent, name, &mut Names::default())
+}
+
+fn create_folder_in(
+    bridge: &EngineBridge,
+    parent: Option<&FileEntry>,
+    name: &str,
+    names: &mut Names,
+) -> Result<String, DriveError> {
+    let (name, rel) = checked_new_child(bridge.db(), parent, name, names)?;
     let target = create_target(parent, &name, rel, FinderWriteItemKind::Folder);
     let write = bridge
         .queue_file_provider_create_from(target, None)
@@ -130,8 +177,9 @@ fn create_file_from(
     parent: Option<&FileEntry>,
     name: &str,
     held: &File,
+    names: &mut Names,
 ) -> Result<String, DriveError> {
-    let (name, rel) = checked_new_child(bridge.db(), parent, name)?;
+    let (name, rel) = checked_new_child(bridge.db(), parent, name, names)?;
     let target = create_target(parent, &name, rel, FinderWriteItemKind::File);
     let write = bridge
         .queue_file_provider_create_from(target, Some(held))
@@ -150,7 +198,7 @@ pub fn create_file(
         return Err(DriveError::TooLarge);
     }
     let held = held_bytes(bytes)?;
-    create_file_from(bridge, parent, name, &held)
+    create_file_from(bridge, parent, name, &held, &mut Names::default())
 }
 
 fn held_bytes(bytes: &[u8]) -> Result<File, DriveError> {
@@ -340,7 +388,8 @@ pub fn move_items(
     refuse_if_shared_read_only(db, target)?;
     refuse_unplaced(target)?;
     let mut plan = Vec::new();
-    let mut batch_names = std::collections::HashSet::new();
+    let mut names = Names::default();
+    let mut batch_names = HashSet::new();
     for entry in entries {
         if entry.parent_id.as_deref() == target_id {
             continue;
@@ -363,7 +412,7 @@ pub fn move_items(
         if backup_protect::move_refusal(db, &own, &old_rel, Mutation::Move, Some(&new_rel)).is_some() {
             return Err(DriveError::ReadOnly);
         }
-        if taken(db, target, &name) {
+        if names.taken(db, target, &name) {
             return Err(DriveError::NameTaken);
         }
         // Two items of one batch with the same name (case-insensitive) would meet in the folder.
@@ -405,12 +454,20 @@ pub fn duplicate(
     };
     // Every file of the tree is checked before the first create: no partial copy for a file that is too large.
     check_copyable(db, entry)?;
+    // A file's bytes can take minutes to come: its copy is named after that. Another copy of the same file can have
+    // taken a name meanwhile.
+    let held = if entry.is_dir() { None } else { Some(held_bytes(&bytes_of(entry)?)?) };
+    let mut names = Names::default();
     for attempt in 1..1000 {
         let candidate = copy_name(&name, attempt);
-        if taken(db, parent.as_ref(), &candidate) {
+        if names.taken(db, parent.as_ref(), &candidate) {
             continue;
         }
-        copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, ids)?;
+        if let Some(held) = &held {
+            ids.push(create_file_from(bridge, parent.as_ref(), &candidate, held, &mut names)?);
+            return Ok(());
+        }
+        copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, ids, &mut names)?;
         return Ok(());
     }
     Err(DriveError::NameTaken)
@@ -441,14 +498,16 @@ fn copy_tree(
     name: &str,
     bytes_of: &BytesOf<'_>,
     ids: &mut Vec<String>,
+    names: &mut Names,
 ) -> Result<(), DriveError> {
     let db = bridge.db();
     if !entry.is_dir() {
+        // Names read before the bytes came are read again when that took long ([`NAMES_STAND_FOR`]).
         let held = held_bytes(&bytes_of(entry)?)?;
-        ids.push(create_file_from(bridge, parent, name, &held)?);
+        ids.push(create_file_from(bridge, parent, name, &held, names)?);
         return Ok(());
     }
-    let id = create_folder(bridge, parent, name)?;
+    let id = create_folder_in(bridge, parent, name, names)?;
     ids.push(id.clone());
     let made = db.get_file(&id).map_err(DriveError::db)?.ok_or(DriveError::NotFound)?;
     for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
@@ -457,7 +516,7 @@ fn copy_tree(
         if is_ignored_finder_name(&leaf) {
             continue;
         }
-        copy_tree(bridge, &child, Some(&made), &leaf, bytes_of, ids)?;
+        copy_tree(bridge, &child, Some(&made), &leaf, bytes_of, ids, names)?;
     }
     Ok(())
 }
@@ -469,6 +528,7 @@ pub fn copy_in(
     parent: Option<&FileEntry>,
     sources: &[PathBuf],
     ids: &mut Vec<String>,
+    names: &mut Names,
 ) -> Result<usize, DriveError> {
     refuse_if_shared_read_only(bridge.db(), parent)?;
     let mut started = 0;
@@ -486,15 +546,20 @@ pub fn copy_in(
         if validate_name(&name).is_err() || is_ignored_finder_name(&name) {
             continue;
         }
-        let free = free_name(bridge.db(), parent, &name)?;
-        copy_in_tree(bridge, source, parent, &free, ids)?;
+        let free = free_name(bridge.db(), parent, &name, names)?;
+        copy_in_tree(bridge, source, parent, &free, ids, names)?;
         started += 1;
     }
     Ok(started)
 }
 
-fn free_name(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<String, DriveError> {
-    if !taken(db, parent, name) {
+fn free_name(
+    db: &StateDb,
+    parent: Option<&FileEntry>,
+    name: &str,
+    names: &mut Names,
+) -> Result<String, DriveError> {
+    if !names.taken(db, parent, name) {
         return Ok(name.to_string());
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -506,7 +571,7 @@ fn free_name(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<Str
             Some(ext) => format!("{stem} ({n}).{ext}"),
             None => format!("{stem} ({n})"),
         };
-        if !taken(db, parent, &candidate) {
+        if !names.taken(db, parent, &candidate) {
             return Ok(candidate);
         }
     }
@@ -519,6 +584,7 @@ fn copy_in_tree(
     parent: Option<&FileEntry>,
     name: &str,
     ids: &mut Vec<String>,
+    names: &mut Names,
 ) -> Result<(), DriveError> {
     let meta = std::fs::symlink_metadata(source).map_err(DriveError::io)?;
     if meta.file_type().is_symlink() {
@@ -526,10 +592,10 @@ fn copy_in_tree(
     }
     if !meta.is_dir() {
         let file = File::open(source).map_err(DriveError::io)?;
-        ids.push(create_file_from(bridge, parent, name, &file)?);
+        ids.push(create_file_from(bridge, parent, name, &file, names)?);
         return Ok(());
     }
-    let id = create_folder(bridge, parent, name)?;
+    let id = create_folder_in(bridge, parent, name, names)?;
     ids.push(id.clone());
     let made = bridge
         .db()
@@ -543,7 +609,7 @@ fn copy_in_tree(
         if validate_name(&child_name).is_err() || is_ignored_finder_name(&child_name) {
             continue;
         }
-        copy_in_tree(bridge, &child.path(), Some(&made), &child_name, ids)?;
+        copy_in_tree(bridge, &child.path(), Some(&made), &child_name, ids, names)?;
     }
     Ok(())
 }

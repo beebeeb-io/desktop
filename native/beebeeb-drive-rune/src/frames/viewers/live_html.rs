@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::El;
 
@@ -12,7 +13,12 @@ use super::super::markdown::{self, Block, Piece};
 use crate::theme::tokens::Theme;
 
 thread_local! {
-    static PARSED: RefCell<Option<(u64, Vec<Block>)>> = const { RefCell::new(None) };
+    static PARSED: RefCell<Option<(u64, Rc<Vec<Block>>)>> = const { RefCell::new(None) };
+}
+
+/// The file is left: its blocks are let go.
+pub(super) fn forget() {
+    let _ = PARSED.try_with(|c| c.take());
 }
 
 pub fn view(source: &str, _ui: &Ui, t: &Theme) -> El {
@@ -24,7 +30,7 @@ pub fn view(source: &str, _ui: &Ui, t: &Theme) -> El {
         match &*c {
             Some((k, b)) if *k == key => b.clone(),
             _ => {
-                let b = to_blocks(source);
+                let b = Rc::new(to_blocks(source));
                 *c = Some((key, b.clone()));
                 b
             }

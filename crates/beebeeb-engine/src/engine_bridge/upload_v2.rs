@@ -53,7 +53,8 @@ pub(super) fn previous_counter(record: Option<u64>, remembered: Option<u64>) -> 
 ///
 /// `record` is the item's current record (`ContentRecord::UNRECORDED` for a create). A create
 /// records the format its content was written in; a replacement keeps the file's pin (v2 is never
-/// recorded on a file with v1 history) and follows its counter.
+/// recorded on a file with v1 history) and follows its counter. A file keeps its day; one without takes
+/// `taken_ms`, the day of the new content.
 // The seal inputs are independent values from different owners; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seal_completion_name(
@@ -65,6 +66,7 @@ pub(super) fn seal_completion_name(
     is_create: bool,
     name: &str,
     mime: Option<&str>,
+    taken_ms: Option<i64>,
 ) -> Result<String, EngineError> {
     let pin = if is_create {
         ExpectedChunkFormat::recorded_for(writer.format())
@@ -76,7 +78,20 @@ pub(super) fn seal_completion_name(
         db.highest_file_version(file_id)?,
     );
     let version = writer.version_commitment_after(counter)?;
-    Ok(ContentRecord::pin_only(pin).seal_name_for_version(name_key, name, mime, version)?)
+    Ok(ContentRecord::pin_only(pin)
+        .or_day(record.taken_ms.or(taken_ms))
+        .seal_name_for_version(name_key, name, mime, version)?)
+}
+
+/// The day the photo or video at `path` was taken, for the name its upload seals; anything else has none. What Photos
+/// shows by its name counts too, whatever its type: camera RAW has none in core's table. `path` is the file the upload
+/// reads from, which is on this disk: a placeholder is never opened for this.
+pub(super) fn taken_ms_of(path: &Path, name: &str, mime: Option<&str>) -> Option<i64> {
+    let kind = mime.or_else(|| beebeeb_core::media::guess_mime_type(name));
+    if !beebeeb_core::media::is_media(kind) && !crate::drive_v2::model::is_photo_or_video(name) {
+        return None;
+    }
+    beebeeb_core::taken_day::of_file(path, name)
 }
 
 /// The plaintext name and MIME type a completion name seals: what the queued sealed name holds
@@ -103,10 +118,12 @@ pub(super) fn completion_plain_name(
 /// device, so the queued name carries the previous version's commitment and publishing it would
 /// make the new version unreadable). A name that already carries the current record, and one this
 /// device cannot open under the item's key (a request row's, a blocked row's), is sent as queued.
+/// A day in the queued name stays when the current record has none.
 pub(super) fn reseal_queued_name(key: &FileKey, current: ContentRecord, queued: &str) -> String {
     let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(key, queued) else {
         return queued.to_string();
     };
+    let current = current.or_day(opened.taken_ms);
     if ContentRecord::of(&opened) == current {
         return queued.to_string();
     }
@@ -128,7 +145,7 @@ pub(super) enum PublishStep {
 }
 
 /// This upload's commitment (the record of `sent`) on the plaintext name `onto` carries, so a
-/// rename the server already holds is kept. `sent` itself when `onto` does not open under the key.
+/// rename the server already holds is kept, and so is its day (ours when it has none). `sent` itself when `onto` does not open under the key.
 fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String {
     use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
     let (Ok(ours), Ok(theirs)) = (
@@ -137,18 +154,23 @@ fn commitment_carried_onto(name_key: &FileKey, sent: &str, onto: &str) -> String
     ) else {
         return sent.to_string();
     };
-    ContentRecord::of(&ours)
-        .seal_name(name_key, &theirs.name, theirs.mime_type.as_deref())
+    let ours = ContentRecord {
+        taken_ms: theirs.taken_ms,
+        ..ContentRecord::of(&ours)
+    }
+    .or_day(ours.taken_ms);
+    ours.seal_name(name_key, &theirs.name, theirs.mime_type.as_deref())
         .unwrap_or_else(|_| sent.to_string())
 }
 
 /// The stored completion name `sent` of an edit that did not rename its file, on the name `served` the server has for the
-/// file now. `None`: that is the same name, or it does not open under the key, and `sent` goes as it is stored.
+/// file now, or with the day it has there and not here. `None`: neither differs, or it does not open under the key, and `sent` goes as it is stored.
 fn stored_name_onto_served(name_key: &FileKey, sent: &str, served: &str) -> Option<String> {
     use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
     let ours = decrypt_file_metadata_with_key(name_key, sent).ok()?;
     let theirs = decrypt_file_metadata_with_key(name_key, served).ok()?;
-    (ours.name != theirs.name).then(|| commitment_carried_onto(name_key, sent, served))
+    let day_only_there = ours.taken_ms.is_none() && theirs.taken_ms.is_some();
+    (ours.name != theirs.name || day_only_there).then(|| commitment_carried_onto(name_key, sent, served))
 }
 
 /// A FRESH `complete` answer names the row as that transaction left it. The name this upload sent:
@@ -245,12 +267,9 @@ pub(super) fn restore_metadata(
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("version counter overflow"))?;
             let commitment = VersionCommitment::new(restored_version.version_id, counter)?;
-            let sealed = ContentRecord::pin_only(restored.chunk_format).seal_name_for_version(
-                key,
-                &current.name,
-                current.mime_type.as_deref(),
-                commitment,
-            )?;
+            let sealed = ContentRecord::pin_only(restored.chunk_format)
+                .or_day(current.taken_ms.or(restored.taken_ms))
+                .seal_name_for_version(key, &current.name, current.mime_type.as_deref(), commitment)?;
             Ok(Some((sealed, counter)))
         }
         None if current.version.is_none() && remembered.is_none() => Ok(None),
@@ -339,9 +358,8 @@ impl SharedMaterial {
     /// The item's new `name`, on its current record and in the type its sealed name carries. A name that only stands
     /// in for one this device could not read yet is not a new name: the item keeps the one it has.
     pub(super) fn seal_new_name(&self, name: &str) -> Result<String, EngineError> {
-        if [ItemKind::File, ItemKind::Folder]
-            .iter()
-            .any(|kind| name == shared_placeholder_name(kind) || name == shared_claimed_name(kind))
+        if is_placeholder_name(name)
+            || [ItemKind::File, ItemKind::Folder].iter().any(|kind| name == shared_claimed_name(kind))
         {
             return Ok(self.name.clone());
         }
@@ -712,7 +730,7 @@ impl EngineBridge {
             _ => false,
         };
         if local_is_newer {
-            return Ok((key, local, local_name));
+            return Ok((key, local.or_day(served_record.taken_ms), local_name));
         }
         Ok((key, served_record, Some(served.to_string())))
     }
@@ -729,7 +747,7 @@ impl EngineBridge {
 
     /// A name sealed when its op was queued, as it is SENT ([`queued_name_for_sending`]), on the
     /// item's record as the server holds it now ([`Self::row_material`]).
-    pub(super) async fn queued_name_on_the_served_record(&self, id: &str, queued: &str) -> Result<String, EngineError> {
+    pub(crate) async fn queued_name_on_the_served_record(&self, id: &str, queued: &str) -> Result<String, EngineError> {
         // A request row has its own key for a new name and no content of this account's (`owned_metadata_for_rename`).
         if let Some(record) = self.db.get_owned_key_record(id)?
             && record.request_row
@@ -737,7 +755,8 @@ impl EngineBridge {
         {
             let master = beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key());
             let (key, pin) = crate::owner_keys::rename_material(&master, id, &record)?;
-            return Ok(reseal_queued_name(&key, ContentRecord::pin_only(pin), queued));
+            let current = self.served_request_record(id, &key).await?;
+            return Ok(reseal_queued_name(&key, current.unwrap_or(ContentRecord::pin_only(pin)), queued));
         }
         let (key, current, _) = self.row_material(&self.api, id, true).await?;
         // Queued before the item had a key record here, under the key its id gives: sealed again under the item's own.
@@ -745,9 +764,33 @@ impl EngineBridge {
             && let Ok((derived, ..)) = own_derived_material(self.api.master_key(), id)
             && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&derived, queued)
         {
+            let current = current.or_day(opened.taken_ms);
             return Ok(current.seal_name(&key, &opened.name, opened.mime_type.as_deref())?);
         }
         Ok(reseal_queued_name(&key, current, queued))
+    }
+
+    /// What the name the server has for the request row `id` says about its content and its day. `key` opens a name this
+    /// account sealed; the uploader's own name opens through core's request keys. `None`: the row is gone, or its name
+    /// opens with neither here; the pin this device keeps then stands.
+    async fn served_request_record(&self, id: &str, key: &FileKey) -> Result<Option<ContentRecord>, EngineError> {
+        let row = match self.api.get_file(id).await {
+            Ok(row) => row,
+            Err(error) if matches!(error_http_status(&error), Some(403 | 404 | 410)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(served) = row["name_encrypted"].as_str()
+            && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(key, served)
+        {
+            return Ok(Some(ContentRecord::of(&opened)));
+        }
+        match self.request_row_keys(&row).await {
+            Ok(found) => Ok(Some(ContentRecord::of(&found.name))),
+            Err(error) if matches!(error_http_status(&error), Some(403 | 404 | 410)) => Ok(None),
+            // A request that failed is the queue's to judge, as any other.
+            Err(error) if error_http_status(&error).is_some() || has_transport_cause(&error) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The server holds `sealed` as `file_id`'s name: remember its counter and the name itself

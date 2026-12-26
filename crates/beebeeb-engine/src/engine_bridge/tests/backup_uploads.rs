@@ -34,8 +34,8 @@ async fn backup_upload_leaves_source_byte_identical() {
     }
 
     // 2. Cancelled mid-upload (the pass is cut while chunk 1 hangs), then 3. restarted: a cut session is never
-    //    continued (core's `resume_policy`: this build writes v2), so the retry abandons it and drops the op, and
-    //    the next pass uploads the file whole in a new session.
+    //    continued (core's `resume_policy`: this build writes v2), so the retry abandons it and uploads the file whole
+    //    in a new session.
     {
         let dir = tempfile::tempdir().unwrap();
         let source = person_file(dir.path(), "resume.bin", b"0123456789abcdefghij");
@@ -59,21 +59,9 @@ async fn backup_upload_leaves_source_byte_identical() {
         checked.push("cancelled");
 
         let outcome = bridge.process_due_operations(&sync_root, 200).await.unwrap();
-        assert!(outcome.completed_op_ids.is_empty(), "the cut session is not completed");
-        assert_eq!(
-            backup_ops(&bridge),
-            0,
-            "the op is dropped; the next pass queues the file again"
-        );
-        assert!(bridge.db.backup_upload_resume(&op_id).unwrap().is_none());
-        assert!(bridge.db.backup_records("pictures").unwrap().is_empty());
-        let next_op = enqueue(&bridge, &source);
-        let outcome = bridge.process_due_operations(&sync_root, 300).await.unwrap();
-        assert_eq!(
-            outcome.completed_op_ids,
-            vec![next_op.clone()],
-            "the next pass completed"
-        );
+        assert_eq!(outcome.completed_op_ids, vec![op_id.clone()], "the retry sends the file whole");
+        assert_eq!(backup_ops(&bridge), 0);
+        assert_eq!(bridge.db.backup_records("pictures").unwrap().len(), 1, "recorded once");
         let requests = server.finish();
         assert_eq!(
             count_requests(&requests, "POST", "/api/v1/uploads/init"),
@@ -114,7 +102,7 @@ async fn backup_upload_leaves_source_byte_identical() {
             count_requests(&requests, "POST", "/api/v1/uploads/session-2/complete"),
             1
         );
-        assert!(bridge.db.backup_upload_resume(&next_op).unwrap().is_none());
+        assert!(bridge.db.backup_upload_resume(&op_id).unwrap().is_none());
         assert_eq!(source_state(&source), before, "restarted: the source changed");
         checked.push("restarted");
     }
@@ -191,8 +179,8 @@ async fn backup_upload_leaves_source_byte_identical() {
 
 /// A backup upload whose `complete` committed on the server and whose answer was lost: the retry finds every chunk
 /// acknowledged and the completion name stored, and sends `complete` again. Nothing else: no second session, no
-/// chunk twice, no abandon, and the file is recorded once. Dropping the op here (as a cut session is) would leave
-/// the completed file unrecorded, and the next pass would back it up a second time under a new id.
+/// chunk twice, no abandon, and the file is recorded once. Dropping the op here would leave the completed file
+/// unrecorded, and the next pass would back it up a second time under a new id.
 /// Mutant: the backup path without the complete-only rule (the op is dropped; nothing is recorded).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_whose_complete_answer_was_lost_is_completed_again_and_recorded_once() {

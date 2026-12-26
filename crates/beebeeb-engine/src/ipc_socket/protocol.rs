@@ -22,7 +22,8 @@ pub enum IpcRequest {
     },
     /// Task 1697: the replica's `currentSyncAnchor` — served from the
     /// daemon's persistent cursor so it survives extension process death.
-    GetSyncAnchor,
+    /// With braces: the extension sends every request as `{"Name": {...}}`, and serde refuses that for a bare name.
+    GetSyncAnchor {},
     /// Task 1697: publish the materialized container set (from the
     /// system's materialized-items callbacks) so the daemon can filter
     /// working-set signals to materialized parents.
@@ -190,6 +191,8 @@ pub struct FileProviderItemPayload {
     pub filename: String,
     pub kind: String,
     pub size_bytes: i64,
+    // Absent when there is none, here and below: a large folder sends this for every item in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     pub status: String,
     pub capabilities: u32,
@@ -197,15 +200,15 @@ pub struct FileProviderItemPayload {
     /// Task 1697: server item creation time, seconds since the Unix epoch.
     /// `#[serde(default)]` keeps the payload readable by the 0.8.8 Swift
     /// decoder (absent -> no date).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
     /// Task 1697: content modification time, seconds since the Unix epoch —
     /// what Finder renders as "Modified".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<i64>,
     /// Task 1697: real child count for folders (files: absent). The Swift
     /// `childItemCount` was hardcoded to 0 before this field existed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_item_count: Option<i64>,
     /// Task 1697: content-version component of `itemVersion` — the value whose
     /// change means "re-download + invalidate the thumbnail cache".
@@ -220,12 +223,12 @@ pub struct FileProviderItemPayload {
     /// `.downloadEagerlyAndKeepDownloaded`; the root's `.downloadLazily`
     /// governs everything else. The cross-device pin backend is task 1683 —
     /// the pin set is this device's own today (deviation 1, task 1698).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     /// L12: this item's id is foreign-class, so it was added by someone else.
     /// Decided from the id class, never a server field. Older Swift decoders
     /// ignore it (`serde(default)` on the way back in).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_by_someone_else: bool,
     /// LD-0113 §6.3: the Backups root, or this device's own backup of a folder it backs up now.
     /// Finder offers no delete, trash, rename or move for it (the daemon also drops those capability
@@ -247,7 +250,7 @@ pub struct FileProviderItemPayload {
     pub protected_write_reason: Option<String>,
     /// LD-0113 Amendment 8a: this is the Backups root, which Finder badges "Read-only" (core's
     /// `MSG_BADGE`, the decoration's label in the extension's Info.plist).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only_badge: bool,
 }
 

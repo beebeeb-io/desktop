@@ -23,6 +23,8 @@ pub(crate) fn slug(words: &str) -> String {
 pub enum ButtonKind {
     /// Paper with a drawn line.
     Outline,
+    /// `Outline` that cannot be pressed for now (`.opacity-50`), not a Tab stop.
+    OutlineOff,
     /// Words only, in red: a destructive action that still asks.
     GhostDanger,
     /// Words only, unavailable for now: drawn at 40 %, not a Tab stop.
@@ -67,6 +69,7 @@ pub fn button_keyed(
     use crate::ui::button::{ButtonState, Size, Variant, button as ui_button, keys};
     let (variant, state) = match kind {
         ButtonKind::Outline => (Variant::Secondary, ButtonState::Enabled),
+        ButtonKind::OutlineOff => (Variant::Secondary, ButtonState::Disabled),
         ButtonKind::Ghost => (Variant::Ghost, ButtonState::Enabled),
         ButtonKind::GhostDanger => (Variant::GhostDanger, ButtonState::Enabled),
         ButtonKind::Danger => (Variant::Danger, ButtonState::Enabled),

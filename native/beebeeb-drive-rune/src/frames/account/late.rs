@@ -1,7 +1,7 @@
 //! A password change answered while its page was not open (desktop#427, the lead's follow-up): said at once wherever
 //! the person is, as a notice over the window whatever it shows (Files, another section of Settings, an account
 //! page), one toast line above a toast's own place, and in full on the Change password page, which its button
-//! opens. Said once: the page takes it.
+//! opens. Said once: the page takes it. While Files' toast shows, the notice waits for it (`shows`).
 //!
 //! It can be dismissed (it then goes, and nothing of it is said later). It is the press's: kept only while the call's mark is current (the session and the account of the press, per
 //! kind), dropped by `end_flows` (a lock, a sign-out, another account), never drawn while the gate is not Ready, and
@@ -65,17 +65,31 @@ pub(super) fn notice(answer: &Result<(), Refused>) -> &'static str {
     }
 }
 
+/// Whether the notice is drawn now: there is one, the vault is open, and no toast stands under it. It waits for the
+/// toast (which may hold Undo) and is never dropped for it.
+pub fn shows(s: &State) -> bool {
+    s.account.late_change.is_some()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        && s.live_toast().is_none()
+}
+
+/// An answer to draw in a test, of no call: the poll drops it, so the test's window runs without one.
+#[cfg(test)]
+pub fn for_test() -> Late {
+    Late {
+        serial: 0,
+        answer: Ok(()),
+    }
+}
+
 /// Over the window, whatever it shows: the notice of a late password answer, with "Show" (the Change password page).
 /// One parent whether the notice shows or not: the frame behind keeps its identity (its keyboard focus, scroll and
 /// hover) when the notice comes and goes.
 pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let window = el().key("window-with-late-change").w_full().h_full().child(behind);
-    let Some(late) = s.account.late_change.as_ref() else {
+    let Some(late) = s.account.late_change.as_ref().filter(|_| shows(s)) else {
         return window;
     };
-    if s.shell.app.gate() != crate::shell::app::GateState::Ready {
-        return window;
-    }
     let t = tokens::theme(crate::theme::dark(cx));
     let lead = match late.answer {
         Ok(()) => Lead::Check,
@@ -111,7 +125,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .child(banner::pressable(dismiss, |s: &mut State, _: &mut Tx| s.account.late_change = None));
     window.child(
         // One toast line above a toast's own place (`ui::toast::layer`: 42 pt): it stands until Show, so it never
-        // covers a screen's own toast (Files' Undo, an account page's notice).
+        // covers a screen's own toast (an account page's notice); for Files' toast it waits (`shows`).
         row()
             .key("late-change-layer")
             .absolute(0.0, 0.0)

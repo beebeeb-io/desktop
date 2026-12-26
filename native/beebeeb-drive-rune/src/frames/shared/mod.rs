@@ -95,7 +95,7 @@ pub struct Snap {
 }
 
 /// A sync check finished (`shell::host::poll`): the lists are read again, on the first poll with nothing open over
-/// them. The source decides whether a list nobody looked at is read now or at its next opening.
+/// them. The source decides whether a list that is not on the screen is read now or at its next opening.
 pub fn after_a_check(s: &mut State) {
     s.frames.shared.reread_due = true;
     // What came into a shared folder, whether the Shared section was looked at or not.
@@ -109,10 +109,11 @@ pub fn after_a_check(s: &mut State) {
 /// that waited runs on the first poll after what was open closed).
 fn reread_if_free(s: &mut State) {
     let ready = s.shell.app.gate() == crate::shell::app::GateState::Ready;
+    let shown = s.sidebar_section == crate::ui::sidebar::SidebarSection::Shared;
     let ui = &mut s.frames.shared;
     if ui.reread_due && ready && !ui.reread_waits() {
         ui.reread_due = false;
-        ui.source.refresh();
+        ui.source.refresh(shown);
     }
 }
 
@@ -208,6 +209,7 @@ fn notice_words(notice: Notice) -> &'static str {
         Notice::NotOnThisPc if cfg!(target_os = "macos") => "This isn\u{2019}t on this Mac, so it can\u{2019}t be shown in Finder.",
         Notice::NotOnThisPc => concat!("This isn\u{2019}t on ", beebeeb_engine::device_word!(), ". Make it available offline to show it in ", beebeeb_engine::file_manager!(), "."),
         Notice::NoFolder => "This request has no folder of its own. Its files arrive in your Beebeeb.",
+        Notice::NotInvited(words) => words,
         Notice::RefreshFailed => "Couldn\u{2019}t refresh Shared. What\u{2019}s shown may be out of date.",
     }
 }
@@ -704,10 +706,21 @@ fn new_request(t: &Theme) -> El {
         .on_press(|s: &mut State| s.frames.intents.push(Intent::Frame("DW-0504")))
 }
 
-/// The "Waiting for you" card (`.kit-card`): one invitation, Decline and Accept.
-fn invitation_card(n: usize, inv: &source::Invitation, t: &Theme) -> El {
+/// The "Waiting for you" card (`.kit-card`): one invitation, Decline and Accept. `answering`: one of the two was pressed
+/// and the lists do not say so yet.
+fn invitation_card(n: usize, inv: &source::Invitation, answering: bool, t: &Theme) -> El {
     let k = format!("card-{n}");
     let (accept, decline) = (inv.id.clone(), inv.id.clone());
+    let kind = if answering { ButtonKind::OutlineOff } else { ButtonKind::Outline };
+    let (mut no, mut yes) = (button("Decline", kind, None, t), button("Accept", kind, None, t));
+    if !answering {
+        no = no.on_press(move |s: &mut State| {
+            s.frames.shared.source.decline(&decline);
+        });
+        yes = yes.on_press(move |s: &mut State| {
+            s.frames.shared.source.accept(&accept);
+        });
+    }
     let words = col()
         .key("card-text")
         .grow(1.0)
@@ -739,16 +752,8 @@ fn invitation_card(n: usize, inv: &source::Invitation, t: &Theme) -> El {
             .box_shadow(kit::ring(kit::HAIR, t.separator))
             .child(tile(&k, format!("{k}-icon"), &inv.name, inv.kind, 36.0, 9.0, 22.0, t))
             .child(words)
-            .child(
-                button("Decline", ButtonKind::Outline, None, t).on_press(move |s: &mut State| {
-                    s.frames.shared.source.decline(&decline);
-                }),
-            )
-            .child(
-                button("Accept", ButtonKind::Outline, None, t).on_press(move |s: &mut State| {
-                    s.frames.shared.source.accept(&accept);
-                }),
-            ),
+            .child(no)
+            .child(yes),
     )
 }
 
@@ -776,10 +781,11 @@ fn with_me(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
     }
     let mut body = col().key("list-body");
     for (n, inv) in invitations.iter().enumerate() {
-        body = body.child(invitation_card(n, inv, t));
+        body = body.child(invitation_card(n, inv, ui.source.access_changing(&inv.id), t));
     }
     // Only the rows in view are built (`virtual_rows`), from the one copy of the answer.
     let t = *t;
+    let drawn = items.clone();
     let list = rows("Shared with you", Vec::new()).child(
         col()
             .key("with-me-rows")
@@ -788,23 +794,19 @@ fn with_me(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
             .virtual_rows(
                 items.len(),
                 ROW_H,
-                |s: &State, i| {
-                    if i < s.frames.shared.snapshot().with_me.len() {
-                        Cow::Owned(format!("row-{i}"))
-                    } else {
-                        Cow::Borrowed("row-oob")
-                    }
-                },
-                move |s: &State, i| match s.frames.shared.snapshot().with_me.get(i) {
+                |_: &State, i| Cow::Owned(format!("row-{i}")),
+                move |s: &State, i| match drawn.get(i) {
                     Some(r) => table_row(i, r, s.frames.shared.selected == Some(i), &COLUMNS, &t)
                         .tab_index(stop(&s.frames.shared, i))
-                        .position_in_set(i + 1, s.frames.shared.snapshot().with_me.len())
+                        .position_in_set(i + 1, drawn.len())
                         .on_press(select(i))
                         .on_double_press(open(i))
                         .on_secondary_press(menu(i)),
                     None => el().key("empty"),
                 },
-            ),
+            )
+            // The rows' keys are their places: they change with the number of rows alone.
+            .virtual_rows_version(items.len()),
     );
     let t = &t;
     body =
@@ -1063,20 +1065,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (None, Tab::ByMe) => by_me(ui, &t),
         (None, Tab::Requests) => requests(ui, &t),
     };
+    // Under a message the list gets the height that is left (`chrome::window` does it without one).
     let body = match ui.notice {
         // A refresh that failed with the lists on screen: Failed with Try again over them.
         Some(Notice::RefreshFailed) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(refresh_failed(&t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         Some(notice) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(notice_note(notice, &t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         None => body,
     };
     let sub = match (ui.tab, count) {

@@ -4,7 +4,8 @@
 //!
 //! Must not: share anything but what is ticked in the question that shows, or start a share without its button.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Mutex};
 
 use beebeeb_engine::app::shares_api::{OnlyYours, OnlyYoursItem, ShareRefused, Shared, WhyNot};
 use rune::Tx;
@@ -20,11 +21,18 @@ use crate::shell::tray::NotShared;
 const QUIET_SECS: i64 = 30;
 const LONGEST_SECS: i64 = 10 * 60;
 
+/// What was worked out, with the source's answers it was worked out from.
+type KnownFor = ((u64, Option<u64>), Arc<Known>);
+
 /// What the shell and the poll keep about the question beside its dialog.
 #[derive(Default)]
 pub struct Waiting {
     /// The items the person was told about in this session, by the question or by a notification.
     told: BTreeSet<String>,
+    /// The source's items (`SharedSource::only_yours_mark`) that were all told about, when last looked at.
+    all_told: Option<u64>,
+    /// What the clock and the rows ask of the items, for the source's answers it was worked out from (`SharedUi::known`).
+    known: Mutex<Option<KnownFor>>,
     /// A notification is due (`SharedUi::take_only_yours_notice`).
     notice: bool,
     /// The person asked for the question (the notification, "Review…"): it opens as soon as it can.
@@ -33,6 +41,14 @@ pub struct Waiting {
     pub front: bool,
     /// What the toast says (`files::Toast::OnlyYours`).
     pub toast: String,
+}
+
+/// What is asked of the items at every poll and at every frame: there may be thousands of them.
+struct Known {
+    /// The files of each shared folder that wait for an answer.
+    waiting: Vec<NotShared>,
+    /// The items nobody but the person has ([`only_the_persons`]), whether they are shared by themselves or not.
+    persons: HashSet<String>,
 }
 
 /// Asked about by itself: it can be shared, and it was not answered "Not now".
@@ -94,46 +110,55 @@ impl SharedUi {
         self.waiting = Waiting { front, ..Waiting::default() };
     }
 
-    /// The files of each shared folder that wait for an answer, for the line in Files:
-    /// (folder, items).
-    pub fn only_yours_waiting(&self) -> Vec<(String, usize)> {
-        self.source
-            .only_yours()
-            .iter()
-            .map(|folder| (folder.folder_name.clone(), folder.items.iter().filter(|item| askable(item)).count()))
-            .filter(|(_, items)| *items > 0)
-            .collect()
-    }
-
-    /// The same for the line by the clock (DW-0532), with whether somebody may have opened one of them already.
-    pub fn only_yours_by_the_clock(&self) -> Vec<NotShared> {
-        self.source
-            .only_yours()
-            .iter()
-            .filter_map(|folder| {
+    /// What is asked of the items at every poll and at every frame, worked out once per answer of the source. A source
+    /// that cannot say when its items change is asked each time.
+    fn known(&self) -> Arc<Known> {
+        let read = || {
+            let folders = self.source.only_yours();
+            let waiting = folders.iter().filter_map(|folder| {
                 let files = folder.items.iter().filter(|item| askable(item)).count();
                 (files > 0).then(|| NotShared {
                     folder: folder.folder_name.clone(),
                     files: u32::try_from(files).unwrap_or(u32::MAX),
                     somebody_else: folder.items.iter().any(|item| askable(item) && self.others_may_open(item)),
                 })
+            });
+            let items = folders.iter().flat_map(|folder| &folder.items);
+            Arc::new(Known {
+                waiting: waiting.collect(),
+                persons: items.filter(|item| only_the_persons(item)).map(|item| item.id.clone()).collect(),
             })
-            .collect()
+        };
+        let Some(mark) = self.source.only_yours_mark() else {
+            return read();
+        };
+        // Whether an item is shared by itself is in the lists.
+        let of = (mark, self.source.rev());
+        let mut held = self.waiting.known.lock().unwrap_or_else(|e| e.into_inner());
+        match held.as_ref() {
+            Some((have, known)) if *have == of => known.clone(),
+            _ => {
+                let known = read();
+                *held = Some((of, known.clone()));
+                known
+            }
+        }
+    }
+
+    /// The files of each shared folder that wait for an answer, for the line by the clock (DW-0532), with whether
+    /// somebody may have opened one of them already.
+    pub fn only_yours_by_the_clock(&self) -> Vec<NotShared> {
+        self.known().waiting.clone()
     }
 
     /// The line in the window about files that wait for an answer (DW-0533); `None`: nothing waits.
     pub fn only_yours_line(&self) -> Option<String> {
-        let waiting = self.only_yours_waiting();
-        let count = waiting.iter().map(|(_, items)| items).sum();
-        let others = self
-            .source
-            .only_yours()
-            .iter()
-            .flat_map(|folder| &folder.items)
-            .any(|item| askable(item) && self.others_may_open(item));
-        match waiting.as_slice() {
+        let known = self.known();
+        let count = known.waiting.iter().map(|one| one.files as usize).sum();
+        let others = known.waiting.iter().any(|one| one.somebody_else);
+        match known.waiting.as_slice() {
             [] => None,
-            [(folder, _)] => Some(only_yours::waiting_line(count, Some(folder), 1, others)),
+            [one] => Some(only_yours::waiting_line(count, Some(&one.folder), 1, others)),
             folders => Some(only_yours::waiting_line(count, None, folders.len(), others)),
         }
     }
@@ -155,8 +180,9 @@ impl SharedUi {
     /// Whether the row of this item in Files says "Only you", also after "Not now": never for an item that is shared by
     /// itself or has a link of its own, nor while that is not known. Only the rows in view ask, and nothing is read.
     pub fn is_only_yours(&self, id: &str) -> bool {
-        self.only_yours_item(id)
-            .is_some_and(|(_, item)| only_the_persons(item) && self.source.shared_by_itself(id) == Some(false))
+        !self.source.only_yours().is_empty()
+            && self.known().persons.contains(id)
+            && self.source.shared_by_itself(id) == Some(false)
     }
 
     /// What the details of this item say; `None`: its folder's members can open it, or it is in no shared folder.
@@ -242,8 +268,8 @@ impl SharedUi {
         }
     }
 
-    /// Not now: written down for what the question shows of this folder (what still uploads was no choice), then the
-    /// next folder, or the dialog closes. Returns the line that says so.
+    /// Not now: written down for what the question shows of this folder (what still uploads, or has a name that can't be
+    /// read yet, was no choice), then the next folder, or the dialog closes. Returns the line that says so.
     fn only_yours_not_now(&mut self) -> Option<String> {
         self.fields.access_menu = None;
         let held = &self.fields.only_yours;
@@ -256,7 +282,8 @@ impl SharedUi {
                 .shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading))
+                // Can be shared later: that was no choice. What never can be here is not shown again.
+                .filter(|item| !matches!(item.can_share, Err(WhyNot::Uploading | WhyNot::NameUnreadable)))
                 .map(|item| item.id.clone())
                 .chain(ask.left_out.iter().cloned())
                 .collect();
@@ -387,19 +414,19 @@ impl SharedUi {
                 self.next_only_yours();
                 return (true, None);
             };
-            let (left, shared): (Vec<String>, Vec<String>) = ask
-                .chosen_ids()
-                .into_iter()
-                .partition(|id| folder.items.iter().any(|item| &item.id == id));
-            // The engine did not get to write down what was left out, since it did not know the answer.
-            let chosen = ask.chosen_ids();
+            let owed: HashSet<&String> = folder.items.iter().map(|item| &item.id).collect();
+            let chosen: HashSet<String> = ask.chosen_ids().into_iter().collect();
+            // The engine did not get to write down what was left out, since it did not know the answer. What could not
+            // be shared was no choice.
             let left_out: Vec<String> = ask
                 .shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !chosen.contains(&item.id))
+                .filter(|item| item.can_share.is_ok() && !chosen.contains(&item.id))
                 .map(|item| item.id.clone())
                 .collect();
+            let (left, shared): (Vec<String>, Vec<String>) =
+                ask.chosen_ids().into_iter().partition(|id| owed.contains(id));
             held.screen = Screen::Ask;
             if left.is_empty()
                 && let Some(ask) = held.current_mut()
@@ -476,7 +503,12 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         return s.frames.shared.open_only_yours() | changed;
     }
     let ui = &mut s.frames.shared;
-    let untold: Vec<(String, i64)> = ui
+    // The person was told about all of these: nothing to look for until the source has others.
+    let mark = ui.source.only_yours_mark();
+    if mark.is_some() && ui.waiting.all_told == mark {
+        return changed;
+    }
+    let untold: Vec<(String, Option<i64>)> = ui
         .source
         .only_yours()
         .iter()
@@ -485,17 +517,19 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 .items
                 .iter()
                 .filter(|item| askable(item))
-                .map(|item| (told_key(&folder.root_id, item), item.added_at.unwrap_or(0)))
+                .map(|item| (told_key(&folder.root_id, item), item.added_at))
         })
         .filter(|(key, _)| !ui.waiting.told.contains(key))
         .collect();
     if untold.is_empty() {
+        ui.waiting.all_told = mark;
         return changed;
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-    let added: Vec<i64> = untold.iter().map(|(_, at)| *at).collect();
+    // What was in the folder already has no time to wait for: what is still coming in sets it.
+    let added: Vec<i64> = untold.iter().filter_map(|(_, at)| *at).collect();
     if let Some(secs) = batch_waits(&added, now) {
         tx.wake_after(std::time::Duration::from_secs(secs.unsigned_abs()));
         return changed;
@@ -520,5 +554,6 @@ mod tests {
         assert_eq!(batch_waits(&[100, 699], 700), None);
         assert_eq!(batch_waits(&[0], 700), None);
         assert_eq!(batch_waits(&[900], 700), None);
+        assert_eq!(batch_waits(&[], 700), None);
     }
 }

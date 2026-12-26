@@ -35,13 +35,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use zeroize::Zeroizing;
 
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine, LocalStateRefused};
-use crate::account::SessionGeneration;
+use crate::account::{AccountRuntime, SessionGeneration};
 use crate::api_client::{ApiClient, ChunkUnreachable};
 use crate::direct_download::DirectError;
 use crate::engine_bridge::{EngineBridge, EngineError, InMemoryOpen, error_http_status};
@@ -99,6 +99,101 @@ pub(super) fn wipe_opened_copies() {
 
 /// How often a download under way asks whether it was cancelled or its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
+
+/// The client a session's opens share: dm-125 keeps it apart from the one the Photos grid and the thumbnails use, and an
+/// open right after another one goes over the connections that are there, with the transfer's discovery already asked.
+/// Found by the account, the session's generation and the API base. Held weakly here: the strong hold is a keeper on the
+/// opens' runtime, which lets it go once the session moves on (every unlock, lock and sign-out moves it) or no file was
+/// opened for [`OPENS_CLIENT_KEPT`], so the copies of the token and the key in it (wiped as it drops) go then.
+struct OpensClient {
+    acct: std::sync::Weak<AccountRuntime>,
+    session: SessionGeneration,
+    api_base: String,
+    api: std::sync::Weak<ApiClient>,
+    /// By the clock on the wall: a computer that slept does not take up a connection from before.
+    used: SystemTime,
+}
+
+static OPENS_CLIENT: std::sync::Mutex<Option<OpensClient>> = std::sync::Mutex::new(None);
+
+/// How long after an open its client is kept for the next one.
+const OPENS_CLIENT_KEPT: Duration = Duration::from_secs(45);
+
+/// Whether something that happened at `then` is younger than `within` (a clock set back says no).
+fn is_recent(then: SystemTime, within: Duration) -> bool {
+    then.elapsed().is_ok_and(|age| age < within)
+}
+
+/// The still picture `encoded` (JPEG, PNG, GIF, WebP), upright, at HALF its width and height as RGBA: what a window
+/// draws of a photo far larger than itself, for a quarter of the memory. Each pixel is the mean of four, in linear
+/// light. `None`: it does not decode, a side is over `max_side`, or it has see-through parts. A worker's: it takes as
+/// long as the decode.
+pub fn picture_at_half(encoded: &[u8], max_side: u32) -> Option<(u32, u32, Zeroizing<Vec<u8>>)> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(u64::from(max_side) * u64::from(max_side) * 4);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let turned = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let whole = image::DynamicImage::from_decoder(decoder).ok()?;
+    let (width, height) = (whole.width(), whole.height());
+    if whole.color().has_alpha() || width < 2 || height < 2 {
+        return None;
+    }
+    let rgb = Zeroizing::new(whole.into_rgb8().into_raw());
+    // An 8-bit value as light (0 to 65,535), and the light of four of them back as a value.
+    let light: Vec<u32> = (0..256u32)
+        .map(|value| {
+            let value = value as f32 / 255.0;
+            let light = if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            };
+            (light * 65_535.0 + 0.5) as u32
+        })
+        .collect();
+    let value: Vec<u8> = (0..4_096u32)
+        .map(|light| {
+            let light = (light as f32 + 0.5) / 4_096.0;
+            let value = if light <= 0.003_130_8 {
+                light * 12.92
+            } else {
+                1.055 * light.powf(1.0 / 2.4) - 0.055
+            };
+            (value * 255.0 + 0.5) as u8
+        })
+        .collect();
+    let (half_width, half_height) = (width / 2, height / 2);
+    let row = width as usize * 3;
+    let mut half = Vec::with_capacity(half_width as usize * half_height as usize * 4);
+    for two in rgb.chunks_exact(row * 2) {
+        let (upper, lower) = two.split_at(row);
+        for (above, below) in upper.as_chunks::<6>().0.iter().zip(lower.as_chunks::<6>().0) {
+            let mean = |c: usize| {
+                let sum = light[above[c] as usize]
+                    + light[above[c + 3] as usize]
+                    + light[below[c] as usize]
+                    + light[below[c + 3] as usize];
+                value[(sum >> 6) as usize]
+            };
+            half.extend_from_slice(&[mean(0), mean(1), mean(2), 255]);
+        }
+    }
+    drop(rgb);
+    let mut upright = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(half_width, half_height, half)?);
+    upright.apply_orientation(turned);
+    let upright = upright.into_rgba8();
+    let (width, height) = upright.dimensions();
+    Some((width, height, Zeroizing::new(upright.into_raw())))
+}
 
 /// What the local state says about a file, and the session it was read for.
 #[derive(Clone, PartialEq, Eq)]
@@ -946,6 +1041,55 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
+    /// The client `session`'s opens share ([`OpensClient`]): the one of an open a moment ago, else a new one made of
+    /// `token` and `key`, the copies the caller took from that session.
+    fn opens_api(&self, session: SessionGeneration, token: String, key: &[u8; 32]) -> Arc<ApiClient> {
+        let token = Zeroizing::new(token);
+        let mut slot = OPENS_CLIENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = slot
+            .as_mut()
+            .filter(|held| {
+                std::ptr::eq(held.acct.as_ptr(), Arc::as_ptr(&self.acct))
+                    && held.session == session
+                    && held.api_base == self.config.api_base
+                    && is_recent(held.used, OPENS_CLIENT_KEPT)
+            })
+            .and_then(|held| {
+                held.used = SystemTime::now();
+                held.api.upgrade()
+            });
+        if let Some(api) = found {
+            return api;
+        }
+        let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token.to_string(), *key));
+        *slot = Some(OpensClient {
+            acct: Arc::downgrade(&self.acct),
+            session,
+            api_base: self.config.api_base.clone(),
+            api: Arc::downgrade(&api),
+            used: SystemTime::now(),
+        });
+        drop(slot);
+        let (kept, acct) = (Arc::clone(&api), Arc::downgrade(&self.acct));
+        self.open_runtime().spawn(async move {
+            loop {
+                tokio::time::sleep(ASK_EVERY).await;
+                let wanted = acct.upgrade().is_some_and(|acct| acct.session_unchanged_since(session))
+                    && OPENS_CLIENT
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(|held| {
+                            std::ptr::eq(held.api.as_ptr(), Arc::as_ptr(&kept)) && is_recent(held.used, OPENS_CLIENT_KEPT)
+                        });
+                if !wanted {
+                    break;
+                }
+            }
+        });
+        api
+    }
+
     /// The content of the file `file_id`, downloaded and decrypted in memory for the session in memory, by the
     /// download path every hydrate uses. See the module's doc for what is (not) written and the session rule.
     ///
@@ -965,8 +1109,8 @@ impl<C: CredentialStores> Engine<C> {
         // The token and the key of the session that is in memory now, copied the way every other hand-over copies
         // them (`AccountRuntime::while_session_is`): under the engine's session-write lock, so never while a lock,
         // a sign-out or a sign-in is half done, and only while the generation is still `session`. Both are copies
-        // of their own in `Zeroizing`s, wiped when this call ends; the session's one client (`session_api`, dm-96)
-        // holds its own, wiped when the session moves on. Then
+        // of their own in `Zeroizing`s, wiped when this call ends; the opens' client ([`OpensClient`]) holds its own,
+        // wiped when the session moves on or a moment after the last open. Then
         // the account-bound handle (it answers nothing for a session the server ended, and nothing once the
         // session moved on).
         if self.acct.session.is_poisoned() {
@@ -988,9 +1132,9 @@ impl<C: CredentialStores> Engine<C> {
             .map_or(0, |contract| contract.current_version);
         let fetched = state
             .with_shared(|db| {
-                // dm-125: a client and a runtime of the open's own, not the session's shared one (the Photos grid's and
+                // dm-125: a client and a runtime of the opens' own, not the session's shared one (the Photos grid's and
                 // the thumbnails' 429 pause, connections and tasks): a person's open goes first, never behind them.
-                let api = Arc::new(ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), *key));
+                let api = self.opens_api(session, std::mem::take(&mut *token), &key);
                 let bridge = EngineBridge::new(self.identity, db, api);
                 self.open_runtime().block_on(async {
                     let mut fetch = std::pin::pin!(bridge.open_in_memory(file_id, max_bytes, Some(progress)));

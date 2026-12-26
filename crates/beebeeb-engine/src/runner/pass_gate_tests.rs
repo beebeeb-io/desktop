@@ -192,7 +192,10 @@ fn dirs_listed_on_the_next_tick_when_a_pass_left_work_to_retry() {
     let s = |n: u64| Duration::from_secs(30 * n);
     let mut gate = PassGate::default();
     let mut feed = told([]);
-    let ran = gate.step(&mut feed, TickWork::default(), t0, w0, || PassOutcome { retry: true });
+    let ran = gate.step(&mut feed, TickWork::default(), t0, w0, || PassOutcome {
+        retry: true,
+        left: 1,
+    });
     assert_eq!(ran.map(|(why, _)| why), Some(RunWhy::Owed));
     assert_eq!(
         tick(&mut gate, &mut feed, TickWork::default(), t0 + s(1), w0 + s(1)),
@@ -216,7 +219,10 @@ fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
     for i in 0..480u64 {
         let at = Duration::from_secs(30 * i);
         if gate
-            .step(&mut feed, TickWork::default(), t0 + at, w0 + at, || PassOutcome { retry: true })
+            .step(&mut feed, TickWork::default(), t0 + at, w0 + at, || PassOutcome {
+                retry: true,
+                left: 1,
+            })
             .is_some()
         {
             ran.push(i / 2);
@@ -232,4 +238,45 @@ fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
     };
     let why = gate.step(&mut feed, work, t0 + at, w0 + at, PassOutcome::default);
     assert_eq!(why.map(|(why, _)| why), Some(RunWhy::TickWork));
+}
+
+/// One row that never works has the passes waiting an hour; a new row that fails is tried on the next ticks.
+#[test]
+fn one_more_failure_starts_the_wait_over() {
+    let (t0, w0) = (Instant::now(), SystemTime::now());
+    let s = |n: u64| Duration::from_secs(30 * n);
+    let mut gate = PassGate::default();
+    let mut feed = told([]);
+    let one = || PassOutcome { retry: true, left: 1 };
+    let two = || PassOutcome { retry: true, left: 2 };
+
+    // Three hours of 30 s ticks with one row left: the last run was at minute 124, the next is an hour later.
+    let mut last = 0;
+    for i in 0..360u64 {
+        if gate
+            .step(&mut feed, TickWork::default(), t0 + s(i), w0 + s(i), one)
+            .is_some()
+        {
+            last = i;
+        }
+    }
+    assert_eq!(last / 2, 124, "the wait is an hour by now");
+
+    // A new row arrives and fails too.
+    let work = TickWork {
+        applied_items: 1,
+        finished_ops: 0,
+    };
+    let why = gate.step(&mut feed, work, t0 + s(360), w0 + s(360), two);
+    assert_eq!(why.map(|(why, _)| why), Some(RunWhy::TickWork));
+
+    // Tried again at once, then less and less: the same two rows do not start the wait over again.
+    let mut ran = Vec::new();
+    for i in 361..=370u64 {
+        if let Some((why, _)) = gate.step(&mut feed, TickWork::default(), t0 + s(i), w0 + s(i), two) {
+            assert_eq!(why, RunWhy::Owed, "tick {i}");
+            ran.push(i);
+        }
+    }
+    assert_eq!(ran, [361, 362, 363, 365, 369], "the ticks it ran at");
 }

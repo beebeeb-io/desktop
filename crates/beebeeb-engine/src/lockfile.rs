@@ -13,13 +13,13 @@
 //! The fix is a small advisory lock in Beebeeb's app-local state directory:
 //! the first agent to start writes `.beebeeb-sync.lock` containing its
 //! `{pid, agent, hostname, started_at}`. The second agent reads the file,
-//! checks if the recorded pid is still alive, and either:
+//! checks if the program that wrote it still runs, and either:
 //!
 //! - aborts with a clear "already running as <agent>" message, or
-//! - overwrites the lock if the pid is dead (crash recovery)
+//! - overwrites the lock if that program is gone (crash recovery)
 //!
 //! On graceful shutdown the lock file is deleted via the `Drop` impl.
-//! After a hard kill, the next start sees a dead pid and recovers.
+//! After a hard kill, the next start sees that the writer is gone and recovers.
 //!
 //! The CLI repo carries a parallel implementation that follows the
 //! same file format — this is by design (spec 030 §3 explicitly
@@ -33,6 +33,13 @@
 //! - **Windows:** `OpenProcess` + `GetExitCodeProcess`. A lock that does
 //!   not parse (0.8.x wrote it in place) is held only while another
 //!   Beebeeb program runs.
+//!
+//! The pid is held only by the program that wrote the lock. The system can
+//! give the number to another program later, so a live pid counts as gone
+//! when its process (on macOS, where that time cannot be read, the computer)
+//! started after the lock was written and it is no Beebeeb program. macOS
+//! frees a lock that does not parse when it is older than the computer's
+//! last start. Whatever cannot be read counts as held.
 
 use std::fs;
 use std::path::PathBuf;
@@ -40,6 +47,9 @@ use std::process;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// How far the clock of a lock and the clock of a process may differ before one counts as later, in seconds.
+const CLOCK_SLACK_SECS: i64 = 5;
 
 /// On-disk JSON shape. Stable across releases — both the desktop and
 /// the CLI must serialize/deserialize the same field names.
@@ -62,7 +72,7 @@ impl LockFile {
     /// `agent`. Returns:
     ///
     /// - `Ok(LockFile)` if no lock existed, or the prior holder is
-    ///   dead and we successfully overwrote.
+    ///   gone and we successfully overwrote.
     /// - `Err(...)` if the prior holder is still alive — message
     ///   includes the recorded agent and pid so the operator can
     ///   identify the conflict.
@@ -84,8 +94,8 @@ impl LockFile {
                 }
                 Ok(prior) => {
                     // A lock naming THIS process is the app's own, left by a forced stop (the engine task was
-                    // aborted before its guard dropped): reclaim it. Another live pid still holds it.
-                    if prior.pid != process::id() && pid_alive(prior.pid) {
+                    // aborted before its guard dropped): reclaim it. Another program that still runs holds it.
+                    if is_held_by_another(&prior) {
                         return Err(format!(
                             "another Beebeeb agent is already syncing this folder: \
                              {agent_name} (pid {pid} on {host}, since {since})",
@@ -95,7 +105,7 @@ impl LockFile {
                             since = prior.started_at.to_rfc3339(),
                         ));
                     }
-                    // Stale lock from a dead pid — recover.
+                    // Stale lock: the program that wrote it is gone — recover.
                     tracing::warn!(
                         prior_pid = prior.pid,
                         prior_agent = prior.agent,
@@ -103,8 +113,8 @@ impl LockFile {
                     );
                 }
                 // 0.8.x wrote its lock in place, so a power cut can leave half of one. Nobody holds it when no
-                // Beebeeb program runs.
-                Err(_) if !damaged_lock_is_held() => {
+                // Beebeeb program runs, or when it is older than the computer's last start.
+                Err(_) if !damaged_lock_is_held(&path) => {
                     tracing::warn!("damaged .beebeeb-sync.lock found and no other agent runs; overwriting");
                 }
                 Err(e) => {
@@ -134,17 +144,48 @@ impl LockFile {
     }
 }
 
-/// Whether [`LockFile::acquire`] would refuse now: the lock in `state_dir` names a live process, or it is there,
+/// Whether [`LockFile::acquire`] would refuse now: the program that wrote the lock in `state_dir` still runs, or it is there,
 /// cannot be read and may be somebody's ([`damaged_lock_is_held`]). Reads only: it never writes and never breaks a stale lock (`sync_root_port`, step 4 of a start).
 pub fn held_by_a_live_process(state_dir: &std::path::Path) -> bool {
-    match read_settled(&state_dir.join(crate::state_paths::LOCK_FILENAME)) {
+    let path = state_dir.join(crate::state_paths::LOCK_FILENAME);
+    match read_settled(&path) {
         // An unparseable lock is held where `acquire` refuses it; a lock naming this process is our own, not held.
         Ok(raw) => serde_json::from_str::<LockContents>(&raw).map_or_else(
-            |_| !is_blank(&raw) && damaged_lock_is_held(),
-            |prior| prior.pid != process::id() && pid_alive(prior.pid),
+            |_| !is_blank(&raw) && damaged_lock_is_held(&path),
+            |prior| is_held_by_another(&prior),
         ),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
+}
+
+/// Whether the program that wrote this lock still runs, and is not this process.
+fn is_held_by_another(prior: &LockContents) -> bool {
+    prior.pid != process::id() && pid_alive(prior.pid) && !is_anothers_number(prior.pid, prior.started_at.timestamp())
+}
+
+/// Whether the live process `pid` got its number after a lock was written at `written` (Unix seconds), so it is not
+/// the one that wrote it. A Beebeeb program that runs keeps the lock whatever the clock says.
+fn is_anothers_number(pid: u32, written: i64) -> bool {
+    came_after(process_started(pid), computer_started(), written)
+        && !program_name(pid).is_some_and(|name| is_our_program(&name))
+}
+
+/// Whether a process came after `written`: by its own start, else by the computer's. Neither known: no. Unix seconds.
+fn came_after(process: Option<i64>, computer: Option<i64>, written: i64) -> bool {
+    process.or(computer).is_some_and(|started| started > written + CLOCK_SLACK_SECS)
+}
+
+/// Whether a program's file name is this app's own or the CLI's. This program's own name cannot be read: yes.
+fn is_our_program(name: &str) -> bool {
+    let own = std::env::current_exe().ok().and_then(|exe| last_part(&exe));
+    own.is_none_or(|own| name.eq_ignore_ascii_case(&own))
+        || name.eq_ignore_ascii_case("bb")
+        || name.eq_ignore_ascii_case("bb.exe")
+}
+
+/// The file name at the end of a program's path.
+fn last_part(path: &std::path::Path) -> Option<String> {
+    path.file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
 /// The lock's text, read again for a moment while it does not parse: an older program writes it in place, so a read
@@ -162,23 +203,30 @@ fn read_settled(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 /// Whether a lock that does not parse may still be somebody's. Windows: only while another process of this app's own
-/// program name (the 0.8.x app had the same one), or `bb`, runs for this user. Elsewhere nothing can tell: held.
-#[cfg(not(windows))]
-fn damaged_lock_is_held() -> bool {
+/// program name (the 0.8.x app had the same one), or `bb`, runs for this user. macOS: unless the file was last changed
+/// before the computer started. Linux: nothing can tell, so held.
+#[cfg(target_os = "macos")]
+fn damaged_lock_is_held(path: &std::path::Path) -> bool {
+    let changed = fs::metadata(path).and_then(|meta| meta.modified());
+    match (changed, computer_started()) {
+        (Ok(changed), Some(computer)) => DateTime::<Utc>::from(changed).timestamp() + CLOCK_SLACK_SECS >= computer,
+        _ => true,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn damaged_lock_is_held(_path: &std::path::Path) -> bool {
     true
 }
 
 #[cfg(windows)]
-fn damaged_lock_is_held() -> bool {
+fn damaged_lock_is_held(_path: &std::path::Path) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
 
-    let Some(own) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned()))
-    else {
+    let Some(own) = std::env::current_exe().ok().and_then(|exe| last_part(&exe)) else {
         return true;
     };
     // SAFETY: the snapshot handle is ours and closed below; `entry` is a stack local with its size set, as the calls
@@ -282,6 +330,116 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// When the process `pid` started, in Unix seconds. `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn process_started(pid: u32) -> Option<i64> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `proc_bsdinfo` is plain integers and byte arrays, so all zeroes is a valid value; the call writes at
+    // most `size` bytes into this stack local, and it is read only when all of them came back.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let got = libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        );
+        (got == size).then_some(info.pbi_start_tvsec as i64)
+    }
+}
+
+#[cfg(windows)]
+fn process_started(pid: u32) -> Option<i64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut created = FILETIME::default();
+    let (mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: the handle is used only after a successful open and closed once; the four times are stack locals that
+    // the call writes into.
+    let read = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        read
+    };
+    read.ok()?;
+    // A FILETIME counts 100 ns steps since 1601; Unix time starts 11,644,473,600 seconds later.
+    let steps = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some((steps / 10_000_000) as i64 - 11_644_473_600)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn process_started(_pid: u32) -> Option<i64> {
+    None
+}
+
+/// When this computer started, in Unix seconds. Only macOS needs it: there the start of another user's process may
+/// not be readable.
+#[cfg(target_os = "macos")]
+fn computer_started() -> Option<i64> {
+    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let mut size = std::mem::size_of::<libc::timeval>();
+    // SAFETY: `timeval` is two integers, so all zeroes is a valid value; `name` and `size` are live and say how long
+    // the two buffers are; nothing is set (the new value is null, length 0).
+    unsafe {
+        let mut started: libc::timeval = std::mem::zeroed();
+        let result = libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as libc::c_uint,
+            (&raw mut started).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        (result == 0 && size == std::mem::size_of::<libc::timeval>()).then_some(started.tv_sec)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn computer_started() -> Option<i64> {
+    None
+}
+
+/// The file name of the program the process `pid` runs. `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn program_name(pid: u32) -> Option<String> {
+    let mut path = [0u8; 4096];
+    // SAFETY: the call writes at most `path.len()` bytes into this stack local and answers how many.
+    let len = unsafe { libc::proc_pidpath(pid as libc::c_int, path.as_mut_ptr().cast(), path.len() as u32) };
+    let read = path.get(..usize::try_from(len).ok()?)?;
+    last_part(std::path::Path::new(String::from_utf8_lossy(read).as_ref()))
+}
+
+#[cfg(windows)]
+fn program_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    // The longest path Windows knows, so a long one is not refused.
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    // SAFETY: the handle is used only after a successful open and closed once; `path` and `len` are live and agree on
+    // the buffer's length.
+    let read = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let name = windows::core::PWSTR(path.as_mut_ptr());
+        let read = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, name, &mut len);
+        let _ = CloseHandle(handle);
+        read
+    };
+    read.ok()?;
+    last_part(std::path::Path::new(&String::from_utf16_lossy(path.get(..len as usize)?)))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn program_name(pid: u32) -> Option<String> {
+    last_part(&fs::read_link(format!("/proc/{pid}/exe")).ok()?)
+}
+
 fn hostname_or_unknown() -> String {
     hostname::get()
         .ok()
@@ -300,11 +458,14 @@ mod tests {
         d.path().join(crate::state_paths::LOCK_FILENAME)
     }
     fn write_lock(path: &std::path::Path, pid: u32) {
+        write_lock_from(path, pid, Utc::now());
+    }
+    fn write_lock_from(path: &std::path::Path, pid: u32, started_at: DateTime<Utc>) {
         let c = LockContents {
             pid,
             agent: "x".into(),
             hostname: "h".into(),
-            started_at: Utc::now(),
+            started_at,
         };
         fs::write(path, serde_json::to_string(&c).unwrap()).unwrap();
     }
@@ -355,5 +516,58 @@ mod tests {
         let d = dir();
         assert!(!held_by_a_live_process(d.path()));
         assert!(LockFile::acquire_at(lock_path(&d), "desktop").is_ok());
+    }
+
+    #[test]
+    fn a_number_given_to_a_later_program_holds_nothing() {
+        let written = 1_000_000;
+        let later = written + CLOCK_SLACK_SECS + 1;
+        assert!(came_after(Some(later), None, written), "the process is later");
+        assert!(!came_after(Some(written + CLOCK_SLACK_SECS), None, written), "within the slack");
+        assert!(!came_after(Some(written - 1), None, written), "the process is earlier");
+        assert!(!came_after(Some(written - 1), Some(later), written), "its own time decides");
+        assert!(came_after(None, Some(later), written), "only the computer is later");
+        assert!(!came_after(None, Some(written - 1), written), "the computer is earlier");
+        assert!(!came_after(None, None, written), "neither is known");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_of_a_program_that_runs_is_held() {
+        let d = dir();
+        write_lock(&lock_path(&d), std::os::unix::process::parent_id());
+        assert!(held_by_a_live_process(d.path()));
+        let err = LockFile::acquire_at(lock_path(&d), "desktop")
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("already syncing"), "{err}");
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn on_a_mac_or_windows_a_lock_from_long_ago_is_free() {
+        let d = dir();
+        #[cfg(target_os = "macos")]
+        let pid = std::os::unix::process::parent_id();
+        #[cfg(windows)]
+        let mut other = process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "60", "127.0.0.1"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let pid = other.id();
+        let long_ago = DateTime::from_timestamp(978_307_200, 0).unwrap(); // 2001-01-01
+        write_lock_from(&lock_path(&d), pid, long_ago);
+        let alive = pid_alive(pid);
+        let held = held_by_a_live_process(d.path());
+        let taken = LockFile::acquire_at(lock_path(&d), "desktop");
+        #[cfg(windows)]
+        {
+            let _ = other.kill();
+            let _ = other.wait();
+        }
+        assert!(alive, "the other process runs");
+        assert!(!held);
+        assert!(taken.is_ok(), "{:?}", taken.err());
     }
 }

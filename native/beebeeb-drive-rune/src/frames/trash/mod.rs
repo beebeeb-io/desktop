@@ -638,7 +638,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             }),
                         None => el().key("empty"),
                     },
-                ),
+                )
+                // Its keys are the places: the same for as many rows.
+                .virtual_rows_version(items.len()),
         );
         let mut body = col().key("list-body");
         if let Some(e) = emptying {
@@ -646,20 +648,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         body.child(header(&COLUMNS, &t)).child(list)
     };
+    // Under a message the list gets the height that is left (`chrome::window` does it without one).
     let body = match &ui.notice {
         // A refresh that failed with a list on screen: Failed with Try again over the list.
         Some(Notice::RefreshFailed) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(refresh_failed(&t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         Some(notice) => col()
             .key("notice-body")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .child(notice_note(notice, &t))
-            .child(body),
+            .child(body.grow(1.0).min_h(0.0).w_full()),
         None => body,
     };
     let window = cx.layout_size("window");

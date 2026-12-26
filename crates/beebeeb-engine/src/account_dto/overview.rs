@@ -93,9 +93,12 @@ pub struct DesktopTrashItem {
     pub id: String,
     pub name: String,
     pub is_folder: bool,
+    /// A file's size. A folder's, once `trash_roots` listed it: the files in Trash that went with it, together.
     pub size_bytes: i64,
     pub updated_at: String,
     pub parent_id: Option<String>,
+    /// The name of the folder it was in, or "Files" for the top level. `None`: not known on this computer.
+    pub was_in: Option<String>,
 }
 
 /// Never the name or an id: the name is decrypted, and a `{:?}` must not print it.

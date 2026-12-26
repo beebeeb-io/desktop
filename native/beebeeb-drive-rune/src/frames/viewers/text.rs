@@ -4,7 +4,7 @@
 use rune::{col, el, row, text_input, Align, Color, El, Icon, Span};
 
 use super::chrome::{Dot, Status};
-use super::source::{count_words, Cut, Ink, Keep, OpenFile, Run, TextDoc};
+use super::source::{count_words, Body, Cut, Ink, Keep, OpenFile, Run, TextDoc};
 use super::{icons, style, ui, Intent};
 use crate::theme::scale;
 use crate::theme::tokens::{self, Theme};
@@ -111,7 +111,36 @@ fn wrapped_line(i: usize, runs: &[Run], t: &Theme) -> El {
 
 /// The text of a file, read-only. `wrap`: long lines wrap instead of running past the edge.
 pub fn body(doc: &TextDoc, wrap: bool, t: &Theme) -> El {
-    let mut lines = col()
+    lines(doc.lines.len(), wrap, t, |s, i| match s.viewer.ui.as_ref().map(|ui| &ui.file.body) {
+        Some(Body::Text(doc)) => doc.lines.get(i).cloned(),
+        _ => None,
+    })
+}
+
+/// A note as its source (DW-1513's Source): its lines wrap, each line's runs made as it comes in view.
+pub fn source_body(source: &str, t: &Theme) -> El {
+    // Where each line begins and ends, as `str::lines` counts them.
+    let ends: Vec<(usize, usize)> = source
+        .lines()
+        .map(|line| {
+            let at = line.as_ptr() as usize - source.as_ptr() as usize;
+            (at, at + line.len())
+        })
+        .collect();
+    lines(ends.len(), true, t, move |s, i| match s.viewer.ui.as_ref().map(|ui| &ui.file.body) {
+        Some(Body::Markdown(doc)) => ends
+            .get(i)
+            .and_then(|(from, to)| doc.source.get(*from..*to))
+            .map(super::md_source::line),
+        _ => None,
+    })
+}
+
+/// `count` numbered lines that scroll: only the ones in and near the window are built, so a file of thousands of lines
+/// opens, scrolls and redraws as a short one does. `runs`: line `i` of the open file.
+fn lines(count: usize, wrap: bool, t: &Theme, runs: impl Fn(&State, usize) -> Option<Vec<Run>> + 'static) -> El {
+    let theme = *t;
+    col()
         .key("viewer-body")
         .role("document")
         .grow(1.0)
@@ -122,15 +151,25 @@ pub fn body(doc: &TextDoc, wrap: bool, t: &Theme) -> El {
         .clip_rounded(0.0)
         // A file longer than the window is read by scrolling (the wheel, a touchpad).
         .min_h(0.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false });
-    for (i, runs) in doc.lines.iter().enumerate() {
-        lines = lines.child(if wrap {
-            wrapped_line(i, runs, t)
-        } else {
-            line(i, runs, false, t)
-        });
-    }
-    lines
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(
+            col()
+                // A line is as tall as its rows when it wraps: the heights measured belong to that list alone.
+                .key(if wrap { "lines-wrapped" } else { "lines" })
+                .w_full()
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    LINE_H,
+                    |_: &State, i| std::borrow::Cow::Owned(format!("line-{i}")),
+                    move |s: &State, i| match runs(s, i) {
+                        Some(runs) if wrap => wrapped_line(i, &runs, &theme),
+                        Some(runs) => line(i, &runs, false, &theme),
+                        None => el().h(LINE_H),
+                    },
+                )
+                .virtual_rows_version(count),
+        )
 }
 
 /// One half of a small segmented control (`.kit-seg-sm [role=tab]`).

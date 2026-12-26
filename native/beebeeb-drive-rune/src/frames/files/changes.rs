@@ -4,6 +4,7 @@
 use super::local::Late;
 use super::source::{Action, ActionError, Change};
 use crate::State;
+use std::collections::HashMap;
 
 impl State {
     /// Take what accepted actions changed (`FilesSource::changes`) into the rows: a copy stands
@@ -66,6 +67,11 @@ impl State {
                     self.actions.selection = selection.into_iter().filter_map(|id| row_of(self, id)).collect();
                     self.set_toast(super::Toast::UploadCancelled);
                 }
+                Change::Queued => {
+                    self.shell.reread_files();
+                    // The rest of a long drop is asked for then.
+                    self.actions.source.wake_after(super::source::QUEUED_AGAIN);
+                }
                 // A move to Trash or its Undo, answered later: drawn now, per item (`to_trash.rs`).
                 Change::Trash { action, items } => self.trash_answered(action, items),
                 // A link, answered later: held for this frame's `Tx`, which alone writes the clipboard (`link.rs`).
@@ -73,10 +79,11 @@ impl State {
                 Change::Local { action, items } => {
                     // The row reads what the engine says of the item now, changed or left: by id, never by
                     // position (the rows may have changed since it was asked), never from the action.
-                    for outcome in &items {
-                        let Some(now) = &outcome.now else { continue };
-                        for row in self.listing.items.iter_mut().filter(|row| row.id == outcome.id) {
-                            row.pc_status = now.clone();
+                    let now: HashMap<&str, _> =
+                        items.iter().filter_map(|o| Some((o.id.as_str(), o.now.as_ref()?))).collect();
+                    for row in &mut self.listing.items {
+                        if let Some(now) = now.get(row.id.as_str()) {
+                            row.pc_status = (*now).clone();
                         }
                     }
                     let left: Vec<&super::source::LocalOutcome> = items.iter().filter(|o| o.left.is_some()).collect();

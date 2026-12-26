@@ -67,11 +67,10 @@ fn windows_hello_opens_a_locked_screen_only_on_a_verified_prompt() {
     // The unlock that signed in asks the plan once, in the background (`ask_plan`): it lands any time after the
     // restore answered, so wait for it before counting, or it is counted as the lock's own call.
     let began = Instant::now();
-    while !fake.fake.routes().iter().any(|r| r.ends_with("/billing/subscription"))
-        && began.elapsed() < Duration::from_secs(5)
-    {
+    while requests(&fake, "/billing/subscription") == 0 && began.elapsed() < Duration::from_secs(60) {
         thread::sleep(Duration::from_millis(5));
     }
+    assert!(requests(&fake, "/billing/subscription") > 0, "the plan is asked once");
     let asked_of_the_server = fake.fake.routes().len();
     for (result, outcome) in [
         (HelloResult::Failed, HelloOutcome::NotRecognized),

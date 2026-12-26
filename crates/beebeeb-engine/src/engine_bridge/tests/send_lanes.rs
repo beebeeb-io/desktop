@@ -3,7 +3,7 @@
 
 use super::fixture_lanes::*;
 use super::*;
-use crate::engine_bridge::send_lanes::{SMALL_FILE_MAX, SMALL_LANES};
+use crate::engine_bridge::send_lanes::{SMALL_FILE_MAX, SMALL_LANES, SendQueue, Start};
 use crate::test_api::Reply;
 use std::time::Instant;
 
@@ -48,6 +48,31 @@ async fn small_files_go_up_together_and_never_more_than_the_lanes() {
     let is_large = |file: &str| (100..103).any(|n| id(n) == file);
     assert_eq!(open_at_once(&rig.gate, |file| !is_large(file)), SMALL_LANES);
     assert_eq!(open_at_once(&rig.gate, is_large), 1, "one large file at a time");
+}
+
+/// With an upload limit one small file goes up beside a large one, and the next small one after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_a_limit_a_small_file_starts_beside_a_large_one() {
+    let rig = Rig::start(|_| {}).await;
+    rig.create(&id(100), None, &large());
+    let small = rig.create(&id(1), None, b"small");
+    rig.create(&id(2), None, b"small too");
+    let db = rig.bridge.db();
+    let due = db.list_due_operations(i64::MAX).unwrap();
+    assert_eq!(due.len(), 3);
+    let mut queue = SendQueue::new(true);
+    queue.replace(db, due).unwrap();
+    let next = |queue: &mut SendQueue| {
+        queue
+            .start_next(db, false, &mut |op| Ok(Start::Go(op.file_id.clone())))
+            .unwrap()
+            .flatten()
+    };
+    assert_eq!(next(&mut queue), Some(id(100)), "the large one");
+    assert_eq!(next(&mut queue), Some(id(1)), "a small one beside it");
+    assert_eq!(next(&mut queue), None, "one small upload at a time");
+    queue.finished(&small);
+    assert_eq!(next(&mut queue), Some(id(2)), "the large one is still going up");
 }
 
 /// Two large files, or a change whose file is busy, at the head of the queue hold back nothing but what is theirs.

@@ -2,7 +2,9 @@
 
 use crate::frames::Intent;
 use crate::frames::shared::dialogs::Dialog;
-use crate::frames::shared::tests::{alt, click, focused, info, press, press_with, runtime, space};
+use crate::frames::shared::tests::{
+    alt, click, first_row_is_in_view_under, focused, info, press, press_with, runtime, small_window, space,
+};
 use rune::Key;
 
 #[test]
@@ -209,4 +211,19 @@ fn trash_details_opens_for_the_row() {
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.frames.shared.dialog, None);
     assert_eq!(focused(&rt).as_deref(), Some("row-1"));
+}
+
+/// A message over the list takes its own height only: the rows keep what is left.
+#[test]
+fn a_message_leaves_the_rows_in_view() {
+    fn failed(s: &mut crate::State) {
+        super::scenes::dw_0747(s);
+        s.frames.trash.notice = Some(super::Notice::RefreshFailed);
+    }
+    fn refused(s: &mut crate::State) {
+        super::scenes::dw_0747(s);
+        s.frames.trash.notice = Some(super::Notice::RestoreRefused("Bravo.pdf".into()));
+    }
+    first_row_is_in_view_under(&small_window(failed), "trash-failed-retry");
+    first_row_is_in_view_under(&small_window(refused), "notice");
 }

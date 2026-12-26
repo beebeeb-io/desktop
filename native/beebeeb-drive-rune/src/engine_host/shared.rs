@@ -24,9 +24,10 @@
 //! are read again: a person is never inserted here. The access is Beebeeb's default for a new invitation (Can view):
 //! core's invite carries none.
 //!
-//! When it reads: when the Shared section opens and the lists are missing or older than [`FRESH_FOR`], and after a
-//! change was answered. Never from a draw call: every accessor only reads what is here. So the sidebar's count of
-//! invitations is known only once Shared was opened.
+//! When it reads: when the Shared section opens and the lists are missing or older than [`FRESH_FOR`], after a change was
+//! answered, and once after the first finished check of a session, so that the section opens on lists that are there.
+//! After a later check: while the section shows, and behind it when the lists are used and older than [`BEHIND_FOR`].
+//! Never from a draw call: every accessor only reads what is here.
 //!
 //! What the server can do: Change expiry, a link's Password and Leave need server routes that not every server has.
 //! The read asks which it has, once per session ([`Engine::share_routes_for`]; only what is not answered yet is asked
@@ -88,6 +89,8 @@ mod shared_safety;
 
 /// Lists this recent are not read again when the Shared section opens.
 pub const FRESH_FOR: Duration = Duration::from_secs(30);
+/// Nor after a finished check while another section shows: a check ends every half minute.
+const BEHIND_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The owner's row in People with access. Never an invite's id (those are UUIDs).
 pub const OWNER: &str = "owner";
@@ -114,6 +117,12 @@ pub struct EngineSharedSource<C: CredentialStores> {
     asked: bool,
     /// The ids (an invitation's, a person's) with a change on its way: one change per id at a time.
     changing: HashSet<String>,
+    /// The ids whose change Beebeeb made while the lists still say what was before it: until they were read again.
+    settling: HashSet<String>,
+    /// The ids whose last change did not end well, and whether a part of it was made.
+    failed: HashMap<String, bool>,
+    /// The person asked for the lists (`retry`): once they were read, `failed` is over.
+    by_hand: bool,
     notice: Option<Notice>,
     /// The last change answered was refused and no read has answered since: a failed read keeps saying the change
     /// was not made (or not everywhere). A change Beebeeb made clears it.
@@ -142,6 +151,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     /// How many reads ended, and whether the last one failed.
     only_yours_rev: u64,
     only_yours_failed: bool,
+    /// Changes with every change to `only_yours`, and never goes back (`SharedSource::only_yours_mark`).
+    only_yours_mark: u64,
     /// It failed for want of a connection: asked again once Beebeeb was reached.
     only_yours_unreached: bool,
     /// The folder whose files are being shared: one at a time.
@@ -214,7 +225,7 @@ enum Answer {
 }
 
 impl<C: CredentialStores> EngineSharedSource<C> {
-    /// Nothing is asked until the Shared section opens.
+    /// Nothing is asked until the Shared section opens or a check finished.
     pub fn new(engine: Arc<Engine<C>>) -> Self {
         let (answers, inbox) = mpsc::channel();
         Self {
@@ -230,6 +241,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             again: false,
             asked: false,
             changing: HashSet::new(),
+            settling: HashSet::new(),
+            failed: HashMap::new(),
+            by_hand: false,
             notice: None,
             unmade: None,
             dirty: false,
@@ -245,6 +259,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             only_yours_again: false,
             only_yours_rev: 0,
             only_yours_failed: false,
+            only_yours_mark: 0,
             only_yours_unreached: false,
             sharing: None,
             shared_answer: None,
@@ -262,12 +277,13 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             let _ = answers.send(Answer::OnlyYours(session, read));
             engine.wake_host();
         });
-        self.dirty = true;
+        // Nothing that is drawn says that it is read: a finished check alone never draws the window again.
         self.only_yours_reading = started.is_ok().then_some(session);
         if started.is_err() {
             log("shared: could not start a thread for the files only you can open");
             self.only_yours_failed = true;
             self.only_yours_rev += 1;
+            self.dirty = true;
         }
     }
 
@@ -289,6 +305,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.again = false;
         self.asked = false;
         self.changing.clear();
+        self.settling.clear();
+        self.failed.clear();
+        self.by_hand = false;
         self.inviting.clear();
         self.invite_answers.clear();
         self.unmade = None;
@@ -371,6 +390,10 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             Err(_) => {
                 log("shared: could not start a thread for the lists");
                 self.loaded = Loaded::Failed;
+                // No read will answer: nothing waits for one.
+                self.settling.clear();
+                self.by_hand = false;
+                self.dirty = true;
             }
         }
     }
@@ -382,6 +405,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         if self.changing.contains(id) {
             return false;
         }
+        self.failed.remove(id);
         let (engine, answers, sent_for) = (self.engine.clone(), self.answers.clone(), id.to_string());
         let started = std::thread::Builder::new().name("shared-change".into()).spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.share_change(session, &change)))
@@ -391,6 +415,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         });
         if started.is_err() {
             log("shared: could not start a thread for a change");
+            self.failed.insert(id.to_string(), false);
             return self.refuse(Notice::ChangeRefused);
         }
         self.changing.insert(id.to_string());
@@ -408,8 +433,9 @@ impl<C: CredentialStores> EngineSharedSource<C> {
     /// `true`: something the view draws may differ now. A read that says what is held already is no change (a redraw
     /// of the whole window is dear on a PC without a graphics card).
     fn take_in(&mut self, answer: Answer) -> bool {
-        // The lists' revision: a read moves it only when the lists differ.
-        if !matches!(answer, Answer::Read(..)) {
+        // The lists' revision: a read moves it only when the lists differ, and the files only the person can open are not
+        // in them.
+        if !matches!(answer, Answer::Read(..) | Answer::OnlyYours(..)) {
             self.rev += 1;
         }
         let now = self.engine.session_turn();
@@ -425,6 +451,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // again.
                 self.read_at = result.is_ok().then(Instant::now);
                 self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
+                let answered = result.as_ref().is_ok_and(|overview| overview.session == now);
                 match result {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
@@ -471,11 +498,20 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 if moved {
                     self.rev += 1;
                 }
+                let mut settled = false;
                 if again && self.engine.has_session() {
+                    // This one may have begun before a change was made: the changes settle with the read that follows.
                     self.read();
+                } else {
+                    settled = !self.settling.is_empty();
+                    self.settling.clear();
+                    if std::mem::take(&mut self.by_hand) && answered {
+                        settled |= !self.failed.is_empty();
+                        self.failed.clear();
+                    }
                 }
                 // A notice is the poll's to report (`pump`).
-                return moved || drawn != (self.loaded(), self.unmade);
+                return moved || settled || drawn != (self.loaded(), self.unmade);
             }
             Answer::Named => self.name_folders(),
             Answer::Changed(id, session, done) => {
@@ -485,9 +521,15 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 match done {
                     // Beebeeb made this change: an earlier refusal is no longer what a failed read is about.
-                    Ok(()) => self.unmade = None,
+                    Ok(()) => {
+                        self.unmade = None;
+                        self.settling.insert(id);
+                    }
                     Err(kind) => {
                         log(format!("shared: a change was not made ({kind})"));
+                        self.failed.insert(id, kind == ShareChangeError::Partly);
+                        // Lists asked for by hand before this answer are not about it.
+                        self.by_hand = false;
                         self.notice = Some(match kind {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
@@ -538,6 +580,8 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     self.only_yours_read();
                     return true;
                 }
+                // Read after every finished check: one that says the same draws the same.
+                let mut moved = self.only_yours_failed != result.is_err();
                 self.only_yours_failed = result.is_err();
                 self.only_yours_unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 // One that began before it was asked for again does not count.
@@ -547,7 +591,13 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     self.only_yours_rev += 1;
                 }
                 match result {
-                    Ok(folders) => self.only_yours = folders,
+                    Ok(folders) => {
+                        if self.only_yours != folders {
+                            self.only_yours = folders;
+                            self.only_yours_mark += 1;
+                            moved = true;
+                        }
+                    }
                     Err(kind) => {
                         if kind != AccountCallError::NotSignedIn {
                             log(format!("shared: the files only you can open did not load ({kind})"));
@@ -558,6 +608,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 if !self.only_yours.is_empty() && self.current().is_none() && self.reading.is_none() {
                     self.read();
                 }
+                return moved;
             }
             Answer::Shared(root, session, done) => {
                 // Forgotten with its session. A session that was only written again is still the same person's: the
@@ -577,6 +628,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                                 self.only_yours.retain(|f| f.root_id != root);
                             }
                         }
+                        self.only_yours_mark += 1;
                         self.dirty = true;
                     }
                     Err(kind) => log(format!("shared: sharing did not end well ({kind:?})")),
@@ -636,6 +688,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
     fn retry(&mut self) {
         self.read_at = None;
+        self.by_hand = self.engine.has_session();
         self.opened();
     }
     fn invitations(&self) -> Vec<Invitation> {
@@ -706,6 +759,16 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
                 can_edit: access == Access::Edit,
             },
         )
+    }
+
+    fn access_changing(&self, person: &str) -> bool {
+        self.changing.contains(person) || self.settling.contains(person)
+    }
+    fn access_failed(&self, person: &str) -> bool {
+        self.failed.contains_key(person)
+    }
+    fn access_failed_partly(&self, person: &str) -> bool {
+        self.failed.get(person) == Some(&true)
     }
 
     /// Sent once per press (the view confirmed it, DW-0512b), for a person (never the owner) of a share in the
@@ -901,6 +964,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.only_yours_failed
     }
 
+    fn only_yours_mark(&self) -> Option<u64> {
+        Some(self.only_yours_mark)
+    }
+
     /// One folder at a time.
     fn share_these(&mut self, root_id: &str, item_ids: &[String], shown: &OnlyYours) -> bool {
         if self.sharing.is_some() {
@@ -951,10 +1018,12 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         }
         // The list here says so at once; the read after the answer says what was written down.
         if let Some(folder) = self.only_yours.iter_mut().find(|folder| folder.root_id == root_id) {
-            for item in folder.items.iter_mut().filter(|item| item_ids.contains(&item.id)) {
+            let answered: HashSet<&String> = item_ids.iter().collect();
+            for item in folder.items.iter_mut().filter(|item| answered.contains(&item.id)) {
                 item.not_now = true;
             }
         }
+        self.only_yours_mark += 1;
         self.dirty = true;
         true
     }
@@ -1017,15 +1086,22 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         (self.unreached && self.wants_the_lists() && self.reading.is_none()) || (self.only_yours_unreached && self.only_yours_reading.is_none())
     }
 
-    /// A finished check: lists that are used in this session are read again; otherwise the next opening reads.
-    fn refresh(&mut self) {
+    /// A finished check: the lists on the screen are read again, and those used behind another section once they are older
+    /// than [`BEHIND_FOR`]. Lists that are not here yet are read once, so that the section opens on them; later the next
+    /// opening reads.
+    fn refresh(&mut self, shown: bool) {
         if !self.engine.has_session() {
             return;
         }
-        if self.wants_the_lists() {
-            self.read();
-        } else {
+        if self.current().is_none() {
+            // Beebeeb was just reached: one that answered with an error is left to the next opening.
+            if self.reading.is_none() && matches!(self.loaded, Loaded::Loading | Loaded::Offline) {
+                self.read();
+            }
+        } else if !self.wants_the_lists() {
             self.read_at = None;
+        } else if shown || self.read_at.is_none_or(|at| at.elapsed() >= BEHIND_FOR) {
+            self.read();
         }
     }
 
@@ -1033,9 +1109,15 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         let mut changed = std::mem::take(&mut self.dirty);
         // The session moved on since the lists were read: they go now, on the window's side.
         if self.held.is_some() && self.current().is_none() {
-            // Only written again: the question about files only the person can open, and a share on its way, go on.
+            // Only written again: the question about files only the person can open, and a share on its way, go on. So
+            // do lists somebody looked at: they are read again for the session as it is now.
             if self.engine.has_session() {
+                let looked_at = self.asked;
                 self.forget_the_lists();
+                if looked_at {
+                    self.asked = true;
+                    self.read();
+                }
             } else {
                 self.forget();
             }
@@ -1063,6 +1145,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     fn forget(&mut self) {
         self.forget_the_lists();
         self.only_yours.clear();
+        self.only_yours_mark += 1;
         self.only_yours_reading = None;
         self.only_yours_again = false;
         self.only_yours_rev = 0;

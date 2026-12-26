@@ -4,10 +4,11 @@
 //!
 //! In order:
 //! - The code page and the review (DW-A12, DW-A13): `find_sign_in_request` asks the engine for the request a code names
-//!   ([`Engine::find_sign_in_request_for`]) and waits for it on the window's thread, as `step_up` does (the trait
-//!   answers at once), bounded by the engine client's 30 s. A code this PC already holds is answered from that
-//!   request with no network: Beebeeb counts every miss as a guess, and the review asks again on each edit of the
-//!   code. Each request found gets an id of this PC's own (`req-<n>`), never derived from the code.
+//!   ([`Engine::find_sign_in_request_for`]); the page's press does it on a worker (`account_approve_look_up`) and the
+//!   window's poll takes the answer in, bounded by the engine client's 30 s. A code this PC already holds is answered
+//!   from that request with no network, and the review never asks Beebeeb whether a typed code is its own
+//!   (`account_approve_is_code_of`): Beebeeb counts every miss as a guess. Each request found gets an id of this PC's
+//!   own (`req-<n>`), never derived from the code.
 //! - Approve (DW-A14): the press stamps the session and the account. Nothing is asked while a person's call may not
 //!   run (a locked screen, a closed vault, another session: [`Engine::sign_in_approval_allowed_for`]) or for an empty
 //!   password. Windows Hello is asked FIRST, with its own line ([`APPROVE_REASON`]); the password and the code wait in
@@ -25,7 +26,8 @@
 //!   another one ends the review as expired, with no prompt and nothing sent.
 //!   `cancel_approval` while Windows Hello is up takes the prompt away, wipes the password and claims nothing; once
 //!   Windows said "verified" the approval is on its way and cannot be recalled.
-//! - Deny (DW-A16): core's denial, waited for on the window's thread as the lookup. Expiry (DW-A17):
+//! - Deny (DW-A16): core's denial, on a worker as the lookup (`account_approve_deny`). When Beebeeb says the request is
+//!   gone while this PC's own approval of it is on its way, the approval's ending says which it was. Expiry (DW-A17):
 //!   `sign_in_request_gone` reads the request's own expiry, with no network; a timer wakes the window when it passes.
 //!
 //! Must not: log the code, the password, a request's facts or a server's words (only fixed words); keep the password
@@ -65,21 +67,21 @@ struct Held {
     shown: SignInRequest,
     /// Core's request: taken by the approval when Windows Hello verified.
     found: Option<FoundRequest>,
-    /// The code, for a Deny and for answering the same code again without asking Beebeeb.
-    deny: DenyHandle,
+    /// The code, for a Deny (a worker borrows it) and for answering the same code again without asking Beebeeb.
+    deny: Arc<DenyHandle>,
     /// When the request runs out (Unix seconds), when Beebeeb's time read.
     expires_at: Option<i64>,
     /// What Beebeeb said about the request at the lookup the review shows: a retry's lookup must say the same.
     facts: RequestFacts,
 }
 
-/// An approval that was begun. While Windows Hello is up it holds what the approval needs; once Windows said
+/// An approval that was begun. Until Windows Hello has answered it holds what the approval needs; once Windows said
 /// "verified" it holds nothing (the worker has it).
 struct Begun {
     id: String,
     made_for: Stamp,
-    /// The number of the Windows Hello prompt it asked: an answer of an earlier prompt (one taken away, for the
-    /// same request) is never this one's.
+    /// The number of the Windows Hello prompt it asks (a retry's lookup before it has the same one): an answer of an
+    /// earlier prompt (one taken away, for the same request) is never this one's.
     prompt: u64,
     waiting: Option<Waiting>,
 }
@@ -101,8 +103,33 @@ impl Drop for Waiting {
     }
 }
 
-/// What the prompt's thread and the approval's worker send back.
+/// A denial that is out.
+struct Denying {
+    id: String,
+    made_for: Stamp,
+    /// Since when Beebeeb says the request is gone, while this PC's own approval of it is still on its way.
+    gone: Option<Instant>,
+}
+
+/// What the prompt's thread and the workers send back.
 enum Inner {
+    Found {
+        serial: u64,
+        made_for: Stamp,
+        result: Result<FoundRequest, ApproveError>,
+    },
+    /// The request of a retry, asked for again; `prompt` as in [`Begun`].
+    Again {
+        id: String,
+        made_for: Stamp,
+        prompt: u64,
+        result: Result<FoundRequest, ApproveError>,
+    },
+    Denied {
+        id: String,
+        made_for: Stamp,
+        result: Result<(), ApproveError>,
+    },
     Hello {
         id: String,
         made_for: Stamp,
@@ -131,6 +158,12 @@ pub(super) struct ApproveCalls {
     /// as a toast once the window is open again (`account_approve_tell_late`). Wiped unsaid for another account, a
     /// sign-out or a closed vault.
     late: Option<(Stamp, Approval)>,
+    /// The number of the lookup that was started last, and its answer until the page takes it.
+    lookups: u64,
+    looked: Option<Lookup>,
+    /// The denial that is out, and how the last one ended until the page takes it.
+    denying: Option<Denying>,
+    denied: Option<(String, Denial)>,
     hello: Box<dyn HelloPrompter>,
     tx: mpsc::Sender<Inner>,
     rx: mpsc::Receiver<Inner>,
@@ -147,6 +180,10 @@ impl Default for ApproveCalls {
             ready: VecDeque::new(),
             approved_here: Vec::new(),
             late: None,
+            lookups: 0,
+            looked: None,
+            denying: None,
+            denied: None,
             // No prompt until the shell hands one over (`with_approval_window`): no approval either.
             hello: Box::new(NoHello),
             tx,
@@ -291,6 +328,24 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         self.account_approve.forget_other(&now);
         while let Ok(inner) = self.account_approve.rx.try_recv() {
             match inner {
+                Inner::Found {
+                    serial,
+                    made_for,
+                    result,
+                } => {
+                    // Held whichever press asked for it: the same code is not asked of Beebeeb again.
+                    let lookup = self.account_approve_found(made_for, result);
+                    if serial == self.account_approve.lookups {
+                        self.account_approve.looked = Some(lookup);
+                    }
+                }
+                Inner::Again {
+                    id,
+                    made_for,
+                    prompt,
+                    result,
+                } => self.account_approve_again((id, made_for, prompt), result),
+                Inner::Denied { id, made_for, result } => self.account_approve_denied(&id, &made_for, result),
                 Inner::Hello {
                     id,
                     made_for,
@@ -429,7 +484,56 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         }
     }
 
-    pub(super) fn account_approve_find_sign_in_request(&mut self, code: &str) -> Lookup {
+    /// The code a press on the code page looks up. `None`: Beebeeb is asked on a worker, and the answer comes through
+    /// [`Self::account_approve_lookup_answer`].
+    pub(super) fn account_approve_look_up(&mut self, code: &str) -> Option<Lookup> {
+        if let Some(known) = self.account_approve_known(code) {
+            return Some(known);
+        }
+        let made_for = stamp(&self.engine);
+        let calls = &mut self.account_approve;
+        calls.lookups += 1;
+        calls.looked = None;
+        let serial = calls.lookups;
+        let (engine, tx) = (self.engine.clone(), calls.tx.clone());
+        // A copy that is wiped with the worker.
+        let code = Zeroizing::new(code.to_owned());
+        let started = std::thread::Builder::new()
+            .name("account-approve-lookup".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.find_sign_in_request_for(made_for.0, &code)
+                }))
+                .unwrap_or(Err(ApproveError::Offline));
+                let _ = tx.send(Inner::Found {
+                    serial,
+                    made_for,
+                    result,
+                });
+                engine.wake_host();
+            });
+        if started.is_err() {
+            log("account: could not start a thread for a lookup");
+            return Some(Lookup::Offline);
+        }
+        None
+    }
+
+    /// The answer of the lookup that was started last, once.
+    pub(super) fn account_approve_lookup_answer(&mut self) -> Option<Lookup> {
+        self.account_approve_take_in();
+        self.account_approve.looked.take()
+    }
+
+    /// Whether `code` is the code of the held request `request`: no network, and no guess at Beebeeb.
+    pub(super) fn account_approve_is_code_of(&self, request: &str, code: &str) -> bool {
+        self.account_approve
+            .held(request, &stamp(&self.engine))
+            .is_some_and(|held| held.deny.code_matches(code))
+    }
+
+    /// What is answered without asking Beebeeb: a code this PC already holds, or no open session.
+    fn account_approve_known(&mut self, code: &str) -> Option<Lookup> {
         let now = stamp(&self.engine);
         self.account_approve.forget_other(&now);
         // A code this PC already holds: its request, with no network.
@@ -439,12 +543,23 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             .iter()
             .find(|held| held.deny.code_matches(code))
         {
-            return Lookup::Found(held.shown.clone());
+            return Some(Lookup::Found(held.shown.clone()));
         }
-        if !self.open() {
-            return Lookup::Refused;
+        (!self.open()).then_some(Lookup::Refused)
+    }
+
+    pub(super) fn account_approve_find_sign_in_request(&mut self, code: &str) -> Lookup {
+        if let Some(known) = self.account_approve_known(code) {
+            return known;
         }
-        let found = match self.engine.find_sign_in_request_for(now.0, code) {
+        let now = stamp(&self.engine);
+        let result = self.engine.find_sign_in_request_for(now.0, code);
+        self.account_approve_found(now, result)
+    }
+
+    /// A lookup's answer, for the press made under `now`: the request found is held for the review.
+    fn account_approve_found(&mut self, now: Stamp, result: Result<FoundRequest, ApproveError>) -> Lookup {
+        let found = match result {
             Ok(found) => found,
             Err(ApproveError::NotFound) => return Lookup::NotFound,
             Err(ApproveError::Offline) => return Lookup::Offline,
@@ -465,7 +580,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             id: id.clone(),
             made_for: now,
             shown: shown.clone(),
-            deny: found.deny_handle(),
+            deny: Arc::new(found.deny_handle()),
             found: Some(found),
             expires_at: left.map(|left| unix_now + left),
             facts,
@@ -537,61 +652,106 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             return;
         }
         // A request whose last approval did not get as far as the claim was consumed by it: Beebeeb is asked for it
-        // again (a code that is live is no guess). That answer is approved only when it is the request the review
-        // shows: what Beebeeb says about it now (the device, the place, the expiry) must be what it said then.
+        // again, on a worker (a code that is live is no guess). That answer is approved only when it is the request the
+        // review shows: what Beebeeb says about it now (the device, the place, the expiry) must be what it said then.
         let consumed = self
             .account_approve
             .held(request, &now)
             .is_some_and(|held| held.found.is_none());
-        if consumed {
-            let again = match self.engine.find_sign_in_request_for(now.0, code) {
-                Ok(found) => Ok(found),
-                Err(ApproveError::NotFound) => Err(Approval::Expired),
-                Err(ApproveError::Offline) => Err(Approval::Offline),
-                Err(error) => Err(approval_of(Err(error))),
-            };
-            match again {
-                Ok(found) => {
-                    let held = self
-                        .account_approve
-                        .held
-                        .iter_mut()
-                        .find(|held| held.id == request && held.made_for == now);
-                    match held {
-                        Some(held) if held.facts == found.facts() => held.found = Some(found),
-                        Some(_) => {
-                            // Not the request on screen: the review ends, and the code is asked again from the start.
-                            self.account_approve
-                                .held
-                                .retain(|held| !(held.id == request && held.made_for == now));
-                            self.account_approve.say(now, request, Approval::Expired);
-                            self.engine.wake_host();
-                            return;
-                        }
-                        None => {
-                            self.account_approve.say(now, request, Approval::Expired);
-                            self.engine.wake_host();
-                            return;
-                        }
-                    }
-                }
-                Err(answer) => {
-                    self.account_approve.say(now, request, answer);
-                    self.engine.wake_host();
-                    return;
-                }
-            }
-        }
         let calls = &mut self.account_approve;
-        let mut waiting = Waiting {
-            typed: Zeroizing::new(code.to_owned()),
-            password: Zeroizing::new(password.for_opaque().to_vec()),
-            cancel: None,
-        };
         calls.prompts += 1;
         let prompt = calls.prompts;
-        let (tx, engine, id, mine) = (calls.tx.clone(), self.engine.clone(), request.to_owned(), now.clone());
-        // Windows Hello first. Its answer only goes down the channel; the approval starts on the window's thread.
+        calls.begun = Some(Begun {
+            id: request.to_owned(),
+            made_for: now.clone(),
+            prompt,
+            waiting: Some(Waiting {
+                typed: Zeroizing::new(code.to_owned()),
+                password: Zeroizing::new(password.for_opaque().to_vec()),
+                cancel: None,
+            }),
+        });
+        if !consumed {
+            self.account_approve_ask_hello();
+            return;
+        }
+        let (engine, tx, id) = (self.engine.clone(), calls.tx.clone(), request.to_owned());
+        let (code, made_for) = (Zeroizing::new(code.to_owned()), now.clone());
+        let started = std::thread::Builder::new()
+            .name("account-approve-again".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.find_sign_in_request_for(made_for.0, &code)
+                }))
+                .unwrap_or(Err(ApproveError::Offline));
+                let _ = tx.send(Inner::Again {
+                    id,
+                    made_for,
+                    prompt,
+                    result,
+                });
+                engine.wake_host();
+            });
+        if started.is_err() {
+            log("account: could not start a thread for a lookup");
+            self.account_approve.begun = None;
+            self.account_approve.say(now, request, Approval::Offline);
+            self.engine.wake_host();
+        }
+    }
+
+    /// Beebeeb's answer about the request of a retry (`of`: the request, the stamp and the number of the approval that
+    /// was begun). Windows Hello is asked only when it is still the one the review shows.
+    fn account_approve_again(&mut self, of: (String, Stamp, u64), result: Result<FoundRequest, ApproveError>) {
+        let (id, made_for, prompt) = of;
+        let calls = &mut self.account_approve;
+        // Cancelled meanwhile, its password wiped, or of a session that is over: nothing is asked.
+        let waits = calls.begun.as_ref().is_some_and(|begun| {
+            begun.id == id && begun.made_for == made_for && begun.prompt == prompt && begun.waiting.is_some()
+        });
+        if !waits {
+            return;
+        }
+        let ended = match result {
+            Ok(found) => {
+                let held = calls
+                    .held
+                    .iter_mut()
+                    .find(|held| held.id == id && held.made_for == made_for);
+                match held {
+                    Some(held) if held.facts == found.facts() => {
+                        held.found = Some(found);
+                        None
+                    }
+                    // Not the request on screen: the review ends, and the code is asked again from the start.
+                    _ => {
+                        calls
+                            .held
+                            .retain(|held| !(held.id == id && held.made_for == made_for));
+                        Some(Approval::Expired)
+                    }
+                }
+            }
+            Err(error) => Some(approval_of(Err(error))),
+        };
+        match ended {
+            Some(answer) => {
+                calls.begun = None;
+                calls.say(made_for, &id, answer);
+            }
+            None => self.account_approve_ask_hello(),
+        }
+    }
+
+    /// Windows Hello for the approval that was begun, first of all. Its answer only goes down the channel; the approval
+    /// starts on the window's thread.
+    fn account_approve_ask_hello(&mut self) {
+        let calls = &mut self.account_approve;
+        let Some(begun) = calls.begun.as_ref() else {
+            return;
+        };
+        let (request, now, prompt) = (begun.id.clone(), begun.made_for.clone(), begun.prompt);
+        let (tx, engine, id, mine) = (calls.tx.clone(), self.engine.clone(), request.clone(), now.clone());
         let asked = calls.hello.start(Box::new(move |result| {
             let _ = tx.send(Inner::Hello {
                 id,
@@ -603,17 +763,13 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         }));
         match asked {
             Ok(cancel) => {
-                waiting.cancel = Some(cancel);
-                calls.begun = Some(Begun {
-                    id: request.to_owned(),
-                    made_for: now,
-                    prompt,
-                    waiting: Some(waiting),
-                });
+                if let Some(waiting) = calls.begun.as_mut().and_then(|begun| begun.waiting.as_mut()) {
+                    waiting.cancel = Some(cancel);
+                }
             }
             Err(()) => {
-                drop(waiting);
-                calls.say(now, request, Approval::NoHello);
+                calls.begun = None;
+                calls.say(now, &request, Approval::NoHello);
                 self.engine.wake_host();
             }
         }
@@ -622,7 +778,14 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
     pub(super) fn account_approve_approval_answer(&mut self) -> Option<(String, Approval)> {
         self.account_approve_take_in();
         let now = stamp(&self.engine);
-        while let Some((made_for, id, answer)) = self.account_approve.ready.pop_front() {
+        let calls = &mut self.account_approve;
+        // The ending of a request that is being denied says how the denial ended: it waits for that.
+        while let Some(at) = calls
+            .ready
+            .iter()
+            .position(|(_, id, _)| calls.denying.as_ref().is_none_or(|denying| denying.id != *id))
+        {
+            let (made_for, id, answer) = calls.ready.remove(at)?;
             if made_for == now {
                 return Some((id, answer));
             }
@@ -643,49 +806,124 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         }
     }
 
-    pub(super) fn account_approve_deny_sign_in(&mut self, request: &str) -> Denial {
+    /// Deny. `None`: Beebeeb is told on a worker, and how it ended comes through
+    /// [`Self::account_approve_denial_answer`].
+    pub(super) fn account_approve_deny(&mut self, request: &str) -> Option<Denial> {
         self.account_approve_take_in();
         let now = stamp(&self.engine);
         if self.account_approve.took_approved(request, &now) {
-            return Denial::ApprovedHere;
+            return Some(Denial::ApprovedHere);
         }
-        let Some(held) = self.account_approve.held(request, &now) else {
-            return Denial::Expired;
+        let Some(deny) = self.account_approve.held(request, &now).map(|held| held.deny.clone()) else {
+            return Some(Denial::Expired);
         };
         if !self.open() {
             // Nothing was sent: the request is still open.
-            return Denial::Offline;
+            return Some(Denial::Offline);
         }
-        match self.engine.deny_sign_in_for(now.0, &held.deny) {
-            Ok(()) => {
-                self.account_approve.held.retain(|held| held.id != request);
-                Denial::Denied
-            }
+        let calls = &mut self.account_approve;
+        calls.denied = None;
+        calls.denying = Some(Denying {
+            id: request.to_owned(),
+            made_for: now.clone(),
+            gone: None,
+        });
+        let (engine, tx, id) = (self.engine.clone(), calls.tx.clone(), request.to_owned());
+        let started = std::thread::Builder::new()
+            .name("account-approve-deny".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.deny_sign_in_for(now.0, &deny)
+                }))
+                .unwrap_or(Err(ApproveError::Offline));
+                let _ = tx.send(Inner::Denied {
+                    id,
+                    made_for: now,
+                    result,
+                });
+                engine.wake_host();
+            });
+        if started.is_err() {
+            log("account: could not start a thread for a refusal");
+            self.account_approve.denying = None;
+            return Some(Denial::Offline);
+        }
+        None
+    }
+
+    /// Beebeeb's answer to a denial.
+    fn account_approve_denied(&mut self, id: &str, made_for: &Stamp, result: Result<(), ApproveError>) {
+        let calls = &mut self.account_approve;
+        if result.is_ok() {
+            calls.held.retain(|held| held.id != id);
+        }
+        let Some(denying) = calls
+            .denying
+            .as_mut()
+            .filter(|denying| denying.id == id && denying.made_for == *made_for)
+        else {
+            return;
+        };
+        let ended = match result {
+            Ok(()) => Denial::Denied,
             Err(ApproveError::NotFound) => {
-                // Gone. When this PC's own approval of it is on its way, its ending says which it was.
-                let in_flight = self
-                    .account_approve
-                    .begun
-                    .as_ref()
-                    .is_some_and(|begun| begun.id == request && begun.waiting.is_none());
-                if in_flight {
-                    let began = Instant::now();
-                    while self.account_approve.begun.as_ref().is_some_and(|b| b.id == request)
-                        && began.elapsed() < APPROVAL_SETTLES_WITHIN
-                    {
-                        std::thread::sleep(Duration::from_millis(20));
-                        self.account_approve_take_in();
-                    }
-                }
-                self.account_approve.held.retain(|held| held.id != request);
-                if self.account_approve.took_approved(request, &now) {
-                    Denial::ApprovedHere
-                } else {
-                    Denial::Expired
-                }
+                // Gone. This PC's own approval of it may be on its way: `account_approve_gone` says which it was.
+                denying.gone = Some(Instant::now());
+                return;
             }
             // Not sent, or not taken: the request is still open.
             Err(_) => Denial::Offline,
+        };
+        calls.denying = None;
+        calls.denied = Some((id.to_owned(), ended));
+    }
+
+    /// The request of the denial that is out is gone at Beebeeb: how it ended, once this PC's own approval of it has
+    /// ended (waited for [`APPROVAL_SETTLES_WITHIN`] at most), or at once when none is on its way.
+    fn account_approve_gone(&mut self) {
+        let calls = &mut self.account_approve;
+        let Some(denying) = calls.denying.as_ref() else {
+            return;
+        };
+        let Some(since) = denying.gone else {
+            return;
+        };
+        let in_flight = calls
+            .begun
+            .as_ref()
+            .is_some_and(|begun| begun.id == denying.id && begun.waiting.is_none());
+        if in_flight && since.elapsed() < APPROVAL_SETTLES_WITHIN {
+            return;
+        }
+        let Some(Denying { id, made_for, .. }) = calls.denying.take() else {
+            return;
+        };
+        calls.held.retain(|held| held.id != id);
+        let ended = if calls.took_approved(&id, &made_for) {
+            Denial::ApprovedHere
+        } else {
+            Denial::Expired
+        };
+        calls.denied = Some((id, ended));
+    }
+
+    /// How the denial that was started last ended, once, with the id of its request.
+    pub(super) fn account_approve_denial_answer(&mut self) -> Option<(String, Denial)> {
+        self.account_approve_take_in();
+        self.account_approve_gone();
+        self.account_approve.denied.take()
+    }
+
+    pub(super) fn account_approve_deny_sign_in(&mut self, request: &str) -> Denial {
+        if let Some(ended) = self.account_approve_deny(request) {
+            return ended;
+        }
+        // The worker always answers, and the wait for an approval on its way is bounded.
+        loop {
+            if let Some((_, ended)) = self.account_approve_denial_answer() {
+                return ended;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

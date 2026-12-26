@@ -324,8 +324,10 @@ pub struct OnlyYoursItem {
     pub can_share: Result<(), WhyNot>,
     /// The person answered "Not now" to it, or left it out: only the window People lists it.
     pub not_now: bool,
-    /// It was moved in, not made there.
+    /// It was moved in on this computer, not made there.
     pub moved: bool,
+    /// It was in the folder already, or came from another device.
+    pub found: bool,
     pub size_bytes: i64,
     /// When it came in, in seconds. `None`: not known.
     pub added_at: Option<i64>,
@@ -427,34 +429,36 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// Everything Shared shows (see [`SharesOverview`]): five reads, every name decrypted here. No session in memory,
+    /// Everything Shared shows (see [`SharesOverview`]): five reads at once, every name decrypted here. No session in memory,
     /// or a session that changed while the call ran: [`AccountCallError::NotSignedIn`], and the answer is dropped.
     pub fn shares_overview(&self) -> Result<SharesOverview, AccountCallError> {
         let (token, key, owner_email, session) = self.share_session().ok_or(AccountCallError::NotSignedIn)?;
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| AccountCallError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
+        // Side by side: the lists are there after the slowest answer, not after all of them.
         let read = self.runtime.block_on(async {
-            let mut bodies = Vec::with_capacity(5);
-            for path in [INCOMING, SENT, MINE, FILE_REQUESTS_PATH] {
-                bodies.push(fetch(base, &client, &token, path).await?);
-            }
-            // A server without folder links has none to list.
-            let folder_links = fetch_folder_links(base, &client, &token).await?;
-            bodies.push(folder_links.unwrap_or_else(|| json!({})));
-            Ok::<_, AccountCallError>(bodies)
+            tokio::try_join!(
+                fetch(base, &client, &token, INCOMING),
+                fetch(base, &client, &token, SENT),
+                fetch(base, &client, &token, MINE),
+                fetch(base, &client, &token, FILE_REQUESTS_PATH),
+                fetch_folder_links(base, &client, &token),
+            )
         });
-        let bodies = read?;
+        let (incoming, sent, mine, requests, folder_links) = read?;
+        // A server without folder links has none to list.
+        let folder_links = folder_links.unwrap_or_else(|| json!({}));
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
-        let (folders, folder_names_due) = self.folder_names_here(session, &bodies[0]);
+        let (folders, folder_names_due) = self.folder_names_here(session, &incoming);
         drop(token);
         let master = MasterKey::from_bytes(*key);
-        let by_me = sent_shares(&bodies[1], &key);
+        let by_me = sent_shares(&sent, &key);
         let mut overview = SharesOverview {
             session,
             owner_email,
-            incoming: list(&bodies[0], "invites")
+            incoming: list(&incoming, "invites")
                 .filter_map(|i| incoming_share(i, &master))
                 .map(|mut item| {
                     if let Some(name) = folders.get(&item.invite_id) {
@@ -464,9 +468,9 @@ impl<C: CredentialStores> Engine<C> {
                 })
                 .collect(),
             folder_names_due,
-            links: owned_links(&bodies[2], &bodies[4], &by_me, &key),
+            links: owned_links(&mine, &folder_links, &by_me, &key),
             by_me,
-            requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
+            requests: list(&requests, "file_requests").filter_map(request_row).collect(),
         };
         self.mark_folder_links(session, &mut overview.links);
         // The hand-over, as the Trash listing's: only while the session in memory is the very one the token and the
@@ -584,11 +588,11 @@ impl<C: CredentialStores> Engine<C> {
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| AccountCallError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
         let (sent, mine, links) = self.runtime.block_on(async {
-            Ok::<_, AccountCallError>((
-                fetch(base, &client, &token, SENT).await?,
-                fetch(base, &client, &token, MINE).await?,
-                fetch_folder_links(base, &client, &token).await?,
-            ))
+            tokio::try_join!(
+                fetch(base, &client, &token, SENT),
+                fetch(base, &client, &token, MINE),
+                fetch_folder_links(base, &client, &token),
+            )
         })?;
         // Keys of a shared folder cannot be stored for this account yet: there is nothing to ask.
         let Some(links) = links else {
@@ -617,10 +621,12 @@ impl<C: CredentialStores> Engine<C> {
         for folder in &mut folders {
             let ids: Vec<String> = folder.items.iter().map(|item| item.id.clone()).collect();
             let wanted: HashSet<String> = ids.iter().cloned().collect();
+            let custody = format!("{SHARED_FOLDERS}/{}", folder.root_id);
             let read = self.runtime.block_on(async {
-                let custody = fetch(base, &client, &token, &format!("{SHARED_FOLDERS}/{}", folder.root_id)).await?;
-                let wraps = stored_wraps(base, &client, &token, &folder.root_id, &wanted).await?;
-                Ok::<_, AccountCallError>((custody, wraps))
+                tokio::try_join!(
+                    fetch(base, &client, &token, &custody),
+                    stored_wraps(base, &client, &token, &folder.root_id, &wanted),
+                )
             });
             if !self.session_is_still(session, &key) {
                 return Err(AccountCallError::NotSignedIn);
@@ -712,13 +718,14 @@ impl<C: CredentialStores> Engine<C> {
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareRefused::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
         // The question is asked of the server again: the people, what they may do, the link and the folder's name.
+        let custody = format!("{SHARED_FOLDERS}/{root_id}");
         let fresh = self.runtime.block_on(async {
-            Ok::<_, AccountCallError>((
-                fetch(base, &client, &token, SENT).await?,
-                fetch(base, &client, &token, MINE).await?,
-                fetch_folder_links(base, &client, &token).await?,
-                fetch(base, &client, &token, &format!("{SHARED_FOLDERS}/{root_id}")).await?,
-            ))
+            tokio::try_join!(
+                fetch(base, &client, &token, SENT),
+                fetch(base, &client, &token, MINE),
+                fetch_folder_links(base, &client, &token),
+                fetch(base, &client, &token, &custody),
+            )
         });
         let (sent, mine, links, custody) = fresh.map_err(read_refusal)?;
         let links = links.ok_or(ShareRefused::Refused)?;
@@ -726,30 +733,21 @@ impl<C: CredentialStores> Engine<C> {
             return Err(ShareRefused::NotSignedIn);
         }
         // Every id is one the question listed as sharable, and its key is provable here now.
+        let listed = by_id(&shown.items);
+        let mut chosen: HashSet<&str> = HashSet::new();
         let mut wanted = Vec::new();
         for id in item_ids {
-            let Some(item) = shown.items.iter().find(|item| &item.id == id) else {
+            let Some(item) = listed.get(id.as_str()) else {
                 return Err(ShareRefused::Changed);
             };
-            if item.can_share.is_err() || wanted.iter().any(|(known, _)| known == id) {
+            if item.can_share.is_err() || !chosen.insert(id.as_str()) {
                 return Err(ShareRefused::Changed);
             }
             wanted.push((id.clone(), item.is_folder));
         }
         // A folder left out of the question takes everything in it along.
-        for folder in &shown.items {
-            if !folder.is_folder || folder.can_share.is_err() || item_ids.iter().any(|id| id == &folder.id) {
-                continue;
-            }
-            let below = format!("{}/", folder.rel_path);
-            if wanted.iter().any(|(id, _)| {
-                shown
-                    .items
-                    .iter()
-                    .any(|item| &item.id == id && item.rel_path.starts_with(&below))
-            }) {
-                return Err(ShareRefused::Changed);
-            }
+        if chosen_in_a_folder_left_out(&shown.items, &chosen) {
+            return Err(ShareRefused::Changed);
         }
         let state = self.local_state_for_changes().map_err(share_refusal)?;
         let prepared = state
@@ -762,18 +760,8 @@ impl<C: CredentialStores> Engine<C> {
                     return Err(ShareRefused::Changed);
                 };
                 // The same guard on what is here now: a folder that can be shared by now and was not chosen.
-                for folder in &fresh.items {
-                    if !folder.is_folder || folder.can_share.is_err() || wanted.iter().any(|(id, _)| id == &folder.id) {
-                        continue;
-                    }
-                    let below = format!("{}/", folder.rel_path);
-                    if fresh
-                        .items
-                        .iter()
-                        .any(|item| item.rel_path.starts_with(&below) && wanted.iter().any(|(id, _)| id == &item.id))
-                    {
-                        return Err(ShareRefused::Changed);
-                    }
+                if chosen_in_a_folder_left_out(&fresh.items, &chosen) {
+                    return Err(ShareRefused::Changed);
                 }
                 let same_people = fresh.people.len() == shown.people.len()
                     && shown.people.iter().all(|shown_person| {
@@ -785,11 +773,9 @@ impl<C: CredentialStores> Engine<C> {
                 if !same_people || fresh.by_link != shown.by_link || fresh.folder_name != shown.folder_name {
                     return Err(ShareRefused::Changed);
                 }
+                let here = by_id(&fresh.items);
                 for (id, _) in &wanted {
-                    let Some(shown_item) = shown.items.iter().find(|item| &item.id == id) else {
-                        return Err(ShareRefused::Changed);
-                    };
-                    let Some(fresh_item) = fresh.items.iter().find(|item| &item.id == id) else {
+                    let (Some(shown_item), Some(fresh_item)) = (listed.get(id.as_str()), here.get(id.as_str())) else {
                         return Err(ShareRefused::Changed);
                     };
                     if fresh_item.name != shown_item.name
@@ -801,8 +787,13 @@ impl<C: CredentialStores> Engine<C> {
                     }
                 }
                 let folder_key = custody_key(&custody, &master, root_id).ok_or(ShareRefused::Refused)?;
-                // What is owed right now, by item id: an item no longer owed is not sent.
-                let owed = db.owed_share_keys_to_ask(root_id).map_err(|_| ShareRefused::Refused)?;
+                // What is owed right now, by item id: whether it was made here.
+                let owed: HashMap<String, bool> = db
+                    .owed_share_keys_to_ask(root_id)
+                    .map_err(|_| ShareRefused::Refused)?
+                    .into_iter()
+                    .map(|owed| (owed.item, owed.made_here))
+                    .collect();
                 let mut sealed = Vec::new();
                 let mut pending = Vec::new();
                 for (id, is_folder) in &wanted {
@@ -813,7 +804,7 @@ impl<C: CredentialStores> Engine<C> {
                         return Err(ShareRefused::Changed);
                     }
                     let kind = if entry.is_dir() { KeyKind::Folder } else { KeyKind::File };
-                    let made_here = owed.iter().find(|o| &o.item == id).is_some_and(|o| o.made_here);
+                    let made_here = owed.get(id).copied().unwrap_or(false);
                     let Some(item_key) = owner_keys::publish::provable_key(db, &master, id, kind, made_here)
                         .ok()
                         .flatten()
@@ -940,11 +931,11 @@ impl<C: CredentialStores> Engine<C> {
         }
         if pending.is_empty() && unknown.is_empty() {
             incomplete = false;
-            // What was shown and left out is answered too: not asked about again. What still uploads was no choice.
+            // What was shown and left out is answered too: not asked about again. What could not be shared was no choice.
             let left_out: Vec<&str> = shown
                 .items
                 .iter()
-                .filter(|item| item.can_share != Err(WhyNot::Uploading) && !item_ids.contains(&item.id))
+                .filter(|item| item.can_share.is_ok() && !chosen.contains(item.id.as_str()))
                 .map(|item| item.id.as_str())
                 .collect();
             if !left_out.is_empty()
@@ -1048,6 +1039,31 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
+/// The items of a question by their id.
+fn by_id(items: &[OnlyYoursItem]) -> HashMap<&str, &OnlyYoursItem> {
+    items.iter().map(|item| (item.id.as_str(), item)).collect()
+}
+
+/// Whether an item of `chosen` lies in a listed folder that can be shared and is not in `chosen` itself: without that
+/// folder's key the members would see a folder without a name.
+fn chosen_in_a_folder_left_out(items: &[OnlyYoursItem], chosen: &HashSet<&str>) -> bool {
+    let left_out: HashSet<&str> = items
+        .iter()
+        .filter(|item| item.is_folder && item.can_share.is_ok() && !chosen.contains(item.id.as_str()))
+        .map(|folder| folder.rel_path.as_str())
+        .collect();
+    !left_out.is_empty()
+        && items
+            .iter()
+            .filter(|item| chosen.contains(item.id.as_str()))
+            .any(|item| folders_of(&item.rel_path).any(|above| left_out.contains(above)))
+}
+
+/// The paths of the folders above `rel_path`, the nearest last: `a`, `a/b` for `a/b/c`.
+fn folders_of(rel_path: &str) -> impl Iterator<Item = &str> {
+    rel_path.match_indices('/').map(|(at, _)| &rel_path[..at])
+}
+
 /// The items' wrapped keys, ready to send: (item id, wrapped key), the item ids still owed, and the folder's key.
 type SealedKeys = (Vec<(String, String)>, Vec<String>, FileKey);
 
@@ -1134,6 +1150,7 @@ pub(crate) fn shared_with_somebody(sent: &Value, links: &Value, root: &str, key:
 
 /// Where an item stands with the shared folder `root`: inside it, waiting on a folder that is still moving there, or
 /// elsewhere (outside it, gone, or in the Trash).
+#[derive(Clone, Copy)]
 enum WayUp {
     Inside,
     Waits,
@@ -1196,6 +1213,8 @@ fn only_yours_for(
         folder_name = name.to_string();
     }
     let mut items = Vec::new();
+    // Files of one folder have the same way up.
+    let mut ways: HashMap<Option<String>, WayUp> = HashMap::new();
     for owed in db.owed_share_keys_to_ask(root)? {
         let Some(entry) = db.get_file(&owed.item)? else {
             continue;
@@ -1230,7 +1249,15 @@ fn only_yours_for(
                 owner_keys::ADDED_BY_SOMEONE_ELSE.to_string(),
             ))
         } else {
-            match way_up(db, entry.parent_id.clone(), root)? {
+            let way = match ways.get(&entry.parent_id) {
+                Some(way) => *way,
+                None => {
+                    let way = way_up(db, entry.parent_id.clone(), root)?;
+                    ways.insert(entry.parent_id.clone(), way);
+                    way
+                }
+            };
+            match way {
                 WayUp::Elsewhere => continue,
                 WayUp::Waits => Err(WhyNot::Uploading),
                 WayUp::Inside => {
@@ -1255,21 +1282,22 @@ fn only_yours_for(
             is_folder,
             can_share,
             not_now: owed.not_now,
-            moved: !owed.made_here,
+            moved: !owed.made_here && !owed.found,
+            found: owed.found,
             size_bytes: entry.size_bytes,
-            added_at: owed.noted_at,
+            // The time of such a note is when it was found, not when it came in.
+            added_at: owed.noted_at.filter(|_| !owed.found),
         });
     }
     // A folder that was answered "Not now" is asked about again with what came into it later: without its key the
     // members would see a folder without a name.
-    let asked: Vec<String> = items
+    let asked: HashSet<String> = items
         .iter()
         .filter(|item| !item.not_now && item.can_share.is_ok())
-        .map(|item| item.rel_path.clone())
+        .flat_map(|item| folders_of(&item.rel_path).map(str::to_string))
         .collect();
     for folder in items.iter_mut().filter(|item| item.is_folder && item.not_now) {
-        let below = format!("{}/", folder.rel_path);
-        if asked.iter().any(|path| path.starts_with(&below)) {
+        if asked.contains(&folder.rel_path) {
             folder.not_now = false;
         }
     }

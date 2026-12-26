@@ -11,7 +11,15 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     // Whether the change log last said the item is kept (`cache.rs`). NULL: it said nothing yet. An older version changes
     // the pins and never this.
     ensure_column(conn, "files", "kept_told", "INTEGER")?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS kept_marks (user_id TEXT PRIMARY KEY, marks TEXT NOT NULL);")
+    // Every step of the engine asks what is kept (`cache.rs`, `kept.rs`): these hold only those rows, one index for each
+    // part of the rule.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_files_pinned ON files(pin_state) WHERE pin_state = 'pinned';
+         CREATE INDEX IF NOT EXISTS idx_files_pinned_with_folder
+             ON files(inherited_pin_state) WHERE inherited_pin_state = 'pinned';
+         CREATE INDEX IF NOT EXISTS idx_files_kept_told ON files(kept_told) WHERE kept_told = 1;
+         CREATE TABLE IF NOT EXISTS kept_marks (user_id TEXT PRIMARY KEY, marks TEXT NOT NULL);",
+    )
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

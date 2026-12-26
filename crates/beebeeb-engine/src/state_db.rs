@@ -625,7 +625,7 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
-pub(crate) use files::{RENAME_HOLDS_THE_NAME_ONLY, held_name_in};
+pub(crate) use files::held_name_in;
 pub mod fp_listing;
 // Items an earlier version listed without the right to be moved, told to Finder again.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
@@ -749,6 +749,7 @@ pub use superseded::Superseded;
 // New files and folders in a folder somebody else shared: where they are, and their move.
 mod new_in_share;
 pub use new_in_share::PlaceOfNew;
+mod new_folder_id;
 // Which keys open the content of a shared file's version.
 mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
@@ -777,7 +778,7 @@ pub use types::{
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
-    WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
+    WAITS_FOR_OTHER_UPLOAD, WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
 pub use types::{SERVER_TIME_UNKNOWN, date_is_known};

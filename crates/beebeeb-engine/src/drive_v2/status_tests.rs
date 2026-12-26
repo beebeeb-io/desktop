@@ -44,6 +44,7 @@ fn change(id: &str, file_id: Option<&str>, kind: &'static str, group: &str) -> U
         exits: Vec::new(),
         shared: false,
         new_in_share: false,
+        in_trash: false,
         version: None,
     }
 }
@@ -115,6 +116,12 @@ fn reasons_are_plain_words_and_only_problems_have_one() {
     let waiting = change("3", None, "new_file", "waiting");
     assert_eq!(reason_for(&waiting), None);
     assert!(!is_problem(&waiting));
+    let other_upload = change("9", None, "edit", "other_upload");
+    assert_eq!(
+        reason_for(&other_upload),
+        Some("Another upload of this file isn’t finished yet. Beebeeb tries again by itself.")
+    );
+    assert!(!is_problem(&other_upload), "it goes by itself");
     let rows = sync_problems(&[change("1", Some("f1"), "edit", "gave_up"), waiting]);
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -245,6 +252,23 @@ fn a_problem_is_a_stop_a_block_a_park_or_an_unmarked_upload() {
     assert!(is_problem(&blocked));
     assert!(!is_problem(&change("5", None, "edit", "waiting")));
     assert!(!is_problem(&change("6", None, "new_file", "waiting_for_folder")));
+}
+
+/// A Mac: a new file there was no room for that is in the Trash says how it is sent, and is no problem.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_refused_new_file_in_the_trash_says_how_it_is_sent_and_is_no_problem() {
+    for group in ["quota", "account_refused"] {
+        let mut refused = change("1", Some("f1"), "new_file", group);
+        assert!(is_problem(&refused), "{group}: not in the Trash");
+        refused.in_trash = true;
+        assert_eq!(
+            reason_for(&refused),
+            Some("In the Trash, and only on this Mac. Put it back to send it."),
+            "{group}"
+        );
+        assert!(!is_problem(&refused), "{group}");
+    }
 }
 
 #[test]

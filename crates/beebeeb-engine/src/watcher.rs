@@ -161,6 +161,7 @@ mod put_back;
 mod shared_folder;
 mod trash_hold;
 pub(crate) use trash_hold::TrashHold;
+pub(crate) use trash_hold::HELD_SECS as TRASH_HELD_SECS;
 #[cfg(target_os = "windows")]
 pub(crate) use trash_hold::{HELD_BY_A_PRESS_SECS, QUIET as TRASH_WAITS};
 
@@ -667,6 +668,21 @@ pub fn dispatch_local_create_verdict(
     // a content modify of that file, sent with its base. Only a new file is created (and, on
     // Windows, converted to an unsynced placeholder below).
     if target.file_id.is_some() {
+        if let Some(file_id) = target.file_id.as_deref().filter(|id| bridge.is_request_row(id))
+            && let Some(base) = target.base_version_identifier.as_deref().and_then(|base| base.parse::<i64>().ok())
+        {
+            match bridge.keep_request_edit_beside(sync_root, file_id, path, base) {
+                Ok(true) => {
+                    tracing::info!(source, "upload driver: an edit of a received file is kept as a new file beside it")
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, source, "upload driver: could not keep an edit of a received file beside it")
+                }
+            }
+            // Nothing is queued for the received file itself; the next look finds it agreed and the copy as a new file.
+            return ScanDispatch::NotQueued;
+        }
         return match bridge.queue_finder_modify(target) {
             Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
                 tracing::info!(op_id = %op_id, size, nested, source, "upload driver: queued an edit of a synced file for encrypted upload");

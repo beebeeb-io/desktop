@@ -305,6 +305,129 @@ async fn a_folder_of_forty_put_back_after_its_delete_landed_is_all_live() {
     assert_eq!(restore[0].file_id.as_deref(), Some(OLD));
 }
 
+/// 0.9.6: a folder of 40, 9 downloaded, whose files were deleted one by one, is back before its own delete was handled:
+/// all 40 are live again and nothing is sent.
+#[tokio::test]
+async fn a_folder_of_forty_back_before_its_own_delete_is_all_live() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000003{n:05}");
+    let rel = |n: usize| format!("Reports/f{n:02}.txt");
+    let bytes = |n: usize| format!("f{n:02}");
+    for n in 0..40 {
+        if n < 9 {
+            f.file(&id(n), &rel(n), Some(OLD), FileStatus::Local, 3);
+            f.agreed(&id(n), &sha(bytes(n).as_bytes()));
+        } else {
+            f.file(&id(n), &rel(n), Some(OLD), FileStatus::CloudOnly, 3);
+        }
+    }
+    // Everything has left the disk.
+    f.bridge.trash_hold.delete_arrived();
+    for n in 0..40 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    assert_ne!(f.status(OLD), FileStatus::Trashing, "the folder's own delete is not handled yet");
+    assert_eq!(f.ops().iter().filter(|op| op.kind == OperationKind::TrashFile).count(), 40);
+    // It is put back, with what was downloaded.
+    for n in 0..9 {
+        f.write(&rel(n), bytes(n).as_bytes());
+    }
+    f.bridge.folder_is_back(&f.root, &f.root.join("Reports"), OLD);
+    for n in 0..40 {
+        let expected = if n < 9 { FileStatus::Local } else { FileStatus::CloudOnly };
+        assert_eq!(f.status(&id(n)), expected, "file {n} is live again");
+    }
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+}
+
+/// 0.9.6: a folder is back while the deletes in it still come in: those handled after the first look at it are taken back
+/// at the second one, and a delete after that counts.
+#[tokio::test]
+async fn deletes_handled_after_the_folder_was_seen_back_are_taken_back_too() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000005{n:05}");
+    let rel = |n: usize| format!("Reports/f{n}.txt");
+    for n in 0..6 {
+        f.file(&id(n), &rel(n), Some(OLD), FileStatus::CloudOnly, 3);
+    }
+    let folder = f.root.join("Reports");
+    fs::create_dir_all(&folder).unwrap();
+    f.bridge.trash_hold.delete_arrived();
+    for n in 0..3 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    f.bridge.folder_is_back(&f.root, &folder, OLD);
+    for n in 3..5 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    f.bridge.folder_is_back(&f.root, &folder, OLD);
+    for n in 0..5 {
+        assert_ne!(f.status(&id(n)), FileStatus::Trashing, "file {n} is live again");
+    }
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+
+    f.deleted(&f.root.join(rel(5)), Some(&id(5))).await;
+    assert_eq!(f.status(&id(5)), FileStatus::Trashing);
+    assert_eq!(f.ops().iter().filter(|op| op.kind == OperationKind::TrashFile).count(), 1);
+}
+
+/// 0.9.6: three files deleted in a folder that stays, one of them put back: only that one is live again.
+#[tokio::test]
+async fn one_file_put_back_brings_only_itself() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    let id = |n: usize| format!("00000000-0000-4000-8000-0000004{n:05}");
+    let rel = |n: usize| format!("Reports/f{n}.txt");
+    for n in 0..3 {
+        f.file(&id(n), &rel(n), Some(OLD), FileStatus::Local, 5);
+        f.agreed(&id(n), &sha(b"hello"));
+    }
+    f.bridge.trash_hold.delete_arrived();
+    for n in 0..3 {
+        f.deleted(&f.root.join(rel(n)), Some(&id(n))).await;
+    }
+    let back = f.write(&rel(0), b"hello");
+    names(&back, &id(0));
+    assert!(f.bridge.undo_delete_at(&f.root, &back));
+    assert_eq!(f.status(&id(0)), FileStatus::Local);
+    let left: std::collections::BTreeSet<_> = f
+        .ops()
+        .into_iter()
+        .filter(|op| op.kind == OperationKind::TrashFile)
+        .filter_map(|op| op.file_id)
+        .collect();
+    assert_eq!(left, std::collections::BTreeSet::from([id(1), id(2)]));
+    assert_eq!((f.status(&id(1)), f.status(&id(2))), (FileStatus::Trashing, FileStatus::Trashing));
+}
+
+/// 0.9.6: a deleted folder is put back after the app was started again: it is known by its number on the disk.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_folder_is_known_by_its_number_after_a_restart() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    f.folder(OLD, "Reports", None, FileStatus::Local);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Local, 5);
+    f.agreed(OLD_CHILD, &sha(b"hello"));
+    f.write("Reports/a.txt", b"hello");
+    let reports = f.root.join("Reports");
+    let (number, _) = crate::windows_cf::placeholders::folder_at(&reports).unwrap();
+    f.deleted(&reports, None).await;
+    assert_eq!(f.status(OLD), FileStatus::Trashing);
+    f.db.note_trash_folder_disk_id(OLD, number).unwrap();
+
+    let api = Arc::new(ApiClient::new("http://127.0.0.1:9".into(), "token".into(), [17u8; 32]));
+    let started_again = EngineBridge::new(&crate::identity::TEST, f.db.clone(), api);
+    assert!(started_again.undo_delete_at(&f.root, &reports));
+    assert_ne!(f.status(OLD), FileStatus::Trashing, "live again");
+    assert_eq!(f.status(OLD_CHILD), FileStatus::Local);
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
 /// The leftover placeholder of a trashed file is not an edit of the new file that has its name.
 #[test]
 fn a_leftover_placeholder_is_not_an_edit_of_the_live_file() {

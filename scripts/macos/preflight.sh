@@ -58,6 +58,10 @@ chk "plutil -lint app Info.plist" plutil -lint "$APP/Contents/Info.plist"
 # 4. Config
 case "$BID" in io.beebeeb.app|io.beebeeb.app.test) ok "bundle identifier $BID" ;; *) bad "bundle identifier $BID" ;; esac
 
+[[ "$(plutil -extract CFBundleShortVersionString raw "$APPEX/Contents/Info.plist" 2>/dev/null)" == "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist" 2>/dev/null)" ]] && ok "extension version" || bad "extension version"
+# The File Provider bridge's hooks for the tests: the linker leaves them out of an app that does not call them.
+if grep -q beebeeb_fp_test <<<"$(nm "$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist" 2>/dev/null)" 2>/dev/null)"; then bad "test hooks in the app"; else ok "no test hooks in the app"; fi
+
 # 5/6. Signature
 chk "codesign extension (strict)" codesign --verify --strict "$APPEX"
 chk "codesign helper (strict)" codesign --verify --strict "$HELPER"

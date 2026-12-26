@@ -158,6 +158,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     } else {
         ui.asked = None;
+        // What was kept from here is said by the results themselves the next time.
+        ui.kept.clear();
         // Closed: the source stops rebuilding its index by itself and polling.
         ui.source.closed();
     }
@@ -480,8 +482,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus(SEARCH_KEY, true);
         return true;
     }
-    let m = ev.mods;
-    if m.alt && m.shift && !m.ctrl && !m.cmd && matches!(&ev.key, Key::Text(p) if p.eq_ignore_ascii_case("p")) {
+    if crate::frames::is_details_key(ev, tx) {
         s.show_detail_pane = !s.show_detail_pane;
         return true;
     }

@@ -15,6 +15,22 @@ fn sign_out_sync_state_purge() -> String {
     )
 }
 
+/// An account's rows were just removed. Their names are still in the pages the file no longer uses, and in the log beside
+/// it: the file is written anew from the few rows that stay, and the log is emptied. Best effort, with a short wait: the
+/// rows are gone either way, and a reader at work or a full disk never fails a sign-out.
+fn leave_no_old_pages(conn: &Connection) {
+    let wait: Result<i64> = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0));
+    let done = conn
+        .execute_batch("PRAGMA busy_timeout = 1000; VACUUM;")
+        .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)));
+    if !matches!(done, Ok(0)) {
+        tracing::info!("the local database was not written again after the rows were removed");
+    }
+    if let Ok(wait) = wait {
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(5_000)));
+    }
+}
+
 /// [`StateDb::waiting_rows`], in the caller's transaction.
 pub(super) fn waiting_rows_conn(conn: &Connection) -> Result<Vec<WaitingRow>> {
     let mut stmt = conn.prepare(
@@ -260,6 +276,7 @@ impl StateDb {
         }
         tx.execute(&sign_out_sync_state_purge(), [])?;
         tx.commit()?;
+        leave_no_old_pages(&conn);
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
@@ -750,6 +767,7 @@ impl StateDb {
         };
         tx.execute("INSERT INTO sync_state (key, value) VALUES (?1, '1')", params![mark])?;
         tx.commit()?;
+        leave_no_old_pages(&conn);
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         crate::owner_keys::forget_owner_only_moves();
         Ok(())

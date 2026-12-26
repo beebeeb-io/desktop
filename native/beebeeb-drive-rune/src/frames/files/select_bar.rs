@@ -28,7 +28,7 @@ static MOVE_TO: Icon = Icon {
 impl State {
     /// Is more than one row selected? The bar and the counting panel are for that.
     pub fn selects_several(&self) -> bool {
-        self.selected_rows().len() > 1
+        self.selected_here().nth(1).is_some()
     }
 
     /// Done: nothing selected any more.
@@ -47,7 +47,7 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
     if !s.selects_several() {
         return None;
     }
-    let count = s.selected_rows().len();
+    let count = s.selected_here().count();
     let words = format!("{count} selected");
     let all = "Select all";
     let link = kit::label(
@@ -84,13 +84,13 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
             .child(kit::label("selbar-count", words, type_::HEAD, t.text))
             .child(link)
             .child(el().key("selbar-space").grow(1.0))
-            .child(
+            .children(s.offers_offline().then(|| {
                 action_button("selbar-keep", keep_words, &icons::AVAILABLE_OFFLINE, t).on_press_tx(
                     |s: &mut State, tx: &mut Tx| {
                         s.toggle_keep_offline(tx);
                     },
-                ),
-            )
+                )
+            }))
             .children(changes.then(|| {
                 action_button("selbar-move", "Move\u{2026}", &MOVE_TO, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
                     s.begin_move(tx);
@@ -173,10 +173,23 @@ fn fact(key: &'static str, label: &'static str, value: String, t: &Theme) -> El 
         )
 }
 
+/// The panel does not scroll: names past this many bytes stand below any window, and are not laid out.
+const NAMES_MAX: usize = 8_000;
+
 /// The panel for several rows: how many, how big, which ones, how many are on this PC.
 pub fn panel(items: &[&DriveItem], t: &Theme) -> El {
     let bytes: i64 = items.iter().filter_map(|i| i.size).sum();
-    let names = items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ");
+    let mut names = String::new();
+    for item in items {
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        if names.len() > NAMES_MAX {
+            names.push('\u{2026}');
+            break;
+        }
+        names.push_str(&item.name);
+    }
     let on_pc = items
         .iter()
         .filter(|i| matches!(i.place(), Some("on_this_pc" | "available_offline")))

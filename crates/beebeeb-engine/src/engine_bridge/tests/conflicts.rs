@@ -493,8 +493,8 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
     );
 
     // The mock recorded the medium PUT before answering 500 — the
-    // failure is server-side, not a lost request. Medium is attempted
-    // first and its failure short-circuits, so large is never sent.
+    // failure is server-side, not a lost request. The small pictures
+    // are sent side by side, so the medium one's failure leaves the large one alone.
     let requests = server.finish();
     let item_id = init_item_id(&requests);
     assert!(
@@ -508,9 +508,9 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
             .collect::<Vec<_>>()
     );
     assert!(
-        !requests
+        requests
             .iter()
             .any(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail/large")),
-        "the medium failure short-circuits before the large variant"
+        "the large variant is sent beside the medium one that failed"
     );
 }

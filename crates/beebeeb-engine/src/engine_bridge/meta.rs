@@ -171,7 +171,7 @@ pub(super) fn newest_material(
         && let Some(version) = opened.version
         && stored.version.is_none_or(|current| version.counter > current.counter)
     {
-        return Ok((key, ContentRecord::of(&opened), Some(published)));
+        return Ok((key, ContentRecord::of(&opened).or_day(stored.taken_ms), Some(published)));
     }
     Ok((key, stored, stored_name))
 }
@@ -786,7 +786,7 @@ pub fn write_hydrated_plaintext_checked(
 }
 
 #[cfg(unix)]
-fn write_hydrated_from_reader_checked(
+pub(super) fn write_hydrated_from_reader_checked(
     dest_path: &Path,
     allowed_roots: &[&Path],
     reader: &mut dyn std::io::Read,
@@ -937,7 +937,7 @@ pub fn write_hydrated_from_reader(
 
 /// Windows writes in place (no copy to rename over it): the last look is taken right before the place is opened.
 #[cfg(not(unix))]
-fn write_hydrated_from_reader_checked(
+pub(super) fn write_hydrated_from_reader_checked(
     dest_path: &Path,
     allowed_roots: &[&Path],
     reader: &mut dyn std::io::Read,

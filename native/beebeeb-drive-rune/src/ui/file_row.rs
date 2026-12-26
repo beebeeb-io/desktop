@@ -75,6 +75,10 @@ impl Column {
 /// A name longer than [`NAME_MAX`] characters, shortened in the middle: its first 32 characters,
 /// an ellipsis, its last 23, so the start, the number and the extension stay. `None`: whole.
 pub fn shortened(name: &str) -> Option<String> {
+    // Most names: no more bytes than that, so no more characters either.
+    if name.len() <= NAME_MAX {
+        return None;
+    }
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= NAME_MAX {
         return None;

@@ -224,9 +224,6 @@ impl<C: CredentialStores> Engine<C> {
                 });
             settle_unconfirmed(&mut out, sent, listed.as_ref());
         }
-        if !out.deleted.is_empty() || out.error == Some(PurgeError::NotConfirmed) {
-            self.request_resnapshot();
-        }
         out
     }
 }

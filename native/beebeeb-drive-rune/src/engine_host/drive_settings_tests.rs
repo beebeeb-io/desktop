@@ -328,20 +328,21 @@ fn account() -> Arc<Fake> {
     fake
 }
 
-/// A source whose Insights and Sync panes were just opened, with the reads still out (nothing is read before a pane
-/// opens, so a test that holds a read in flight opens the panes itself).
-fn opened_source(fake: &Arc<Fake>, platform: Arc<FakePlatform>) -> EngineDriveSettings<Fake> {
+/// A source whose `pane` was just opened, with its reads still out (nothing is read before a pane opens, so a test that
+/// holds a read in flight opens the pane itself). One pane: the insights and the sizes are read beside each other.
+fn opened_source(fake: &Arc<Fake>, platform: Arc<FakePlatform>, pane: Pane) -> EngineDriveSettings<Fake> {
     let mut source = EngineDriveSettings::new(fake.clone(), platform);
-    source.opened(Pane::Sync);
-    source.opened(Pane::Insights);
+    source.opened(pane);
     source
 }
 
-/// A source whose Sync and Storage insights panes were opened (nothing is read before a pane opens).
+/// A source whose Storage insights and Sync panes were opened, and Keep on this PC over Sync (nothing is read before a
+/// pane, or that dialog, opens).
 fn source(fake: &Arc<Fake>, platform: Arc<FakePlatform>) -> EngineDriveSettings<Fake> {
     let mut source = EngineDriveSettings::new(fake.clone(), platform);
     source.opened(Pane::Insights);
     source.opened(Pane::Sync);
+    source.keep_opened();
     settle(&mut source);
     source
 }
@@ -452,6 +453,7 @@ fn a_locked_vault_shows_no_insights_and_no_folders() {
     source.pump(0.0);
     source.opened(Pane::Insights);
     source.opened(Pane::Sync);
+    source.keep_opened();
     settle(&mut source);
     assert_eq!(ready(&source).used, "240 GB");
     assert!(matches!(source.keep(), Keep::Ready { .. }));
@@ -576,7 +578,8 @@ fn keep_lists_the_folder_tree_with_sizes_and_the_kept_set() {
     assert_eq!(folders[1].children[0].mb, 4_000.0);
 }
 
-/// Apply: only the folders named, through the pin change, only while sync runs; the tree is read again after.
+/// Apply: only the folders named, through the pin change, only while sync runs; the tree from before it goes, and is read
+/// again when the dialog opens.
 #[test]
 fn apply_keep_changes_only_the_folders_named_while_sync_runs() {
     let fake = account();
@@ -593,6 +596,10 @@ fn apply_keep_changes_only_the_folders_named_while_sync_runs() {
         *fake.kept_calls.lock().unwrap(),
         [("d-shoot".to_string(), true), ("d-papers".to_string(), false)]
     );
+    assert_eq!(source.keep(), Keep::Failed, "nothing of the choice from before");
+    source.keep_opened();
+    assert_eq!(source.keep(), Keep::Loading);
+    settle(&mut source);
     let Keep::Ready { folders, .. } = source.keep() else {
         panic!("the tree loaded");
     };
@@ -722,9 +729,9 @@ fn a_change_of_account_clears_the_held_answer() {
     assert!(matches!(source.keep(), Keep::Ready { .. }));
     assert!(source.usage.is_some());
 
-    // B's first read is held inside its use call (one worker, the use asked first): nothing of B can answer inside
-    // the pump below, which asks B's reads and drains the answers in one call. Unheld, a worker quicker than that
-    // drain under load filled B's use before the checks of A's (win-30, 1 in 200 under load).
+    // B's use is held inside its call, and B's insights wait behind it (one worker, the use asked first): neither can
+    // answer inside the pump below, which asks B's reads and drains the answers in one call. Unheld, a worker quicker
+    // than that drain under load filled B's use before the checks of A's (win-30, 1 in 200 under load).
     fake.in_usage.arm_at(fake.in_usage.passes.load(Ordering::SeqCst) + 1);
 
     // Switch to account B.
@@ -737,7 +744,7 @@ fn a_change_of_account_clears_the_held_answer() {
     assert_eq!(source.keep(), Keep::Failed, "at once, before a pump");
     assert_eq!(source.storage().used, "", "at once, before a pump");
     source.pump(0.0);
-    assert_eq!(source.keep(), Keep::Loading, "A's tree is gone; the Sync pane's read for B is out");
+    assert_eq!(source.keep(), Keep::Failed, "A's tree is gone, and none is read for B before the dialog opens");
     assert!(source.usage.is_none(), "A's usage is gone");
     assert!(source.on_pc.is_none(), "A's local sizes are gone");
     assert_eq!(source.insights, Insights::Loading, "A's insights are gone from memory");
@@ -862,9 +869,9 @@ const OF_THE_FIRST: [&str; 5] = ["Archive.zip", "Clip one.mov", "Taxes 2025.pdf"
 #[test]
 fn insights_landing_after_a_lock_are_dropped() {
     let fake = account();
-    // The third read of the local state is the insights' (the first two are the local sizes' and the folder tree's).
-    fake.after_read.arm_at(3);
-    let mut source = opened_source(&fake, Arc::new(FakePlatform::default()));
+    // The insights read the local state once.
+    fake.after_read.arm_at(1);
+    let mut source = opened_source(&fake, Arc::new(FakePlatform::default()), Pane::Insights);
     fake.after_read.reached();
     fake.gate(GateState::Locked);
     source.pump(0.0);
@@ -885,10 +892,10 @@ fn insights_landing_after_a_lock_are_dropped() {
 #[test]
 fn insights_of_one_account_landing_under_another_are_never_drawn() {
     let fake = account();
-    fake.after_read.arm_at(3);
+    fake.after_read.arm_at(1);
     // The second ask for the use is the second account's.
     fake.in_usage.arm_at(2);
-    let source = opened_source(&fake, Arc::new(FakePlatform::default()));
+    let source = opened_source(&fake, Arc::new(FakePlatform::default()), Pane::Insights);
     let pending = source.pending.clone();
     fake.after_read.reached();
     let mut rt = drawn("DW-0783", Box::new(source));
@@ -939,7 +946,7 @@ fn a_change_asked_by_one_account_is_not_made_for_the_next() {
     let platform = Arc::new(FakePlatform::default());
     // The worker is held in its first read while the changes queue up behind it.
     fake.after_read.arm_at(1);
-    let mut source = opened_source(&fake, platform.clone());
+    let mut source = opened_source(&fake, platform.clone(), Pane::Sync);
     fake.after_read.reached();
     source.set_paused(true);
     source.set_open_at_login(true);
@@ -973,7 +980,7 @@ fn a_change_the_worker_reaches_after_a_lock_is_not_made() {
     let fake = account();
     let platform = Arc::new(FakePlatform::default());
     fake.after_read.arm_at(1);
-    let mut source = opened_source(&fake, platform.clone());
+    let mut source = opened_source(&fake, platform.clone(), Pane::Sync);
     fake.after_read.reached();
     source.set_paused(true);
     source.set_open_at_login(true);
@@ -1094,11 +1101,11 @@ fn the_engines_glue_reads_the_signed_in_accounts_state() {
 
     let who = DriveEngine::account(&*engine).expect("the signed-in account");
     assert!(still_for(&*engine, &who));
-    // The local read: the folder tree and the kept sizes of this account's state.
+    // The local reads: the folder tree and the kept sizes of this account's state.
     let sent = Mutex::new(Vec::new());
-    reads::read_local(&*engine, &FakePlatform::default(), &who, &|answer| {
-        sent.lock().unwrap().push(answer)
-    });
+    let send = |answer| sent.lock().unwrap().push(answer);
+    reads::read_sizes(&*engine, &who, &send);
+    reads::read_tree(&*engine, &who, &send);
     let sent = sent.into_inner().unwrap();
     let keep = sent.iter().find_map(|a| match a {
         Answer::Keep(keep) => Some(keep.clone()),
@@ -1192,7 +1199,7 @@ fn a_macs_downloaded_size_is_the_materialised_copies_and_clear_evicts_each() {
     let fake = account();
     let system = Materialised::new(&[("mov", 367_000_000), ("doc", 2_000_000)]);
     let sent = Mutex::new(Vec::new());
-    reads::read_local_with(&*fake, &FakePlatform::default(), "invented@beebeeb.io", &|a| sent.lock().unwrap().push(a), Some(&system));
+    reads::read_sizes_with(&*fake, "invented@beebeeb.io", &|a| sent.lock().unwrap().push(a), Some(&system));
     let downloaded = sent.into_inner().unwrap().into_iter().find_map(|a| match a {
         Answer::OnThisPc(Some(on)) => Some(on.downloaded),
         _ => None,

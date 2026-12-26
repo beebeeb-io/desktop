@@ -83,6 +83,10 @@ impl ViewerSource for Recording {
         self.calls.borrow_mut().push(format!("resolve {id} {keep:?}"));
         self.inner.resolve(id, text, keep)
     }
+    fn discard_unsaved(&mut self, id: &str, how: &str) {
+        self.calls.borrow_mut().push(format!("discard {id}"));
+        self.inner.discard_unsaved(id, how);
+    }
     /// A test says a change is on its way by asking for it in the calls.
     fn saving(&self) -> bool {
         self.calls.borrow().iter().any(|call| call == "saving")
@@ -1384,6 +1388,27 @@ fn discard_for_an_update_keeps_the_text_until_the_app_quits_for_it() {
     end_consent(&mut rt.state);
     assert!(viewer(&rt).dirty(), "the update failed: the text is there");
     assert!(holds_restart(&mut rt.state, None), "a new update asks again");
+}
+
+/// The editor stopped under the update's question: Update lets the app quit, and what this PC kept stays.
+#[test]
+fn update_after_a_stopped_editor_lets_the_app_restart() {
+    use super::unsaved_guard::{ask, holds_restart, Consent, Then};
+    let (mut rt, calls) = note(false, false);
+    let mut edit = crate::frames::office::edit::EditUi::new(beebeeb_office_protocol::office::EditKind::Docx);
+    (edit.content, edit.stopped) = (1, true);
+    let ui = rt.state.viewer.ui.as_mut().expect("a file is open");
+    ui.office.edit = Some(edit);
+    assert!(ask(&mut rt.state, Then::Update), "an editor that had stopped before is asked about as well");
+    let leave = rt.state.viewer.leave.take().expect("the question");
+    assert!(leave.stopped.is_some(), "and says that it stopped");
+    // As the button does, without the press after it: the fixture's Settings have none.
+    let ui = rt.state.viewer.ui.as_mut().expect("a file is open");
+    ui.consent = Consent::of(ui);
+    assert!(ui.consent.is_some(), "the answer counts for a stopped editor");
+    assert!(!holds_restart(&mut rt.state, None), "the app quits for the update");
+    assert!(rt.state.viewer.leave.is_none(), "and nothing is asked");
+    assert!(!calls.borrow().iter().any(|call| call.starts_with("discard")), "nothing kept was dropped");
 }
 
 /// Mutant: the answer counts for whatever the document holds by then.

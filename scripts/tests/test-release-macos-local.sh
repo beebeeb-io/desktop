@@ -6,6 +6,8 @@ set -uo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 PASS=0 FAILN=0
+# The one identity the fake `security` lists: 40 times A.
+FAKE_IDENTITY="$(printf 'A%.0s' {1..40})"
 ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad() { FAILN=$((FAILN + 1)); printf 'FAIL %s\n' "$1"; }
 
@@ -60,12 +62,14 @@ new_repo() { # <dir>
   rm -rf "$d" "$d.git"; git init -q --bare "$d.git"
   git init -q "$d"; mkdir -p "$d/scripts/macos"
   cp "$SRC/scripts/macos/release-macos-local.sh" "$SRC/scripts/macos/notarise.sh" "$d/scripts/macos/"
-  cp "$SRC/scripts/release-blockers-check.sh" "$d/scripts/"
+  cp "$SRC/scripts/release-blockers-check.sh" "$SRC/scripts/release-channel-checks.mjs" "$SRC/scripts/native-channel-manifest.mjs" "$d/scripts/"
   cat >"$d/scripts/macos/bundle-app.sh" <<'B'
 #!/usr/bin/env bash
 echo "bundle-app $* HR=${BEEBEEB_MACOS_HARDENED_RUNTIME:-} V=${BEEBEEB_RELEASE_VERSION:-} UPK=${TAURI_SIGNING_PRIVATE_KEY:-unset}" >>"$FAKE_LOG"
 while [[ $# -gt 0 ]]; do [[ "$1" == --out ]] && OUT="$2"; shift; done
-mkdir -p "$OUT/Beebeeb.app/Contents"
+mkdir -p "$OUT/Beebeeb.app/Contents/MacOS" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS"
+cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/MacOS/beebeeb-drive"
+cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
 cat >"$OUT/Beebeeb.app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${FAKE_BUNDLE_VERSION:-$BEEBEEB_RELEASE_VERSION}</string></dict></plist>
 P
@@ -75,6 +79,14 @@ B
   cat >"$d/RELEASE_NOTES.md" <<'N'
 # 0.9.0
 Verification: 12 pass / 0 fail. test result: ok. 34 passed; 0 failed
+
+### Install / Update
+
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
+
+<!-- app-notes 0.9.0
+- Small files go side by side.
+-->
 N
   printf '# Release blockers\n' >"$d/RELEASE_BLOCKERS.md"
   printf 'target/\n' >"$d/.gitignore"
@@ -90,7 +102,7 @@ rel() {
   [[ -n "${PRE:-}" ]] && eval "$PRE"
   LOG="$T/$name.log"; : >"$LOG"; : >"$T/key"
   OUT="$(cd "$R" && env PATH="$FB:$PATH" FAKE_LOG="$LOG" HOME="$T/home" CARGO_TARGET_DIR="$T/$name.tgt" \
-    BB_RELEASE_WORK="$T/$name.work" APPLE_SIGNING_IDENTITY=FAKE_SIGNING_IDENTITY_FIXTURE \
+    BB_RELEASE_WORK="$T/$name.work" APPLE_SIGNING_IDENTITY="$FAKE_IDENTITY" \
     MACOS_APP_PROVISION_PROFILE="$T/key" MACOS_FILE_PROVIDER_PROVISION_PROFILE="$T/key" BB_NOTARY_KEY_PATH="$T/key" \
     BB_NOTARY_KEY_ID=K BB_NOTARY_ISSUER=I BB_POLL_INTERVAL=0 TAURI_SIGNING_PRIVATE_KEY=secret "${envs[@]}" \
     scripts/macos/release-macos-local.sh "${ARGS[@]}" 2>&1)"; RC=$?
@@ -144,7 +156,7 @@ PRE='echo dirty >"$R/dirty.txt"' rel dirt --; expect_fail "dirty tree" "not clea
 PRE='git -C "$R" -c user.email=t@t -c user.name=t commit -q --allow-empty -m more' rel moved --; expect_fail "HEAD is not the tag commit" "not the commit tag"
 PRE='git -C "$R" push -q origin :refs/tags/desktop-v0.9.0' rel notag --; expect_fail "tag not on origin" "does not exist on origin"
 PRE='sed "s/0.9.0/0.8.0/" "$R/RELEASE_NOTES.md" >"$R/n.tmp"; mv "$R/n.tmp" "$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel nover --
-expect_fail "notes do not name the version" "does not mention"
+expect_fail "notes do not name the version" "must mention"
 PRE='echo "<!-- lead: fill -->" >>"$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel lead --
 expect_fail "lead marker in notes" "lead markers"
 PRE='printf "# 0.9.0\nVerification: 0 pass / 0 fail\n" >"$R/RELEASE_NOTES.md"; git -C "$R" -c user.email=t@t -c user.name=t commit -qam n; git -C "$R" tag -f desktop-v0.9.0 >/dev/null; git -C "$R" push -q -f origin --tags' rel zero --

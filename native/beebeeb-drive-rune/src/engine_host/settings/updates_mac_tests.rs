@@ -543,6 +543,7 @@ fn change(id: &str, file: &str, group: &str, retry_at: Option<i64>) -> UnsentCha
         exits: Vec::new(),
         shared: false,
         new_in_share: false,
+        in_trash: false,
         version: None,
     }
 }
@@ -560,12 +561,14 @@ fn a_change_nothing_sends_now_is_at_rest() {
         change("behind", "f1", "waiting", None),
         change("due", "f2", "waiting", None),
         change("held", "f3", "quota", None),
+        change("elsewhere", "f6", "other_upload", Some(60)),
+        change("elsewhere-due", "f7", "other_upload", None),
         parked,
         change("after-parked", "f4", "waiting", None),
         rename,
         change("save", "f5", "waiting", None),
     ];
-    let expected = ["refused", "behind", "held", "parked", "rename"].map(String::from);
+    let expected = ["refused", "behind", "held", "elsewhere", "parked", "rename"].map(String::from);
     assert_eq!(at_rest(&changes), HashSet::from(expected));
 }
 

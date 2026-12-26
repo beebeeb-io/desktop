@@ -24,6 +24,34 @@ pub struct KeptRow {
     pub size_bytes: i64,
 }
 
+/// Which kept files [`StateDb::kept_finder_rows`] reads, and in which order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Every kept file, by row number.
+    Any,
+    /// The files the person marked themself, smallest first.
+    Marked,
+    /// The files kept through a folder, by row number.
+    ThroughAFolder,
+}
+
+impl Kept {
+    fn condition(self) -> &'static str {
+        match self {
+            Kept::Any => "1",
+            Kept::Marked => "pin_state = 'pinned'",
+            Kept::ThroughAFolder => "pin_state = 'inherit' AND inherited_pin_state = 'pinned'",
+        }
+    }
+
+    fn order(self) -> &'static str {
+        match self {
+            Kept::Any | Kept::ThroughAFolder => "rowid",
+            Kept::Marked => "size_bytes, rowid",
+        }
+    }
+}
+
 impl StateDb {
     /// The kept files this PC does not hold, oldest row first, at most `limit`: kept by [`KEPT_SQL`] (its own pin or
     /// an inherited one), a file with bytes, `cloud_only` (and `error` when `failed_too`: a failed Windows fetch ends
@@ -63,30 +91,37 @@ impl StateDb {
         .collect()
     }
 
-    /// On a Mac: the kept files the engine holds no copy of (oldest row first, at most `limit`), for Finder to download:
-    /// also an empty file (Finder shows it as online only too) and one whose last download failed. Not one with
-    /// something queued or an edit held, and not one another person shares: Finder does not hold those.
+    /// On a Mac: the kept files the engine holds no copy of, at most `limit`, for Finder to download: first the files
+    /// the person marked themself, smallest first, then the files kept through a folder, oldest row first. So one file
+    /// marked after a big folder does not wait for the whole folder. Also an empty file (Finder shows it as online only
+    /// too) and one whose last download failed. Not one with something queued or an edit held, and not one another
+    /// person shares: Finder does not hold those.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
-        self.kept_finder_rows("status IN ('cloud_only', 'error')", 0, limit)
-            .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+        let missing = "status IN ('cloud_only', 'error')";
+        let mut rows = self.kept_finder_rows(Kept::Marked, missing, 0, limit)?;
+        if rows.len() < limit {
+            rows.extend(self.kept_finder_rows(Kept::ThroughAFolder, missing, 0, limit - rows.len())?);
+        }
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
     /// On a Mac: the kept files the engine records a copy of, after the row `after`, at most `limit`, each with its row
     /// number. Finder may have let such a copy go.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_held_after(&self, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
-        self.kept_finder_rows("status = 'local'", after, limit)
+        self.kept_finder_rows(Kept::Any, "status = 'local'", after, limit)
     }
 
-    fn kept_finder_rows(&self, status: &str, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+    fn kept_finder_rows(&self, which: Kept, status: &str, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
+        let (condition, order) = (which.condition(), which.order());
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT rowid, file_id, path, size_bytes FROM files
-             WHERE rowid > ?1 AND {KEPT_SQL} AND item_kind = 'file' AND {status} AND namespace != 'shared_with_me'
+             WHERE rowid > ?1 AND {KEPT_SQL} AND ({condition}) AND item_kind = 'file' AND {status} AND namespace != 'shared_with_me'
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
                AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
-             ORDER BY rowid LIMIT ?2"
+             ORDER BY {order} LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok((
@@ -111,6 +146,16 @@ impl StateDb {
                AND namespace != 'shared_with_me'"
         ))?;
         let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
+    /// The ids of everything below the folder at `path`, read through the path index as [`Self::kept_files_below`].
+    pub(crate) fn ids_below(&self, path: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT file_id FROM files WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![path], |row| row.get(0))?;
         rows.collect()
     }
 
@@ -256,6 +301,30 @@ mod tests {
                 size_bytes: 10
             }
         );
+    }
+
+    /// A Mac: the files a person marked themself go first, the smallest of them in front, then the files of a kept
+    /// folder in row order; the limit counts both together.
+    #[test]
+    fn a_marked_file_goes_before_the_files_of_a_kept_folder() {
+        let (_dir, db) = db();
+        put(&db, "d", "D", 0, true, FileStatus::CloudOnly);
+        for n in 1..=5 {
+            // The later the row the smaller the file: the order of a folder's files is that of the rows.
+            put(&db, &format!("in-{n}"), &format!("D/{n}.txt"), 10 - n, false, FileStatus::CloudOnly);
+        }
+        put(&db, "big", "big.txt", 5_000, false, FileStatus::CloudOnly);
+        put(&db, "small", "small.txt", 100, false, FileStatus::CloudOnly);
+        for id in ["d", "big", "small"] {
+            db.set_recursive_pin(id, true, 1).unwrap();
+        }
+        let named = |limit: usize| -> Vec<String> {
+            let rows = db.kept_files_for_finder(limit).unwrap();
+            rows.into_iter().map(|row| row.file_id).collect()
+        };
+        assert_eq!(named(100), ["small", "big", "in-1", "in-2", "in-3", "in-4", "in-5"]);
+        assert_eq!(named(3), ["small", "big", "in-1"]);
+        assert_eq!(named(1), ["small"]);
     }
 
     fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {

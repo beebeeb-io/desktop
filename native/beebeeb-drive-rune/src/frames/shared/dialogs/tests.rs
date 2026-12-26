@@ -198,7 +198,7 @@ fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
     click(&mut rt, "menu-0-item-0");
     assert_eq!(jonas_access(&rt), Some(Access::View));
     assert!(rt.find("menu-0").is_none());
-    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can view"));
+    assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can view"));
     // Jonass row still says who they are; the access dropdown says what they may do.
     assert_eq!(
         role_and_name(&rt, "item-2-1"),
@@ -209,7 +209,7 @@ fn a_persons_access_changes_at_once_by_pointer_and_by_the_arrows() {
     assert!(rt.find("menu-0").is_some());
     click(&mut rt, "menu-0-item-1");
     assert_eq!(jonas_access(&rt), Some(Access::Edit));
-    assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Can edit"));
+    assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
     // The owner has no access to change: their row opens no dropdown.
     click(&mut rt, "item-2-0");
     assert!(rt.find("menu-0").is_none());
@@ -324,7 +324,8 @@ fn an_invite_adds_the_address_as_invited_and_refuses_someone_already_there() {
     assert_eq!(text(&rt, "item-2-3-title").as_deref(), Some("lea@northwind.studio"));
     assert_eq!(
         text(&rt, "item-2-3-sub").as_deref(),
-        Some("lea@northwind.studio \u{00B7} Invited, waiting")
+        Some("Invited, waiting"),
+        "the address is the name already"
     );
     assert_eq!(
         rt.state.frames.shared.source.people_shares()[0].names,
@@ -716,7 +717,7 @@ fn share_invite_closes_only_on_an_answer_that_sent_and_says_why_nothing_was_shar
     rt.state.frames.shared.invite_answered(LISBON, InviteResult::Sent);
     assert_eq!(rt.state.frames.shared.notice, None);
     rt.state.frames.shared.invite_answered(LISBON, InviteResult::KeyChanged);
-    assert_eq!(rt.state.frames.shared.notice, Some(Notice::ChangeRefused));
+    assert_eq!(rt.state.frames.shared.notice, Some(Notice::NotInvited(super::KEY_CHANGED)));
 }
 
 #[test]
@@ -1187,6 +1188,12 @@ fn the_question_takes_enter_and_escape_as_not_now_and_share_sends_the_choice() {
     let mut rt = runtime(super::only_yours::dw_0535);
     press(&mut rt, Key::Escape);
     assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2", "f4"]))]);
+    // Nor was one whose name can't be read yet.
+    let mut rt = runtime(super::only_yours::dw_0535);
+    rt.state.frames.shared.fields.only_yours.asks[0].shown.items[3].can_share =
+        Err(beebeeb_engine::app::shares_api::WhyNot::NameUnreadable);
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(), [("not now", LISBON.to_string(), ids(&["f1", "f2"]))]);
     // Two folders (DW-0534): every folder is written down, one after the other.
     let mut rt = runtime(super::only_yours::dw_0534);
     press(&mut rt, Key::Escape);
@@ -1302,4 +1309,184 @@ fn people_shows_the_files_only_you_can_open_and_its_button_opens_the_question() 
     let shown = &rt.state.frames.shared.fields.only_yours.current().unwrap().shown;
     assert_eq!(shown.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["f1", "f2", "f3"]);
     assert_eq!(only_root(&rt), LISBON);
+}
+
+// ---- People while access changes (DW-0525d) ----
+
+mod access_on_its_way {
+    use super::*;
+    use crate::frames::shared::parts::table::Row;
+    use crate::frames::shared::source::{
+        BoardShared, Invitation, LinkShare, Member, PeopleShare, Request, SharedSource,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct Now {
+        changing: bool,
+        failed: bool,
+        partly: bool,
+        /// Nobody has a name: it is their address, in other capitals.
+        nameless: bool,
+        sent: Vec<Access>,
+    }
+
+    /// The board's source, whose changes of Jonas's access stay on their way until the test answers them.
+    struct Slow(BoardShared, Rc<RefCell<Now>>);
+
+    impl SharedSource for Slow {
+        fn invitations(&self) -> Vec<Invitation> {
+            self.0.invitations()
+        }
+        fn with_me(&self) -> Vec<Row> {
+            self.0.with_me()
+        }
+        fn people_shares(&self) -> Vec<PeopleShare> {
+            self.0.people_shares()
+        }
+        fn links(&self) -> Vec<LinkShare> {
+            self.0.links()
+        }
+        fn requests(&self) -> Vec<Request> {
+            self.0.requests()
+        }
+        fn accept(&mut self, id: &str) -> bool {
+            self.0.accept(id)
+        }
+        fn decline(&mut self, id: &str) -> bool {
+            self.0.decline(id)
+        }
+        fn keep_offline(&mut self, id: &str) -> bool {
+            self.0.keep_offline(id)
+        }
+        fn stop_sharing(&mut self, id: &str) -> bool {
+            self.0.stop_sharing(id)
+        }
+        fn close_request(&mut self, id: &str) -> bool {
+            self.0.close_request(id)
+        }
+        fn remove_request(&mut self, id: &str) -> bool {
+            self.0.remove_request(id)
+        }
+        fn members(&self, share: &str) -> Vec<Member> {
+            let mut members = self.0.members(share);
+            if self.1.borrow().nameless {
+                for member in &mut members {
+                    member.name = member.email.to_uppercase();
+                }
+            }
+            members
+        }
+        fn set_access(&mut self, _share: &str, _person: &str, access: Access) -> bool {
+            let mut now = self.1.borrow_mut();
+            now.sent.push(access);
+            (now.changing, now.failed) = (true, false);
+            true
+        }
+        fn access_changing(&self, person: &str) -> bool {
+            person == JONAS && self.1.borrow().changing
+        }
+        fn access_failed(&self, person: &str) -> bool {
+            person == JONAS && self.1.borrow().failed
+        }
+        fn access_failed_partly(&self, person: &str) -> bool {
+            person == JONAS && self.1.borrow().partly
+        }
+        fn remove_access(&mut self, share: &str, person: &str) -> bool {
+            self.0.remove_access(share, person)
+        }
+    }
+
+    fn open() -> (Runtime<State>, Rc<RefCell<Now>>) {
+        let mut rt = runtime(scenes::dw_0511);
+        let now = Rc::new(RefCell::new(Now::default()));
+        rt.state.frames.shared.source = Box::new(Slow(BoardShared::new(), now.clone()));
+        settle(&mut rt);
+        (rt, now)
+    }
+
+    #[test]
+    fn a_change_of_access_says_changing_and_takes_no_second_press() {
+        let (mut rt, now) = open();
+        click(&mut rt, "item-2-1");
+        click(&mut rt, "menu-0-item-0");
+        assert_eq!(now.borrow().sent, [Access::View]);
+        assert_eq!(text(&rt, "item-2-1-pop").as_deref(), Some("Changing\u{2026}"));
+        assert!(rt.find("item-2-1-pop-caret").is_none());
+        assert_eq!(
+            role_and_name(&rt, "item-2-1"),
+            named("combobox", "Jonas Meier, Can edit, Changing\u{2026}")
+        );
+        click(&mut rt, "item-2-1");
+        assert!(rt.find("menu-0").is_none(), "no dropdown while it changes");
+        assert_eq!(now.borrow().sent.len(), 1);
+        // Only his row: the others can be changed.
+        assert_eq!(text(&rt, "item-2-2-pop-label").as_deref(), Some("Can view"));
+        // Answered: the dropdown is back.
+        now.borrow_mut().changing = false;
+        settle(&mut rt);
+        assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
+        click(&mut rt, "item-2-1");
+        assert!(rt.find("menu-0").is_some());
+    }
+
+    #[test]
+    fn a_change_that_failed_says_so_in_people() {
+        let (mut rt, now) = open();
+        assert!(rt.find("item-2-1-failed").is_none());
+        now.borrow_mut().failed = true;
+        settle(&mut rt);
+        assert_eq!(
+            text(&rt, "item-2-1-failed").as_deref(),
+            Some("Couldn't make that change. Nothing was changed.")
+        );
+        assert_eq!(text(&rt, "item-2-1-sub").as_deref(), Some("jonas@northwind.studio"));
+        assert_eq!(text(&rt, "item-2-1-pop-label").as_deref(), Some("Can edit"));
+        assert!(rt.find("item-2-2-failed").is_none());
+        // Closed and opened again: it is still said.
+        click(&mut rt, "btn-done");
+        rt.state.frames.shared.open_dialog(people());
+        settle(&mut rt);
+        assert!(rt.find("item-2-1-failed").is_some());
+        now.borrow_mut().partly = true;
+        settle(&mut rt);
+        assert_eq!(
+            text(&rt, "item-2-1-failed").as_deref(),
+            Some("Couldn't finish that change. Try again.")
+        );
+        // The row can be pressed again, and the next change takes the words away.
+        click(&mut rt, "item-2-1");
+        click(&mut rt, "menu-0-item-0");
+        assert_eq!(now.borrow().sent, [Access::View]);
+        assert!(rt.find("item-2-1-failed").is_none());
+    }
+
+    #[test]
+    fn an_address_stands_once() {
+        let (mut rt, now) = open();
+        now.borrow_mut().nameless = true;
+        settle(&mut rt);
+        assert_eq!(text(&rt, "item-2-1-title").as_deref(), Some("JONAS@NORTHWIND.STUDIO"));
+        assert!(rt.find("item-2-1-sub").is_none());
+        assert_eq!(text(&rt, "item-2-2-sub").as_deref(), Some("Invited, waiting"));
+        assert_eq!(text(&rt, "item-2-0-sub").as_deref(), Some("You"));
+    }
+
+    #[test]
+    fn the_owner_is_you_and_owner() {
+        let (mut rt, _) = open();
+        assert_eq!(
+            text(&rt, "item-2-0-sub").as_deref(),
+            Some("anna@northwind.studio \u{00B7} You")
+        );
+        assert_eq!(text(&rt, "item-2-0-pop").as_deref(), Some("Owner"));
+        assert!(rt.find("item-2-0-pop-caret").is_none());
+        assert_eq!(
+            role_and_name(&rt, "item-2-0"),
+            named("listitem", "Anna Visser, You \u{00B7} Owner")
+        );
+        click(&mut rt, "item-2-0");
+        assert!(rt.find("menu-0").is_none());
+    }
 }

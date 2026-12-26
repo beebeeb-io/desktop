@@ -6,7 +6,8 @@
 //! the pass's `exclude`, so core's walk reports each as a skip and uploads nothing from it. Copies already
 //! uploaded stay: nothing here deletes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -140,9 +141,11 @@ fn reset_overrides_for_test() {
 #[cfg(test)]
 static OVERRIDES_TEST: Mutex<()> = Mutex::new(());
 
-/// The skip set for one pass: a scan made within [`REUSE`] (same overrides) is reused, else the source is walked once
-/// and kept. A scan of another place under the same key is never reused. `has_copy`: [`scan_source_with`]. The bool says the walk was made now (the caller records the card's numbers). With one walk here and
-/// core's own, a pass walks the tree twice when the window has lapsed and once when it holds.
+/// The skip set for one pass: a scan made within [`REUSE`] (same overrides) is reused, one of a folder where nothing
+/// changed since within [`REUSE_QUIET`]; else the source is walked once and kept. A scan of another place under the same
+/// key is never reused. `has_copy`: [`scan_source_with`]. The bool says the walk was made now (the caller records the
+/// card's numbers). With one walk here and core's own, a pass walks the tree twice when the window has lapsed and once
+/// when it holds.
 pub fn scan_for_pass(
     key: &str,
     source: &Path,
@@ -153,13 +156,21 @@ pub fn scan_for_pass(
     if let Some(known) = recent_scan(key).filter(|(scan, _)| scan.is_of(source)) {
         return (Some(known), false);
     }
+    let began = Instant::now();
     let scan = scan_source_with(source, home, left_out, has_copy);
     // Nothing was looked at: what is known of the folder stays as it is.
     if scan.not_here {
         return (Some((scan, Vec::new())), false);
     }
     let skipped = scan.skipped.clone();
-    (skips_for_pass(key, Some((scan, skipped))), true)
+    let kept = skips_for_pass(key, Some((scan, skipped)));
+    if let Ok(mut last) = LAST.lock()
+        && let Some(cached) = last.get_mut(key)
+    {
+        cached.began = Some(began);
+        cached.known.extend(left_out.iter().cloned());
+    }
+    (kept, true)
 }
 
 /// Walks made, keyed by source folder, so a test counts only its own source (tests run in parallel).
@@ -174,14 +185,78 @@ pub fn walks_made(source: &Path) -> u64 {
 struct Cached {
     /// When it was made; `None`: it is not reused (`forget_scan`).
     at: Option<Instant>,
+    /// When its walk began: a change after that may not be in it.
+    began: Option<Instant>,
     scan: SourceScan,
     skipped: Vec<SkippedFolder>,
     allowed: Vec<PathBuf>,
+    /// The folders its walk decided about: left out by a rule or for the pass, or backed up anyway (`note_paths`).
+    known: HashSet<PathBuf>,
 }
 
 static LAST: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
 /// A scan younger than this is reused by the next pass: a pass then walks the source once (core's walk), not twice.
 const REUSE: Duration = Duration::from_secs(300);
+/// The same while the scheduler watches every backed-up folder and nothing in them changed since: a check of a folder
+/// of 300,000 files where nothing happens walks it once.
+const REUSE_QUIET: Duration = Duration::from_secs(60 * 60);
+
+/// When something in the backed-up folders last changed, or when all of them began to be watched. `None`: not all of
+/// them are watched.
+static QUIET_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Every backed-up folder is watched from now on, or (`false`) not all of them are.
+pub fn set_watched(all: bool) {
+    if let Ok(mut since) = QUIET_SINCE.lock() {
+        *since = all.then(Instant::now);
+    }
+}
+
+/// The watcher reported a change in a backed-up folder, or lost sight of one.
+pub fn note_change() {
+    if let Ok(mut since) = QUIET_SINCE.lock()
+        && since.is_some()
+    {
+        *since = Some(Instant::now());
+    }
+}
+
+/// The watcher named `paths`. When one is in a build or cache folder the kept scan does not know (a `node_modules` of a
+/// moment ago), the next pass walks before it plans: it sends nothing from that folder and makes no folder for it in the
+/// backup. Asked for every event, so by name first, and the disk only for a folder no scan knows, with no lock held.
+pub fn note_paths(paths: &[PathBuf]) {
+    let named = |name: &OsStr| name == "target" || SKIPPED_NAMES.iter().any(|skipped| name == *skipped);
+    let unknown = |kept: &Cached, path: &Path| -> Option<PathBuf> {
+        let inside = path.strip_prefix(&kept.scan.source).ok()?;
+        if !inside.iter().any(named) {
+            return None;
+        }
+        let dirs = || path.ancestors().take(inside.iter().count());
+        if dirs().any(|dir| kept.known.contains(dir)) {
+            return None;
+        }
+        // The outermost one: what is inside a folder that is left out is not looked at.
+        dirs().filter(|dir| dir.file_name().is_some_and(named)).last().map(Path::to_path_buf)
+    };
+    let found: Vec<(String, PathBuf)> = match LAST.lock() {
+        Ok(last) => last
+            .iter()
+            .filter(|(_, kept)| kept.at.is_some())
+            .filter_map(|(key, kept)| Some((key.clone(), paths.iter().find_map(|path| unknown(kept, path))?)))
+            .collect(),
+        Err(_) => return,
+    };
+    for (key, dir) in found {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        if dir.is_dir()
+            && skip_rule(&dir, &name, None).is_some()
+            && let Ok(mut last) = LAST.lock()
+            && let Some(kept) = last.get_mut(&key)
+        {
+            kept.at = None;
+        }
+    }
+}
 
 /// The skip set of a pass for the category `key`. `scan` is what the pre-scan returned now (`None`: it failed, e.g.
 /// its blocking task did not join). A failed scan keeps the last known set and never falls back to empty: with none
@@ -194,13 +269,16 @@ pub fn skips_for_pass(
     match scan {
         Some((scan, skipped)) => {
             let allowed = allowed_folders();
+            let known = scan.skips.iter().chain(&allowed).cloned().collect();
             last.insert(
                 key.to_string(),
                 Cached {
                     at: Some(Instant::now()),
+                    began: None,
                     scan: scan.clone(),
                     skipped: skipped.clone(),
                     allowed,
+                    known,
                 },
             );
             Some((scan, skipped))
@@ -210,10 +288,16 @@ pub fn skips_for_pass(
 }
 
 /// A scan of this category made within [`REUSE`] with the same overrides, if any: the pass reuses it and does not walk.
+/// Within [`REUSE_QUIET`] when nothing changed since it began, unless it names something that is not backed up (a folder
+/// that could not be read, what is not on this device): that can change without a word from the watcher.
 pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
+    let quiet_since = QUIET_SINCE.lock().ok().and_then(|since| *since);
     let last = LAST.lock().ok()?;
     let c = last.get(key)?;
-    (c.at.is_some_and(|at| at.elapsed() < REUSE) && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+    let all_there = c.scan.unread.is_empty() && c.scan.online_files == 0 && c.scan.online_folders == 0;
+    let quiet = all_there && c.began.zip(quiet_since).is_some_and(|(began, since)| since < began);
+    let reuse = if quiet { REUSE_QUIET } else { REUSE };
+    (c.at.is_some_and(|at| at.elapsed() < reuse) && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
 }
 
 /// The next pass walks `key`'s folder again, whatever is kept ("Try again": what could not be read may be readable now).
@@ -389,6 +473,27 @@ fn scan(dir: &Path, rules: &Rules<'_>, depth: usize, out: &mut SourceScan) {
             _ => scan(&path, rules, depth + 1, out),
         }
     }
+}
+
+/// Whether a rule leaves out one of the folders `file` is in, inside its backed-up folder (`key`: its path there), and
+/// the person did not choose to back it up anyway. `seen`: the folders asked about before, so each is read once a pass.
+pub fn in_skipped_folder(file: &Path, key: &str, seen: &mut HashMap<PathBuf, bool>) -> bool {
+    let depth = key.split('/').count().saturating_sub(1);
+    let Some(root) = file.ancestors().nth(depth + 1) else {
+        return false;
+    };
+    file.ancestors().skip(1).take(depth).any(|dir| {
+        if let Some(known) = seen.get(dir) {
+            return *known;
+        }
+        let caches = std::env::var_os("HOME").map(|home| Path::new(&home).join("Library").join("Caches"));
+        let left_out = dir.file_name().is_some_and(|name| skip_rule(dir, &name.to_string_lossy(), caches.as_deref()).is_some())
+            && !dir
+                .strip_prefix(root)
+                .is_ok_and(|inside| allowed_folders().iter().any(|allowed| allowed.ends_with(inside)));
+        seen.insert(dir.to_path_buf(), left_out);
+        left_out
+    })
 }
 
 fn skip_rule(path: &Path, name: &str, caches: Option<&Path>) -> Option<(SkipKind, String)> {

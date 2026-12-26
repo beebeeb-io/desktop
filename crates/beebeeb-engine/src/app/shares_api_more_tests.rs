@@ -2,7 +2,8 @@
 //! `share_v2/reads_tests.rs::a_403_on_set_access_is_not_a_signed_out_session`): a 403 is Beebeeb refusing this
 //! account the change (a frozen account, sharing paused), never a session that ended. Against the fake API on
 //! loopback, every share route answering the status under test; the session is put in memory as a sign-in and an
-//! unlock leave it. Every id is invented.
+//! unlock leave it. Then the question about the person's own items in a shared folder: what was found there.
+//! Every id is invented.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -12,19 +13,28 @@ use serde_json::json;
 use super::super::{Engine, EngineConfig};
 use super::*;
 use crate::account::SessionTransition;
+use crate::account_binding::Identity;
 use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
+use crate::state_db::FileEntry;
 use crate::test_api::{FakeApi, Reply, Request};
 
 const INVITE: &str = "b0000000-0000-4000-8000-000000000501";
 const REQUEST: &str = "b0000000-0000-4000-8000-000000000502";
+const OWNER_ID: &str = "d0000000-0000-4000-8000-000000000501";
+const OWNER_EMAIL: &str = "owner@example.eu";
+const MASTER: [u8; 32] = [5; 32];
+const TRIP: &str = "a0000000-0000-4000-8000-000000000511";
+const MADE: &str = "a0000000-0000-4000-8000-000000000512";
+const LEFT: &str = "a0000000-0000-4000-8000-000000000513";
+const FOUND: &str = "a0000000-0000-4000-8000-000000000514";
 
-fn engine_at(base: &str) -> Engine<MemoryCredentials> {
+fn engine_at(base: &str, slot: &str) -> Engine<MemoryCredentials> {
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-shares-403-slot".into(),
+        account_id: slot.into(),
         state_dir: crate::state_paths::init_for_test(),
         api_base: base.to_string(),
     };
@@ -35,11 +45,11 @@ fn engine_at(base: &str) -> Engine<MemoryCredentials> {
         .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
     *engine.acct.session.lock().unwrap() = Some(Session {
         token: "an-invented-session-token".into(),
-        master_key: [5; 32],
-        email: Some("owner@example.eu".into()),
+        master_key: MASTER,
+        email: Some(OWNER_EMAIL.into()),
     });
     drop(_writes);
-    engine.remember_session_user_id(Some("d0000000-0000-4000-8000-000000000501".into()));
+    engine.remember_session_user_id(Some(OWNER_ID.into()));
     engine.set_auth_present(true);
     engine
 }
@@ -56,7 +66,7 @@ fn a_403_on_set_access_is_not_a_signed_out_session() {
             other => Reply::json(other, json!({ "error": "a server body" })),
         }
     }));
-    let engine = engine_at(&api.base);
+    let engine = engine_at(&api.base, "an-invented-shares-403-slot");
     let session = engine.session_turn();
     let changes = [
         ShareChange::SetAccess {
@@ -101,4 +111,110 @@ fn a_403_on_set_access_is_not_a_signed_out_session() {
             .any(|route| route == &format!("PATCH /api/v1/shares/invites/{INVITE}")),
         "set access is the PATCH of the invite"
     );
+}
+
+/// The server's side of one folder shared with one person, that holds no key of an item yet.
+fn trip_api() -> FakeApi {
+    let folder_key = FileKey::from_bytes([9; 32]);
+    let custody = keys::wrap_folder_custody(&MasterKey::from_bytes(MASTER), TRIP, &folder_key).unwrap();
+    let custody = base64::engine::general_purpose::STANDARD.encode(custody);
+    FakeApi::start(Arc::new(move |req: &Request| {
+        let route = req.route();
+        if route == format!("GET {SENT}") {
+            Reply::ok(json!({ "invites": [{
+                "id": INVITE, "file_id": TRIP, "is_folder_share": true, "status": "approved",
+                "recipient_email": "jonas@example.eu", "permission": "read",
+            }] }))
+        } else if route == format!("GET {MINE}") {
+            Reply::ok(json!({ "shares": [] }))
+        } else if route == format!("GET {FOLDER_LINKS}") {
+            Reply::ok(json!({ "links": [] }))
+        } else if route == format!("GET {SHARED_FOLDERS}/{TRIP}") {
+            Reply::ok(json!({ "owner_wrapped_folder_key": custody, "key_version": 1 }))
+        } else if route == format!("GET {SHARED_FOLDERS}/{TRIP}/keys") {
+            Reply::ok(json!({ "keys": [], "next_cursor": null }))
+        } else if route == format!("POST {SHARED_FOLDERS}/{TRIP}/keys") {
+            Reply::ok(json!({}))
+        } else {
+            Reply::error(404, "not_found")
+        }
+    }))
+}
+
+/// The local state of that folder: two files made on this computer, and one that was found there, whose name does not
+/// open here.
+fn trip_state(engine: &Engine<MemoryCredentials>) -> (tempfile::TempDir, StateDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    for (id, path, kind) in [
+        (TRIP, "/Trip", ItemKind::Folder),
+        (MADE, "/Trip/plan.pdf", ItemKind::File),
+        (LEFT, "/Trip/budget.xlsx", ItemKind::File),
+        (FOUND, "/Trip/ferry.pdf", ItemKind::File),
+    ] {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 10,
+            modified_at: 1_794_000_000,
+            content_hash: None,
+            remote_updated_at: 1_794_000_000,
+            parent_id: (id != TRIP).then(|| TRIP.to_string()),
+            item_kind: kind,
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.item_kind = entry.item_kind.clone();
+            contract.parent_id = entry.parent_id.clone();
+        })
+        .unwrap();
+    }
+    db.set_owner(&Identity::new(Some(OWNER_ID), Some(OWNER_EMAIL))).unwrap();
+    let revision = db.account_revision();
+    db.owe_share_key(TRIP, MADE, true, revision).unwrap();
+    db.owe_share_key(TRIP, LEFT, true, revision).unwrap();
+    db.owe_left_out_share_keys(TRIP, [FOUND], revision).unwrap();
+    engine.use_local_state_for_test(path);
+    (dir, db)
+}
+
+fn listed<'a>(folder: &'a OnlyYours, id: &str) -> &'a OnlyYoursItem {
+    folder.items.iter().find(|item| item.id == id).expect("the item is listed")
+}
+
+#[test]
+fn an_item_found_there_is_listed_without_a_day() {
+    let api = trip_api();
+    let engine = engine_at(&api.base, "an-invented-found-there-slot");
+    let _state = trip_state(&engine);
+    let asked = engine.files_only_yours(engine.session_turn()).unwrap();
+    assert_eq!(asked.len(), 1);
+
+    let found = listed(&asked[0], FOUND);
+    assert!(found.found && !found.moved);
+    assert_eq!(found.added_at, None, "when it was noted is not when it came in");
+    let made = listed(&asked[0], MADE);
+    assert!(!made.found && !made.moved);
+    assert!(made.added_at.is_some());
+}
+
+#[test]
+fn an_item_that_could_not_be_shared_is_asked_about_later() {
+    let api = trip_api();
+    let engine = engine_at(&api.base, "an-invented-asked-later-slot");
+    let (_dir, db) = trip_state(&engine);
+    let session = engine.session_turn();
+    let asked = engine.files_only_yours(session).unwrap();
+    assert_eq!(listed(&asked[0], LEFT).can_share, Ok(()));
+    assert_eq!(listed(&asked[0], FOUND).can_share, Err(WhyNot::NameUnreadable));
+
+    let shared = engine.share_these(session, TRIP, &[MADE.to_string()], &asked[0]).unwrap();
+    assert_eq!(shared.shared, [MADE]);
+    assert!(!shared.incomplete);
+    let owed = db.owed_share_keys_to_ask(TRIP).unwrap();
+    let not_now = |id: &str| owed.iter().find(|owed| owed.item == id).map(|owed| owed.not_now);
+    assert_eq!(not_now(MADE), None, "it is shared");
+    assert_eq!(not_now(LEFT), Some(true), "it could be shared and was left out");
+    assert_eq!(not_now(FOUND), Some(false), "it was no choice");
 }

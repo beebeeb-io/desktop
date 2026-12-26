@@ -50,6 +50,9 @@ impl StateDb {
         conn.busy_timeout(lock_wait)?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
         enable_wal(&conn)?;
+        // One big write (a first list, a large folder) leaves a log of its own size beside the database for good: once it is
+        // in the database, the file goes back to at most this.
+        conn.query_row("PRAGMA journal_size_limit = 67108864", [], |_| Ok(()))?;
         // Task 2278: the schema and every column migration run under ONE write lock. Two connections opening a
         // fresh database at the same moment used to both see a column missing — `has_column`, then `ALTER TABLE
         // ... ADD COLUMN`, with no transaction around them — and the second ALTER returned "duplicate column
@@ -133,8 +136,9 @@ impl StateDb {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| ReadOnlyOpenError::classify(&e))?;
         let db = Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0));
-        // The listing statement itself, for no rows: it names every column a listing reads.
-        db.children_paged(None, 0, 0)
+        // The listing statement itself, for no rows: it names every column a listing reads. Of a folder no row is in: at
+        // the top it counted what is in every folder there first.
+        db.children_paged(Some(""), 0, 0)
             .map_err(|e| ReadOnlyOpenError::classify(&e))?;
         Ok(db)
     }
@@ -335,19 +339,23 @@ impl StateDb {
         // path); NULL/0 otherwise. Only `set_name_unreadable` writes it.
         ensure_column(conn, "files", "name_unreadable", "INTEGER")?;
         // fa2-photos: the server's `created_at` of a row, in Unix seconds, as the last list or snapshot that carried it
-        // said (`set_server_created_at`). For a photo another device backed up it is the capture time that device gave
-        // at the upload (the iOS backup sends the asset's creation date); for a file uploaded with none it is the time
-        // the server made the row. NULL: no list read since this column exists carried it (an older database, a row
-        // an op made: an op names no creation time). Photos groups and sorts by it, so a thumbnail replaced or any
-        // other server op never moves a photo; the row's `modified_at` is only the fallback.
+        // or a `file_dates` op said (`set_server_created_at`): when the server made the row, or the date the uploading
+        // device gave for it. NULL: no list read since this column exists carried it (an older database, a row an op
+        // made).
+        // `photo_taken_at`: the day a photo was taken, in Unix seconds, from the encrypted record of the file
+        // (`set_photo_taken_at`). NULL: the record has none, or no list was read since this column exists. Photos
+        // groups and sorts by it, else by `server_created_at`, so a thumbnail replaced or any other server op never
+        // moves a photo; the row's `modified_at` is only the fallback.
         let had_created_at = has_column(conn, "files", "server_created_at")?;
         ensure_column(conn, "files", "server_created_at", "INTEGER")?;
-        if !had_created_at {
-            // A database that already holds rows has none of their creation times: one fresh list fills them.
+        let had_taken_at = has_column(conn, "files", "photo_taken_at")?;
+        ensure_column(conn, "files", "photo_taken_at", "INTEGER")?;
+        if !had_created_at || !had_taken_at {
+            // A database that already holds rows has none of these dates for them: one fresh list fills them.
             let rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?;
             if rows {
                 tracing::info!(
-                    "state db: the creation time column was added to a database with rows; asking for one fresh list for it"
+                    "state db: a date column was added to a database with rows; asking for one fresh list for it"
                 );
                 Self::request_resnapshot_conn(conn)?;
             }
@@ -537,6 +545,13 @@ impl StateDb {
             "CREATE INDEX IF NOT EXISTS idx_files_unknown ON files(item_kind) WHERE {};",
             GUARDED_SQL
         ))?;
+        // Every start of a Mac's engine asks whether a file has no version yet (`engine_start_repair`): normally only the
+        // new ones, and it read every row of the account for them.
+        #[cfg(any(target_os = "macos", test))]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_no_version
+                 ON files(item_kind) WHERE current_version = 0 AND item_kind = 'file';",
+        )?;
         // 0.9.3: `queue_hold_summary`'s `folder_in_trash` group reads this alone: `last_error` is in no other index, and
         // the tray asks every few seconds. It holds only the changes that stopped for that reason.
         conn.execute_batch(&format!(
@@ -568,13 +583,29 @@ impl StateDb {
                  ON operation_queue(file_id) WHERE kind IN ('rename_file', 'move_file');",
         )?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
-        // with the database locked, on 341,000 rows).
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
+        // with the database locked, on 341,000 rows). With the status of each child: a listing counts what is in every
+        // folder it shows (`children_paged`) from the index alone, and no longer reads the row of each of those items. The
+        // same name as before, so a 0.9.5 that opens this database leaves it as it is.
+        let columns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_index_info('idx_files_parent_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if columns == 1 {
+            conn.execute_batch("DROP INDEX idx_files_parent_id;")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id, status);")?;
         // On every system: each tick asks whether a wrap waits (`has_pending_owner_wrap`), and read and parsed a record
         // per item of the account for it. Normally empty.
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS idx_owned_keys_pending_wrap ON owned_key_records(file_id) WHERE {};",
             super::custody::PENDING_WRAP_SQL
+        ))?;
+        // On every system: after each change in a shared folder its index is made again, and that read and parsed a record
+        // per item of the account too (`owned_key_records_of_root`). It holds only what is in a shared folder.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_owned_keys_root ON owned_key_records({0}) WHERE {0} IS NOT NULL;",
+            super::custody::RECORD_ROOT_SQL
         ))?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the

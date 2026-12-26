@@ -28,7 +28,7 @@ use beebeeb_engine::state_db::RetryOutcome;
 use super::log;
 use crate::ui::status_line as line;
 use super::stamp::{Stamp, stamp};
-use crate::frames::files::source::{Action, ActionError, Change};
+use crate::frames::files::source::{Action, ActionError, Change, QUEUED_AGAIN};
 use crate::frames::files::uploads::{Upload, UploadState, Uploads};
 use crate::source::format_size;
 
@@ -41,9 +41,18 @@ const STALE: Duration = Duration::from_secs(1);
 
 /// What the calls need of the engine: the real handle, or a double in a test.
 pub trait UploadsEngine: Send + Sync + 'static {
+    /// Whether a cancelled upload's copy has a Recycle Bin to go to (`uploads_api::move_to_recycle_bin`). Without one
+    /// Cancel is not offered: all it could do is leave the file as it is.
+    const RECYCLES: bool = true;
     fn stamp(&self) -> Stamp;
     fn has_session(&self) -> bool;
     fn uploads_for(&self, session: SessionGeneration) -> Result<UploadsRead, LocalStateRefused>;
+    /// [`Self::uploads_for`], and how many changes the queue holds in all: more than the rows.
+    fn uploads_and_queued_for(&self, session: SessionGeneration) -> Result<(UploadsRead, i64), LocalStateRefused> {
+        let read = self.uploads_for(session)?;
+        let queued = read.rows.len() as i64;
+        Ok((read, queued))
+    }
     fn retry_upload_for(&self, session: SessionGeneration, change: &str) -> Result<RetryOutcome, LocalStateRefused>;
     fn cancel_upload_for(&self, session: SessionGeneration, change: &str) -> Result<CancelOutcome, LocalStateRefused>;
     /// The sync pause (`Engine::pause` / `resume`): writes a file, so a worker's.
@@ -54,6 +63,7 @@ pub trait UploadsEngine: Send + Sync + 'static {
 }
 
 impl<C: CredentialStores> UploadsEngine for Engine<C> {
+    const RECYCLES: bool = cfg!(target_os = "windows");
     fn stamp(&self) -> Stamp {
         stamp(self)
     }
@@ -62,6 +72,9 @@ impl<C: CredentialStores> UploadsEngine for Engine<C> {
     }
     fn uploads_for(&self, session: SessionGeneration) -> Result<UploadsRead, LocalStateRefused> {
         Engine::uploads_for(self, session)
+    }
+    fn uploads_and_queued_for(&self, session: SessionGeneration) -> Result<(UploadsRead, i64), LocalStateRefused> {
+        Engine::uploads_and_queued_for(self, session)
     }
     fn retry_upload_for(&self, session: SessionGeneration, change: &str) -> Result<RetryOutcome, LocalStateRefused> {
         Engine::retry_upload_for(self, session, change)
@@ -86,7 +99,7 @@ impl<C: CredentialStores> UploadsEngine for Engine<C> {
 }
 
 enum Said {
-    Read(Result<UploadsRead, LocalStateRefused>),
+    Read(Result<(UploadsRead, i64), LocalStateRefused>),
     Retry {
         change: String,
         result: Result<RetryOutcome, LocalStateRefused>,
@@ -127,6 +140,11 @@ pub struct UploadCalls<E: UploadsEngine> {
     word: Option<&'static str>,
     /// The engine's word moved while something moved or waited and no read could start yet.
     dirty: bool,
+    /// How many changes the queue held at the last read.
+    queued: i64,
+    /// It holds more, and the window was not told of that yet ([`Change::Queued`]); and when it was told last.
+    more: bool,
+    told: Option<Instant>,
 }
 
 impl<E: UploadsEngine> UploadCalls<E> {
@@ -146,6 +164,9 @@ impl<E: UploadsEngine> UploadCalls<E> {
             epoch: 0,
             word: None,
             dirty: false,
+            queued: 0,
+            more: false,
+            told: None,
         }
     }
 
@@ -159,6 +180,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         self.in_flight.clear();
         self.pausing = false;
         self.dirty = false;
+        (self.queued, self.more, self.told) = (0, false, None);
         self.changes.clear();
     }
 
@@ -166,6 +188,8 @@ impl<E: UploadsEngine> UploadCalls<E> {
     pub fn ask(&mut self) {
         let now = self.engine.stamp();
         self.look(&now);
+        // One that is out may have started before what this one is asked for: read again once it landed.
+        self.dirty |= self.reading;
         self.start_read(now);
     }
 
@@ -176,7 +200,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         self.reading = true;
         self.dirty = false;
         let session = pressed.0;
-        self.work(pressed, move |engine| Said::Read(engine.uploads_for(session)));
+        self.work(pressed, move |engine| Said::Read(engine.uploads_and_queued_for(session)));
     }
 
     /// A worker for one call: its answer goes down the channel, then the window is woken.
@@ -265,7 +289,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         let row = self
             .row_of(id)
             .filter(|_| self.held.as_ref().is_some_and(|h| h.0 == pressed));
-        let Some(row) = row.filter(|row| row.new_file) else {
+        let Some(row) = row.filter(|row| E::RECYCLES && row.new_file) else {
             return Err(ActionError::Unavailable);
         };
         let (change, file) = (row.change_id.clone(), row.file_id.clone());
@@ -292,9 +316,10 @@ impl<E: UploadsEngine> UploadCalls<E> {
                 .is_some_and(|row| matches!(row.stands, UploadStands::Stopped { retryable: true, .. }))
     }
 
-    /// Whether the row of this upload may be cancelled: held, this stamp, a new file.
+    /// Whether the row of this upload may be cancelled: held, this stamp, a new file, and a Recycle Bin for its copy.
     pub fn cancels(&self, id: &str) -> bool {
-        self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())
+        E::RECYCLES
+            && self.held.as_ref().is_some_and(|h| h.0 == self.engine.stamp())
             && self.row_of(id).is_some_and(|row| row.new_file)
     }
 
@@ -317,6 +342,7 @@ impl<E: UploadsEngine> UploadCalls<E> {
         self.in_flight.clear();
         self.pausing = false;
         self.dirty = false;
+        (self.queued, self.more, self.told) = (0, false, None);
         self.changes.clear();
         // Whatever is on its way now carries the earlier epoch: dropped.
         self.epoch += 1;
@@ -335,7 +361,11 @@ impl<E: UploadsEngine> UploadCalls<E> {
                     if mine {
                         self.reading = false;
                         match result {
-                            Ok(read) => self.held = Some((now.clone(), read, Instant::now())),
+                            Ok((read, queued)) => {
+                                self.more |= queued > self.queued && !pulse_tells(self.engine.word());
+                                self.queued = queued;
+                                self.held = Some((now.clone(), read, Instant::now()));
+                            }
                             // Held as "tried now": the rows stay and the next wake does not ask again at once.
                             Err(_) => {
                                 log("files: the uploads could not be read");
@@ -400,6 +430,12 @@ impl<E: UploadsEngine> UploadCalls<E> {
                 }
             }
         }
+        if self.more && self.told.is_none_or(|at| at.elapsed() >= QUEUED_AGAIN) {
+            (self.more, self.told) = (false, Some(Instant::now()));
+            self.changes.push(Change::Queued);
+            // The window reads the folder at its next poll.
+            self.engine.wake();
+        }
         let word = self.engine.word();
         let (busy, old) = self.held.as_ref().map_or((false, false), |(_, read, at)| {
             (
@@ -434,6 +470,12 @@ pub fn with_uploads(word: Option<&'static str>, sending: bool) -> Option<&'stati
         Some(line::UP_TO_DATE) if sending => Some(line::SYNCING),
         other => other,
     }
+}
+
+/// Whether the engine's pulse has the folder shown read again when a change is queued: not while syncing is paused or
+/// stopped, nor without a connection.
+fn pulse_tells(word: Option<&'static str>) -> bool {
+    matches!(word, Some(line::UP_TO_DATE | line::CHECKING | line::SYNCING))
 }
 
 /// The panel's and the status line's words for one read; `None`: nothing to show.

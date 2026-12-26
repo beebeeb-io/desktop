@@ -60,9 +60,9 @@ use super::{app_lock::AppLockPart, log};
 use crate::frames::account::Pane;
 use crate::frames::account::approve::{Approval, Denial, Lookup, SignInRequest};
 use crate::frames::account::source::{
-    AccountSource, Answered, CallKind, CodeRefused, Count, Deletion, DeletionRefused, Event, Identity, NameAnswer,
-    PaneState, Passkey, Password, Plan, PlanDetails, ProductKind, ProductState, Pumped, Purpose, Refused, Secret,
-    SecurityFacts, Session, SignOutAnswer, StepUp, Strength, TwoFactor,
+    AccountSource, Answered, CallKind, CodeRefused, Count, Deletion, DeletionAnswered, DeletionCall, DeletionRefused,
+    DeletionStarted, Event, Identity, NameAnswer, PaneState, Passkey, Password, Plan, PlanDetails, ProductKind,
+    ProductState, Pumped, Purpose, Refused, Secret, SecurityFacts, Session, SignOutAnswer, StepUp, Strength, TwoFactor,
 };
 
 #[path = "account_actions.rs"]
@@ -1303,9 +1303,27 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
     fn undo_deletion(&mut self, confirmation: StepUp) -> Result<Deletion, Refused> {
         self.account_deletion_undo_deletion(confirmation)
     }
+    fn deletion_call(&mut self, call: DeletionCall<'_>) -> DeletionStarted {
+        self.account_deletion_call(call)
+    }
+    fn deletion_answer(&mut self) -> Option<(u64, DeletionAnswered)> {
+        self.account_deletion_answer()
+    }
+    fn deletion_unseen(&mut self, answered: DeletionAnswered) {
+        self.account_deletion_unseen(answered);
+    }
     // Approving a sign-in from another device (`account_approve.rs`).
     fn find_sign_in_request(&mut self, code: &str) -> Lookup {
         self.account_approve_find_sign_in_request(code)
+    }
+    fn look_up_sign_in(&mut self, code: &str) -> Option<Lookup> {
+        self.account_approve_look_up(code)
+    }
+    fn lookup_answer(&mut self) -> Option<Lookup> {
+        self.account_approve_lookup_answer()
+    }
+    fn is_code_of(&mut self, request: &str, code: &str) -> bool {
+        self.account_approve_is_code_of(request, code)
     }
     fn waiting_sign_in_request(&self, request: &str) -> Option<SignInRequest> {
         self.account_approve_waiting_sign_in_request(request)
@@ -1321,6 +1339,12 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
     }
     fn deny_sign_in(&mut self, request: &str) -> Denial {
         self.account_approve_deny_sign_in(request)
+    }
+    fn deny_in_review(&mut self, request: &str) -> Option<Denial> {
+        self.account_approve_deny(request)
+    }
+    fn denial_answer(&mut self) -> Option<(String, Denial)> {
+        self.account_approve_denial_answer()
     }
     fn sign_in_request_gone(&mut self, request: &str) -> Option<Denial> {
         self.account_approve_sign_in_request_gone(request)

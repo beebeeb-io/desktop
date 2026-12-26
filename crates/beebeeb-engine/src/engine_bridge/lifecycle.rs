@@ -41,6 +41,7 @@ impl EngineBridge {
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
             keys_of_pass: std::sync::Mutex::default(),
+            looked_through: std::sync::Mutex::default(),
             member_keys: std::sync::Mutex::default(),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             not_placed: std::sync::Mutex::default(),
@@ -401,8 +402,8 @@ impl EngineBridge {
 
     /// The due work of one step: listed for its scope, in the queue's order.
     fn list_due(&self, scope: StepScope<'_>, at: i64) -> anyhow::Result<Vec<PendingOperation>> {
-        let mut due = self.db.list_due_operations(at)?;
-        due.retain(|op| scope.takes(op));
+        let mut due = self.db.list_due_operations(at.saturating_add(super::line_waits::look_ahead_secs()))?;
+        due.retain(|op| scope.takes(op) && super::line_waits::is_due(op, at));
         // A Mac's list has no parent gate (`DUE_PARENT_GATE_SQL`), and the folder's create is not in the list of one
         // file: a change in a folder that is not made yet, and every later change of that file, is left to the runner's
         // step, which makes the folder first.
@@ -699,14 +700,14 @@ impl EngineBridge {
         // Read again under the guard: the list may be minutes old, and another step may have sent this op since and
         // recorded a failure. Its backoff holds here too.
         match self.db.get_operation(&op.op_id)? {
-            Some(fresh) if fresh.next_retry_at <= clock.present() => *op = fresh,
+            Some(fresh) if super::line_waits::is_due(&fresh, clock.present()) => *op = fresh,
             _ => return Ok(Start::Skip),
         }
         // 0.9.4: a delete in the app counts its wait again once its entries are gone, perhaps after this list was
         // read. Asked under the guard above, which is held until that time is set.
         if op.kind == OperationKind::TrashFile
             && let Some(trash) = self.db.get_operation(&op.op_id)?
-            && trash.next_retry_at > clock.present()
+            && !super::line_waits::is_due(&trash, clock.present())
         {
             return Ok(Start::Skip);
         }
@@ -1166,6 +1167,8 @@ impl EngineBridge {
                         // fault: the file stays queued and never uses up its attempts. Say the country.
                         outcome.refused_for_now |= engine_cause::<crate::api_client::DesktopApiError>(&error)
                             .is_some_and(ApiClient::is_refused_for_now);
+                        let other_upload_open =
+                            init_conflict_class(&error) == Some(crate::api_client::InitConflictClass::InProgress);
                         let count = if let Some(refused) = engine_cause::<StorageCountryRefused>(&error) {
                             outcome.storage_country_refusals.push(StorageCountryRefusal {
                                 op_id: op.op_id.clone(),
@@ -1178,6 +1181,9 @@ impl EngineBridge {
                             AttemptCount::UpToTheBackoffCap
                         } else if engine_cause::<super::shared_create::KeyWriteBusy>(&error).is_some() {
                             // Another sharing change of the folder runs, perhaps the key of a file sent beside this one.
+                            AttemptCount::UpToTheBackoffCap
+                        } else if other_upload_open {
+                            // Another upload of the file is not finished: this one goes when that one ends.
                             AttemptCount::UpToTheBackoffCap
                         } else {
                             count
@@ -1232,6 +1238,8 @@ impl EngineBridge {
                             "the server refused it (409): the folder is in the Trash".to_string()
                         } else if self.trash_never_left(&op, &error) {
                             crate::state_db::NO_CONNECTION.to_string()
+                        } else if other_upload_open {
+                            crate::state_db::WAITS_FOR_OTHER_UPLOAD.to_string()
                         } else {
                             super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                         };
@@ -1245,6 +1253,7 @@ impl EngineBridge {
                             log_queue_state_moved(&op.op_id, "attempt");
                             return Ok(Settled::Moved);
                         }
+                        super::line_waits::note_failed_try(&op.op_id, &error, next_retry_at);
                         if uses_up_attempts && attempts >= op.max_attempts {
                             // A File Provider write parked by the queue's rule: its line, once,
                             // after the record committed. A 409 says so on its own line above.
@@ -1463,11 +1472,12 @@ impl EngineBridge {
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);
         };
-        if self.db.get_file(file_id)?.is_some_and(|row| row.remote_updated_at > 0) {
+        if let Some(row) = self.db.get_file(file_id)?.filter(|row| row.remote_updated_at > 0) {
+            self.own_folder_landed(op, row.parent_id.as_deref())?;
             return Ok(true);
         }
-        // Nothing of a new item in somebody else's folder is sent, nor asked.
-        self.wait_for_new_in_share(op)?;
+        // A new item in somebody else's folder that has to wait is not sent.
+        self.wait_for_new_in_share(op).await?;
         // A new folder in somebody else's folder under a foreign-class id: its own create in the share may be there
         // already (its answer lost), and its move to an own folder is its own op. The server is asked at every try: a
         // key write that was held leaves the attempts at 0.
@@ -1481,7 +1491,10 @@ impl EngineBridge {
         ) {
             return match self.api.get_file(file_id).await {
                 Ok(_) => Ok(true),
-                Err(error) if error_http_status(&error) == Some(404) => Err(upload_v2::item_key_not_here()),
+                // Not there: it was moved out before it was sent, and goes as an own folder.
+                Err(error) if error_http_status(&error) == Some(404) => {
+                    self.new_folder_gets_its_id(op).await.map(|()| false)
+                }
                 Err(error) => Err(error.into()),
             };
         }
@@ -1629,7 +1642,10 @@ impl EngineBridge {
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;
-                        Some(item.seal_new_name(&name)?)
+                        // A shared folder's own place on this PC can have a mark after its name; its owner's name has none.
+                        let share = super::refused_deletes::is_share_root(&self.db, file_id);
+                        let name = if share { crate::shared_container::without_mark(&name, file_id) } else { &name };
+                        Some(item.seal_new_name(name)?)
                     }
                     (None, Some(queued)) => Some(self.queued_name_on_the_served_record(file_id, queued).await?),
                     (None, None) => None,

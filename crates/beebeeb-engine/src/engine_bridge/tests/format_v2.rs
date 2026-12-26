@@ -680,6 +680,93 @@ fn a_queued_name_is_sealed_again_when_the_items_record_moved_on() {
     );
 }
 
+/// The day a photo was taken is never lost to a record without one: a name on its way takes the day the
+/// server's name has, and keeps its own when that has none. Mutant: a seal on one of the two records alone.
+#[test]
+fn a_name_that_is_sealed_again_keeps_the_day_of_either_record() {
+    use upload_v2::{PublishStep, after_fresh_complete, reseal_queued_name};
+    const DAY: i64 = 1_718_444_096_000;
+    let master = [178u8; 32];
+    let key = key_of(master, "5b1f7d0e-6a39-4f6e-8a57-2d9b6f0c4e12");
+    let seal = |name: &str, counter: u64, taken_ms: Option<i64>| {
+        ContentRecord {
+            taken_ms,
+            ..ContentRecord::pin_only(beebeeb_core::chunk_stream::ExpectedChunkFormat::V2)
+        }
+        .seal_name_for_version(
+            &key,
+            name,
+            Some("image/jpeg"),
+            beebeeb_core::chunk_stream::VersionCommitment::new([counter as u8; 12], counter).unwrap(),
+        )
+        .unwrap()
+    };
+    let open = |sealed: &str| {
+        let opened = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).unwrap();
+        (ContentRecord::of(&opened), opened.name)
+    };
+    let counter = |record: &ContentRecord| record.version.map(|version| version.counter);
+
+    // The same version, and the server's name got its day after the rename was queued.
+    let served = open(&seal("beach.jpg", 1, Some(DAY))).0;
+    let (record, name) = open(&reseal_queued_name(&key, served, &seal("sea.jpg", 1, None)));
+    assert_eq!((record, name.as_str()), (served, "sea.jpg"));
+
+    // The queued name has the day and the server's has none: nothing to seal for the same version, and the day goes
+    // along onto a newer one.
+    let queued = seal("sea.jpg", 1, Some(DAY));
+    let same = open(&seal("beach.jpg", 1, None)).0;
+    assert_eq!(reseal_queued_name(&key, same, &queued), queued);
+    let newer = open(&seal("beach.jpg", 2, None)).0;
+    let (record, name) = open(&reseal_queued_name(&key, newer, &queued));
+    assert_eq!(
+        (counter(&record), record.taken_ms, name.as_str()),
+        (Some(2), Some(DAY), "sea.jpg")
+    );
+
+    // An upload's version on the name the server answered with, the day on either side.
+    for (ours, theirs) in [(None, Some(DAY)), (Some(DAY), None)] {
+        let step = after_fresh_complete(&key, &seal("beach.jpg", 2, ours), &seal("sea.jpg", 1, theirs));
+        let PublishStep::Write(sealed) = step else {
+            panic!("another name than the one sent is written: {step:?}");
+        };
+        let (record, name) = open(&sealed);
+        assert_eq!(
+            (counter(&record), record.taken_ms, name.as_str()),
+            (Some(2), Some(DAY), "sea.jpg")
+        );
+    }
+}
+
+/// A new photo has the day it was taken in the record that is sent at the end of its upload; a text file has none,
+/// whatever its name says. Mutants: an upload that seals no day; one that asks for the day of every file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_photo_is_sent_with_its_day_and_a_text_file_without() {
+    // `PXL_` names are in UTC, so the day does not depend on the zone of this device.
+    const DAY: i64 = 1_718_444_096_000;
+    let master_key = [185u8; 32];
+    for (name, content_type, day) in [
+        ("PXL_20240615_093456.jpg", Some("image/jpeg"), Some(DAY)),
+        // Camera RAW, which core's table of types does not have.
+        ("PXL_20240615_093456.dng", None, Some(DAY)),
+        ("PXL_20240615_093456.txt", Some("text/plain"), None),
+    ] {
+        let (dir, sync_root, server, bridge) = rule3_setup(master_key);
+        let contents = dir.path().join("contents");
+        std::fs::write(&contents, b"no day in these bytes, only in the name").unwrap();
+        let mut target = finder_file_target(None, name, &contents, None);
+        target.content_type = content_type.map(Into::into);
+        bridge.queue_file_provider_create(target).unwrap();
+        drain_upload_queue(&bridge, &sync_root).await;
+
+        let ids = server.state.lock().unwrap().files_with_content();
+        assert_eq!(ids.len(), 1, "one file on the server after the create");
+        let record = record_on_server(&server, master_key, &ids[0]);
+        assert_eq!(record.version.map(|version| version.counter), Some(1), "{name}");
+        assert_eq!(record.taken_ms, day, "{name}");
+    }
+}
+
 /// The resume rule: `complete` again only when the server holds every chunk of the same bytes;
 /// anything else restarts. Mutant: "some chunks" taken for "all of them".
 #[test]

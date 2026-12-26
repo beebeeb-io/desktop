@@ -102,6 +102,52 @@ async fn an_in_progress_409_is_retried() {
 }
 
 #[tokio::test]
+async fn an_upload_open_elsewhere_never_uses_up_the_tries() {
+    let dir = tempfile::tempdir().unwrap();
+    let sync_root = dir.path().join("sync-root");
+    std::fs::create_dir_all(&sync_root).unwrap();
+    let master_key = [66u8; 32];
+    let server = VersionedServerMock::start();
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), master_key);
+    seed_uploaded_row(&bridge, &server, "9a0db8e3-5b50-5b02-ab5b-9e14d640eb3b");
+    server.state.lock().unwrap().conflict_init_once.insert(
+        "9a0db8e3-5b50-5b02-ab5b-9e14d640eb3b".into(),
+        crate::api_client::IN_PROGRESS_MESSAGE.into(),
+    );
+    fp_save(
+        &bridge,
+        dir.path(),
+        "9a0db8e3-5b50-5b02-ab5b-9e14d640eb3b",
+        "notes.txt",
+        b"edit",
+        "1",
+    );
+    let the_op = || {
+        bridge
+            .db
+            .list_operations_for_file("9a0db8e3-5b50-5b02-ab5b-9e14d640eb3b")
+            .unwrap()
+            .remove(0)
+    };
+    let queued = the_op();
+    bridge
+        .db
+        .record_operation_attempt(&queued.op_id, queued.max_attempts - 1, 0, None)
+        .unwrap();
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    let state = server.finish();
+    assert_eq!(
+        state.init_summary(),
+        vec![(json!("9a0db8e3-5b50-5b02-ab5b-9e14d640eb3b"), json!(1), 409)],
+        "it was tried once"
+    );
+    let op = the_op();
+    assert_eq!(op.op_id, queued.op_id);
+    assert!(op.attempts < op.max_attempts, "{} of {}", op.attempts, op.max_attempts);
+    assert_eq!(op.last_error.as_deref(), Some(crate::state_db::WAITS_FOR_OTHER_UPLOAD));
+}
+
+#[tokio::test]
 async fn i4_a_doomed_earlier_write_never_blocks_hours() {
     let dir = tempfile::tempdir().unwrap();
     let sync_root = dir.path().join("sync-root");

@@ -91,14 +91,15 @@ fn a_speed_limit_goes_to_the_engine_and_the_pane_shows_what_the_engine_holds() {
 fn a_limit_pressed_under_an_earlier_session_changes_nothing_and_says_so() {
     let fake = Fake::new();
     let mut source = open_bandwidth(&fake);
-    // Hold the worker in a read of the use, so the press waits in the queue.
-    fake.in_usage.arm_at(fake.in_usage.passes.load(Ordering::SeqCst) + 1);
-    source.reload_insights();
-    fake.in_usage.reached();
+    // Hold the worker in a read of what this PC holds, so the press waits in the queue.
+    fake.after_read.arm_at(fake.after_read.passes.load(Ordering::SeqCst) + 1);
+    source.read_sizes_again();
+    fake.after_read.reached();
     source.set_speed_limit(Direction::Upload, Some(10));
     // A lock and an unlock of the same account: the engine's session moved on, the account did not.
     fake.session.fetch_add(1, Ordering::SeqCst);
-    fake.in_usage.release();
+    assert_eq!(source.bandwidth().upload_limit, Some(10), "the choice shows at the press");
+    fake.after_read.release();
     settle(&mut source);
     assert!(fake.limit_changes.lock().unwrap().is_empty(), "nothing was written");
     assert_eq!(source.take_toast(), Some(LIMIT_FAILED));
@@ -446,7 +447,7 @@ fn the_download_limit_runs_from_1_gb_to_the_free_space_and_0_is_no_limit() {
     assert!(l.says.contains("372 GB free"), "it says what is free: {}", l.says);
 
     *engine.download_limit.lock().unwrap() = 0;
-    source.reload_keep();
+    source.read_sizes_again();
     settle_stored(&mut source);
     let l = source.storage().downloaded.limit;
     assert_eq!((l.gb, l.min_gb, l.max_gb), (0, 1, 372), "no limit: the range is still 1 GB to the free space");
@@ -454,7 +455,7 @@ fn the_download_limit_runs_from_1_gb_to_the_free_space_and_0_is_no_limit() {
 
     // A disk with less than a GB free: the range is never one point.
     *engine.disk_free.lock().unwrap() = Some(GB as u64 / 2);
-    source.reload_keep();
+    source.read_sizes_again();
     settle_stored(&mut source);
     let l = source.storage().downloaded.limit;
     assert!(l.max_gb > l.min_gb, "min {} = max {}", l.min_gb, l.max_gb);

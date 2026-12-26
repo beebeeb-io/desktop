@@ -1,4 +1,5 @@
-//! The question about the person's own new files in a folder they share (W17; DW-0520 to DW-0535b).
+//! The question about the person's own files in a folder they share that the others can't open yet (DW-0520 to
+//! DW-0535c).
 //!
 //! One question per folder and batch, with the words of the board's INDEX. The engine supplies what is in the
 //! folder ([`OnlyYours`], from `Engine::files_only_yours`); this file holds what the person chose, which screen
@@ -10,7 +11,7 @@
 //! The module is loaded from `dialogs/mod.rs` (`#[path]`), since `frames/shared/mod.rs` is not this piece's file.
 //! `FRAMES` holds the scenes by frame id; registering it in `frames::scenes` is a one-line glue that is still open.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use beebeeb_engine::app::shares_api::{Access, OnlyYours, OnlyYoursItem, Person, WhyNot};
 
@@ -49,11 +50,15 @@ pub const UNANSWERED_BODY: &str =
 pub struct Ask {
     pub shown: OnlyYours,
     /// The item ids ticked (shareable items only). Starts with every shareable item.
-    pub chosen: BTreeSet<String>,
+    pub chosen: HashSet<String>,
     /// Sample details for a scene ("2.4 MB", "Folder \u{00B7} 4 files"); empty for a real answer.
     pub detail: BTreeMap<String, String>,
     /// The person moved these into the folder (the "You moved ..." words).
     pub moved: bool,
+    /// All of these were in the folder already.
+    pub found: bool,
+    /// Some of these were in the folder already and some were put there now.
+    pub mixed: bool,
     /// Shared from this question already, when only a part went.
     pub done: Vec<OnlyYoursItem>,
     /// The ids that were not ticked when a first part went: they are no longer listed.
@@ -62,42 +67,55 @@ pub struct Ask {
 
 /// Whether `item` lies inside `folder` in the shared folder's tree.
 fn inside(folder: &OnlyYoursItem, item: &OnlyYoursItem) -> bool {
-    folder.is_folder && item.rel_path.starts_with(&format!("{}/", folder.rel_path))
+    folder.is_folder && item.rel_path.strip_prefix(folder.rel_path.as_str()).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether all of `items` that can be shared were moved in, whether all were in the folder already, and whether only
+/// some were.
+fn how_they_came(items: &[OnlyYoursItem]) -> (bool, bool, bool) {
+    let able: Vec<&OnlyYoursItem> = items.iter().filter(|i| i.can_share.is_ok()).collect();
+    let moved = !able.is_empty() && able.iter().all(|i| i.moved);
+    let found = !able.is_empty() && able.iter().all(|i| i.found);
+    (moved, found, !found && able.iter().any(|i| i.found))
 }
 
 impl Ask {
     /// The question about every shareable item ticked, in path order.
     pub fn all_ticked(mut shown: OnlyYours) -> Self {
         shown.items.sort_by(|a, b| a.rel_path.split('/').cmp(b.rel_path.split('/')));
-        let mut able = shown.items.iter().filter(|i| i.can_share.is_ok()).peekable();
-        let moved = able.peek().is_some() && able.all(|i| i.moved);
+        let (moved, found, mixed) = how_they_came(&shown.items);
         let chosen = shown.items.iter().filter(|i| i.can_share.is_ok()).map(|i| i.id.clone()).collect();
         Ask {
             shown,
             chosen,
             detail: BTreeMap::new(),
             moved,
+            found,
+            mixed,
             done: Vec::new(),
             left_out: Vec::new(),
         }
     }
     /// These were shared: they leave the list.
     pub fn take_shared(&mut self, ids: &[String]) {
+        let nth: HashMap<&String, usize> = ids.iter().enumerate().map(|(n, id)| (id, n)).collect();
         for id in ids {
             self.chosen.remove(id);
-            if let Some(at) = self.shown.items.iter().position(|i| &i.id == id) {
-                self.done.push(self.shown.items.remove(at));
-            }
         }
+        let (mut gone, left): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.shown.items).into_iter().partition(|i| nth.contains_key(&i.id));
+        gone.sort_by_key(|i| nth.get(&i.id).copied());
+        self.shown.items = left;
+        self.done.extend(gone);
     }
     /// Only a part went: the list is what is left of the choice, all of it ticked.
     pub fn keep_only(&mut self, ids: &[String]) {
+        self.chosen = ids.iter().cloned().collect();
         let (kept, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shown.items)
             .into_iter()
-            .partition(|i| ids.contains(&i.id));
-        self.left_out.extend(out.into_iter().filter(|i| i.can_share != Err(WhyNot::Uploading)).map(|i| i.id));
+            .partition(|i| self.chosen.contains(&i.id));
+        self.left_out.extend(out.into_iter().filter(|i| i.can_share.is_ok()).map(|i| i.id));
         self.shown.items = kept;
-        self.chosen = ids.iter().cloned().collect();
     }
     pub fn able(&self) -> Vec<&OnlyYoursItem> {
         self.shown.items.iter().filter(|i| i.can_share.is_ok()).collect()
@@ -105,9 +123,22 @@ impl Ask {
     pub fn unable(&self) -> Vec<&OnlyYoursItem> {
         self.shown.items.iter().filter(|i| i.can_share.is_err()).collect()
     }
-    /// How many listed folders stand above `item` in the list.
-    pub fn folders_above(&self, item: &OnlyYoursItem) -> usize {
-        self.shown.items.iter().filter(|f| inside(f, item)).count()
+    /// Of every listed item, in the list's order: how many listed folders stand above it, and whether one of those that
+    /// can be shared is left out of `chosen`. One walk, since what is in a folder follows it in path order.
+    pub fn places(&self) -> Vec<(usize, bool)> {
+        let mut above: Vec<(&OnlyYoursItem, bool)> = Vec::new();
+        let mut places = Vec::with_capacity(self.shown.items.len());
+        for item in &self.shown.items {
+            while above.last().is_some_and(|(folder, _)| !inside(folder, item)) {
+                above.pop();
+            }
+            let left_out = above.last().is_some_and(|(_, left_out)| *left_out);
+            places.push((above.len(), left_out));
+            if item.is_folder {
+                above.push((item, left_out || (item.can_share.is_ok() && !self.chosen.contains(&item.id))));
+            }
+        }
+        places
     }
     /// Whether a listed, sharable folder above `item` is left out of `chosen`.
     pub fn left_out_above(&self, item: &OnlyYoursItem) -> bool {
@@ -120,7 +151,9 @@ impl Ask {
         self.shown
             .items
             .iter()
-            .filter(|i| i.can_share.is_ok() && self.chosen.contains(&i.id) && !self.left_out_above(i))
+            .zip(self.places())
+            .filter(|(i, (_, left_out))| i.can_share.is_ok() && !left_out && self.chosen.contains(&i.id))
+            .map(|(i, _)| i)
             .collect()
     }
     pub fn chosen_ids(&self) -> Vec<String> {
@@ -304,6 +337,7 @@ impl Held {
             .filter(|i| i.can_share.is_ok() && chosen.contains(&i.id))
             .map(|i| i.id.clone())
             .collect();
+        (old.moved, old.found, old.mixed) = how_they_came(&fresh.items);
         old.shown = fresh;
     }
 }
@@ -362,6 +396,7 @@ fn count(n: usize) -> String {
 }
 
 /// "Share this file?", "Share 5 new files?", "Share this folder and what is in it?".
+/// Only what was put there now is "new".
 pub fn title(a: &Ask) -> String {
     if a.one_folder() {
         return "Share this folder and what is in it?".into();
@@ -372,14 +407,15 @@ pub fn title(a: &Ask) -> String {
     if a.folders() > 0 && a.files() > 0 {
         return "Share these folders and files?".into();
     }
+    let not_new = a.moved || a.found || a.mixed;
     if a.folders() > 0 {
-        return if a.moved {
+        return if not_new {
             format!("Share {} folders?", count(a.able_count()))
         } else {
             format!("Share {} new folders?", count(a.able_count()))
         };
     }
-    if a.moved {
+    if not_new {
         format!("Share {} files?", count(a.able_count()))
     } else {
         format!("Share {} new files?", count(a.able_count()))
@@ -390,11 +426,19 @@ pub fn title(a: &Ask) -> String {
 pub fn why(held: &Held, a: &Ask) -> String {
     let folder = &a.shown.folder_name;
     let single = a.single() || a.one_folder();
-    let sentence = match (a.moved, single) {
-        (false, true) => format!("You put it in {folder}, a folder you share."),
-        (false, false) => format!("You put them in {folder}, a folder you share."),
-        (true, true) => format!("You moved it to {folder}, a folder you share."),
-        (true, false) => format!("You moved them to {folder}, a folder you share."),
+    let sentence = if a.found || a.mixed {
+        match (a.mixed, single) {
+            (_, true) => format!("It is in {folder}, a folder you share. The others can't open it yet."),
+            (false, false) => format!("They are in {folder}, a folder you share. The others can't open them yet."),
+            (true, false) => format!("These are in {folder}, a folder you share. The others can't open them yet."),
+        }
+    } else {
+        match (a.moved, single) {
+            (false, true) => format!("You put it in {folder}, a folder you share."),
+            (false, false) => format!("You put them in {folder}, a folder you share."),
+            (true, true) => format!("You moved it to {folder}, a folder you share."),
+            (true, false) => format!("You moved them to {folder}, a folder you share."),
+        }
     };
     if held.many_folders() {
         format!("Folder {} of {} \u{00B7} {sentence}", held.at + 1, held.asks.len())
@@ -596,12 +640,12 @@ pub fn people_share_words(rows: usize, single_folder: bool) -> String {
 /// The mark on a row in Files, and "Shared" in the details.
 pub const MARK: &str = "Only you";
 
-/// "3 new files in Lisbon trip aren't shared yet. Only you can open them." `folder`: its name when it is one folder.
+/// "3 files in Lisbon trip aren't shared yet. Only you can open them." `folder`: its name when it is one folder.
 pub fn waiting_line(files: usize, folder: Option<&str>, folders: usize, moved: bool) -> String {
     let place = folder.map_or_else(|| format!("{} folders you share", count(folders)), str::to_string);
     let (what, are, them) = match files {
-        1 => ("1 new file".to_string(), "isn't", "it"),
-        n => (format!("{} new files", count(n)), "aren't", "them"),
+        1 => ("1 file".to_string(), "isn't", "it"),
+        n => (format!("{} files", count(n)), "aren't", "them"),
     };
     let who = match (moved, folder) {
         (false, _) => format!("Only you can open {them}."),
@@ -645,6 +689,7 @@ fn item(id: &str, name: &str, rel: &str, folder: bool, can: bool) -> OnlyYoursIt
         can_share: if can { Ok(()) } else { Err(WhyNot::NameUnreadable) },
         not_now: false,
         moved: false,
+        found: false,
         size_bytes: 0,
         added_at: None,
     }
@@ -903,6 +948,31 @@ pub fn dw_0535b(s: &mut State) {
     scene_ask(s, held);
 }
 
+/// DW-0535c: five files that were in the folder already.
+pub fn dw_0535c(s: &mut State) {
+    let files = [
+        ("f1", "Day 3 plan.pdf", "2.4 MB"),
+        ("f2", "Ferry tickets.pdf", "312 KB"),
+        ("f3", "Hotel booking.pdf", "188 KB"),
+        ("f4", "Packing list.md", "2 KB"),
+        ("f5", "Trip budget.xlsx", "64 KB"),
+    ];
+    let items = files
+        .iter()
+        .map(|(id, name, _)| OnlyYoursItem {
+            found: true,
+            ..item(id, name, name, false, true)
+        })
+        .collect();
+    let mut held = Held::single(lisbon(items));
+    if let Some(a) = held.current_mut() {
+        for (id, _, size) in files {
+            a.detail.insert(id.into(), size.into());
+        }
+    }
+    scene_ask(s, held);
+}
+
 /// DW-0532: the flyout by the clock with the question waiting (DW-0532b: two shared folders).
 fn tray_scene(s: &mut State, folders: &[(&str, u32)]) {
     use crate::shell::tray::{EngineState, NotShared, TrayInputs};
@@ -962,6 +1032,7 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0534", dw_0534),
     ("DW-0535", dw_0535),
     ("DW-0535b", dw_0535b),
+    ("DW-0535c", dw_0535c),
     ("DM-0535b", dw_0535b),
     ("DM-0520", dw_0520),
     ("DM-0520b", dw_0520b),
@@ -985,3 +1056,91 @@ pub fn tab_of(s: &State) -> Tab {
     s.frames.shared.tab
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The items as they are, those named in `there` in the folder already.
+    fn held(items: Vec<OnlyYoursItem>, there: &[&str]) -> Held {
+        let items = items
+            .into_iter()
+            .map(|i| OnlyYoursItem {
+                found: there.contains(&i.id.as_str()),
+                ..i
+            })
+            .collect();
+        Held::single(lisbon(items))
+    }
+
+    fn says(held: &Held) -> (String, String) {
+        let ask = &held.asks[held.at];
+        (title(ask), why(held, ask))
+    }
+
+    #[test]
+    fn files_found_there_are_not_called_new() {
+        let they = "They are in Lisbon trip, a folder you share. The others can't open them yet.";
+        let mut files = held(five_files(), &["f1", "f2", "f3", "f4", "f5"]);
+        assert_eq!(says(&files), ("Share 5 files?".into(), they.into()));
+
+        let folders = vec![
+            item("d1", "Hotel", "Hotel", true, true),
+            item("d2", "Receipts", "Receipts", true, true),
+        ];
+        assert_eq!(says(&held(folders, &["d1", "d2"])), ("Share 2 folders?".into(), they.into()));
+
+        files.asks.push(files.asks[0].clone());
+        assert_eq!(says(&files).1, format!("Folder 1 of 2 \u{00B7} {they}"));
+    }
+
+    #[test]
+    fn one_file_found_there() {
+        let one = held(vec![item("f3", "Day 3 plan.pdf", "", false, true)], &["f3"]);
+        assert_eq!(
+            says(&one),
+            (
+                "Share this file?".into(),
+                "It is in Lisbon trip, a folder you share. The others can't open it yet.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_list_read_again_says_how_its_items_came() {
+        let mut found = held(five_files(), &["f1", "f2", "f3", "f4", "f5"]);
+        let mut fresh = found.asks[0].shown.clone();
+        fresh.items.push(item("f6", "New.pdf", "New.pdf", false, true));
+        found.take_fresh(fresh);
+        let ask = &found.asks[0];
+        assert!(ask.mixed && !ask.found);
+        assert!(!ask.chosen.contains("f6"), "nothing new is ticked");
+        assert_eq!(
+            says(&found).1,
+            "These are in Lisbon trip, a folder you share. The others can't open them yet."
+        );
+    }
+
+    #[test]
+    fn found_and_added_together_say_these() {
+        let mut both = held(five_files(), &["f1", "f2"]);
+        let ask = &both.asks[0];
+        assert!(ask.mixed && !ask.found && !ask.moved);
+        assert_eq!(
+            says(&both),
+            (
+                "Share 5 files?".into(),
+                "These are in Lisbon trip, a folder you share. The others can't open them yet.".into()
+            )
+        );
+
+        // One of them is left after the others were shared.
+        both.asks[0].keep_only(&["f3".to_string()]);
+        assert_eq!(
+            says(&both),
+            (
+                "Share this file?".into(),
+                "It is in Lisbon trip, a folder you share. The others can't open it yet.".into()
+            )
+        );
+    }
+}

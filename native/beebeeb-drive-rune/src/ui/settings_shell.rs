@@ -217,9 +217,10 @@ fn item_min_w(column_w: f32) -> f32 {
 /// Order and whole children are kept. `min_w` is the column's floor (`COLUMN_W`).
 pub fn flow(children: Vec<El>, min_w: f32) -> El {
     let lead = LEAD.with(|l| l.replace(0)).min(children.len());
-    let column_w = rune::memo::layout_with("set-col", |r| r[2]);
-    let item_w = column_w.map_or(CARD_MIN_W, item_min_w);
-    let two = column_w.is_some_and(|w| w >= 2.0 * CARD_MIN_W + FLOW_GAP);
+    // What the width decides, not the width: a window being resized has another one in every frame, and the pane is only
+    // built again where a decision changes.
+    let item_w = rune::memo::layout_with("set-col", |r| item_min_w(r[2])).unwrap_or(CARD_MIN_W);
+    let two = rune::memo::layout_with("set-col", |r| r[2] >= 2.0 * CARD_MIN_W + FLOW_GAP) == Some(true);
     let mut column = col()
         .key("set-col")
         .w_full()
@@ -242,6 +243,8 @@ pub fn flow(children: Vec<El>, min_w: f32) -> El {
         .map(|k| rune::memo::layout_with(&format!("set-item-{k}"), |r| (r[3] - FLOW_GAP).max(0.0)))
         .collect();
     let full = full_rows(&heights, if two { 2 } else { 1 });
+    // The width itself is only a card's that takes a whole row.
+    let column_w = full.contains(&true).then(|| rune::memo::layout_with("set-col", |r| r[2])).flatten();
     for (i, child) in children.into_iter().enumerate() {
         if i < lead {
             column = column.child(child);
@@ -504,27 +507,30 @@ fn holds(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Account => {
             "name|sign-in email|plan|subscription|export my data|privacy|sign out of drive|log out|delete your beebeeb \
-             account"
+             account|email|sign out|delete account|remove account"
         }
         SettingsPage::Security => {
             "password|two-factor authentication|2fa|authenticator|backup codes|passkeys|windows hello|touch id|sign-in \
              activity|devices and sessions|approve a sign-in|sign in a new device|lock beebeeb|app lock|screen \
-             capture"
+             capture|master key|recovery phrase|recovery|12 words|twelve words|sessions|signed-in devices"
         }
         SettingsPage::General => {
             "theme|appearance|dark|light|open beebeeb when you log in|startup|check for updates|version|release \
              channel|beta|release notes|about beebeeb|licences|source code|terms and privacy policy|help and report a \
-             problem|guide|diagnostics|support bundle|log file"
+             problem|guide|diagnostics|support bundle|log file|update"
         }
         SettingsPage::Notifications => "allow notifications|recent notifications|alerts|sync finished",
         SettingsPage::Sync => {
             "available offline|downloaded files|free up space|bandwidth|upload limit|download limit|speed|metered \
-             connections|pause|resume|restart syncing|repair|file explorer|finder|turn off"
+             connections|pause|resume|restart syncing|repair|file explorer|finder|turn off|offline|onedrive|disk \
+             space"
         }
         SettingsPage::Storage => {
             "what uses your space|storage insights|largest files|storage location|trash|thumbnails|photo previews|plan"
         }
-        SettingsPage::Backups => "desktop|documents|pictures|folders|other devices|skipped folders",
+        SettingsPage::Backups => {
+            "desktop|documents|pictures|folders|other devices|skipped folders|backup|onedrive|moved folder"
+        }
     }
 }
 
@@ -626,8 +632,9 @@ pub fn slide(depth_from: usize, depth_to: usize) -> Option<Transition> {
     }
 }
 
-/// The search field (`.mk-search`): 28 high, a magnifier, "Search settings", the shortcut hint at the right.
-fn search_box(search: SearchField<'_>, t: &Theme) -> El {
+/// The search field (`.mk-search`): 28 high, a magnifier, "Search settings", the shortcut hint at the right. Return opens
+/// the first page the words name, as a press on it does.
+fn search_box(search: SearchField<'_>, go: Go, t: &Theme) -> El {
     let ring = if search.focused { t.accent_deep } else { t.separator };
     let mut field = row()
         .key("settings-search")
@@ -649,6 +656,12 @@ fn search_box(search: SearchField<'_>, t: &Theme) -> El {
         .color(t.text)
         .caret(t.accent_deep, t.accent.alpha(0.30))
         .on_edit(|s: &mut State| search_edit(s))
+        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+            let words = search_edit(s).text.trim().to_string();
+            if let Some(page) = SearchResults::of(&words).first().filter(|_| !words.is_empty()) {
+                go(s, frame_of(*page));
+            }
+        })
         .grow(1.0)
         .min_w(0.0);
     let mut main = row().key("settings-search-main").grow(1.0).min_w(0.0).h_full().center_y();
@@ -767,7 +780,7 @@ pub fn app_sidebar(selected: SettingsPage, head: AccountHead, search: SearchFiel
         .pb(10.0)
         .child(back)
         .child(el().h(8.0))
-        .child(search_box(search, t))
+        .child(search_box(search, go, t))
         .child(el().h(12.0))
         .child(account_head(head, on_account, go, t))
         .child(el().h(14.0))

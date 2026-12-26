@@ -8,7 +8,9 @@
 //! (`aria-activedescendant`), so a screen reader says the row the arrows land on (`keys.rs`).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
+use super::uploads::UploadState;
 use super::SortBy;
 use crate::frames::shared::dialogs::only_yours::MARK as ONLY_YOU;
 use crate::source::DriveItem;
@@ -36,6 +38,14 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     }
     let count = s.listing.items.len();
     let t = *t;
+    // What goes up and what comes down, by item: asked of the source once for all the rows drawn.
+    let uploads: HashMap<String, UploadState> = s
+        .actions
+        .source
+        .uploads()
+        .map(|u| u.items.into_iter().rev().map(|u| (u.id, u.state)).collect())
+        .unwrap_or_default();
+    let downloads = s.actions.source.downloads();
     let mut table = col()
         .key("rows")
         .role("table")
@@ -56,7 +66,10 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
         // Where it is scrolled to, for the read after a check (`reread.rs`: the rows in view stay where they are).
         .on_scroll_offset({
             let scroll = s.actions.list_scroll.clone();
-            move |at: rune::ScrollPos| scroll.set(at.offset[1])
+            move |at: rune::ScrollPos| {
+                scroll.set(at.offset[1]);
+                scroll.set_height(at.viewport[1]);
+            }
         })
         // A right-click on the empty space: the menu of the list (DW-1103). A row's own right-click
         // opens the file menu and is heard first.
@@ -107,13 +120,9 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                             let renaming = s.actions.rename.as_ref().is_some_and(|r| r.row == i && r.id == item.id);
                             let field = renaming.then(|| super::rename::name_field(s, &t));
                             // What uploads shows where it lands: its bar, or that it waits (DW-0426).
-                            let uploading = s
-                                .actions
-                                .source
-                                .uploads()
-                                .and_then(|u| u.of(&item.id).map(|u| u.state.clone()));
+                            let uploading = uploads.get(&item.id).cloned();
                             // A copy on its way down: its words and bar (DW-0412).
-                            let downloading = s.download_of(&item.id);
+                            let downloading = downloads.iter().find(|d| d.id == item.id).cloned();
                             // A folder a drag is over: outlined, on the selection's tint (DW-0481).
                             let dropping = s.drop_row() == Some(i);
                             // A protected folder draws its own rows (`protected.rs`).
@@ -172,7 +181,9 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                         }
                         None => el().key("empty"),
                     },
-                ),
+                )
+                // Its keys are the places: the same for as many rows.
+                .virtual_rows_version((count, s.actions.board_first_row)),
         )
 }
 

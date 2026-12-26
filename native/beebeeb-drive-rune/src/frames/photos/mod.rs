@@ -210,6 +210,17 @@ pub struct Ui {
     later: session::Later,
     pub(crate) days: Vec<source::Day>,
     pub(crate) lines: Vec<Line>,
+    /// Every photo of the timeline with its size, day after day, and where each day begins in it.
+    order: Vec<(PhotoId, u64)>,
+    starts: Vec<usize>,
+    /// The first photo of each row: what the row is known by, so it stays the same row when photos come in before it.
+    firsts: Vec<Option<PhotoId>>,
+    /// Goes up when the rows are cut again: the grid asks for their keys only then.
+    pub(crate) cut: u64,
+    /// The rows that show, as the grid last said.
+    seen: std::ops::Range<usize>,
+    /// The photo whose row the grid comes back to, and whether it goes to the middle (`come_back`).
+    back_to: Option<(PhotoId, bool)>,
     /// The grid's width in points, as last laid out.
     width: f32,
 }
@@ -234,6 +245,12 @@ impl Ui {
             later: session::Later::default(),
             days: Vec::new(),
             lines: Vec::new(),
+            order: Vec::new(),
+            starts: Vec::new(),
+            firsts: Vec::new(),
+            cut: 0,
+            seen: 0..0,
+            back_to: None,
             // The content area of the 1280 x 800 window; the first layout corrects it.
             width: 1058.0,
         };
@@ -244,8 +261,14 @@ impl Ui {
     /// Reads the days again and cuts them into rows. After anything that changes what shows.
     pub fn relayout(&mut self) {
         self.days = self.source.days(self.filter);
+        self.order = self.source.every(self.filter);
         self.lines.clear();
+        self.starts.clear();
+        self.cut += 1;
+        let mut before = 0;
         for (day, d) in self.days.iter().enumerate() {
+            self.starts.push(before);
+            before += d.len;
             let mut start = 0;
             while start < d.len {
                 let len = (d.len - start).min(self.across);
@@ -258,6 +281,13 @@ impl Ui {
                 start += len;
             }
         }
+        // A photo names one row at most: two rows with one key would not be drawn.
+        let mut named = std::collections::HashSet::new();
+        self.firsts = self
+            .lines
+            .iter()
+            .map(|l| self.order.get(self.starts[l.day] + l.start).map(|(id, _)| *id).filter(|id| named.insert(*id)))
+            .collect();
         if let Some((day, index)) = self.cursor
             && self.days.get(day).is_none_or(|d| index >= d.len)
         {
@@ -267,9 +297,70 @@ impl Ui {
 
     /// Where a photo is in the timeline as it shows now: (day, index). `None`: not in it.
     fn place_of(&self, id: PhotoId) -> Option<(usize, usize)> {
-        (0..self.days.len())
-            .flat_map(|day| (0..self.days[day].len).map(move |index| (day, index)))
-            .find(|&(day, index)| self.source.photo(self.filter, day, index).is_some_and(|p| p.id == id))
+        let at = self.order.iter().position(|(photo, _)| *photo == id)?;
+        let day = self.starts.partition_point(|start| *start <= at).checked_sub(1)?;
+        Some((day, at - self.starts[day]))
+    }
+
+    /// The row a tile is in.
+    fn row_of(&self, (day, index): (usize, usize)) -> Option<usize> {
+        self.lines.iter().position(|l| l.day == day && l.start <= index && index < l.start + l.len)
+    }
+
+    /// The key of a row of the grid.
+    pub(crate) fn row_key(&self, row: usize) -> String {
+        match self.firsts.get(row) {
+            Some(Some(PhotoId(id))) => format!("ph-line-{id}"),
+            _ => format!("ph-line-at-{row}"),
+        }
+    }
+
+    /// The grid says which rows show, as it scrolls. Nothing is drawn for it.
+    pub(crate) fn set_seen(&mut self, rows: std::ops::Range<usize>) {
+        self.seen = rows;
+    }
+
+    /// The grid leaves the screen for an open photo: it comes back to the rows that showed, or to the photo that was
+    /// open last when that one is not among them.
+    fn hold_place(&mut self, open: PhotoId) {
+        let row = self.place_of(open).and_then(|at| self.row_of(at));
+        self.back_to = match row {
+            Some(row) if !self.seen.contains(&row) => Some((open, true)),
+            // At the top already: where a grid that comes on screen begins.
+            _ if self.seen.start == 0 => None,
+            _ => {
+                let last = self.seen.end.checked_sub(1).and_then(|row| self.firsts.get(row).copied().flatten());
+                last.map(|id| (id, false))
+            }
+        };
+    }
+
+    /// The open photo leaves, and nothing comes in after it: the grid is next, at the place it had.
+    fn leave_the_stage(&mut self) -> Option<Viewer> {
+        let viewer = self.viewer.take()?;
+        self.hold_place(viewer.id);
+        Some(viewer)
+    }
+
+    /// The grid is on screen again, or was cut anew: back to the photos it showed.
+    pub(crate) fn come_back(&mut self, tx: &mut Tx) {
+        if self.viewer.is_some() {
+            return;
+        }
+        let Some((id, middle)) = self.back_to.take() else { return };
+        let Some(row) = self.place_of(id).and_then(|at| self.row_of(at)) else { return };
+        if middle {
+            tx.scroll_center_in_instant(grid::SCROLL, self.row_key(row));
+        } else {
+            tx.scroll_into_view_in(grid::SCROLL, self.row_key(row));
+        }
+    }
+
+    /// The tile the keys moved to is brought into view.
+    fn reveal_cursor(&self, tx: &mut Tx) {
+        if let Some(row) = self.cursor.and_then(|at| self.row_of(at)) {
+            tx.scroll_into_view_in(grid::SCROLL, self.row_key(row));
+        }
     }
 
     pub fn set_width(&mut self, width: f32) {
@@ -286,12 +377,12 @@ impl Ui {
 
     /// A photo's place (1-based) among every photo of the timeline, not only the lines in view.
     pub fn position_of(&self, day: usize, index: usize) -> usize {
-        self.days.iter().take(day).map(|d| d.len).sum::<usize>() + index + 1
+        self.starts.get(day).copied().unwrap_or(0) + index + 1
     }
 
     /// How many photos the timeline holds.
     pub fn total(&self) -> usize {
-        self.days.iter().map(|d| d.len).sum()
+        self.order.len()
     }
 
     /// Home, End, PageUp and PageDown: the first or last tile, or a screen of lines up or down.
@@ -342,9 +433,13 @@ impl Ui {
 
     pub fn set_across(&mut self, across: usize) {
         if ACROSS.contains(&across) && across != self.across {
+            // The photos in the middle of what shows stay there; at the top the grid stays at the top.
+            let middle = self.seen.start + self.seen.len() / 2;
+            let held = self.firsts.get(middle).copied().flatten().filter(|_| self.seen.start > 0);
             self.across = across;
             self.ask(Intent::RememberAcross(across));
             self.relayout();
+            self.back_to = held.map(|id| (id, true));
         }
         self.menu = None;
     }
@@ -381,13 +476,7 @@ impl Ui {
 
     pub fn select_all(&mut self) {
         self.selecting = true;
-        for (day, d) in self.days.iter().enumerate() {
-            for index in 0..d.len {
-                if let Some(photo) = self.source.photo(self.filter, day, index) {
-                    self.selected.insert(photo.id, photo.bytes);
-                }
-            }
-        }
+        self.selected.extend(self.order.iter().copied());
     }
 
     fn selected_ids(&self) -> Vec<PhotoId> {
@@ -622,7 +711,7 @@ impl Ui {
 
     pub fn close_viewer(&mut self) {
         self.stop_playing();
-        if let Some(viewer) = self.viewer.take()
+        if let Some(viewer) = self.leave_the_stage()
             && viewer.original != Original::Preview
         {
             self.ask(Intent::StopOriginal(viewer.id));
@@ -832,6 +921,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The group's keys. The shell's own shortcuts ran first (`host::on_key`).
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let cursor = s.photos.cursor;
+    let taken = take_key(s, ev, tx);
+    // The tile the key moved to may be out of view, and a photo it closed gives the grid back.
+    if s.photos.cursor != cursor && s.photos.viewer.is_none() {
+        s.photos.reveal_cursor(tx);
+    }
+    s.photos.come_back(tx);
+    taken
+}
+
+fn take_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The folder dialog of Files, when Photos opened it, takes every key (it has the same keys as in Files).
     if s.actions.dialog.is_some() {
         return crate::frames::files::keys::on_key(s, ev, tx);

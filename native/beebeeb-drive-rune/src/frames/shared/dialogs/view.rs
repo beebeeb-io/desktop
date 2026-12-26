@@ -12,7 +12,7 @@ use crate::frames::shared::source::{Access, Member, PeopleShare, SafetyAsk, Safe
 use crate::theme::icons;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::space;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{Theme, red_text, type_};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 use crate::ui::settings_list::{self, Item, Role, Trailing};
 use crate::ui::settings_notice::{Tone, tile_sized};
@@ -195,75 +195,111 @@ fn new_request_menu(s: &State, t: &Theme) -> Option<El> {
     )
 }
 
-/// One person's row in People (DW-0511): their avatar and name, and their email as the second
-/// line (with "Invited, waiting" behind it when they are invited). The owner has no choice;
-/// anyone else has the access dropdown on their own row (DW-0525).
-fn people_row(n: usize, m: usize, member: &Member, open: bool, t: &Theme) -> El {
+/// What People says of a person whose access is changing, and under one whose change did not end well (DW-0525d).
+const CHANGING: &str = "Changing\u{2026}";
+const CHANGE_FAILED: &str = "Couldn't make that change. Nothing was changed.";
+const CHANGE_PARTLY: &str = "Couldn't finish that change. Try again.";
+
+/// The line under a person's name in People: the address (the owner's with "You"), and "Invited, waiting" while they
+/// are invited. An address that is the name already does not stand here again; `None`: nothing is left to say.
+fn person_line(member: &Member) -> Option<String> {
+    let named = member.name.to_lowercase() != member.email.to_lowercase();
+    let mut parts = Vec::new();
+    if named {
+        parts.push(member.email.as_str());
+    }
+    if member.you {
+        parts.push("You");
+    }
+    if member.invited {
+        parts.push(only_yours::INVITED);
+    }
+    (!parts.is_empty()).then(|| parts.join(" \u{00B7} "))
+}
+
+/// One person's row in People (DW-0511, DW-0525d): their avatar, their name and [`person_line`]. The owner has no
+/// choice; anyone else has the access dropdown on their own row (DW-0525). `changing`: a change is on its way, and the
+/// row takes no press. `failed`: what is said of the last change, under the address.
+fn people_row(
+    n: usize,
+    m: usize,
+    member: &Member,
+    open: bool,
+    changing: bool,
+    failed: Option<&'static str>,
+    t: &Theme,
+) -> El {
     let is_owner = member.you || member.access.is_none();
     let access = member.access.unwrap_or(Access::View);
-    let email_line = if member.invited {
-        format!("{} \u{00B7} {}", member.email, only_yours::INVITED)
-    } else {
-        member.email.clone()
-    };
-    let role_words = if is_owner {
-        "You \u{00B7} Owner".to_string()
+    let failed = failed.filter(|_| !changing);
+    let mut name_and = if is_owner {
+        format!("{}, You \u{00B7} Owner", member.name)
     } else if member.invited {
-        format!("{} \u{00B7} {}", access.words(), only_yours::INVITED)
+        format!("{}, {} \u{00B7} {}", member.name, access.words(), only_yours::INVITED)
     } else {
-        access.words().to_string()
+        format!("{}, {}", member.name, access.words())
     };
-    let sub_words = if is_owner {
-        format!("{role_words} \u{00B7} {email_line}")
-    } else {
-        email_line.clone()
-    };
-    let name_and = format!("{}, {role_words}", member.name);
+    // The row's name is all a screen reader gets of it: how the change goes is said there too.
+    if let Some(says) = changing.then_some(CHANGING).or(failed) {
+        name_and = format!("{name_and}, {says}");
+    }
     let id = member.id.clone();
-    let cell = col()
+    let mut cell = col()
         .key(format!("item-{n}-{m}-text"))
         .grow(1.0)
         .gap(space::S2)
-        .child(ui_kit::label(format!("item-{n}-{m}-title"), &member.name, type_::ITEM_TITLE, t.text).truncate())
-        .child(ui_kit::label(format!("item-{n}-{m}-sub"), &sub_words, type_::CAPTION, t.text_tertiary).truncate());
+        .child(ui_kit::label(format!("item-{n}-{m}-title"), &member.name, type_::ITEM_TITLE, t.text).truncate());
+    if let Some(line) = person_line(member) {
+        cell = cell
+            .child(ui_kit::label(format!("item-{n}-{m}-sub"), &line, type_::CAPTION, t.text_tertiary).truncate());
+    }
+    if let Some(says) = failed {
+        let red = red_text(t.dark);
+        cell = cell.child(ui_kit::label(format!("item-{n}-{m}-failed"), says, type_::CAPTION, red).wrap());
+    }
     let row = row()
         .key(format!("item-{n}-{m}"))
         .role(if is_owner { "listitem" } else { "combobox" })
-        .label(name_and.clone())
+        .label(name_and)
         .center_y()
         .w_full()
         .gap(space::S10)
         .px(space::S12)
         .py(space::S8)
         .radius(crate::theme::tokens::radius::CONTROL)
-        .hover(t.hover)
-        .press(t.press)
         .child(kit::avatar(&format!("item-{n}-{m}-person"), &member.initials, member.hue, t))
         .child(cell);
     if is_owner {
-        row
-    } else {
-        let show = if open { Some(id.clone()) } else { None };
-        row.child(ui_kit::label(
-            format!("item-{n}-{m}-pop"),
-            access.words(),
-            type_::CAPTION,
-            t.text_secondary,
-        ))
-        .child(ui_kit::label(
-            format!("item-{n}-{m}-caret"),
-            "\u{25BE}",
-            type_::CAPTION,
-            t.text_tertiary,
-        ))
-        .child(el().key(format!("item-{n}-{m}-menu-at")).size(1.0, 1.0))
+        return row.child(
+            ui_kit::label(format!("item-{n}-{m}-pop"), "Owner", settings_list::POP, t.text_tertiary).pr(space::S8),
+        );
+    }
+    if changing {
+        // It keeps the keyboard, so the person is still on this row when the answer is there.
+        return row
+            .child(ui_kit::label(format!("item-{n}-{m}-pop"), CHANGING, type_::CAPTION, t.text_tertiary).pr(space::S8))
+            .focusable(true);
+    }
+    let show = if open { Some(id.clone()) } else { None };
+    row.hover(t.hover)
+        .press(t.press)
+        .child(
+            settings_list::pop_button(&format!("item-{n}-{m}"), access.words(), t)
+                .min_w(92.0)
+                .justify_between(),
+        )
+        // Out of the flow: the menu (180 wide) ends where the box ends, under the row.
+        .child(
+            el().key(format!("item-{n}-{m}-menu-at"))
+                .pin(None, None, Some(space::S12 + 180.0), Some(0.0))
+                .size(0.0, 0.0),
+        )
         .focusable(true)
         .on_press(move |s: &mut State| {
             let ui = &mut s.frames.shared;
             let same = show.is_some() && ui.fields.access_menu.as_deref() == Some(id.as_str());
             ui.fields.access_menu = if same { None } else { Some(id.clone()) };
         })
-    }
 }
 
 /// People with access (DW-0511): everyone who can open what is shared here, the owner first;
@@ -276,7 +312,14 @@ fn people(s: &State, share: &PeopleShare, t: &Theme) -> El {
     let items = members
         .iter()
         .enumerate()
-        .map(|(m, member)| people_row(n, m, member, open.as_deref() == Some(member.id.as_str()), t))
+        .map(|(m, member)| {
+            let id = member.id.as_str();
+            let failed = ui.source.access_failed(id).then(|| match ui.source.access_failed_partly(id) {
+                true => CHANGE_PARTLY,
+                false => CHANGE_FAILED,
+            });
+            people_row(n, m, member, open.as_deref() == Some(id), ui.source.access_changing(id), failed, t)
+        })
         .collect();
     let mut body = vec![
         kit::list(n, "People", None, kit::rows(n, "People", items), None, t),

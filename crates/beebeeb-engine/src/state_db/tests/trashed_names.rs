@@ -94,3 +94,108 @@ fn a_row_with_no_parent_follows_the_only_folder_at_its_path() {
     assert_eq!(db.untrash_subtree("docs").unwrap().len(), 2);
     assert_eq!(status(&db, "orphan"), FileStatus::CloudOnly);
 }
+
+const LONGEST: i64 = 7_200;
+
+fn trash_op(id: &str, attempts: i64, due: i64) -> PendingOperation {
+    PendingOperation {
+        op_id: format!("trash-{id}"),
+        kind: OperationKind::TrashFile,
+        file_id: Some(id.into()),
+        parent_id: None,
+        target_path: None,
+        metadata_json: None,
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts,
+        max_attempts: 25,
+        next_retry_at: due,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn has_trash(db: &StateDb, id: &str) -> bool {
+    db.list_operations_for_file(id).unwrap().iter().any(|op| op.kind == OperationKind::TrashFile)
+}
+
+#[test]
+fn held_deletes_in_a_folder_that_is_back_are_taken_back() {
+    let (_dir, db) = db();
+    let now = now_secs();
+    put(&db, "a", "A", None, true, FileStatus::CloudOnly);
+    put(&db, "s", "A/S", Some("a"), true, FileStatus::CloudOnly);
+    put(&db, "f1", "A/1.txt", Some("a"), false, FileStatus::Trashing);
+    put(&db, "f2", "A/S/2.txt", Some("s"), false, FileStatus::Trashing);
+    put(&db, "f3", "A/S/3.txt", Some("s"), false, FileStatus::Trashing);
+    put(&db, "f4", "A/S/4.txt", Some("s"), false, FileStatus::CloudOnly);
+    for id in ["f1", "f2", "f3"] {
+        db.enqueue_operation(&trash_op(id, 0, now + 3600)).unwrap();
+    }
+    let rows = db.rows_of_held_trashes_inside("a", now, LONGEST).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].file_id, "f1", "the nearest to the folder first");
+    assert!(has_trash(&db, "f1"), "asking writes nothing");
+
+    assert_eq!(db.take_back_held_trashes_inside("a", now, LONGEST, &HashSet::new()).unwrap(), 3);
+    for id in ["f1", "f2", "f3", "f4"] {
+        assert_eq!(status(&db, id), FileStatus::CloudOnly, "{id}");
+        assert!(!has_trash(&db, id), "{id}");
+    }
+}
+
+#[test]
+fn a_delete_that_is_due_tried_or_outside_stays() {
+    let (_dir, db) = db();
+    let now = now_secs();
+    put(&db, "a", "A", None, true, FileStatus::CloudOnly);
+    put(&db, "b", "B", None, true, FileStatus::CloudOnly);
+    put(&db, "due", "A/due.txt", Some("a"), false, FileStatus::Trashing);
+    put(&db, "tried", "A/tried.txt", Some("a"), false, FileStatus::Trashing);
+    put(&db, "outside", "B/outside.txt", Some("b"), false, FileStatus::Trashing);
+    db.enqueue_operation(&trash_op("due", 0, now)).unwrap();
+    db.enqueue_operation(&trash_op("tried", 1, now + 3600)).unwrap();
+    db.enqueue_operation(&trash_op("outside", 0, now + 3600)).unwrap();
+
+    assert_eq!(db.take_back_held_trashes_inside("a", now, LONGEST, &HashSet::new()).unwrap(), 0);
+    for id in ["due", "tried", "outside"] {
+        assert_eq!(status(&db, id), FileStatus::Trashing, "{id}");
+        assert!(has_trash(&db, id), "{id}");
+    }
+}
+
+#[test]
+fn a_folder_in_the_trash_takes_nothing_back() {
+    let (_dir, db) = db();
+    let now = now_secs();
+    put(&db, "a", "A", None, true, FileStatus::Trashing);
+    put(&db, "f", "A/f.txt", Some("a"), false, FileStatus::Trashing);
+    db.enqueue_operation(&trash_op("f", 0, now + 3600)).unwrap();
+
+    assert!(db.rows_of_held_trashes_inside("a", now, LONGEST).unwrap().is_empty());
+    assert_eq!(db.take_back_held_trashes_inside("a", now, LONGEST, &HashSet::new()).unwrap(), 0);
+    assert_eq!(status(&db, "f"), FileStatus::Trashing);
+    assert!(has_trash(&db, "f"));
+}
+
+#[test]
+fn a_folder_is_found_by_its_number_for_a_day() {
+    let (_dir, db) = db();
+    let now = now_secs();
+    for (id, path) in [("a", "A"), ("b", "B")] {
+        put(&db, id, path, None, true, FileStatus::CloudOnly);
+        db.enqueue_finder_change(&trash_op(id, 0, now + 3600), QueuedRow::TrashedWithContents { file_id: id }).unwrap();
+    }
+    // Above what a signed number of SQLite holds.
+    let number = u64::MAX - 1;
+    db.note_trash_folder_disk_id("a", number).unwrap();
+    assert_eq!(db.folder_of_trash_disk_id(number, now + 3600).unwrap().as_deref(), Some("a"));
+    assert_eq!(db.folder_of_trash_disk_id(number, now + 25 * 3600).unwrap(), None);
+    assert_eq!(db.folder_of_trash_disk_id(7, now + 3600).unwrap(), None);
+
+    db.note_trash_folder_disk_id("b", number).unwrap();
+    assert_eq!(db.folder_of_trash_disk_id(number, now + 3600).unwrap(), None, "two folders have the number");
+}

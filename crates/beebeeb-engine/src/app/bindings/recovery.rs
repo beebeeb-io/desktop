@@ -409,8 +409,9 @@ impl<C: CredentialStores> Engine<C> {
                 let key = master_key.to_bytes();
                 self.recovery_install(turn, still_held, session_token, key, email).await
             }
-            // The password changed; the server wants a normal sign-in (two-factor). Nothing to store.
-            Ok(Recovered::SignInRequired) => Ok(RecoveryDone::SignInRequired),
+            // The password changed; the server wants a normal sign-in (two-factor). Nothing to store. The code step at
+            // this place is only offered to a request that names that capability, which this app does not send.
+            Ok(Recovered::SignInRequired | Recovered::SecondFactor) => Ok(RecoveryDone::SignInRequired),
             Err(error) => Err(refused(error)),
         }
     }

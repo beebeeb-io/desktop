@@ -46,7 +46,7 @@ fn live_contract() -> crate::state_db::FileContractState {
 }
 
 #[test]
-fn test_1697_local_item_payload_grants_reparent_and_no_trash() {
+fn a_live_item_may_be_moved_and_put_in_the_trash() {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     let entry = live_file_entry(FileStatus::Local);
@@ -61,8 +61,8 @@ fn test_1697_local_item_payload_grants_reparent_and_no_trash() {
     );
     assert_eq!(
         payload.capabilities & CAP_TRASH,
-        0,
-        "no trash bit: putting back from Finder's Trash is not built yet, got {:#b}",
+        CAP_TRASH,
+        "a live item must advertise the Trash, or Finder deletes it at once, got {:#b}",
         payload.capabilities
     );
 }
@@ -84,17 +84,25 @@ fn an_item_the_person_may_write_may_be_moved_and_no_other() {
         db.set_file_contract_state(&crate::state_db::FileContractState {
             permission_bits: bits,
             item_kind: kind,
-            namespace,
+            namespace: namespace.clone(),
             ..live_contract()
         })
         .unwrap();
-        file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE)
+        let payload = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+        // The Trash takes exactly what is not in it, may be deleted and is the person's own.
+        let may_trash = payload.capabilities & CAP_TRASH != 0;
+        let expected = entry.status != FileStatus::Trashing
+            && payload.capabilities & CAP_DELETE != 0
+            && namespace == Namespace::MyFiles;
+        let version = payload.metadata_version.as_deref().unwrap();
+        assert_eq!(may_trash, expected, "{version}");
+        assert_eq!(version.contains(":trashable"), may_trash, "{version}");
+        payload
     };
     let may_move = |payload: &FileProviderItemPayload| {
         let may = payload.capabilities & CAP_REPARENT != 0;
         let version = payload.metadata_version.as_deref().unwrap();
         assert_eq!(version.ends_with(":movable"), may, "{version}");
-        assert_eq!(payload.capabilities & CAP_TRASH, 0);
         may
     };
     for status in [FileStatus::Local, FileStatus::Uploading, FileStatus::CloudOnly] {
@@ -218,6 +226,41 @@ fn an_item_at_the_top_of_the_trash_may_only_be_read_and_moved_out() {
         CAP_READ | CAP_REPARENT,
         "a move puts it back; it is not changed or trashed again there"
     );
+}
+
+/// macOS moves a folder only when the folder itself may be written. What is in a folder in the Trash stays read only.
+#[test]
+fn a_folder_at_the_top_of_the_trash_may_be_moved_whole_and_a_file_there_only_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let trashed = |id: &str, kind: ItemKind, parent: Option<&str>| {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: format!("/{id}"),
+            item_kind: kind.clone(),
+            ..live_file_entry(FileStatus::Trashing)
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.item_kind = kind;
+            contract.parent_id = parent.map(str::to_string);
+            contract.current_version = 7;
+        })
+        .unwrap();
+        let entry = db.get_file(id).unwrap().unwrap();
+        file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE)
+    };
+    let folder = trashed("trashed-folder", ItemKind::Folder, None);
+    assert_eq!(folder.capabilities, CAP_READ | CAP_WRITE | CAP_REPARENT);
+    let version = folder.metadata_version.unwrap();
+    assert!(version.ends_with(":trashing:whole:movable"), "{version}");
+
+    let file = trashed("trashed-file", ItemKind::File, None);
+    assert_eq!(file.capabilities, CAP_READ | CAP_REPARENT);
+    let version = file.metadata_version.unwrap();
+    assert!(version.ends_with(":trashing:movable"), "{version}");
+
+    let inside = trashed("inside", ItemKind::Folder, Some("trashed-folder"));
+    assert_eq!(inside.capabilities, CAP_READ, "it comes back with its folder");
 }
 
 #[test]

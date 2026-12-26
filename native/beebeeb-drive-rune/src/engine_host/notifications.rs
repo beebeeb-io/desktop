@@ -7,7 +7,7 @@
 use beebeeb_engine::host::Notice;
 
 /// The notification's title.
-pub const TITLE: &str = "You added something to a folder you share";
+pub const TITLE: &str = "Files in a folder you share aren't shared yet";
 /// Its line: no folder name, no file name, no person.
 pub const BODY: &str = "The others can't open it yet. Open Beebeeb if you want to share it.";
 /// Settings' line for the switch this kind of notification is under.

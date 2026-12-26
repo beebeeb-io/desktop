@@ -12,7 +12,7 @@ const LISTED_FOR: Duration = Duration::from_secs(60);
 /// Since when it named each of those items. In memory only.
 static LISTED_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
-/// How long the owner's list of a shared folder leaves an item out before what is online only of it goes here too.
+/// How long the owner's list of a shared folder leaves an item out before it goes here too.
 const LEFT_OUT_FOR: Duration = Duration::from_secs(60);
 /// Per shared folder, since when its list leaves out each item that has a row here. In memory only.
 static LEFT_OUT_SINCE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Instant>>>> =
@@ -24,6 +24,12 @@ const LEFT_OUT_AT_ONCE: usize = 200;
 const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// At most this many shares are asked about in one refresh, the longest ago first.
 const TRASH_ASKED_AT_ONCE: usize = 20;
+/// How often a shared folder in which nothing changed is listed all the same ([`EngineBridge::nothing_new_in`]).
+const LISTED_ANYWAY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// A longer queue is not read to see whether a change in a share waits: the share is listed then.
+const QUEUE_READ_UP_TO: u64 = 1000;
+/// How many folders of a share are asked for side by side.
+const LISTS_AT_ONCE: usize = 4;
 /// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
 /// Beebeeb was asked). In memory only.
 static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
@@ -98,6 +104,16 @@ impl ContentAsks {
 
 /// Beebeeb did not answer whether the content of a version opens.
 struct NotAnswered;
+
+/// How the last look through a shared folder left it. Only of one after which nothing in it waits for the next.
+pub(super) struct LookedThrough {
+    /// When it was listed.
+    at: Instant,
+    /// What was here after that ([`EngineBridge::share_as_it_is`]).
+    here: [u8; 32],
+    /// What Beebeeb had in it, asked before the list. `None`: not asked, or the look changed something here.
+    digest: Option<String>,
+}
 
 /// How long the keys of a share are used without asking for them again.
 const KEYS_KEPT_FOR: Duration = Duration::from_secs(60);
@@ -174,7 +190,7 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
     };
     if leaf == shared_claimed_name(&ItemKind::Folder) {
         KnownFolderName::NotRead
-    } else if leaf == shared_placeholder_name(&ItemKind::Folder) {
+    } else if is_placeholder_name(&leaf) {
         KnownFolderName::Unreadable
     } else {
         KnownFolderName::Named(leaf)
@@ -858,11 +874,69 @@ impl EngineBridge {
         decrypted
             .as_deref()
             .and_then(safe_shared_leaf_name)
-            .unwrap_or_else(|| shared_placeholder_name(&item_kind).to_string())
+            .unwrap_or_else(|| crate::shared_container::beside(shared_placeholder_name(&item_kind), &root.file_id))
+    }
+
+    /// The rows of all that is in the shared folder `root`, with what the look through it reads beside the lists: the share,
+    /// where the folder is and the keys, as one number. `None`: something in it waits for the next list. That is a change
+    /// made here that is still in the queue, as a refused one is put right by the list; an item that was deleted here and
+    /// is named all the same ([`Self::is_out_of_the_trash`]); one the list leaves out ([`Self::drop_left_out`]).
+    fn share_as_it_is(
+        &self,
+        root: &SharedRootMapping,
+        root_path: &str,
+        folder_keys_response: &serde_json::Value,
+    ) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        if LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&root.file_id) {
+            return None;
+        }
+        if self.db.queued_or_staged_count().ok()? > QUEUE_READ_UP_TO
+            || self.db.get_file(&root.file_id).ok()?.is_none_or(|row| row.status == FileStatus::Trashing)
+        {
+            return None;
+        }
+        let rows = self.db.rows_inside(&root.file_id).ok()?;
+        let inside: HashSet<&str> =
+            rows.iter().map(|row| row.file_id.as_str()).chain([root.file_id.as_str()]).collect();
+        let of_it = |id: &Option<String>| id.as_deref().is_some_and(|id| inside.contains(id));
+        let queued = self.db.operations_queued_since(&HashSet::new()).ok()?;
+        if queued.iter().any(|op| of_it(&op.file_id) || of_it(&op.parent_id)) {
+            return None;
+        }
+        let named = LISTED_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if named.keys().any(|deleted| inside.contains(deleted.as_str())) {
+            return None;
+        }
+        drop(named);
+        let mut h = Sha256::new();
+        h.update(format!("{root:?}\n{root_path:?}\n{folder_keys_response}\n"));
+        for row in &rows {
+            h.update(format!("{row:?}\n"));
+        }
+        Some(h.finalize().into())
+    }
+
+    /// Whether the shared folder `root` needs no list now: what is `here` is as the last look left it, and Beebeeb has in it
+    /// what it had then. With it what Beebeeb has in it, one request for the whole folder, asked only when nothing changed
+    /// here. The last look is forgotten, unless the answer is yes: the next one says how it is then.
+    async fn nothing_new_in(&self, root: &str, here: Option<[u8; 32]>) -> (bool, Option<String>) {
+        let looked = || self.looked_through.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = looked().remove(root);
+        let Some(last) = last.filter(|last| here == Some(last.here)) else {
+            return (false, None);
+        };
+        let digest = crate::folder_digest::digest_now(&self.api, root, &Default::default()).await.ok();
+        let nothing_new = digest.is_some() && digest == last.digest && last.at.elapsed() < LISTED_ANYWAY_EVERY;
+        if nothing_new {
+            looked().insert(root.to_string(), last);
+        }
+        (nothing_new, digest)
     }
 
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
-    /// Returns the items the list names, when every folder of it was read to its end.
+    /// Returns the items the list names, when every folder of it was read to its end, and whether one of them is still to be
+    /// asked about.
     async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
@@ -871,8 +945,8 @@ impl EngineBridge {
         folder_keys_response: &serde_json::Value,
         now: i64,
         back: &mut usize,
-    ) -> Result<Option<HashSet<String>>, EngineError> {
-        let (mut named, mut whole) = (HashSet::new(), true);
+    ) -> Result<Option<(HashSet<String>, bool)>, EngineError> {
+        let (mut named, mut whole, mut asks_again) = (HashSet::new(), true, false);
         let key_map = folder_keys_map(folder_keys_response);
         // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
         let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
@@ -880,13 +954,23 @@ impl EngineBridge {
         let mut queue: VecDeque<(Option<String>, String, String, bool)> =
             VecDeque::from([(None, root.file_id.clone(), root_path, root_is_live)]);
 
-        while let Some((api_parent_id, db_parent_id, parent_path, folder_is_live)) = queue.pop_front() {
-            let children = self
-                .api
-                .list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
-                .await?;
+        let mut lists = VecDeque::new();
+        loop {
+            // The folders in the queue have their rows, so the lists of some can come in together. They are taken in one after
+            // the other.
+            if lists.is_empty() {
+                let folders: Vec<_> = queue.drain(..queue.len().min(LISTS_AT_ONCE)).collect();
+                let asked = folders.iter().map(|(api_parent_id, ..)| {
+                    self.api.list_shared_folder_files(&root.file_id, api_parent_id.as_deref())
+                });
+                let answers = futures_util::future::join_all(asked).await;
+                lists.extend(folders.into_iter().zip(answers));
+            }
+            let Some(((_, db_parent_id, parent_path, folder_is_live), children)) = lists.pop_front() else {
+                break;
+            };
 
-            for child in children {
+            for child in children? {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
                     whole = false;
                     continue;
@@ -911,6 +995,7 @@ impl EngineBridge {
                 let Ok(child_file_key) =
                     self.key_of_shared_version(&child_id, &child, from_share, listed, &mut asks).await
                 else {
+                    asks_again = true;
                     if !is_folder {
                         shared_file_follows_its_folder(&self.db, &child_id, root, &db_parent_id, &parent_path)?;
                     }
@@ -943,16 +1028,17 @@ impl EngineBridge {
             }
         }
 
-        Ok(whole.then_some(named))
+        Ok(whole.then_some((named, asks_again)))
     }
 
-    /// What the owner of the shared folder `root` deleted or moved out of it goes here too, as far as it is online only:
-    /// its entry opens nothing any more. A file that is on this PC stays, with the folders it is in, and so does
-    /// everything with a change that is not sent. `named`: the whole list. It left the item out [`LEFT_OUT_FOR`] ago as
-    /// well: one look alone can be at a list from before the item was made or moved.
+    /// What the owner of the shared folder `root` deleted or moved out of it goes here too, also when it is
+    /// kept offline: its entry opens nothing any more. Of a file on this PC [`remove_pruned_entries`] looks at the bytes: a
+    /// copy the person changed stays, as a file of their own. What has a change that is not sent, or is open, stays where
+    /// it is. `named`: the whole list. It left the item out [`LEFT_OUT_FOR`] ago as well: one look alone can be at a list
+    /// from before the item was made or moved.
     fn drop_left_out(&self, root: &str, named: &HashSet<String>) -> Result<(), EngineError> {
         let left_out: Vec<FileEntry> =
-            self.db.shared_items_online_in(root)?.into_iter().filter(|row| !named.contains(&row.file_id)).collect();
+            self.db.shared_items_settled_in(root)?.into_iter().filter(|row| !named.contains(&row.file_id)).collect();
         let mut since = LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = since.remove(root).unwrap_or_default();
         if left_out.is_empty() {
@@ -962,8 +1048,13 @@ impl EngineBridge {
         // Until the first walk ended, and while a rename made here waits, an entry may be at another place than its row says.
         let not_walked = crate::state_db::first_walk_owed();
         let renamed = self.renames_waiting();
+        // Without the sync folder no entry can go with its row.
+        let folder_is_here = sync_folder_is_here();
         let can_go = |row: &FileEntry| {
-            !not_walked && !renamed.takes_along(&row.file_id) && holds_nothing_here(&self.db, row)
+            !not_walked
+                && folder_is_here
+                && !renamed.takes_along(&row.file_id)
+                && (row.status == FileStatus::Local || holds_nothing_here(&self.db, row))
         };
         let (mut waits, mut due) = (HashMap::new(), Vec::new());
         for row in left_out {
@@ -1002,7 +1093,7 @@ impl EngineBridge {
             }
         }
         if items > 0 {
-            tracing::info!(items, "shared items their owner deleted or moved out are gone here, online only");
+            tracing::info!(items, "shared items their owner deleted or moved out are gone here");
         }
         Ok(())
     }
@@ -1161,12 +1252,23 @@ impl EngineBridge {
 
     pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
         let body = self.api.list_shared_roots().await?;
+        // An answer without the list says nothing of the shares: it is no list without shares.
+        if !body["invites"].is_array() {
+            anyhow::bail!("the answer has no list of shares");
+        }
         let roots = shared_roots_from_invite_response(&body);
         let active_shared_root_ids: Vec<String> = roots.iter().map(|root| root.file_id.clone()).collect();
         let now = now_secs();
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
         let mut accepted = false;
         let mut back = 0;
+        // Where each share is now: two folders with one name do not become one here.
+        let mut places = HashMap::new();
+        for root in &roots {
+            if let Some(leaf) = self.db.get_file(&root.file_id)?.and_then(|row| kept_shared_leaf(&row)) {
+                places.insert(root.file_id.clone(), crate::shared_container::place_of(&leaf));
+            }
+        }
 
         for root in &roots {
             accepted |= self.db.get_file(&root.file_id)?.is_none();
@@ -1185,6 +1287,10 @@ impl EngineBridge {
                         );
                         // Nothing in it can be fetched as long as its keys do not open: the copies here stay. A request
                         // that failed, a stop or an account change says nothing of the keys.
+                        self.looked_through
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&root.file_id);
                         let error = land_error_to_anyhow(e);
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
@@ -1221,6 +1327,9 @@ impl EngineBridge {
             let keeps_size = contract.is_some_and(|contract| contract.local_hash.is_some());
             if unreadable && let Some(name) = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf) {
                 display_name = name;
+            }
+            if root.is_folder && !root.claimed {
+                display_name = crate::shared_container::shared_leaf(display_name, &root.file_id, &places);
             }
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
             crate::reject_unsafe_rel_path(&root_path)
@@ -1274,6 +1383,9 @@ impl EngineBridge {
                     contract.last_sync_at = now;
                 },
             )?;
+            // The path that was written: a rename made here that waits holds its own.
+            let leaf = root_path.rsplit('/').next().unwrap_or(&root_path);
+            places.insert(root.file_id.clone(), crate::shared_container::place_of(leaf));
             if !root.is_folder && !root.claimed {
                 record_name_readability(&self.db, &root.file_id, unreadable, false, &root_path)?;
             }
@@ -1281,20 +1393,48 @@ impl EngineBridge {
             row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material {
+                // A share at rest is one request, not one for each folder in it and a write for each item.
+                let here = self.share_as_it_is(root, &root_path, &folder_keys_response);
+                let (nothing_new, digest) = self.nothing_new_in(&root.file_id, here).await;
+                if nothing_new {
+                    continue;
+                }
                 let children = self
-                    .refresh_shared_folder_children(root, root_path, &folder_key, &folder_keys_response, now, &mut back)
+                    .refresh_shared_folder_children(
+                        root,
+                        root_path.clone(),
+                        &folder_key,
+                        &folder_keys_response,
+                        now,
+                        &mut back,
+                    )
                     .await;
                 let settled = match children {
-                    Ok(Some(named)) => self.drop_left_out(&root.file_id, &named),
-                    Ok(None) => Ok(()),
+                    Ok(Some((named, asks_again))) => {
+                        self.drop_left_out(&root.file_id, &named).map(|()| !asks_again)
+                    }
+                    Ok(None) => Ok(false),
                     Err(error) => Err(error),
                 };
-                if let Err(e) = settled {
-                    tracing::warn!(
-                        invite_id = %root.invite_id,
-                        error = %e,
-                        "shared folder child refresh failed"
-                    );
+                match settled {
+                    Ok(true) => {
+                        if let Some(left) = self.share_as_it_is(root, &root_path, &folder_keys_response) {
+                            let digest = digest.filter(|_| here == Some(left));
+                            let look = LookedThrough { at: Instant::now(), here: left, digest };
+                            self.looked_through
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(root.file_id.clone(), look);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            invite_id = %root.invite_id,
+                            error = %e,
+                            "shared folder child refresh failed"
+                        );
+                    }
                 }
             }
         }
@@ -1320,6 +1460,11 @@ impl EngineBridge {
                     changes = ended.kept_changes,
                     "changes of items that are no longer shared with this account are kept here"
                 );
+            }
+            // The rows first, then their entries. A folder with a file of the person's in it stays.
+            #[cfg(target_os = "windows")]
+            if let Some(sync_root) = crate::windows_cf::sync_root().filter(|_| !ended.entries.is_empty()) {
+                remove_pruned_placeholders(&self.db, &sync_root, &ended.entries);
             }
             ended.removed
         };
@@ -1462,6 +1607,18 @@ fn entry_is_gone(db: &StateDb, row: &FileEntry) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn entry_is_gone(_db: &StateDb, _row: &FileEntry) -> bool {
     false
+}
+
+/// Whether the sync folder is there, so that an entry can go with its row.
+#[cfg(target_os = "windows")]
+fn sync_folder_is_here() -> bool {
+    crate::windows_cf::sync_root().is_some_and(|sync_root| sync_root.is_dir())
+}
+
+/// The other systems keep no entries of this app's making.
+#[cfg(not(target_os = "windows"))]
+fn sync_folder_is_here() -> bool {
+    true
 }
 
 /// Whether `row`, online only or deleted here, has no bytes at its place in the sync folder: nothing is there, or an

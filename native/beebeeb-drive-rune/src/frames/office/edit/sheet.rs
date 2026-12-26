@@ -18,10 +18,12 @@
 // those blocks; nothing here draws a value that was not asked of the renderer.
 
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
 use beebeeb_office_protocol::office::{CellRange, EditOp};
 use rune::{Drag, Key, KeyEvent, Phase, TextEdit, Tx, el, text_input};
+use zeroize::Zeroizing;
 
 use crate::theme::scale::space;
 use crate::State;
@@ -62,6 +64,10 @@ pub struct Editing {
 struct Grid {
     editing: Option<Editing>,
     edit: TextEdit,
+    /// The cell's own words the editor opened on, as a hash (no copy of them is kept); `None`: it opened on a typed key.
+    /// A cell can hold more than it shows (a rounded number, words cut at their cap), so words nobody changed are never
+    /// sent.
+    opened_on: Option<u64>,
     /// A press on a cell holds the pointer: the drag extends the selection.
     dragging: bool,
     /// What the last frame drew, for the handlers that run between frames.
@@ -79,6 +85,7 @@ impl Grid {
         Grid {
             editing: None,
             edit: TextEdit::new(String::new()),
+            opened_on: None,
             dragging: false,
             geometry: Geometry::default(),
             room: (800.0, 600.0),
@@ -87,6 +94,17 @@ impl Grid {
             wants_focus: false,
         }
     }
+
+    /// The editor is open on the cell's own words, and they are as they were.
+    fn unchanged(&self) -> bool {
+        self.editing.is_some() && self.opened_on == Some(hash_of(&self.edit.text))
+    }
+}
+
+fn hash_of(words: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    words.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The window's one grid, held by the office UI state (`OfficeUi::grid`). Rune's text field reaches its `TextEdit`
@@ -142,6 +160,16 @@ pub fn typed(s: &State) -> String {
     with(s, |g| g.edit.text.clone())
 }
 
+/// Words are being typed in a cell that the workbook does not have yet.
+pub fn holds_typed(ui: &viewers::Ui) -> bool {
+    matches!(ui.file.body, Body::Sheet(_)) && on(&ui.office.grid, |g| g.editing.is_some() && !g.unchanged())
+}
+
+/// The words [`holds_typed`] speaks of, as a hash; `None`: there are none.
+pub fn typed_mark(ui: &viewers::Ui) -> Option<u64> {
+    holds_typed(ui).then(|| on(&ui.office.grid, |g| hash_of(&g.edit.text)))
+}
+
 /// Drop what was typed, overwriting it first, and the pointer's hold: the file closed, or the editor is not shown.
 pub fn reset(s: &State) {
     with(s, reset_grid);
@@ -153,6 +181,7 @@ fn reset_grid(g: &mut Grid) {
         g.edit.focused = false;
     }
     g.editing = None;
+    g.opened_on = None;
     g.dragging = false;
     g.name.clear();
     g.name.focused = false;
@@ -423,7 +452,11 @@ fn send(s: &mut State, op: EditOp) -> bool {
     let Some(ui) = viewers::ui(s) else { return false };
     let (source, id) = ui.edit_source();
     let id = id.to_string();
-    source.edit(&id, op)
+    let taken = source.edit(&id, op);
+    if !taken {
+        super::recovery::answer_first(ui);
+    }
+    taken
 }
 
 fn say(s: &mut State, words: &str) {
@@ -454,6 +487,10 @@ pub enum Begin {
 
 /// Open the editor on the current cell. `false`: no sheet is open.
 pub fn begin(s: &mut State, tx: &mut Tx, how: Begin) -> bool {
+    // A kept editing waits for its answer: said now, not after the words are typed.
+    if viewers::ui(s).is_some_and(super::recovery::answer_first) {
+        return true;
+    }
     let room = with(s, |g| g.room);
     let Some((sheet, cell, held_text)) = with_sheet(s, |v| {
         reveal(v, v.current, room);
@@ -462,12 +499,13 @@ pub fn begin(s: &mut State, tx: &mut Tx, how: Begin) -> bool {
     }) else {
         return false;
     };
-    let (text, in_bar) = match how {
-        Begin::Typed(text) => (text, false),
-        Begin::Existing { in_bar } => (held_text, in_bar),
+    let (text, in_bar, own) = match how {
+        Begin::Typed(text) => (text, false, false),
+        Begin::Existing { in_bar } => (held_text, in_bar, true),
     };
     with(s, |g| {
         g.edit.replace_text(text);
+        g.opened_on = own.then(|| hash_of(&g.edit.text));
         g.edit.focused = true;
         g.editing = Some(Editing { sheet, cell, in_bar });
     });
@@ -490,29 +528,80 @@ pub fn cancel(s: &State, tx: &mut Tx) {
 }
 
 /// Enter or Tab (or a press on another cell): the words become the cell's, with one `SetCell`, and the current cell
-/// moves by `advance` (rows, columns). Words the helper cannot take stay in the editor with a line saying why. `true`:
-/// the editor was open.
+/// moves by `advance` (rows, columns). Words nobody changed are not sent. Words the helper cannot take stay in the editor
+/// with a line saying why. `true`: the editor was open.
 pub fn commit(s: &mut State, tx: &mut Tx, advance: Option<(i64, i64)>) -> bool {
     let Some(at) = editing(s) else { return false };
-    let text = typed(s);
-    if text.len() > MAX_OP_TEXT_BYTES {
-        say(s, TOO_LONG);
-        return true;
-    }
-    let op = EditOp::SetCell {
-        sheet: at.sheet,
-        row: at.cell.row,
-        col: at.cell.col,
-        text,
-    };
-    if !send(s, op) {
-        say(s, NOT_TAKEN);
-        return true;
+    if !with(s, |g| g.unchanged()) {
+        let text = typed(s);
+        if text.len() > MAX_OP_TEXT_BYTES {
+            say(s, TOO_LONG);
+            return true;
+        }
+        let op = EditOp::SetCell {
+            sheet: at.sheet,
+            row: at.cell.row,
+            col: at.cell.col,
+            text,
+        };
+        if !send(s, op) {
+            say(s, NOT_TAKEN);
+            return true;
+        }
     }
     close(s, tx);
     if let Some((dr, dc)) = advance {
         go(s, tx, false, |v, from| shifted(v, from, dr, dc));
     }
+    true
+}
+
+/// Words the editor did not take for a cell after all (a formula with a mistake in it, a protected cell).
+pub struct Refused {
+    pub sheet: u32,
+    pub cell: Cell,
+    pub words: Zeroizing<String>,
+}
+
+thread_local! {
+    /// The last words refused, on their way from the source's answers to [`give_back`] (both on the window's thread).
+    static REFUSED: RefCell<Option<Refused>> = const { RefCell::new(None) };
+}
+
+/// The editor refused `words`; `None`: the document is closed, nothing of it stays here.
+pub(crate) fn set_refused(words: Option<Refused>) {
+    REFUSED.with(|refused| *refused.borrow_mut() = words);
+}
+
+/// Words the editor refused are in the cell's editor again, with a line saying so. The line alone when there is nothing to
+/// give back: an emptied cell, another sheet open, or another cell being typed in by now. `true`: there were some.
+pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
+    let Some(Refused { sheet, cell, words }) = REFUSED.with(|refused| refused.borrow_mut().take()) else {
+        return false;
+    };
+    ui.toast = Some(NOT_TAKEN.to_string());
+    // A Save pressed over them does not come: they are not in the workbook.
+    if let Some(edit) = ui.office.edit.as_mut() {
+        edit.save_typed = None;
+    }
+    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
+    let Body::Sheet(view) = &mut ui.file.body else { return true };
+    if words.is_empty() || typing || view.sheet != sheet {
+        return true;
+    }
+    select(view, cell, cell);
+    reveal(view, cell, room);
+    sheets_scroll::follow(view, tx);
+    on(&ui.office.grid, |g| {
+        g.edit.replace_text(words.to_string());
+        g.opened_on = None;
+        g.edit.focused = true;
+        g.editing = Some(Editing {
+            sheet,
+            cell,
+            in_bar: false,
+        });
+    });
     true
 }
 
@@ -526,7 +615,7 @@ pub fn keep_typed(s: &mut State) {
         col: at.cell.col,
         text: typed(s),
     };
-    if send(s, op) {
+    if with(s, |g| g.unchanged()) || send(s, op) {
         with(s, |g| {
             g.edit.clear();
             g.edit.focused = false;
@@ -535,8 +624,54 @@ pub fn keep_typed(s: &mut State) {
     }
 }
 
-/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels. The
-/// rest are the field's. `true`: taken.
+/// The words being typed in a cell become the cell's, with one `SetCell`. Words the helper does not take stay in the
+/// editor, with a line saying why. `true`: they are sent.
+pub fn keep_typed_in(ui: &mut viewers::Ui) -> bool {
+    let Some(at) = editing_in(&ui.office.grid).filter(|_| holds_typed(ui)) else { return false };
+    let text = typed_in(&ui.office.grid);
+    if text.len() > MAX_OP_TEXT_BYTES {
+        ui.toast = Some(TOO_LONG.to_string());
+        return false;
+    }
+    let op = EditOp::SetCell {
+        sheet: at.sheet,
+        row: at.cell.row,
+        col: at.cell.col,
+        text,
+    };
+    let (source, id) = ui.edit_source();
+    let id = id.to_string();
+    if !source.edit(&id, op) {
+        if !super::recovery::answer_first(ui) {
+            ui.toast = Some(NOT_TAKEN.to_string());
+        }
+        return false;
+    }
+    on(&ui.office.grid, |g| {
+        g.edit.clear();
+        g.edit.focused = false;
+        g.editing = None;
+        g.wants_focus = true;
+    });
+    true
+}
+
+/// Save, with words being typed in a cell: they go to the cell first, and the save is asked when the editor answered
+/// them (`edit::poll`), so it holds them. `false`: no cell is being typed in.
+pub fn save_typed(ui: &mut viewers::Ui) -> bool {
+    if !holds_typed(ui) {
+        return false;
+    }
+    if keep_typed_in(ui)
+        && let Some(edit) = ui.office.edit.as_mut()
+    {
+        edit.save_typed = Some(edit.revision);
+    }
+    true
+}
+
+/// The keys of the text field (the cell's and the formula bar's): Enter and Tab commit and move, Escape cancels, Save
+/// keeps the words and saves. The rest are the field's. `true`: taken.
 pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let back = ev.mods.shift;
     match ev.key {
@@ -545,6 +680,11 @@ pub fn editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if editing(s).is_some() => {
             cancel(s, tx);
             true
+        }
+        Key::Command('s') if !ev.mods.alt && !ev.mods.shift => {
+            let taken = viewers::ui(s).is_some_and(save_typed);
+            take_focus(s, tx);
+            taken
         }
         _ => false,
     }
@@ -766,7 +906,7 @@ pub fn current_cell_key(cell: Cell) -> String {
 /// The surface lying over the grid for the frame drawn with `geometry`, in a grid of `room` points of cells: the keys,
 /// the pointer, and the cell editor over the current cell while it is open there.
 pub fn layer(grid: &SheetGrid, view: &SheetView, geometry: Geometry, room: (f32, f32), t: &Theme) -> rune::El {
-    // Words typed on another sheet are not this one's: a tab was pressed, so they go.
+    // Words typed on another sheet are not this one's (a tab's press keeps them first, `sheets_tabs::open_sheet`).
     if editing_in(grid).is_some_and(|e| e.sheet != view.sheet) {
         on(grid, reset_grid);
     }

@@ -91,9 +91,9 @@ refuse_test_build() { # <binary>...
 }
 
 step_1() {
-  local t head refs tag_sha flat blockers rc=0 notes_bad
+  local t head refs tag_sha blockers rc=0 notes_bad
   [[ -z "${BEEBEEB_UPDATER_TEST_PUBKEY+set}" ]] || fail "refused: BEEBEEB_UPDATER_TEST_PUBKEY is set; unset it, no release is built with a test key"
-  for t in git gh jq xcrun codesign spctl hdiutil ditto plutil security tar cargo; do need_cmd "$t"; done
+  for t in git gh jq node xcrun codesign spctl hdiutil ditto plutil security tar cargo; do need_cmd "$t"; done
   if ((DRY)); then say "would require Darwin arm64 (Apple Silicon only)"
   else [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "this must run on an Apple Silicon Mac ($(uname -s) $(uname -m))"; fi
   [[ -n "$IDENTITY" ]] || ((DRY)) || fail "APPLE_SIGNING_IDENTITY is not set (the Developer ID Application identity, 40-hex SHA-1)"
@@ -127,15 +127,14 @@ $(head -20 <<<"$t" | sed 's/^/      /')"
     fi
   fi
 
-  if ((DRY)); then say "would require RELEASE_NOTES.md to name $VERSION, no '<!-- lead:' marker, real test counts; RELEASE_BLOCKERS.md empty"
+  if ((DRY)); then say "would require RELEASE_NOTES.md to pass release-channel-checks.mjs --ready and native-channel-manifest.mjs --check-notes for $VERSION; RELEASE_BLOCKERS.md empty"
   else
     [[ -f RELEASE_NOTES.md ]] || fail "RELEASE_NOTES.md is missing"
-    grep -qF -- "$VERSION" RELEASE_NOTES.md || fail "RELEASE_NOTES.md does not mention $VERSION"
-    notes_bad="$(grep -n '<!-- lead:' RELEASE_NOTES.md || true)"
-    [[ -z "$notes_bad" ]] || fail "RELEASE_NOTES.md has unresolved lead markers: $notes_bad"
-    flat="$(tr '\n' ' ' <RELEASE_NOTES.md | tr -s ' ')"
-    grep -qE '(^|[^0-9])[1-9][0-9]* pass / 0 fail' <<<"$flat" || fail "RELEASE_NOTES.md carries no test counts ('<N> pass / 0 fail')"
-    grep -qE 'test result: ok\. [1-9][0-9]* passed' <<<"$flat" || fail "RELEASE_NOTES.md carries no test counts ('test result: ok. <N> passed')"
+    # The same two checks as release-native-windows.yml, so both systems refuse the same notes.
+    notes_bad="$(node scripts/release-channel-checks.mjs notes "$VERSION" "$CHANNEL" RELEASE_NOTES.md --ready 2>&1)" || fail "RELEASE_NOTES.md is not ready for $VERSION on $CHANNEL:
+$(sed 's/^/      /' <<<"$notes_bad")"
+    notes_bad="$(node scripts/native-channel-manifest.mjs --check-notes RELEASE_NOTES.md --version "$VERSION" 2>&1)" || fail "RELEASE_NOTES.md has no valid short notes for the app:
+$(sed 's/^/      /' <<<"$notes_bad")"
     blockers="$(bash scripts/release-blockers-check.sh macos)" || rc=$?
     ((rc <= 1)) || fail "release-blockers-check.sh exited $rc (expected 0 or 1)"
     ((rc == 0)) || fail "RELEASE_BLOCKERS.md lists release blockers:

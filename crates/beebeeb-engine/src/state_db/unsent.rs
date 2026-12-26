@@ -81,6 +81,10 @@ pub struct UnsentChange {
     /// not send it (`state_db/new_in_share.rs`). Never [`Self::retryable`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new_in_share: bool,
+    /// A new file the account had no room for that is in the Trash here: only on this computer, not sent while it is
+    /// there. Never [`Self::retryable`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_trash: bool,
     /// Task 2530: for a parked change with a way out, the file's version when the list was read: the version a choice
     /// is made against (a file past it answers `Moved`, nothing changed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,8 +118,8 @@ pub enum RetryOutcome {
     AlreadyQueued,
     /// No such change in the queue (sent meanwhile, or never there), or a download.
     Unknown,
-    /// Paused for a sign-in, a key or a decision: it keeps its own action. Or an old delete of a shared item, which the
-    /// engine takes back at its start.
+    /// Paused for a sign-in, a key or a decision: it keeps its own action. Or [`UnsentChange::in_trash`]. Or
+    /// an old delete of a shared item, which the engine takes back at its start.
     Held,
     /// Parked: trying it again sends nothing new.
     Parked,
@@ -189,6 +193,7 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                          {held_folder_case}
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
                          WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
+                         WHEN q.last_error = '{WAITS_FOR_OTHER_UPLOAD}' AND q.claim_id IS NULL THEN 'other_upload'
                          ELSE 'waiting' END,
                     q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL,
                     COALESCE(f.namespace = 'shared_with_me' AND f.shared_root_id = f.file_id, 0)
@@ -267,6 +272,19 @@ impl StateDb {
         )
     }
 
+    /// Whether an upload of the sync folder or the app is being sent now: one a step has claimed, whatever the try
+    /// before it was told. A backup's does not count.
+    pub fn an_upload_is_being_sent(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+                           WHERE claim_id IS NOT NULL AND kind IN ('upload_file', 'upload_version')
+                             AND paused_reason IS NULL AND attempts < max_attempts AND origin IS NOT 'backup')",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// Task 2409: the changes "Not sent" counts, `limit` of them from `offset`, needing-the-person first, then oldest
     /// first. `now` is unix seconds: a waiting change whose retry is still ahead of it carries `retry_at`. One read
     /// transaction, so the total and the page are the same moment's.
@@ -279,7 +297,8 @@ impl StateDb {
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                         error_class, claimed, shared
                  FROM unsent
-                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
+                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'other_upload' THEN 3
+                                   WHEN 'waiting_for_folder' THEN 2
                                    WHEN 'paused:waiting_for_folder' THEN 2
                                    WHEN 'quota' THEN 1 WHEN 'account_refused' THEN 1 ELSE 0 END,
                           queued_at, id
@@ -302,7 +321,11 @@ impl StateDb {
                     let claimed: bool = row.get(11)?;
                     // Spec D8: any class is a park, as the reconcile pass reads it; a held row keeps its own action.
                     let parked = !paused && error_class.is_some();
-                    let waits = !paused && matches!(group.as_str(), "waiting" | "waiting_for_key" | "quota" | WAITS_FOR_ACCOUNT);
+                    let waits = !paused
+                        && matches!(
+                            group.as_str(),
+                            "waiting" | "waiting_for_key" | "other_upload" | "quota" | WAITS_FOR_ACCOUNT
+                        );
                     let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
                     let failed = !claimed && (backing_off || refused || (!parked && matches!(group.as_str(), "gave_up" | "renamed_elsewhere")));
@@ -323,6 +346,7 @@ impl StateDb {
                         exits: Vec::new(),
                         shared: row.get(12)?,
                         new_in_share: false,
+                        in_trash: false,
                         version: None,
                     })
                 })?
@@ -336,6 +360,16 @@ impl StateDb {
                 _ => false,
             };
             item.retryable &= !item.new_in_share;
+        }
+        // A Mac: the claim holds such an upload back, so Try again would send nothing.
+        for item in items.iter_mut().filter(|item| {
+            cfg!(target_os = "macos")
+                && item.kind == "new_file"
+                && !item.parked
+                && matches!(item.group.as_str(), "quota" | WAITS_FOR_ACCOUNT)
+        }) {
+            item.in_trash = super::trash_fold::is_refused_new_file_in_trash_conn(&tx, &item.id)?;
+            item.retryable &= !item.in_trash;
         }
         // Task 2414: Try again's own checks (spec D8, the reconcile pass's), so the list never offers it for a change
         // the command would refuse, and says why instead. Only the failed rows on this page, by primary key.
@@ -406,6 +440,7 @@ impl StateDb {
                     exits: Vec::new(),
                     shared: false,
                     new_in_share: false,
+                    in_trash: false,
                     version: None,
                 })
             })?
@@ -451,6 +486,10 @@ impl StateDb {
         let refused = paused.as_deref().is_some_and(is_refusal_pause);
         // A delete that is still to be taken back is held too, whatever it rests for.
         if (paused.is_some() && !refused) || super::release_refused::is_taken_back_first_conn(&tx, op_id)? {
+            return Ok(RetryOutcome::Held);
+        }
+        // A list read before the file went to the Trash: tried again, its refusal would be forgotten and it would be sent.
+        if cfg!(target_os = "macos") && super::trash_fold::is_refused_new_file_in_trash_conn(&tx, op_id)? {
             return Ok(RetryOutcome::Held);
         }
         // Spec D8: a park (any `last_error_class`) is never re-armed, whatever its attempts. A pause records its own.

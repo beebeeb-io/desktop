@@ -31,13 +31,7 @@ pub fn pc_summary(s: &State) -> String {
     if s.global.source.status().finder_off {
         return crate::frames::global::finder_off::STATUS_WORDS.to_string();
     }
-    let count = |status: &str| {
-        s.listing
-            .items
-            .iter()
-            .filter(|i| i.place() == Some(status))
-            .count()
-    };
+    let (on_this_pc, offline, online) = places_of(s);
     let grouped = |n: usize| super::protected::grouped(i64::try_from(n).unwrap_or(i64::MAX));
     let counts = format!(
         concat!(
@@ -45,15 +39,27 @@ pub fn pc_summary(s: &State) -> String {
             beebeeb_engine::device_word!(),
             " \u{00B7} {} available offline \u{00B7} {} online only"
         ),
-        grouped(count("on_this_pc")),
-        grouped(count("available_offline")),
-        grouped(s.listing.items.iter().filter(|i| i.is_online_only()).count())
+        grouped(on_this_pc),
+        grouped(offline),
+        grouped(online)
     );
     if s.global.source.status().loading.is_some() {
         format!("Listed so far: {counts}")
     } else {
         counts
     }
+}
+
+/// How many of the rows are on this PC, available offline and online only: one walk over them.
+pub(super) fn places_of(s: &State) -> (usize, usize, usize) {
+    s.listing.items.iter().fold((0, 0, 0), |(here, offline, online), item| {
+        let place = item.place();
+        (
+            here + usize::from(place == Some("on_this_pc")),
+            offline + usize::from(place == Some("available_offline")),
+            online + usize::from(item.is_online_only()),
+        )
+    })
 }
 
 fn pick(s: &mut State, index: usize, tx: &mut Tx) {
@@ -273,9 +279,7 @@ fn paused_folder(t: &Theme) -> El {
         col().key("paused-actions").mt(8.0).items_center().child(
             button::outline_button("paused-resume", "Resume", None, t)
                 .expanded(false)
-                .on_press(|s: &mut State| {
-                    let _ = s.shell.actions.resume_sync();
-                }),
+                .on_press(crate::ui::sync::press_resume),
         ),
     );
     el().key("paused-area")
@@ -427,7 +431,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .collect();
                 select_bar::panel(&items, &t)
             } else {
-                details::details_pane(facts, s.pin_state(), &t)
+                let not_shared_yet = selected
+                    .as_ref()
+                    .is_some_and(|(item, _)| s.actions.source.not_shared_yet(&item.id));
+                details::details_pane(facts, s.pin_state(), not_shared_yet, s.offers_offline(), &t)
             };
             body = body.child(crate::ui::focus::pane(
                 col().h_full().child(details_pane),
@@ -526,7 +533,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .role("window")
         .label(s.identity.main_window_title())
         .on_key(super::keys::on_key)
-        .on_layout(|s: &mut State, [_, _, w, h]| s.actions.window = (w, h))
+        .on_layout_tx(crate::frames::on_window_size)
         .w_full()
         .h_full()
         .fill(t.bg)

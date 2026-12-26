@@ -535,8 +535,8 @@ impl Ui {
         }
         if matches!(self.screen, Screen::Create(_)) {
             // "Your account is ready" is over when its session signed out: Continue would open nothing. A sign-up
-            // still under way is not the gate's.
-            let over = gate == GateState::SignedOut && self.leave_ready();
+            // still under way is not the gate's, and the first gate a window sees is no sign-out.
+            let over = before.is_some() && gate == GateState::SignedOut && self.leave_ready();
             if over {
                 self.focus = Some(PASSWORD_KEY);
             }

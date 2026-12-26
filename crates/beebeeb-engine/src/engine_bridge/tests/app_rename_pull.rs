@@ -404,8 +404,9 @@ fn a_file_and_a_folder_with_a_name_windows_refuses_are_renamed_through_the_queue
     for id in [TOP, FOLDER] {
         assert!(bridge.db().has_queued_local_rename(id).unwrap(), "{id}");
     }
-    // The new name follows the same rules.
-    assert!(queued::rename(&bridge, &row(TOP), "still \"wrong\".txt").is_err());
+    // The new name follows the same rules: on a Mac those of Finder.
+    let named = queued::rename(&bridge, &row(TOP), "still \"wrong\".txt");
+    assert_eq!(named.is_ok(), cfg!(target_os = "macos"));
 }
 
 /// W22 (b): a move here of a file whose name in the account is one Windows refuses has no entry on disk to move, so it
@@ -445,10 +446,7 @@ fn a_move_of_a_file_with_a_name_windows_refuses_changes_the_folder_only() {
     assert_eq!(ops[0].parent_id.as_deref(), Some(OTHER));
     assert_eq!(ops[0].target_path.as_deref(), Some("say \"hi\".txt"), "the name in the account stays");
     let metadata: serde_json::Value = serde_json::from_str(ops[0].metadata_json.as_deref().unwrap()).unwrap();
-    // A Mac sends the name along with a move, as in 0.9.4.
-    if !cfg!(target_os = "macos") {
-        assert_eq!(metadata["name_changed"], false, "the move sends no name");
-        assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
-    }
+    assert_eq!(metadata["name_changed"], false, "the move sends no name");
+    assert!(metadata["name_encrypted"].is_null(), "the account's name is kept: {metadata}");
     assert!(bridge.db().has_queued_local_rename(TOP).unwrap());
 }

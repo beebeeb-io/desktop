@@ -307,6 +307,20 @@ pub(super) fn shared_placeholder_name(item_kind: &ItemKind) -> &'static str {
     }
 }
 
+/// Whether `name` only stands in for one that does not open here: [`shared_placeholder_name`], alone or with the end of
+/// the item's id as [`crate::shared_container::beside`] writes it.
+pub(super) fn is_placeholder_name(name: &str) -> bool {
+    [ItemKind::File, ItemKind::Folder].iter().any(|kind| {
+        name.strip_prefix(shared_placeholder_name(kind)).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix(" (")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(|end| end.len() == 4 && end.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        })
+    })
+}
+
 pub(super) fn safe_shared_leaf_name(name: &str) -> Option<String> {
     let leaf = name.trim();
     if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains(['/', '\\', '\0']) {
@@ -327,6 +341,8 @@ pub(crate) fn decrypt_shared_name_with_key(
         .map(|m| m.name)
 }
 
+/// The name of the shared item `f` here. One that does not open gets a name that stands in for it, with the end of the
+/// item's id, so that two of them in one folder have two places.
 pub(super) fn shared_name_from_metadata(
     f: &serde_json::Value,
     item_kind: &ItemKind,
@@ -338,14 +354,18 @@ pub(super) fn shared_name_from_metadata(
                 return leaf;
             }
 
-    shared_placeholder_name(item_kind).to_string()
+    let stands_in = shared_placeholder_name(item_kind);
+    match f["id"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => crate::shared_container::beside(stands_in, id),
+        None => stands_in.to_string(),
+    }
 }
 
 /// The last name in the path `row` has here, for a shared file whose served name does not open now. `None`: it has none,
-/// or one that only stood in until the share's key came.
+/// or one that only stood in until the share's key came, or that stands in without the end of the item's id.
 pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
     let leaf = row.path.trim_matches('/').rsplit('/').next().and_then(safe_shared_leaf_name)?;
-    (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
+    (leaf != shared_claimed_name(&ItemKind::File) && leaf != shared_placeholder_name(&ItemKind::File)).then_some(leaf)
 }
 
 /// The path the row of the folder `folder_id` has now. A refresh wrote the path down before it listed the folder, and the
@@ -398,6 +418,8 @@ pub(super) fn apply_shared_metadata_file_row(
     let mut modified_at = remote_updated;
     let item_kind = item_kind_from_metadata(f);
     let unreadable = item_kind == ItemKind::File && file_key.is_none();
+    // A folder has no version to keep: only its name is marked.
+    let closed_folder = item_kind == ItemKind::Folder && file_key.is_none() && f["name_encrypted"].is_string();
     let kept = existing.as_ref().filter(|_| unreadable);
     // A list from before a save of this device landed: the version, the size and the times stay the landed ones.
     let older = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version));
@@ -459,7 +481,7 @@ pub(super) fn apply_shared_metadata_file_row(
         }
         contract.last_sync_at = now;
     })?;
-    record_name_readability(db, file_id, unreadable, false, &entry.path)?;
+    record_name_readability(db, file_id, unreadable || closed_folder, false, &entry.path)?;
     if let Some(version) = version.filter(|version| kept.is_some() && *version > held_version) {
         db.note_newer_not_opened(file_id, version)?;
     }
@@ -558,16 +580,24 @@ fn server_leaf(
     let leaf = match stored {
         crate::owner_keys::StoredName::Blocked => String::new(),
         crate::owner_keys::StoredName::Name(name) => name,
-        crate::owner_keys::StoredName::None => match read_server_name(f, existing, file_id, master_key) {
-            ServerName::Readable(name) => name,
-            ServerName::Unreadable => {
-                undecryptable = true;
-                String::new()
-            }
-            ServerName::Absent => {
-                from_a_listing = true;
-                resolve_relative_path(f, file_id, master_key)
-            }
+        // The name of a request row, as the prepare pass opened it: the account's own keys do not open it.
+        crate::owner_keys::StoredName::None => match f[crate::owner_keys::OPENED_NAME]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => match read_server_name(f, existing, file_id, master_key) {
+                ServerName::Readable(name) => name,
+                ServerName::Unreadable => {
+                    undecryptable = true;
+                    String::new()
+                }
+                ServerName::Absent => {
+                    from_a_listing = true;
+                    resolve_relative_path(f, file_id, master_key)
+                }
+            },
         },
     };
     // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
@@ -960,9 +990,9 @@ const STAMPED_NOW_GAP_SECS: i64 = 86_400;
 /// when the row is unusable (empty id / undecryptable name).
 ///
 /// fa2-photos: a row that carries the server's `created_at` (a snapshot node, a canonical row) has it kept
-/// ([`StateDb::set_server_created_at`]) whatever the decision above was, even for a row it skips: it is the one date of
-/// a photo that no later operation changes, so Photos dates a photo by it. A row an op made carries none and leaves
-/// the stored one as it is.
+/// ([`StateDb::set_server_created_at`]) whatever the decision above was, even for a row it skips. A row an op made
+/// carries none and leaves the stored one as it is. The day a photo or video was taken is read from its encrypted
+/// record in the same way ([`StateDb::set_photo_taken_at`]): Photos dates a photo by it, else by the server's date.
 pub(super) fn process_metadata_row(
     bridge: &EngineBridge,
     f: &serde_json::Value,
@@ -972,13 +1002,40 @@ pub(super) fn process_metadata_row(
     _conflicts: &mut Vec<ConflictDetected>,
 ) -> Result<Option<(String, ItemKind)>, EngineError> {
     let placed = process_metadata_row_decided(bridge, f, parent_rel_path, now_secs, source, _conflicts)?;
-    if placed.is_some()
+    if let Some((path, kind)) = &placed
         && let Some(id) = f["id"].as_str()
-        && let Some(created) = json_timestamp_secs(f, &["created_at"]).filter(|at| *at > 0)
     {
-        bridge.db().set_server_created_at(id, created)?;
+        if let Some(created) = json_timestamp_secs(f, &["created_at"]).filter(|at| *at > 0) {
+            bridge.db().set_server_created_at(id, created)?;
+        }
+        // Only what Photos shows: a list costs one more opened record per photo, not per file.
+        if *kind != ItemKind::Folder
+            && crate::drive_v2::model::is_photo_or_video(path.rsplit('/').next().unwrap_or(path))
+            && let Some(sealed) = f["name_encrypted"].as_str()
+            && let Some(day) = day_in_record(bridge, id, sealed).or_else(|| {
+                let opened = f[crate::owner_keys::OPENED_DAY].as_i64()?;
+                Some(Some(opened.div_euclid(1_000)))
+            })
+        {
+            bridge.db().set_photo_taken_at(id, day)?;
+        }
     }
     Ok(placed)
+}
+
+/// The day the encrypted record `sealed` of file `id` says the photo was taken, in Unix seconds (`Some(None)`: it says
+/// none). `None`: the record opens with neither the account's own key for `id` nor the key this PC holds for it (an
+/// item somebody else put in a folder of this account).
+pub(super) fn day_in_record(bridge: &EngineBridge, id: &str, sealed: &str) -> Option<Option<i64>> {
+    let master = bridge.api().master_key();
+    let own = beebeeb_core::kdf::MasterKey::from_bytes(*master);
+    let opened = beebeeb_core::encrypt::decrypt_name_metadata(&own, id, sealed)
+        .ok()
+        .or_else(|| {
+            let (key, _, _) = owned_material(bridge.db(), master, id).ok()?;
+            beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).ok()
+        })?;
+    Some(opened.taken_ms.map(|ms| ms.div_euclid(1_000)))
 }
 
 /// `f` with this PC's own version, size and time in place of the older ones it names; `None`: it names no older version.

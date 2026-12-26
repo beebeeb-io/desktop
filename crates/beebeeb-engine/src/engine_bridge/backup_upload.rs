@@ -224,10 +224,10 @@ impl EngineBridge {
 
         // A persisted session and the retry (spec §4.3, chunk format v2). A v2 writer never continues a stream it did
         // not start (core's `resume_policy` continues only v1 onto v1, and this core writes v2), so a session with
-        // chunks still to send is abandoned with its op and the next pass plans the file again. One the server holds
-        // EVERY chunk of, for the same bytes, with its completion name stored, is completed again and nothing else:
-        // its `complete` may already have been sent, and dropping it would back the file up a second time under a
-        // new id (`upload_v2::resume_step`).
+        // chunks still to send is abandoned, and the same bytes go again from their first chunk in a new one now, not
+        // after the next pass. One the server holds EVERY chunk of, for the same bytes, with its completion name
+        // stored, is completed again and nothing else: its `complete` may already have been sent, and dropping it
+        // would back the file up a second time under a new id (`upload_v2::resume_step`).
         let resumed = match previous {
             Some(previous) => {
                 if previous.fingerprint != before {
@@ -242,21 +242,22 @@ impl EngineBridge {
                     && plan_ok
                     && upload_v2::resume_step(true, previous.acked_chunks, previous.chunk_count)
                         == upload_v2::ResumeStep::CompleteOnly;
-                match self.db.backup_upload_completion_name(op_id)? {
-                    Some(name) if complete_only => {
-                        tracing::info!(
-                            op_id = %op_id,
-                            file_id = %op.file_id,
-                            chunk_count = previous.chunk_count,
-                            "backup: the server holds every chunk of the persisted session — completing it"
-                        );
-                        Some((previous, name))
-                    }
-                    _ => {
-                        return self
-                            .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
-                            .await;
-                    }
+                let stored_name = self.db.backup_upload_completion_name(op_id)?.filter(|_| complete_only);
+                if let Some(name) = stored_name {
+                    tracing::info!(
+                        op_id = %op_id,
+                        file_id = %op.file_id,
+                        chunk_count = previous.chunk_count,
+                        "backup: the server holds every chunk of the persisted session — completing it"
+                    );
+                    Some((previous, name))
+                } else if previous.server_file_id == op.file_id && self.abandon_backup_session(&previous).await? {
+                    None
+                } else {
+                    // The server did not let go of it: the next pass plans the file under an id of its own.
+                    return self
+                        .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
+                        .await;
                 }
             }
             None => None,
@@ -276,6 +277,7 @@ impl EngineBridge {
                     before.size,
                     None,
                 );
+                super::chunk_lanes::plan_for_lanes(&mut init_request);
                 // A new version of a version-protected file: the server wants its current sealed name.
                 if op.replace && record.version.is_some() {
                     init_request.version_metadata_encrypted = current_name.clone();
@@ -432,13 +434,7 @@ impl EngineBridge {
     async fn upload_backup_thumbnails(&self, server_file_id: &str, op: &BackupUploadOp) -> Result<(), EngineError> {
         let (file_key, pin) = owned_key_and_pin(&self.db, self.api.master_key(), server_file_id)?;
         let uploads = prepare_thumbnail_uploads_with_pin(&op.source_path, op.content_type.as_deref(), &file_key, pin)?;
-        for upload in uploads {
-            self.backup_api()
-                .upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
-                .await
-                .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
-        }
-        Ok(())
+        super::upload::send_thumbnails(self.backup_api(), server_file_id, &uploads).await
     }
 
     /// The chunk PUTs of a fresh session, read from the source in place, and the sealed name `complete` publishes
@@ -501,6 +497,7 @@ impl EngineBridge {
                         None,
                         op.content_type.as_deref(),
                     )?;
+                    let taken_ms = upload_v2::taken_ms_of(&op.source_path, &name, mime.as_deref());
                     let sealed = upload_v2::seal_completion_name(
                         &self.db,
                         &session.server_file_id,
@@ -510,6 +507,7 @@ impl EngineBridge {
                         !op.replace,
                         &name,
                         mime.as_deref(),
+                        taken_ms,
                     )?;
                     // Stored BEFORE the first chunk is sent: a retry that finds every chunk acknowledged completes
                     // with it, without the writer.
@@ -519,24 +517,15 @@ impl EngineBridge {
                 Ok(encrypted.data)
             },
             |chunk_index, frame| async move {
-                let chunk_start = std::time::Instant::now();
-                let len = frame.len();
+                // One count for every upload together; the chunks before this one are acknowledged and on disk.
+                super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
                 api.upload_session_chunk_shared(upload_session_id, chunk_index as u32, frame)
                     .await?;
-                // The lanes sleep this after the ack is persisted.
-                Ok(super::chunk_lanes::pacing_wait(
-                    len,
-                    upload_kbps_limit,
-                    chunk_start.elapsed(),
-                ))
+                Ok(Duration::ZERO)
             },
             |acked| {
                 self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;
-                progress.update(crate::transfer_progress::uploaded_bytes(
-                    acked.committed,
-                    chunk_size,
-                    total,
-                ));
+                progress.update(crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total));
                 self.wire
                     .upload_bytes
                     .fetch_add(acked.frame_len.saturating_sub(28) as u64, Ordering::Relaxed);
@@ -620,9 +609,11 @@ impl EngineBridge {
     }
 
     /// `POST /api/v1/files/{id}/upload/abandon` for the session's never-completed create, then its row goes. A failed
-    /// abandon is logged; the server's stale-upload sweep reaps the row.
-    pub(super) async fn abandon_backup_session(&self, session: &BackupUploadResume) -> Result<(), EngineError> {
-        match self.backup_api().abandon_upload(&session.server_file_id).await {
+    /// abandon is logged and answers `false`; the server's stale-upload sweep reaps the row.
+    pub(super) async fn abandon_backup_session(&self, session: &BackupUploadResume) -> Result<bool, EngineError> {
+        let abandoned = self.backup_api().abandon_upload(&session.server_file_id).await;
+        let let_go = abandoned.is_ok();
+        match abandoned {
             Ok(()) => tracing::info!(
                 op_id = %session.op_id,
                 file_id = %session.server_file_id,
@@ -636,6 +627,6 @@ impl EngineBridge {
             ),
         }
         self.db.clear_backup_upload_resume(&session.op_id)?;
-        Ok(())
+        Ok(let_go)
     }
 }

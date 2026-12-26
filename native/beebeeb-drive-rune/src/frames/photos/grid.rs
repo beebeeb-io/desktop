@@ -23,6 +23,9 @@ use crate::ui::view_state::{ViewState, try_again, view_state};
 /// The gap between tiles (`gap-[3px]`).
 const GAP: f32 = 3.0;
 
+/// The key of the box the rows scroll in.
+pub(super) const SCROLL: &str = "ph-scroll";
+
 /// 12430 as "12,430".
 pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -289,9 +292,10 @@ fn tile(ui: &Ui, day: usize, index: usize, photo: Photo, t: &Theme) -> El {
         // One Tab stop for the whole grid: the cursor's tile (the first before there is one); arrows rove.
         .tab_index(if ui.cursor.map_or((day, index) == (0, 0), |c| c == (day, index)) { 0 } else { -1 })
         .position_in_set(ui.position_of(day, index), ui.total())
-        // Ctrl+click checks a photo and starts selecting (DW-0601, DW-0602).
+        // Ctrl+click (a Mac's Command+click) checks a photo and starts selecting (DW-0601, DW-0602).
         .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            if tx.mods().ctrl {
+            let mods = tx.mods();
+            if mods.cmd || mods.ctrl {
                 s.photos.check_tile(day, index);
             } else {
                 s.photos.press_tile(day, index);
@@ -381,7 +385,8 @@ fn line(ui: &Ui, i: usize, t: &Theme) -> El {
     let Some(&l) = ui.lines.get(i) else {
         return el().key("ph-line-none");
     };
-    let mut tiles = row().key(format!("ph-line-{i}-tiles")).w_full().gap(GAP);
+    let key = ui.row_key(i);
+    let mut tiles = row().key(format!("{key}-tiles")).w_full().gap(GAP);
     for column in 0..ui.across {
         let index = l.start + column;
         tiles = tiles.child(match ui.photo_at(l.day, index).filter(|_| column < l.len) {
@@ -389,7 +394,7 @@ fn line(ui: &Ui, i: usize, t: &Theme) -> El {
             None => el().key(format!("ph-gap-{i}-{column}")).w(ui.tile_side()),
         });
     }
-    let mut out = col().key(format!("ph-line-{i}")).w_full().px(space::S16);
+    let mut out = col().key(key).w_full().px(space::S16);
     if l.head {
         let title = ui.days.get(l.day).map_or(String::new(), |d| d.title.clone());
         out = out.child(
@@ -488,9 +493,15 @@ pub fn body(ui: &Ui, list: ListState, t: &Theme) -> El {
         empty(list, t)
     } else {
         let t = *t;
-        crate::ui::focus::pane(col(), "ph-scroll")
+        crate::ui::focus::pane(col(), SCROLL)
             // The tiles are sized from the width the grid really has.
             .on_layout(|s: &mut State, rect: [f32; 4]| s.photos.set_width(rect[2]))
+            // On screen again by a way that did not bring it back to its place itself (the window's own Back).
+            .on_visible(|s: &mut State, shows, tx: &mut rune::Tx| {
+                if shows {
+                    s.photos.come_back(tx);
+                }
+            })
             .scroll(ScrollSpec { stick_bottom: false })
             .grow(1.0)
             .min_h(0.0)
@@ -505,14 +516,19 @@ pub fn body(ui: &Ui, list: ListState, t: &Theme) -> El {
                     .virtual_rows(
                         ui.lines.len(),
                         150.0,
-                        |_: &State, i| Cow::Owned(format!("ph-line-{i}")),
+                        |s: &State, i| Cow::Owned(s.photos.row_key(i)),
                         move |s: &State, i| line(&s.photos, i, &t),
                     )
-                    .virtual_rows_version((ui.lines.len(), ui.across, ui.filter)),
+                    .virtual_rows_version((ui.lines.len(), ui.cut))
+                    .on_visible_rows(|s: &mut State, rows: std::ops::Range<usize>| {
+                        s.photos.set_seen(rows);
+                        false
+                    }),
             )
     };
     let mut body = col().key("ph-body").child(crate::ui::focus::pane(head(ui, t), "ph-head"));
-    if says_unshowable(DECODES_HEIC_AND_RAW, ui.source.holds_unshowable()) {
+    // Asked of the library only where the answer is said.
+    if !DECODES_HEIC_AND_RAW && says_unshowable(DECODES_HEIC_AND_RAW, ui.source.holds_unshowable()) {
         body = body.child(unshowable_notice(t));
     }
     let mut body = body.child(content);

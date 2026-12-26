@@ -57,10 +57,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::viewer_api::{LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave};
+use beebeeb_engine::app::photos_api::ThumbCut;
+use beebeeb_engine::app::viewer_api::{
+    LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave, picture_at_half,
+};
 use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
+use beebeeb_engine::preview_store::PictureSlot;
+use beebeeb_engine::sync_view::Start;
 use zeroize::Zeroize;
 
 use super::log;
@@ -89,7 +94,7 @@ pub(crate) mod viewer_pdf;
 #[path = "viewer_picture.rs"]
 pub(crate) mod viewer_picture;
 
-/// How many rendered pages of the open PDF are kept (the page on screen and the ones just left).
+/// How many rendered pages of the open PDF are kept (the page on screen and the ones nearest to it).
 pub const PAGES_KEPT: usize = 6;
 
 #[path = "viewer_change.rs"]
@@ -165,6 +170,10 @@ pub trait ViewerEngine: Send + Sync + 'static {
     /// Sync runs for the account's folder on this PC ([`Engine::is_syncing`]): the system can open a file kept
     /// there.
     fn is_syncing(&self) -> bool;
+    /// Sync does not run and is not on its way either: what a file kept there says of itself.
+    fn sync_off(&self) -> bool {
+        !self.is_syncing()
+    }
     /// Ask the system to open the file with its own app, from the account's folder on this PC. Never
     /// `Elsewhere::NotBound`.
     fn open_elsewhere(&self, file_id: &str) -> Elsewhere;
@@ -178,6 +187,16 @@ pub trait ViewerEngine: Send + Sync + 'static {
     }
     /// Wake the window's loop: an answer or progress is waiting.
     fn wake(&self);
+    /// The picture the photo grid has of `file_id`, at its own proportions, FOR `session`: on screen until the file
+    /// itself is there. A worker's: one this computer does not keep yet is asked of Beebeeb. Default: none.
+    fn first_picture(&self, _session: SessionGeneration, _file_id: &str) -> Option<rune::Pixels> {
+        None
+    }
+    /// This computer keeps that picture, so it is here in a moment, without a connection. A look in the local store:
+    /// nothing is read or decrypted. Default: no.
+    fn keeps_first_picture(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        false
+    }
     /// drive-complete-RS-d: the bytes of `file_id` were read for `session` (the copy here or the download). A picture
     /// the server has no thumbnail of gets its thumbnails made from them ([`super::thumbs::after_open`]). Must not
     /// wait on the network. Default: nothing.
@@ -412,7 +431,8 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         file_id: &str,
         place: impl FnOnce(&beebeeb_engine::state_db::StateDb, &std::path::Path) -> Option<std::path::PathBuf>,
     ) -> Result<std::path::PathBuf, Elsewhere> {
-        if !engine.is_syncing() {
+        // The view, not the engine itself: a sync that is starting holds that one, and the window would wait for it.
+        if engine.view().start != Start::Running {
             return Err(Elsewhere::NeedsSync);
         }
         let Ok(sync_root) = engine.sync_root() else {
@@ -610,7 +630,11 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
     }
 
     fn is_syncing(&self) -> bool {
-        self.engine.is_syncing()
+        self.engine.view().start == Start::Running
+    }
+
+    fn sync_off(&self) -> bool {
+        !matches!(self.engine.view().start, Start::Running | Start::Starting)
     }
 
     /// What the Files window's own open does, for this one file by its id, through the same check
@@ -677,6 +701,20 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn wake(&self) {
         self.engine.wake_host();
+    }
+
+    fn first_picture(&self, session: SessionGeneration, file_id: &str) -> Option<rune::Pixels> {
+        let mut made = self
+            .engine
+            .thumbnail_pixels_for(session, file_id, ThumbCut::WholeMedium)
+            .ok()?;
+        let pixels = rune::Pixels::new();
+        pixels.set(made.width, made.height, std::mem::take(&mut *made.rgba));
+        Some(pixels)
+    }
+
+    fn keeps_first_picture(&self, session: SessionGeneration, file_id: &str) -> bool {
+        self.engine.picture_is_stored_for(session, file_id, PictureSlot::Medium)
     }
 
     fn opened(&self, session: SessionGeneration, file_id: &str, bytes: &[u8]) {
@@ -904,6 +942,8 @@ struct Opening {
     /// The view holds decrypted content of this file (text, or the picture below).
     holds: bool,
     picture: Option<rune::Pixels>,
+    /// The photo grid's picture of the file, on its way while the file itself is fetched.
+    first: Option<mpsc::Receiver<rune::Pixels>>,
     /// The open PDF's pages, while the file is a PDF.
     pages: Option<Pages>,
     /// Where the content the view holds came from (Beebeeb, until an answer says the copy on this PC).
@@ -1037,6 +1077,39 @@ fn decoders() -> &'static rune::ImageCache {
     DECODERS.get_or_init(|| rune::ImageCache::new(Arc::new(|| {})))
 }
 
+/// The longest an open waits, on the window's thread, for a picture this computer keeps (it takes a few milliseconds).
+const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// A photo's body: its picture is asked for by the view ([`ViewerSource::picture`]).
+fn photo_body() -> Body {
+    Body::Photo(PhotoDoc {
+        pill: None,
+        note: String::new(),
+        strip: Vec::new(),
+    })
+}
+
+/// macOS: a HEIC or a camera's RAW, decoded by the system in its confined service (`media::mac_picture`). Not decoded
+/// there: the body of a kind with no decoder here, for which the poll asks Quick Look.
+#[cfg(target_os = "macos")]
+fn mac_picture_body(name: &str, bytes: &[u8], cancel: &AtomicBool) -> Content {
+    let picture = if cancel.load(Ordering::SeqCst) {
+        None
+    } else {
+        super::media::mac_picture(bytes, name)
+            .and_then(|made| settled(&decoders().rgba(made.width, made.height, &made.rgba[..])))
+    };
+    Content {
+        body: Some(if picture.is_some() {
+            photo_body()
+        } else {
+            Body::NotPreviewable(heic_or_no_viewer(name))
+        }),
+        picture,
+        origin: Origin::Beebeeb,
+    }
+}
+
 /// The decrypted bytes as a picture, or why not. What the file declares is held to the viewer's own limits FIRST
 /// (`viewer_picture::check`, from the header): a file that is not one of the four formats by its content, or
 /// that declares more than the viewer decodes, never reaches a decoder. `cancel` is asked before the decode
@@ -1055,11 +1128,7 @@ fn picture_body(bytes: &[u8], cancel: &AtomicBool) -> Content {
         }
         return match super::media::helper_pixels(bytes) {
             Ok(pixels) => Content {
-                body: Some(Body::Photo(PhotoDoc {
-                    pill: None,
-                    note: String::new(),
-                    strip: Vec::new(),
-                })),
+                body: Some(photo_body()),
                 picture: Some(pixels),
                 origin: Origin::Beebeeb,
             },
@@ -1070,7 +1139,7 @@ fn picture_body(bytes: &[u8], cancel: &AtomicBool) -> Content {
             Err(_) => nothing(NoPreview::Unreadable),
         };
     }
-    match viewer_picture::check(bytes) {
+    let declared = match viewer_picture::check(bytes) {
         Err(viewer_picture::Refused::NotAPicture) => return nothing(NoPreview::Unreadable),
         Err(viewer_picture::Refused::TooBig(declared)) => {
             return nothing(NoPreview::PictureTooBig {
@@ -1078,18 +1147,14 @@ fn picture_body(bytes: &[u8], cancel: &AtomicBool) -> Content {
                 height: declared.height,
             });
         }
-        Ok(_) => {}
-    }
+        Ok(declared) => declared,
+    };
     if cancel.load(Ordering::SeqCst) {
         return nothing(NoPreview::Unreadable);
     }
-    match picture(bytes) {
+    match picture(bytes, declared) {
         Some(pixels) => Content {
-            body: Some(Body::Photo(PhotoDoc {
-                pill: None,
-                note: String::new(),
-                strip: Vec::new(),
-            })),
+            body: Some(photo_body()),
             picture: Some(pixels),
             origin: Origin::Beebeeb,
         },
@@ -1105,10 +1170,16 @@ thread_local! {
 
 /// The bytes decoded by the toolkit's decoders, waited for on this (the worker's) thread. `None`: it does not
 /// decode. The decoder reads a copy of the bytes; that copy is overwritten here once the decoder let go of it,
-/// and a line is logged if it never did. Only for bytes [`viewer_picture::check`] passed.
-fn picture(bytes: &[u8]) -> Option<rune::Pixels> {
+/// and a line is logged if it never did. Only for bytes [`viewer_picture::check`] passed, which said what is `declared`:
+/// a photo far larger than any window is drawn from half its size ([`picture_at_half`]).
+fn picture(bytes: &[u8], declared: viewer_picture::Declared) -> Option<rune::Pixels> {
     #[cfg(test)]
     DECODES.with(|count| count.set(count.get() + 1));
+    if declared.drawn_at_half()
+        && let Some((width, height, rgba)) = picture_at_half(bytes, viewer_picture::SIDE_MAX)
+    {
+        return settled(&decoders().rgba(width, height, &rgba[..]));
+    }
     let mut encoded: Arc<[u8]> = Arc::from(bytes);
     let image = decoders().load(encoded.clone());
     let decoded = settled(&image);
@@ -1293,6 +1364,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             drawn: (0, facts.size),
             holds: false,
             picture: None,
+            first: None,
             pages,
             origin: Origin::Beebeeb,
             ended: false,
@@ -1337,20 +1409,47 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         } else if shows == Shows::Nothing {
             Body::NotPreviewable(heic_or_no_viewer(&facts.name))
         } else if facts.size > IN_MEMORY_MAX {
-            Body::NotPreviewable(NoPreview::TooBig {
+            let too_big = Body::NotPreviewable(NoPreview::TooBig {
                 size: facts.size,
                 limit: IN_MEMORY_MAX,
-            })
+            });
+            // macOS: a camera's RAW this large is Quick Look's, which reads Finder's copy of it.
+            #[cfg(target_os = "macos")]
+            let too_big = super::media::HelperPicture::of_name(&facts.name)
+                .and_then(|_| self.mac_shows_itself(&facts.name))
+                .and_then(|shower| self.mac_begin_with(shower, session, opening.account.clone(), file_id, &facts.name))
+                .unwrap_or(too_big);
+            too_big
         } else if self.fetch_on_a_worker(&opening, shows, recorded, answers, pdf) {
             opening.fetching = true;
-            Body::Decrypting {
-                done: 0,
-                total: facts.size,
+            // A photo opens with the picture the grid has of it. Never for a file whose copy here differs from
+            // Beebeeb's: that picture is of the version before the change.
+            if shows == Shows::Picture && !facts.unsettled_here && facts.on_this_pc != Some(OnThisPc::NotSentYet) {
+                opening.first = self.first_on_a_worker(&opening);
+                // Kept here: it is waited for, for a moment, so the window's first frame has it.
+                if self.engine.keeps_first_picture(session, file_id)
+                    && let Some(first) = opening.first.as_ref().and_then(|first| first.recv_timeout(FIRST_WAIT).ok())
+                {
+                    opening.show_first(first);
+                }
+            }
+            if opening.holds {
+                photo_body()
+            } else {
+                Body::Decrypting {
+                    done: 0,
+                    total: facts.size,
+                }
             }
         } else {
             log("viewer: could not start a thread for an open file");
             Body::Failed
         };
+        // A kind the app has no viewer of its own for: its page names the app that opens it, once the system said which.
+        if shows == Shows::Nothing {
+            let engine = self.engine.clone();
+            crate::frames::viewers::unsupported::ask_for_the_app(&opening.name, move || engine.wake());
+        }
         let edit = opening.edit;
         self.open = Some(opening);
         Ok(file_of(file_id, facts, body, edit))
@@ -1388,6 +1487,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
     }
 
+    /// The photo grid's picture of the file, on a worker of its own ([`ViewerEngine::first_picture`]): the file itself
+    /// does not wait for it. `None`: no worker started.
+    fn first_on_a_worker(&self, opening: &Opening) -> Option<mpsc::Receiver<rune::Pixels>> {
+        let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
+        let (session, cancel) = (opening.session, opening.cancel.clone());
+        let (answer, first) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("viewer-first".into())
+            .spawn(move || {
+                if let Some(pixels) = engine.first_picture(session, &file_id)
+                    && !cancel.load(Ordering::SeqCst)
+                    && answer.send(pixels).is_ok()
+                {
+                    engine.wake();
+                }
+            })
+            .is_ok()
+            .then_some(first)
+    }
+
     /// Read (the copy on this PC, else download and decrypt) on a worker; its one answer goes down `answers`.
     /// `false`: no worker started.
     fn fetch_on_a_worker(
@@ -1401,6 +1520,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
         let (cancel, progress) = (opening.cancel.clone(), opening.progress.clone());
         let epoch = opening.epoch;
+        #[cfg(target_os = "macos")]
+        let name = opening.name.clone();
         std::thread::Builder::new()
             .name("viewer-open".into())
             .spawn(move || {
@@ -1431,12 +1552,20 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         let (mut content, document) = match (&pdf, shows) {
                             (Some(ends), Shows::Pdf) => {
                                 let (body, document) = open_pdf(bytes, &ends.size, &cancel);
+                                if let Some(document) = &document {
+                                    let _ = ends.shapes.set(document.shapes());
+                                }
                                 let content = Content {
                                     body: Some(body),
                                     picture: None,
                                     origin,
                                 };
                                 (content, document)
+                            }
+                            // macOS: a HEIC or a RAW is decoded by the system, in its confined service.
+                            #[cfg(target_os = "macos")]
+                            (_, Shows::Picture) if super::media::HelperPicture::of_bytes(&bytes).is_some() => {
+                                (mac_picture_body(&name, &bytes, &cancel), None)
                             }
                             // `bytes` is dropped at the end of this arm: the engine's buffer is wiped there.
                             _ => (content_of(shows, &bytes, &cancel), None),
@@ -1558,19 +1687,36 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         match opening.inbox.try_recv() {
             Ok(answer) => {
                 opening.fetching = false;
+                opening.first = None;
+                // The grid's picture stood in for the file until now. An open the person cancelled leaves what is on
+                // screen as it is.
+                if !matches!(answer, Err(OpenFileError::Cancelled)) {
+                    opening.picture = None;
+                    opening.holds = false;
+                }
                 match answer {
                     Ok((session, mut content)) if session == opening.session => {
                         opening.picture = content.picture.take();
                         opening.origin = content.origin;
                         opening.holds = true;
                         let body = content.body.take();
+                        // macOS: a HEIC or a RAW the service did not decode is Quick Look's.
+                        #[cfg(target_os = "macos")]
+                        if opening.shows == Shows::Picture
+                            && matches!(body, Some(Body::NotPreviewable(NoPreview::Heic | NoPreview::NoViewer)))
+                        {
+                            opening.holds = false;
+                            let (session, account) = (opening.session, opening.account.clone());
+                            let name = opening.name.clone();
+                            return self.mac_shows_instead(session, account, file_id, &name).or(body);
+                        }
                         // Dm-84: on a Mac a PDF whose helper could not start is Quick Look's (`viewer_pdf`'s macOS arm).
                         #[cfg(target_os = "macos")]
                         if matches!(body, Some(Body::Stopped(Stopped::HelperStopped))) && opening.pages.is_some() {
                             opening.pages = None;
                             let (session, account) = (opening.session, opening.account.clone());
                             let name = opening.name.clone();
-                            return self.pdf_mac_start_failed(session, account, file_id, &name).or(body);
+                            return self.mac_shows_instead(session, account, file_id, &name).or(body);
                         }
                         if let (Some(pages), Some(Body::Pdf(doc))) = (&opening.pages, &body) {
                             *pages.doc.borrow_mut() = Some(doc.clone());
@@ -1591,6 +1737,14 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
                 }
             }
             Err(mpsc::TryRecvError::Empty) if opening.fetching => {
+                // The grid's picture came first, or is there already: it stays until the file itself is here.
+                if let Some(first) = opening.first.as_ref().and_then(|first| first.try_recv().ok()) {
+                    opening.show_first(first);
+                    return Some(photo_body());
+                }
+                if opening.holds {
+                    return None;
+                }
                 let now = (
                     opening.progress.done.load(Ordering::SeqCst),
                     opening.progress.total.load(Ordering::SeqCst),
@@ -1619,7 +1773,12 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
                 .map(Body::Pdf),
             Err(mpsc::TryRecvError::Empty) => None,
             // The worker ended without an answer.
-            Err(mpsc::TryRecvError::Disconnected) => std::mem::take(&mut opening.fetching).then_some(Body::Failed),
+            Err(mpsc::TryRecvError::Disconnected) => std::mem::take(&mut opening.fetching).then(|| {
+                opening.first = None;
+                opening.picture = None;
+                opening.holds = false;
+                Body::Failed
+            }),
         }
     }
 
@@ -1756,8 +1915,24 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     fn finds(&self) -> bool {
         self.viewer_find_finds()
     }
-    #[rustfmt::skip]
-    fn find(&mut self, file_id: &str, words: &str) -> Vec<kinds::Match> { self.viewer_find_find(file_id, words) }
+
+    fn find_later(&mut self, file_id: &str, words: &str) -> bool {
+        self.viewer_find_ask(file_id, words)
+    }
+
+    fn found(&mut self, file_id: &str) -> Option<Vec<kinds::Match>> {
+        self.viewer_find_found(file_id)
+    }
+
+    fn page_shape(&self, file_id: &str, page: u32) -> Option<f32> {
+        self.current(file_id)?.pages.as_ref()?.shape(page)
+    }
+
+    fn pages_beside(&self, file_id: &str, page: u32) {
+        if let Some(pages) = self.current(file_id).and_then(|opening| opening.pages.as_ref()) {
+            pages.ask_beside(page);
+        }
+    }
 
     /// "Save a copy…" has nowhere to go yet: the button is not drawn.
     fn saves_copies(&self) -> bool {

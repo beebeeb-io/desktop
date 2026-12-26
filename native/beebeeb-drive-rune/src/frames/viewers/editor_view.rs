@@ -3,6 +3,11 @@
 //! and the layout of the editor with its find bar and live preview ([`parts`]). Every later editor feature fills
 //! its own stub file (`editor_find_bar.rs`, `live_*.rs`).
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use rune::{Align, Color, El, Span, col, el, row};
 
 use super::source::{Ink, Run};
@@ -19,7 +24,7 @@ mod live_html;
 #[path = "live_json.rs"]
 mod live_json;
 #[path = "live_md.rs"]
-mod live_md;
+pub(super) mod live_md;
 #[path = "live_preview.rs"]
 pub mod live_preview;
 #[path = "live_svg.rs"]
@@ -33,6 +38,66 @@ mod tests;
 
 /// The gutter: the line number's box, 16 pt of padding on both sides.
 pub const GUTTER_W: f32 = 56.0;
+
+/// The runs of a note, line by line, with the hash they belong to.
+type RunsOf = (u64, Rc<Vec<Vec<Run>>>);
+
+thread_local! {
+    /// The highlighter's spans of the last text it was asked for, by a hash of that text, its name and the theme's
+    /// darkness: the field and the minimap colour the same text, and a redraw without an edit highlights nothing.
+    static COLOURS: RefCell<Option<(u64, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
+    /// The runs of the last note it was asked for, by a hash of the note's id and text: the caret on another line inks
+    /// the same runs.
+    static RUNS: RefCell<Option<RunsOf>> = const { RefCell::new(None) };
+}
+
+/// The highlighter's spans over `text` ([`crate::text_kit::highlight::spans`]).
+pub(super) fn colours(file_name: &str, text: &str, dark: bool) -> Rc<Vec<Span>> {
+    let mut h = DefaultHasher::new();
+    (text, file_name, dark).hash(&mut h);
+    let key = h.finish();
+    COLOURS.with(|c| {
+        if let Some((k, spans)) = &*c.borrow()
+            && *k == key
+        {
+            return spans.clone();
+        }
+        let spans = Rc::new(crate::text_kit::highlight::spans(file_name, text, dark));
+        *c.borrow_mut() = Some((key, spans.clone()));
+        spans
+    })
+}
+
+/// The runs of the open note's `text` ([`super::source::ViewerSource::colours`]).
+fn note_runs(ui: &Ui, text: &str) -> Rc<Vec<Vec<Run>>> {
+    let mut h = DefaultHasher::new();
+    (text, ui.file.id.as_str()).hash(&mut h);
+    let key = h.finish();
+    RUNS.with(|c| {
+        if let Some((k, runs)) = &*c.borrow()
+            && *k == key
+        {
+            return runs.clone();
+        }
+        let runs = Rc::new(ui.source.colours(&ui.file, text));
+        *c.borrow_mut() = Some((key, runs.clone()));
+        runs
+    })
+}
+
+/// The open file is left: what the reader, the editor's colours, the minimap and the live previews keep of the last
+/// text they drew is let go.
+pub(super) fn forget() {
+    // `try_with`: also while the thread itself ends.
+    let _ = COLOURS.try_with(|c| c.take());
+    let _ = RUNS.try_with(|c| c.take());
+    live_md::forget();
+    live_html::forget();
+    live_json::forget();
+    live_table::forget();
+    live_svg::forget();
+    super::editor_minimap::forget();
+}
 
 /// The editor's F6 stops (`ui::focus::pane`), in the order F6 visits them: the field, the find bar while it is
 /// open, the live preview while it shows.
@@ -102,47 +167,64 @@ fn caret_line(edit: &rune::TextEdit) -> usize {
     edit.text.as_bytes()[..at].iter().filter(|b| **b == b'\n').count()
 }
 
+/// How many lines of [`underlay`] are one piece of it: a key press, or the caret on another line, builds the pieces it
+/// touches again, and every other piece stays as it is with the heights it was measured with.
+const PIECE_LINES: usize = 64;
+
 /// The gutter numbers and the current-line fill, under the field. Each logical line is an invisible wrapped copy
 /// of itself as wide as the field, in the field's type, so its row is as tall as the line is on screen and every
 /// number stays level with its line when lines wrap.
 pub fn underlay(edit: &rune::TextEdit, _file_name: &str, t: &Theme) -> El {
     let current = edit.focused.then(|| caret_line(edit));
+    let text: Vec<&str> = edit.text.split('\n').collect();
     let mut lines = col().key("editor-lines").w_full();
-    for (i, line) in edit.text.split('\n').enumerate() {
-        let on = current == Some(i);
-        // An empty line still takes one row.
-        let copy = if line.is_empty() { " " } else { line };
-        let mut r = row()
-            .key(format!("line-{i}"))
-            .w_full()
-            .items_start()
-            .child(
-                kit::label(
-                    format!("ln-{i}"),
-                    (i + 1).to_string(),
-                    style::CODE,
-                    if on { t.text_secondary } else { t.text_tertiary },
-                )
-                .w(GUTTER_W)
-                .px(scale::space::S16)
-                .align(Align::End),
-            )
-            .child(
-                kit::label(format!("line-{i}-copy"), copy, style::CODE, Color::TRANSPARENT)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .a11y_hidden(),
-            );
-        if on {
-            // Where the caret's line is: the editor scrolls it into view.
-            r = r
-                .fill(style::current_line(t))
-                .child(el().key(format!("caret-{i}")).absolute(GUTTER_W, 0.0).size(1.0, 21.0));
-        }
-        lines = lines.child(r);
+    for (n, piece) in text.chunks(PIECE_LINES).enumerate() {
+        let first = n * PIECE_LINES;
+        let on = current.filter(|line| (first..first + piece.len()).contains(line));
+        lines = lines.child(rune::memo(format!("editor-lines-{n}"), (piece, on, t.dark), || {
+            let mut rows = col().w_full();
+            for (at, line) in piece.iter().enumerate() {
+                rows = rows.child(line_under(first + at, line, on == Some(first + at), t));
+            }
+            rows
+        }));
     }
     lines
+}
+
+/// Line `i` of [`underlay`]; `on`: the caret is on it.
+fn line_under(i: usize, line: &str, on: bool, t: &Theme) -> El {
+    // An empty line still takes one row.
+    let copy = if line.is_empty() { " " } else { line };
+    let r = row()
+        .key(format!("line-{i}"))
+        .w_full()
+        .items_start()
+        .child(
+            kit::label(
+                format!("ln-{i}"),
+                (i + 1).to_string(),
+                style::CODE,
+                if on { t.text_secondary } else { t.text_tertiary },
+            )
+            .w(GUTTER_W)
+            .px(scale::space::S16)
+            .align(Align::End),
+        )
+        .child(
+            kit::label(format!("line-{i}-copy"), copy, style::CODE, Color::TRANSPARENT)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
+    if on {
+        // Where the caret's line is: the editor scrolls it into view.
+        r.fill(style::current_line(t))
+            .child(el().key(format!("caret-{i}")).absolute(GUTTER_W, 0.0).size(1.0, 21.0))
+    } else {
+        r
+    }
 }
 
 /// A run's colour, as the reader inks it.
@@ -195,11 +277,11 @@ pub fn markdown_spans(lines: &[Vec<Run>], caret: Option<usize>, text_len: usize,
 pub fn field_spans(ui: &Ui, editor: &Editor, t: &Theme) -> Vec<Span> {
     let text = &editor.edit.text;
     let mut spans = if live_preview::kind_of(&ui.file.name) == Some(live_preview::PreviewKind::Markdown) {
-        let lines = ui.source.colours(&ui.file, text);
+        let lines = note_runs(ui, text);
         let caret = editor.edit.focused.then(|| editor.caret_line());
         markdown_spans(&lines, caret, text.len(), t)
     } else {
-        crate::text_kit::highlight::spans(&ui.file.name, text, t.dark)
+        colours(&ui.file.name, text, t.dark).to_vec()
     };
     spans.extend(editor_find_bar::match_spans(&ui.editor_view, text, t));
     spans

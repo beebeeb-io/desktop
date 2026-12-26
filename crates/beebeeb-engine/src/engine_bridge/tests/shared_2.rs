@@ -280,6 +280,132 @@ pub(super) fn enqueue_test_operation(
         .unwrap();
 }
 
+/// The queued create of the new folder `file_id` in `parent_id`.
+fn queue_new_folder(bridge: &EngineBridge, op_id: &str, file_id: &str, parent_id: Option<&str>) {
+    bridge
+        .db
+        .enqueue_operation(&PendingOperation {
+            op_id: op_id.into(),
+            kind: OperationKind::CreateFolder,
+            file_id: Some(file_id.into()),
+            parent_id: parent_id.map(str::to_string),
+            target_path: None,
+            metadata_json: Some(r#"{"name_encrypted":"x"}"#.into()),
+            payload_path: None,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 25,
+            next_retry_at: 0,
+            last_error: None,
+            backup_source_key: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+}
+
+/// The id the create `op_id` has now; it waits for nothing, and the row has that id too.
+fn id_of_waiting_create(bridge: &EngineBridge, op_id: &str) -> String {
+    let op = bridge.db.get_operation(op_id).unwrap().unwrap();
+    assert_eq!(op.last_error, None);
+    let id = op.file_id.unwrap();
+    assert!(bridge.db.get_file(&id).unwrap().is_some());
+    id
+}
+
+#[tokio::test]
+async fn a_new_folder_moved_into_a_share_is_sent() {
+    let (_dir, sync_root, _server, bridge) = rule3_setup([61u8; 32]);
+    let shared = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    let own = "7abab15f-3dc4-52fd-a52f-57e1ca48b22d";
+    seed_bridge_entry(&bridge, shared, "/Shared with me/Team", None, FileStatus::Local, true, 100);
+    let mut contract = bridge.db.get_file_contract_state(shared).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    contract.shared_root_id = Some(shared.into());
+    contract.share_id = Some("invite-1".into());
+    contract.permission_bits = PERMISSION_READ | PERMISSION_WRITE;
+    bridge.db.set_file_contract_state(&contract).unwrap();
+    seed_bridge_entry(&bridge, own, "/Shared with me/Team/Plans", Some(shared), FileStatus::Local, true, 0);
+    queue_new_folder(&bridge, "make", own, Some(shared));
+
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+
+    let id = id_of_waiting_create(&bridge, "make");
+    assert_eq!(
+        beebeeb_core::item_id::item_class(&id).ok(),
+        Some(beebeeb_core::item_id::ItemClass::Foreign)
+    );
+    assert!(bridge.db.get_file(own).unwrap().is_none());
+}
+
+/// The folder was made in an own folder, and its answer was lost, before it was moved into the share: no second folder is
+/// made, and the create ends.
+#[tokio::test]
+async fn a_new_folder_that_is_online_already_is_not_made_again() {
+    let (_dir, sync_root, _server, bridge) = rule3_setup([63u8; 32]);
+    let shared = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    let own = "7abab15f-3dc4-52fd-a52f-57e1ca48b22d";
+    seed_bridge_entry(&bridge, shared, "/Shared with me/Team", None, FileStatus::Local, true, 100);
+    let mut contract = bridge.db.get_file_contract_state(shared).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    contract.shared_root_id = Some(shared.into());
+    contract.share_id = Some("invite-1".into());
+    contract.permission_bits = PERMISSION_READ | PERMISSION_WRITE;
+    bridge.db.set_file_contract_state(&contract).unwrap();
+    // The account's list named it, at the top level.
+    seed_bridge_entry(&bridge, own, "/Plans", None, FileStatus::Local, true, 100);
+    queue_new_folder(&bridge, "make", own, Some(shared));
+
+    for _ in 0..2 {
+        bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+    }
+
+    assert!(bridge.db.get_operation("make").unwrap().is_none(), "the create is over");
+    let contract = bridge.db.get_file_contract_state(own).unwrap().unwrap();
+    assert_eq!(contract.namespace, Namespace::MyFiles);
+}
+
+#[tokio::test]
+async fn a_new_folder_moved_out_is_sent_as_an_own_one() {
+    let master_key = [62u8; 32];
+    let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
+    let master = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
+    let foreign = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+    seed_bridge_entry(&bridge, &foreign, "/Plans", None, FileStatus::Local, true, 0);
+    queue_new_folder(&bridge, "make", &foreign, None);
+
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+
+    let id = id_of_waiting_create(&bridge, "make");
+    assert_eq!(
+        beebeeb_core::item_id::item_class(&id).ok(),
+        Some(beebeeb_core::item_id::ItemClass::Owner)
+    );
+    assert!(bridge.db.get_file(&foreign).unwrap().is_none());
+}
+
+/// Moved out of the share and then on to another own folder before anything was sent: it goes to the last one, at once.
+#[tokio::test]
+async fn a_new_folder_moved_out_and_on_is_sent_to_the_last_folder() {
+    let master_key = [64u8; 32];
+    let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
+    let master = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
+    let foreign = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+    let first = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    let last = "7abab15f-3dc4-52fd-a52f-57e1ca48b22d";
+    seed_bridge_entry(&bridge, first, "/First", None, FileStatus::Local, true, 1);
+    seed_bridge_entry(&bridge, last, "/Last", None, FileStatus::Local, true, 1);
+    seed_bridge_entry(&bridge, &foreign, "/Last/Plans", Some(last), FileStatus::Local, true, 0);
+    queue_new_folder(&bridge, "make", &foreign, Some(first));
+
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+
+    let id = id_of_waiting_create(&bridge, "make");
+    assert_eq!(beebeeb_core::item_id::item_class(&id).ok(), Some(beebeeb_core::item_id::ItemClass::Owner));
+    assert_eq!(bridge.db.get_operation("make").unwrap().unwrap().parent_id.as_deref(), Some(last));
+}
+
 // ------------------------------------------------------------------
 // the remote ingestion path must collect the
 // item ids it APPLIED so the runner can signal the File Provider working

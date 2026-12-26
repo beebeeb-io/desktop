@@ -479,7 +479,12 @@ fn a_file_named_as_a_picture_that_is_another_format_by_its_content_never_reaches
     icon.extend_from_slice(&(8 + png.len() as u32).to_be_bytes());
     icon.extend_from_slice(&png);
     // The toolkit's own decoder does decode it (or this test would prove nothing about the check before it).
-    assert!(picture(&icon).is_some(), "the toolkit decodes the container");
+    let declared = viewer_picture::Declared {
+        width: 6,
+        height: 4,
+        frames: 1,
+    };
+    assert!(picture(&icon, declared).is_some(), "the toolkit decodes the container");
     fake.put("f-icon", "Invented drawing.png", &icon);
     let (source, _, body) = opened(&fake, "f-icon");
     assert_eq!(body, Body::NotPreviewable(NoPreview::Unreadable));

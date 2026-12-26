@@ -41,6 +41,7 @@ use crate::engine_host::office_host::{
     Template, Wake,
 };
 use crate::frames::office::docs::{DocBody, DocView};
+use crate::frames::office::edit::sheet as cell_editor;
 use crate::frames::office::sheets::{self, SheetAnchor, SheetView};
 use crate::frames::office::slides::{DeckBody, DeckView, SlideThumb};
 use crate::frames::office::states::{self, OfficeState as ViewState, Reason, StateBody};
@@ -536,6 +537,8 @@ struct Model {
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
     inflight: Vec<Inflight>,
+    /// What the sheets are called.
+    names: cells::Names,
 }
 
 /// One held picture.
@@ -644,6 +647,9 @@ struct Measure {
 /// Stats are asked once typing pauses this long.
 const STATS_PAUSE: Duration = Duration::from_millis(300);
 
+/// How many cells' words are kept until they are known to be taken: a Delete over a selection sends the most at once.
+const TYPED_KEPT: usize = cell_editor::CLEAR_MAX;
+
 /// How long the editor's answer to a key is kept from the window while the pictures it redrew are on their way: the
 /// window then draws the caret and the new pixels in one frame, instead of the caret in one and the pixels in the next
 /// (each frame waits for the display, and the window's thread with it). A frame's time: 16 ms.
@@ -695,8 +701,8 @@ impl Pictures {
         !self.legacy() && is_backdrop(key)
     }
 
-    /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: an edit sent after
-    /// the ask cancelled it already (`OfficeView::sent`), so what comes back was drawn after the last edit sent.
+    /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: those an edit hits end
+    /// in [`Pictures::stale_where`].
     fn drop_where(&mut self, gone: impl Fn(&OfficePicture) -> bool) {
         self.held.retain(|key, _| !gone(key));
         self.refused.retain(|key| !gone(key));
@@ -806,6 +812,31 @@ impl Pictures {
     }
 }
 
+/// How soon a redrawn picture is asked again: the pages before the thumbnails, the caret's page before the others, and on
+/// a page the tiles nearest to the caret first.
+fn from_caret(key: &OfficePicture, caret: Option<(u32, f32)>) -> (bool, u32, u32, u32) {
+    let (at, y) = caret.unwrap_or((0, 0.0));
+    match *key {
+        OfficePicture::Tile {
+            page,
+            zoom_pct,
+            dpi,
+            col,
+            row,
+        } => {
+            let line = if page == at {
+                (y * scale_of(zoom_pct, dpi)).max(0.0) as u32 / TILE_PX
+            } else {
+                0
+            };
+            (false, page.abs_diff(at), row.abs_diff(line), col)
+        }
+        OfficePicture::Page { page, .. } | OfficePicture::Backdrop { page, .. } => (false, page.abs_diff(at), 0, 0),
+        OfficePicture::Thumb { slide, .. } => (true, slide.abs_diff(at), 0, 0),
+        OfficePicture::Anchor { .. } => (true, 0, 0, 0),
+    }
+}
+
 /// The page held under the tiles: redrawn when typing pauses, not by every key.
 fn is_backdrop(key: &OfficePicture) -> bool {
     matches!(key, OfficePicture::Backdrop { .. })
@@ -867,8 +898,16 @@ pub(crate) struct OfficeView {
     failed: Vec<u64>,
     /// The copies asked and not answered yet, oldest first: a refusal of one is said ("Too much to copy at once").
     copies: Vec<u64>,
+    /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
+    typed: VecDeque<(u64, cell_editor::Refused)>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
+    /// it at once.
+    drafts_soon: bool,
+    /// An earlier editing of the file, kept on this PC, is offered over the document and not answered yet: the document
+    /// takes no change, because the draft of one would take that one's place. `None`: not looked at yet.
+    offer: Cell<Option<bool>>,
     /// The content id of what a helper restart reopens: the last bytes the helper handed over (a snapshot or a save,
     /// the worker holds the newest), else the opened document (0). `None`: not known.
     held: Option<u64>,
@@ -1031,9 +1070,10 @@ impl OfficeView {
         let host = Box::new(Live::new(OfficeHost::open_edit_scratch(
             helper, kind, bytes, wake, scratch,
         ))) as Box<dyn Host>;
-        let view = OfficeView::editing_on(host, kind);
+        let mut view = OfficeView::editing_on(host, kind);
         // The app's editing session has a window to draw the answer to a key once its pixels are in.
         view.set_hold(Some(HOLD_FOR_PIXELS));
+        view.drafts_soon = true;
         view
     }
 
@@ -1080,6 +1120,7 @@ impl OfficeView {
                 index: HashMap::new(),
                 asked: Vec::new(),
                 inflight: Vec::new(),
+                names: cells::Names::default(),
             }),
             pictures: RefCell::new(Pictures::default()),
             cap: TEXTURE_CAP_BYTES,
@@ -1088,7 +1129,10 @@ impl OfficeView {
             saved: Vec::new(),
             failed: Vec::new(),
             copies: Vec::new(),
+            typed: VecDeque::new(),
             tap: None,
+            drafts_soon: false,
+            offer: Cell::new(None),
             held: Some(0),
             wake: None,
             stats: Arc::default(),
@@ -1121,6 +1165,8 @@ impl OfficeView {
     /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
     pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         self.set_recovery(recovery, file_id, base);
+        // The offer is answered with this session.
+        self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
             tap.not_clean();
             // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
@@ -1149,8 +1195,22 @@ impl OfficeView {
         self.tap = Some(tap);
     }
 
+    /// This PC was asked for an earlier draft of the file; `offered`: there is one, and the window offers it. Until it is
+    /// answered (Restore opens another session, Discard is [`OfficeView::recovery_discarded`]) the document takes no
+    /// change. Only the first look counts, as the editor starts: a later one finds this session's own draft.
+    pub(crate) fn draft_looked_at(&self, offered: bool) {
+        if self.offer.get().is_none() {
+            self.offer.set(Some(offered));
+        }
+    }
+
+    fn offer_waits(&self) -> bool {
+        self.offer.get() == Some(true)
+    }
+
     /// Discard was chosen: this session writes no draft until an edit is sent after it.
     pub(crate) fn recovery_discarded(&mut self) {
+        self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
             tap.discarded();
         }
@@ -1483,57 +1543,51 @@ impl OfficeView {
         self.model.borrow().body.clone()
     }
 
-    /// An edit, a click or an image is on its way: every picture asked before it is older than it, so those asks end
-    /// (their answers are discarded), and so are the blocks of cells on their way (`Model::stale_inflight`).
-    fn sent(&mut self) {
-        let asked: Vec<u64> = {
-            let pictures = self.pictures.get_mut();
-            pictures.asking.clear();
-            pictures.out.drain().map(|(id, _)| id).collect()
-        };
-        if let Some(host) = self.host.get_mut() {
-            for id in asked {
-                host.cancel(id);
-            }
-        }
-        self.model.get_mut().stale_inflight();
-    }
-
-    fn send(&mut self, call: impl FnOnce(&mut dyn Host) -> Option<u64>) -> Option<u64> {
-        if !self.can_edit() {
-            return None;
-        }
-        let id = call(self.host.get_mut().as_mut()?.as_mut())?;
-        self.sent();
-        Some(id)
-    }
-
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
-        if self.kind != OfficeKind::Docx {
-            let sent = self.send(|host| host.edit(op)).is_some();
-            if sent {
-                self.edit_sent();
-            }
-            return sent;
-        }
-        // A document's key ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and
-        // only those are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
-        if !self.can_edit() {
+        // An edit ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and only those
+        // are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
+        let change = office_host::can_change(&op);
+        if !self.can_edit() || (change && self.offer_waits()) {
             return false;
         }
         let Some(host) = self.host.get_mut().as_mut() else {
             return false;
         };
-        if host.edit(op).is_none() {
+        // The answer never says a sheet's new name: the model keeps it.
+        let renamed = match &op {
+            EditOp::RenameSheet { sheet, name } => Some((*sheet, name.clone())),
+            _ => None,
+        };
+        let typed = match &op {
+            EditOp::SetCell { sheet, row, col, text } => Some(cell_editor::Refused {
+                sheet: *sheet,
+                cell: sheets::Cell { row: *row, col: *col },
+                words: Zeroizing::new(text.clone()),
+            }),
+            _ => None,
+        };
+        let Some(request) = host.edit(op) else {
             return false;
+        };
+        if let Some((sheet, name)) = renamed {
+            self.model.get_mut().rename(request, sheet, name);
+        }
+        if let Some(typed) = typed {
+            if self.typed.len() >= TYPED_KEPT {
+                self.typed.pop_front();
+            }
+            self.typed.push_back((request, typed));
         }
         self.model.get_mut().stale_inflight();
         let now = Instant::now();
         self.last_key.set(Some(now));
-        if self.keys.len() < 256 {
+        // A sheet's key redraws cells, no pictures to time.
+        if !matches!(self.kind, OfficeKind::Xlsx | OfficeKind::Xls) && self.keys.len() < 256 {
             self.keys.push_back(now);
         }
-        self.edit_sent();
+        if change {
+            self.edit_sent();
+        }
         true
     }
 
@@ -1568,16 +1622,27 @@ impl OfficeView {
         self.pictures.get_mut().legacy = on;
     }
 
+    /// A click, or a drag that extends the selection: it changes no pixel, so what is on its way for the window stays on
+    /// its way.
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
-        self.send(|host| host.hit(page, x_pt, y_pt, mode)).is_some()
+        if !self.can_edit() {
+            return false;
+        }
+        let host = self.host.get_mut().as_mut();
+        host.and_then(|host| host.hit(page, x_pt, y_pt, mode)).is_some()
     }
 
     pub(crate) fn insert_image(&mut self, bytes: Zeroizing<Vec<u8>>, png: bool) -> bool {
-        let sent = self.send(|host| host.insert_image(bytes, png)).is_some();
-        if sent {
-            self.edit_sent();
+        if !self.can_edit() || self.offer_waits() {
+            return false;
         }
-        sent
+        let host = self.host.get_mut().as_mut();
+        if host.and_then(|host| host.insert_image(bytes, png)).is_none() {
+            return false;
+        }
+        self.model.get_mut().stale_inflight();
+        self.edit_sent();
+        true
     }
 
     pub(crate) fn copy(&mut self) -> bool {
@@ -1691,7 +1756,11 @@ impl OfficeView {
                 } => {
                     self.held = Some(content);
                     if let Some(tap) = &mut self.tap {
-                        tap.keep(&bytes);
+                        if self.drafts_soon {
+                            tap.keep_soon(bytes);
+                        } else {
+                            tap.keep(&bytes);
+                        }
                     }
                 }
                 HostEdit::Saved {
@@ -1717,7 +1786,13 @@ impl OfficeView {
                             self.edit_out.push_back(EditAnswer::CopyTooLarge);
                         }
                     }
-                    None => self.failed.push(id),
+                    None => {
+                        self.model.get_mut().not_renamed(id);
+                        match self.typed.iter().position(|(sent, _)| *sent == id) {
+                            Some(at) => cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words)),
+                            None => self.failed.push(id),
+                        }
+                    }
                 },
                 // The restarted helper's content ids start again at 0 on what it reopened.
                 HostEdit::Restored { at } => {
@@ -1736,45 +1811,55 @@ impl OfficeView {
         }
     }
 
-    /// What an `Edited` names is dropped: the pictures of the pages it redraws (all of them when it says everything,
-    /// or the pages or slides changed), the blocks of cells it changed. What is asked next is of this revision or a
-    /// later one, and a re-asked block replaces the old block whole.
+    /// What an `Edited` names is not the document any more: the pictures of the pages it redraws (all of them when it
+    /// says everything, or the pages or slides changed) stay on screen, stale, until the new ones come, and the blocks
+    /// of cells it changed are asked again. What is asked next is of this revision or a later one, and a re-asked block
+    /// replaces the old block whole.
     fn apply_edited(&mut self, edited: &Edited) {
         let kind = self.kind;
         let everything = matches!(edited.dirty, Dirty::All) || edited.pages.is_some() || edited.slides.is_some();
         let pictures = self.pictures.get_mut();
         pictures.revision = pictures.revision.max(edited.revision);
-        match kind {
-            OfficeKind::Xlsx | OfficeKind::Xls => {
-                let sheets: HashSet<u32> = edited.cells.iter().map(|(sheet, _)| *sheet).collect();
-                if matches!(edited.dirty, Dirty::All) || !sheets.is_empty() {
-                    let all = matches!(edited.dirty, Dirty::All);
-                    pictures.drop_where(
-                        |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
-                    );
-                }
-                self.model.get_mut().edited_cells(&edited.cells);
-            }
-            OfficeKind::Docx => self.stale_pictures(edited, everything),
-            _ if everything => pictures.drop_where(|_| true),
-            _ => {
-                let pages: HashSet<u32> = match &edited.dirty {
-                    Dirty::Rects(rects) => rects.iter().map(|rect| rect.page).collect(),
-                    Dirty::All => HashSet::new(),
-                };
-                pictures.drop_where(|key| match key {
-                    OfficePicture::Page { page, .. }
-                    | OfficePicture::Backdrop { page, .. }
-                    | OfficePicture::Tile { page, .. } => pages.contains(page),
-                    OfficePicture::Thumb { slide, .. } => pages.contains(slide),
-                    OfficePicture::Anchor { .. } => false,
-                });
-            }
-        }
+        // The new pages first: what is asked again below is asked at their sizes.
         if let Some(opened) = &edited.pages {
             self.resize(opened.pages, opened.sizes.clone());
         } else if let Some(count) = edited.slides {
             self.recount_deck(count);
+        }
+        match kind {
+            OfficeKind::Xlsx | OfficeKind::Xls => {
+                let all = matches!(edited.dirty, Dirty::All);
+                let sheets: HashSet<u32> = edited.cells.iter().map(|(sheet, _)| *sheet).collect();
+                self.stale_until_drawn(
+                    |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
+                );
+                self.model.get_mut().edited_cells(&edited.cells);
+                self.model.get_mut().names_at(edited.content);
+            }
+            OfficeKind::Docx => self.stale_pictures(edited, everything),
+            _ => {
+                let slides: HashSet<u32> = match &edited.dirty {
+                    Dirty::Rects(rects) => rects.iter().map(|rect| rect.page).collect(),
+                    Dirty::All => HashSet::new(),
+                };
+                if !everything && slides.len() <= 1 {
+                    // A key typed on a slide: it stays up until its new picture comes.
+                    self.stale_pictures(edited, false);
+                } else {
+                    // Slides came, went or moved: the picture held for the stage may be another slide's, so it goes.
+                    // The strip's thumbnails stay until theirs come.
+                    self.keys.pop_front();
+                    self.pictures
+                        .get_mut()
+                        .drop_where(|key| !matches!(key, OfficePicture::Thumb { .. }));
+                    self.stale_until_drawn(|key| match key {
+                        OfficePicture::Page { page, .. } | OfficePicture::Thumb { slide: page, .. } => {
+                            everything || slides.contains(page)
+                        }
+                        _ => false,
+                    });
+                }
+            }
         }
         self.model.get_mut().dirty = true;
         // The words and the outline of a document are read again (what is drawn is of the revision it claims).
@@ -1783,6 +1868,17 @@ impl OfficeView {
             self.stats_later();
             if regrown && let Some(host) = self.host.get_mut() {
                 host.request_outline();
+            }
+        }
+    }
+
+    /// The held pictures `hit` names stay on screen, marked stale, and the window's next draw asks them again; an ask on
+    /// its way for one ends.
+    fn stale_until_drawn(&mut self, hit: impl Fn(&OfficePicture) -> bool) {
+        let stale = self.pictures.get_mut().stale_where(hit, |_| None);
+        if let Some(host) = self.host.get_mut() {
+            for id in stale.ended {
+                host.cancel(id);
             }
         }
     }
@@ -1882,8 +1978,12 @@ impl OfficeView {
         // rows do). Tiles the host will not take the rows for are asked whole below.
         let (patched, refused) = self.ask_patches(stale.patches);
         waiting.extend(refused);
+        // The renderer draws in the order it is asked: where the caret is first, a page before the strip's thumbnails.
+        let caret = edited.caret.as_ref().map(|at| (at.page, at.rect.y));
+        let mut order: Vec<OfficePicture> = waiting.iter().copied().collect();
+        order.sort_by_key(|key| from_caret(key, caret));
         let mut unasked = Vec::new();
-        for key in &waiting {
+        for key in &order {
             let pictures = self.pictures.get_mut();
             if pictures.asking.contains_key(key) {
                 continue;
@@ -1906,6 +2006,8 @@ impl OfficeView {
             waiting.remove(key);
         }
         waiting.extend(patched);
+        // A key waits for the slide it was typed on, not for its thumbnail in the strip.
+        waiting.retain(|key| !matches!(key, OfficePicture::Thumb { .. }));
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
         let edited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2113,7 +2215,7 @@ impl OfficeView {
         }
     }
 
-    /// Typing paused: ask for the words once.
+    /// Typing paused: ask for the words and the headings once.
     fn stats_if_due(&mut self) {
         let due = {
             let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2124,6 +2226,8 @@ impl OfficeView {
         };
         if due && let Some(host) = self.host.get_mut() {
             host.request_stats();
+            // A heading typed on a page that was there already is in the outline too.
+            host.request_outline();
         }
         if due {
             self.typing_line();
@@ -2176,11 +2280,36 @@ impl OfficeView {
         }
     }
 
-    /// `pages` pages of `sizes`: the body's counts and sizes, and every picture of the old geometry gone.
+    /// `pages` pages of `sizes`: the body's counts and sizes. The pictures of a page that is gone, or has another size
+    /// now, go with it; the others stay on screen, stale, until they are drawn again. A deck's slide on the stage goes
+    /// too: with a slide more or less, its place may be another slide's.
     fn resize(&mut self, pages: u32, sizes: Vec<PageSize>) {
+        let model = self.model.get_mut();
+        if model.phase == Phase::Pages(pages) && model.sizes == sizes {
+            return;
+        }
+        let deck = self.kind == OfficeKind::Pptx;
+        let stays = |key: &OfficePicture| {
+            let page = match *key {
+                OfficePicture::Thumb { slide, .. } => slide,
+                OfficePicture::Page { page, .. }
+                | OfficePicture::Backdrop { page, .. }
+                | OfficePicture::Tile { page, .. }
+                    if !deck =>
+                {
+                    page
+                }
+                _ => return false,
+            };
+            let at = page as usize;
+            sizes.get(at).is_some_and(|size| model.sizes.get(at) == Some(size))
+        };
         let asked: Vec<u64> = {
             let pictures = self.pictures.get_mut();
-            pictures.held.clear();
+            pictures.held.retain(|key, held| {
+                held.stale = true;
+                stays(key)
+            });
             pictures.refused.clear();
             pictures.asking.clear();
             pictures.out.drain().map(|(id, _)| id).collect()
@@ -2268,11 +2397,14 @@ impl OfficeView {
         model.index.clear();
         model.asked.clear();
         model.inflight.clear();
+        model.names = cells::Names::default();
         for answer in self.edit_out.drain(..) {
             wipe_answer(answer);
         }
         self.saved.clear();
         self.failed.clear();
+        self.typed.clear();
+        cell_editor::set_refused(None);
     }
 
     /// The host's state, as the window draws it.
@@ -2382,6 +2514,7 @@ impl OfficeView {
                         open: false,
                     },
                 });
+                model.named();
                 if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS) {
                     if let Some(host) = self.host.get_mut()
                         && host.request_cells(0, range)
@@ -2529,6 +2662,17 @@ impl OfficeView {
             }
             return;
         };
+        // Asked at every pause in the typing: most answers say what the window shows already.
+        let same = doc.view.outline.len() == entries.len()
+            && doc.view.outline.iter().zip(&entries).all(|((level, text, page), entry)| {
+                *level == entry.level && *text == entry.text && *page == entry.page.saturating_add(1)
+            });
+        if same {
+            for entry in &mut entries {
+                entry.text.zeroize();
+            }
+            return;
+        }
         for (_, text, _) in &mut doc.view.outline {
             text.zeroize();
         }

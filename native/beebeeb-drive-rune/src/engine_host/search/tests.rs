@@ -856,8 +856,11 @@ fn a_query_runs_on_a_worker_and_a_result_answers_only_the_query_that_asked() {
         host.woken.load(Ordering::SeqCst) > woken,
         "the window is woken when a result lands"
     );
-    // The same words on another pill are another query.
-    assert_eq!(source.search("draft", Narrow::Photos), Answer::Searching);
+    // The same words on another pill are another query: the earlier result stays until it is answered.
+    let Answer::Found { hits, .. } = source.search("draft", Narrow::Photos) else {
+        panic!("the earlier result went before the next was there")
+    };
+    assert_eq!(ids(&hits), ["f-draft"]);
     assert!(found(&mut source, "draft", Narrow::Photos).is_empty());
 }
 

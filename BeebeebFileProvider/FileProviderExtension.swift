@@ -5,40 +5,33 @@ import UniformTypeIdentifiers
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let ipc = XPCBridge()
     private let domain: NSFileProviderDomain
-    /// Task 1698 (error truth): a transient failure reported to the system
-    /// leaves the replica throttled until we signal the error resolved after a
-    /// successful operation (see `TransientErrorTracker`).
-    private let transientErrors = TransientErrorTracker()
+    /// The system's reports of what it holds of the domain, one reading at a time.
+    private let materializedRuns = MaterializedRuns()
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
+        DispatchQueue.global(qos: .utility).async { Self.sweepHandoff(of: domain) }
     }
 
-    /// Task 1698: remember a transient failure so the next success can clear
-    /// the system's throttling for it. Called from every completion path that
-    /// reports an error to the system.
+    /// Task 1698 (error truth): remember a transient failure so the next success can clear the system's throttling for it
+    /// (`TransientErrorTracker`). Called from every completion path that reports an error to the system.
     private func noteFailure(_ error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSFileProviderErrorDomain,
-           nsError.code == NSFileProviderError.serverUnreachable.rawValue {
-            transientErrors.record(nsError)
-        }
+        ipc.transientErrors.record(error as NSError)
     }
 
-    /// Task 1698: after a successful operation, tell the system that the
-    /// previously reported transient error (if any) is resolved. Best-effort:
-    /// the signal only cancels throttling; a failure to send it is harmless.
     private func signalErrorResolvedIfPending() {
-        guard let pending = transientErrors.takePending() else {
-            return
-        }
-        NSFileProviderManager(for: domain)?.signalErrorResolved(pending) { error in
-            if let error {
-                ExtensionLog.signalErrorResolvedFailed(error)
-            }
-        }
+        ipc.transientErrors.resolve(in: domain)
     }
+
+    /// Lookups of one item, off the File Provider callback thread: one slow answer never holds the system's next call.
+    private static let lookupQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "io.beebeeb.fileprovider.lookups"
+        queue.maxConcurrentOperationCount = 8
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
 
     func item(
         for identifier: NSFileProviderItemIdentifier,
@@ -46,22 +39,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        do {
-            // Task 1701: no synthetic namespace lookup any more — every
-            // identifier is either the root (answered locally by
-            // `XPCBridge.item`), the trash container (a SYSTEM container,
-            // answered locally — task 1698), or a real item served by the
-            // daemon. A stale cached namespace identifier from a pre-1701
-            // replica now fails the daemon lookup honestly instead of
-            // resurrecting a folder that no longer exists.
-            let model = try ipc.item(identifier: identifier)
-            completionHandler(FileProviderItem(model: model), nil)
-            signalErrorResolvedIfPending()
-        } catch {
-            noteFailure(error)
-            completionHandler(nil, error)
+        let answer: () -> Void = { [self] in
+            do {
+                // Task 1701: no synthetic namespace lookup any more — every
+                // identifier is either the root (answered locally by
+                // `XPCBridge.item`), the trash container (a SYSTEM container,
+                // answered locally — task 1698), or a real item served by the
+                // daemon. A stale cached namespace identifier from a pre-1701
+                // replica now fails the daemon lookup honestly instead of
+                // resurrecting a folder that no longer exists.
+                let model = try ipc.item(identifier: identifier)
+                completionHandler(FileProviderItem(model: model), nil)
+                signalErrorResolvedIfPending()
+            } catch {
+                noteFailure(error)
+                completionHandler(nil, error)
+            }
+            progress.completedUnitCount = 1
         }
-        progress.completedUnitCount = 1
+        if identifier == .rootContainer || identifier == .trashContainer {
+            answer()
+        } else {
+            Self.lookupQueue.addOperation { answer() }
+        }
         return progress
     }
 
@@ -160,9 +160,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
-                try ipc.hydrateFile(
-                    itemIdentifier: itemIdentifier,
-                    destinationURL: destinationURL,
+                let model = try ipc.fetchContents(
+                    of: itemIdentifier,
+                    to: destinationURL,
                     cancellation: cancellation,
                     onProgress: { done, total in
                         // Real progress from the daemon's download + decrypt.
@@ -175,7 +175,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         }
                     }
                 )
-                let model = try ipc.item(identifier: itemIdentifier)
 
                 // Copy the decrypted plaintext into the SYSTEM's own handoff
                 // directory BEFORE we ever call completionHandler.
@@ -344,6 +343,23 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         return destinationURL
     }
 
+    /// Copies for the system it never took (this process ended in between) are ours to delete (Apple, `fetchContents`).
+    /// The system takes one at once, so a copy of more than a day ago is one of those.
+    private static func sweepHandoff(of domain: NSFileProviderDomain) {
+        let old = Date(timeIntervalSinceNow: -24 * 60 * 60)
+        guard let dir = try? NSFileProviderManager(for: domain)?.temporaryDirectoryURL(),
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        // The names `XPCBridge.hydrateDestinationURL(for:)` makes: `<item identifier>.<8 hex>`.
+        for file in files where file.pathExtension.count == 8 && file.pathExtension.allSatisfy(\.isHexDigit) {
+            let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let changed, changed < old {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
     // MARK: - 1698 trash routing (ruling: full sync)
 
     /// Where a user-initiated MOVE (reparent) must land. The trash container
@@ -438,12 +454,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     /// Whether the system knew the item as one in the Trash when it asked for its delete: the metadata version it hands
-    /// back ends in the status (`ipc_socket/payloads.rs`), before the marks for a kept and a movable item. Finder also
+    /// back ends in the status (`ipc_socket/payloads.rs`), before the marks for keeping, moving and trashing. Finder also
     /// calls `deleteItem` for a live item, which goes to the Trash first, as one the account has. A repeated call after a
     /// lost answer still names the live version.
     static func wasInTrash(_ version: NSFileProviderItemVersion) -> Bool {
         var known = (String(data: version.metadataVersion, encoding: .utf8) ?? "").split(separator: ":").map(String.init)
-        while let last = known.last, last == "movable" || last == "kept" {
+        while let last = known.last, ["movable", "kept", "trashable", "whole"].contains(last) {
             known.removeLast()
         }
         return known.last == "trashing"
@@ -652,16 +668,26 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             if Self.modifyRoute(newParent: item.parentItemIdentifier) == .serverTrash
                 && changedFields.rawValue & NSFileProviderItemFields.parentItemIdentifier.rawValue != 0
             {
+                let trashBase = try Self.saveBeforeTrash(
+                    changedFields: changedFields, contents: newContents, version: version,
+                    lookup: { try ipc.item(identifier: item.itemIdentifier) },
+                    save: { now, contents in
+                        try ipc.queueModifyItem(
+                            itemIdentifier: item.itemIdentifier,
+                            parentIdentifier: NSFileProviderItemIdentifier(now.parentIdentifier),
+                            filename: now.filename, kind: .file, contentsURL: contents,
+                            contentType: item.contentType?.identifier,
+                            baseVersionIdentifier: Self.versionIdentifier(version), changedFields: .contents
+                        ).item
+                    }
+                )
                 queueServerTrash(
                     identifier: item.itemIdentifier,
-                    baseVersion: version,
+                    baseVersion: trashBase,
                     forGood: false
                 ) { error in
-                    if let error {
-                        completionHandler(nil, [], false, error)
-                    } else {
-                        completionHandler(nil, [], true, nil)
-                    }
+                    let answer = Self.answerAfterTrash(error) { try self.ipc.item(identifier: item.itemIdentifier) }
+                    completionHandler(answer.item, [], false, answer.error)
                 }
                 return
             }
@@ -790,52 +816,65 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     // MARK: enumerateItems — paged, stable ordering
 
     /// Task 1697: paged enumeration. The daemon returns the container's full
-    /// listing; we slice it into pages of the SYSTEM-SUGGESTED size, sorted
-    /// by name (stable across pages: the sort happens over the WHOLE list
-    /// before slicing, so a page never reshuffles), and hand the system a
-    /// ≤500-byte resume token naming the next offset. Apple caps page data
-    /// at 500 bytes — a decimal offset trivially fits.
+    /// listing (root = the real top-level tree; real folders = children by the
+    /// contract's parent); `ListedPages` sorts it once, keeps it while the
+    /// system takes its pages of the SYSTEM-SUGGESTED size, and names the next
+    /// offset in a token far under Apple's 500 bytes.
     func enumerateItems(
         for observer: NSFileProviderEnumerationObserver,
         startingAt page: NSFileProviderPage
     ) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
-                let models = try Self.listModels(
-                    containerIdentifier: containerIdentifier,
-                    ipc: ipc
+                // From before the list is read: a change that comes while the system takes the pages is for it too.
+                WorkingSetStore.noteListed(containerIdentifier)
+                let token = Self.pageToken(page)
+                let given = try ipc.pages.page(
+                    of: containerIdentifier, from: token.offset, in: token.list, size: Self.pageSize(observer),
+                    anchor: { try ipc.syncAnchor() },
+                    changedSince: { try changedHere(since: $0) },
+                    read: { try ipc.enumerate(containerIdentifier: containerIdentifier) }
                 )
+                ipc.transientErrors.resolve(in: domain)
                 ExcludedNames.offerAgain(in: domain)
-                // Stable ordering: sort the FULL list once. Slicing a sorted
-                // list keeps every page's ordering stable across re-paging.
-                let sorted = models.sorted { lhs, rhs in
-                    if lhs.filename.caseInsensitiveCompare(rhs.filename) != .orderedSame {
-                        return lhs.filename.caseInsensitiveCompare(rhs.filename) == .orderedAscending
-                    }
-                    return lhs.identifier < rhs.identifier
+                if !given.items.isEmpty {
+                    observer.didEnumerate(given.items.map(FileProviderItem.init(model:)))
                 }
-                let start = Self.pageOffset(page)
-                let pageSize = Self.pageSize(observer)
-                let end = min(start + pageSize, sorted.count)
-                guard start < sorted.count else {
-                    observer.finishEnumerating(upTo: nil)
-                    return
-                }
-                observer.didEnumerate(sorted[start..<end].map(FileProviderItem.init(model:)))
-                if end < sorted.count {
-                    let nextPage = Data(Self.resumeTokenPrefix.utf8) + Data(String(end).utf8)
-                    observer.finishEnumerating(upTo: NSFileProviderPage(nextPage))
-                } else {
-                    observer.finishEnumerating(upTo: nil)
-                }
+                observer.finishEnumerating(upTo: given.next.map { NSFileProviderPage(Data($0.utf8)) })
             } catch BeebeebIPCError.daemonUnavailable {
                 // dm-41/dm-54: an unreachable daemon is NOT an empty container, at the root or below it.
                 // Report a retryable error so the system asks again when the daemon is back.
+                ipc.transientErrors.record(Self.rootListingError() as NSError)
                 observer.finishEnumeratingWithError(Self.rootListingError())
             } catch {
+                ipc.transientErrors.record(error as NSError)
                 observer.finishEnumeratingWithError(error)
             }
         }
+    }
+
+    /// Whether something in this folder changed after `anchor`. What cannot be told counts as a change: a deletion that
+    /// names no place, anything while the Trash is listed, and more than a few pages of changes.
+    private func changedHere(since anchor: String) throws -> Bool {
+        if containerIdentifier == .trashContainer {
+            return true
+        }
+        var cursor = anchor
+        for _ in 0..<5 {
+            let page = try ipc.listChanges(sinceAnchor: cursor, limit: 100)
+            let here = page.changes.contains { change in
+                (change.item == nil && change.oldParentID == nil && change.newParentID == nil)
+                    || Self.changeBelongsToContainer(change, container: containerIdentifier, materialized: nil)
+            }
+            if here {
+                return true
+            }
+            guard let next = page.nextAnchor, next != cursor else {
+                return false
+            }
+            cursor = next
+        }
+        return true
     }
 
     /// dm-41: an unreachable daemon at the root is a retryable error, never an empty success.
@@ -870,30 +909,27 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         return NSFileProviderError(.syncAnchorExpired)
     }
 
-    private static let resumeTokenPrefix = "beebeeb-page:"
-
-    /// Decode a resume token. System-provided initial pages
+    /// Decode a resume token (`beebeeb-page:<offset>:<list>`, `ListedPages`).
+    /// System-provided initial pages
     /// (`InitialPageSortedByName`/`...ByDate`/empty) decode to offset 0; a
     /// token we minted decodes to its offset; anything else (corrupt) also
     /// restarts at 0 — restarting can only re-deliver already-seen items,
     /// which is idempotent for the system, while failing the enumeration
     /// would leave the folder permanently blank.
-    static func pageOffset(_ page: NSFileProviderPage) -> Int {
+    static func pageToken(_ page: NSFileProviderPage) -> (offset: Int, list: String?) {
         let text = String(decoding: Data(page as NSData), as: UTF8.self)
-        guard text.hasPrefix(resumeTokenPrefix), let offset = Int(text.dropFirst(resumeTokenPrefix.count)) else {
-            return 0
+        guard text.hasPrefix(ListedPages.tokenPrefix) else {
+            return (0, nil)
         }
-        return max(0, offset)
+        let parts = text.dropFirst(ListedPages.tokenPrefix.count).split(separator: ":", maxSplits: 1)
+        guard let first = parts.first, let offset = Int(first) else {
+            return (0, nil)
+        }
+        return (max(0, offset), parts.count == 2 ? String(parts[1]) : nil)
     }
 
-    /// Full listing for a container. The daemon routes containers inside
-    /// `list_file_provider_items` (root = the real top-level tree; real
-    /// folders = children by the contract's parent).
-    private static func listModels(
-        containerIdentifier: NSFileProviderItemIdentifier,
-        ipc: XPCBridge
-    ) throws -> [BeebeebProviderItem] {
-        try ipc.enumerate(containerIdentifier: containerIdentifier)
+    static func pageOffset(_ page: NSFileProviderPage) -> Int {
+        pageToken(page).offset
     }
 
     // MARK: enumerateChanges — the working-set machinery (task 1697)
@@ -922,7 +958,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     )
                 }
 
-                let materialized: Set<String>? = Self.materializedContainersForFiltering()
+                let materialized = WorkingSetStore.foldersForFiltering()
                 let limit = Self.batchSize(observer)
                 let batch = try Self.nextBatch(
                     after: since == 0 ? nil : String(since),
@@ -931,6 +967,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     },
                     page: { cursor in try ipc.listChanges(sinceAnchor: cursor, limit: limit) }
                 )
+                ipc.transientErrors.resolve(in: domain)
                 ExcludedNames.offerAgain(in: domain)
                 if !batch.updates.isEmpty {
                     observer.didUpdate(batch.updates)
@@ -972,7 +1009,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     )
                 }
             } catch {
-                observer.finishEnumeratingWithError(Self.changesError(error))
+                let answer = Self.changesError(error)
+                ipc.transientErrors.record(answer as NSError)
+                observer.finishEnumeratingWithError(answer)
             }
         }
     }
@@ -1020,15 +1059,6 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    /// The persisted materialized set, or nil when it has never been
-    /// populated (fail-open: Apple's documented "working set is the entire
-    /// dataset" fallback — report everything until the first
-    /// materialization event arrives).
-    private static func materializedContainersForFiltering() -> Set<String>? {
-        let state = WorkingSetStore.loadState()
-        return state.materializedContainers.isEmpty ? nil : state.materializedContainers
-    }
-
     /// Filtering rules per container:
     /// - `.workingSet` (the ONLY container Replicated honors): Apple's
     ///   materialized-set filter — report when old-or-new parent is
@@ -1073,6 +1103,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             // for long (sendRequest times out at metadataTimeoutSeconds).
             var anchor: String?
             if let daemonAnchor = try? ipc.syncAnchor() {
+                ipc.transientErrors.resolve(in: domain)
                 ExcludedNames.offerAgain(in: domain)
                 // Task 1697 review fix: encode the daemon's raw decimal rowid
                 // into the wire form BEFORE handing it to the system or
@@ -1103,65 +1134,32 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 /// (c) signal the working set ourselves so pending changes for the newly
 /// materialized subtree are delivered promptly.
 ///
-/// The heavy work runs off the callback; the completion handler fires when
-/// the bookkeeping is done (Apple budgets "a few seconds").
+/// The heavy work runs off the callback, one reading for all calls of a second
+/// (`MaterializedRuns`); the completion handler fires when the bookkeeping is
+/// done (Apple budgets "a few seconds").
 extension FileProviderExtension {
     func materializedItemsDidChange(completionHandler: @escaping () -> Void) {
-        DispatchQueue.global(qos: .utility).async { [self] in
-            defer { completionHandler() }
-            guard let manager = NSFileProviderManager(for: domain) else {
-                return
-            }
-            // The roles are REVERSED on this enumerator (Apple,
-            // NSFileProviderManager.h): WE call enumerateItems on the system's
-            // materialized-set enumerator and observe what it reports. Start
-            // from `NSData()` per the header (the sort-page constants do not
-            // apply).
-            let collector = MaterializedSetCollector()
-            let enumerator = manager.enumeratorForMaterializedItems()
-            var page: NSFileProviderPage = NSFileProviderPage(Data())
-            var safetyPages = 0
-            while safetyPages < 100 {
-                safetyPages += 1
-                // Task 1697 review fix: page completion is signalled by the
-                // COLLECTOR when the system's finish callback lands — NOT
-                // when `enumerateItems(for:startingAt:)` returns. Delivery
-                // happens via didEnumerate/finishEnumerating ASYNCHRONOUSLY;
-                // waiting on the method's return woke this loop early,
-                // `collector.nextPage` was still nil, the loop broke, and an
-                // EMPTY materialized set was persisted (filtering never
-                // became effective).
-                collector.beginPage()
-                let pageToSend = page
-                DispatchQueue.global(qos: .utility).async {
-                    enumerator.enumerateItems(for: collector, startingAt: pageToSend)
-                }
-                // Bounded wait: a silent/hung enumerator must not block the
-                // completion handler forever (Apple budgets "a few seconds"
-                // for this callback). A timeout breaks pagination instead of
-                // racing a still-in-flight page with the next request.
-                if collector.waitPageCompletion(timeout: .seconds(5)) == .timedOut {
-                    break
-                }
-                guard let next = collector.nextPage, !collector.finished else {
-                    break
-                }
-                page = next
-            }
-            // The materialized set enumerates ITEMS (files and folders);
-            // the filter needs the DIRECTORIES (containers).
-            let directories = collector.collectedFolderIdentifiers()
-            var state = WorkingSetStore.loadState()
-            let changed = state.materializedContainers != directories
-            state.materializedContainers = directories
-            WorkingSetStore.persist(state)
-            ipc.reportMaterializedContainers(Array(directories))
-            if changed {
-                // New materialized containers may have pending changes that
-                // were filtered out before; nudge the system to re-consult
-                // the working set. Best-effort.
-                manager.signalEnumerator(for: .workingSet) { _ in }
-            }
+        materializedRuns.ask(completionHandler) { [self] in recordMaterializedFolders() }
+    }
+
+    private func recordMaterializedFolders() {
+        guard let manager = NSFileProviderManager(for: domain) else {
+            return
+        }
+        // The materialized set enumerates ITEMS (files and folders);
+        // the filter needs the DIRECTORIES (containers).
+        let (folders, complete) = MaterializedSetCollector.folders(of: manager.enumeratorForMaterializedItems())
+        // A set that is not whole would hide the changes in the folders it lacks: then the ones known before stay in it,
+        // and none known stays "not known yet", with which every change is reported.
+        let (known, changed) = WorkingSetStore.setFolders { before in
+            complete ? folders : before.isEmpty ? before : before.union(folders)
+        }
+        ipc.reportMaterializedContainers(Array(known))
+        if changed {
+            // New materialized containers may have pending changes that
+            // were filtered out before; nudge the system to re-consult
+            // the working set. Best-effort.
+            manager.signalEnumerator(for: .workingSet) { _ in }
         }
     }
 }
@@ -1199,53 +1197,56 @@ extension FileProviderExtension: NSFileProviderThumbnailing {
         completionHandler: @escaping (Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: Int64(max(itemIdentifiers.count, 1)))
-        DispatchQueue.global(qos: .utility).async { [self] in
-            let maxDimension = Self.thumbnailMaxDimension(requestedSize: requestedSize)
-            for identifier in itemIdentifiers {
-                if progress.isCancelled {
-                    break
+        let maxDimension = Self.thumbnailMaxDimension(requestedSize: requestedSize)
+        let group = DispatchGroup()
+        let counting = NSLock()
+        for identifier in itemIdentifiers {
+            group.enter()
+            Self.thumbnailQueue.addOperation { [self] in
+                defer {
+                    counting.lock()
+                    progress.completedUnitCount += 1
+                    counting.unlock()
+                    group.leave()
                 }
+                // Cancelled: the system hears so once, at the end.
+                guard !progress.isCancelled else { return }
                 do {
-                    let model = try ipc.item(identifier: identifier)
-                    if Self.thumbnailEligible(kind: model.kind, contentType: model.contentType) {
-                        switch XPCBridge.hydrateDestinationURL(for: identifier) {
-                        case .failure(let error):
-                            perThumbnailCompletionHandler(identifier, nil, error)
-                        case .success(let stagingURL):
-                            do {
-                                _ = try ipc.fetchThumbnail(
-                                    itemIdentifier: identifier,
-                                    destinationURL: stagingURL,
-                                    maxDimension: maxDimension
-                                )
-                                let data = try Data(contentsOf: stagingURL)
-                                // The staging copy is ours alone (never handed
-                                // to the system — same ownership rule as
-                                // fetchContents' round-4 fix); delete it now.
-                                try? FileManager.default.removeItem(at: stagingURL)
-                                perThumbnailCompletionHandler(identifier, data, nil)
-                            } catch {
-                                try? FileManager.default.removeItem(at: stagingURL)
-                                perThumbnailCompletionHandler(identifier, nil, error)
-                            }
-                        }
-                    } else {
-                        // Honestly "no thumbnail": folders and non-image/video
-                        // content types have none to give. Not an error.
-                        perThumbnailCompletionHandler(identifier, nil, nil)
-                    }
+                    let data = try thumbnail(of: identifier, maxDimension: maxDimension)
+                    perThumbnailCompletionHandler(identifier, data, nil)
                 } catch {
                     perThumbnailCompletionHandler(identifier, nil, error)
                 }
-                progress.completedUnitCount += 1
-            }
-            if progress.isCancelled {
-                completionHandler(CocoaError(.userCancelled))
-            } else {
-                completionHandler(nil)
             }
         }
+        group.notify(queue: .global(qos: .utility)) {
+            completionHandler(progress.isCancelled ? CocoaError(.userCancelled) : nil)
+        }
         return progress
+    }
+
+    /// Six at once: most of a thumbnail's time is waiting for the server, and a folder shows dozens.
+    private static let thumbnailQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "io.beebeeb.fileprovider.thumbnails"
+        queue.maxConcurrentOperationCount = 6
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
+    /// The thumbnail of one item; nil, which is not an error, for folders and non-image/video content types: they have
+    /// none to give.
+    private func thumbnail(of identifier: NSFileProviderItemIdentifier, maxDimension: UInt32) throws -> Data? {
+        let model = try ipc.item(identifier: identifier)
+        guard Self.thumbnailEligible(kind: model.kind, contentType: model.contentType) else {
+            return nil
+        }
+        let stagingURL = try XPCBridge.hydrateDestinationURL(for: identifier).get()
+        // The staging copy is ours alone (never handed to the system, the same ownership rule as fetchContents' round-4
+        // fix): deleted on every way out.
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
+        _ = try ipc.fetchThumbnail(itemIdentifier: identifier, destinationURL: stagingURL, maxDimension: maxDimension)
+        return try Data(contentsOf: stagingURL)
     }
 
     // MARK: - Thumbnail decision helpers (pure, harness-tested)
@@ -1303,73 +1304,5 @@ extension FileProviderExtension: NSFileProviderThumbnailing {
             return false
         }
         return type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video)
-    }
-}
-
-/// The observer we pass to the SYSTEM's materialized-set enumerator. Collects
-/// identifiers; folders are what the filter tracks.
-final class MaterializedSetCollector: NSObject, NSFileProviderEnumerationObserver {
-    private(set) var itemIdentifiers: [String] = []
-    private(set) var folderIdentifiers: Set<String> = []
-    private(set) var nextPage: NSFileProviderPage?
-    private(set) var finished = false
-
-    // Task 1697 review fix: the page-completion channel the pagination loop
-    // waits on. A FRESH semaphore per page: a stale signal from a page whose
-    // wait timed out can never release a later page's wait.
-    private var pageCompletion: DispatchSemaphore?
-
-    /// Arms the wait for the CURRENT page. Call before dispatching
-    /// `enumerateItems(for:startingAt:)`.
-    func beginPage() {
-        pageCompletion = DispatchSemaphore(value: 0)
-    }
-
-    /// Blocks until the system reports the page complete
-    /// (`finishEnumerating(upTo:)` / `finishEnumeratingWithError`) or the
-    /// timeout elapses. Without a begun page this reports `.timedOut`.
-    func waitPageCompletion(timeout: DispatchTimeInterval) -> DispatchTimeoutResult {
-        pageCompletion?.wait(timeout: .now() + timeout) ?? .timedOut
-    }
-
-    /// Deliverer-side hook: state is published FIRST so the woken waiter
-    /// observes a consistent page result (the signal/wait edge provides the
-    /// memory ordering).
-    private func signalPageCompletion() {
-        pageCompletion?.signal()
-    }
-
-    func didEnumerate(_ items: [NSFileProviderItem]) {
-        for item in items {
-            let id = item.itemIdentifier.rawValue
-            itemIdentifiers.append(id)
-            if item.contentType?.conforms(to: .folder) == true {
-                folderIdentifiers.insert(id)
-            }
-        }
-    }
-
-    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
-        self.nextPage = nextPage
-        finished = nextPage == nil
-        signalPageCompletion()
-    }
-
-    func finishEnumeratingWithError(_ error: Error) {
-        // A failed materialized-set enumeration degrades to the PREVIOUS
-        // in-memory set (fail-open filtering) rather than an empty one —
-        // an empty set would over-report, which is safe, but persisting an
-        // empty set over a good one could under-report later.
-        finished = true
-        nextPage = nil
-        if error is BeebeebIPCError {
-            // Not expected from the system enumerator; ignore.
-        }
-        _ = error
-        signalPageCompletion()
-    }
-
-    func collectedFolderIdentifiers() -> Set<String> {
-        folderIdentifiers
     }
 }

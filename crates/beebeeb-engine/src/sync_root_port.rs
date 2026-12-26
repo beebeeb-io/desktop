@@ -178,7 +178,8 @@ mod tests {
         let os = OsSyncRoots::new(&crate::identity::TEST);
         assert!(!os.engine_lock_held(dir.path()), "no lock");
         let held_by = |pid: u32| {
-            format!(r#"{{"pid":{pid},"agent":"desktop","hostname":"pc","started_at":"2026-11-12T10:00:00Z"}}"#)
+            let now = chrono::Utc::now().to_rfc3339();
+            format!(r#"{{"pid":{pid},"agent":"desktop","hostname":"pc","started_at":"{now}"}}"#)
         };
         std::fs::write(&lock, held_by(std::process::id())).unwrap();
         assert!(

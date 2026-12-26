@@ -175,7 +175,7 @@ impl<C: CredentialStores> Engine<C> {
         let mut finish_sent = false;
         let new_token = loop {
             match step {
-                Step::Done(AccountOutcome::PasswordChanged { session_token }) => break session_token,
+                Step::Done(AccountOutcome::PasswordChanged { session_token, .. }) => break session_token,
                 Step::Done(_) if finish_sent => return Err(PasswordChangeError::Unconfirmed),
                 Step::Done(_) => return Err(PasswordChangeError::Failed("protocol")),
                 Step::Send(request) => {

@@ -29,9 +29,13 @@ fn a_failed_presentation_read_presents_the_contract_and_logs_it() {
     let mut presented = None;
     let logs = capture_logs(|| presented = Some(file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE)));
     let presented = presented.unwrap();
+    // Whose item it is was not read, so the right to put it in the Trash is left out until the next read.
+    let mut expected = healthy;
+    expected.capabilities &= !CAP_TRASH;
+    expected.metadata_version = expected.metadata_version.map(|v| v.replace(TRASHABLE_VERSION_SUFFIX, ""));
     assert_eq!(
         serde_json::to_value(&presented).unwrap(),
-        serde_json::to_value(&healthy).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
         "the item is presented from its contract, never as \"0\""
     );
     let lines: Vec<&str> = logs

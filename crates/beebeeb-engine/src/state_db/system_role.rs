@@ -20,11 +20,8 @@ impl StateDb {
         // Every listing row that carries the field lands here: read first, so an unchanged role (or an
         // unknown id) opens no write transaction.
         let stored: Option<Option<String>> = conn
-            .query_row(
-                "SELECT system_role FROM files WHERE file_id = ?1",
-                params![file_id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT system_role FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| r.get(0))
             .optional()?;
         if stored.is_none_or(|stored| stored.as_deref() == role.map(SystemRole::as_str)) {
             return Ok(false);

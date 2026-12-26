@@ -11,6 +11,7 @@
 //! Other modules reach it through [`open_unsupported`], [`set_note`] and [`note_of`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rune::El;
@@ -162,6 +163,25 @@ pub fn open_label(default_app: Option<&str>) -> String {
         Some(app) => format!("Open with {app}"),
         None => "Open with default app".to_string(),
     }
+}
+
+/// The system said, since the last look, which app opens a kind of file by default ([`ask_for_the_app`]).
+static APP_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Asks the system, once for each kind of file, which app opens one like `name` by default: the page's first button
+/// names it. `wake` runs when the system answered. Never waits.
+pub fn ask_for_the_app(name: &str, wake: impl FnOnce() + Send + 'static) {
+    if let Some(ext) = ext_of(name) {
+        crate::engine_host::open_with_apps::default_app_name(ext, move || {
+            APP_KNOWN.store(true, Ordering::SeqCst);
+            wake();
+        });
+    }
+}
+
+/// The system answered since the last look: the page is drawn again, with the app's name.
+pub(super) fn app_known() -> bool {
+    APP_KNOWN.swap(false, Ordering::SeqCst)
 }
 
 /// "Show in Finder" / "Show in File Explorer".

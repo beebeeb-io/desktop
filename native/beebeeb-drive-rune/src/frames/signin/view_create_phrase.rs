@@ -181,7 +181,7 @@ pub fn device(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 label: "Device name",
                 name: None,
                 icon: Some(&icons::LAPTOP),
-                message: Some("The system name is suggested. You can change it later in Devices and sessions."),
+                message: Some("The system name is suggested."),
                 error: false,
                 mono: false,
                 pictured: c.pictured == Some(Pictured::Device),

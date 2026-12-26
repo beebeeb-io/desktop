@@ -114,6 +114,9 @@ pub fn scene(s: &mut State, frame: &'static str) {
 pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
     s.settings.drive.window_shown(s.shell.main_is_shown());
     let (changed, more) = s.settings.drive.pump(seconds);
+    if s.settings.drive.keep_landed() {
+        super::keep::landed(&mut s.settings);
+    }
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));
     }

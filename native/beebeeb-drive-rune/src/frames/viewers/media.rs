@@ -30,8 +30,12 @@ pub const LIST_KEY: &str = "rows";
 /// Find in a PDF (DW-1506).
 pub struct Find {
     pub edit: TextEdit,
-    /// The words the matches are of.
+    /// The words the matches are of, or are looked for while `looking`.
     asked: String,
+    /// The source looks for the words and has not answered: the matches are still those of the words before.
+    looking: bool,
+    /// The steps asked for meanwhile (Enter, the chevrons): made when the answer comes.
+    steps: i32,
     pub matches: Vec<Match>,
     /// Which match is the current one, from 0.
     pub current: usize,
@@ -115,6 +119,8 @@ impl Ui {
             self.media.find = Some(Find {
                 edit: TextEdit::new(String::new()),
                 asked: String::new(),
+                looking: false,
+                steps: 0,
                 matches: Vec::new(),
                 current: 0,
             });
@@ -129,26 +135,47 @@ impl Ui {
         }
     }
 
-    /// Ask the source where the words in the field are, when they changed. `true`: they had.
+    /// Ask the source where the words in the field are, when they changed, and take its answer when it comes.
+    /// `true`: the view must run again.
     pub fn refind(&mut self) -> bool {
         let Some(find) = self.media.find.as_mut() else {
             return false;
         };
-        if find.edit.text == find.asked {
+        if find.edit.text != find.asked {
+            find.asked = find.edit.text.clone();
+            find.steps = 0;
+            let empty = find.asked.trim().is_empty();
+            find.looking = !empty && self.source.find_later(&self.file.id, &find.asked);
+            if !find.looking {
+                let matches = if empty { Vec::new() } else { self.source.find(&self.file.id, &find.asked) };
+                self.take_matches(matches);
+            }
+            return true;
+        }
+        if !find.looking {
             return false;
         }
-        find.asked = find.edit.text.clone();
-        find.matches = if find.asked.trim().is_empty() {
-            Vec::new()
-        } else {
-            self.source.find(&self.file.id, &find.asked)
+        let Some(matches) = self.source.found(&self.file.id) else {
+            return false;
         };
-        // The first match on or after the page on screen.
+        find.looking = false;
+        self.take_matches(matches);
+        true
+    }
+
+    /// The matches of the words in the field: the first one on or after the page on screen is the current one, and the
+    /// steps asked for while they were looked for are made.
+    fn take_matches(&mut self, matches: Vec<Match>) {
+        let Some(find) = self.media.find.as_mut() else { return };
+        find.matches = matches;
         find.current = find.matches.iter().position(|m| m.page >= self.media.page).unwrap_or(0);
         if let Some(page) = find.matches.get(find.current).map(|m| m.page) {
             self.media.page = page;
         }
-        true
+        let steps = std::mem::take(&mut find.steps);
+        if steps != 0 {
+            self.find_step(steps);
+        }
     }
 
     /// Enter / Shift+Enter and the two chevrons: the next or the previous match, around the ends;
@@ -156,6 +183,10 @@ impl Ui {
     pub fn find_step(&mut self, delta: i32) {
         self.refind();
         let Some(find) = self.media.find.as_mut() else { return };
+        if find.looking {
+            find.steps += delta;
+            return;
+        }
         let count = find.matches.len() as i32;
         if count == 0 {
             return;
@@ -164,10 +195,10 @@ impl Ui {
         self.media.page = find.matches[find.current].page;
     }
 
-    /// "2 of 3", "No matches"; empty while nothing is looked for.
+    /// "2 of 3", "No matches"; empty while nothing is looked for, and until the source answered.
     pub fn find_count(&self) -> String {
         match &self.media.find {
-            Some(find) if find.asked.trim().is_empty() => String::new(),
+            Some(find) if find.asked.trim().is_empty() || find.looking => String::new(),
             Some(find) if find.matches.is_empty() => "No matches".into(),
             Some(find) => format!("{} of {}", find.current + 1, find.matches.len()),
             None => String::new(),

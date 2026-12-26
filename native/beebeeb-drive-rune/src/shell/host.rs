@@ -24,7 +24,7 @@ use super::tray_tip_window::{self, TipState};
 use super::window_state::{self, Observed, SavedWindows};
 use super::{registry, surfaces};
 use crate::State;
-use crate::frames::files::reread::ReadFor;
+use crate::frames::files::reread::{Opening, ReadFor};
 use crate::frames::global::sync_off::SyncOff;
 use crate::ui::sidebar::SidebarSection;
 
@@ -761,12 +761,13 @@ pub(crate) fn follow_notification_clicks(s: &mut State) {
     }
 }
 
-/// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
-/// (`history::nav`): the menu is told only when the answer changes.
+/// macOS: the menu bar's pause item follows the engine's state, and View › Back, Forward and Enclosing Folder follow the
+/// arrows of the window in front (`history::nav`): the menu is told only when the answer changes.
 #[cfg(target_os = "macos")]
 fn follow_menu(s: &State) {
     if let Some(main) = &s.shell.wiring.main {
-        super::macos_menu::set_nav(main, super::history::nav(s));
+        let (paused, nav) = (s.shell.tray_inputs.paused, super::history::nav(s));
+        super::macos_menu::follow(main, super::macos_menu::Shown { paused, nav });
     }
 }
 
@@ -790,9 +791,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::update_notice::follow(s);
-    changed |= super::crash_notice::poll(s);
+    changed |= super::crash_notice::poll(s, tx);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
+    // The account switcher's list, when a request of it ended.
+    changed |= crate::frames::account::switcher::poll();
     // Trash: a gate or account change drops its names; the section opening reads the list; answers come in.
     changed |= crate::frames::trash::poll(s, tx);
     // Shared: the same rule (`frames::shared::poll`).
@@ -877,6 +880,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         crate::frames::shared::after_a_check(s);
         crate::frames::this_pc::after_a_check(s);
         crate::frames::trash::after_a_check(s);
+        // What was sent or deleted counts in the storage figure of the sidebar.
+        super::storage_view::after_a_check(s);
     }
     // The folder shown, read again once a check finished: the first sync's files (R1.1), and what arrived since.
     changed |= take_folder_read(s, tx);
@@ -1253,7 +1258,11 @@ fn on_gate_change(s: &mut State) {
         super::state::load(s.source.as_ref(), None)
     } else {
         // A gate that opened in the running app: its root is read on the worker ([`take_folder_read`]); until it
-        // answers the window holds the empty root, never the earlier session's rows.
+        // answers the window holds the empty root, never the earlier session's rows, and says nothing of how many
+        // items it has, as at a folder's opening.
+        if ready {
+            s.folder_reads.opening = Some(Opening { cached: false, known: None });
+        }
         let root = crate::source::Crumb {
             id: None,
             name: "Files".into(),
@@ -1414,6 +1423,9 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
     let Some((asked, read, error)) = s.folder_reads.take() else {
         return s.lose_read();
     };
+    if asked.kind == ReadFor::Gate {
+        s.folder_reads.opening = None;
+    }
     if !super::session_gate::open(s) || asked.account.as_deref() != s.shell.app.account() {
         return false;
     }
@@ -1625,6 +1637,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         TrayEvent::Presence(true) => {}
         TrayEvent::ShutdownCancelled => {
+            crate::log_file::crash::quit_cancelled();
             if std::mem::take(&mut s.shell.stopped_for_quit) {
                 s.shell.actions.resume_after_cancelled_quit();
             }
@@ -1632,6 +1645,8 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
         // It asks as every quit does; who asked may not wait for the answer, so what is unsaved is sealed first.
         TrayEvent::CloseRequested => {
+            // Before the seal, so the words being typed in a cell are in it.
+            crate::frames::office::edit::sheet::keep_typed(s);
             seal_drafts(s);
             if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
                 quit_now(tx);
@@ -1639,10 +1654,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
-            // The lock seals what is typed: the last letters too.
-            if let Some(ui) = &s.viewer.ui {
-                ui.note_draft();
-            }
+            note_last_letters(s);
             let shell = &mut s.shell;
             shell
                 .away
@@ -1651,9 +1663,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
         TrayEvent::Resumed { away } => {
-            if let Some(ui) = &s.viewer.ui {
-                ui.note_draft();
-            }
+            note_last_letters(s);
             let shell = &mut s.shell;
             shell
                 .away
@@ -1807,6 +1817,17 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
         eprintln!("{}", phases_line(to_hook, millis(hook_end - started), 0, 0, millis(hook_end - origin)));
         log_quit_phases(to_hook, millis(hook_end - started), 0, millis(hook_end - origin));
         end_process(0);
+    }
+}
+
+/// The app may lock now, and the lock seals what is typed: the last letters too, also those in a cell. Those of a cell
+/// become the cell's only where the app has its lock on; without it the person goes on typing where they were.
+fn note_last_letters(s: &mut State) {
+    if s.shell.away.wake_covers() {
+        crate::frames::office::edit::sheet::keep_typed(s);
+    }
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
     }
 }
 

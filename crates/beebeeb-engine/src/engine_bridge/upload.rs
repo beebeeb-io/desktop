@@ -41,7 +41,7 @@ impl EngineBridge {
                 .get_upload_resume(&op.op_id)?
                 .is_some_and(|session| session.completed_version.is_some());
             if !completed {
-                self.wait_for_new_in_share(op)?;
+                self.wait_for_new_in_share(op).await?;
             }
             match self.create_in_share_material(op, &metadata, local_file_id).await {
                 Ok(material) => material,
@@ -357,6 +357,7 @@ impl EngineBridge {
                     plaintext_size,
                     op.base_version,
                 );
+                super::chunk_lanes::plan_for_lanes(&mut init_request);
                 if !is_create {
                     // From the row as the server holds it now, as core's client does: the counter
                     // of the new version must follow the SERVED one (`row_material` remembers it),
@@ -582,6 +583,17 @@ impl EngineBridge {
                         )))
                         .into());
                     }
+                    return Err(error.into());
+                }
+                // The limit of the number of files is only met at the first chunk, so nothing of this new item is there:
+                // its upload is ended, and the next attempt opens one. Any other refusal of the account keeps the
+                // session, so a large file goes on where it was.
+                if session.is_create
+                    && shared.is_none()
+                    && super::retry_rule::refusal_code(&error)
+                        == Some(crate::api_client::UploadRefusalCode::ObjectBudgetExceeded)
+                {
+                    self.abandon_upload_session(&session).await?;
                     return Err(error.into());
                 }
                 // The server ended a session it does not take for this item (`SharedWriteUnsupported`), too.
@@ -1012,6 +1024,12 @@ impl EngineBridge {
                             metadata_display_name(metadata, op),
                             content_type.as_deref(),
                         )?;
+                        // A sealed copy is no photo, and its plaintext is not on the disk.
+                        let taken_ms = if super::finder_edit::is_sealed_office(metadata) {
+                            None
+                        } else {
+                            upload_v2::taken_ms_of(payload_path, &name, mime.as_deref())
+                        };
                         let sealed = upload_v2::seal_completion_name(
                             &self.db,
                             &server_file_id,
@@ -1021,6 +1039,7 @@ impl EngineBridge {
                             session.is_create,
                             &name,
                             mime.as_deref(),
+                            taken_ms,
                         )?;
                         self.db.set_upload_completion_name(op_id, &sealed)?;
                         completion_name = Some(sealed);
@@ -1028,23 +1047,17 @@ impl EngineBridge {
                     Ok(encrypted.data)
                 },
                 |chunk_index, frame| async move {
-                    let chunk_start = std::time::Instant::now();
-                    let len = frame.len();
+                    // One count for every upload together; the chunks before this one are acknowledged and on disk.
+                    super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
                     self.api
                         .upload_session_chunk_for(upload_session_id, chunk_index as u32, frame, whose)
                         .await?;
-                    // E — token-bucket pacing (one lane when a limit is set): the lanes sleep the remainder
-                    // after the ack is persisted.
-                    Ok(super::chunk_lanes::pacing_wait(
-                        len,
-                        upload_kbps_limit,
-                        chunk_start.elapsed(),
-                    ))
+                    Ok(Duration::ZERO)
                 },
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
                     progress.update(crate::transfer_progress::uploaded_bytes(
-                        acked.committed,
+                        acked.done,
                         chunk_size as u64,
                         payload_total,
                     ));
@@ -1294,7 +1307,7 @@ impl EngineBridge {
 
     /// Whether the file at `place`, the item at `rel`, has the content `wanted`. One that is only online is not fetched for
     /// it: what was last here of it says so.
-    fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
+    pub(super) fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
         #[cfg(target_os = "windows")]
         if !crate::windows_cf::placeholders::fully_on_disk(place) {
             let known = self.db.get_file_by_path(rel).ok().flatten().and_then(|row| {
@@ -1315,8 +1328,10 @@ impl EngineBridge {
     /// it is this client's own row, not something the user deleted
     /// (best-effort: the server's stale-upload sweep still reaps it after 7
     /// days if this fails). A REPLACE targets the user's existing file and its
-    /// session is only dropped locally. The resume row is always dropped so the
-    /// next attempt starts a fresh session.
+    /// session is only dropped locally. The resume row is dropped so the next
+    /// attempt starts a fresh session, except when the server gave no answer to
+    /// the abandon of a create: then the row stays, and the next attempt ends or
+    /// continues that upload.
     /// Abandon a session this attempt will not continue, so the fresh init is not refused as "in
     /// progress" for the rest of the old session's lease (an hour by default). The server's abandon
     /// is keyed by FILE, not by session: for a replacement it would discard whatever upload of the
@@ -1357,6 +1372,15 @@ impl EngineBridge {
                         file_id = %session.server_file_id,
                         "upload: abandoned the in-progress server row of an abandoned create"
                     ),
+                    Err(e) if error_http_status(&e).is_none() => {
+                        tracing::warn!(
+                            op_id = %session.op_id,
+                            file_id = %session.server_file_id,
+                            error = %e,
+                            "upload: could not abandon the in-progress server row; it is ended at the next try"
+                        );
+                        return Err(e.into());
+                    }
                     Err(e) => tracing::warn!(
                         op_id = %session.op_id,
                         file_id = %session.server_file_id,
@@ -1432,13 +1456,7 @@ impl EngineBridge {
         pin: beebeeb_core::chunk_stream::ExpectedChunkFormat,
     ) -> Result<(), EngineError> {
         let uploads = prepare_thumbnail_uploads_with_pin(payload_path, mime_type, file_key, pin)?;
-        for upload in uploads {
-            self.api
-                .upload_thumbnail(server_file_id.as_str(), upload.variant.label(), &upload.encrypted)
-                .await
-                .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
-        }
-        Ok(())
+        send_thumbnails(&self.api, server_file_id.as_str(), &uploads).await
     }
 
     /// The journal row that defers a create's native stamping past the landing, or `None`
@@ -1490,9 +1508,24 @@ impl EngineBridge {
     }
 }
 
+/// The thumbnails of one file, side by side: each is one small request, and the file's lane waits for the last of them.
+pub(super) async fn send_thumbnails(
+    api: &ApiClient,
+    server_file_id: &str,
+    uploads: &[PreparedThumbnailUpload],
+) -> Result<(), EngineError> {
+    futures_util::future::try_join_all(uploads.iter().map(|upload| async move {
+        api.upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
+            .await
+            .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))
+    }))
+    .await?;
+    Ok(())
+}
+
 /// The leaf of the save-as-new item a request row's edit becomes: the row's
 /// own name, marked as an edited copy. `n` makes a second copy distinct.
-fn edited_sibling_name(name: &str, n: u32) -> String {
+pub(super) fn edited_sibling_name(name: &str, n: u32) -> String {
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => (stem, Some(extension)),
         _ => (name, None),
@@ -1519,7 +1552,7 @@ fn edited_sibling_name(name: &str, n: u32) -> String {
 }
 
 /// `leaf` beside the row at `path`: the same parent directory, a new name.
-fn sibling_path(path: &str, leaf: &str) -> String {
+pub(super) fn sibling_path(path: &str, leaf: &str) -> String {
     match path.rsplit_once('/') {
         Some((dir, _)) if !dir.is_empty() => format!("{dir}/{leaf}"),
         _ => leaf.to_string(),

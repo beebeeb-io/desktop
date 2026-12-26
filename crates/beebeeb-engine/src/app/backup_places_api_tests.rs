@@ -12,7 +12,7 @@ use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
-use crate::state_db::{BackupLayout, FileStatus, ItemKind};
+use crate::state_db::{BackupLayout, FileStatus, ItemKind, Namespace};
 use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE};
 
 type TestEngine = Engine<MemoryCredentials>;
@@ -289,4 +289,51 @@ fn places_for_a_session_that_moved_on_are_refused() {
         rig.engine.backup_places_for(rig.session, Some(ROOT)),
         Err(LocalStateRefused::SessionChanged)
     );
+}
+
+/// A row of a folder somebody else shared.
+fn put_shared(db: &StateDb, id: &str, path: &str, parent: Option<&str>, kind: ItemKind, unreadable: bool) {
+    put(db, id, path, parent, kind);
+    let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    db.set_file_contract_state(&contract).unwrap();
+    db.set_name_unreadable(id, unreadable).unwrap();
+}
+
+#[test]
+fn a_folder_in_a_share_says_so_and_names_what_is_not_shared_yet() {
+    const SHARED: &str = "b0000000-0000-4000-8000-0000000000b1";
+    const OPENS: &str = "b0000000-0000-4000-8000-0000000000b2";
+    const CLOSED: &str = "b0000000-0000-4000-8000-0000000000b3";
+    const CLOSED_FOLDER: &str = "b0000000-0000-4000-8000-0000000000b4";
+    const HELD: &str = "b0000000-0000-4000-8000-0000000000b5";
+    let rig = rigged(true);
+    let db = StateDb::open(&rig.path).unwrap();
+    let inside = Some(SHARED);
+    put_shared(&db, SHARED, "/Shared with me/Trip", None, ItemKind::Folder, false);
+    put_shared(&db, OPENS, "/Shared with me/Trip/plan.txt", inside, ItemKind::File, false);
+    put_shared(&db, CLOSED, "/Shared with me/Trip/b3", inside, ItemKind::File, true);
+    put_shared(&db, CLOSED_FOLDER, "/Shared with me/Trip/b4", inside, ItemKind::Folder, true);
+    // An own file whose name does not open is not somebody else's to share.
+    db.set_name_unreadable(PLAIN_FILE, true).unwrap();
+    // A copy is here, and only a newer version does not open.
+    put_shared(&db, HELD, "/Shared with me/Trip/held.txt", inside, ItemKind::File, true);
+    let mut held = db.get_file_contract_state(HELD).unwrap().unwrap();
+    held.local_hash = Some("h".into());
+    db.set_file_contract_state(&held).unwrap();
+    drop(db);
+
+    let shared = rig.engine.backup_places_for(rig.session, inside).unwrap();
+    assert!(shared.in_share);
+    assert_eq!(
+        shared.not_shared_yet,
+        HashSet::from([CLOSED.to_string(), CLOSED_FOLDER.to_string()])
+    );
+    let pseudo = Some(SHARED_WITH_ME_PSEUDO_FOLDER);
+    assert!(rig.engine.backup_places_for(rig.session, pseudo).unwrap().in_share);
+
+    let plain = rig.engine.backup_places_for(rig.session, Some(PLAIN)).unwrap();
+    assert!(!plain.in_share);
+    assert!(plain.not_shared_yet.is_empty());
+    assert!(!rig.engine.backup_places_for(rig.session, None).unwrap().in_share);
 }

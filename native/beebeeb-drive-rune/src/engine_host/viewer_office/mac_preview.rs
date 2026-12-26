@@ -28,7 +28,8 @@
 //! - **When it goes:** when the viewer closes or opens another file, when the session is not the one it was opened
 //!   for (a lock, a sign-out, another account) or Beebeeb is locked, and when it is no longer on screen (the person
 //!   closed the panel). The view leaves the window first, then the file is let go: Finder's is untouched, a temp
-//!   copy is removed ([`TempCopy`]'s drop; one a crash or a quit left behind goes when the next is made).
+//!   copy is removed ([`TempCopy`]'s drop). A quit ends the process without a drop and removes it itself
+//!   ([`remove_for_quit`]); one a crash left behind goes at the next start.
 //!
 //! Session rule, as the rest of the viewer: the file is made ready for the session of the press and shown only
 //! while that session is the session.
@@ -254,8 +255,8 @@ impl TempCopy {
         root.join(format!("{id}.preview"))
     }
 
-    /// Removes every preview copy below `root`: what a run that ended without closing its viewer (a crash, a quit)
-    /// left there. Only folders this module names (`*.preview`), never a copy Files' Open made.
+    /// Removes every preview copy below `root`: what a run that ends, or ended, without closing its viewer (a quit, a
+    /// crash) leaves there. Only folders this module names (`*.preview`), never a copy Files' Open made.
     fn sweep(root: &Path) {
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
@@ -305,6 +306,18 @@ impl Drop for TempCopy {
     }
 }
 
+/// Where the app makes its temp copies.
+fn copies() -> PathBuf {
+    std::env::temp_dir().join("beebeeb-open")
+}
+
+/// The app quits: its process ends without a drop, so the copy on the disk goes now. A test leaves this computer's own
+/// temp folder alone.
+pub(crate) fn remove_for_quit() {
+    #[cfg(not(test))]
+    TempCopy::sweep(&copies());
+}
+
 /// Why the file did not get ready.
 pub(crate) enum Stop {
     /// The read for the temp copy stopped (the engine's own reasons).
@@ -337,10 +350,13 @@ impl Default for Native {
         let (host, finder): (Box<dyn Host>, Arc<dyn Finder>) = (Box::new(SystemHost), Arc::new(SystemFinder));
         #[cfg(test)]
         let (host, finder): (Box<dyn Host>, Arc<dyn Finder>) = (Box::new(NoHost), Arc::new(NoFinder));
+        // The app's start: a copy the run before left (a crash) goes before anything is opened.
+        #[cfg(not(test))]
+        TempCopy::sweep(&copies());
         Native {
             host: Arc::new(Mutex::new(host)),
             finder,
-            root: std::env::temp_dir().join("beebeeb-open"),
+            root: copies(),
             max: PREVIEW_MAX,
             stall: STALL,
             on: None,

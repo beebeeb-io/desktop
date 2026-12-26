@@ -94,11 +94,11 @@ fn dismiss_rebuilt(s: &mut State, _: &mut Tx) {
     s.actions.protected.rebuilt = None;
 }
 
-/// The calm banner for a rebuilt local list, with Dismiss.
+/// The calm banner for a rebuilt local list or the new app (DW-U2), with Dismiss. Its sentence wraps in a narrow window.
 pub fn rebuilt_notice(s: &State, t: &Theme) -> Option<El> {
     let words = s.actions.protected.rebuilt.as_deref()?;
     let runs = [Run::Words(words.to_string())];
-    Some(banner::banner(
+    Some(banner::banner_paragraphs(
         &Banner {
             tone: Tone::Neutral,
             icon: &icons::CHECK_CIRCLE,
@@ -222,6 +222,17 @@ impl State {
         self.list_error.is_none() && self.actions.source.read_only(self.listing.folder.id.as_deref())
     }
 
+    /// Is the folder shown one someone else shared, or in one?
+    pub fn in_a_share(&self) -> bool {
+        self.list_error.is_none() && self.actions.source.in_share(self.listing.folder.id.as_deref())
+    }
+
+    /// Can what is in the folder shown be kept on this PC? On a Mac a kept copy is Finder's, and what someone else
+    /// shares is not in Finder.
+    pub fn offers_offline(&self) -> bool {
+        !(cfg!(target_os = "macos") && self.in_a_share())
+    }
+
     /// May none of these be moved, renamed, duplicated or deleted: protected, or of a folder that is shared to be
     /// looked at only?
     pub fn keeps_unchanged(&self, items: &[DriveItem]) -> bool {
@@ -231,7 +242,9 @@ impl State {
 
     /// The same as [`State::protects`], of the selection.
     pub fn protects_selection(&self) -> bool {
-        self.protects(&self.selected_items())
+        let folder = self.listing.folder.id.as_deref();
+        self.selected_here()
+            .any(|item| item.is_protected || self.actions.source.protection(folder, Some(item)).is_some())
     }
 
     /// In Backups one row is selected at a time: its folders "can't be selected for a bulk
@@ -794,3 +807,6 @@ mod folder_told_tests;
 #[cfg(test)]
 #[path = "preview_panel_tests.rs"]
 mod preview_panel_tests;
+#[cfg(test)]
+#[path = "share_facts_tests.rs"]
+mod share_facts_tests;

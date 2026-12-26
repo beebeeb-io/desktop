@@ -29,8 +29,9 @@ fn an_engine_that_ends_by_itself_is_not_running() {
     #[cfg(not(unix))]
     let other_live_pid = other.id();
     let lock = format!(
-        r#"{{"pid":{},"agent":"desktop","hostname":"pc","started_at":"2026-11-12T10:00:00Z"}}"#,
-        other_live_pid
+        r#"{{"pid":{},"agent":"desktop","hostname":"pc","started_at":"{}"}}"#,
+        other_live_pid,
+        chrono::Utc::now().to_rfc3339()
     );
     std::fs::write(s.state_dir.join(".beebeeb-sync.lock"), lock).unwrap();
     let port = common::Port::free();

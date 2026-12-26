@@ -295,7 +295,7 @@ impl<S: AuthSecretStore> AuthVault<S> {
     }
 
     /// Does `user_id` have a kept key? A store without slots, or one that cannot say, answers no.
-    fn kept_key(&self, user_id: &str) -> AuthResult<Option<SecretBytes>> {
+    pub(crate) fn kept_key(&self, user_id: &str) -> AuthResult<Option<SecretBytes>> {
         Ok(self
             .store
             .load_account_key(user_id)?

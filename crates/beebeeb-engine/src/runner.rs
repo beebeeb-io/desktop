@@ -65,6 +65,9 @@ use crate::lockfile::LockFile;
 use crate::state_db::{FileStatus, StateDb};
 use crate::state_paths;
 
+/// The heartbeat of this device: how to stop it, its task, and the id it was registered under.
+type Heartbeat = (oneshot::Sender<()>, JoinHandle<()>, Arc<std::sync::OnceLock<String>>);
+
 /// API base URL the engine talks to.
 ///
 /// Returns the value of the `BB_API_BASE` environment variable when it is set
@@ -483,41 +486,59 @@ async fn run(
     //
     // Register THIS device + open ONE sync session, then spawn a producer task
     // that posts live telemetry on its own cadence. All best-effort: a failed
-    // registration logs and leaves `heartbeat` `None`, so the sync engine runs
+    // registration logs and ends the producer's task, so the sync engine runs
     // exactly as before, just without telemetry. The producer's cancel handle +
     // its `Arc<ApiClient>`/`Arc<StateDb>` clones live for the loop's lifetime;
     // teardown below (after the loop breaks) fires the cancel so the producer
     // stops — and drops its session token — on logout/lock/shutdown alongside
     // the rest of the engine.
     phase_timing("account binding", binding_started, 0);
-    let plan_started = std::time::Instant::now();
     let telemetry = Arc::new(Mutex::new(TelemetryState {
         engine_state: "running".to_string(),
         current_file: None,
     }));
-    // `session_id` is cloned into the producer task AND kept here so the
-    // teardown below can post a final "stopped" beat under the same session.
-    let mut heartbeat: Option<(oneshot::Sender<()>, JoinHandle<()>, String)> =
-        match register_session(&api, &sync_root, &auth_health).await {
-            Some((session_id, interval)) => {
-                let (hb_cancel_tx, hb_cancel_rx) = oneshot::channel::<()>();
-                let handle = spawn_heartbeat_producer(
-                    api.clone(),
-                    db.clone(),
-                    session_id.clone(),
+    // The registration asks the server twice. It runs in the producer's task, beside the start: a slow server, or none,
+    // holds up neither Finder's socket below nor the first tick.
+    // The session's id is kept here too, so the teardown below can post a final "stopped" beat under it.
+    let mut heartbeat: Option<Heartbeat> = {
+        let (hb_cancel_tx, mut hb_cancel_rx) = oneshot::channel::<()>();
+        let registered_as = Arc::new(std::sync::OnceLock::new());
+        let handle = tokio::spawn({
+            let (api, db, sync_root) = (api.clone(), db.clone(), sync_root.clone());
+            let (telemetry, sync_paused) = (telemetry.clone(), sync_paused.clone());
+            let (wire, auth_health) = (bridge.wire.clone(), auth_health.clone());
+            let registered_as = registered_as.clone();
+            async move {
+                let plan_started = std::time::Instant::now();
+                let registered = tokio::select! {
+                    biased;
+                    _ = &mut hb_cancel_rx => return,
+                    registered = register_session(&api, &sync_root, &auth_health) => registered,
+                };
+                phase_timing("plan ask", plan_started, usize::from(registered.is_some()));
+                let Some((session_id, interval)) = registered else {
+                    return;
+                };
+                let _ = registered_as.set(session_id.clone());
+                let producer = spawn_heartbeat_producer(
+                    api,
+                    db,
+                    session_id,
                     interval,
-                    telemetry.clone(),
-                    sync_paused.clone(),
-                    bridge.wire.clone(),
-                    auth_health.clone(),
+                    telemetry,
+                    sync_paused,
+                    wire,
+                    auth_health,
                     hb_cancel_rx,
                 );
-                Some((hb_cancel_tx, handle, session_id))
+                // An abort of this task ends the producer too: it owns the API client.
+                let _producer_abort = AbortWorkerOnDrop(producer.abort_handle());
+                let _ = producer.await;
             }
-            None => None,
-        };
+        });
+        Some((hb_cancel_tx, handle, registered_as))
+    };
 
-    phase_timing("plan ask", plan_started, usize::from(heartbeat.is_some()));
     // Windows forced runner abort must also abort the separately spawned
     // heartbeat future; dropping a JoinHandle alone would detach its API owner.
     #[cfg(target_os = "windows")]
@@ -633,6 +654,8 @@ async fn run(
     // Working-set signals a busy bridge gate dropped: owed to the next tick.
     // It opens with the rows the startup reconcile reset, which no signal has carried yet.
     let mut first_tick_logged = false;
+    // Whether this run asked for the other devices' changes once.
+    let mut pulled_this_run = false;
     let mut owed_working_set_signal = OwedWorkingSetSignal::owing(reset_item_ids);
     let mut search_index = crate::desktop_search::IncrementalLocalIndex::new();
     // Fix-all 2 item 16: the push of the search index keeps its place in `state.db`, so the request cap or a restart
@@ -704,6 +727,7 @@ async fn run(
         state: Arc::clone(&loop_state),
         paused: Arc::clone(&sync_paused),
         tracker: tracker.clone(),
+        app: app.clone(),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -718,6 +742,9 @@ async fn run(
     ));
     // A forced abort of this task ends the sender too: it holds the bridge.
     let _mid_tick_abort = AbortWorkerOnDrop(mid_tick_sender.abort_handle());
+    let _soon = AbortWorkerOnDrop(
+        tokio::spawn(run_soon(Arc::clone(&send_phase), transfers.clone(), Arc::clone(&sync_paused))).abort_handle(),
+    );
 
     loop {
         loop_state.set_busy(false);
@@ -727,7 +754,11 @@ async fn run(
         } else {
             None
         };
-        let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at).await;
+        let at_rest = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at);
+        // A Mac looks at what changed elsewhere while it waits too: the change is in Finder as soon as its row is here. (A
+        // new file's entry on Windows waits for the tick's own passes.)
+        let looks = cfg!(target_os = "macos") && pulled_this_run && crate::power::current().is_none();
+        let wake = if looks { beside.beside(PullLock::Free, at_rest).await } else { at_rest.await };
         loop_state.set_busy(true);
         match wake {
             Wake::Cancel => break,
@@ -864,6 +895,7 @@ async fn run(
                 // LD-0113: the backup passes. Each reads a backed-up folder in place and queues its uploads
                 // (`origin = 'backup'`), which this tick's queue sends; nothing is written under the sync root.
                 // An unreadable config runs no pass, as the mirror did.
+                let mut backups_after_pull = None;
                 match crate::config::DesktopConfig::load_for(identity) {
                     Ok(cfg) => {
                         // The folders of the account this local data is bound to, and no other's (S13, P3-8).
@@ -879,15 +911,14 @@ async fn run(
                         crate::backup_protect::set_own_backups(crate::backup::own_backups_for(&db, &sources));
                         // w31: the passes themselves wait until the account's first file list is here (see
                         // `first_list_owed`); what is protected is still said, as on every tick.
-                        let scheduler_started = std::time::Instant::now();
-                        let source_count = sources.len();
-                        if !awaiting_first_list {
-                            backup_scheduler
-                                .tick(&bridge, &sync_root, sources, std::time::Instant::now())
-                                .await;
-                        }
-                        if !first_tick_logged {
-                            phase_timing("backup start", scheduler_started, source_count);
+                        if !awaiting_first_list && !pulled_this_run {
+                            // The first pass of a run lists the whole backup: what changed elsewhere goes first.
+                            backups_after_pull = Some(sources);
+                        } else if !awaiting_first_list {
+                            // A pass walks the folders and makes the new ones at the server one by one, minutes for a
+                            // large backup: the other devices' changes keep coming in meanwhile.
+                            let passes = backup_scheduler.tick(&bridge, &sync_root, sources, std::time::Instant::now());
+                            beside.beside(PullLock::Free, passes).await;
                         }
                     }
                     Err(error) => tracing::debug!(%error, "backup: config unreadable; no pass this tick"),
@@ -901,7 +932,13 @@ async fn run(
                 let pull_and_passes = loop_state.pull.lock().await;
 
                 let mut shared_roots_changed = false;
-                match bridge.refresh_shared_roots().await {
+                // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
+                // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
+                // first.
+                let refresh = bridge.refresh_shared_roots();
+                let refreshed =
+                    if pulled_this_run { beside.beside(PullLock::Held, refresh).await } else { refresh.await };
+                match refreshed {
                     Ok(outcome) if !outcome.removed_shared_file_ids.is_empty() => {
                         shared_roots_changed = true;
                         tracing::info!(
@@ -926,6 +963,7 @@ async fn run(
                 #[cfg(target_os = "windows")]
                 let early_placeholders = awaiting_first_list.then(|| crate::windows_cf::EarlyPasses::start(&sync_root));
                 let pulled = sync_tick_outcome(&bridge, &sync_root).await;
+                pulled_this_run = true;
                 #[cfg(target_os = "windows")]
                 if let Some(early) = early_placeholders {
                     early.stop().await;
@@ -1150,6 +1188,12 @@ async fn run(
                         }
                         #[cfg(target_os = "macos")]
                         step_ended("finder items", 0);
+                        if let Some(sources) = backups_after_pull {
+                            let source_count = sources.len();
+                            let passes = backup_scheduler.tick(&bridge, &sync_root, sources, std::time::Instant::now());
+                            beside.beside(PullLock::Free, passes).await;
+                            step_ended("backup start", source_count);
+                        }
                         let step = queue_step(
                             &bridge,
                             &sync_root,
@@ -1318,10 +1362,6 @@ async fn run(
                         if should_notify_sync_complete && let Err(e) = app.notify(Notice::SyncComplete) {
                             tracing::warn!(error = %e, "notify_sync_complete failed");
                         }
-                        #[cfg(target_os = "macos")]
-                        if crate::owner_keys::take_owner_only_move() && let Err(e) = app.notify(Notice::MovedOwnerOnly) {
-                            tracing::warn!(error = %e, "the notice of a move into a shared folder failed");
-                        }
                     }
                     Err(e) => {
                         // Network blips and 401s during token rotation
@@ -1445,12 +1485,13 @@ async fn run(
     // server marks the device offline by its heartbeat TTL) and no 2 s waits on a peer (the File Provider extension
     // holds its IPC connection open while the domain is registered).
     let quitting = quit_in_progress();
-    if let Some((hb_cancel_tx, hb_handle, session_id)) = heartbeat.take() {
+    if let Some((hb_cancel_tx, hb_handle, registered_as)) = heartbeat.take() {
         let _ = hb_cancel_tx.send(());
         let hb_wait = if quitting { Duration::from_millis(100) } else { Duration::from_secs(1) };
         if tokio::time::timeout(hb_wait, hb_handle).await.is_err() {
             tracing::debug!("heartbeat producer did not stop within 1s; abandoning");
         }
+        let session_id = registered_as.get();
 
         // Task 2521: no last beat for a session Beebeeb no longer accepts. The stop that closes the
         // vault after its refusals sends nothing more with the refused token.
@@ -1458,7 +1499,7 @@ async fn run(
             tracing::debug!("no final 'stopped' heartbeat: the server no longer accepts this session");
         } else if quitting {
             tracing::debug!("no final 'stopped' heartbeat: the app is quitting");
-        } else {
+        } else if let Some(session_id) = session_id {
             let final_beat = HeartbeatBody {
                 status: "stopped".to_string(),
                 // Report the last known counts so the row's progress numbers don't
@@ -1471,7 +1512,7 @@ async fn run(
             // Best-effort + hard-bounded: swallow any error, never exceed ~1.5s.
             match tokio::time::timeout(
                 Duration::from_millis(1500),
-                api.post_heartbeat(&session_id, &final_beat),
+                api.post_heartbeat(session_id, &final_beat),
             )
             .await
             {
@@ -1679,6 +1720,10 @@ use telemetry::*;
 
 mod beside_pull;
 use beside_pull::{BesidePull, PullLock};
+
+mod soon; // A change made here, a wake-up from sleep and a window that opens do not wait for the next tick.
+use soon::run_soon;
+pub use soon::window_in_front;
 
 mod lifecycle;
 pub(crate) use lifecycle::with_startup_guard;

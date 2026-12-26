@@ -2,10 +2,11 @@
 //! with this member's key, and its key is written into the share right before it is complete (a folder: after the folder
 //! exists). What is in a new folder waits for that folder.
 //!
-//! Owns: whether the create of a new item is sent yet (a folder an older version queued under an own-class id is held),
+//! Owns: whether the create of a new item is sent yet, the other id a new folder gets when it was moved in or out,
 //! the member's key write, and whether what replaces a deleted or renamed item does. Must not: decide to retry (the queue
-//! does). Where an item is, and what a move of it does to its create: `state_db/new_in_share.rs`. Tests:
-//! `app/viewer_shared_tests.rs`.
+//! does). Where an item is, and what a move of it does to its create: `state_db/new_in_share.rs`; the change of a
+//! folder's id in the local state: `state_db/new_folder_id.rs`. Tests: `app/viewer_shared_tests.rs`,
+//! `engine_bridge/tests/shared_2.rs`.
 
 use super::*;
 use crate::api_client::FolderKeysError;
@@ -256,11 +257,11 @@ impl EngineBridge {
     }
 
     /// Checks the create of a new item before it is sent: follows its row when the row was moved since the create was
-    /// queued (`QueueStateMoved`; the create goes where the row is now), and holds a folder an older version queued in
-    /// somebody else's folder under an own-class id as one whose key is not here. A create queued for a share whose
+    /// queued (`QueueStateMoved`; the create goes where the row is now), and gives a folder in somebody else's folder
+    /// that has an own-class id its id there ([`Self::new_folder_gets_its_id`]). A create queued for a share whose
     /// folders are not here (any more) is not an own item and waits for its item's key as before. Read from the rows here
-    /// alone, no request.
-    pub(super) fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
+    /// alone; only a folder that gets another id is asked for.
+    pub(super) async fn wait_for_new_in_share(&self, op: &PendingOperation) -> Result<(), EngineError> {
         let queued_place = self.db.place_of_new(op.parent_id.as_deref())?;
         let queued_for_a_share = match &queued_place {
             PlaceOfNew::Share(_) => true,
@@ -309,9 +310,80 @@ impl EngineBridge {
             && let Some(file_id) = op.file_id.as_deref()
             && !matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
         {
-            return Err(item_key_not_here());
+            return self.new_folder_gets_its_id(op).await;
         }
         Ok(())
+    }
+
+    /// The new folder of the create `op` was moved into a folder somebody else shared, or out of one, before it was sent:
+    /// it gets the kind of id an item has where its row is now, and its create is due again at once (`QueueStateMoved`).
+    /// What is in it follows: a file gets its own id when it is sent, a folder comes past here at its turn.
+    /// It waits as before when its place is not known here, or when it has the right kind of id already. One the service
+    /// has under the id it has keeps it ([`Self::own_folder_landed`]).
+    pub(super) async fn new_folder_gets_its_id(&self, op: &PendingOperation) -> Result<(), EngineError> {
+        let old = op.file_id.as_deref().ok_or_else(item_key_not_here)?;
+        let is_foreign =
+            matches!(beebeeb_core::item_id::item_class(old), Ok(beebeeb_core::item_id::ItemClass::Foreign));
+        // An own folder's create can have arrived right before the app stopped: another id would make a second folder.
+        // (The caller asked for one with a foreign-class id.) Before the row is read, so nothing changes in between.
+        if !is_foreign && is_canonical_item_id(old) {
+            match self.api.get_file(old).await {
+                Ok(served) => {
+                    self.own_folder_landed(op, served["parent_id"].as_str())?;
+                    return Err(item_key_not_here());
+                }
+                Err(error) if error_http_status(&error) == Some(404) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let row = self.db.get_file(old)?.ok_or_else(item_key_not_here)?;
+        let into_a_share = match self.db.place_of_new(row.parent_id.as_deref())? {
+            PlaceOfNew::Share(_) => true,
+            PlaceOfNew::OwnDrive => false,
+            PlaceOfNew::Unknown => return Err(item_key_not_here()),
+        };
+        if is_foreign == into_a_share {
+            return Err(item_key_not_here());
+        }
+        let name = row
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(item_key_not_here)?;
+        let new = self.new_item_id_in(row.parent_id.as_deref())?;
+        let sealed = self.new_item_init_name(&new, name, None)?;
+        let parent = row.parent_id.as_deref();
+        if !self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, parent, !into_a_share, now_secs())? {
+            return Err(item_key_not_here());
+        }
+        // The folder on disk is this item from now on, also when it is renamed before it is sent.
+        #[cfg(target_os = "windows")]
+        if let Some(path) =
+            crate::windows_cf::sync_root().and_then(|root| Self::placeholder_path_under(&root, &row.path))
+        {
+            crate::watcher::folder_made_here(self, &path, &new);
+        }
+        tracing::info!("a new folder that was moved is sent under another id");
+        Err(anyhow::Error::new(QueueStateMoved).into())
+    }
+
+    /// The service has the folder of the create `op`, in `parent_id`. When that is an own folder and the create names a
+    /// share by now, the create was sent before the folder was moved here: it ends where the folder is
+    /// (`QueueStateMoved`, due again at once), and the folder is shown there with the next list. Else nothing is written.
+    pub(super) fn own_folder_landed(&self, op: &PendingOperation, parent_id: Option<&str>) -> Result<(), EngineError> {
+        let is_foreign = op.file_id.as_deref().is_some_and(|id| {
+            matches!(beebeeb_core::item_id::item_class(id), Ok(beebeeb_core::item_id::ItemClass::Foreign))
+        });
+        if is_foreign
+            || !matches!(self.db.place_of_new(op.parent_id.as_deref())?, PlaceOfNew::Share(_))
+            || self.db.place_of_new(parent_id)? != PlaceOfNew::OwnDrive
+        {
+            return Ok(());
+        }
+        self.db.new_folder_landed_in(&op.op_id, parent_id, now_secs())?;
+        tracing::info!("a new folder that was moved is online already; it stays where it is there");
+        Err(anyhow::Error::new(QueueStateMoved).into())
     }
 
     /// Writes the key of a new item `item_id` (1 file, 2 folder) into the share `share_id`, wrapped under the shared

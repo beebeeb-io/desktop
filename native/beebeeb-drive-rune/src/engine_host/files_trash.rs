@@ -279,10 +279,13 @@ fn run<C: CredentialStores>(
                 return outcome(id, Some(why));
             }
             let result = match action {
-                Action::Trash => match refused_here(engine, id) {
-                    Some(why) => return outcome(id, Some(why)),
-                    None => engine.trash_items_for(session, &[id.as_str()]),
-                },
+                Action::Trash => {
+                    engine.settle_moves_out_of(session, id);
+                    match refused_here(engine, id) {
+                        Some(why) => return outcome(id, Some(why)),
+                        None => engine.trash_items_for(session, &[id.as_str()]),
+                    }
+                }
                 _ => match engine.undo_trash_for(session, id) {
                     Ok(()) => Ok(()),
                     // Of this item alone: the ones after it are asked for.

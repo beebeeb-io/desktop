@@ -200,7 +200,9 @@ fn commit_rename(s: &mut State, tx: &mut Tx) {
         None => false,
     };
     if !taken {
-        say(s, "Renaming a sheet isn't available in this editor yet");
+        if !viewers::ui(s).is_some_and(crate::frames::office::edit::recovery::answer_first) {
+            say(s, "Renaming a sheet isn't available in this editor yet");
+        }
         reset();
         return;
     }
@@ -230,8 +232,17 @@ fn rename_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 const RENAME_KEY: &str = "edit-sheet-tab-name";
 
 /// A press that opens sheet `i`: its tab, its first row and column in view, the menu closed, the viewports at the top.
+/// Words being typed in a cell are the cell's first, as at a press on another cell; words the helper does not take stay
+/// in their cell, and so does the sheet.
 fn open_sheet(i: usize) -> impl Fn(&mut State, &mut Tx) + 'static {
     move |s: &mut State, tx: &mut Tx| {
+        use crate::frames::office::edit::sheet;
+        if sheet::editing(s).is_some() {
+            sheet::commit(s, tx, None);
+            if sheet::editing(s).is_some() {
+                return;
+            }
+        }
         if let Some(Body::Sheet(view)) = viewers::ui(s).map(|ui| &mut ui.file.body) {
             view.active = i;
             view.sheet = u32::try_from(i).unwrap_or(u32::MAX);

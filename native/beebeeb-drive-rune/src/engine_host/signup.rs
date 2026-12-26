@@ -183,8 +183,15 @@ impl<C: CredentialStores> EngineSignInSource<C> {
         computer_name()
     }
 
+    /// The suggested name left as it is goes as none: the server then shows the name the system reports, also after
+    /// the computer is renamed.
     pub(super) fn signup_begin_create(&mut self, device_name: &str) {
-        let (attempt, device) = (self.signup.clone(), device_name.to_string());
+        let device = if device_name.trim() == computer_name().trim() {
+            String::new()
+        } else {
+            device_name.to_string()
+        };
+        let attempt = self.signup.clone();
         self.ask(
             Wait::SignUpCreate,
             event(SignUpEvent::Created(Err(CreateProblem::NothingStored))),

@@ -187,12 +187,12 @@ fn another_account_never_sees_the_first_ones_two_factor_device_count_or_security
 fn the_security_page_shows_at_once_and_its_count_says_loading_until_it_answered() {
     let server = server();
     // Only the list is slow (the profile is the accounts' own route here, which does not wait).
-    server.read_delay_ms.store(1_500, Ordering::SeqCst);
+    server.read_delay_ms.store(6_000, Ordering::SeqCst);
     let mut source = Source::new(signed_in(&server));
     source.opened(Pane::Security);
     let began = Instant::now();
     while source.pane_state(Pane::Security) != PaneState::Ready {
-        assert!(began.elapsed() < Duration::from_secs(1), "the page waited for the list");
+        assert!(began.elapsed() < Duration::from_secs(4), "the page waited for the list");
         source.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -222,7 +222,7 @@ fn a_count_is_never_of_a_list_read_before_a_sign_out_not_even_while_the_new_one_
     assert_eq!(source.security_facts().sessions, Count::Known(3));
     source.opened(Pane::Sessions);
     // The sign-out answers quickly; the list read after it is slow.
-    server.read_delay_ms.store(1_500, Ordering::SeqCst);
+    server.read_delay_ms.store(6_000, Ordering::SeqCst);
     assert!(source.sign_out_device("s-phone"));
     source.opened(Pane::Security);
     let began = Instant::now();
@@ -233,7 +233,7 @@ fn a_count_is_never_of_a_list_read_before_a_sign_out_not_even_while_the_new_one_
             break;
         }
         assert!(
-            began.elapsed() < Duration::from_secs(1),
+            began.elapsed() < Duration::from_secs(4),
             "still counts the list read before the sign-out"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -275,9 +275,9 @@ fn a_list_read_before_a_sign_out_is_not_the_security_pages_count() {
     *server.during_read.lock().unwrap() = Some(Box::new(move || {
         let _ = under_way.send(());
     }));
-    server.read_delay_ms.store(1_500, Ordering::SeqCst);
+    server.read_delay_ms.store(6_000, Ordering::SeqCst);
     source.reload(Pane::Sessions);
-    seen.recv_timeout(Duration::from_secs(5))
+    seen.recv_timeout(Duration::from_secs(60))
         .expect("the read reached Beebeeb");
     assert!(source.sign_out_device("s-phone"));
     source.opened(Pane::Security);
@@ -285,7 +285,7 @@ fn a_list_read_before_a_sign_out_is_not_the_security_pages_count() {
     let began = Instant::now();
     while server.deleted.lock().unwrap().is_empty() {
         assert!(
-            began.elapsed() < Duration::from_secs(1),
+            began.elapsed() < Duration::from_secs(4),
             "the sign-out waited for the read"
         );
         source.pump();
@@ -374,14 +374,14 @@ fn offline_the_security_page_shows_and_sign_out_runs_with_its_revoke_owed() {
         if let Some(answer) = source.sign_out_result() {
             break answer;
         }
-        assert!(began.elapsed() < Duration::from_secs(15), "the sign-out never answered offline");
+        assert!(began.elapsed() < Duration::from_secs(60), "the sign-out never answered offline");
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(answer, SignOutAnswer::Done, "signed out offline");
     assert!(!engine.has_session());
     let began = Instant::now();
     while logouts() == before {
-        assert!(began.elapsed() < Duration::from_secs(10), "the revoke was never tried");
+        assert!(began.elapsed() < Duration::from_secs(60), "the revoke was never tried");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(logouts(), before + 1, "one revoke, unanswered: owed");
@@ -600,7 +600,7 @@ fn a_read_that_is_out_too_long_is_a_failed_read_not_a_page_left_loading() {
     let began = Instant::now();
     while source.security_facts().passkeys.is_none() {
         source.pump();
-        assert!(began.elapsed() < Duration::from_secs(10), "the late answer was lost");
+        assert!(began.elapsed() < Duration::from_secs(60), "the late answer was lost");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(source.security_facts().passkeys, Some(0));

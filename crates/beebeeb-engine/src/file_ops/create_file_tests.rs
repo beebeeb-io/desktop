@@ -136,7 +136,9 @@ fn drive_v2_create_file_on_the_sync_root() {
         DriveError::NameTaken,
         "a cloud-only name counts, any case"
     );
-    for bad in ["", "a/b", "..", "con.txt", "x?.md", "trailing."] {
+    // A Mac takes the last three, as Finder does.
+    let bad = ["", "a/b", "..", "con.txt", "x?.md", "trailing."];
+    for bad in &bad[..if cfg!(target_os = "macos") { 3 } else { 6 }] {
         assert_eq!(
             create_file(&f.db, &f.root, None, bad, b"").unwrap_err(),
             DriveError::InvalidName,

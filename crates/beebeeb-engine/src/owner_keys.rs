@@ -316,11 +316,12 @@ mod scope;
 
 // The keys of what the owner adds to a shared folder: noted here, sent only by the window's share (W16).
 pub(crate) mod publish;
+mod upgrade;
 
 pub use scope::{AccountScope, normalize_wrap};
 
 #[allow(unused_imports)]
-pub(crate) use requests::{RequestKeys, rename_material};
+pub(crate) use requests::{OPENED_DAY, OPENED_NAME, RequestKeys, rename_material};
 #[allow(unused_imports)]
 pub use requests::{RequestName, RequestNameKey, block_malformed_row, request_envelope, request_upload_fields};
 
@@ -742,12 +743,7 @@ impl crate::engine_bridge::EngineBridge {
 
     pub async fn append_shared_activity(&self, feed: &mut crate::account_dto::ActivityFeed) -> anyhow::Result<()> {
         let scope = self.owner_key_scope();
-        let roots: std::collections::BTreeSet<_> = self
-            .db()
-            .list_owned_key_records()?
-            .into_iter()
-            .filter_map(|r| r.shared_root_id)
-            .collect();
+        let roots: std::collections::BTreeSet<_> = self.db().roots_of_owned_key_records()?.into_iter().collect();
         for root in roots {
             let Ok(rows) = self.shared_folder_activity(&root).await else {
                 scope.check()?;
@@ -882,6 +878,11 @@ impl crate::engine_bridge::EngineBridge {
             }
             record.member_added |= !row["uploaded_by"].is_null();
             record.blocked_fingerprint = None;
+            // Only this pass writes these two; what the server sent under their names is dropped.
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove(OPENED_NAME);
+                fields.remove(OPENED_DAY);
+            }
             // Review 4 P2-1: a malformed envelope makes only this row unreadable.
             let outcome = self
                 .resolve_envelope(&master, &row, &mut requests, &mut record, id)
@@ -896,6 +897,15 @@ impl crate::engine_bridge::EngineBridge {
                 }));
                 continue;
             };
+            // The name and the day core opened go along with the row, in memory only.
+            if let crate::owner_keys::requests::EnvelopeOutcome::Resolved { metadata, .. } = &outcome
+                && let Some(fields) = row.as_object_mut()
+            {
+                fields.insert(OPENED_NAME.to_string(), metadata.name.clone().into());
+                if let Some(day) = metadata.taken_ms {
+                    fields.insert(OPENED_DAY.to_string(), day.into());
+                }
+            }
             // Review 4 P2-2: carrying but unresolved is never an owner row.
             let unresolved_request = matches!(&outcome, crate::owner_keys::requests::EnvelopeOutcome::Unresolved);
             let mut candidate = (!malformed && !unresolved_request && class.is_some())
@@ -1039,7 +1049,7 @@ impl crate::engine_bridge::EngineBridge {
         {
             return Ok(found);
         }
-        let mut keys = RequestKeys::load(self.api()).await;
+        let mut keys = RequestKeys::load(self.api()).await?;
         let found = keys.row_keys(&master, row);
         *self
             .request_keys
@@ -1221,13 +1231,11 @@ mod tests;
 /// server field, says someone else added it.
 pub const ADDED_BY_SOMEONE_ELSE: &str = "Added by someone else";
 
-/// L15 (option A): the desktop never publishes an owner key, so an owner
-/// write into a shared folder stays owner-only. The exact copy both clients
-/// owe the person (A14b).
-pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the web or the app.";
+/// The answer after a new file in a shared folder, or a move into one: it stays the person's own until they share it. The
+/// window asks, and only the person's answer shares.
+pub const OWNER_ONLY_NOTICE: &str = "Only you can open this until you share it. Open Beebeeb to share it.";
 
-/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
-/// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
+/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server ([`take_owner_only_move`]).
 static OWNER_ONLY_MOVED: std::sync::Mutex<OwnerOnlyMoves> = std::sync::Mutex::new(OwnerOnlyMoves::NONE);
 
 struct OwnerOnlyMoves {
@@ -1236,7 +1244,7 @@ struct OwnerOnlyMoves {
     last: Option<std::time::Instant>,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 impl OwnerOnlyMoves {
     const NONE: Self = Self { untold: false, last: None };
 
@@ -1270,7 +1278,7 @@ pub(crate) fn owner_only_in(folder: Option<&str>, item: &str) -> serde_json::Val
 
 /// The item of `metadata` (an op's) moved into a shared folder and only the person can open it. Nothing when the server
 /// said that nobody else has the folder any more, or that the others there can open the item.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
     let into = &metadata["owner_only_in"];
     if metadata["owner_only"] != serde_json::Value::Bool(true)
@@ -1283,8 +1291,9 @@ pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
     owner_only_moves().landed(std::time::Instant::now());
 }
 
-/// Whether such a move landed that nobody was told of yet; the caller tells it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Whether such a move landed that nobody was told of yet. Nobody is told of it any more: the question about the folder
+/// says it.
+#[allow(dead_code)]
 pub(crate) fn take_owner_only_move() -> bool {
     owner_only_moves().take(std::time::Instant::now())
 }

@@ -50,6 +50,34 @@ impl ApiClient {
         Ok(response.json().await?)
     }
 
+    /// `GET /api/v1/shared-folders/{id}/legacy-keys` — every key row of an own folder that has no custody record:
+    /// `{"keys":[{"file_id","encrypted_file_key","is_folder"}]}`.
+    pub async fn legacy_folder_keys(&self, id: &str) -> anyhow::Result<serde_json::Value> {
+        Ok(self
+            .get_typed(&format!("/api/v1/shared-folders/{}/legacy-keys", encode(id)))
+            .await?)
+    }
+
+    /// `PUT /api/v1/shared-folders/{id}/key` with `rewrap` — the folder's first custody record together with all its key
+    /// rows (`keys`: item and wrap), all or nothing.
+    pub async fn upgrade_shared_folder_key(
+        &self,
+        id: &str,
+        wrapped: &str,
+        keys: &[(String, String)],
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.url(&format!("/api/v1/shared-folders/{}/key", encode(id)));
+        let rows: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|(file_id, wrap)| serde_json::json!({"file_id":file_id,"encrypted_file_key":wrap}))
+            .collect();
+        let body = serde_json::json!({
+            "owner_wrapped_folder_key":wrapped,"key_version":1,"format":"l7","rewrap":{"keys":rows}
+        });
+        let response = self.send_with_retry(|| self.client.put(&url).json(&body)).await?;
+        Ok(response.json().await?)
+    }
+
     pub async fn shared_folder_activity(&self, id: &str) -> anyhow::Result<serde_json::Value> {
         Ok(self
             .get_typed(&format!("/api/v1/shared-folders/{}/activity", encode(id)))

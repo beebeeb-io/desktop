@@ -49,8 +49,8 @@ pub enum BannerKind {
     Offline,
     /// New files in a folder the person shares are not shared yet (DW-0533): "the lowest of the board's lines".
     NotShared,
-    /// M11: a newer version is on offer (`shell::update_notice`). No frame draws this line in the window: DW-0781's
-    /// words in the one banner, last, since nothing is wrong with the files.
+    /// M11: a newer version is on offer (`shell::update_notice`, DW-U3): the one banner, last, since nothing is wrong
+    /// with the files.
     Update,
 }
 

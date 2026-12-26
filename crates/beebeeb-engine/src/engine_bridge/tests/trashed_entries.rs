@@ -187,3 +187,28 @@ fn an_item_the_server_lists_comes_back_with_the_first_list_after_the_update() {
     apply();
     assert_eq!(status(OLD), FileStatus::Trashing, "only that one list");
 }
+
+/// Of what its owner deleted, and of a share that ended: the copy with the person's change is a file of their own.
+#[test]
+fn a_changed_copy_of_a_shared_file_goes_to_the_top_of_the_sync_folder() {
+    let (_dir, db, root) = place();
+    let folder = root.join("Shared with me").join("Team");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), b"changed here").unwrap();
+    std::fs::write(root.join("Shared with me").join("b.txt"), b"changed too").unwrap();
+    let row = |id: &str, path: &str| crate::state_db::PrunedRow {
+        file_id: id.into(),
+        path: path.into(),
+        is_dir: false,
+        local_hash: Some(sha256_hex(b"as it was given")),
+        fetched_hash: None,
+        was_trashing: false,
+        disk: None,
+    };
+    let rows = [row(OLD, "Shared with me/Team/a.txt"), row(CHILD, "Shared with me/b.txt")];
+    remove_pruned_entries(&db, &root, &rows, &|_, _| LocalEntry::WhollyLocal);
+    let copy = |name: &str| std::fs::read(root.join(format!("{name} ({}).txt", device_word!()))).unwrap();
+    assert_eq!(copy("a"), b"changed here");
+    assert_eq!(copy("b"), b"changed too");
+    assert!(std::fs::read_dir(&folder).unwrap().next().is_none(), "nothing is added to the shared folder");
+}

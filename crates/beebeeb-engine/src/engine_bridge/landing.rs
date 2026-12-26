@@ -738,6 +738,7 @@ pub(super) fn office_owner_names(name: &str) -> Vec<String> {
 /// `<stem> (this PC 2)<ext>` and so on, never over an existing file. The bytes are written and
 /// flushed under an ignored temporary name first and linked to the final name only then, so the
 /// upload driver never sees a partial copy. Returns the copy and the SHA-256 of what it holds.
+/// A name with an unfinished ending gets the suffix after the whole name (`gear.part (this PC)`), so the copy is sent.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, String)> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -749,10 +750,15 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
         } else {
             format!(" ({} {n})", device_word!())
         };
-        let name = match ext {
+        let mut name = match ext {
             Some(ext) => format!("{stem}{suffix}.{ext}"),
             None => format!("{stem}{suffix}"),
         };
+        // The copy is a new file, and one with an unfinished ending is never sent: there the suffix comes after the whole name.
+        if is_left_out_only_when_new(&name) {
+            let whole = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            name = format!("{whole}{suffix}");
+        }
         let copy = dir.join(name);
         match move_no_replace(&temp, &copy) {
             Ok(()) => return Ok((copy, hash)),
@@ -836,6 +842,19 @@ pub(super) fn kept_copy_dir(db: &StateDb, sync_root: &Path, path: &Path, removed
         }
     }
     sync_root.to_path_buf()
+}
+
+/// Where the changed copy of the deleted entry at `path` goes: [`kept_copy_dir`]. One of something in "Shared with me"
+/// goes to the top of the sync folder: it is a file of the person's own from then on, and the share gets nothing new.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+fn deleted_copy_dir(db: &StateDb, sync_root: &Path, path: &Path, removed_dirs: &HashSet<PathBuf>) -> PathBuf {
+    let was_shared = relative_db_path(sync_root, path)
+        .is_some_and(|rel| crate::shared_container::shared_item_of(&rel).is_some());
+    if was_shared {
+        sync_root.to_path_buf()
+    } else {
+        kept_copy_dir(db, sync_root, path, removed_dirs)
+    }
 }
 
 /// Record a kept copy (review N9, N13): one review entry until it is dismissed, a tray activity
@@ -999,7 +1018,7 @@ pub(super) fn remove_pruned_entries(
         } else {
             local(&path, agreed.is_some())
         };
-        let copy_dir = kept_copy_dir(db, sync_root, &path, &removed_dirs);
+        let copy_dir = deleted_copy_dir(db, sync_root, &path, &removed_dirs);
         let kind = if row.is_dir {
             RemovedKind::Dir
         } else {
@@ -1166,7 +1185,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
             }
             Ownership::Unknown => continue,
         }
-        let copy_dir = kept_copy_dir(db, sync_root, &original, &removed_dirs);
+        let copy_dir = deleted_copy_dir(db, sync_root, &original, &removed_dirs);
         let agreed = Some(copy.copied_hash.as_str()).filter(|hash| !hash.is_empty());
         // Review F2: the engine's own remove queues no trash (`engine_remove` registers it).
         // Task 2191 (review-114 F-P1-4): an entry with no agreed content never trusts in sync.

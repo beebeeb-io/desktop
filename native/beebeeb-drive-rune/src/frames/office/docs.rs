@@ -274,6 +274,8 @@ const OUTLINE_W: f32 = 210.0;
 const PAGE_W: f32 = 520.0;
 /// The board's page is at least this tall at 100 %.
 const PAGE_MIN_H: f32 = 700.0;
+/// A heading's row in the outline.
+const OUTLINE_ROW_H: f32 = 23.0;
 /// The folded outline's strip.
 const STRIP_W: f32 = 44.0;
 
@@ -439,15 +441,14 @@ fn outline(doc: &DocBody, t: &Theme) -> El {
             .clip_rounded(0.0)
             .child(outline_close(false, t));
     }
-    let mut pane = col()
+    let theme = *t;
+    col()
         .key("ol")
         .role("navigation")
         .label("Outline")
         .w(OUTLINE_W)
         .h_full()
         .py(space::S12)
-        .px(space::S8)
-        .gap(space::S4)
         .fill(t.surface)
         .border_sides([0.0, kit::HAIR, 0.0, 0.0], t.separator)
         .border_layout()
@@ -456,46 +457,76 @@ fn outline(doc: &DocBody, t: &Theme) -> El {
             row()
                 .key("ol-head")
                 .w_full()
-                .px(space::S8)
+                .px(space::S16)
                 .pb(4.0)
                 .center_y()
                 .child(kit::label("ol-title", "OUTLINE", PANE_LABEL, t.text_tertiary))
                 .child(el().key("ol-head-gap").grow(1.0))
                 .child(outline_close(true, t)),
+        )
+        // The headings scroll under the pane's head when there are more than it is high. Only the rows in and near the
+        // window are built: a long document's headings cost nothing at a key or a scroll of its pages.
+        .child(
+            col()
+                .key("ol-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .pt(space::S4)
+                .px(space::S8)
+                .clip_rounded(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("ol-rows")
+                        .w_full()
+                        .gap(space::S4)
+                        .growth(rune::GrowthSpec::default())
+                        .virtual_rows(
+                            doc.view.outline.len(),
+                            OUTLINE_ROW_H + space::S4,
+                            |_: &State, i| std::borrow::Cow::Owned(format!("ol-{i}-row")),
+                            move |s: &State, i| outline_row(s, i, &theme),
+                        ),
+                ),
+        )
+}
+
+/// A heading's row in the outline, read from the open document as it comes into view.
+fn outline_row(s: &State, i: usize, t: &Theme) -> El {
+    let doc = match s.viewer.ui.as_ref().map(|ui| &ui.file.body) {
+        Some(viewers::source::Body::Doc(doc)) => doc,
+        _ => return el(),
+    };
+    let Some((level, title, page)) = doc.view.outline.get(i) else {
+        return el();
+    };
+    let here = i == doc.at;
+    let (style, ink, indent) = match (*level, here) {
+        (1, _) => (OUTLINE_TOP, t.text_secondary, 8.0),
+        (_, true) => (OUTLINE, t.text, 20.0),
+        (_, false) => (OUTLINE, t.text_secondary, 20.0),
+    };
+    let line = row()
+        .key(format!("ol-{i}-row"))
+        .role("link")
+        .label(format!("{title}, page {page}"))
+        .w_full()
+        .h(OUTLINE_ROW_H)
+        .pl(indent)
+        .center_y()
+        .radius(5.0)
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .on_press_tx(scroll::with_doc_tx(move |d| d.go_to_heading(i)))
+        .child(
+            kit::label(format!("ol-{i}"), title.clone(), style, ink)
+                .w(rune::text::advance(title, style))
+                .truncate()
+                .min_w(0.0),
         );
-    for (i, (level, title, page)) in doc.view.outline.iter().enumerate() {
-        let here = i == doc.at;
-        let (style, ink, indent) = match (*level, here) {
-            (1, _) => (OUTLINE_TOP, t.text_secondary, 8.0),
-            (_, true) => (OUTLINE, t.text, 20.0),
-            (_, false) => (OUTLINE, t.text_secondary, 20.0),
-        };
-        let at = i;
-        let mut line = row()
-            .key(format!("ol-{i}-row"))
-            .role("link")
-            .label(format!("{title}, page {page}"))
-            .w_full()
-            .h(23.0)
-            .pl(indent)
-            .center_y()
-            .radius(5.0)
-            .hover(t.hover)
-            .press(t.press)
-            .focusable(true)
-            .on_press_tx(scroll::with_doc_tx(move |d| d.go_to_heading(at)))
-            .child(
-                kit::label(format!("ol-{i}"), title.clone(), style, ink)
-                    .w(rune::text::advance(title, style))
-                    .truncate()
-                    .min_w(0.0),
-            );
-        if here {
-            line = line.fill(here_fill(t));
-        }
-        pane = pane.child(line);
-    }
-    pane
+    if here { line.fill(here_fill(t)) } else { line }
 }
 
 /// The page's size in points (width, height) as the file says, the board's A4 when it says nothing.
@@ -590,7 +621,7 @@ const PAGE_GAP: f32 = 16.0;
 
 #[path = "docs_live.rs"]
 mod live;
-use live::paper_live;
+use live::{ask_on_screen, paper_live};
 pub use live::{Asks, Live, asked_pages};
 
 #[path = "docs_scroll.rs"]
@@ -634,6 +665,14 @@ fn stage(
             let (lo, hi) = asked_pages(doc, live.screen.1);
             // Each page's top below the stage's top, from where the stage was last seen scrolled to.
             let view_y = doc.view_y();
+            // What is on the screen is asked before the pages above and below it.
+            let mut top = scroll::PAD_TOP;
+            for n in 1..=hi {
+                if n >= lo {
+                    ask_on_screen(n, doc, live, top - view_y);
+                }
+                top += box_pt(doc, n).1 + PAGE_GAP;
+            }
             let mut top = scroll::PAD_TOP;
             for n in 1..=count {
                 let h = box_pt(doc, n).1;

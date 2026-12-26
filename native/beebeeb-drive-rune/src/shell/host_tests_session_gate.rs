@@ -103,8 +103,29 @@ fn app() -> App {
         opened,
         forgotten,
     };
+    settle_until_still(&mut app);
     click(&mut app.rt, "row-6-date");
     app
+}
+
+/// Draws until two rounds after each other read nothing and changed no word (at most 60 s): what is read on a thread of
+/// its own, such as the list of accounts, is in the window before a test takes its starting point.
+fn settle_until_still(app: &mut App) {
+    let began = std::time::Instant::now();
+    // Not `record`: Search's source is asked for news at every frame of an open session.
+    let shown = |app: &App| (app.reads.load(Ordering::SeqCst), words(&app.rt));
+    let (mut before, mut unchanged) = (shown(app), 0);
+    while unchanged < 2 {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "the window did not come to rest"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        settle(&mut app.rt);
+        let now = shown(app);
+        unchanged = if now == before { unchanged + 1 } else { 0 };
+        before = now;
+    }
 }
 
 fn click(rt: &mut Runtime<State>, key: &str) {

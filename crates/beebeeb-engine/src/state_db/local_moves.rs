@@ -340,6 +340,37 @@ impl StateDb {
         tx.commit()?;
         Ok(waits)
     }
+
+    /// The folder `folder_id` is about to go to the Trash outside the queue: the moves out of it that wait for something
+    /// else than their turn or the connection are set right, as for a trash in the queue (`claim_operation`). What is
+    /// still to be sent after that keeps holding the folder ([`Self::has_unsent_move_out_of`]).
+    pub(crate) fn settle_waiting_moves_out_of(&self, folder_id: &str) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let waiting: Vec<String> = tx
+            .prepare_cached(&waiting_moves_out_sql())?
+            .query_map(params![folder_id], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for op_id in &waiting {
+            let to: Option<Option<String>> = tx
+                .prepare_cached("SELECT parent_id FROM operation_queue WHERE op_id = ?1")?
+                .query_row(params![op_id], |row| row.get(0))
+                .optional()?;
+            // Gone: the one before it was set right, and this one with it.
+            let Some(to) = to else {
+                continue;
+            };
+            // Such a move is put back where it began. This folder is not in the Trash yet, so the item would go back into
+            // it and be deleted along: the move stays, and holds the folder.
+            if cfg!(any(target_os = "macos", test))
+                && (folder_never_made_conn(&tx, to.as_deref())? || gone_or_in_trash_conn(&tx, to.as_deref())?)
+            {
+                continue;
+            }
+            unblock_move_out_conn(&tx, op_id, false, now_secs())?;
+        }
+        tx.commit()
+    }
 }
 
 /// [`StateDb::put_back_refused_rename`] in the caller's transaction.
@@ -1482,7 +1513,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(dir.path().join("state.db")).unwrap();
         let conn = db.0.lock().unwrap();
-        for (sql, id) in [(moves_before_trash_sql(), "trash"), (stopped_moves_out_sql(), "folder")] {
+        for (sql, id) in [
+            (moves_before_trash_sql(), "trash"),
+            (stopped_moves_out_sql(), "folder"),
+            (waiting_moves_out_sql(), "folder"),
+        ] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let steps = stmt.query_map(params![id], |row| row.get::<_, String>(3)).unwrap();
             let plan = steps.map(Result::unwrap).collect::<Vec<_>>().join("\n");
@@ -1587,6 +1622,69 @@ mod tests {
         assert_eq!(create.parent_id.as_deref(), Some("b"));
         assert_eq!(create.target_path.as_deref(), Some("B/x.txt"));
         assert!(!waits(&db, "trash"));
+    }
+
+    /// [`new_file_moved_out_of_a_deleted_folder`] before the delete: `a` is live, and no trash is queued.
+    fn new_file_moved_out_of_a_folder(db: &StateDb, refused: &str) {
+        new_file_moved_out_of_a_deleted_folder(db, refused);
+        db.remove_operation("trash").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE files SET status = 'cloud_only' WHERE file_id = 'a'", [])
+            .unwrap();
+    }
+
+    /// The delete of the folder in the window does not go through the queue: the new file there is no room for is made in
+    /// the folder it was moved to, and does not hold the one it left.
+    #[test]
+    fn the_window_can_delete_the_folder_a_refused_new_file_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_folder(&db, WAITS_FOR_SPACE);
+        assert!(db.has_unsent_move_out_of("a").unwrap());
+        db.settle_waiting_moves_out_of("a").unwrap();
+        assert!(!db.has_unsent_move_out_of("a").unwrap());
+        let create = db.get_operation("create").unwrap().unwrap();
+        assert_eq!(create.parent_id.as_deref(), Some("b"));
+        assert_eq!(create.payload_path.as_deref(), Some("/staged/x"), "its contents stay in the queue");
+    }
+
+    /// The first upload is tried again by itself: the server can have the file in the old folder, which stays held.
+    #[test]
+    fn a_move_that_is_on_its_way_still_holds_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_folder(&db, "the connection broke");
+        db.settle_waiting_moves_out_of("a").unwrap();
+        assert!(db.has_unsent_move_out_of("a").unwrap());
+        assert_eq!(db.get_operation("create").unwrap().unwrap().parent_id.as_deref(), Some("a"));
+        assert!(db.get_operation("move").unwrap().is_some());
+    }
+
+    /// The folder the file was moved to was refused: put back, the file would be deleted with the folder it left. It stays
+    /// where the person moved it, and the folder it left stays held.
+    #[test]
+    fn a_move_into_a_folder_that_is_never_made_is_not_put_back_into_the_folder_being_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        new_file_moved_out_of_a_folder(&db, WAITS_FOR_SPACE);
+        let make = PendingOperation {
+            kind: OperationKind::CreateFolder,
+            file_id: Some("b".into()),
+            target_path: Some("B".into()),
+            metadata_json: None,
+            ..move_op("make-b")
+        };
+        db.enqueue_operation(&make).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE operation_queue SET paused_reason = 'permission' WHERE op_id = 'make-b'", [])
+            .unwrap();
+        db.settle_waiting_moves_out_of("a").unwrap();
+        assert!(db.has_unsent_move_out_of("a").unwrap());
+        assert!(db.get_operation("move").unwrap().is_some());
+        let row = db.get_file("x").unwrap().unwrap();
+        assert_eq!((row.path.as_str(), row.parent_id.as_deref()), ("B/x.txt", Some("b")));
     }
 
     /// The first upload stopped: the delete of the old folder does not wait for it. It is for the new folder, and what is

@@ -50,14 +50,7 @@ fn offline_card(key: &str, title: &str, sub: &str, on: bool, t: &Theme) -> El {
 /// Who can open this item of a shared folder, and the button that opens its folder's question (DW-0524, DW-0535b).
 /// Keys: `only-note`, `only-note-icon`, `only-note-line`, `only-share-box`, `only-share-btn`.
 fn only_yours_note(note: Note, t: &Theme) -> El {
-    let (wash, ink) = banner::tone(banner::Tone::Neutral, t);
-    let mut words = col()
-        .key("only-note-text")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(scale::space::S8)
-        .items_start()
-        .child(kit::label("only-note-line", note.line, banner::TEXT, t.text_secondary).wrap());
+    let mut words = note_words("only-note", note.line, t);
     if let Some((label, root)) = note.share {
         let keys = ButtonKeys {
             root: "only-share-box".into(),
@@ -71,8 +64,34 @@ fn only_yours_note(note: Note, t: &Theme) -> El {
             },
         ));
     }
+    note_box("only-note", words, t)
+}
+
+/// What the details say of an item that is somebody else's and not shared with this account yet (DW-0524c).
+fn closed_words(is_folder: bool) -> &'static str {
+    if is_folder {
+        "This folder isn't shared with you yet. Ask its owner to open Beebeeb and share it."
+    } else {
+        "This file isn't shared with you yet. Ask its owner to open Beebeeb and share it."
+    }
+}
+
+/// A note's words: its line, and room for a button under it. Keys: `<key>-text`, `<key>-line`.
+fn note_words(key: &str, line: impl Into<String>, t: &Theme) -> El {
+    col()
+        .key(format!("{key}-text"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(scale::space::S8)
+        .items_start()
+        .child(kit::label(format!("{key}-line"), line.into(), banner::TEXT, t.text_secondary).wrap())
+}
+
+/// The calm box of a note, with one person before its words. Keys: `<key>`, `<key>-icon`.
+fn note_box(key: &str, words: El, t: &Theme) -> El {
+    let (wash, ink) = banner::tone(banner::Tone::Neutral, t);
     row()
-        .key("only-note")
+        .key(key.to_string())
         .w_full()
         .px(scale::space::S12)
         .py(scale::space::S9)
@@ -80,15 +99,23 @@ fn only_yours_note(note: Note, t: &Theme) -> El {
         .items_start()
         .radius(radius::LG)
         .fill(wash)
-        .child(kit::glyph("only-note-icon", &icons_files::ONE_PERSON, 16.0, ink))
+        .child(kit::glyph(format!("{key}-icon"), &icons_files::ONE_PERSON, 16.0, ink))
         .child(words)
 }
 
 /// The width of `ui::detail_pane`'s pane, kept free while nothing is selected.
 const PANE_W_EMPTY: f32 = 284.0;
 
-/// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar.
-pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Option<bool>, t: &Theme) -> El {
+/// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar. `not_shared_yet`: the item is
+/// somebody else's and has no name or content here, so the pane says who can share it and offers nothing that needs
+/// them. `offers_offline`: what is in this folder can be kept on this PC (`State::offers_offline`).
+pub fn details_pane(
+    item: Option<(&DriveItem, Details, Option<Note>)>,
+    pin: Option<bool>,
+    not_shared_yet: bool,
+    offers_offline: bool,
+    t: &Theme,
+) -> El {
     let Some((item, d, note)) = item else {
         // Its place stays, bare: the list must not shrink under the pointer when a click selects a row, or
         // the second click of a double-click lands on the pane that just opened and the row never opens.
@@ -134,7 +161,8 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
         facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
     }
 
-    let offline = offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t);
+    let offline = (offers_offline && !not_shared_yet)
+        .then(|| offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t));
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no
     // box. It is a child of the panel like the card above it and the two buttons below it.
     let free_up = on_this_pc.then(|| {
@@ -190,11 +218,16 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
         .child(encrypted_badge(encrypted_words(&item.name, item.is_folder), t))
         .children(newer)
         .children(note.map(|note| only_yours_note(note, t)))
+        .children(not_shared_yet.then(|| {
+            let words = note_words("closed-note", closed_words(item.is_folder), t);
+            note_box("closed-note", words, t)
+        }))
         .child(facts)
-        .child(offline)
+        .children(offline)
         .children(free_up)
         .children(pin_row)
-        .child(
+        // Neither can be done with an item that has no name and no content here.
+        .children((!not_shared_yet).then(|| {
             row()
                 .key("detail-actions")
                 .gap(scale::space::S8)
@@ -206,6 +239,6 @@ pub fn details_pane(item: Option<(&DriveItem, Details, Option<Note>)>, pin: Opti
                 .children((!item.is_folder).then(|| {
                     action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
                         .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413")))
-                })),
-        )
+                }))
+        }))
 }

@@ -2,10 +2,11 @@
 //! side of the web client's `owner-upload-key.ts`, up to the question.
 //!
 //! [`EngineBridge::for_members`] decides at the person's own change, before it is queued, which shared folders it goes
-//! into, and [`EngineBridge::owe_member_keys`] writes that down (`state_db/share_keys.rs`, ids only). Nothing here
-//! sends a key: what is owed is only noted, and the window (`crate::app::shares_api::files_only_yours`) asks and
-//! shares exactly what it showed (`crate::app::shares_api::share_these`). Nothing that the server reports adds an
-//! item: no listing, no sync change and no move made elsewhere.
+//! into, and [`EngineBridge::owe_member_keys`] writes that down (`state_db/share_keys.rs`, ids only). What was there
+//! already, or came from the web, a phone or another computer, is noted by comparing the folder with the keys it holds
+//! ([`EngineBridge::look_for_own_shared_folders`]). Nothing here sends a key: what is owed is only noted, and the window
+//! (`crate::app::shares_api::files_only_yours`) asks and shares exactly what it showed
+//! (`crate::app::shares_api::share_these`).
 //!
 //! The hooks of the person's own changes (create, move, upload) are in `engine_bridge/finder_create.rs`,
 //! `engine_bridge/finder_edit.rs` and `engine_bridge/upload.rs`.
@@ -14,15 +15,17 @@ use super::*;
 use crate::engine_bridge::{EngineBridge, error_http_status};
 
 /// The most folders a walk up goes through.
-const MOST_FOLDERS_UP: usize = 256;
-/// The most folders asked about in one look for shared ones.
+pub(super) const MOST_FOLDERS_UP: usize = 256;
+/// The most folders asked about in one look for shared ones, and the most compared in one.
 const MOST_ASKED: usize = 50;
 /// Between two looks for folders this account shared on another device.
 const LOOK_EVERY_SECS: i64 = 10 * 60;
 /// After a pass that did not read everything.
 const LOOK_AGAIN_SECS: i64 = 60;
-/// Between two questions for the custody of one folder that had none.
+/// Between two questions for the custody of one folder that had none, and between two comparisons of one folder.
 const ASK_AGAIN_SECS: i64 = 60 * 60;
+/// What changed this short ago is not compared yet: the device that sent it may still be storing its key.
+const SETTLES_IN_SECS: i64 = 10 * 60;
 
 /// What the passes remember while the engine runs.
 #[derive(Default)]
@@ -31,11 +34,18 @@ pub(crate) struct MemberKeyPasses {
     looked_at: Option<i64>,
     /// The last pass that did not.
     failed_at: Option<i64>,
-    /// Folders without custody, and when they were asked.
+    /// Folders whose custody was not there or did not open, and when they were asked.
     without: HashMap<String, i64>,
+    /// Folders whose content was compared with the keys they hold, and when.
+    compared: HashMap<String, i64>,
     /// The engine's own tests count requests: only a test about these passes has them.
     #[cfg(test)]
     pub(crate) in_this_test: bool,
+}
+
+/// Whether what was done `at` is less than [`ASK_AGAIN_SECS`] ago.
+fn lately(at: Option<&i64>, now: i64) -> bool {
+    at.is_some_and(|at| now >= *at && now.saturating_sub(*at) < ASK_AGAIN_SECS)
 }
 
 /// The shared folders an item goes into by the person's own change.
@@ -179,7 +189,8 @@ impl EngineBridge {
     }
 
     /// Learns which of the account's folders were shared on another device, from the one list of the invites it sent
-    /// and of its folder links, and a folder's custody record. Reads only.
+    /// and of its folder links, and a folder's custody record. A folder without one gets it (`upgrade.rs`); that is
+    /// all this writes to the service, and nobody gets an item through it. Then notes what those folders hold no key of.
     pub(super) async fn look_for_own_shared_folders(&self, now: i64) {
         #[cfg(test)]
         if !self.member_keys().in_this_test {
@@ -232,12 +243,7 @@ impl EngineBridge {
         }
         let mut asked = 0;
         for id in &folders {
-            let lately = self
-                .member_keys()
-                .without
-                .get(id)
-                .is_some_and(|at| now >= *at && now.saturating_sub(*at) < ASK_AGAIN_SECS);
-            if lately
+            if lately(self.member_keys().without.get(id), now)
                 || self.db().has_seen_folder_custody(id)?
                 || self.db().get_file(id)?.is_none()
             {
@@ -258,7 +264,13 @@ impl EngineBridge {
                         .flatten()
                         .is_some_and(|wrap| keys::unwrap_folder_custody(&master, id, &wrap).is_ok())
                 }
-                Err(error) if custody_absent(&error) => false,
+                Err(error) if custody_absent(&error) => match self.give_folder_its_record(&scope, id, &body).await {
+                    Ok(given) => given,
+                    Err(error) => {
+                        missed.get_or_insert(error);
+                        continue;
+                    }
+                },
                 Err(error) => {
                     missed.get_or_insert(error);
                     continue;
@@ -270,7 +282,53 @@ impl EngineBridge {
                 self.member_keys().without.insert(id.clone(), now);
             }
         }
+        let mut looked = 0;
+        for id in &folders {
+            if lately(self.member_keys().compared.get(id), now)
+                || !self.db().has_seen_folder_custody(id)?
+                || self
+                    .db()
+                    .get_file(id)?
+                    .is_none_or(|row| row.status == crate::state_db::FileStatus::Trashing)
+            {
+                continue;
+            }
+            if looked >= MOST_ASKED {
+                missed.get_or_insert_with(|| anyhow::anyhow!("more folders to compare"));
+                break;
+            }
+            looked += 1;
+            let compared = self.owe_what_was_there(&scope, id, now).await;
+            scope.check()?;
+            match compared {
+                Err(error) if !custody_absent(&error) => {
+                    missed.get_or_insert(error);
+                }
+                // Noted, or the service has no list of keys for this folder: there is nothing to compare with.
+                _ => {
+                    self.member_keys().compared.insert(id.clone(), now);
+                }
+            }
+        }
         missed.map_or(Ok(()), Err)
+    }
+
+    /// Notes the account's own items in the shared folder `root` that the folder holds no key of. One that is noted
+    /// already stays as it is, its answer too, so the person is asked once about each.
+    async fn owe_what_was_there(&self, scope: &AccountScope<'_>, root: &str, now: i64) -> anyhow::Result<()> {
+        let revision = self.db().account_revision();
+        let stored = scope.inventory(root).await?;
+        scope.check()?;
+        let stored: HashSet<&str> = stored.iter().filter_map(|key| key["file_id"].as_str()).collect();
+        let mut there = self.db().own_items_in(root, now.saturating_sub(SETTLES_IN_SECS))?;
+        there.retain(|id| {
+            !stored.contains(id.as_str()) && matches!(class_of(id), Ok(ItemClass::Owner)) && !self.is_request_row(id)
+        });
+        if !there.is_empty() {
+            self.db()
+                .owe_left_out_share_keys(root, there.iter().map(String::as_str), revision)?;
+        }
+        Ok(())
     }
 }
 
@@ -283,15 +341,13 @@ pub(crate) fn provable_key(
     kind: ItemKind,
     made_here: bool,
 ) -> anyhow::Result<Option<FileKey>> {
-    if class_of(id)? != ItemClass::Owner
-        || db.get_owned_key_record(id)?.is_some_and(|record| record.request_row)
-    {
+    if class_of(id)? != ItemClass::Owner {
         return Ok(None);
     }
     let Some(record) = db.get_owned_key_record(id)? else {
         return Ok(made_here.then(|| beebeeb_core::kdf::derive_file_key(master, id.as_bytes())));
     };
-    if record.blocked_fingerprint.is_some() || !record.name_encrypted.starts_with('{') {
+    if record.request_row || record.blocked_fingerprint.is_some() || !record.name_encrypted.starts_with('{') {
         return Ok(None);
     }
     let resolved = keys::resolve_owned_key(master, id, kind, None, None, &record.name_encrypted, None);

@@ -196,21 +196,17 @@ impl EngineBridge {
         // they are removed by class and by the root's local subtree; the class
         // filter is the discriminator, not the item kind.
         let root_path = self.db().get_file(folder_id).ok().flatten().map(|entry| entry.path);
-        let prefix = root_path.map(|path| format!("{path}/"));
-        let earlier_owner_ids: Vec<String> = self
-            .db()
-            .list_files()
+        let earlier_owner_ids: Vec<String> = root_path
+            .and_then(|path| self.db().ids_below(&path).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|entry| prefix.as_ref().is_some_and(|prefix| entry.path.starts_with(prefix)))
-            .map(|entry| entry.file_id)
             .filter(|id| beebeeb_core::item_id::item_class(id).ok() == Some(beebeeb_core::item_id::ItemClass::Owner))
             .collect();
         let removals: Vec<String> = self
             .db()
-            .list_owned_key_records()?
+            .owned_key_records_of_root(folder_id)?
             .into_iter()
-            .filter(|r| r.shared_root_id.as_deref() == Some(folder_id) && !current.contains(&r.file_id))
+            .filter(|r| !current.contains(&r.file_id))
             .map(|r| r.file_id)
             .chain(earlier_owner_ids.into_iter().filter(|id| !current.contains(id)))
             .collect();

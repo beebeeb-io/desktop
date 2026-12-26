@@ -75,6 +75,9 @@ pub struct EditUi {
     /// The helper restarted with nothing typed since the last save: the document is the saved copy, so there is
     /// nothing unsaved and Save stays off until an edit changes it.
     pub restored_clean: bool,
+    /// Save was pressed over words being typed in a cell: the revision before they were sent. The save is asked when the
+    /// editor answered them, however long a large workbook takes to.
+    pub save_typed: Option<u64>,
 }
 
 impl EditUi {
@@ -104,11 +107,17 @@ impl EditUi {
             restore_asked: false,
             restored_by_you: false,
             restored_clean: false,
+            save_typed: None,
         }
     }
 
     pub fn unsaved(&self) -> bool {
         self.content != self.saved_content
+    }
+
+    /// A Save was pressed over words being typed in a cell, and the editor has not answered them yet: it is still to be asked.
+    pub fn save_waits(&self) -> bool {
+        !self.stopped && self.save_typed.is_some()
     }
 
     /// The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing of the
@@ -121,6 +130,7 @@ impl EditUi {
         self.restored = Some(at);
         self.restored_by_you = std::mem::take(&mut self.restore_asked);
         self.restored_clean = saved && !self.restored_by_you;
+        self.save_typed = None;
         self.revision = 0;
         self.content = 0;
         if self.restored_clean {
@@ -156,13 +166,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let Some(mut edit) = ui.office.edit.take() else { return false };
     let mut changed = edit.has_keyboard != focused;
     edit.has_keyboard = focused;
+    let mut save = false;
     loop {
         let (source, id) = ui.edit_source();
         let id = id.to_string();
         let Some(answer) = source.poll_edit(&id) else { break };
         changed = true;
         match answer {
-            EditAnswer::Edited(e) => edit.apply(&e),
+            EditAnswer::Edited(e) => {
+                save |= edit.save_typed.take_if(|before| e.revision > *before).is_some();
+                edit.apply(&e);
+            }
             EditAnswer::Clip { text, html } => edit.clip = Some((text, html)),
             EditAnswer::Layouts(names) => edit.layouts = names,
             EditAnswer::Stopped => edit.stopped = true,
@@ -174,6 +188,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     ui.office.edit = Some(edit);
+    changed |= sheet::give_back(ui, tx);
+    if save {
+        ui.office_save_kept();
+    }
     clipboard::flush_clip(s, tx);
     changed
 }

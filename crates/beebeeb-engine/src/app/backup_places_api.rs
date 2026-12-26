@@ -8,6 +8,8 @@
 //! - The roots are read strictly: a database that cannot be read is an error, never "outside the tree" (that would
 //!   allow every change). Ids only: no name and no path leave this module.
 //! - `this_pc` comes from the account's own backup layout (the device folder it resolved), never from a name.
+//! - What the window says of somebody else's items is read in the same pass: that the folder is (in) a share, that it
+//!   is to be looked at only, and which of its rows are not shared with this account yet.
 //!
 //! BLOCKS on the database: a worker's, once per folder shown, never a draw's. No network. Must not: log a name, a
 //! path or an id.
@@ -20,7 +22,8 @@ use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 use crate::backup_actions::{Action, Subject, Verdict, verdict};
 use crate::backup_protect::BackupsTree;
-use crate::state_db::{FileEntry, StateDb};
+use crate::finder_show::SHARED_WITH_ME_PSEUDO_FOLDER;
+use crate::state_db::{FileEntry, FileStatus, StateDb};
 
 #[cfg(test)]
 #[path = "backup_places_api_tests.rs"]
@@ -51,6 +54,11 @@ pub struct BackupPlaces {
     pub of_folder: BackupPlace,
     /// The folder is one someone shared to be looked at only (or is in one): nothing in it can be added or changed.
     pub shared_read_only: bool,
+    /// The folder is one someone else shared, or is in one ("Shared with me" itself too).
+    pub in_share: bool,
+    /// The ids of the rows someone else shared whose name does not open here and that have no copy on this PC: not shared
+    /// with this account yet.
+    pub not_shared_yet: HashSet<String>,
     /// Each row listed in the folder (hidden rows left out), with its place.
     pub rows: Vec<(String, BackupPlace)>,
 }
@@ -101,21 +109,57 @@ impl<C: CredentialStores> Engine<C> {
             return Err(LocalStateRefused::SessionChanged);
         }
         let folder = folder_id.map(str::to_string);
-        let ((of_folder, rows), shared_read_only) = state.with(|db| {
+        state.with(|db| {
             let shared_read_only = match folder_id {
                 Some(id) => crate::file_ops::is_shared_read_only(db, id).map_err(|_| LocalStateRefused::Unreadable)?,
                 None => false,
             };
-            Ok((read_places(db, folder_id)?, shared_read_only))
-        })??;
-        Ok(BackupPlaces {
-            session,
-            folder,
-            of_folder,
-            shared_read_only,
-            rows,
-        })
+            let in_share = match folder_id {
+                Some(id) => id == SHARED_WITH_ME_PSEUDO_FOLDER || is_shared(db, id)?,
+                None => false,
+            };
+            let (of_folder, rows) = read_places(db, folder_id)?;
+            let mut not_shared_yet = HashSet::new();
+            for (id, _) in &rows {
+                if is_closed(db, id)? {
+                    not_shared_yet.insert(id.clone());
+                }
+            }
+            Ok(BackupPlaces {
+                session,
+                folder,
+                of_folder,
+                shared_read_only,
+                in_share,
+                not_shared_yet,
+                rows,
+            })
+        })?
     }
+}
+
+/// Whether the item is one someone else shared, or is in one.
+fn is_shared(db: &StateDb, id: &str) -> Result<bool, LocalStateRefused> {
+    let contract = db
+        .get_file_contract_state(id)
+        .map_err(|_| LocalStateRefused::Unreadable)?;
+    Ok(contract.is_some_and(|contract| contract.is_shared()))
+}
+
+/// Somebody else's, its name does not open here, and no copy of it is on this PC: not shared with this account yet. The
+/// same mark on a file with a copy here says that a newer version, or the share's keys, do not open now.
+fn is_closed(db: &StateDb, id: &str) -> Result<bool, LocalStateRefused> {
+    if !db.name_unreadable(id).map_err(|_| LocalStateRefused::Unreadable)? {
+        return Ok(false);
+    }
+    let contract = db.get_file_contract_state(id).map_err(|_| LocalStateRefused::Unreadable)?;
+    let Some(contract) = contract.filter(|contract| contract.is_shared()) else {
+        return Ok(false);
+    };
+    let row = db.get_file(id).map_err(|_| LocalStateRefused::Unreadable)?;
+    let copy_here = contract.local_hash.is_some()
+        || row.is_some_and(|row| !row.is_dir() && row.status == FileStatus::Local);
+    Ok(!copy_here)
 }
 
 type Read = (BackupPlace, Vec<(String, BackupPlace)>);

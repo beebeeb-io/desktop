@@ -555,6 +555,42 @@ pub struct DeletionRefused {
     pub confirmation: Option<StepUp>,
 }
 
+/// A call of the pages that delete the account ([`AccountSource::deletion_call`]): the method of the same meaning, as a
+/// value.
+pub enum DeletionCall<'a> {
+    /// `step_up` for [`Purpose::DeleteAccount`]: step 1, and the password asked over a cancel or an undo.
+    Password(Password<'a>),
+    /// `request_deletion`.
+    Link {
+        confirmation: StepUp,
+        code: &'a str,
+        store_renewal_known: bool,
+    },
+    /// `deletion_link_used`.
+    LinkUsed,
+    /// `cancel_deletion_request`.
+    Cancel(StepUp),
+    /// `undo_deletion`.
+    Undo(StepUp),
+}
+
+/// How a [`DeletionCall`] ended.
+pub enum DeletionAnswered {
+    Password(Result<StepUp, Refused>),
+    Link(Result<(), DeletionRefused>),
+    LinkUsed(bool),
+    /// A cancel or an undo: how the deletion stands after it.
+    Ended(Result<Deletion, Refused>),
+}
+
+/// What a press that made a [`DeletionCall`] got.
+pub enum DeletionStarted {
+    /// The answer: from a source that answers at once, or because nothing could be sent.
+    Now(DeletionAnswered),
+    /// It is out, under this number: its answer comes through [`AccountSource::deletion_answer`].
+    Later(u64),
+}
+
 /// Why an email change did not start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmailRefused {
@@ -908,6 +944,32 @@ pub trait AccountSource {
     /// (the time to undo it has passed). `Err`: nothing changed (`Unconfirmed`: not known). The confirmation is used
     /// up either way.
     fn undo_deletion(&mut self, confirmation: StepUp) -> Result<Deletion, Refused>;
+    /// The pages' way to the deletion's calls above (and to the step-up for one): a source that asks Beebeeb on a worker
+    /// answers [`DeletionStarted::Later`], so the window goes on while the password is proven and Beebeeb answers. This
+    /// body answers at once.
+    fn deletion_call(&mut self, call: DeletionCall<'_>) -> DeletionStarted {
+        DeletionStarted::Now(match call {
+            DeletionCall::Password(password) => {
+                DeletionAnswered::Password(self.step_up(password, Purpose::DeleteAccount))
+            }
+            DeletionCall::Link {
+                confirmation,
+                code,
+                store_renewal_known,
+            } => DeletionAnswered::Link(self.request_deletion(confirmation, code, store_renewal_known)),
+            DeletionCall::LinkUsed => DeletionAnswered::LinkUsed(self.deletion_link_used()),
+            DeletionCall::Cancel(confirmation) => DeletionAnswered::Ended(self.cancel_deletion_request(confirmation)),
+            DeletionCall::Undo(confirmation) => DeletionAnswered::Ended(self.undo_deletion(confirmation)),
+        })
+    }
+    /// The answer of the call that was started last, once, with its number. It always comes, whatever became of the
+    /// session.
+    fn deletion_answer(&mut self) -> Option<(u64, DeletionAnswered)> {
+        None
+    }
+    /// An answer no page waited for any more (the page was left): what the source kept for it goes, and a link that went
+    /// out is said where the person is.
+    fn deletion_unseen(&mut self, _answered: DeletionAnswered) {}
 
     // ---- Approving a sign-in from another device (DW-A11 to DW-A17). Every method has a body
     // that answers "nothing waits", so a source that does not know them yet keeps compiling.
@@ -915,6 +977,20 @@ pub trait AccountSource {
     /// for the call; it is never logged and never kept.
     fn find_sign_in_request(&mut self, _code: &str) -> Lookup {
         Lookup::NotFound
+    }
+    /// [`Self::find_sign_in_request`] for the code page. `None`: Beebeeb is asked on a worker, so the window goes on, and
+    /// the answer comes through [`Self::lookup_answer`]. This body answers at once.
+    fn look_up_sign_in(&mut self, code: &str) -> Option<Lookup> {
+        Some(self.find_sign_in_request(code))
+    }
+    /// The answer of the lookup that was started last, once. It always comes, whatever became of the session.
+    fn lookup_answer(&mut self) -> Option<Lookup> {
+        None
+    }
+    /// Whether `code` is the code of the request `request` that is under review. A source that holds the request answers
+    /// from it and asks nobody.
+    fn is_code_of(&mut self, request: &str, code: &str) -> bool {
+        matches!(self.find_sign_in_request(code), Lookup::Found(found) if found.id() == request)
     }
     /// Engine: the request `request` that a notification announced (DW-A11), if it still
     /// waits. No code.
@@ -939,6 +1015,16 @@ pub trait AccountSource {
     /// Engine: end the request with nothing shared.
     fn deny_sign_in(&mut self, _request: &str) -> Denial {
         Denial::Expired
+    }
+    /// [`Self::deny_sign_in`] for the review. `None`: Beebeeb is told on a worker, so the window goes on, and how it ended
+    /// comes through [`Self::denial_answer`]. This body answers at once.
+    fn deny_in_review(&mut self, request: &str) -> Option<Denial> {
+        Some(self.deny_sign_in(request))
+    }
+    /// How the denial that was started last ended, once, with the id of its request. It always comes, whatever became of
+    /// the session.
+    fn denial_answer(&mut self) -> Option<(String, Denial)> {
+        None
     }
     /// Engine: the request under review ran out (`Expired`) or was answered elsewhere.
     fn sign_in_request_gone(&mut self, _request: &str) -> Option<Denial> {

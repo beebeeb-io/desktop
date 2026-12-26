@@ -86,6 +86,8 @@ pub struct EngineBridge {
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
+    /// How the last look through each shared folder left it ([`shared_roots::LookedThrough`]).
+    looked_through: std::sync::Mutex<HashMap<String, shared_roots::LookedThrough>>,
     /// Which own folders are shared, for the notes of new and moved items.
     pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::publish::MemberKeyPasses>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from
@@ -195,6 +197,7 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+pub(crate) use operations::new_change_is_due;
 mod beside_pull; // The change log read while a long queue step sends.
 pub use beside_pull::OpsPage;
 mod send_lanes; // Several queued changes at once: which may start beside which.
@@ -203,6 +206,8 @@ mod release_refused;
 mod refused_deletes;
 pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
+mod line_waits; // What a gone connection made wait is due once it is back.
+pub(crate) use line_waits::line_is_back;
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;

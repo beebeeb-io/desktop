@@ -30,6 +30,22 @@ pub struct Declared {
     pub frames: u32,
 }
 
+/// A still photo wider or higher than this is drawn from half its size: what is left is still more than a window on a
+/// 5K display has room for.
+const HALVED_OVER: u32 = 7_680;
+/// And of more pixels than this (a long panorama has too few to halve).
+const HALVED_PIXELS: u64 = 30_000_000;
+
+impl Declared {
+    /// Whether it is drawn from half its size (a 48-megapixel photo is: a quarter of the memory, and no difference in
+    /// the window).
+    pub fn drawn_at_half(&self) -> bool {
+        self.frames == 1
+            && self.width.max(self.height) > HALVED_OVER
+            && u64::from(self.width) * u64::from(self.height) > HALVED_PIXELS
+    }
+}
+
 /// Why a file is not decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {

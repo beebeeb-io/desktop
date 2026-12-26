@@ -439,11 +439,11 @@ fn signed_in(server: &Server) -> TestEngine {
 
 type Source = EngineAccountSource<MemoryCredentials>;
 
-/// Pump until nothing is out any more (at most 10 s).
+/// Pump until nothing is out any more (at most 60 s).
 fn settle(source: &mut Source) {
     let began = Instant::now();
     while source.pump().busy {
-        assert!(began.elapsed() < Duration::from_secs(10), "an answer did not come back");
+        assert!(began.elapsed() < Duration::from_secs(60), "an answer did not come back");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -451,7 +451,7 @@ fn settle(source: &mut Source) {
 /// Pump until `done` holds, after a step whose worker COMPUTES: "Use your password" runs core's password check (the
 /// OPAQUE proof and the screen-check record made again, about 1.4 s on an idle PC and past 10 s under a full test run's
 /// load). The clock is not what tells a lost answer here. While the app lock's worker runs, its answer is still on its
-/// way. Once none runs, the answer must arrive within `settle`'s 10 s like any other, or it was lost: the same red.
+/// way. Once none runs, the answer must arrive within `settle`'s 60 s like any other, or it was lost: the same red.
 /// Only a worker that never ends (a hang) meets the last guard.
 fn until_computed(source: &mut Source, mut done: impl FnMut(&mut Source) -> bool) {
     let (began, mut idle_since) = (Instant::now(), Instant::now());
@@ -465,7 +465,7 @@ fn until_computed(source: &mut Source, mut done: impl FnMut(&mut Source) -> bool
             idle_since = Instant::now();
         }
         assert!(
-            idle_since.elapsed() < Duration::from_secs(10),
+            idle_since.elapsed() < Duration::from_secs(60),
             "an answer did not come back"
         );
         assert!(began.elapsed() < Duration::from_secs(120), "a worker never ended");

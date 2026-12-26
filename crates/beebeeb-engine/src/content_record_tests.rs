@@ -200,3 +200,47 @@ fn a_new_version_of_a_v1_file_is_v2_under_the_unrecorded_pin() {
     assert!(record.version.is_some());
     assert_eq!(read_whole(record, &frames).unwrap(), PLAIN);
 }
+
+const DAY: i64 = 1_718_444_096_000;
+
+fn with_day(sealed: &str, day: i64) -> String {
+    beebeeb_core::encrypt::add_name_day(&key(), sealed, day).unwrap()
+}
+
+/// The day a photo was taken stays through a rename and through a new version of the file, and the
+/// content still opens. Mutant: a seal from the pin and the commitment alone drops the day.
+#[test]
+fn a_rename_and_a_next_version_keep_the_day() {
+    let (frames, sealed) = v2_upload(PLAIN, "beach.jpg", None);
+    let before = record_of(&with_day(&sealed, DAY));
+    assert_eq!(before.taken_ms, Some(DAY));
+
+    let renamed = record_of(&before.seal_name(&key(), "sea.jpg", Some("image/jpeg")).unwrap());
+    assert_eq!(renamed, before);
+    assert_eq!(read_whole(renamed, &frames).unwrap(), PLAIN);
+
+    let (next_frames, next_sealed) = v2_upload(b"the second version", "beach.jpg", Some(1));
+    let version = record_of(&next_sealed).version.unwrap();
+    let next = record_of(
+        &before
+            .seal_name_for_version(&key(), "beach.jpg", Some("image/jpeg"), version)
+            .unwrap(),
+    );
+    assert_eq!((next.version, next.taken_ms), (Some(version), Some(DAY)));
+    assert_eq!(read_whole(next, &next_frames).unwrap(), b"the second version");
+}
+
+/// A day core does not write (after the year 2200) never holds up a version: the name goes without it.
+#[test]
+fn a_day_that_can_not_be_written_leaves_the_name_without_one() {
+    let (_, sealed) = v2_upload(PLAIN, "beach.jpg", None);
+    let record = record_of(&sealed);
+    let odd = ContentRecord {
+        taken_ms: Some(i64::MAX),
+        ..record
+    };
+    let next = odd
+        .seal_name_for_version(&key(), "beach.jpg", None, record.version.unwrap())
+        .unwrap();
+    assert_eq!(record_of(&next), record);
+}

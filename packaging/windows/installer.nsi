@@ -457,7 +457,7 @@ Function PageReinstall
     nsDialogs::Create 1018
     Pop $R4
     ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
-    ${NSD_CreateLabel} 0 0 100% 60u "$(msiIsReplacedLong)"
+    ${NSD_CreateLabel} 0 0 100% 120u "$(msiIsReplacedLong)"
     Pop $R1
     nsDialogs::Show
   ${Else}

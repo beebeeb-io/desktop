@@ -758,7 +758,14 @@ pub fn window_live(s: &State, cx: &mut Cx<State>, ui: &Ui, deck: &DeckBody, live
             dpi,
         }))
     };
-    window_with(s, cx, ui, deck, &thumb, &stage)
+    // The renderer draws in the order it is asked: the slide on the stage before the strip's thumbnails.
+    let _ = stage(deck.view.current);
+    let window = window_with(s, cx, ui, deck, &thumb, &stage);
+    // And the next slide after those: a step to it shows it at once, not a white page first.
+    if deck.view.current < deck.view.count {
+        let _ = stage(deck.view.current + 1);
+    }
+    window
 }
 
 fn window_with(
@@ -941,14 +948,20 @@ pub fn present_ask_zoom(screen: (f32, f32), dpi: u16) -> u16 {
 
 /// Present for a deck the Office engine renders: the slide's own pixels asked within the screen's physical size
 /// and the engine's cap, drawn at the screen's fit, never the fixture's words. While the picture comes the screen is
-/// black.
+/// black; the next slide is asked behind it, so a step shows it at once.
 pub fn present_live(cx: &mut Cx<State>, deck: &DeckBody, live: &Live) -> El {
     let zoom = present_zoom(live.screen);
-    let pixels = live.asks.get(OfficePicture::Page {
-        page: deck.view.current - 1,
-        zoom_pct: present_ask_zoom(live.screen, live.dpi),
-        dpi: live.dpi,
-    });
+    let ask = |n: u32| {
+        live.asks.get(OfficePicture::Page {
+            page: n - 1,
+            zoom_pct: present_ask_zoom(live.screen, live.dpi),
+            dpi: live.dpi,
+        })
+    };
+    let pixels = ask(deck.view.current);
+    if deck.view.current < deck.view.count {
+        let _ = ask(deck.view.current + 1);
+    }
     let slide = match pixels {
         Some(p) => {
             let (w, h) = slide_box(deck.view.page_pt, zoom);

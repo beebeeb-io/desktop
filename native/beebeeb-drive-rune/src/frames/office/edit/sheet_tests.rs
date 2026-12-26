@@ -543,9 +543,10 @@ fn office_sheets_f2_and_a_double_press_edit_the_cells_own_words() {
     rig.settle();
     assert_eq!(rig.editing().map(|e| e.cell), Some(Cell { row: 1, col: 0 }));
     assert_eq!(rig.typed(), "Item 2");
-    // Kept as it is, it is still one SetCell (Excel does the same).
+    // Kept as it is, nothing is sent: a cell can hold more than it shows.
     rig.key(Key::Enter);
-    assert_eq!(rig.sets(), [(1, 0, "Item 2".to_string())]);
+    assert_eq!(rig.editing(), None);
+    assert!(rig.sets().is_empty());
 }
 
 #[test]
@@ -658,7 +659,7 @@ fn office_sheets_the_formula_bar_escape_cancels() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn office_sheets_a_tab_press_drops_words_typed_on_the_other_sheet() {
+fn office_sheets_another_sheet_under_the_editor_drops_its_words() {
     let mut rig = rig();
     rig.click(7, 1);
     rig.text("s");

@@ -1,19 +1,13 @@
 //! Find in a PDF (DW-1506), from the PDF's own text. Part of [`EngineViewerSource`]
-//! (`viewer.rs`), which hands `finds` and `find` here.
+//! (`viewer.rs`), which hands `finds`, `find_later` and `found` here.
 //!
 //! The text is read on the worker that holds the document (`viewer_pdf_find.rs`), asked down the channel the pages
-//! are, and answered under a serial (`viewer_pages.rs`). The frame asks once when the words change and wants the
-//! answer then, so `find` waits for it, at most [`FIND_WAIT`]; a worker that is still busy past that gives
-//! nothing (the frame shows no matches: the limit is named in the pull request). What is found belongs to the
+//! are, and answered under a serial (`viewer_pages.rs`). The window never waits for it: the frame asks when the words
+//! change and takes the answer at a later poll (the worker wakes the window). What is found belongs to the
 //! opening it was asked for: the opening's end drops the channels, and an answer that comes after it has nowhere to go.
 //! Must not: log the words asked for.
 
-use std::time::Duration;
-
 use super::*;
-
-/// How long `find` waits for the worker (a page it is rendering is finished first; a very long PDF's text takes a while).
-pub(super) const FIND_WAIT: Duration = Duration::from_secs(8);
 
 /// Only a PDF has pages held (a text, a picture, a table has none): only a PDF can be searched.
 fn pages_search(pages: Option<&Pages>) -> bool {
@@ -28,19 +22,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         })
     }
 
-    pub(super) fn viewer_find_find(
-        &mut self,
-        file_id: &str,
-        words: &str,
-    ) -> Vec<crate::frames::viewers::source::Match> {
-        let Some(pages) = self.current(file_id).and_then(|opening| opening.pages.as_ref()) else {
-            return Vec::new();
-        };
-        // The worker has not opened the document yet (the view was not told): there is no text to look in.
-        if pages.doc.borrow().is_none() {
-            return Vec::new();
-        }
-        pages.find(words, FIND_WAIT).unwrap_or_default()
+    /// Ask where `words` are. `false`: there is no text to look in (the worker has not opened the document yet, or it
+    /// is gone).
+    pub(super) fn viewer_find_ask(&mut self, file_id: &str, words: &str) -> bool {
+        self.current(file_id)
+            .and_then(|opening| opening.pages.as_ref())
+            .is_some_and(|pages| pages.doc.borrow().is_some() && pages.ask_find(words))
+    }
+
+    /// Where the words last asked for are, once the worker looked.
+    pub(super) fn viewer_find_found(&mut self, file_id: &str) -> Option<Vec<crate::frames::viewers::source::Match>> {
+        self.current(file_id)?.pages.as_ref()?.take_found()
     }
 }
 

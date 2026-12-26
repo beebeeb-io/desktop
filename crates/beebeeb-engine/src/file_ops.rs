@@ -32,18 +32,24 @@ const WINDOWS_RESERVED: [&str; 22] = [
     "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// A name the user typed: one path segment that Windows, macOS and Linux all accept.
+/// A name the user typed, or the one a file that is added has: one path segment. A Mac takes what Finder takes in the
+/// Beebeeb folder (`Really?.pdf`; Finder shows `12:3.pdf` as `12/3.pdf`), or a file dropped on the window would be left out
+/// without a word; a PC marks an item whose name it doesn't allow (`drive_v2::case_place`). Elsewhere: a name that
+/// Windows, macOS and Linux all accept.
 pub fn validate_name(name: &str) -> Result<String, DriveError> {
     let name = name.trim();
-    let bad_char = |c: char| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*');
+    let mac = cfg!(target_os = "macos");
+    let bad_char = |c: char| {
+        c.is_control() || matches!(c, '/' | '\\') || (!mac && matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    };
     let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let windows_refuses = name.ends_with('.') || WINDOWS_RESERVED.contains(&stem.as_str());
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.len() > 255
         || name.chars().any(bad_char)
-        || name.ends_with('.')
-        || WINDOWS_RESERVED.contains(&stem.as_str())
+        || (!mac && windows_refuses)
     {
         return Err(DriveError::InvalidName);
     }
@@ -140,27 +146,24 @@ fn folder_on_disk(db: &StateDb, parent_id: Option<&str>, parent_rel: &str) -> Re
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
 /// (case-insensitively): on disk, or in the mirror (a cloud-only item has no bytes but has a name).
 pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, parent_rel: &str, name: &str) -> bool {
-    if crate::shared_container::has_the_name(parent_id, name) {
-        return true;
+    crate::shared_container::has_the_name(parent_id, name)
+        || names_in(db, sync_root, parent_id, parent_rel).is_none_or(|names| names.contains(&name.to_lowercase()))
+}
+
+/// The names in `parent_rel`, lowercased, on disk and in the mirror ([`name_taken`]). `None`: where the folder is on disk
+/// can't be told, so no name is known to be free there.
+fn names_in(
+    db: &StateDb,
+    sync_root: &Path,
+    parent_id: Option<&str>,
+    parent_rel: &str,
+) -> Option<std::collections::HashSet<String>> {
+    let mut names = db.child_names_lowercase(parent_id).unwrap_or_default();
+    let dir = folder_on_disk(db, parent_id, parent_rel).and_then(|rel| full_path(sync_root, &rel)).ok()?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        names.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()));
     }
-    let lower = name.to_lowercase();
-    if db
-        .child_names_lowercase(parent_id)
-        .map(|names| names.contains(&lower))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let Ok(dir) = folder_on_disk(db, parent_id, parent_rel).and_then(|rel| full_path(sync_root, &rel)) else {
-        return true;
-    };
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().to_lowercase() == lower)
-        })
-        .unwrap_or(false)
+    Some(names)
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +320,8 @@ pub fn move_items(
     // Into a folder whose place on disk is another row's, the items would land in that row's folder.
     case_place::refuse_shared_place(db, sync_root, target)?;
     let mut plan = Vec::new();
+    // Read once for all of them: a folder can hold tens of thousands.
+    let mut in_target = None;
     // Two items of one press with the same name, from two folders: the second would replace the first.
     let mut names = std::collections::HashSet::new();
     let mut places = std::collections::HashSet::new();
@@ -338,7 +343,10 @@ pub fn move_items(
         if backup_protect::move_refusal(db, &own, &old_rel, Mutation::Move, Some(&new_rel)).is_some() {
             return Err(DriveError::ReadOnly);
         }
-        if name_taken(db, sync_root, target_id, &target_rel, &name) {
+        let there = in_target.get_or_insert_with(|| names_in(db, sync_root, target_id, &target_rel));
+        if crate::shared_container::has_the_name(target_id, &name)
+            || there.as_ref().is_none_or(|there| there.contains(&name.to_lowercase()))
+        {
             return Err(DriveError::NameTaken);
         }
         case_place::refuse_shared_place(db, sync_root, Some(entry))?;
@@ -683,7 +691,11 @@ mod tests {
         assert!(create_folder(&db, root.path(), None, "").is_err());
         assert!(create_folder(&db, root.path(), None, "..").is_err());
         assert!(create_folder(&db, root.path(), None, "a/b").is_err());
-        assert!(create_folder(&db, root.path(), None, "CON").is_err());
+        // Finder makes it too.
+        assert_eq!(
+            create_folder(&db, root.path(), None, "CON").is_ok(),
+            cfg!(target_os = "macos")
+        );
     }
 
     // ── rename ──────────────────────────────────────────────────────
@@ -1107,7 +1119,8 @@ mod tests {
         assert!(validate_name("a&calc.exe").is_ok());
         assert!(validate_name("x^y%PATH%.txt").is_ok());
         assert!(validate_name("file with spaces.txt").is_ok());
-        assert!(validate_name("file\"quotes.txt").is_err(), "quotes are a bad char");
+        // A Mac takes them, as Finder does.
+        assert_eq!(validate_name("file\"quotes.txt").is_ok(), cfg!(target_os = "macos"));
     }
 
     #[test]
@@ -1118,6 +1131,7 @@ mod tests {
         assert!(validate_name("..\\..\\evil.txt").is_err(), "contains \\");
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn reserved_windows_names_are_rejected() {
         assert!(validate_name("CON").is_err());

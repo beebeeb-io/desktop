@@ -89,9 +89,10 @@ pub fn menu(ui: &Ui, open: OpenMenu, t: &Theme) -> El {
         &entries(ui, open.which),
         open.hot,
         t,
-        |s: &mut State, i, _| {
+        |s: &mut State, i, tx| {
             if let Some(open) = s.photos.menu {
                 s.photos.pick(open.which, i);
+                s.photos.come_back(tx);
             }
         },
         |s: &mut State, i| {

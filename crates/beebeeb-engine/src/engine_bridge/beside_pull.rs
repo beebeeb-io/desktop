@@ -131,8 +131,17 @@ impl EngineBridge {
             row.status,
             row.size_bytes,
             contract.map(|c| (c.current_version, c.current_object_version_id)),
+            (self.db.photo_taken_at(id)?, self.db.server_created_at(id)?),
         )))
     }
 }
 
-pub(super) type ListedItem = (String, Option<String>, FileStatus, i64, Option<(i64, Option<String>)>);
+/// Path, folder, status, size, version, and the two dates Photos shows an item by.
+pub(super) type ListedItem = (
+    String,
+    Option<String>,
+    FileStatus,
+    i64,
+    Option<(i64, Option<String>)>,
+    (Option<i64>, Option<i64>),
+);

@@ -644,6 +644,9 @@ impl<C: CredentialStores> Engine<C> {
             // A new password step replaces a half-done one: its challenge, stretch and held recovery go first.
             self.forget_half_done_sign_in();
             let email = account_binding::canonical_email(email);
+            // Stretched for the screen lock's check record (`lock_password_api`) beside the proof, which takes as long. It
+            // stays only for a password the server accepts.
+            self.stretch_for_sign_in(&email, &password);
             // The legs as a whole end after the network's own bound: a person waiting is told Beebeeb cannot be reached
             // (a proxy holds the request: this computer is online), not left on "Unlocking vault" (each request also
             // ends after 30 s, which is "offline": no answer at all).
@@ -657,9 +660,10 @@ impl<C: CredentialStores> Engine<C> {
             )
             .await
             .unwrap_or_else(|_| Err(auth_transport::UNREACHABLE.to_string()))
-            .map_err(|code| self.problem(&code))?;
-            // The server accepted this password: stretch it for the screen lock's check record (`lock_password_api`).
-            self.stretch_for_sign_in(&email, &password);
+            .map_err(|code| {
+                self.lock_password.drop_pending();
+                self.problem(&code)
+            })?;
             drop(password);
             match legs {
                 PasswordLegs::SecondFactor(pending) => {
@@ -770,8 +774,14 @@ impl<C: CredentialStores> Engine<C> {
         self.failures.store(0, Ordering::SeqCst);
         let next = self.install_kept_key(&kept, email);
         if let Some(replaced) = replaced.filter(|old| old.as_str() != token.as_str()) {
-            // The session the strong unlock replaced is ended at the server, best effort.
-            revoke(&self.client, base, &replaced).await;
+            // The session the strong unlock replaced: recorded as owed before this returns, and ended at the server by
+            // a task of its own, so the vault that is open is not waited for.
+            session_revoke::revoke_detached(
+                self.client.clone(),
+                base.clone(),
+                replaced.to_string(),
+                self.owed.clone(),
+            );
         }
         Ok(next)
     }

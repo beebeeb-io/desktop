@@ -129,10 +129,13 @@ impl State {
                 self.actions.rename = None;
                 self.actions.name_error = None;
                 self.forget_undo();
-                // The row keeps its place in the folder's order, and stays the selected one.
+                // The row keeps its place in the folder's order, and stays the selected one, in view.
                 self.select_only(row);
                 self.apply_sort();
                 self.focus_list(tx);
+                self.actions.reveal = Some(rename.id);
+                self.folder_reads.place = self.apply_reveal().or(self.folder_reads.place);
+                self.place_list(tx);
                 true
             }
             Err(ActionError::NameTaken) => {

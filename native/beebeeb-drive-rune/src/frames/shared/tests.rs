@@ -20,6 +20,33 @@ pub(crate) fn runtime(scene: fn(&mut State)) -> Runtime<State> {
     rt
 }
 
+/// The smallest window the lists are looked at in: 960 x 640.
+pub(crate) fn small_window(scene: fn(&mut State)) -> Runtime<State> {
+    let mut state = init();
+    scene(&mut state);
+    let env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), env);
+    rt.on_key = Some(crate::shell::host::on_key);
+    settle(&mut rt);
+    rt
+}
+
+/// The first row lies whole in the list's own height, under the message that ends with the element keyed `message`.
+pub(crate) fn first_row_is_in_view_under(rt: &Runtime<State>, message: &str) {
+    let [_, my, _, mh] = info(rt, message).rect;
+    let [_, ly, _, lh] = info(rt, "rows").rect;
+    let [_, y, _, h] = info(rt, "row-0").rect;
+    assert!(mh > 0.0 && h > 0.0, "{message} is {mh} high, the first row {h}");
+    assert!(y >= my + mh, "the first row at {y} lies under {message}, which ends at {}", my + mh);
+    assert!(
+        y >= ly && y + h <= ly + lh && ly + lh <= 640.0,
+        "the first row ({y}, {h}) lies in the list ({ly}, {lh}), and the list in the window"
+    );
+}
+
 /// Draw, and let what moves or leaves come to rest.
 pub(crate) fn settle(rt: &mut Runtime<State>) {
     rt.frame(0.0);
@@ -752,7 +779,7 @@ mod reread {
         fn invite_answer(&mut self) -> Option<(String, InviteResult)> {
             None
         }
-        fn refresh(&mut self) {
+        fn refresh(&mut self, _shown: bool) {
             let mut held = self.1.borrow_mut();
             held.refreshed += 1;
             held.dirty = true;
@@ -906,4 +933,19 @@ fn the_tabs_show_counts_of_their_lists() {
         info(&rt, "seg-0-requests").label.as_deref(),
         Some(format!("Requests, {}", count_words(n).unwrap()).as_str())
     );
+}
+
+/// A message over the list takes its own height only: the rows keep what is left.
+#[test]
+fn a_message_leaves_the_rows_in_view() {
+    fn failed(s: &mut State) {
+        super::scenes::dw_0501(s);
+        s.frames.shared.notice = Some(super::Notice::RefreshFailed);
+    }
+    fn refused(s: &mut State) {
+        super::scenes::dw_0501(s);
+        s.frames.shared.notice = Some(super::Notice::ChangeRefused);
+    }
+    first_row_is_in_view_under(&small_window(failed), "shared-failed-retry");
+    first_row_is_in_view_under(&small_window(refused), "notice");
 }

@@ -159,6 +159,10 @@ pub fn pc_summary(s: &State) -> String {
     if own.is_empty() { files::window::pc_summary(s) } else { own }
 }
 
+/// How long the words that ask for a second press on Sign out stand before that press counts as the answer: the second
+/// half of a double click is no answer.
+pub const SECOND_PRESS_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the lane's groups keep on `State` (ONE field: `State::frames`).
 pub struct Ui {
     pub shared: shared::SharedUi,
@@ -181,6 +185,8 @@ pub struct Ui {
     /// yet. Set by `on_press`, drawn under the buttons, stamped with the gate it was raised
     /// under so a gate change clears it.
     pub gate_notice: Option<GateNotice>,
+    /// When the gate's Sign out said that kept changes go (`signin::before_files`).
+    pub kept_told: Option<std::time::Instant>,
 }
 
 impl Default for Ui {
@@ -195,6 +201,7 @@ impl Default for Ui {
             pc: Box::new(BoardPc),
             first_place: false,
             gate_notice: None,
+            kept_told: None,
         }
     }
 }
@@ -268,6 +275,33 @@ pub fn is_menu_key(ev: &KeyEvent) -> bool {
 pub fn is_alt_enter(ev: &KeyEvent) -> bool {
     let m = ev.mods;
     ev.key == rune::Key::Enter && m.alt && !m.cmd && !m.ctrl && !m.shift && !m.logo
+}
+
+/// The window was laid out: its size, for what fits itself to it. In the view only what stands open reads it (a menu, a
+/// dialog, a preview that needs a connection): with none of them a window being resized is not built a second time in
+/// every frame.
+#[allow(dead_code)] // for the windows of Files, Search and Shared
+pub fn on_window_size(s: &mut State, [_, _, w, h]: [f32; 4], tx: &mut Tx) {
+    s.actions.window = (w, h);
+    let open = s.actions.menu.is_some()
+        || s.actions.dialog.is_some()
+        || s.frames.shared.dialog.is_some()
+        || s.global.blocked_preview.is_some();
+    if !open {
+        tx.live_only();
+    }
+}
+
+/// Alt+Shift+P: the details panel, as the menus say. On a Mac the Option key makes another sign of the letter (a US
+/// keyboard types "∏"), so there the key is known by what it types alone.
+#[allow(dead_code)] // for the keys of Files, Search and the viewers
+pub fn is_details_key(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    let p = match &ev.key {
+        rune::Key::Text(t) => t.eq_ignore_ascii_case("p") || (cfg!(target_os = "macos") && tx.key_base() == Some('p')),
+        _ => false,
+    };
+    p && m.alt && m.shift && !m.cmd && !m.ctrl && !m.logo
 }
 
 /// Space, alone.

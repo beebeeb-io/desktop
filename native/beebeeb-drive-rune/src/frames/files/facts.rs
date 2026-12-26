@@ -27,10 +27,7 @@ mod version_history_tests;
 impl State {
     /// The one selected item, when exactly one is.
     fn one_selected(&self) -> Option<DriveItem> {
-        match &self.selected_items()[..] {
-            [only] => Some(only.clone()),
-            _ => None,
-        }
+        self.only_selected().cloned()
     }
 
     /// Details (Alt+Enter, the file menu): the dialog for the one selected item.

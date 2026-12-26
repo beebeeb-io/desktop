@@ -132,14 +132,19 @@ fn leaf(path: &str) -> (String, String) {
 impl<C: CredentialStores> Engine<C> {
     /// See the module's doc. One page of the queue, one query for the sizes.
     pub fn uploads_for(&self, session: SessionGeneration) -> Result<UploadsRead, LocalStateRefused> {
+        self.uploads_and_queued_for(session).map(|(read, _)| read)
+    }
+
+    /// [`Self::uploads_for`], and how many changes of every kind the queue holds, those after that page too.
+    pub fn uploads_and_queued_for(&self, session: SessionGeneration) -> Result<(UploadsRead, i64), LocalStateRefused> {
         let state = self.local_state()?;
         if state.session() != session {
             return Err(LocalStateRefused::SessionChanged);
         }
         let now = unix_now();
-        let (queue, sizes) = state
+        let (queue, sizes, queued) = state
             .with(
-                |db| -> Result<(Vec<UnsentChange>, HashMap<String, i64>), rusqlite::Error> {
+                |db| {
                     let page = db.unsent_changes(0, PAGE, now)?;
                     let wanted: Vec<UnsentChange> = page
                         .items
@@ -147,7 +152,7 @@ impl<C: CredentialStores> Engine<C> {
                         .filter(|c| !c.backup && c.file_id.is_some() && matches!(c.kind, "new_file" | "edit"))
                         .collect();
                     let ids: Vec<String> = wanted.iter().filter_map(|c| c.file_id.clone()).collect();
-                    Ok((wanted, db.sizes_of(&ids)?))
+                    Ok::<_, rusqlite::Error>((wanted, db.sizes_of(&ids)?, page.total))
                 },
             )?
             .map_err(|_| LocalStateRefused::Unreadable)?;
@@ -188,8 +193,10 @@ impl<C: CredentialStores> Engine<C> {
                 new_file: change.kind == "new_file",
                 stands: UploadStands::Waiting,
             };
-            // Its folder does not go up by itself, so this file is not on its way either.
-            if is_problem(change) || change.group == "waiting_for_folder" {
+            // Its folder does not go up by itself, so this file is not on its way either. Nor is one the server has
+            // another upload of, unless it is being sent now, or one in the Trash here (a Mac).
+            let behind_another = change.group == "other_upload" && !moving.contains_key(file_id.as_str());
+            if is_problem(change) || change.group == "waiting_for_folder" || behind_another || change.in_trash {
                 row.stands = UploadStands::Stopped {
                     words: reason_for(change)
                         .unwrap_or("It didn\u{2019}t sync. Nothing was lost.")
@@ -210,11 +217,12 @@ impl<C: CredentialStores> Engine<C> {
         let mut rows = stopped;
         rows.extend(moves);
         rows.extend(waits);
-        Ok(UploadsRead {
+        let read = UploadsRead {
             session,
             rows,
             paused: self.view().paused,
-        })
+        };
+        Ok((read, queued))
     }
 
     /// Try again on ONE queued change, by the queue's own rule. A session that moved on changes nothing.

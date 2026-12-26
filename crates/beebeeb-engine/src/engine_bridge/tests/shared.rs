@@ -125,15 +125,12 @@ fn shared_metadata_ignores_raw_server_name_fields_when_decrypt_fails() {
 
     assert_eq!(
         shared_name_from_metadata(&metadata, &ItemKind::File, Some(&file_key)),
-        "Encrypted file"
+        "Encrypted file (file)"
     );
 }
 
-#[test]
-fn shared_metadata_uses_placeholder_for_authenticated_traversal_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
-    let root = SharedRootMapping {
+fn shared_folder_root() -> SharedRootMapping {
+    SharedRootMapping {
         invite_id: "invite-folder".into(),
         file_id: "929317e7-4e2f-583b-895f-8f0152b1530d".into(),
         display_name: "Shared folder".into(),
@@ -148,7 +145,14 @@ fn shared_metadata_uses_placeholder_for_authenticated_traversal_name() {
         permission_bits: PERMISSION_READ,
         approved_at: None,
         claimed: false,
-    };
+    }
+}
+
+#[test]
+fn shared_metadata_uses_placeholder_for_authenticated_traversal_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let root = shared_folder_root();
     let file_key = beebeeb_core::kdf::FileKey::from_bytes([0x66u8; 32]);
     let malicious_name = serde_json::json!({
         "name": "../../../../.ssh/authorized_keys",
@@ -175,8 +179,61 @@ fn shared_metadata_uses_placeholder_for_authenticated_traversal_name() {
     .expect("apply shared metadata")
     .expect("entry");
 
-    assert_eq!(entry.path, "Shared with me/Shared folder/Encrypted file");
+    assert_eq!(entry.path, "Shared with me/Shared folder/Encrypted file (file)");
     crate::reject_unsafe_rel_path(&entry.path).expect("shared path must stay safe");
+}
+
+#[test]
+fn two_files_without_a_key_have_two_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let root = shared_folder_root();
+    let listed = |id: &str, is_folder: bool| {
+        apply_shared_metadata_file_row(
+            &db,
+            &serde_json::json!({ "id": id, "name_encrypted": "sealed", "size_bytes": 12, "is_folder": is_folder }),
+            &root,
+            1_700_000_000,
+            Some(root.file_id.clone()),
+            "Shared with me/Shared folder",
+            None,
+        )
+        .expect("apply shared metadata")
+        .expect("entry")
+        .path
+    };
+
+    for (id, is_folder, name) in [
+        ("4a823d35-3ae2-4fc7-8266-762096403f2a", false, "Encrypted file (3f2a)"),
+        ("4a823d35-3ae2-4fc7-8266-762096405bc7", false, "Encrypted file (5bc7)"),
+        ("4a823d35-3ae2-4fc7-8266-76209640a001", true, "Encrypted folder (a001)"),
+        ("4a823d35-3ae2-4fc7-8266-76209640a002", true, "Encrypted folder (a002)"),
+    ] {
+        let path = format!("Shared with me/Shared folder/{name}");
+        assert_eq!(listed(id, is_folder), path);
+        // The next list gives it the same name.
+        assert_eq!(listed(id, is_folder), path);
+        assert_eq!(db.get_file(id).unwrap().unwrap().path, path);
+        assert!(db.name_unreadable(id).unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn a_name_that_only_stands_in_is_never_sent() {
+    let item = SharedMaterial {
+        key: beebeeb_core::kdf::FileKey::from_bytes([0x55u8; 32]),
+        record: crate::content_record::ContentRecord::UNRECORDED,
+        name: "the sealed name it has".into(),
+        parent_id: None,
+        new_item: None,
+    };
+    for name in ["Encrypted file (3f2a)", "Encrypted folder (3f2a)", "Encrypted file", "Encrypted folder"] {
+        assert!(is_placeholder_name(name), "{name}");
+        assert_eq!(item.seal_new_name(name).unwrap(), item.name, "{name}");
+    }
+    for name in ["Encrypted file (2)", "Encrypted file (3f2a).txt", "Encrypted files", "Report"] {
+        assert!(!is_placeholder_name(name), "{name}");
+    }
 }
 
 #[test]

@@ -3,7 +3,8 @@ import Foundation
 
 // drive-macos-89: a `.mayAlreadyExist` create keeps an offline edit (MayAlreadyExist.swift).
 //
-// Owns: the folder / equal file / edited file outcomes and the content-version hash parse.
+// Owns: the folder / equal file / edited file outcomes, the content-version hash parse, and what a move into the Trash
+// and a delete from it read and answer (main.swift is at its size limit).
 // Tests: called from FeatureChecks.swift's runner.
 
 func runMayAlreadyExistChecks() {
@@ -135,6 +136,129 @@ func runMayAlreadyExistChecks() {
             try FileProviderExtension.sha256Hex(of: abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "SHA-256 of \"abc\""
         )
+    }
+
+    check("trash: a delete is for good only when the version names an item in the Trash, whatever marks follow the status") {
+        func inTrash(_ metadata: String) -> Bool {
+            FileProviderExtension.wasInTrash(
+                NSFileProviderItemVersion(contentVersion: Data("7".utf8), metadataVersion: Data(metadata.utf8))
+            )
+        }
+        try expect(!inTrash("1:2:p:a.txt:local:trashable:movable"), "a live item goes to the Trash first")
+        try expect(inTrash("1:2:p:Docs:trashing:whole:movable"), "a folder in the Trash is deleted for good")
+    }
+
+    check("trash: a delete the app did not take answers with that error and asks nothing") {
+        var asked = 0
+        let answer = FileProviderExtension.answerAfterTrash(BeebeebIPCError.daemonUnavailable) {
+            asked += 1
+            return server
+        }
+        guard case .daemonUnavailable? = answer.error as? BeebeebIPCError else {
+            throw TestFailure(description: "the queue's error is the answer, got \(String(describing: answer.error))")
+        }
+        try expect(answer.item == nil && asked == 0, "no item, and no lookup")
+    }
+
+    check("trash: a queued delete answers with the item, so it stays on the disk") {
+        let answer = FileProviderExtension.answerAfterTrash(nil) { server }
+        try expect(answer.item?.itemIdentifier.rawValue == "1697-item" && answer.error == nil, "the item as the app has it")
+    }
+
+    check("trash: an item the app no longer has is answered without item and without error") {
+        let answer = FileProviderExtension.answerAfterTrash(nil) { throw BeebeebIPCError.daemonRejected("not found") }
+        try expect(answer.item == nil && answer.error == nil, "it may leave the disk")
+    }
+
+    check("trash: a lookup that fails answers with its error, never as a missing item") {
+        for failure in [BeebeebIPCError.daemonUnavailable, .daemonRejected("busy")] {
+            let answer = FileProviderExtension.answerAfterTrash(nil) { throw failure }
+            try expect(answer.item == nil && answer.error != nil, "the system asks again after \(failure)")
+        }
+    }
+
+    let editedVersion = NSFileProviderItemVersion(contentVersion: Data("7:old".utf8), metadataVersion: Data("m1".utf8))
+    let edited = dir.appendingPathComponent("edited.txt")
+
+    check("trash: contents that come with the move are saved once, and the delete names the saved version") {
+        var saved = 0
+        let base = try FileProviderExtension.saveBeforeTrash(
+            changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
+            lookup: { server },
+            save: { _, url in
+                saved += 1
+                try expect(url == edited, "the contents the system handed over")
+                return item1697Versions(content: "8:local", metadata: "m2")
+            }
+        )
+        try expect(saved == 1, "saved once, got \(saved)")
+        try expect(base.contentVersion == Data("8:local".utf8), "the version of the saved item")
+        try expect(base.metadataVersion == editedVersion.metadataVersion, "the metadata version as it came")
+    }
+
+    check("trash: an item in the Trash already takes no save") {
+        var saved = 0
+        func trashed(_ content: String) -> BeebeebProviderItem {
+            BeebeebProviderItem(
+                identifier: server.identifier, parentIdentifier: NSFileProviderItemIdentifier.trashContainer.rawValue,
+                filename: server.filename, kind: .file, sizeBytes: server.sizeBytes, contentType: server.contentType,
+                status: "trashing", capabilities: server.capabilities, versionIdentifier: server.versionIdentifier,
+                contentVersion: content
+            )
+        }
+        let base = try FileProviderExtension.saveBeforeTrash(
+            changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
+            lookup: { trashed("8:local") },
+            save: { _, _ in
+                saved += 1
+                return nil
+            }
+        )
+        try expect(saved == 0 && base.contentVersion == editedVersion.contentVersion, "no save, and the version as it came")
+        // Put in the Trash elsewhere: it still has the version the edit was made on, and the app's refusal goes back.
+        var refused = false
+        do {
+            _ = try FileProviderExtension.saveBeforeTrash(
+                changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
+                lookup: { trashed("7:old") },
+                save: { _, _ in throw BeebeebIPCError.daemonRejected("in the Trash") }
+            )
+        } catch BeebeebIPCError.daemonRejected {
+            refused = true
+        }
+        try expect(refused, "the edit is not dropped without a word")
+    }
+
+    check("trash: a move without contents asks nothing and saves nothing") {
+        var asked = 0
+        let base = try FileProviderExtension.saveBeforeTrash(
+            changedFields: [.parentItemIdentifier], contents: nil, version: editedVersion,
+            lookup: {
+                asked += 1
+                return server
+            },
+            save: { _, _ in
+                asked += 1
+                return nil
+            }
+        )
+        try expect(asked == 0 && base.contentVersion == editedVersion.contentVersion, "neither a lookup nor a save")
+    }
+
+    check("trash: a save the app did not take is the error, so nothing is deleted") {
+        var failure: Error?
+        do {
+            _ = try FileProviderExtension.saveBeforeTrash(
+                changedFields: [.contents, .parentItemIdentifier], contents: edited, version: editedVersion,
+                lookup: { server },
+                save: { _, _ in throw BeebeebIPCError.daemonUnavailable }
+            )
+        } catch {
+            failure = error
+        }
+        guard case .daemonUnavailable? = failure as? BeebeebIPCError else {
+            throw TestFailure(description: "the save's error goes on, got \(String(describing: failure))")
+        }
     }
 }
 

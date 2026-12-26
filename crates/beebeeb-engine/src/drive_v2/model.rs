@@ -3,7 +3,7 @@
 //!
 //! The list never loads from the network (DW-0401 Rules): it is the copy on this PC.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
@@ -367,6 +367,14 @@ fn by_name(a: &DriveItem, b: &DriveItem) -> Ordering {
 
 /// Folders first, always; then the chosen key, ties by name.
 pub fn sort_items(items: &mut [DriveItem], sort: Sort) {
+    if sort.key == SortKey::Name {
+        // `by_name`, each name lowercased once: a folder can hold tens of thousands.
+        let key = |item: &DriveItem| (item.name.to_lowercase(), item.name.clone(), item.id.clone());
+        return match sort.dir {
+            SortDir::Desc => items.sort_by_cached_key(|item| (!item.is_folder, Reverse(key(item)))),
+            SortDir::Asc => items.sort_by_cached_key(|item| (!item.is_folder, key(item))),
+        };
+    }
     items.sort_by(|a, b| {
         let folders = b.is_folder.cmp(&a.is_folder);
         if folders != Ordering::Equal {
@@ -409,8 +417,8 @@ pub fn live_rows_pinned(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, DriveErr
         .collect())
 }
 
-/// [`live_rows_pinned`] with each row's `server_created_at` (the server's creation time, `None` while no list carried
-/// it), from the same read: Photos dates a photo by it.
+/// [`live_rows_pinned`] with the date Photos shows each row by, from the same read: the day in the file's encrypted
+/// record, else the server's creation time; `None` while neither is known.
 pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>)>, DriveError> {
     Ok(live_of(db.file_overview_rows_dated().map_err(DriveError::db)?))
 }
@@ -626,8 +634,18 @@ pub fn children_of(
     limit: usize,
 ) -> Result<(Vec<DriveItem>, usize), DriveError> {
     let folder = resolve_folder(db, folder_id)?;
-    let want_parent = folder.as_ref().map(|f| f.file_id.as_str());
-    // Fetch all children with contract joined (no per-row query), then filter, sort, page in Rust.
+    let (_, items) = listed(db, folder.as_ref().map(|f| f.file_id.as_str()), sort)?;
+    let total = items.len();
+    let page: Vec<DriveItem> = items.into_iter().skip(offset).take(limit).collect();
+    Ok((page, total))
+}
+
+/// Every row of a folder that is not being trashed, with its contract and how many items it holds.
+type ChildRows = Vec<(FileEntry, FileContractState, i64)>;
+
+/// The rows of the folder `want_parent` (`None`: the root) as the local state has them, and the listing made of them.
+fn listed(db: &StateDb, want_parent: Option<&str>, sort: Sort) -> Result<(ChildRows, Vec<DriveItem>), DriveError> {
+    // Fetch all children with contract joined (no per-row query), then filter and sort in Rust.
     let (rows, _sql_total) = db.children_paged(want_parent, 0, i64::MAX).map_err(DriveError::db)?;
     // LD-0113, as the web lists it: a device's manifest is never listed, each row carries its place in the
     // Backups tree, and the Backups root is the first row.
@@ -651,9 +669,7 @@ pub fn children_of(
     }
     sort_items(&mut items, sort);
     backups_root_first(&mut items);
-    let total = items.len();
-    let page: Vec<DriveItem> = items.into_iter().skip(offset).take(limit).collect();
-    Ok((page, total))
+    Ok((rows, items))
 }
 
 /// What one read of a folder gives the window (mac-267): its rows, the folder itself and its crumbs.
@@ -678,13 +694,14 @@ pub fn folder_read(
 ) -> Result<FolderRead, DriveError> {
     db.with_lock_held(|| {
         let started = std::time::Instant::now();
-        let (mut rows, _total) = children_of(db, folder_id, Sort::default(), 0, usize::MAX)?;
+        let folder = resolve_folder(db, folder_id)?;
+        let id = folder.as_ref().map(|f| f.file_id.as_str());
+        let (children, mut rows) = listed(db, id, Sort::default())?;
         let children_ms = started.elapsed().as_millis();
         if let Some(sync_root) = sync_root {
-            super::case_place::mark_shared_places(db, sync_root, &mut rows);
+            super::case_place::mark_shared_places_in_folder(db, sync_root, id, &children, &mut rows);
         }
         let places_ms = started.elapsed().as_millis() - children_ms;
-        let folder = resolve_folder(db, folder_id)?;
         let crumbs = crumbs(db, folder.as_ref())?;
         let crumbs_ms = started.elapsed().as_millis() - children_ms - places_ms;
         Ok(FolderRead {
@@ -738,15 +755,24 @@ pub fn recent(db: &StateDb, limit: usize) -> Result<Vec<DriveItem>, DriveError> 
     Ok(out)
 }
 
-/// The date a photo is listed by: the server's creation time when a list carried it (for a backed-up photo the capture
-/// time its device gave), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did.
-pub fn photo_date(modified_at: i64, server_created_at: Option<i64>) -> i64 {
-    server_created_at.filter(|at| *at > 0).unwrap_or(modified_at)
+/// The date a photo is listed by: `taken_at` as [`live_rows_dated`] gives it (the day it was taken, else the server's
+/// creation time), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did. A day
+/// before 1970 is negative and counts like any other.
+pub fn photo_date(modified_at: i64, taken_at: Option<i64>) -> i64 {
+    taken_at.filter(|at| *at != 0).unwrap_or(modified_at)
+}
+
+/// [`row_date`] of a photo's date, which is negative for a day before 1970.
+fn photo_day(secs: i64) -> String {
+    match chrono::DateTime::from_timestamp(secs, 0) {
+        Some(day) if secs < 0 => day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        _ => row_date(secs),
+    }
 }
 
 /// `drive_photos`: images and videos, newest first, a page at a time. The cursor is an offset.
-/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the capture time inside the encrypted file is
-/// not in the mirror, the creation time the uploading device gave is.
+/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the day in the file's encrypted record, which
+/// was read when its row came in, else the server's creation time.
 pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveError> {
     let start: usize = match cursor {
         None => 0,
@@ -766,7 +792,7 @@ pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveErro
     for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: row_date(date),
+            taken_at: photo_day(date),
             item,
         });
     }
@@ -881,6 +907,15 @@ pub fn shared_by_me(db: &StateDb, sent: &serde_json::Value) -> Result<Vec<ShareE
     Ok(out)
 }
 
+/// How large the file of a version is: the stored bytes less what encryption adds to each chunk. A row without its
+/// chunk count keeps the stored size.
+fn version_size(row: &serde_json::Value) -> i64 {
+    let number = |key: &str| row.get(key).and_then(|x| x.as_i64()).unwrap_or(0);
+    let overhead = i64::try_from(beebeeb_core::chunk_stream::CHUNK_OVERHEAD).unwrap_or(0);
+    let added = number("chunk_count").max(0).saturating_mul(overhead);
+    number("size_bytes").saturating_sub(added).max(0)
+}
+
 /// `drive_versions`: the server's version list (`list_file_versions`'s payload) as the window shows it.
 pub fn versions_from_payload(body: &serde_json::Value) -> Result<Vec<VersionEntry>, DriveError> {
     let list = body
@@ -900,7 +935,7 @@ pub fn versions_from_payload(body: &serde_json::Value) -> Result<Vec<VersionEntr
                     .and_then(|x| x.as_str())
                     .unwrap_or_default()
                     .to_string(),
-                size: v.get("size_bytes").and_then(|x| x.as_i64()).unwrap_or(0),
+                size: version_size(v),
                 current: number.is_some() && number == current,
             })
         })

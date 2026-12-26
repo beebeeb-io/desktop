@@ -63,9 +63,11 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 const FRESHNESS_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// A push with this many buckets to write (a first sync, an import: the new names fall in every bucket) waits until the
 /// local index has been still for [`QUIET_BEFORE_A_BULK_PUSH`], so it is not made again for every tick of the change.
-/// A rename or a new file dirties a handful of buckets and goes at once.
-const BULK_DIRTY_BUCKETS: usize = 16;
+pub(super) const BULK_DIRTY_BUCKETS: usize = 16;
 const QUIET_BEFORE_A_BULK_PUSH: Duration = Duration::from_secs(20);
+/// A rename or a new file dirties a handful of buckets, and it waits too: a push reads all the names of the library, so
+/// ten saves one after the other are one read. The search on this computer reads its own list and does not wait.
+const QUIET_BEFORE_A_SMALL_PUSH: Duration = Duration::from_secs(2 * 60);
 /// A change that never stops does not hold the push back longer than this.
 const LONGEST_HOLD: Duration = Duration::from_secs(10 * 60);
 /// A pass whose buckets fail this many times in a row stops: the server is not answering this device.
@@ -965,7 +967,9 @@ pub struct SearchSyncState {
     fresh_at: Option<Instant>,
     budget: Arc<RequestBudget>,
     clock: Arc<dyn SearchClock>,
-    // The rule that a bulk change settles before it is pushed.
+    // The rule that a change settles before it is pushed.
+    /// How long the index has to be still before a small change is pushed.
+    quiet_small: Duration,
     seen_generation: Option<u64>,
     last_change_at: Option<Instant>,
     first_change_at: Option<Instant>,
@@ -1009,10 +1013,18 @@ impl SearchSyncState {
             fresh_at: None,
             budget: Arc::new(budget),
             clock,
+            quiet_small: QUIET_BEFORE_A_SMALL_PUSH,
             seen_generation: None,
             last_change_at: None,
             first_change_at: None,
         }
+    }
+
+    /// A small change is pushed on the next tick, for the tests that are not about the wait.
+    #[cfg(test)]
+    pub(super) fn small_changes_at_once(mut self) -> Self {
+        self.quiet_small = Duration::ZERO;
+        self
     }
 
     /// Notes when the local index changed between two calls: a change seen going on, not the state a start finds.
@@ -1025,10 +1037,11 @@ impl SearchSyncState {
         self.seen_generation = Some(generation);
     }
 
-    /// A bulk change that is still going on: the push waits for it to be still (but not longer than [`LONGEST_HOLD`]).
-    fn still_changing(&self, now: Instant) -> bool {
+    /// A change that is still going on: the push waits until the index has been still for `quiet` (but not longer than
+    /// [`LONGEST_HOLD`]).
+    fn still_changing(&self, now: Instant, quiet: Duration) -> bool {
         self.last_change_at
-            .is_some_and(|at| now.saturating_duration_since(at) < QUIET_BEFORE_A_BULK_PUSH)
+            .is_some_and(|at| now.saturating_duration_since(at) < quiet)
             && self
                 .first_change_at
                 .is_some_and(|at| now.saturating_duration_since(at) < LONGEST_HOLD)
@@ -1064,13 +1077,21 @@ impl SearchSyncState {
             .fresh_at
             .is_none_or(|at| now.saturating_duration_since(at) >= FRESHNESS_EVERY);
         if to_write == 0 && !fresh_due {
+            // A name changed and changed back: nothing is owed, and the next change counts its wait from itself.
+            self.last_change_at = None;
+            self.first_change_at = None;
             return None;
         }
         // Emptied, or being made again: what is in it is not the library.
         if !names::search_index_built(db) {
             return None;
         }
-        if to_write >= BULK_DIRTY_BUCKETS && self.still_changing(now) {
+        let quiet = if to_write >= BULK_DIRTY_BUCKETS {
+            QUIET_BEFORE_A_BULK_PUSH
+        } else {
+            self.quiet_small
+        };
+        if to_write > 0 && self.still_changing(now, quiet) {
             return None;
         }
         self.last_change_at = None;

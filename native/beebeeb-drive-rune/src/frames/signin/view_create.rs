@@ -24,6 +24,13 @@ const BREACH_NOTE: &str = concat!(
     beebeeb_engine::device_word!(),
     ", never the password."
 );
+/// The two lines [`BREACH_NOTE`] takes ("this computer" makes it three). The one-line guidance keeps the same room:
+/// the column is centred in the window, so a shorter note would move the fields while somebody types.
+const NOTE_HEIGHT: f32 = if cfg!(any(target_os = "windows", target_os = "macos")) {
+    28.0
+} else {
+    42.0
+};
 const BREACH_UNREACHABLE: &str = "We could not check this password against known breaches, and we do not let you continue without that check. Try again.";
 
 pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
@@ -320,7 +327,7 @@ fn password(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             Some(ck::meter("field-0", 3, "Strong in length, but it's known.", t))
         }
         (Some(verdict), _) => Some(ck::meter("field-0", verdict.bars, &verdict.words, t)),
-        (None, _) => None,
+        (None, _) => Some(ck::meter("field-0", 0, "", t)),
     };
     let eye = au::field_action(
         "field-0",
@@ -396,9 +403,11 @@ fn password(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     };
     if let Some(note) = note {
         column = column.child(
-            kit::label(k.next("note"), note, type_::CAPTION, t.text_tertiary)
-                .wrap()
-                .w_full(),
+            col().w_full().min_h(NOTE_HEIGHT).child(
+                kit::label(k.next("note"), note, type_::CAPTION, t.text_tertiary)
+                    .wrap()
+                    .w_full(),
+            ),
         );
     }
     column.child(actions(6.0).child(primary(

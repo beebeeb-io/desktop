@@ -21,13 +21,12 @@ enum Bytes {
 }
 
 impl Bytes {
-    fn keep(bytes: &[u8], scratch: Option<&ScratchStore>, limit: usize) -> Bytes {
-        if bytes.len() > limit
-            && let Some(file) = scratch.and_then(|store| store.put(bytes).ok())
-        {
-            return Bytes::Scratch(file);
+    /// Sealed in scratch: only bytes above `limit`, and only when there is a store that takes them.
+    fn spilled(bytes: &[u8], scratch: Option<&ScratchStore>, limit: usize) -> Option<Bytes> {
+        if bytes.len() <= limit {
+            return None;
         }
-        Bytes::Memory(Zeroizing::new(bytes.to_vec()))
+        scratch.and_then(|store| store.put(bytes).ok()).map(Bytes::Scratch)
     }
 
     fn copy(&self) -> Option<Zeroizing<Vec<u8>>> {
@@ -65,7 +64,9 @@ impl Held {
     }
 
     fn with_limit(opened: Option<Zeroizing<Vec<u8>>>, scratch: Option<ScratchStore>, limit: usize) -> Held {
-        let opened = opened.map(|bytes| Bytes::keep(&bytes, scratch.as_ref(), limit));
+        let opened = opened.map(|bytes| {
+            Bytes::spilled(&bytes, scratch.as_ref(), limit).unwrap_or_else(|| Bytes::Memory(bytes))
+        });
         Held {
             opened,
             opened_at: SystemTime::now(),
@@ -77,8 +78,10 @@ impl Held {
 
     /// Keeps `bytes` (revision `revision`) as the newest state; the one before is wiped.
     pub(super) fn store_snapshot(&mut self, bytes: &[u8], revision: u64) {
+        let kept = Bytes::spilled(bytes, self.scratch.as_ref(), self.limit)
+            .unwrap_or_else(|| Bytes::Memory(Zeroizing::new(bytes.to_vec())));
         self.snapshot = Some(Snapshot {
-            bytes: Bytes::keep(bytes, self.scratch.as_ref(), self.limit),
+            bytes: kept,
             revision,
             at: SystemTime::now(),
         });

@@ -199,6 +199,15 @@ fn asked(rig: &Rig, route: &str) -> usize {
     rig.fake.routes().iter().filter(|seen| seen.ends_with(route)).count()
 }
 
+/// [`asked`] once it is `wanted`, or after ten seconds: the session that was replaced is ended by a task of its own.
+fn asked_in_time(rig: &Rig, route: &str, wanted: usize) -> usize {
+    let began = std::time::Instant::now();
+    while asked(rig, route) < wanted && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    asked(rig, route)
+}
+
 fn stored_token(rig: &Rig) -> Option<String> {
     rig.engine
         .vault()
@@ -449,7 +458,7 @@ fn device_request_on_this_accounts_keyless_session_opens_the_vault() {
     assert_eq!(stored_token(&rig).as_deref(), Some(rig.account.session_token.as_str()));
     assert_eq!(rig.engine.gate(), GateState::Ready);
     assert_eq!(
-        asked(&rig, "/auth/logout"),
+        asked_in_time(&rig, "/auth/logout", 1),
         1,
         "the replaced session was ended at the server"
     );

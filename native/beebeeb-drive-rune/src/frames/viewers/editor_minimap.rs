@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use rune::{Color, El, Pixels, ScrollPos, col, el};
 
 use crate::theme::tokens::Theme;
+use crate::ui::kit;
 
 /// The map's width in pixels (and points).
 pub const WIDTH: u32 = 80;
@@ -17,21 +18,31 @@ pub const WIDTH: u32 = 80;
 pub const MAX_ROWS: usize = 2_000;
 /// A line's height on the map, in points.
 const ROW_H: f32 = 2.0;
-/// The editor's line height in points, to turn a line into a scroll offset.
+/// The editor's line height in points: how tall a text is that does not scroll.
 const LINE_H: f32 = 21.0;
 /// The viewport height before the editor has said it, in points.
 const DEFAULT_VIEW: f32 = 600.0;
+/// How much of its colour's opacity a letter keeps on the map, in the light theme and in the dark one.
+const LETTER_LIGHT: f32 = 0.45;
+const LETTER_DARK: f32 = 0.60;
+/// The least height of the box, in points.
+const BOX_MIN: f32 = 4.0;
 /// The scroll key of the editor body (`text::editor`'s `viewer-body`).
 const SCROLL_KEY: &str = "viewer-body";
 
 thread_local! {
-    static SCROLL: Cell<[f32; 2]> = const { Cell::new([0.0, DEFAULT_VIEW]) };
+    static SCROLL: Cell<[f32; 3]> = const { Cell::new([0.0, DEFAULT_VIEW, 0.0]) };
     static CACHE: RefCell<Option<(u64, Pixels)>> = const { RefCell::new(None) };
 }
 
-/// The editor body's scroll, as its viewport reports it: the offset and the viewport height.
+/// The file is left: the picture of its text is let go.
+pub(super) fn forget() {
+    let _ = CACHE.try_with(|c| c.take());
+}
+
+/// The editor body's scroll, as its viewport reports it: the offset, the viewport height and the furthest offset.
 pub fn note_scroll(at: ScrollPos) {
-    SCROLL.with(|s| s.set([at.offset[1], at.viewport[1]]));
+    SCROLL.with(|s| s.set([at.offset[1], at.viewport[1], at.max[1]]));
 }
 
 /// The scroll the editor last reported.
@@ -50,19 +61,29 @@ pub fn height_for(lines: usize, room: f32) -> f32 {
     (rows_for(lines) as f32 * ROW_H).min(room.max(ROW_H))
 }
 
-/// The line a press at `y` of a map `h` tall lands on, in a file of `lines` lines.
-pub fn line_at(y: f32, h: f32, lines: usize) -> usize {
-    if lines == 0 || h <= 0.0 {
-        return 0;
-    }
-    let rows = rows_for(lines);
-    let row = ((y / h) * rows as f32).floor().clamp(0.0, (rows - 1) as f32) as usize;
-    (row * lines / rows).min(lines - 1)
+/// The whole text's height in points: what the editor scrolls through, wrapped lines and all; by its lines when it
+/// does not scroll.
+fn content(view: f32, max: f32, lines: usize) -> f32 {
+    if max > 0.0 { max + view } else { view.max(lines as f32 * LINE_H) }
 }
 
-/// The editor's scroll offset that puts `line` at the top.
-pub fn scroll_for(line: usize) -> f32 {
-    line as f32 * LINE_H
+/// The top and the height of the box over the visible part, on a map `map` tall.
+pub fn box_at(offset: f32, view: f32, content: f32, map: f32) -> (f32, f32) {
+    if content <= 0.0 {
+        return (0.0, map);
+    }
+    // Not one `clamp`: a map of one line is lower than the least height.
+    let height = ((view / content).clamp(0.0, 1.0) * map).max(BOX_MIN).min(map);
+    let top = ((offset / content).clamp(0.0, 1.0) * map).min(map - height);
+    (top, height)
+}
+
+/// The editor's scroll offset that puts what is at `y` of a map `h` tall in the middle of the view.
+pub fn scroll_at(y: f32, h: f32, view: f32, max: f32, lines: usize) -> f32 {
+    if h <= 0.0 {
+        return 0.0;
+    }
+    ((y / h).clamp(0.0, 1.0) * content(view, max, lines) - view / 2.0).min(max).max(0.0)
 }
 
 fn rgba(c: Color) -> [u8; 4] {
@@ -75,9 +96,10 @@ pub fn build(text: &str, file_name: &str, t: &Theme) -> (usize, Vec<u8>) {
     let lines = text.split('\n').count();
     let rows = rows_for(lines);
     let mut buf = vec![0u8; rows * WIDTH as usize * 4];
-    let mut spans = crate::text_kit::highlight::spans(file_name, text, t.dark);
+    let mut spans = super::editor_view::colours(file_name, text, t.dark).to_vec();
     spans.sort_by_key(|s| s.start);
     let plain = rgba(t.text_tertiary);
+    let opacity = if t.dark { LETTER_DARK } else { LETTER_LIGHT };
     let (mut next, mut at) = (0usize, 0usize);
     for (i, line) in text.split('\n').enumerate() {
         let row = i * rows / lines;
@@ -93,10 +115,11 @@ pub fn build(text: &str, file_name: &str, t: &Theme) -> (usize, Vec<u8>) {
                 while next < spans.len() && spans[next].end as usize <= p {
                     next += 1;
                 }
-                let colour = match spans.get(next) {
+                let mut colour = match spans.get(next) {
                     Some(s) if s.start as usize <= p => s.color.map(rgba).unwrap_or(plain),
                     _ => plain,
                 };
+                colour[3] = (f32::from(colour[3]) * opacity).round() as u8;
                 let px = base + col * 4;
                 buf[px..px + 4].copy_from_slice(&colour);
             }
@@ -128,20 +151,14 @@ fn picture(text: &str, file_name: &str, t: &Theme) -> Pixels {
     })
 }
 
-/// The minimap: the picture with the visible part as a `t.hover` box. `scroll` is the editor's offset in points.
+/// The minimap: the picture with the visible part as a `t.selection` box with a hairline. `scroll` is the editor's
+/// offset in points.
 pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -> El {
     let text = &edit.text;
     let lines = text.split('\n').count();
-    let view = SCROLL.with(|s| s.get()[1]);
-    // Where the visible part is, as a share of the map's height.
-    let total = lines as f32 * LINE_H;
-    let (top, size) = if total > 0.0 {
-        ((scroll / total).clamp(0.0, 1.0), (view / total).clamp(0.0, 1.0))
-    } else {
-        (0.0, 1.0)
-    };
+    let [_, view, max] = SCROLL.with(Cell::get);
+    let (top, height) = box_at(scroll, view, content(view, max, lines), height_for(lines, view));
     let pixels = picture(text, file_name, t);
-    let h = height_for(lines, view);
     col()
         .key("editor-minimap")
         .w(WIDTH as f32)
@@ -150,8 +167,8 @@ pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -
         .a11y_hidden()
         .on_drag_any(move |d, tx| {
             if matches!(d.phase, rune::Phase::Down | rune::Phase::Move) {
-                let line = line_at(d.y, height_for(lines, d.h), lines);
-                tx.scroll_to_y(SCROLL_KEY, scroll_for(line));
+                let [_, view, max] = SCROLL.with(Cell::get);
+                tx.scroll_to_y(SCROLL_KEY, scroll_at(d.y, height_for(lines, d.h), view, max, lines));
             }
         })
         .child(
@@ -163,9 +180,10 @@ pub fn minimap(edit: &rune::TextEdit, file_name: &str, scroll: f32, t: &Theme) -
         )
         .child(
             el().key("minimap-view")
-                .absolute(0.0, top * h)
-                .size(WIDTH as f32, (size * h).max(4.0))
-                .fill(t.hover),
+                .absolute(0.0, top)
+                .size(WIDTH as f32, height)
+                .fill(t.selection)
+                .border(kit::HAIR, t.separator),
         )
 }
 

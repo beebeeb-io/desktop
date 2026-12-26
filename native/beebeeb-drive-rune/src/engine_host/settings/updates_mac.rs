@@ -111,7 +111,7 @@ pub(crate) fn folder_writable(mode: u32, owner: u32, group: u32, me: u32, groups
 pub(crate) fn at_rest(changes: &[UnsentChange]) -> HashSet<String> {
     let waits = |change: &UnsentChange| match change.group.as_str() {
         _ if change.parked => false,
-        "waiting" => change.retry_at.is_some(),
+        "waiting" | "other_upload" => change.retry_at.is_some(),
         "gave_up" | "folder_in_trash" | "not_marked_synced" => false,
         _ => true,
     };
@@ -173,11 +173,14 @@ fn unsent_refusal<C: CredentialStores>(engine: &Engine<C>) -> Option<&'static st
         let resting = at_rest(&db.unsent_changes(0, u32::MAX, now).ok()?.items);
         // An own editor's save is queued as Finder's is: it is among the uploads below, not a save from Finder.
         let passed: HashSet<String> = engine.viewer_own_saves().union(&resting).cloned().collect();
-        Some((finder_save_waits(&rows, &passed), resting))
+        // Also one whose last try the account refused: it is listed as stopped until this one is answered.
+        let being_sent = db.an_upload_is_being_sent().ok()?;
+        Some((finder_save_waits(&rows, &passed), being_sent, resting))
     });
     let resting = match queue {
-        Ok(Some((true, _))) if sends => return Some(FINDER_SAVE),
-        Ok(Some((_, resting))) => resting,
+        Ok(Some((true, ..))) if sends => return Some(FINDER_SAVE),
+        Ok(Some((_, true, _))) if sends => return Some(UPLOADING),
+        Ok(Some((.., resting))) => resting,
         Ok(None) => return Some(UNCHECKED),
         Err(refused) => return unread(refused),
     };

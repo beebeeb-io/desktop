@@ -71,6 +71,7 @@ app-local
 applied
 apply
 approved
+apps
 archived_legacy_state_dir
 are
 area
@@ -791,6 +792,7 @@ nsposixerrordomain
 nsurlerrordomain
 nsworkspace
 null
+number
 object
 of
 off
@@ -808,6 +810,7 @@ on_disk_whole
 once
 one
 onedrive
+ones
 online
 online_only
 only
@@ -875,7 +878,6 @@ parallel
 parameters
 parent
 parent_id
-parent_rel_path
 parent_resolved
 parked
 parked_op_id
