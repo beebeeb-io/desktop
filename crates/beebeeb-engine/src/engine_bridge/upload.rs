@@ -1306,7 +1306,7 @@ impl EngineBridge {
 
     /// Whether the file at `place`, the item at `rel`, has the content `wanted`. One that is only online is not fetched for
     /// it: what was last here of it says so.
-    fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
+    pub(super) fn is_a_copy_of(&self, rel: &str, place: &Path, wanted: &str) -> bool {
         #[cfg(target_os = "windows")]
         if !crate::windows_cf::placeholders::fully_on_disk(place) {
             let known = self.db.get_file_by_path(rel).ok().flatten().and_then(|row| {
@@ -1515,7 +1515,7 @@ impl EngineBridge {
 
 /// The leaf of the save-as-new item a request row's edit becomes: the row's
 /// own name, marked as an edited copy. `n` makes a second copy distinct.
-fn edited_sibling_name(name: &str, n: u32) -> String {
+pub(super) fn edited_sibling_name(name: &str, n: u32) -> String {
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => (stem, Some(extension)),
         _ => (name, None),
@@ -1542,7 +1542,7 @@ fn edited_sibling_name(name: &str, n: u32) -> String {
 }
 
 /// `leaf` beside the row at `path`: the same parent directory, a new name.
-fn sibling_path(path: &str, leaf: &str) -> String {
+pub(super) fn sibling_path(path: &str, leaf: &str) -> String {
     match path.rsplit_once('/') {
         Some((dir, _)) if !dir.is_empty() => format!("{dir}/{leaf}"),
         _ => leaf.to_string(),

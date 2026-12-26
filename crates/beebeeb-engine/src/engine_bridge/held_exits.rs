@@ -120,10 +120,28 @@ impl EngineBridge {
         {
             return Ok(false);
         }
+        // The scan and the close of the file can both ask: one at a time, and the second finds the bytes on record.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(open) = open_unchanging(place) else {
             return Ok(false);
         };
+        let (_, in_sync) = entry_state(place);
+        // Unknown content goes on: the look before this found the version it stands on.
+        if !matches!(
+            sync_folder_content(&self.db, file_id, place, in_sync)?,
+            SyncFolderContent::Changed { .. } | SyncFolderContent::Unknown
+        ) {
+            return Ok(false);
+        }
         let before = ContentFingerprint::of(place).map_err(|e| anyhow::anyhow!(e))?;
+        let bytes = sha256_file_hex(place)?;
+        if self.request_edit_has_its_copy(sync_root, file_id, &bytes)? {
+            if ContentFingerprint::of(place).is_ok_and(|after| after == before) {
+                self.db.record_local_baseline(file_id, base, &bytes)?;
+            }
+            return Ok(true);
+        }
         let hhmm = chrono::Local::now().format("%H.%M").to_string();
         let device = super::keep_both_edit::device_in_name();
         let Some((_, hash)) = self.copy_held_beside(sync_root, place, &device, &hhmm) else {
@@ -135,6 +153,26 @@ impl EngineBridge {
         }
         drop(open);
         Ok(true)
+    }
+
+    /// Whether the edit `bytes` of the received file `file_id` is in an "(edited)" copy beside it already, as the upload
+    /// queue makes one (`replan_request_edit_as_new_item`). The names are tried in its order, up to the first free one.
+    fn request_edit_has_its_copy(&self, sync_root: &Path, file_id: &str, bytes: &str) -> Result<bool, EngineError> {
+        let Some(row) = self.db.get_file(file_id)? else {
+            return Ok(false);
+        };
+        let leaf = row.path.rsplit('/').next().unwrap_or(&row.path);
+        for n in 1..100 {
+            let rel = super::upload::sibling_path(&row.path, &super::upload::edited_sibling_name(leaf, n));
+            let copy = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
+            match std::fs::symlink_metadata(&copy) {
+                Ok(meta) if meta.is_file() && self.is_a_copy_of(&rel, &copy, bytes) => return Ok(true),
+                Ok(_) => {}
+                Err(_) if self.db.get_file_by_path(&rel)?.is_none() => return Ok(false),
+                Err(_) => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Download again, on the partly downloaded file `file_id` (`state_db::DOWNLOAD_AGAIN`; Windows). Its other bytes were
