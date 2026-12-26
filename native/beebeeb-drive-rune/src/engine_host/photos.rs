@@ -1269,9 +1269,14 @@ impl<C: CredentialStores> EnginePhotos<C> {
     /// Takes `photos` in as the library of `session`, and cuts the days once. The library that is held already (the
     /// same photos, session, devices and date) stays as it is and asks for no redraw.
     fn take_in(&mut self, session: SessionGeneration, mut photos: Vec<LibraryPhoto>) {
+        // A photo stands in the library once, whatever a read and an answer of a change each say of it.
+        let mut once = HashSet::with_capacity(photos.len());
+        photos.retain(|photo| once.insert(photo.id.clone()));
+        drop(once);
+        // One whose day is not known comes after all the others, those of before 1970 too.
         photos.sort_by(|a, b| {
-            b.date()
-                .cmp(&a.date())
+            (is_dated(b), b.date())
+                .cmp(&(is_dated(a), a.date()))
                 .then_with(|| (&a.folders, &a.name).cmp(&(&b.folders, &b.name)))
         });
         self.log_date_sources(&photos);
@@ -1461,7 +1466,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
                         }
                     } else if let Some(photo) = self.gone.remove(&item.id) {
                         self.hidden.remove(&item.id);
-                        if let Some(library) = &mut self.library {
+                        // A read may list it already.
+                        if let Some(library) = &mut self.library
+                            && !library.photos.iter().any(|held| held.id == item.id)
+                        {
                             library.photos.push(photo.clone());
                             library.ids.push(id);
                         }
@@ -1681,10 +1689,15 @@ pub(super) fn day_title(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-/// The title of the day a photo of this date stands under; one whose date is not known yet comes last, under its own.
-fn photo_day(date: i64, today: NaiveDate) -> String {
-    if date_is_known(date) {
-        day_title(local(date).date_naive(), today)
+/// Whether the day a photo stands under is known: the day it was taken (before 1970 too), else its row's own time.
+fn is_dated(photo: &LibraryPhoto) -> bool {
+    photo.date_is_taken() || date_is_known(photo.modified_at)
+}
+
+/// The title of the day a photo stands under; one whose date is not known yet comes last, under its own.
+fn photo_day(photo: &LibraryPhoto, today: NaiveDate) -> String {
+    if is_dated(photo) {
+        day_title(local(photo.date()).date_naive(), today)
     } else {
         "Date not known yet".into()
     }
@@ -1692,15 +1705,15 @@ fn photo_day(date: i64, today: NaiveDate) -> String {
 
 /// `places` (newest first) cut into days.
 fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: NaiveDate) -> Vec<DayOf> {
-    let mut out: Vec<(NaiveDate, DayOf)> = Vec::new();
+    let mut out: Vec<(Option<NaiveDate>, DayOf)> = Vec::new();
     for place in places {
-        let day = local(photos[place].date()).date_naive();
+        let day = is_dated(&photos[place]).then(|| local(photos[place].date()).date_naive());
         match out.last_mut() {
             Some((last, of)) if *last == day => of.items.push(place),
             _ => out.push((
                 day,
                 DayOf {
-                    title: photo_day(photos[place].date(), today),
+                    title: photo_day(&photos[place], today),
                     items: vec![place],
                 },
             )),
@@ -2244,10 +2257,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             } else {
                 Kind::Photo
             },
-            taken: if date_is_known(photo.date()) {
+            taken: if is_dated(photo) {
                 format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M"))
             } else {
-                photo_day(photo.date(), today)
+                photo_day(photo, today)
             },
             // A photo outside Backups: it is in the account's own folders.
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
