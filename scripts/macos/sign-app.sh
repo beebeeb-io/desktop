@@ -15,6 +15,11 @@ cd "$ROOT_DIR"
 
 IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 APP_ENT="packaging/macos/entitlements.plist"
+# The Keychain groups are restricted: only the real app with its provisioning profile embedded may name them (macOS
+# stops any other app at its start). A local build and the test app keep the plain file.
+if [[ -s "$APP/Contents/embedded.provisionprofile" && "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist" 2>/dev/null || true)" == io.beebeeb.app ]]; then
+  APP_ENT="packaging/macos/entitlements-keychain.plist"
+fi
 EXT_ENT="BeebeebFileProvider/BeebeebFileProvider.entitlements"
 APPEX="$APP/Contents/PlugIns/BeebeebFileProvider.appex"
 HELPER="$APP/Contents/MacOS/BeebeebFileProviderCtl"

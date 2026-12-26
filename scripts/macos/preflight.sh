@@ -33,6 +33,14 @@ profile_check() { # <bundle dir> <bundle id>
   [[ "$groups" == *"io.beebeeb.app.fileprovider"* || "$groups" == *'"*"'* || "$groups" == *'"R8352WDJJR.*"'* ]] && ok "$2: profile app group" || bad "$2: profile app group"
   platform="$(printf '%s' "$dec" | plutil -extract Platform json -o - - 2>/dev/null)"
   [[ "$platform" == *OSX* || "$platform" == *macOS* ]] && ok "$2: profile platform" || bad "$2: profile platform"
+  # The real app is signed with two Keychain groups (entitlements-keychain.plist): macOS stops it at its start when
+  # its profile does not allow both.
+  [[ "$2" == io.beebeeb.app ]] || return 0
+  local keychain group
+  keychain="$(printf '%s' "$dec" | plutil -extract Entitlements.keychain-access-groups json -o - - 2>/dev/null)"
+  for group in R8352WDJJR.io.beebeeb.app R8352WDJJR.io.beebeeb.shared; do
+    [[ "$keychain" == *"\"$group\""* || "$keychain" == *'"R8352WDJJR.*"'* ]] && ok "$2: profile Keychain group $group" || bad "$2: profile Keychain group $group"
+  done
 }
 if [[ $LOCAL == 0 ]]; then
   profile_check "$APP" "$BID"
@@ -52,6 +60,7 @@ else bad "extension binary missing"; fi
 
 # 3. Files lint
 chk "plutil -lint entitlements" plutil -lint packaging/macos/entitlements.plist
+chk "plutil -lint Keychain entitlements" plutil -lint packaging/macos/entitlements-keychain.plist
 chk "plutil -lint extension Info.plist" plutil -lint "$APPEX/Contents/Info.plist"
 chk "plutil -lint app Info.plist" plutil -lint "$APP/Contents/Info.plist"
 
