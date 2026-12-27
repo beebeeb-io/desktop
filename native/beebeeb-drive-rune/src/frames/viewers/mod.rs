@@ -1307,6 +1307,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::frames::office::edit::sheet::take_focus(s, tx);
     // The office editor between presses: its answers, a save's end, the picked picture (`office_over::poll`).
     new_file |= changed | office_over::poll(s, tx);
+    // Never while the gate is closed, as above.
+    if gate_open {
+        media::fetch_ahead(s);
+    }
     new_file
 }
 
@@ -1450,7 +1454,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
     }
     match &ui.file.body {
         Body::Photo(doc) => {
-            let (tools, body, status) = (photo::tools(doc, &t), photo::body(ui, doc, &t), photo::status(ui, doc));
+            let (tools, body, status) = (photo::tools(doc, &t), photo::body(s, ui, doc, &t), photo::status(ui, doc));
             return chrome::window(s, cx, ui, head, tools, None, body, &status, &t);
         }
         Body::Audio(doc) => {

@@ -700,6 +700,8 @@ pub trait ViewerSource {
     fn poll(&mut self, file_id: &str) -> Option<Body>;
     /// Stop decrypting. Nothing is kept half-decrypted.
     fn cancel(&mut self, file_id: &str);
+    /// The files the person may go to next: their picture is fetched to this computer now. Never waits.
+    fn ahead(&mut self, _ids: Vec<String>) {}
     /// The screen is locked and this source holds `file_id` across the lock: what it shows stays held, covered, and
     /// is shown again as it was when the screen opens (a lock covers an open file, it does not close it). `false`: the
     /// file is closed with the lock, as before (a closed vault, a sign-out, a file that was still being read).

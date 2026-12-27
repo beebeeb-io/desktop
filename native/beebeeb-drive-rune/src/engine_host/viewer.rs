@@ -1835,6 +1835,24 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.begin(file_id)
     }
 
+    /// Their first pictures ([`ViewerEngine::first_picture`]), one after another on one worker, as long as this opening
+    /// and its session last. The next open finds them kept.
+    fn ahead(&mut self, ids: Vec<String>) {
+        let Some(opening) = self.open.as_ref() else { return };
+        let (engine, session, cancel) = (self.engine.clone(), opening.session, opening.cancel.clone());
+        // No worker: the next photo is fetched when it is opened, as without this.
+        let _ = std::thread::Builder::new().name("viewer-ahead".into()).spawn(move || {
+            for id in ids {
+                if cancel.load(Ordering::SeqCst) || engine.session_turn() != session {
+                    return;
+                }
+                if !engine.keeps_first_picture(session, &id) {
+                    let _ = engine.first_picture(session, &id);
+                }
+            }
+        });
+    }
+
     fn picture(&self, file_id: &str, which: Picture) -> Option<rune::Pixels> {
         match which {
             Picture::Photo => self.current(file_id)?.picture.clone(),

@@ -257,6 +257,12 @@ pub fn helper_pixels(bytes: &[u8]) -> Result<rune::Pixels, ImageRefusal> {
 /// `None`: not decoded there. BLOCKS: the service. Never call it on the window's thread.
 #[cfg(target_os = "macos")]
 pub fn mac_picture(bytes: &[u8], name: &str) -> Option<DecodedPicture> {
+    mac_picture_why(bytes, name).ok()
+}
+
+/// macOS: [`mac_picture`], and why there is none. BLOCKS: the service.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_picture_why(bytes: &[u8], name: &str) -> Result<DecodedPicture, super::thumbs::mac::PictureWhy> {
     use super::thumbs::mac;
     use beebeeb_office_protocol::office::PictureKind;
     let ext = name
@@ -275,10 +281,10 @@ pub fn mac_picture(bytes: &[u8], name: &str) -> Option<DecodedPicture> {
         "rw2" => PictureKind::Rw2,
         // A HEIC, also one that carries another picture's name.
         _ if looks_like_heif(bytes) => PictureKind::Heic,
-        _ => return None,
+        _ => return Err(mac::PictureWhy::Unreadable),
     };
     match mac::decode_at_why(bytes, kind, beebeeb_office_protocol::check::MAX_PICTURE_PX) {
-        Ok(made) => Some(DecodedPicture {
+        Ok(made) => Ok(DecodedPicture {
             width: made.width,
             height: made.height,
             rgba: made.rgba,
@@ -290,7 +296,7 @@ pub fn mac_picture(bytes: &[u8], name: &str) -> Option<DecodedPicture> {
             {
                 kind.known().store(MISSING, std::sync::atomic::Ordering::Relaxed);
             }
-            None
+            Err(why)
         }
     }
 }

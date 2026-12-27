@@ -91,7 +91,7 @@ fn picture(ui: &Ui, file: &OpenFile) -> El {
     }
 }
 
-pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
+pub fn body(s: &State, ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
     let stage = col()
         .key("viewer-body")
         .grow(1.0)
@@ -102,6 +102,10 @@ pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
         // DW-1502: beside the panel the photo stands alone, in the room the panel leaves.
         return stage.center().child(el().key("photo-area").grow(1.0).min_h(0.0).w_full().padding(scale::space::S20).center().child(picture(ui, &ui.file)));
     }
+    // The document's own strip (the board's), else the photos beside this one in the folder on screen.
+    let own = !doc.strip.is_empty();
+    let folder = if own { Vec::new() } else { media::strip_of(s) };
+    let items = if own { &doc.strip } else { &folder };
     let mut strip = row()
         .key("gallery")
         .role("list")
@@ -111,7 +115,7 @@ pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
         .gap(scale::space::S4)
         .py(scale::space::S8)
         .center();
-    for (i, item) in doc.strip.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let id = item.id.clone();
         let mut thumb = el()
             .key(format!("gallery-{i}"))
@@ -125,7 +129,12 @@ pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
             .on_press(move |s: &mut State| {
                 media::switch_to(s, &id);
             });
-        thumb = match ui.source.picture(&ui.file.id, Picture::Strip(i)) {
+        let small = if own {
+            ui.source.picture(&ui.file.id, Picture::Strip(i))
+        } else {
+            s.global.grid.thumbs.pixels(&item.id)
+        };
+        thumb = match small {
             Some(pixels) => thumb.pixels(&pixels),
             None => thumb.fill(plain()),
         };
@@ -182,7 +191,8 @@ pub fn body(ui: &Ui, doc: &PhotoDoc, t: &Theme) -> El {
                 .center()
                 .child(picture(ui, &ui.file)),
         )
-        .child(strip)
+        // A photo alone in its folder gets the strip's room.
+        .children((!items.is_empty()).then_some(strip))
         .child(actions)
 }
 

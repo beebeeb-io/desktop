@@ -107,6 +107,11 @@ struct Inner {
     locked: bool,
     /// What a Keep both copy answers (`None`: the copy is made).
     copy_refused: Option<EditRefused>,
+    /// The files whose first picture this computer keeps, and every one that was asked for.
+    pictures_kept: Vec<String>,
+    pictures_asked: Vec<String>,
+    /// A first picture waits at the door too.
+    picture_waits: bool,
 }
 
 struct Fake {
@@ -169,6 +174,9 @@ impl Fake {
                 edit_waits: false,
                 locked: false,
                 copy_refused: None,
+                pictures_kept: Vec::new(),
+                pictures_asked: Vec::new(),
+                picture_waits: false,
             }),
             door: Mutex::new(()),
         };
@@ -345,6 +353,22 @@ impl ViewerEngine for Fake {
 
     fn wake(&self) {
         self.s().wakes += 1;
+    }
+
+    fn first_picture(&self, _session: SessionGeneration, file_id: &str) -> Option<rune::Pixels> {
+        let waits = {
+            let mut s = self.s();
+            s.pictures_asked.push(file_id.to_string());
+            s.picture_waits
+        };
+        if waits {
+            drop(self.door.lock().unwrap());
+        }
+        None
+    }
+
+    fn keeps_first_picture(&self, _session: SessionGeneration, file_id: &str) -> bool {
+        self.s().pictures_kept.iter().any(|kept| kept == file_id)
     }
 
     fn screen_open(&self) -> bool {
@@ -1187,6 +1211,51 @@ fn try_again_that_cannot_even_start_says_so() {
     assert_eq!(retries.get(), 1);
     assert_eq!(ui.toast.as_deref(), Some(crate::frames::viewers::NOT_REOPENED));
     assert_eq!(ui.file.body, Body::Failed, "what was on screen stays");
+}
+
+/// The source is closed and every worker of it has ended: nothing more is asked of the engine.
+fn ended(fake: &Arc<Fake>, source: Source) {
+    drop(source);
+    until("the workers end", || Arc::strong_count(fake) == 1);
+}
+
+#[test]
+fn ahead_asks_only_for_the_pictures_this_computer_does_not_keep() {
+    let fake = Fake::new();
+    // No file is open: nothing to go on from.
+    let mut source = Source::on(fake.clone());
+    source.ahead(vec!["f-next".into()]);
+    ended(&fake, source);
+    assert!(fake.s().pictures_asked.is_empty());
+
+    fake.s().pictures_kept = vec!["f-kept".into()];
+    let (mut source, _, _) = opened(&fake, NOTE);
+    source.ahead(vec!["f-kept".into(), "f-next".into()]);
+    until("the picture is asked for", || !fake.s().pictures_asked.is_empty());
+    ended(&fake, source);
+    assert_eq!(fake.s().pictures_asked, ["f-next"]);
+}
+
+#[test]
+fn ahead_asks_for_nothing_after_a_cancel_or_for_another_session() {
+    for by_cancel in [true, false] {
+        let fake = Fake::new();
+        let (mut source, _, _) = opened(&fake, NOTE);
+        fake.s().picture_waits = true;
+        let door = fake.door.lock().unwrap();
+        source.ahead(vec!["f-next".into(), "f-before".into()]);
+        until("the first picture is asked for", || fake.s().pictures_asked.len() == 1);
+        if by_cancel {
+            source.cancel(NOTE);
+        } else {
+            fake.new_session("a@example.eu");
+        }
+        drop(door);
+        // Only the worker's own look at the cancel or the session may stop it here: the source is still open.
+        until("the worker ends", || Arc::strong_count(&fake) == 2);
+        assert_eq!(fake.s().pictures_asked, ["f-next"], "by a cancel: {by_cancel}");
+        ended(&fake, source);
+    }
 }
 
 #[path = "viewer_round2_tests.rs"]
