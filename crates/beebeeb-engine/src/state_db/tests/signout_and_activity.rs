@@ -149,6 +149,7 @@ fn round5_legacy_resume_inventory_is_handed_back_by_the_operation_purge() {
             (op_id,payload_path,payload_size,payload_mtime_ns,upload_session_id,server_file_id,object_version_id,chunk_size_bytes,chunk_count)
             VALUES ('old','only-copy',1,0,'session','file','version',1,1)").unwrap();
     drop(db);
+    StateDb::forget_brought_up(&path);
     let db = StateDb::open(&path).unwrap();
     assert_eq!(
         db.staged_payloads_for_signout().unwrap(),
