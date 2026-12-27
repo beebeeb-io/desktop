@@ -797,6 +797,86 @@ fn choose_folders_shows_the_state_the_source_is_in() {
     assert_eq!(says(&rt, "tree-state-title"), "No folders yet");
 }
 
+// ---- Keep on this PC: a long list ----
+
+/// `count` invented folders called `<under>f<n>`, closed and online only.
+fn invented(under: &str, count: usize) -> Vec<Folder> {
+    (0..count)
+        .map(|n| Folder {
+            id: format!("{under}f{n}"),
+            name: format!("Folder {n}"),
+            count: "1 item".into(),
+            mb: 1.0,
+            kept: false,
+            expandable: false,
+            open: false,
+            children: Vec::new(),
+        })
+        .collect()
+}
+
+/// How many rows of the tree are built.
+fn rows_built(rt: &Runtime<State>) -> usize {
+    rt.elements().iter().filter(|e| e.role == "treeitem" && !e.exiting).count()
+}
+
+#[test]
+fn a_long_list_builds_the_rows_in_view_and_a_tick_changes_that_folder_alone() {
+    let mut tree = invented("", 3_000);
+    tree[2].children = invented("f2/", 2);
+    tree[2].expandable = true;
+    let (mut rt, _, told) = recording(tree);
+    click(&mut rt, "row-sync-keep");
+    assert_eq!(info(&rt, "tree-rows").role, "tree");
+    assert_eq!(named(&rt, "tree-rows"), "Folders");
+    assert!(find(&rt, "tree-rows-long").is_some());
+    let built = rows_built(&rt);
+    assert!((10..100).contains(&built), "{built} rows are built");
+    // The first row has no hairline over it: its box stands in the middle of the 36.
+    let (first, mark) = (info(&rt, "tree-f0").rect, info(&rt, "tree-f0-ck").rect);
+    assert!((first[1] - info(&rt, "tree-rows").rect[1]).abs() < 0.01, "it is the first");
+    assert!((mark[1] - first[1] - (first[3] - mark[3]) / 2.0).abs() < 0.01);
+    // A tick of the third row.
+    click(&mut rt, "tree-f2-check");
+    assert_eq!(ui(&rt).more.keep.delta(), (ids(&["f2"]), Vec::new()));
+    assert_eq!(says(&rt, "tree-f2-note-text"), "Downloads");
+    assert_eq!(named(&rt, "tree-f1-check"), "Folder 1, online only");
+    assert!(find(&rt, "tree-f1-note-text").is_none());
+    assert!(find(&rt, "tree-f3-note-text").is_none());
+    // Opened: its folders stand under it, one step in, and the next folder after them.
+    assert!(find(&rt, "tree-f2/f0").is_none(), "closed");
+    click(&mut rt, "tree-f2-disc");
+    let (parent, child) = (info(&rt, "tree-f2-ck").rect, info(&rt, "tree-f2/f0-ck").rect);
+    assert!((child[0] - parent[0] - 22.0).abs() < 0.01);
+    let top = |key: &str| info(&rt, key).rect[1];
+    assert!(top("tree-f2") < top("tree-f2/f0"));
+    assert!(top("tree-f2/f0") < top("tree-f2/f1"));
+    assert!(top("tree-f2/f1") < top("tree-f3"));
+    assert!(rows_built(&rt) < 100);
+    assert!(told.borrow().keeps.is_empty(), "nothing before Apply");
+    click(&mut rt, apply_btn());
+    assert_eq!(told.borrow().keeps, vec![(ids(&["f2"]), Vec::new())]);
+}
+
+#[test]
+fn a_short_list_builds_every_row() {
+    let (mut rt, _, _) = recording(invented("", 12));
+    click(&mut rt, "row-sync-keep");
+    assert_eq!(rows_built(&rt), 12);
+    assert!(find(&rt, "tree-rows-long").is_none());
+}
+
+#[test]
+fn checking_a_folder_with_thousands_inside_is_one_change() {
+    let mut tree = invented("", 1);
+    tree[0].children = invented("f0/", 5_000);
+    tree[0].expandable = true;
+    let mut draft = KeepDraft::of(tree, 5_000.0);
+    draft.toggle("f0");
+    assert_eq!(draft.changes().len(), 1);
+    assert_eq!(draft.delta(), (ids(&["f0"]), Vec::new()));
+}
+
 // ---- Showing Diagnostics never exports; a press does, once ----
 
 #[test]
