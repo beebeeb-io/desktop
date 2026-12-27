@@ -101,6 +101,7 @@ impl State {
                     | ActionError::OutOfReach
                     | ActionError::OwnersTrash
                     | ActionError::SomebodyElses
+                    | ActionError::NotSharedYet { .. }
             )
             && match action {
                 Action::Upload => !matches!(&self.actions.retry_upload, Some((_, files)) if files.is_empty()),

@@ -217,6 +217,9 @@ impl Toast {
     /// The sentence of a failure: what did not happen and, where there is one, the way to fix it.
     /// Never a code (DW-0109).
     pub fn failure(action: Action, why: ActionError) -> String {
+        if let ActionError::NotSharedYet { folder } = why {
+            return details::closed_words(folder).into();
+        }
         if why == ActionError::SomebodyElses {
             return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
         }
@@ -1005,6 +1008,9 @@ impl State {
             return false;
         }
         let items = self.selected_items();
+        if self.says_not_shared_yet(Action::Open, &items, tx) {
+            return false;
+        }
         // Opening something ends the first download's card (DW-1107: "shrinks to a strip").
         self.actions.first_load_strip |= !items.is_empty();
         // Without a connection a file that is not on this PC says so, and is not asked for (DW-1108).
@@ -1101,6 +1107,9 @@ impl State {
         let items = self.selected_items();
         if items.is_empty() {
             return false;
+        }
+        if self.says_not_shared_yet(Action::Duplicate, &items, tx) {
+            return true;
         }
         if self.keeps_unchanged(&items) {
             self.failed(Action::Duplicate, ActionError::Protected, tx);
@@ -1215,7 +1224,10 @@ impl State {
                 self.open_selection(tx);
             }
             "preview" => {
-                self.preview();
+                let items = self.selected_items();
+                if !self.says_not_shared_yet(Action::Open, &items, tx) {
+                    self.preview();
+                }
             }
             "share" => self.ask_share(tx),
             "copy-link" => {

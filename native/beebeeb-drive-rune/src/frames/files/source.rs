@@ -109,6 +109,9 @@ pub enum ActionError {
     /// Move to Trash left it: it goes for everybody and Undo could not bring it back, so the window asks first
     /// (`shared_delete.rs`). Nothing was sent.
     AskFirst,
+    /// The item is somebody else's and not shared with this account yet: it has no name and no content here. Nothing was
+    /// asked, and asking again changes nothing until its owner shares it.
+    NotSharedYet { folder: bool },
 }
 
 /// What a person asked for, in the words the failure message uses (DW-0109: "Couldn't rename.").
