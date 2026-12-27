@@ -34,6 +34,9 @@ pub mod control;
 pub(crate) mod crash_notice;
 #[cfg(test)]
 mod crash_notice_tests;
+pub(crate) mod window_message;
+#[cfg(test)]
+mod window_message_tests;
 pub mod deeplink;
 pub mod files_frame;
 pub mod flyout;

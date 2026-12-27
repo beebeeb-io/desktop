@@ -1707,6 +1707,12 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
     }
 }
 
+/// The Beebeeb folder could not be shown from outside the window: the window opens and says so.
+pub(crate) fn place_refused(s: &mut State, tx: &mut Tx) {
+    s.shell.open_main();
+    crate::frames::place_did_not_open(s, crate::frames::files::source::ActionError::Unavailable, tx);
+}
+
 /// One item of the b's menu (DW-1231).
 pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
     s.shell.hide_flyout();
@@ -1732,6 +1738,9 @@ pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
     };
     if let Err(error) = result {
         log(format!("the b's menu: {action:?} did not run ({error:?})"));
+        if action == MenuAction::OpenInFileExplorer {
+            place_refused(s, tx);
+        }
     }
     if s.shell.refresh() {
         sync_sidebar(s);

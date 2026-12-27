@@ -36,6 +36,19 @@ use crate::ui::gate::Scene;
 use crate::ui::sidebar::SidebarSection;
 use rune::{KeyEvent, Tx};
 
+/// Opens the Beebeeb location in File Explorer or Finder, for a window that shows no folder of its own. A refusal is
+/// said over the window.
+pub(crate) fn open_beebeeb_location(s: &mut State, tx: &mut Tx) {
+    if let Err(why) = s.actions.source.open_in_file_explorer(None) {
+        place_did_not_open(s, why, tx);
+    }
+}
+
+/// Says "Couldn't open File Explorer." (or Finder) as Files says it.
+pub(crate) fn place_did_not_open(s: &mut State, why: files::source::ActionError, tx: &mut Tx) {
+    s.show_toast(files::Toast::Failed(files::source::Action::OpenInFileExplorer, why), tx);
+}
+
 /// Every scene the app can be rendered in (`--scene`, `scripts/compare.sh`): the shell's own,
 /// then every group's board frames. Built once.
 pub fn scenes(shell: &'static [Scene<State>]) -> &'static [Scene<State>] {

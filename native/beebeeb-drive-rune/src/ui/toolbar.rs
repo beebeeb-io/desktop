@@ -215,11 +215,9 @@ fn pressed(button: El, press: impl Into<SharedPress>) -> El {
 
 /// Open in File Explorer where the window shows no folder of its own (Shared, Photos, Trash, This
 /// PC): the Beebeeb location, asked of the same source Files asks for its folder (`None` is the
-/// location itself). A refusal is logged: only the Files window has a toast to say it in.
-pub fn open_beebeeb_location(s: &mut State, _: &mut rune::Tx) {
-    if let Err(why) = s.actions.source.open_in_file_explorer(None) {
-        eprintln!("beebeeb: the toolbar's Open in File Explorer did not run ({why:?})");
-    }
+/// location itself). A refusal is said over the window (`shell::window_message`).
+pub fn open_beebeeb_location(s: &mut State, tx: &mut rune::Tx) {
+    crate::frames::open_beebeeb_location(s, tx);
 }
 
 /// The search field's box (`.mk-search`): the glass, the window's own input (key `search-input`

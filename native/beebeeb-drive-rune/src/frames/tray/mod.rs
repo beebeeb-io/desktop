@@ -385,6 +385,9 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
             Intent::OpenInFileExplorer => {
                 if let Err(error) = s.actions.open_in_file_explorer() {
                     log(format!("the flyout could not open File Explorer ({error:?})"));
+                    if let Some(main) = &s.main {
+                        main.update(|state: &mut State, tx| host::place_refused(state, tx));
+                    }
                 }
             }
             Intent::PauseSync | Intent::ResumeSync => {

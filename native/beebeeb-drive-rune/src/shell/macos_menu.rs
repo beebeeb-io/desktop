@@ -146,6 +146,7 @@ pub fn run(act: Act, s: &mut State, tx: &mut Tx) {
         Act::OpenInFinder => {
             if let Err(error) = s.shell.actions.open_in_file_explorer() {
                 super::host::log(format!("the menu bar: open in Finder did not run ({error:?})"));
+                super::host::place_refused(s, tx);
             }
         }
         Act::OpenWebApp => super::intents::open_for_signin(WEB_APP),
