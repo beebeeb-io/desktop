@@ -596,7 +596,7 @@ fn not_sent_here_words(why: NotSentHere) -> &'static str {
         ),
         NotSentHere::ReadOnlyShare => NO_PERMISSION,
         NotSentHere::TwoShares => {
-            "Two folders shared with you have this name. Add this file on the web, or in the folder's own place in Beebeeb."
+            "Two folders shared with you have this name. Take this file out of the folder, and each of them gets its own place. Then add it to the right one."
         }
         NotSentHere::UnfinishedName => concat!(
             "Not sent: this file got a name that programs use for unfinished files. In Beebeeb it still has its old name. Give it another name on ",
