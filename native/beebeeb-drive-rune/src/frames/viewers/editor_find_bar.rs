@@ -2,7 +2,11 @@
 //! The needle and the replacement are rune fields; the toggles live in `FindState::query`.
 #![allow(dead_code)] // the key handler (ux-15) calls open, close and step.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{El, Key, KeyEvent, Span, row, text_input};
 
@@ -14,9 +18,45 @@ use crate::theme::scale;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::{kit, pill};
 
+/// The matches of a search, with the hash of what was searched.
+type Found = (u64, Rc<Vec<Range<usize>>>);
+
 thread_local! {
     /// The match count of the last step or paint: `bar` has no text to count in.
     static COUNT: Cell<usize> = const { Cell::new(0) };
+    /// The matches of the last search, by a hash of the text and the query: a redraw without an edit searches nothing.
+    static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread went through a text.
+    static SEARCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The matches of `query` in `text` ([`find::find_all`]), kept until another text or query is asked for.
+fn matches(text: &str, query: &FindQuery) -> Rc<Vec<Range<usize>>> {
+    let mut h = DefaultHasher::new();
+    (text, query.needle.as_str(), query.match_case, query.whole_word).hash(&mut h);
+    let key = h.finish();
+    FOUND.with(|c| {
+        if let Some((k, found)) = &*c.borrow()
+            && *k == key
+        {
+            return found.clone();
+        }
+        #[cfg(test)]
+        SEARCHES.with(|n| n.set(n.get() + 1));
+        let found = Rc::new(find::find_all(text, query));
+        *c.borrow_mut() = Some((key, found.clone()));
+        found
+    })
+}
+
+/// The open file is left: the last search is let go.
+pub fn forget() {
+    // `try_with`: also while the thread itself ends.
+    let _ = FOUND.try_with(|c| c.take());
 }
 
 /// The query as the fields hold it now.
@@ -27,9 +67,9 @@ fn query(view: &EditorView) -> FindQuery {
     }
 }
 
-fn sync(view: &mut EditorView, text: &str) -> Vec<std::ops::Range<usize>> {
+fn sync(view: &mut EditorView, text: &str) -> Rc<Vec<Range<usize>>> {
     view.find.query.needle = view.find.needle.text.clone();
-    let ms = find::find_all(text, &view.find.query);
+    let ms = matches(text, &view.find.query);
     COUNT.with(|c| c.set(ms.len()));
     if view.find.current.is_some_and(|i| i >= ms.len()) {
         view.find.current = None;
@@ -123,7 +163,7 @@ pub fn match_spans(view: &EditorView, text: &str, t: &Theme) -> Vec<Span> {
     if !view.find.open {
         return Vec::new();
     }
-    let ms = find::find_all(text, &query(view));
+    let ms = matches(text, &query(view));
     COUNT.with(|c| c.set(ms.len()));
     ms.iter()
         .enumerate()

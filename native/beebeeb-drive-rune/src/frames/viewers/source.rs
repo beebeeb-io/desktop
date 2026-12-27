@@ -629,6 +629,8 @@ pub enum Elsewhere {
     Opened,
     /// The file opens from the account's folder on this PC, and that folder is not in sync now.
     NeedsSync,
+    /// Sync is starting: ask again in a moment.
+    Starting,
     /// It could not be opened there (the file is gone, the system refused, the kind is not opened for safety).
     Refused,
     /// This source has no way to another app: the shell is asked instead (`Intent::OpenInAnotherApp`).

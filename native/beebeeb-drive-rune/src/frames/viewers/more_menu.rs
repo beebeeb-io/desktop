@@ -236,7 +236,7 @@ impl Ui {
     }
 
     /// The file is shown as the page that says its note itself.
-    fn says_its_note(&self) -> bool {
+    pub(super) fn says_its_note(&self) -> bool {
         matches!(&self.file.body, super::source::Body::NotPreviewable(why)
             if super::unsupported::UnsupportedReason::of(*why).is_some())
     }
@@ -337,18 +337,31 @@ pub fn layer(ui: &Ui, open: Open, t: &Theme) -> El {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use super::super::source::{Body, Details, Elsewhere, MdDoc, NoPreview, OpenError, OpenFile, ViewerSource};
     use super::super::unsupported::{self, Note};
-    use super::super::{NEEDS_SYNC_ELSEWHERE, Ui};
+    use super::super::{Intent, NEEDS_SYNC_ELSEWHERE, STARTING_ELSEWHERE, Ui};
     use super::entries;
 
-    /// A source that remembers which way to another app it was asked for, and answers `answer`.
+    /// A source that remembers which way to another app it was asked for, and answers from `answers`: one a time, the last
+    /// one from then on.
     struct Asked {
         asked: Rc<RefCell<Vec<&'static str>>>,
-        answer: Elsewhere,
+        answers: VecDeque<Elsewhere>,
         body: fn() -> Body,
+    }
+
+    impl Asked {
+        fn answer(&mut self) -> Elsewhere {
+            let next = *self.answers.front().expect("an answer");
+            if self.answers.len() > 1 {
+                self.answers.pop_front();
+            }
+            next
+        }
     }
 
     impl ViewerSource for Asked {
@@ -378,11 +391,11 @@ mod tests {
         }
         fn open_elsewhere(&mut self, _id: &str) -> Elsewhere {
             self.asked.borrow_mut().push("default app");
-            self.answer
+            self.answer()
         }
         fn choose_elsewhere(&mut self, _id: &str) -> Elsewhere {
             self.asked.borrow_mut().push("chooser");
-            self.answer
+            self.answer()
         }
     }
 
@@ -393,10 +406,14 @@ mod tests {
     }
 
     fn open(id: &str, answer: Elsewhere, body: fn() -> Body) -> (Ui, Rc<RefCell<Vec<&'static str>>>) {
+        open_with(id, &[answer], body)
+    }
+
+    fn open_with(id: &str, answers: &[Elsewhere], body: fn() -> Body) -> (Ui, Rc<RefCell<Vec<&'static str>>>) {
         let asked = Rc::new(RefCell::new(Vec::new()));
         let source = Asked {
             asked: asked.clone(),
-            answer,
+            answers: answers.iter().copied().collect(),
             body,
         };
         (Ui::open(Box::new(source), id).expect("it opens"), asked)
@@ -469,5 +486,89 @@ mod tests {
         assert!(!ui.say_open_with());
         assert_eq!(ui.toast, None);
         unsupported::set_note("more-78-eps", None);
+    }
+
+    /// The kept press as if it was pressed `pressed` ago and last asked a while ago.
+    fn back(ui: &mut Ui, pressed: Duration) {
+        let ago = |by: Duration| Instant::now().checked_sub(by).expect("the clock runs longer than that");
+        let (_, first, last) = ui.elsewhere_waits.as_mut().expect("a press that waits");
+        (*first, *last) = (ago(pressed), ago(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn a_press_while_sync_starts_waits_and_opens_by_itself() {
+        use Elsewhere::{Opened, Starting};
+        let (mut ui, asked) = open_with("starts-md", &[Starting, Starting, Opened], note);
+        ui.intent(Intent::OpenInAnotherApp);
+        assert_eq!(ui.toast.as_deref(), Some(STARTING_ELSEWHERE));
+        assert!(matches!(ui.elsewhere_waits, Some((Intent::OpenInAnotherApp, ..))));
+        assert!(!ui.elsewhere_again(), "not before it is time");
+        assert_eq!(asked.borrow().len(), 1);
+
+        back(&mut ui, Duration::from_secs(1));
+        let first = ui.elsewhere_waits.as_ref().map(|(_, first, _)| *first);
+        assert!(!ui.elsewhere_again(), "still starting: the words are the same");
+        assert_eq!(ui.elsewhere_waits.as_ref().map(|(_, first, _)| *first), first, "the first press counts");
+        back(&mut ui, Duration::from_secs(2));
+        assert!(ui.elsewhere_again());
+        assert_eq!(ui.toast, None, "it opened: the message goes");
+        assert!(ui.elsewhere_waits.is_none());
+        assert_eq!(*asked.borrow(), ["default app"; 3]);
+        assert!(!ui.elsewhere_again(), "nothing is asked after that");
+        assert_eq!(asked.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_press_that_waited_twenty_seconds_says_sync_has_to_be_on() {
+        let (mut ui, _) = open("starts-late-md", Elsewhere::Starting, note);
+        ui.intent(Intent::OpenInAnotherApp);
+        back(&mut ui, Duration::from_secs(20));
+        assert!(ui.elsewhere_again());
+        assert_eq!(ui.toast.as_deref(), Some(NEEDS_SYNC_ELSEWHERE));
+        assert!(ui.elsewhere_waits.is_none());
+    }
+
+    #[test]
+    fn another_way_out_takes_the_place_of_the_one_that_waits() {
+        let (mut ui, asked) = open("starts-other-md", Elsewhere::Starting, note);
+        ui.intent(Intent::OpenInAnotherApp);
+        back(&mut ui, Duration::from_secs(19));
+        pick_open_with(&mut ui);
+        assert_eq!(*asked.borrow(), ["default app", "chooser"]);
+        let waits = ui.elsewhere_waits.as_ref().expect("it waits");
+        assert!(waits.0 == Intent::ChooseApp && waits.1.elapsed() < Duration::from_secs(10));
+        // What another action said since is left there.
+        ui.toast = Some("Saved".into());
+        back(&mut ui, Duration::from_secs(1));
+        assert!(!ui.elsewhere_again());
+        assert_eq!(ui.toast.as_deref(), Some("Saved"));
+        assert!(ui.elsewhere_waits.is_some());
+    }
+
+    #[test]
+    fn the_page_of_a_file_with_no_viewer_says_the_wait_as_its_note() {
+        use Elsewhere::{Opened, Starting};
+        let (mut ui, _) = open_with("starts-eps", &[Starting, Starting, Opened], || {
+            Body::NotPreviewable(NoPreview::NoViewer)
+        });
+        unsupported::ask(&mut ui, Intent::ChooseApp);
+        let waiting = Some(Note::Failed(STARTING_ELSEWHERE.into()));
+        assert_eq!((ui.toast.clone(), unsupported::note_of("starts-eps")), (None, waiting.clone()));
+        back(&mut ui, Duration::from_secs(1));
+        assert!(!ui.elsewhere_again());
+        assert_eq!((ui.toast.clone(), unsupported::note_of("starts-eps")), (None, waiting));
+        back(&mut ui, Duration::from_secs(1));
+        assert!(ui.elsewhere_again());
+        assert_eq!((ui.toast.clone(), unsupported::note_of("starts-eps")), (None, None));
+        assert!(ui.elsewhere_waits.is_none());
+
+        // The file is left while it waits, and opened again: the page promises nothing.
+        let page: fn() -> Body = || Body::NotPreviewable(NoPreview::NoViewer);
+        let (mut ui, _) = open("starts-left-eps", Elsewhere::Starting, page);
+        unsupported::ask(&mut ui, Intent::ChooseApp);
+        assert!(unsupported::says_starting("starts-left-eps"));
+        drop(ui);
+        let _again = open("starts-left-eps", Elsewhere::Starting, page);
+        assert_eq!(unsupported::note_of("starts-left-eps"), None);
     }
 }

@@ -568,6 +568,14 @@ fn decode(bytes: &[u8]) -> Option<Pixels> {
     decode_why(bytes, "").ok()
 }
 
+/// The photo from half its size, both sides at most `max_side`. `None`: it does not decode that way.
+fn halved(bytes: &[u8], max_side: u32) -> Option<Pixels> {
+    let (width, height, mut rgba) = beebeeb_engine::app::viewer_api::picture_at_half(bytes, max_side)?;
+    let pixels = Pixels::new();
+    pixels.set(width, height, std::mem::take(&mut *rgba));
+    Some(pixels)
+}
+
 /// [`decode`] with the reason there is no picture: the bytes are here, and this says why nothing was made of them.
 /// `name`: the photo's, which says what camera's RAW it is (a Mac's decoder asks for that).
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -616,11 +624,7 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
     match viewer_picture::check(bytes) {
         // Far larger than any window: from half its size, for a quarter of the memory, as the viewer of Files draws it.
         Ok(declared) if declared.drawn_at_half() => {
-            if let Some((width, height, mut rgba)) =
-                beebeeb_engine::app::viewer_api::picture_at_half(bytes, viewer_picture::SIDE_MAX)
-            {
-                let pixels = Pixels::new();
-                pixels.set(width, height, std::mem::take(&mut *rgba));
+            if let Some(pixels) = halved(bytes, viewer_picture::SIDE_MAX) {
                 return Ok(pixels);
             }
         }
@@ -631,7 +635,12 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
                 always: true,
             });
         }
-        Err(viewer_picture::Refused::TooBig(_)) => {
+        Err(viewer_picture::Refused::TooBig(declared)) => {
+            if viewer_picture::only_at_half(bytes, declared)
+                && let Some(pixels) = halved(bytes, viewer_picture::HALVED_SIDE_MAX)
+            {
+                return Ok(pixels);
+            }
             return Err(Unshowable {
                 word: "large",
                 always: true,
