@@ -61,6 +61,33 @@ fn without_an_engine() -> Vec<SyncView> {
     views
 }
 
+/// A start that waits for the folders picked for Backups says "Starting" while the engine was not asked. A refusal says
+/// "Sync is off" with or without the wait, and a closed gate says nothing.
+#[test]
+fn a_start_that_waits_for_the_folders_says_starting() {
+    assert_eq!(word_of(&ready(Start::NotAsked), true), Some(words::STARTING));
+    assert_eq!(word_of(&ready(Start::NotAsked), false), Some(words::SYNC_IS_OFF));
+    for is_opening in [false, true] {
+        for kind in KINDS {
+            assert_eq!(
+                word_of(&ready(Start::Refused(kind)), is_opening),
+                Some(words::SYNC_IS_OFF)
+            );
+        }
+        for gate in [
+            EngineGate::SignedOut,
+            EngineGate::NeedsRecoveryPhrase,
+            EngineGate::Locked,
+        ] {
+            let closed = SyncView {
+                gate,
+                ..ready(Start::NotAsked)
+            };
+            assert_eq!(word_of(&closed, is_opening), None);
+        }
+    }
+}
+
 /// Invariant I12: without a running engine the status line never says "Up to date", "Syncing" or "Paused" (nor any
 /// other word of a running one): "Sync is off", or "Starting…" while a start runs. Signed out, it says nothing.
 #[test]

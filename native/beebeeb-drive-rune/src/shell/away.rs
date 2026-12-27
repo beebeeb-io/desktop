@@ -175,6 +175,19 @@ impl WakeCover {
 /// armed for. A poll within it takes the wake as spent and arms again (never a look left waiting for no poll).
 const WAKE_SLACK: Duration = Duration::from_millis(250);
 
+/// How near the lock's own time a look counts as the one that locks: the PC's idle time comes in whole parts of a second.
+const NEAR: Duration = Duration::from_secs(1);
+
+/// This PC's time without input at `now`, counted from no earlier than the lock last opened. `pc_idle`:
+/// [`Platform::idle_for`](super::platform::Platform::idle_for); a platform that cannot say gives this app's own
+/// windows' last input.
+fn idle_now(now: Instant, opened_at: Instant, pc_idle: Option<Duration>) -> Duration {
+    let pc_idle = pc_idle.or_else(|| rune::last_input().map(|at| now.saturating_duration_since(at)));
+    pc_idle
+        .unwrap_or(Duration::MAX)
+        .min(now.saturating_duration_since(opened_at))
+}
+
 /// One look's answer, from its worker.
 struct Looked {
     /// An idle look (an event's answer schedules nothing).
@@ -212,6 +225,11 @@ pub struct AwayLock {
     armed: Option<Instant>,
     /// An idle look on its way: no second one starts.
     looking: bool,
+    /// The time without input the idle look that is out was asked with.
+    asked_idle: Option<Duration>,
+    /// The time without input at which the engine locks, as its last idle answer said it. `None`: it said none, or it
+    /// was asked about a time that is not known.
+    locks_at: Option<Duration>,
     /// This engine has no automatic lock (the fixture): nothing more is asked.
     without: bool,
     /// The poll's last run while the engine was open (`None`: closed since).
@@ -256,6 +274,8 @@ impl Default for AwayLock {
             due: None,
             armed: None,
             looking: false,
+            asked_idle: None,
+            locks_at: None,
             without: false,
             seen: None,
             away: None,
@@ -301,6 +321,27 @@ impl AwayLock {
         let seen = self.seen?;
         let gap = seen.gap(now, wall);
         (gap > AWAY_GAP).then_some((seen, gap))
+    }
+
+    /// Whether the look the next poll asks may be the one that locks: what is typed is kept before it is asked. Never while
+    /// somebody types: then the time without input is short, or the content is covered.
+    pub fn may_lock_at_this_look(&self, open: bool, pc_idle: Option<Duration>) -> bool {
+        if !open || self.looking || !self.wake_covers() {
+            return false;
+        }
+        let now = Instant::now();
+        // Time away, held or found by this very poll: its look does not wait for the due one.
+        if self.away.is_some() || (!self.resumed && self.gap_since_seen(now, SystemTime::now()).is_some()) {
+            return true;
+        }
+        if self.due.is_some_and(|due| due > now + WAKE_SLACK) {
+            return false;
+        }
+        let Some(opened_at) = self.opened_at else {
+            return false;
+        };
+        let idle = idle_now(now, opened_at, pc_idle);
+        self.locks_at.is_some_and(|at| idle.saturating_add(NEAR) >= at)
     }
 
     /// A click on the b before the main window's poll after a wake (review of #463, P3-15): the gap that poll will find
@@ -376,6 +417,8 @@ impl AwayLock {
             locked |= answer.locked;
             if looked.idle {
                 self.looking = false;
+                let asked = self.asked_idle.take();
+                self.locks_at = answer.check_again_in.and_then(|left| asked?.checked_add(left));
                 let next = answer.check_again_in.unwrap_or(LOOK_AT_MOST_EVERY);
                 self.due = Some(now + next.min(LOOK_AT_MOST_EVERY));
                 // No time to wait and no lock: nothing an idle time says locks (app lock off). A look that panicked
@@ -420,6 +463,8 @@ impl AwayLock {
         if !open {
             // Locked, signed out, or not yet in: no count runs, and the next opening starts a new one (a gap too).
             self.opened_at = None;
+            self.asked_idle = None;
+            self.locks_at = None;
             self.due = None;
             self.seen = None;
             self.away = None;
@@ -439,10 +484,7 @@ impl AwayLock {
             self.no_check = false;
         }
         let opened_at = *self.opened_at.get_or_insert(now);
-        let pc_idle = pc_idle.or_else(|| rune::last_input().map(|at| now.saturating_duration_since(at)));
-        let idle = pc_idle
-            .unwrap_or(Duration::MAX)
-            .min(now.saturating_duration_since(opened_at));
+        let idle = idle_now(now, opened_at, pc_idle);
         // A gap far past the look interval: the app did not run, and the idle seen last plus the gap is time away. It
         // is held until a look carries it (one may be out now), and it does not wait for the next due. A resume said
         // since the last poll is this wake, measured better: the gap is not held.
@@ -490,6 +532,7 @@ impl AwayLock {
         };
         if let Some(number) = self.ask(Away::Idle(idle), true, actions, wake) {
             self.looking = true;
+            self.asked_idle = Some(idle);
             self.away = None;
             self.gap_found_at = None;
             if matches!(self.cover, Cover::Held | Cover::Failed) {

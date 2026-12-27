@@ -1002,14 +1002,15 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // The away lock: how long this PC had no input, to the engine, while the engine's lock is open
     // (`away.rs`), whatever the window shows: the first-run steps and the no-plan screen too (a review
     // finding: no exception).
+    let (open, idle) = (s.shell.actions.screen_open(), s.shell.platform.idle_for());
+    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep).
+    if s.shell.away.may_lock_at_this_look(open, idle) {
+        note_last_letters(s);
+    }
     let shell = &mut s.shell;
-    changed |= shell.away.poll(
-        shell.actions.screen_open(),
-        shell.platform.idle_for(),
-        &shell.actions,
-        shell.wiring.main.as_ref(),
-        tx,
-    );
+    changed |= shell
+        .away
+        .poll(open, idle, &shell.actions, shell.wiring.main.as_ref(), tx);
     // While covered, the flyout shows the lock's state too.
     let covered = registry::covered(s).then(|| s.shell.sync_runs());
     s.shell.tell_flyout_covered(covered);

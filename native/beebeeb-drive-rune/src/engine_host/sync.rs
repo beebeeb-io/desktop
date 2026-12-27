@@ -34,6 +34,19 @@ pub struct StartWorker {
     ended: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// The start was asked for and waits for the folders picked for Backups: the engine was not asked yet, and nobody turned
+/// sync off.
+static OPENING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`OPENING`] however the wait ends.
+struct Opening;
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Clears the worker's flag however the worker ends (a panic included), then says that it is done.
 struct Done {
     busy: Arc<AtomicBool>,
@@ -62,10 +75,17 @@ impl StartWorker {
             return Ok(false);
         }
         let done = Done { busy: self.busy.clone(), ended: self.ended.clone() };
+        // Only a Mac waits before the engine is asked. The flag is the process's, so a test never sets it.
+        let opening = cfg!(all(target_os = "macos", not(test))).then(|| {
+            OPENING.store(true, Ordering::SeqCst);
+            Opening
+        });
         std::thread::Builder::new()
             .name("start-sync".into())
             .spawn(move || {
+                // `_opening` goes first: the look `Done` asks for reads its flag cleared.
                 let _done = done;
+                let _opening = opening;
                 // The folders picked for Backups, opened beside the app's start: sync reads one only once they are.
                 #[cfg(target_os = "macos")]
                 crate::shell::platform::macos_panels::backup_folders_are_open();
@@ -112,6 +132,11 @@ pub fn start_sync_now<C: CredentialStores>(
 /// locked, the phrase). Never "Up to date", "Syncing" or "Paused" without a running engine (invariant I12), and "Up
 /// to date" only after the running engine finished a check that reached Beebeeb (DW-1212: never a guess).
 pub fn sync_word(view: &SyncView) -> Option<&'static str> {
+    word_of(view, OPENING.load(Ordering::SeqCst))
+}
+
+/// [`sync_word`], with whether a start waits for the folders picked for Backups ([`OPENING`]).
+fn word_of(view: &SyncView, is_opening: bool) -> Option<&'static str> {
     if view.gate != EngineGate::Ready {
         return None;
     }
@@ -119,6 +144,7 @@ pub fn sync_word(view: &SyncView) -> Option<&'static str> {
         return Some(words::SIGN_IN_AGAIN);
     }
     Some(match view.start {
+        Start::NotAsked if is_opening => words::STARTING,
         Start::NotAsked | Start::Refused(_) => words::SYNC_IS_OFF,
         Start::Starting => words::STARTING,
         Start::Running if view.paused => words::PAUSED,
