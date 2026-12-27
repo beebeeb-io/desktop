@@ -2173,11 +2173,7 @@ fn cells_merge_into_the_sheet_by_place() {
     assert_eq!(sheet.anchors.len(), 1, "an anchor is listed once");
     assert_eq!(sheet.col_widths, vec![50.0; 3]);
     assert_eq!(sheet.row_heights, vec![16.0; 3]);
-    let read = sheet.read.as_ref().expect("a live sheet's read");
-    let held = |row: u32, col: u32| {
-        read.iter()
-            .any(|(a, b)| row >= a.row && row <= b.row && col >= a.col && col <= b.col)
-    };
+    let held = |row: u32, col: u32| sheet.cells.holds(row, col, 1, 1);
     for r in 0..=1 {
         for c in 0..=1 {
             assert!(held(r, c), "the first block's cell ({r}, {c}) is here");
@@ -2189,6 +2185,39 @@ fn cells_merge_into_the_sheet_by_place() {
         }
     }
     assert!(!held(0, 2), "a cell outside every block is not here");
+}
+
+#[test]
+fn cells_far_from_the_view_are_let_go_and_asked_again() {
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(100_000, 8));
+    view.poll();
+    // Nine asks of 256 blocks each: one more than is held.
+    for ask in 0..9 {
+        let rows = range(ask * 8_192, 0, 8_192, 8);
+        view.wants_cells(0, rows.row, 0, rows.rows, rows.cols);
+        assert_eq!(fake.log().cells.last(), Some(&(0, rows)));
+        if ask == 8 {
+            // The window tells its place through its own copy of the sheet.
+            let Body::Sheet(shown) = view.body_now() else {
+                panic!("a sheet")
+            };
+            shown.cells.look(Cell { row: 70_000, col: 0 }, None, Vec::new());
+        }
+        fake.cells(0, rows, vec![cell(rows.row, 0, "first", None, None)], Vec::new());
+        view.poll();
+    }
+    let Body::Sheet(sheet) = view.held_body() else {
+        panic!("a sheet")
+    };
+    assert!(sheet.cells.holds(8_192, 0, 8 * 8_192, 8), "what is nearer stays");
+    assert!(sheet.cells.at(0, 0).is_none() && !sheet.cells.holds(0, 0, 1, 1), "the farthest went");
+    let asked = fake.log().cells.len();
+    view.wants_cells(0, 65_536, 0, 32, 8);
+    assert_eq!(fake.log().cells.len(), asked, "what is held is not asked again");
+    view.wants_cells(0, 0, 0, 32, 8);
+    assert_eq!(fake.log().cells.last(), Some(&(0, range(0, 0, 32, 8))), "what went is");
 }
 
 #[test]

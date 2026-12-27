@@ -42,7 +42,7 @@ use crate::engine_host::office_host::{
 };
 use crate::frames::office::docs::{DocBody, DocView};
 use crate::frames::office::edit::sheet as cell_editor;
-use crate::frames::office::sheets::{self, SheetAnchor, SheetView};
+use crate::frames::office::sheets::{self, BLOCK_COLS, BLOCK_ROWS, SheetAnchor, SheetView};
 use crate::frames::office::slides::{DeckBody, DeckView, SlideThumb};
 use crate::frames::office::states::{self, OfficeState as ViewState, Reason, StateBody};
 use crate::frames::viewers::kinds::{
@@ -77,9 +77,6 @@ const UNWANTED_POLLS: u8 = 2;
 /// A sheet's first block, asked as soon as its sheets are known.
 const FIRST_ROWS: u32 = 64;
 const FIRST_COLS: u32 = 26;
-/// Blocks of cells are asked on this grid, so a scroll of a row or two asks nothing new.
-const BLOCK_ROWS: u32 = 32;
-const BLOCK_COLS: u32 = 8;
 /// A column or row the file has not sized yet (Excel's defaults, in points).
 const DEFAULT_COL_PT: f32 = 48.0;
 const DEFAULT_ROW_PT: f32 = 15.0;
@@ -533,8 +530,6 @@ struct Model {
     more: u32,
     /// The workbook is open for editing: the grid goes on past the last filled cell.
     room: bool,
-    /// Where each held cell is in the sheet's `cells`.
-    index: HashMap<(u32, u32), usize>,
     /// The blocks of the active sheet the host took (each asked once).
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
@@ -1120,7 +1115,6 @@ impl OfficeView {
                 sheets: Vec::new(),
                 more: 0,
                 room: false,
-                index: HashMap::new(),
                 asked: Vec::new(),
                 inflight: Vec::new(),
                 names: cells::Names::default(),
@@ -2397,7 +2391,6 @@ impl OfficeView {
         model.sizes.clear();
         model.sheets.clear();
         model.more = 0;
-        model.index.clear();
         model.asked.clear();
         model.inflight.clear();
         model.names = cells::Names::default();
@@ -2503,8 +2496,7 @@ impl OfficeView {
                     active: 0,
                     col_widths: Vec::new(),
                     row_heights: Vec::new(),
-                    cells: Vec::new(),
-                    read: Some(Vec::new()),
+                    cells: sheets::Cells::live(),
                     selection: None,
                     current: sheets::Cell { row: 0, col: 0 },
                     formula: String::new(),

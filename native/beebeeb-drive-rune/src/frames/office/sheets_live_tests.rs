@@ -160,32 +160,42 @@ fn office_sheets_stats_use_the_values() {
     assert!(status_words(&view).contains(&"Count 2".to_string()));
 }
 
-#[test]
-fn office_sheets_no_figures_until_every_selected_cell_is_here() {
+/// [`big`] with `rows` rows, in a renderer: its cells come as they are asked.
+fn live_big(rows: u32) -> SheetView {
     let mut view = big();
-    view.cells.push(cell(0, 0, "42", Some(42.0)));
-    view.selection = Some((Cell { row: 0, col: 0 }, Cell { row: 99, col: 0 }));
-    view.read = Some(vec![(Cell { row: 0, col: 0 }, Cell { row: 63, col: 29 })]);
-    assert_eq!(status_words(&view).len(), 1, "not every selected cell is here yet");
-    view.read
-        .as_mut()
-        .expect("a live sheet's read")
-        .push((Cell { row: 64, col: 0 }, Cell { row: 127, col: 29 }));
-    let words = status_words(&view);
-    assert!(words.contains(&"Sum 42".to_string()), "all of the selection is here");
+    view.cells = Cells::live();
+    view.extent.0 = rows;
+    view
 }
 
 #[test]
-fn office_sheets_without_a_middle_block_is_four_with_a_hole() {
-    let block = (Cell { row: 0, col: 0 }, Cell { row: 9, col: 9 });
-    let cut = (Cell { row: 3, col: 3 }, Cell { row: 5, col: 5 });
-    let parts = without(block, cut);
-    assert_eq!(parts.len(), 4);
-    let area = |(a, b): (Cell, Cell)| u64::from(b.row - a.row + 1) * u64::from(b.col - a.col + 1);
-    let before = area(block);
-    let hole = area(cut);
-    let kept: u64 = parts.iter().map(|&p| area(p)).sum();
-    assert_eq!(kept + hole, before);
+fn office_sheets_no_sum_until_every_selected_cell_is_here() {
+    let mut view = live_big(400);
+    view.cells.push(cell(0, 0, "42", Some(42.0)));
+    view.cells.held(0, 0, 64, 30);
+    view.selection = Some((Cell { row: 0, col: 0 }, Cell { row: 99, col: 0 }));
+    assert_eq!(status_words(&view)[1..], ["Adding up\u{2026}"], "some of the selection is still to come");
+    view.cells.held(64, 0, 64, 30);
+    let words = status_words(&view);
+    assert!(words.contains(&"Sum 42".to_string()), "all of the selection is here: {words:?}");
+}
+
+#[test]
+fn office_sheets_a_selection_too_large_to_fetch_says_so() {
+    let mut view = live_big(300_000);
+    view.selection = Some((Cell { row: 0, col: 0 }, Cell { row: 299_999, col: 0 }));
+    assert_eq!(status_words(&view)[1..], ["Too many cells to add up"]);
+}
+
+#[test]
+fn office_sheets_the_cells_of_a_selection_are_asked_after_the_view() {
+    let mut view = live_big(5_000);
+    view.selection = Some((Cell { row: 0, col: 1 }, Cell { row: 4_999, col: 1 }));
+    let (mut rt, log) = live_runtime(Body::Sheet(view), 1.0, None);
+    assert_eq!(log.cells.borrow().last(), Some(&(0, 0, 1, 1_024, 1)), "one ask of 1,024 rows");
+    sheet_in(&mut rt).cells.held(0, 0, 5_000, 8);
+    scroll_to(&mut rt, &log, Cell { row: 0, col: 0 });
+    assert!(log.cells.borrow().iter().all(|ask| ask.4 > 1), "nothing more once all of it is here");
 }
 
 #[test]

@@ -615,6 +615,36 @@ fn office_sheets_delete_clears_the_cells_of_the_selection() {
 }
 
 #[test]
+fn office_sheets_delete_waits_for_all_of_the_selection() {
+    let mut view = workbook();
+    let mut live = sheets::Cells::live();
+    view.cells.iter().cloned().for_each(|c| live.push(c));
+    live.held(0, 0, 16, 8);
+    view.cells = live;
+    let mut rig = rig_with(view);
+    // One cell that has not come is emptied all the same.
+    rig.click(20, 1);
+    rig.key(Key::Delete);
+    assert_eq!(rig.sets(), [(20, 1, String::new())]);
+    // B1:B100, with B1 to B16 here: nothing is cleared, and the window says why.
+    let column = |rig: &mut Rig, change: fn(&mut SheetView)| {
+        match &mut viewers::ui(&mut rig.rt.state).expect("a file").file.body {
+            Body::Sheet(view) => change(view),
+            other => panic!("{other:?} is not a sheet"),
+        }
+    };
+    column(&mut rig, |view| select(view, Cell { row: 0, col: 1 }, Cell { row: 99, col: 1 }));
+    rig.key(Key::Delete);
+    assert_eq!(rig.sets().len(), 1, "nothing is cleared");
+    let toast = viewers::ui(&mut rig.rt.state).and_then(|ui| ui.toast.clone());
+    assert_eq!(toast.as_deref(), Some(STILL_LOADING));
+    // Once the rest is here, all of it is emptied.
+    column(&mut rig, |view| view.cells.held(0, 0, 400, 8));
+    rig.key(Key::Delete);
+    assert_eq!(rig.sets().len(), 1 + 6);
+}
+
+#[test]
 fn office_sheets_a_shortcut_does_not_start_an_edit() {
     let mut rig = rig();
     rig.click(7, 1);

@@ -49,6 +49,7 @@ pub const CLEAR_MAX: usize = 256;
 pub const TOO_LONG: &str = "That is too long for one cell.";
 pub const NOT_TAKEN: &str = "The change was not taken. Try again.";
 pub const TOO_MANY: &str = "Too many cells to clear at once. Select fewer.";
+pub const STILL_LOADING: &str = "These cells are still loading. Try again in a moment.";
 
 /// The editor is at least this wide whatever the column is (a narrow column still shows what is typed).
 const EDITOR_MIN_W: f32 = 96.0;
@@ -348,11 +349,15 @@ pub fn jump(view: &SheetView, from: Cell, dr: i64, dc: i64) -> Cell {
             (i64::from(c.col) - i64::from(from.col)) * dc
         }
     };
-    let on_line = |c: &&sheets::CellText| filled(c) && if dc == 0 { c.col == from.col } else { c.row == from.row };
+    let (r0, r1, c0, c1) = if dc == 0 {
+        (0, u32::MAX, from.col, from.col)
+    } else {
+        (from.row, from.row, 0, u32::MAX)
+    };
     let mut ahead: Vec<i64> = view
         .cells
-        .iter()
-        .filter(on_line)
+        .in_rect(r0, r1, c0, c1)
+        .filter(|c| filled(c))
         .map(along)
         .filter(|d| *d >= 0)
         .collect();
@@ -766,26 +771,39 @@ fn go(s: &mut State, tx: &mut Tx, extend: bool, target: impl FnOnce(&SheetView, 
     true
 }
 
-/// Delete over the selection: each held filled cell is set empty, at most [`CLEAR_MAX`].
+/// Delete over the selection: each filled cell is set empty, at most [`CLEAR_MAX`]. All of it or nothing: a selection
+/// with cells still to come is refused with words. One cell that has not come is set empty all the same.
 fn clear(s: &mut State) -> bool {
     let Some((sheet, cells)) = with_sheet(s, |view| {
-        let r = range_of(view);
-        let mut cells: Vec<Cell> = view
-            .cells
-            .iter()
-            .filter(|c| c.row >= r.row && c.row < r.row + r.rows && c.col >= r.col && c.col < r.col + r.cols)
-            .filter(|c| filled(c))
-            .map(|c| Cell { row: c.row, col: c.col })
-            .collect();
-        cells.sort_by_key(|c| (c.row, c.col));
+        let cells = match sheets::waiting(view) {
+            Some(sheets::Figures::TooMany) => Err(TOO_MANY),
+            Some(_) => Err(STILL_LOADING),
+            None if view.selection.is_none() && !view.cells.holds(view.current.row, view.current.col, 1, 1) => {
+                Ok(vec![view.current])
+            }
+            None => {
+                let r = range_of(view);
+                let mut cells: Vec<Cell> = view
+                    .cells
+                    .in_rect(r.row, r.row + (r.rows - 1), r.col, r.col + (r.cols - 1))
+                    .filter(|c| filled(c))
+                    .map(|c| Cell { row: c.row, col: c.col })
+                    .collect();
+                cells.sort_by_key(|c| (c.row, c.col));
+                if cells.len() > CLEAR_MAX { Err(TOO_MANY) } else { Ok(cells) }
+            }
+        };
         (view.sheet, cells)
     }) else {
         return false;
     };
-    if cells.len() > CLEAR_MAX {
-        say(s, TOO_MANY);
-        return true;
-    }
+    let cells = match cells {
+        Ok(cells) => cells,
+        Err(words) => {
+            say(s, words);
+            return true;
+        }
+    };
     let mut sent = false;
     for cell in cells {
         let (row, col) = (cell.row, cell.col);
