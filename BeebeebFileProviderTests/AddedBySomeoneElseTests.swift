@@ -3,6 +3,8 @@
 // Owns: decoding both fields, the single badge slot the first competes for, and the error the second becomes.
 // Must not: change the sync-state badge priority.
 // Tests: called from main.swift's runner.
+import FileProvider
+import Foundation
 
 func runAddedBySomeoneElseChecks() {
     check("2275-L15: decodeItem reads `added_by_someone_else`, and an F item badges it") {

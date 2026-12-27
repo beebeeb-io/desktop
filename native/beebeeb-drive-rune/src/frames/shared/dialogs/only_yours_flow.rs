@@ -386,7 +386,7 @@ impl SharedUi {
     /// The list was read again after a refusal or a share without an answer: the question goes on with it.
     fn only_yours_read_again(&mut self) -> (bool, Option<String>) {
         let rev = self.source.only_yours_rev();
-        if !self.fields.only_yours.wait.is_some_and(|waits_for| rev > waits_for) {
+        if self.fields.only_yours.wait.is_none_or(|waits_for| rev <= waits_for) {
             return (false, None);
         }
         let held = &mut self.fields.only_yours;
