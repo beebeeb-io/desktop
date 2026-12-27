@@ -149,6 +149,27 @@ fn a_save_that_is_only_stored_here_says_so_and_a_refused_one_says_not_saved() {
     assert!(matches!(settled(&mut source, NOTE), Settled::Failed));
 }
 
+/// A received note is not written over: its save asks one copy, and says once that it made a new file.
+#[test]
+fn a_save_of_a_received_note_makes_a_new_file_next_to_it() {
+    let fake = Fake::new();
+    fake.s().received = true;
+    let (mut source, file, _) = opened(&fake, NOTE);
+    assert_eq!(source.save(NOTE, "mine", file.version), SaveOutcome::Working);
+    let Settled::Saved { id, .. } = settled(&mut source, NOTE) else {
+        panic!("a new file");
+    };
+    assert_eq!(id, "f-copy");
+    assert_eq!(fake.s().copies, [(NOTE.to_string(), "mine".to_string())]);
+    assert!(fake.s().saves.is_empty(), "nothing is written over the received note");
+    assert!(source.saved_beside());
+    assert!(!source.saved_beside(), "answered once");
+    // Keep both is the person's own choice, with its own words.
+    assert_eq!(source.resolve(NOTE, "mine", Keep::Both), SaveOutcome::Working);
+    assert!(matches!(settled(&mut source, NOTE), Settled::Saved { .. }));
+    assert!(!source.saved_beside());
+}
+
 #[test]
 fn the_three_keeps() {
     let fake = Fake::new();

@@ -820,6 +820,10 @@ pub trait ViewerSource {
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {
         None
     }
+    /// The last save made a new file next to a received one. Answers once.
+    fn saved_beside(&mut self) -> bool {
+        false
+    }
     /// Whether `set_offline` answers by [`ViewerSource::settled`]: the switch moves when the engine did, not at the
     /// press.
     fn answers_later(&self) -> bool {

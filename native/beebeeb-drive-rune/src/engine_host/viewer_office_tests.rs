@@ -394,6 +394,8 @@ struct EngineState {
     discarded: Vec<(u64, Vec<String>)>,
     /// The opening each Keep both copy was asked under.
     copied_under: Vec<u64>,
+    /// Every file came in through a file request.
+    received: bool,
 }
 
 struct TestEngine {
@@ -428,6 +430,7 @@ impl TestEngine {
                 carried: Vec::new(),
                 discarded: Vec::new(),
                 copied_under: Vec::new(),
+                received: false,
             }),
         })
     }
@@ -626,6 +629,10 @@ impl ViewerEngine for TestEngine {
         s.stored.push((file_id.to_string(), bytes.to_vec(), base));
         s.versions.insert(file_id.to_string(), now + 1);
         Ok(SaveEnd::Saved { version: now + 1 })
+    }
+
+    fn received(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        self.s().received
     }
 
     fn save_office_copy(
@@ -1221,12 +1228,39 @@ fn a_save_that_cannot_get_its_bytes_settles_failed_and_ends_the_busy_state() {
     assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Failed));
 }
 
+/// A received document is not written over: its save makes one copy, and says once that it made a new file.
+#[test]
+fn a_save_of_a_received_document_makes_a_new_file_next_to_it() {
+    use crate::frames::viewers::source::ViewerSource;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().received = true;
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.fake.saved(b"mine", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    let crate::frames::viewers::source::Settled::Saved { id, version, .. } = settled else {
+        panic!("a new file")
+    };
+    assert_eq!((id.as_str(), version), ("copy1", 1));
+    assert_eq!(e.engine.s().copies, vec![("f1".to_string(), b"mine".to_vec())]);
+    assert!(e.engine.s().stored.is_empty(), "nothing is written over the received document");
+    assert!(e.source.saved_beside());
+    assert!(!e.source.saved_beside(), "answered once");
+}
+
 /// New document: a session from the template, its bytes to the engine, then the file is opened as any file is.
 #[test]
 fn new_document_creates_the_file_and_opens_it() {
+    // Its upload landed already, or not yet (the local state holds version 0): it opens in the editor either way.
+    for (held, shown) in [(3, 3), (0, 1)] {
+        new_document_opens(held, shown);
+    }
+}
+
+fn new_document_opens(held: i64, shown: u32) {
     let fake = Fake::default();
     let template = Fake::default();
     let engine = TestEngine::new(&[]);
+    engine.s().versions.insert("new1".into(), held);
     let (opened, edits) = (Opened::default(), Edits::default());
     let mut source = editor_with(engine.clone(), &fake, opened.clone(), edits.clone(), &template);
     assert!(source.create_document(Some("folder1"), "Invented.docx", EditKind::Docx, Template::Blank));
@@ -1246,7 +1280,7 @@ fn new_document_creates_the_file_and_opens_it() {
     let crate::frames::viewers::source::Settled::Saved { id, name, version, .. } = settled else {
         panic!("created")
     };
-    assert_eq!((id.as_str(), name.as_str(), version), ("new1", "Invented.docx", 3));
+    assert_eq!((id.as_str(), name.as_str(), version), ("new1", "Invented.docx", shown));
     assert_eq!(
         engine.s().created,
         vec![(

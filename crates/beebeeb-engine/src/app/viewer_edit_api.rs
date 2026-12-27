@@ -535,6 +535,18 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
+    /// The file came in through a file request: nothing is written over it. Local state only. A worker's.
+    pub fn came_through_a_request(&self, session: SessionGeneration, file_id: &str) -> bool {
+        let Ok(state) = self.local_state() else {
+            return false;
+        };
+        if state.session() != session {
+            return false;
+        }
+        let record = state.with(|db| db.get_owned_key_record(file_id));
+        matches!(record, Ok(Ok(Some(record))) if record.request_row)
+    }
+
     /// The version the latest save of the opening `opening` of `file_id` that was answered [`SaveEnd::Queued`] or
     /// [`SaveEnd::Uploading`] became, once its upload has landed: the version the server gave THAT save. `Ok(None)`:
     /// it has not landed (or is not known to have), or there is no such save. Local state only, no network. The window

@@ -390,6 +390,10 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
+    /// [`Engine::came_through_a_request`]. A worker's. Default: no.
+    fn received(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        false
+    }
 }
 
 /// The engine handle, as the viewer asks it.
@@ -829,6 +833,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
+    }
+
+    fn received(&self, session: SessionGeneration, file_id: &str) -> bool {
+        self.engine.came_through_a_request(session, file_id)
     }
 
     fn begin_opening(&self, session: SessionGeneration, file_id: &str) -> u64 {
@@ -2046,6 +2054,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn settled(&mut self, file_id: &str) -> Option<Settled> {
         self.office_settled(file_id)
+    }
+
+    fn saved_beside(&mut self) -> bool {
+        self.changes.beside.swap(false, Ordering::SeqCst)
     }
 
     fn can_edit(&self, file_id: &str) -> bool {

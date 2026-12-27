@@ -326,3 +326,29 @@ fn a_save_from_an_ended_session_stages_nothing() {
     let db = StateDb::open(&rig.state_path).unwrap();
     assert!(db.list_operations_for_file(DOC).unwrap().is_empty());
 }
+
+/// A document whose key record is a file request's is a received one; the other document is not, and another session is
+/// told nothing.
+#[test]
+fn a_document_that_came_through_a_request_is_known_as_received() {
+    let rig = rig();
+    let db = StateDb::open(&rig.state_path).unwrap();
+    db.put_owned_key_record(&crate::owner_keys::OwnedKeyRecord {
+        file_id: DOC.into(),
+        name_encrypted: "an-invented-sealed-name".into(),
+        request_row: true,
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    let session = rig.engine.acct.session_generation();
+    assert!(rig.engine.came_through_a_request(session, DOC));
+    assert!(!rig.engine.came_through_a_request(session, OTHER_DOC));
+    {
+        let _writes = rig.engine.writes.write().unwrap();
+        rig.engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+    }
+    assert!(!rig.engine.came_through_a_request(session, DOC), "the session before this one");
+}

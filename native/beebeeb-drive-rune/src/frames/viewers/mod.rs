@@ -1254,6 +1254,22 @@ pub fn copy_text(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// The file the route names, asked of the window's source and put in the window. `false`: there is nothing to draw of it
+/// (no source, or no session), and the shell's placeholder stands.
+fn open_for_the_route(s: &mut State, id: String) -> bool {
+    match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
+        Some(Ok(ui)) => {
+            s.viewer.ui = Some(ui);
+            true
+        }
+        Some(Err(_)) => {
+            s.viewer.unopened = Some(id);
+            false
+        }
+        None => false,
+    }
+}
+
 /// The engine's answers that arrive between presses, and the route leaving the file. `true`:
 /// the view must run again. For `shell::host::poll`.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
@@ -1269,24 +1285,35 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         s.viewer.unopened = None;
     }
     if let (None, Some(id), true) = (&s.viewer.ui, here, gate_open)
-        && s.viewer.unopened.as_deref() != Some(id.as_str()) {
-            match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
-                Some(Ok(ui)) => {
-                    s.viewer.ui = Some(ui);
-                    return true;
-                }
-                Some(Err(_)) => s.viewer.unopened = Some(id),
-                None => {}
-            }
-        }
+        && s.viewer.unopened.as_deref() != Some(id.as_str())
+        && open_for_the_route(s, id)
+    {
+        return true;
+    }
     let Some(ui) = ui(s) else { return had || new_file };
+    let before = ui.file.id.clone();
+    let pumped = ui.pump();
+    if gate_open && ui.file.id != before {
+        // A save became another file, and the window went to it: the route goes along, and that file is opened as any
+        // file is. Back leads to the first one.
+        let (copy, said) = (ui.file.id.clone(), ui.toast.take());
+        close_stale(s);
+        host::dispatch(s, Event::OpenItem(copy.clone()));
+        if route_item(s).as_deref() == Some(copy.as_str())
+            && open_for_the_route(s, copy)
+            && let Some(ui) = s.viewer.ui.as_mut()
+        {
+            ui.toast = said;
+        }
+        return true;
+    }
     // Never while the gate is closed: nothing is asked for a file nobody may see now.
     let asked_again = gate_open && ui.elsewhere_again();
     if gate_open && ui.elsewhere_waits.is_some() {
         tx.wake_after(ELSEWHERE_AGAIN);
     }
     let changed = asked_again
-        | ui.pump() | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
+        | pumped | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
     // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
     // mounted again from the top, and the caret's line is shown.
     if gate_open && ui.caret_to_show {

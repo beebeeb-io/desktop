@@ -112,6 +112,8 @@ struct Inner {
     pictures_asked: Vec<String>,
     /// A first picture waits at the door too.
     picture_waits: bool,
+    /// Every file came in through a file request.
+    received: bool,
 }
 
 struct Fake {
@@ -177,6 +179,7 @@ impl Fake {
                 pictures_kept: Vec::new(),
                 pictures_asked: Vec::new(),
                 picture_waits: false,
+                received: false,
             }),
             door: Mutex::new(()),
         };
@@ -437,6 +440,10 @@ impl ViewerEngine for Fake {
             }
             answer => answer,
         }
+    }
+
+    fn received(&self, _: SessionGeneration, _: &str) -> bool {
+        self.s().received
     }
 
     fn save_copy(
