@@ -17,7 +17,7 @@ Modules 45–67, sorted by path.
 | `skin.rs` | The skin of the settings: macOS or Windows (`design/desktop-settings-2026-12`, "Dialogs, menus, states"). | — |
 | `status_bar.rs` | The status bar (`.mk-foot`): the one place that builds it. | — |
 | `status_bar_tests.rs` | The one status bar: its keys, height and dot colours, `dot_for`, `frame`, and the delegates (`status_line`, `status_offline`) drawing the sa | — |
-| `status_line.rs` | The status line with its words from the caller (`.mk-foot`): `status_bar::status_bar` says the DW-0401 sample's; this one says what the fold | CHECKING, PAUSED, SIGN_IN_AGAIN, STARTING, SYNC_IS_OFF, SYNC_STOPPED, SYNCING, UP_TO_DATE |
+| `status_line.rs` | The status line with its words from the caller (`.mk-foot`): `status_bar::status_bar` says the DW-0401 sample's; this one says what the fold | CHECKING, PAUSED, SIGN_IN_AGAIN, SOME_NOT_SYNCED, STARTING, SYNC_IS_OFF, SYNC_STOPPED, SYNCING, UP_TO_DATE |
 | `status_offline.rs` | The status line without a connection (`.mk-foot` with `.mk-sdot.is-off`): a grey dot and "Offline" where `ui::status_line` draws the green o | — |
 | `switch.rs` | The one on/off switch: a track and a knob, role `switch`, checked when on. | — |
 | `switch_tests.rs` | The switch: role, checked state, label, theme colours, disabled at 50 %. | — |

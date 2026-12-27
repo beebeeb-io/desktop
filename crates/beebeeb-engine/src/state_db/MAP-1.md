@@ -43,6 +43,6 @@ Modules 1–40, sorted by path.
 | `name_unreadable.rs` | dc-136b: a row whose newest server name could not be decrypted (an old client, a wrong key, a damaged blob). | — |
 | `new_folder_id.rs` | A new folder that was not sent and was moved into a folder somebody else shared, or out of one, gets another id: an item has another kind of | — |
 | `new_in_share.rs` | New files and folders in a folder somebody else shared with this account: where one is, by the rows of the folders above it, and the change | — |
+| `only_here.rs` | What the account's list stopped naming because the server went back in time, and not because somebody deleted it. | — |
 | `ops.rs` | The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`). | — |
 | `over_placeholder.rs` | W4: the version a plain file is based on that was put over an online-only file never opened on this PC. | — |
-| `parent_trashed.rs` | 0.9.3: the queued changes whose folder is in the Trash, read from the queue (never from `files`: an account can hold hundreds of thousands o | — |
