@@ -770,6 +770,32 @@ async fn a_share_keeps_its_name_while_it_stands_in_the_folder_of_another() {
     drop(pc.server.finish());
 }
 
+#[tokio::test]
+async fn the_last_share_leaves_an_ordinary_folder_that_several_had() {
+    let pc = Pc::new();
+    std::fs::create_dir_all(pc.root.join(BUDGET)).unwrap();
+    identity_for_tests::ordinary(&pc.root.join(BUDGET));
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.put(&format!("{BUDGET}/1.txt"), Some("file-1"));
+    let new = pc.put(&format!("{BUDGET}/new.txt"), None);
+    let place = BUDGET.to_lowercase();
+    pc.bridge.db.change_shares_together(|together| {
+            together.insert(place, true);
+        }).unwrap();
+    let (folders, together) = (share_places::share_folders(&pc.bridge.db), pc.bridge.db.shares_together().unwrap());
+    assert!(folders.is_of_several("Budget", &together));
+    assert!(!folders.is_of_several("Plan", &together));
+
+    pc.shared(&[FIRST]);
+    pc.refresh().await;
+    assert_eq!(pc.path(FIRST), format!("{BUDGET} (a001)"));
+    assert_eq!(pc.path("file-1"), format!("{BUDGET} (a001)/1.txt"));
+    assert!(new.exists());
+    assert_ne!(pc.why(&new), None, "it is listed, and not sent");
+    drop(pc.server.finish());
+}
+
 /// An ordinary folder in the folder of another share is not renamed as the item that has its name.
 #[test]
 fn an_ordinary_folder_in_the_folder_of_an_ended_share_is_not_moved() {

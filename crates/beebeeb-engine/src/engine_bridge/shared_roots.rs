@@ -1306,7 +1306,10 @@ impl EngineBridge {
             // entries would be left there.
             if keeps_its_name.is_none() && root.is_folder && !root.claimed {
                 let leaf = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
-                keeps_its_name = leaf.filter(|leaf| folders.is_anothers(leaf, &root.file_id));
+                let together = self.db.shares_together()?;
+                keeps_its_name = leaf.filter(|leaf| {
+                    folders.is_anothers(leaf, &root.file_id) || folders.is_of_several(leaf, &together)
+                });
             }
             accepted |= self.db.get_file(&root.file_id)?.is_none();
             // A file shared on its own that is also in a shared folder stays in that folder: two places in turn would be a

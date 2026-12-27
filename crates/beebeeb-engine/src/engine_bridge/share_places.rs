@@ -63,6 +63,16 @@ impl ShareFolders {
         folders.get(&place_of(leaf)).and_then(|folder| folder.item.as_deref()).is_some_and(|item| item != id)
     }
 
+    /// Whether the folder at the place of a share called `leaf` here names no item, and is written down as one of several
+    /// shares (`together`).
+    pub fn is_of_several(&self, leaf: &str, together: &SharesTogether) -> bool {
+        let Self::Here(_, folders) = self else {
+            return false;
+        };
+        let place = place_of(leaf);
+        folders.get(&place).is_some_and(|folder| folder.item.is_none()) && together.contains_key(&place)
+    }
+
     /// The path of the folder that names the item `file_id`.
     pub fn of(&self, file_id: &str) -> Option<&str> {
         let Self::Here(_, folders) = self else {
@@ -595,11 +605,14 @@ impl EngineBridge {
             }
         }
         let mut leaves = Vec::new();
+        let together = self.db.shares_together()?;
         for (place, shares) in rows {
             let Some(folder) = here.get(&place).filter(|folder| !folder.unread) else { continue };
             let keeper = folder.item.as_deref().filter(|item| shares.iter().any(|(id, _)| id == item));
             let leaves_it = match (&folder.item, keeper) {
-                (_, Some(_)) | (None, None) => shares.len() > 1,
+                (_, Some(_)) => shares.len() > 1,
+                // An ordinary folder that was the place of several is of none of them, also when one is left.
+                (None, None) => shares.len() > 1 || together.contains_key(&place),
                 // One in the list that has a row is on its way to another place.
                 (Some(item), None) => !listed.contains(item) || self.db.get_file(item)?.is_none(),
             };
