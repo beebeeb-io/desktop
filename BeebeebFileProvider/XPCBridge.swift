@@ -844,7 +844,8 @@ final class XPCBridge {
             protectedRenameReason: dictionary["protected_rename_reason"] as? String,
             protectedMoveReason: dictionary["protected_move_reason"] as? String,
             protectedWriteReason: dictionary["protected_write_reason"] as? String,
-            readOnlyBadge: (dictionary["read_only_badge"] as? NSNumber)?.boolValue ?? false
+            readOnlyBadge: (dictionary["read_only_badge"] as? NSNumber)?.boolValue ?? false,
+            sendTrouble: dictionary["send_trouble"] as? String
         )
     }
 

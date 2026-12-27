@@ -1110,6 +1110,9 @@ reads as `false`. Such an item has the right to be read and nothing else, and
 marks the copy it hands over as a download, and never sends the contents of a
 replayed one. `known_sha256` is there only for a shared file whose current
 version this Mac fetched; the extension compares a replayed copy with it.
+`send_trouble` says why a file is not sent: `no_room`, `account` or `stopped`; it
+is absent while nothing is wrong, and then the metadata version has no word in
+front.
 
 Switched off: `finder_shows_shared = false` in the app's settings file
 (`desktop.toml`; the default is `true`, and it is not on the Settings page). The

@@ -6,6 +6,7 @@
 //! `idx_files_parent_id`, or `idx_status` for the trash), each carrying the contract columns, the held-write
 //! columns, the folder's child count and its parent row's status, plus one grouped statement for the queue facts.
 
+use super::send_trouble::TROUBLE_LEVEL_SQL;
 use super::*;
 use std::collections::HashMap;
 
@@ -32,6 +33,8 @@ pub struct FpListedRow {
     pub child_count: Option<i64>,
     /// The parent row exists and is Trashing.
     pub parent_trashing: bool,
+    /// What `StateDb::send_trouble` gives for this row.
+    pub send_trouble: Option<SendTrouble>,
 }
 
 const LISTED_COLUMNS: &str =
@@ -78,6 +81,24 @@ impl StateDb {
             for row in rows {
                 let (file_id, facts) = row?;
                 uploads.insert(file_id, facts);
+            }
+        }
+
+        // Why a file is not sent, of every file that has a reason.
+        let mut troubles: HashMap<String, SendTrouble> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT file_id, {TROUBLE_LEVEL_SQL}
+                 FROM operation_queue
+                 WHERE file_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+                 GROUP BY file_id"
+            ))?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (file_id, level) = row?;
+                if let Some(trouble) = SendTrouble::from_level(level) {
+                    troubles.insert(file_id, trouble);
+                }
             }
         }
 
@@ -158,6 +179,7 @@ impl StateDb {
                 .is_some_and(|status| FileStatus::from_str(&status) == FileStatus::Trashing);
             let (unparked_finder_upload, parked_finder_upload) =
                 uploads.get(&entry.file_id).copied().unwrap_or_default();
+            let send_trouble = troubles.get(&entry.file_id).copied();
             #[cfg(not(any(test, feature = "test-support")))]
             let _ = version_filled;
             Ok(FpListedRow {
@@ -174,6 +196,7 @@ impl StateDb {
                 },
                 child_count,
                 parent_trashing,
+                send_trouble,
             })
         };
         let mut listed: Vec<FpListedRow> = match (limit, bind) {

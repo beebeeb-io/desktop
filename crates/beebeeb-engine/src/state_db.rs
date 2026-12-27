@@ -662,6 +662,10 @@ mod refused_deletes;
 pub use refused_deletes::{DeleteEnd, RefusedDelete};
 mod trash_settle;
 mod schema;
+// 0.9.8: why a file is not sent, for its mark in Finder.
+mod send_trouble;
+pub use send_trouble::SendTrouble;
+use send_trouble::{record_changed_trouble_conn, trouble_before_conn};
 // drive-mac-093-10: the names the search index matches, read by query.
 pub(crate) mod search;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).

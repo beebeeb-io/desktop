@@ -176,6 +176,7 @@ pub(super) fn container_payload(db: &StateDb) -> FileProviderItemPayload {
         metadata_version: Some("shared:1".to_string()),
         pinned: false,
         added_by_someone_else: false,
+        send_trouble: None,
         from_a_share: false,
         known_sha256: None,
         protected: false,

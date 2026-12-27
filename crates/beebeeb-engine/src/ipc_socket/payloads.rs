@@ -10,7 +10,7 @@ pub fn file_entry_payload_for_db(
     // Spec §5.3: the row and the queue come from ONE read, so the predicate never
     // sees a row from before a landing beside a queue from after it.
     let read = db.item_presentation(&entry.file_id);
-    file_entry_payload_from_read(db, entry, parent_identifier, read, None, None, None, None)
+    file_entry_payload_from_read(db, entry, parent_identifier, read, None, None, None, None, None)
 }
 
 /// mac-261: the payload of a row a listing read together with its presentation, child count and parent
@@ -31,6 +31,7 @@ pub(super) fn file_entry_payload_from_listed(
         Some(row.parent_trashing),
         Some(tree),
         Some(shared),
+        Some(row.send_trouble),
     )
 }
 
@@ -45,6 +46,7 @@ fn file_entry_payload_from_read(
     known_parent_trashing: Option<bool>,
     known_tree: Option<&crate::backup_protect::BackupsTree>,
     known_shared: Option<super::shared_items::SharedView>,
+    known_trouble: Option<Option<crate::state_db::SendTrouble>>,
 ) -> FileProviderItemPayload {
     builder_seam();
     // §9.1: a Finder upload that has not parked keeps the item writable and not evictable
@@ -201,6 +203,17 @@ fn file_entry_payload_from_read(
         let view = known_shared.unwrap_or_else(|| super::shared_items::SharedView::read(db));
         super::shared_items::present(db, view, entry, contract, &mut payload);
     }
+    // A file in the Trash is not on its way, whatever its queue says.
+    let trouble = known_trouble
+        .unwrap_or_else(|| db.send_trouble(&entry.file_id).unwrap_or(None))
+        .filter(|_| !entry.is_dir() && entry.status != crate::state_db::FileStatus::Trashing);
+    if let Some(trouble) = trouble {
+        payload.send_trouble = Some(trouble.word().to_string());
+        // In front: the extension reads the status at the end.
+        if let Some(version) = payload.metadata_version.as_mut() {
+            version.insert_str(0, &format!("{}:", trouble.word()));
+        }
+    }
     // An earlier version listed these items without the right to be moved or put in the Trash. A suffix for each right
     // changes their metadata version once, so the system reads the item again; the content version is untouched, so
     // nothing is downloaded. The extension takes these suffixes off to read the status (`wasInTrash`).
@@ -356,6 +369,8 @@ pub(super) fn file_entry_payload(
         pinned,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
+        // Stamped by `file_entry_payload_for_db`, where the DB is at hand.
+        send_trouble: None,
         // `shared_items::present` says it, where the DB is at hand.
         from_a_share: false,
         known_sha256: None,
@@ -422,6 +437,8 @@ pub(super) fn file_entry_payload_without_contract(
         pinned: false,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
+        // Stamped by `file_entry_payload_for_db`, where the DB is at hand.
+        send_trouble: None,
         // `shared_items::present` says it, where the DB is at hand.
         from_a_share: false,
         known_sha256: None,

@@ -1256,6 +1256,16 @@ impl EngineBridge {
                             return Ok(Settled::Moved);
                         }
                         super::line_waits::note_failed_try(&op.op_id, &error, next_retry_at);
+                        // Finder shows with the file why it is not sent.
+                        #[cfg(target_os = "macos")]
+                        if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+                            && matches!(
+                                why.as_str(),
+                                crate::state_db::WAITS_FOR_SPACE | crate::state_db::WAITS_FOR_ACCOUNT
+                            )
+                        {
+                            outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        }
                         if uses_up_attempts && attempts >= op.max_attempts {
                             // A File Provider write parked by the queue's rule: its line, once,
                             // after the record committed. A 409 says so on its own line above.

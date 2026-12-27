@@ -45,6 +45,8 @@ struct BeebeebProviderItem: Codable {
     let fromAShare: Bool
     /// Of a shared file this Mac fetched: the SHA-256 of its current version. The content version of such a file has none.
     let knownSHA256: String?
+    /// Why the file is not sent, in the daemon's word; nil while nothing is wrong.
+    let sendTrouble: String?
     /// LD-0113 §6.3: the daemon's words for refusing the delete or trash, the rename and the move of
     /// a protected item (anything at or under the Backups root, Amendment 6).
     /// Present only on a protected item; core decides them, the daemon sends them.
@@ -138,7 +140,8 @@ struct BeebeebProviderItem: Codable {
         protectedRenameReason: String? = nil,
         protectedMoveReason: String? = nil,
         protectedWriteReason: String? = nil,
-        readOnlyBadge: Bool = false
+        readOnlyBadge: Bool = false,
+        sendTrouble: String? = nil
     ) {
         self.identifier = identifier
         self.parentIdentifier = parentIdentifier
@@ -164,6 +167,7 @@ struct BeebeebProviderItem: Codable {
         self.protectedMoveReason = protectedMoveReason
         self.protectedWriteReason = protectedWriteReason
         self.readOnlyBadge = readOnlyBadge
+        self.sendTrouble = sendTrouble
     }
 
     /// Task 1701 (ruling: one root): the SINGLE root container, "Beebeeb",
@@ -292,12 +296,37 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     }
 
     var isUploaded: Bool {
+        // The system keeps a file that is not uploaded on the disk.
+        if model.sendTrouble != nil { return false }
         switch model.status {
         case "uploading", "conflict", "error":
             return false
         default:
             return true
         }
+    }
+
+    /// Why the file is not sent; Finder shows it with the item. The system takes only its own two error domains here. For a
+    /// full account it has its own sentence.
+    var uploadingError: Error? {
+        switch model.sendTrouble {
+        case "no_room":
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.insufficientQuota.rawValue)
+        case "account":
+            return Self.notSent("Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost.")
+        case "stopped":
+            return Self.notSent("Not sent. Open Beebeeb to see why. Nothing was lost.")
+        default:
+            return nil
+        }
+    }
+
+    private static func notSent(_ words: String) -> NSError {
+        NSError(
+            domain: NSFileProviderErrorDomain,
+            code: NSFileProviderError.cannotSynchronize.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: words]
+        )
     }
 
     var isDownloaded: Bool {

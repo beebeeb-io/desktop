@@ -241,6 +241,9 @@ pub struct FileProviderItemPayload {
     /// ignore it (`serde(default)` on the way back in).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_by_someone_else: bool,
+    /// Why the file is not sent (`SendTrouble::word`); absent while nothing is wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_trouble: Option<String>,
     /// Somebody else's item, in a folder they shared: the extension marks a downloaded copy as from another person and
     /// never sends a replayed one.
     #[serde(default)]
