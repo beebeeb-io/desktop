@@ -587,10 +587,10 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
     match HelperPicture::of_bytes(bytes) {
         Some(HelperPicture::Heif) => return decode_heic_why(bytes, 3840),
         Some(HelperPicture::Raw) if HelperPicture::of_name(name) == Some(HelperPicture::Raw) => {
-            // It does not say why there is none (busy with a document, or not one it reads): it may be asked again.
-            let mut made = super::media::mac_picture(bytes, name).ok_or(Unshowable {
-                word: "service",
-                always: false,
+            // Busy, stopped or closed by a lock may be asked again; a file this Mac does not read is not.
+            let mut made = super::media::mac_picture_why(bytes, name).map_err(|why| Unshowable {
+                word: why.word(),
+                always: !why.may_pass(),
             })?;
             let pixels = Pixels::new();
             pixels.set(made.width, made.height, std::mem::take(&mut *made.rgba));
@@ -1294,12 +1294,17 @@ impl<C: CredentialStores> EnginePhotos<C> {
         if self.asked {
             self.start_fill();
         } else if let Some(library) = &self.library {
-            // Read before anybody opened Photos: the pictures of its first screen that are kept on this PC are read now.
-            // The others wait for the person: nothing is asked of the server for a page nobody opened.
-            let newest = library.shown.iter().take(AHEAD).map(|place| &library.photos[*place].id);
-            for id in newest.filter(|id| self.engine.picture_is_stored_for(library.session, id, PictureSlot::Medium)) {
-                self.thumbs.picture(id, ThumbCut::Square);
+            // Read before anybody opened Photos: the pictures of its first screen that are kept on this PC are read now, the
+            // others are put in the store behind the screen (at most `AHEAD`, about 4 MB). The rest of the library waits for
+            // the person.
+            let newest: Vec<String> =
+                library.shown.iter().take(AHEAD).map(|place| library.photos[*place].id.clone()).collect();
+            for id in &newest {
+                if self.engine.picture_is_stored_for(library.session, id, PictureSlot::Medium) {
+                    self.thumbs.picture(id, ThumbCut::Square);
+                }
             }
+            super::thumbs::prefetch::start_first(self.engine.clone(), library.session, newest);
         }
     }
 
@@ -1892,7 +1897,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     fn ahead(&mut self) {
         let now = stamp(&self.engine);
         self.look(&now);
-        if self.library.is_none() && self.reading.is_none() {
+        if !self.asked {
             self.read();
         }
     }

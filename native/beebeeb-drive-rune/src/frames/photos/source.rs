@@ -294,7 +294,8 @@ pub trait PhotosSource {
     /// The same, said just before [`Self::opened`]: what is held is not fresh, however short ago it was read.
     fn outdated(&mut self) {}
     /// Nobody opened Photos yet in this session and the window has nothing else to do: have the library and the newest
-    /// pictures at hand, so the first opening shows them at once. Said once.
+    /// pictures at hand, so the first opening shows them at once. Said once, and once more when the account's first file
+    /// list came in after it.
     fn ahead(&mut self) {}
     /// The gate or the account changed: nothing of the earlier one is kept.
     fn forget(&mut self) {}

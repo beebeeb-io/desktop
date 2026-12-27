@@ -629,7 +629,13 @@ impl Ui {
 
     /// Once a session, a moment after the window is there and before anybody opened Photos: the source has the library
     /// and the newest pictures ready. `shows`: signed in, unlocked, and the window on screen.
-    fn make_ready(&mut self, shows: bool, tx: &mut Tx) {
+    /// `awaited`: the account's first file list is still on its way.
+    fn make_ready(&mut self, shows: bool, awaited: bool, tx: &mut Tx) {
+        // The account's first file list is not in yet: Photos is made ready once it is, also when it was before.
+        if awaited {
+            (self.later.ahead, self.later.ready_since) = (false, None);
+            return;
+        }
         if self.later.ahead || !shows || !self.source.answers_later() {
             return;
         }
@@ -795,6 +801,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let closed = !crate::shell::session_gate::open(s);
     reread_if_free(s);
     let shows = gate.0 == GateState::Ready && !closed && s.shell.main_is_shown();
+    let awaited = super::grid::list_state(s) != super::grid::ListState::Here;
     let ui = &mut s.photos;
     ui.later.closed = closed && ui.source.answers_later();
     let mut changed = false;
@@ -820,7 +827,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.leave_the_section();
     }
     ui.later.was_open = open;
-    ui.make_ready(shows, tx);
+    ui.make_ready(shows, awaited, tx);
     let later = ui.source.answers_later();
     let mut left_over = Vec::new();
     if later {
