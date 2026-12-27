@@ -1192,6 +1192,7 @@ shards
 share
 shared
 shared_look_only
+shares
 shell
 shell_id
 show
@@ -1344,6 +1345,7 @@ timeout
 timing
 to
 toast
+together
 toggle
 token
 tokio
