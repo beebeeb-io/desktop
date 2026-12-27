@@ -385,6 +385,16 @@ impl Ui {
         ((self.width - 32.0 - (n - 1.0) * 3.0) / n).max(8.0)
     }
 
+    /// The shape a tile asks its picture in, on a screen of `scale` pixels per point: a tile of more pixels than the small
+    /// square holds takes the large one.
+    pub(crate) fn tile_shape(&self, scale: f32) -> source::Shape {
+        if self.tile_side() * scale > beebeeb_engine::app::photos_api::MAX_SQUARE as f32 {
+            source::Shape::SquareLarge
+        } else {
+            source::Shape::Square
+        }
+    }
+
     /// A photo's place (1-based) among every photo of the timeline, not only the lines in view.
     pub fn position_of(&self, day: usize, index: usize) -> usize {
         self.starts.get(day).copied().unwrap_or(0) + index + 1
@@ -885,13 +895,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.web_focus();
     let t = tokens::theme(crate::theme::dark(cx));
     let ui = &s.photos;
+    let scale = cx.env().scale;
     let mut front = Vec::new();
     if let Some(open) = ui.menu {
         front.push(overlay::menu(ui, open, &t));
     }
     if let Some(dialog) = &ui.dialog {
         front.push(overlay::scrim(&t));
-        front.push(overlay::dialog(ui, dialog, cx.env().scale, &t));
+        front.push(overlay::dialog(ui, dialog, scale, &t));
     }
     if let Some(menu) = overlay::expiry_menu(ui, &t) {
         front.push(menu);
@@ -922,7 +933,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ui.selecting.then(|| grid::bulk(ui, &t)),
             // While there is no library: why, in words; never an empty library that is not one.
             // w31: nor "No photos yet" while the account's file list has not arrived on this PC.
-            session::not_here_body(ui, &t).unwrap_or_else(|| grid::body(ui, grid::list_state(s), &t)),
+            session::not_here_body(ui, &t).unwrap_or_else(|| grid::body(ui, grid::list_state(s), scale, &t)),
             &ui.source.origin(),
             front,
         ),

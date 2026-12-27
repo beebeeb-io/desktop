@@ -235,6 +235,9 @@ impl std::fmt::Debug for PhotosLibrary {
 pub enum ThumbCut {
     /// The middle of the picture as a square (the stored medium picture), at most `MAX_SQUARE` a side.
     Square,
+    /// [`ThumbCut::Square`] for a tile of more than `MAX_SQUARE` screen pixels: the same middle, as large as the stored
+    /// medium picture holds it (at most 576 a side for a photo of 4 by 3).
+    SquareLarge,
     /// The middle of the picture as an upright strip of 36 by 52 (from the stored medium picture: the one every
     /// client stores; a small one is not always there).
     Strip,
@@ -256,6 +259,7 @@ impl ThumbCut {
     pub fn variant(self) -> &'static str {
         match self {
             ThumbCut::Square => "medium",
+            ThumbCut::SquareLarge => "medium",
             ThumbCut::Strip => "medium",
             ThumbCut::Whole => "large",
             ThumbCut::WholeMedium => "medium",
@@ -468,7 +472,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // The part that is kept: the middle, at the proportions of the cut.
     let (keep_w, keep_h) = match cut {
         ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
-        ThumbCut::Square => (w.min(h), w.min(h)),
+        ThumbCut::Square | ThumbCut::SquareLarge => (w.min(h), w.min(h)),
         // 36 by 52: as high as the picture where it is wide enough, else as wide as it is.
         ThumbCut::Strip => {
             let wide = (u64::from(h) * 36 / 52).max(1) as u32;
@@ -483,7 +487,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // Scaled down to the cut's cap, keeping its proportions.
     let cap = match cut {
         ThumbCut::Square => MAX_SQUARE,
-        ThumbCut::Strip | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
+        ThumbCut::Strip | ThumbCut::SquareLarge | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
     };
     let out = if keep_w > cap || keep_h > cap {
         let small = image::imageops::thumbnail(

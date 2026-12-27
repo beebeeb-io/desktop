@@ -18,6 +18,8 @@ pub struct PhotoId(pub u64);
 pub enum Shape {
     /// A grid tile, the open photo's place in the strip, a dialog's tile.
     Square,
+    /// A grid tile of more screen pixels than a [`Shape::Square`] holds.
+    SquareLarge,
     /// A neighbour in the strip (36 x 52).
     Strip,
     /// The stored preview, at the photo's own proportions.
@@ -503,7 +505,7 @@ fn sample(number: u8, shape: Shape) -> Pixels {
     static SAMPLES: OnceLock<Vec<[Pixels; 3]>> = OnceLock::new();
     let all = SAMPLES.get_or_init(|| SAMPLE_FILES.iter().map(|files| files.map(decode)).collect());
     let column = match shape {
-        Shape::Square => 0,
+        Shape::Square | Shape::SquareLarge => 0,
         Shape::Strip => 1,
         Shape::Preview => 2,
     };

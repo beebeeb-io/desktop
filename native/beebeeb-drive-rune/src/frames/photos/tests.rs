@@ -804,3 +804,18 @@ fn share_is_offered_for_one_selected_photo_only() {
     assert!(!has(&rt, "ph-bulk-btn-0"), "several: there is no link to several");
     assert!(has(&rt, "ph-bulk-btn-1") && has(&rt, "ph-bulk-btn-3"));
 }
+
+#[test]
+fn a_tile_of_more_screen_pixels_asks_the_large_square() {
+    let mut ui = Ui::new(Box::new(FixturePhotos::new()));
+    ui.set_width(1058.0);
+    for (across, at_one, at_two) in [
+        (7, Shape::Square, Shape::Square),
+        (5, Shape::Square, Shape::SquareLarge),
+        (3, Shape::SquareLarge, Shape::SquareLarge),
+    ] {
+        ui.set_across(across);
+        assert_eq!(ui.tile_shape(1.0), at_one, "{across} across");
+        assert_eq!(ui.tile_shape(2.0), at_two, "{across} across");
+    }
+}

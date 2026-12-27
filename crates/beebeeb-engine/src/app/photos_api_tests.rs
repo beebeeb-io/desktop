@@ -705,6 +705,9 @@ fn a_picture_too_wide_or_that_does_not_decode_is_refused() {
     // A square is handed over no larger than its cap.
     let (w, h, _) = cut_pixels(&picture(MAX_SQUARE * 2, MAX_SQUARE * 3), ThumbCut::Square).unwrap();
     assert_eq!((w, h), (MAX_SQUARE, MAX_SQUARE));
+    // The large square keeps the same middle at the size the stored picture holds it.
+    let (w, h, _) = cut_pixels(&picture(MAX_SQUARE * 2, MAX_SQUARE * 3), ThumbCut::SquareLarge).unwrap();
+    assert_eq!((w, h), (640, 640));
     // And a whole picture no wider than its cap, at its own proportions.
     let (w, h, _) = cut_pixels(&picture(MAX_WHOLE * 2, MAX_WHOLE / 2), ThumbCut::Whole).unwrap();
     assert_eq!((w, h), (MAX_WHOLE, MAX_WHOLE / 4));

@@ -1089,7 +1089,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
             (Some(medium), Some(Shown::Medium))
         } else if let Some(small) = self
             .thumbs
-            .held(&photo.id, ThumbCut::Square)
+            .held(&photo.id, ThumbCut::SquareLarge)
+            .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Square))
             .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Strip))
         {
             (Some(small), Some(Shown::Small))
@@ -2281,7 +2282,19 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels> {
         let photo = self.file_of(id)?;
         let cut = match shape {
-            Shape::Square => ThumbCut::Square,
+            // The other square stands in while this one is cut: no tile goes empty when the number across changes.
+            Shape::Square => {
+                return self
+                    .thumbs
+                    .picture(&photo.id, ThumbCut::Square)
+                    .or_else(|| self.thumbs.held(&photo.id, ThumbCut::SquareLarge));
+            }
+            Shape::SquareLarge => {
+                return self
+                    .thumbs
+                    .picture(&photo.id, ThumbCut::SquareLarge)
+                    .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Square));
+            }
             Shape::Strip => ThumbCut::Strip,
             Shape::Preview => return self.preview_picture(id).0,
         };
