@@ -22,7 +22,7 @@ use crate::version::Version;
 /// Bytes read from the network per `Tick`.
 pub const CHUNK_BYTES: usize = 64 * 1024;
 /// Attempts in a row that add no byte before a download stops and waits for the person.
-pub const MAX_INTERRUPTIONS: u32 = 3;
+pub const MAX_INTERRUPTIONS: u32 = 4;
 /// A background check is due this long after the last successful one (0.8.x checks every 4 hours).
 pub const CHECK_INTERVAL_SECS: u64 = 4 * 60 * 60;
 /// After a check that failed, the next background check waits this long: a release host in trouble is not asked

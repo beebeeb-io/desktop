@@ -171,6 +171,7 @@ fn rig(options: Options) -> Rig {
         Tuning {
             look_every: Duration::from_secs(60),
             wake: Box::new(|| {}),
+            pauses: &[],
         },
         presence,
     )

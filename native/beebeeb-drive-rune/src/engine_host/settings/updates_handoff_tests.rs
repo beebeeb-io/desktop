@@ -357,6 +357,7 @@ fn a_background_check_runs_only_when_the_updater_says_one_is_due() {
     let tuning = Tuning {
         look_every: Duration::from_millis(1),
         wake: Box::new(|| {}),
+        pauses: &[],
     };
     let mut part = UpdatesPart::live_tuned(
         make,

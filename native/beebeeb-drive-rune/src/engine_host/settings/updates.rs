@@ -250,13 +250,24 @@ pub(crate) struct Tuning {
     pub(crate) look_every: Duration,
     /// Wakes the window after a report (the engine's wake target in the app).
     pub(crate) wake: Box<dyn Fn() + Send>,
+    /// How long the worker waits before it asks for the rest of a download again, by the try: a computer that just
+    /// woke has no network yet.
+    pub(crate) pauses: &'static [Duration],
 }
+
+/// The app's [`Tuning::pauses`], one before each further try.
+const DOWNLOAD_PAUSES: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
 
 impl Tuning {
     fn standard(wake: Box<dyn Fn() + Send>) -> Self {
         Self {
             look_every: LOOK_EVERY,
             wake,
+            pauses: DOWNLOAD_PAUSES,
         }
     }
 }

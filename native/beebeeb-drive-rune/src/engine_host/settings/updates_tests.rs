@@ -20,7 +20,7 @@ use beebeeb_engine::identity::TEST;
 use beebeeb_engine::runner::EngineRunner;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
 use beebeeb_engine::sync_view::Start;
-use beebeeb_updater::testkit::{self, FakeClock, FakeHttp, MemStore, Publish, TestKey};
+use beebeeb_updater::testkit::{self, FakeClock, FakeHttp, MemStore, Publish, Serve, TestKey};
 use beebeeb_updater::{
     Apply, Channel as Line, Clock, Config, EngineStopped, Event, Failure, Freshness, Http, Offer, Persisted, Refusal,
     Response, State, Unreachable, Updater, VerifiedInstaller,
@@ -198,6 +198,8 @@ struct Options {
     verified: Option<u64>,
     hand: Hand,
     look_every: Duration,
+    /// The worker's waits between the tries of a download (none).
+    pauses: &'static [Duration],
     /// The gate starts closed: the launch check waits for the test.
     held: bool,
     /// The person and the session the press is taken in (shared with the hand-off).
@@ -211,6 +213,7 @@ impl Default for Options {
             verified: Some(testkit::NOW - 3_600),
             hand: Hand::Recording { starts: true },
             look_every: Duration::from_secs(60),
+            pauses: &[],
             held: false,
             presence: Presence::open(),
         }
@@ -289,6 +292,7 @@ fn rig_with(key: &TestKey, installed: &str, channel: Channel, http: FakeHttp, op
     let tuning = Tuning {
         look_every: options.look_every,
         wake: Box::new(|| {}),
+        pauses: options.pauses,
     };
     let part = UpdatesPart::live_tuned(make, &TEST, channel, channel, installed.to_string(), tuning, presence);
     Rig {
@@ -774,6 +778,125 @@ fn the_release_config_is_the_pinned_key_and_the_one_host() {
     let manifest = testkit::manifest_url(Line::Stable);
     assert_eq!(*seen.lock().unwrap(), [manifest.clone(), format!("{manifest}.sig")]);
     assert!(!seen.lock().unwrap().contains(&artifact));
+}
+
+/// A wait between tries that a test can sit through.
+const SHORT: &[Duration] = &[Duration::from_millis(1)];
+
+/// A rig on 0.9.1 whose 0.9.2 (200 000 bytes) is offered and whose download meets `plan`, request by request; with
+/// the download's address.
+fn rig_on_a_poor_line<const N: usize>(key: &TestKey, plan: [Serve; N]) -> (Rig, String) {
+    let release = Publish::new(Line::Stable, "0.9.2", testkit::artifact_bytes(200_000));
+    let artifact = release.url.clone();
+    let mut http = serving(key, &[release]);
+    for serve in plan {
+        http.next(&artifact, serve);
+    }
+    let options = Options {
+        pauses: SHORT,
+        ..Options::default()
+    };
+    let mut rig = rig_with(key, "0.9.1", Channel::Stable, http, options);
+    settle(&mut rig.part);
+    (rig, artifact)
+}
+
+fn requests(rig: &Rig, artifact: &str) -> usize {
+    rig.seen().iter().filter(|url| *url == artifact).count()
+}
+
+#[test]
+fn a_download_that_loses_its_connection_three_times_goes_on_and_ends_well() {
+    let key = TestKey::generate();
+    let lost = [Serve::Unreachable, Serve::Unreachable, Serve::Unreachable];
+    let (mut rig, artifact) = rig_on_a_poor_line(&key, lost);
+    rig.part.restart_to_update();
+    settle(&mut rig.part);
+    assert!(
+        matches!(rig.part.state_for_test(), Some(State::Restarting { .. })),
+        "{:?}",
+        rig.part.state_for_test()
+    );
+    assert_eq!(requests(&rig, &artifact), 4);
+    assert_eq!(rig.did(), ["stop", "launch"]);
+}
+
+#[test]
+fn a_download_stops_at_the_fourth_loss_with_what_it_has() {
+    let key = TestKey::generate();
+    let lost = [
+        Serve::DropAfter(70_000),
+        Serve::Unreachable,
+        Serve::Unreachable,
+        Serve::Unreachable,
+    ];
+    let (mut rig, artifact) = rig_on_a_poor_line(&key, lost);
+    rig.part.restart_to_update();
+    settle(&mut rig.part);
+    assert!(
+        matches!(
+            rig.part.state_for_test(),
+            Some(State::Failed {
+                failure: Failure::DownloadInterrupted {
+                    received: 70_000,
+                    total: 200_000
+                },
+                resume: Some(_)
+            })
+        ),
+        "{:?}",
+        rig.part.state_for_test()
+    );
+    assert_eq!(requests(&rig, &artifact), 4);
+    assert!(rig.did().is_empty(), "never handed off: {:?}", rig.did());
+}
+
+#[test]
+fn a_byte_in_between_starts_the_count_of_losses_again() {
+    let key = TestKey::generate();
+    let plan = [
+        Serve::Unreachable,
+        Serve::Unreachable,
+        Serve::Unreachable,
+        Serve::DropAfter(70_000),
+        Serve::Unreachable,
+        Serve::Unreachable,
+    ];
+    let (mut rig, artifact) = rig_on_a_poor_line(&key, plan);
+    rig.part.restart_to_update();
+    settle(&mut rig.part);
+    assert!(
+        matches!(rig.part.state_for_test(), Some(State::Restarting { .. })),
+        "{:?}",
+        rig.part.state_for_test()
+    );
+    assert_eq!(requests(&rig, &artifact), 7);
+}
+
+/// The window goes while a download is losing its connection: the worker ends and lets go of all it holds.
+#[test]
+fn a_window_that_is_gone_ends_the_worker_of_a_losing_download() {
+    let key = TestKey::generate();
+    let lost = [
+        Serve::Unreachable,
+        Serve::Unreachable,
+        Serve::Unreachable,
+        Serve::Unreachable,
+    ];
+    let (mut rig, _) = rig_on_a_poor_line(&key, lost);
+    rig.gate.close();
+    rig.part.restart_to_update();
+    until(&mut rig.part, "the download is reported", |part| {
+        matches!(part.state_for_test(), Some(State::Downloading { .. }))
+    });
+    let (gate, seen) = (rig.gate.clone(), rig.seen.clone());
+    drop(rig);
+    gate.open();
+    let began = Instant::now();
+    while Arc::strong_count(&seen) > 1 {
+        assert!(began.elapsed() < Duration::from_secs(10), "the worker did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// An updater that panics ends its worker: About says the updater did not start, and is not left on Checking…
