@@ -46,10 +46,10 @@
 
 ### Verification
 
-- Tests: <!-- lead: the counts of the one run on this code -->
+- Tests on macOS, on the final code: the sync engine's library 4211 pass / 0 fail (`test result: ok. 4211 passed`), app 4490 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4394 pass / 0 fail, app 4257 pass / 0 fail. On Windows: sync engine 4253 pass / 0 fail, two of them at the second try.
 - By hand on a Mac, with two test accounts: the update from 0.9.6, signing out and in, and 18 shared files and folders in Finder: opening and copying them, every way to change them refused, a rename, a new version and a delete by the owner, a share that ends and one that is left, offline without a connection, and an own folder with the same name. Continue as in both directions with Beebeeb Pass: the right address, cancelling signs nothing in, and signing out of one leaves the other signed in.
-- By hand on Windows 11: <!-- lead: what was tried on Windows -->
-- Read and compiled, not tried by hand: the repairs under Bug Fixes.
+- By hand on Windows 11, with two test accounts: the update from 0.9.5, folders shared under the same name that stood in one place, a new file among them, a share that ended and another with its name, a start with the list on the PC made anew, a file sent and one opened that was online only, signing out and in, and deleting an account asked for and cancelled. Every step was right.
+- Read and compiled, not tried by hand: the other repairs under Bug Fixes.
 - Not verified: Linux on real hardware.
 
 ### Install / Update
