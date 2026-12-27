@@ -469,6 +469,61 @@ fn the_download_limit_runs_from_1_gb_to_the_free_space_and_0_is_no_limit() {
     );
 }
 
+/// A source with its worker held in a read of the sizes, asked for before any press.
+fn stored_and_held() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
+    let (engine, mut source) = stored_source();
+    let reads = &engine.fake.after_read;
+    reads.arm_at(reads.passes.load(Ordering::SeqCst) + 1);
+    source.read_sizes_again();
+    reads.reached();
+    (engine, source)
+}
+
+/// The new limit for downloaded files shows at the press, before the worker ran, and stays when sizes read before the
+/// press land.
+#[test]
+fn a_new_download_limit_shows_at_the_press_and_older_sizes_leave_it() {
+    let (engine, mut source) = stored_and_held();
+    let before = source.on_pc.expect("the sizes were read");
+    source.set_limit(Kept::Downloaded, 20);
+    assert_eq!(source.storage().downloaded.limit.gb, 20, "at the press");
+    assert!(engine.fake.limit_changes.lock().unwrap().is_empty(), "the worker did not run yet");
+
+    // An answer of the job before the press, with the limit of then.
+    let older = Tagged {
+        generation: source.generation,
+        number: source.pressed.downloaded - 1,
+        whose: source.seen.1.clone(),
+        answer: Answer::OnThisPc(Some(OnThisPc { downloaded: 7 * GIB as i64, ..before })),
+    };
+    source.answers.send(older).unwrap();
+    source.pump(0.0);
+    let row = source.storage().downloaded;
+    assert_eq!((row.used.as_str(), row.limit.gb), ("7 GB", 20), "the sizes count, the limit of the press stays");
+
+    // The fake's settings file, which the sizes read.
+    *engine.download_limit.lock().unwrap() = 20 * GB;
+    engine.fake.after_read.release();
+    settle_stored(&mut source);
+    assert_eq!(source.storage().downloaded.limit.gb, 20);
+    assert_eq!(source.take_toast(), None);
+}
+
+/// A new limit that the engine refuses goes back to the one that is stored, with its words.
+#[test]
+fn a_refused_download_limit_goes_back_with_its_words() {
+    let (engine, mut source) = stored_and_held();
+    source.set_limit(Kept::Downloaded, 20);
+    // A lock and an unlock of the same account: the press was made under a session that is over.
+    engine.fake.session.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(source.storage().downloaded.limit.gb, 20);
+    engine.fake.after_read.release();
+    settle_stored(&mut source);
+    assert!(engine.fake.limit_changes.lock().unwrap().is_empty(), "nothing was written");
+    assert_eq!(source.storage().downloaded.limit.gb, 50, "what is stored");
+    assert_eq!(source.take_toast(), Some(LIMIT_FAILED));
+}
+
 #[test]
 fn an_unknown_free_space_still_gives_a_range_and_a_limit_above_it_keeps_its_knob() {
     let l = download_limit(0, 0, None);

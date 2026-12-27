@@ -5,7 +5,7 @@
 
 use beebeeb_engine::app::LocalStateRefused;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,10 @@ struct Fake {
     view: Mutex<SyncView>,
     usage: Mutex<Result<(i64, i64), String>>,
     trash: Mutex<Result<u64, String>>,
+    /// How often the Trash was listed, the moves the engine made, and the size a listing gives (`None`: not said).
+    trash_lists: AtomicUsize,
+    trash_moves: AtomicU64,
+    trash_size: Mutex<Option<u64>>,
     broken: AtomicBool,
     /// The transfer board's (upload, download) bytes done; `None`: no board.
     board: Mutex<Option<(u64, u64)>>,
@@ -141,6 +145,9 @@ impl Fake {
             }),
             usage: Mutex::new(Ok((240 * GB, 1_000 * GB))),
             trash: Mutex::new(Ok(3)),
+            trash_lists: AtomicUsize::new(0),
+            trash_moves: AtomicU64::new(0),
+            trash_size: Mutex::new(None),
             broken: AtomicBool::new(false),
             board: Mutex::new(None),
             syncing: AtomicBool::new(true),
@@ -199,6 +206,13 @@ impl DriveEngine for Fake {
     }
     fn trash_count(&self, _session: SessionGeneration) -> Result<u64, String> {
         self.trash.lock().unwrap().clone()
+    }
+    fn trash_bytes(&self, _session: SessionGeneration) -> Option<u64> {
+        self.trash_lists.fetch_add(1, Ordering::SeqCst);
+        *self.trash_size.lock().unwrap()
+    }
+    fn trash_moves(&self) -> u64 {
+        self.trash_moves.load(Ordering::SeqCst)
     }
     fn storage_info(&self) -> Result<(i64, i64), String> {
         self.in_usage.pass();
@@ -606,6 +620,127 @@ fn apply_keep_changes_only_the_folders_named_while_sync_runs() {
     assert!(!folders[0].kept && folders[1].kept);
 }
 
+/// The folder tree has a worker of its own: a switch pressed while it is read is stored before the tree is there.
+#[test]
+fn a_switch_pressed_while_the_tree_is_read_is_stored_first() {
+    let fake = account();
+    let platform = Arc::new(FakePlatform::default());
+    let mut source = EngineDriveSettings::new(fake.clone(), platform.clone());
+    // No pane is open: the tree is the one read of the local state.
+    fake.after_read.arm_at(1);
+    source.keep_opened();
+    fake.after_read.reached();
+    source.set_open_at_login(true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !platform.autostart_enabled().unwrap() {
+        assert!(Instant::now() < deadline, "the switch waited for the tree");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    source.pump(0.0);
+    assert_eq!(source.keep(), Keep::Loading, "the tree is still being read");
+    fake.after_read.release();
+    settle(&mut source);
+    assert!(matches!(source.keep(), Keep::Ready { .. }));
+}
+
+/// Choose folders opened again right after an Apply: it says Loading until the Apply is through, and then shows what was
+/// stored, never the choice from before.
+#[test]
+fn the_dialog_opened_right_after_an_apply_shows_what_was_applied() {
+    let fake = account();
+    let mut source = source(&fake, Arc::default());
+    // The worker of the changes is held in a read, so the Apply waits behind it.
+    fake.after_read.arm_at(fake.after_read.passes.load(Ordering::SeqCst) + 1);
+    source.read_sizes_again();
+    fake.after_read.reached();
+    source.apply_keep(&["d-shoot".into()], &["d-papers".into()]);
+    source.keep_opened();
+    source.pump(0.0);
+    assert_eq!(source.keep(), Keep::Loading);
+    assert!(source.tree_out.is_none(), "the tree is not read beside the Apply");
+    fake.after_read.release();
+    // Twice: the tree is asked for while the Apply's answer is taken in.
+    settle(&mut source);
+    settle(&mut source);
+    let Keep::Ready { folders, .. } = source.keep() else {
+        panic!("the tree loaded");
+    };
+    assert!(!folders[0].kept && folders[1].kept, "what was applied");
+}
+
+/// Storage asks Beebeeb for the use once at its opening, for the bar and the insights both, and once more at Try again.
+#[test]
+fn storage_asks_the_use_once_and_again_at_try_again() {
+    let fake = account();
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    source.opened(Pane::Storage);
+    settle(&mut source);
+    assert_eq!(fake.in_usage.passes.load(Ordering::SeqCst), 1);
+    assert_eq!(source.storage().used, "240 GB");
+    assert!(matches!(source.insights(), Insights::Ready(_)));
+
+    *fake.usage.lock().unwrap() = Ok((250 * GB, 1_000 * GB));
+    source.reload_insights();
+    settle(&mut source);
+    assert_eq!(fake.in_usage.passes.load(Ordering::SeqCst), 2);
+    assert_eq!(source.storage().used, "250 GB", "asked anew");
+}
+
+/// The Trash is listed for its size once, and again only after a move, after another count and for another account.
+#[test]
+fn the_trash_is_listed_again_only_when_it_may_have_changed() {
+    let fake = account();
+    *fake.trash_size.lock().unwrap() = Some(5 * GB as u64);
+    let lists = || fake.trash_lists.load(Ordering::SeqCst);
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    for _ in 0..2 {
+        source.opened(Pane::Storage);
+        settle(&mut source);
+        assert_eq!((lists(), source.storage().trash.as_str()), (1, "5 GB"));
+    }
+
+    fake.trash_moves.fetch_add(1, Ordering::SeqCst);
+    *fake.trash_size.lock().unwrap() = Some(6 * GB as u64);
+    source.opened(Pane::Storage);
+    settle(&mut source);
+    assert_eq!((lists(), source.storage().trash.as_str()), (2, "6 GB"), "after a move");
+
+    *fake.trash.lock().unwrap() = Ok(4);
+    *fake.trash_size.lock().unwrap() = Some(7 * GB as u64);
+    source.opened(Pane::Storage);
+    settle(&mut source);
+    assert_eq!((lists(), source.storage().trash.as_str()), (3, "7 GB"), "after another count");
+
+    // Another account with as many items: the open pane is read again for it.
+    *fake.account.lock().unwrap() = Some("other@beebeeb.io".into());
+    *fake.trash_size.lock().unwrap() = Some(GB as u64);
+    settle(&mut source);
+    assert_eq!((lists(), source.storage().trash.as_str()), (4, "1 GB"), "after another account");
+}
+
+/// What the figures' worker holds of the first account is not said to the second, also when Beebeeb gives the second no
+/// figure of its own.
+#[test]
+fn no_figure_of_the_first_account_is_said_to_the_second() {
+    let fake = account();
+    *fake.trash_size.lock().unwrap() = Some(5 * GB as u64);
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    source.opened(Pane::Storage);
+    settle(&mut source);
+    // A use that no insights took yet.
+    assert!(source.send(Ask::Usage));
+    settle(&mut source);
+    assert_eq!((source.storage().used.as_str(), source.storage().trash.as_str()), ("240 GB", "5 GB"));
+
+    *fake.account.lock().unwrap() = Some("other@beebeeb.io".into());
+    *fake.usage.lock().unwrap() = Err(AccountCallError::Offline.words().to_string());
+    *fake.trash_size.lock().unwrap() = None;
+    settle(&mut source);
+    assert_eq!(source.storage().used, "");
+    assert_eq!(source.storage().trash, "3 items", "the count of the second, no size of the first");
+    assert_eq!(source.insights(), &Insights::Failed(INSIGHTS_OFFLINE.into()));
+}
+
 /// Every pane this source leaves unwired draws the shell's "not built yet" frame and no pane of values; the same
 /// panes on the board's fixture draw values (the check can fail). Storage insights draws its own page.
 #[test]
@@ -788,7 +923,7 @@ fn another_accounts_local_state_reads_as_nothing() {
 #[test]
 fn insights_count_every_file_of_the_account_once() {
     let fake = account();
-    let (insights, usage) = reads::insights(&*fake, "invented@beebeeb.io");
+    let (insights, usage) = reads::insights(&*fake, "invented@beebeeb.io", None);
     assert_eq!(usage, Some((240 * GB, 1_000 * GB)));
     match insights {
         Insights::Ready(data) => assert_eq!(data.totals, "14 files · 7.8 GB", "the same page as before"),
@@ -1124,7 +1259,7 @@ fn the_engines_glue_reads_the_signed_in_accounts_state() {
         "the on-this-PC sizes are read"
     );
     // The insights: this account's files, and the use the server names.
-    let (insights, usage) = reads::insights(&*engine, &who);
+    let (insights, usage) = reads::insights(&*engine, &who, None);
     assert_eq!(usage, DriveEngine::storage_info(&*engine).ok());
     assert!(usage.is_some(), "the fake answers the use");
     match insights {

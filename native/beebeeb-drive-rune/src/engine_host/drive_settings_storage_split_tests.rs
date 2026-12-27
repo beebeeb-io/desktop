@@ -49,3 +49,22 @@ fn the_limit_rows_used_figure_counts_in_the_limit_unit() {
     assert_eq!(binary_words(512 * 1024 * 1024), "512 MB");
     assert_eq!(binary_words(0), "0 B");
 }
+
+/// Only the largest 50 are put in order: the same files in the same order as with every file sorted, equal sizes by path.
+#[test]
+fn the_largest_50_stand_as_in_a_full_sort() {
+    // 200 files of 40 sizes, five of each, in no order of size or path.
+    let files: Vec<FileEntry> = (0..200i64)
+        .map(|n| {
+            let n = n * 77 % 200;
+            entry(&format!("f-{n}"), &format!("Invented {n:03}.bin"), n % 40 * 1_000)
+        })
+        .collect();
+    let refs: Vec<&FileEntry> = files.iter().collect();
+    let mut sorted = refs.clone();
+    sorted.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then(a.path.cmp(&b.path)));
+    let paths = |of: &[&FileEntry]| of.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+    assert_eq!(paths(&largest_of(&refs)), paths(&sorted[..LARGEST_TOP]));
+    // Fewer than that: all of them.
+    assert_eq!(largest_of(&refs[..3]).len(), 3);
+}

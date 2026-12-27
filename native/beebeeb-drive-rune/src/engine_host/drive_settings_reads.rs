@@ -161,12 +161,17 @@ pub(crate) fn rows(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, String> {
         .collect())
 }
 
-/// Storage insights: the account's use from Beebeeb, the rest from this PC's file list.
-pub(crate) fn insights<E: DriveEngine>(engine: &E, account: &str) -> (Insights, Option<(i64, i64)>) {
+/// Storage insights: the account's use from Beebeeb (`known`: read for this account a moment ago, not asked again), the
+/// rest from this PC's file list.
+pub(crate) fn insights<E: DriveEngine>(
+    engine: &E,
+    account: &str,
+    known: Option<(i64, i64)>,
+) -> (Insights, Option<(i64, i64)>) {
     if !still_for(engine, account) {
         return (Insights::Failed(INSIGHTS_LOCKED.into()), None);
     }
-    let usage = match engine.storage_info() {
+    let usage = match known.map_or_else(|| engine.storage_info(), Ok) {
         Ok(usage) => usage,
         Err(kind) => {
             let away = [AccountCallError::Offline, AccountCallError::Unavailable];
@@ -217,6 +222,18 @@ pub(crate) fn kind_name(path: &str, backups: &[String]) -> &'static str {
     }
 }
 
+/// The [`LARGEST_TOP`] largest files, largest first, equal sizes by path: only those are put in order.
+fn largest_of<'a>(files: &[&'a FileEntry]) -> Vec<&'a FileEntry> {
+    let by_size = |a: &&FileEntry, b: &&FileEntry| b.size_bytes.cmp(&a.size_bytes).then(a.path.cmp(&b.path));
+    let mut largest = files.to_vec();
+    if largest.len() > LARGEST_TOP {
+        largest.select_nth_unstable_by(LARGEST_TOP - 1, by_size);
+        largest.truncate(LARGEST_TOP);
+    }
+    largest.sort_by(by_size);
+    largest
+}
+
 /// The page for these files and this use. No files and nothing used: the empty state.
 pub(crate) fn insights_of(files: &[&FileEntry], backups: &[String], (used, quota): (i64, i64)) -> Insights {
     if files.is_empty() && used == 0 {
@@ -235,9 +252,7 @@ pub(crate) fn insights_of(files: &[&FileEntry], backups: &[String], (used, quota
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let largest_kind = kinds.first().map_or(0, |k| k.1).max(1) as f32;
-    let mut largest: Vec<&FileEntry> = files.to_vec();
-    largest.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then(a.path.cmp(&b.path)));
-    largest.truncate(LARGEST_TOP);
+    let largest = largest_of(files);
     let more = (largest.len() > LARGEST_SHOWN).then(|| {
         (
             format!("And {} more, down to ", largest.len() - LARGEST_SHOWN),
