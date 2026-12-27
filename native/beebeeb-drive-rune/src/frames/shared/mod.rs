@@ -100,7 +100,7 @@ pub fn after_a_check(s: &mut State) {
     s.frames.shared.reread_due = true;
     // What came into a shared folder, whether the Shared section was looked at or not.
     if s.shell.app.gate() == crate::shell::app::GateState::Ready {
-        s.frames.shared.source.only_yours_read();
+        s.frames.shared.source.only_yours_check();
     }
     reread_if_free(s);
 }
@@ -182,6 +182,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         changed = true;
     }
     let ui = &mut s.frames.shared;
+    // New request's folders. Until they are here its menu offers All files alone, so no choice is lost.
+    if let Some(folders) = ui.source.take_folders()
+        && ui.dialog == Some(dialogs::Dialog::NewRequest)
+    {
+        ui.fields.request.set_folders(folders);
+        changed = true;
+    }
     if pumped.busy {
         tx.wake_after(POLL_EVERY);
     }
@@ -203,6 +210,7 @@ fn notice_words(notice: Notice) -> &'static str {
         Notice::NotAvailable => "Not available yet in this version. Nothing was changed.",
         Notice::ChangeRefused => "Couldn\u{2019}t make that change. Nothing was changed.",
         Notice::ChangedPartly => "Only a part of this was changed. Try again.",
+        Notice::PeopleChangedPartly => "Not everyone was taken off this item. Try again.",
         Notice::AlreadyAccepted => "Already accepted.",
         Notice::RequestStillOpen => "Close the request first.",
         Notice::NotOnThisPc if cfg!(target_os = "macos") => "This isn\u{2019}t in Finder right now.",
@@ -1112,8 +1120,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     );
     // With nothing to count, the status line is the PC's summary, as in Files (DW-0508, DW-0509, DW-0510).
     let status = if count == 0 { frames::pc_summary(s) } else { status };
-    let window = cx.layout_size("window");
     let layer = ui.menu.as_ref().map(|open| {
+        // Asked only while a menu is open: whoever asks is built again at each step of a resize.
+        let window = cx.layout_size("window");
         let (name, entries, min_w) = ui.menu_entries();
         parts::menu::menu(name, entries, open, min_w, window, &t, pick, close_menu, light, on_key)
     });

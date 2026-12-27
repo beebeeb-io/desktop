@@ -784,8 +784,9 @@ mod new_request {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// The board's source, recording every create it is asked for.
-    struct Recording(BoardShared, Rc<RefCell<Vec<RequestForm>>>);
+    /// The board's source, recording every create it is asked for. Then the folders asked for, until they are taken, and
+    /// whether the first look for them finds nothing yet.
+    struct Recording(BoardShared, Rc<RefCell<Vec<RequestForm>>>, Option<Vec<(String, String)>>, bool);
 
     impl SharedSource for Recording {
         fn invitations(&self) -> Vec<Invitation> {
@@ -834,16 +835,63 @@ mod new_request {
             self.1.borrow_mut().push(form);
             true
         }
-        fn folders(&self) -> Vec<(String, String)> {
-            vec![("folder-taxes".into(), "Taxes".into())]
+        fn ask_folders(&mut self) {
+            self.2 = Some(vec![("folder-taxes".into(), "Taxes".into())]);
         }
+        fn take_folders(&mut self) -> Option<Vec<(String, String)>> {
+            if std::mem::take(&mut self.3) {
+                return None;
+            }
+            self.2.take()
+        }
+    }
+
+    /// New request opened on a [`Recording`]; `late`: its folders come with the next poll.
+    fn opened(late: bool) -> Runtime<State> {
+        let mut rt = runtime(scenes::dw_0504);
+        rt.state.frames.shared.source =
+            Box::new(Recording(BoardShared::new(), Rc::new(RefCell::new(Vec::new())), None, late));
+        let mut tx = rune::Tx::default();
+        assert!(crate::frames::shared::actions_new::take(&mut rt.state, &mut tx, &Intent::Frame("DW-0504")));
+        assert_eq!(dialog(&rt), Some(Dialog::NewRequest));
+        rt
+    }
+
+    /// The words of the folder menu.
+    fn offered(rt: &Runtime<State>) -> Vec<String> {
+        rt.state.frames.shared.fields.request.words(super::super::request_menus::Setting::Folder)
+    }
+
+    #[test]
+    fn folders_that_are_here_at_once_are_offered_at_once() {
+        assert_eq!(offered(&opened(false)), ["All files", "Taxes"]);
+    }
+
+    #[test]
+    fn new_request_opens_with_all_files_and_offers_the_folders_after_the_poll_that_brings_them() {
+        let mut rt = opened(true);
+        assert_eq!(offered(&rt), ["All files"]);
+        let mut tx = rune::Tx::default();
+        assert!(crate::frames::shared::poll(&mut rt.state, &mut tx), "drawn again");
+        assert_eq!(dialog(&rt), Some(Dialog::NewRequest));
+        assert_eq!(offered(&rt), ["All files", "Taxes"]);
+    }
+
+    #[test]
+    fn folders_that_come_after_the_dialog_closed_change_nothing() {
+        let mut rt = opened(true);
+        rt.state.frames.shared.close_dialog();
+        let mut tx = rune::Tx::default();
+        crate::frames::shared::poll(&mut rt.state, &mut tx);
+        assert_eq!(dialog(&rt), None);
+        assert_eq!(offered(&rt), ["All files"]);
     }
 
     #[test]
     fn create_link_sends_one_create_with_the_chosen_options() {
         let mut rt = runtime(scenes::dw_0504);
         let sent = Rc::new(RefCell::new(Vec::new()));
-        rt.state.frames.shared.source = Box::new(Recording(BoardShared::new(), sent.clone()));
+        rt.state.frames.shared.source = Box::new(Recording(BoardShared::new(), sent.clone(), None, false));
         // Opening the dialog asks the source for the account's folders.
         let mut open_tx = rune::Tx::default();
         assert!(crate::frames::shared::actions_new::take(

@@ -192,6 +192,8 @@ pub enum Notice {
     ChangeRefused,
     /// A change to an item's people or links reached some of them only.
     ChangedPartly,
+    /// Some of the people were taken off an item, not all of them.
+    PeopleChangedPartly,
     /// Newer lists could not be read; what is shown may be out of date.
     RefreshFailed,
     /// Decline met an invitation that had been accepted already.
@@ -376,10 +378,11 @@ pub trait SharedSource {
     fn can_change_request_expiry(&self) -> bool {
         true
     }
-    /// The account's top-level folders a new request can send its files to: (id, name). Default: none, so the
-    /// menu offers All files only.
-    fn folders(&self) -> Vec<(String, String)> {
-        Vec::new()
+    /// Ask for the account's top-level folders, for New request.
+    fn ask_folders(&mut self) {}
+    /// The folders asked for last, once they are here: (id, name).
+    fn take_folders(&mut self) -> Option<Vec<(String, String)>> {
+        None
     }
     /// Make a file request. Default: not available.
     fn create_request(&mut self, _form: RequestForm) -> bool {
@@ -409,6 +412,10 @@ pub trait SharedSource {
     /// Read [`Self::only_yours`] again; one that is out already is followed by another. `false`: nothing to read with.
     fn only_yours_read(&mut self) -> bool {
         false
+    }
+    /// A check finished: read [`Self::only_yours`] again when something may have changed.
+    fn only_yours_check(&mut self) {
+        self.only_yours_read();
     }
     /// How many of those reads ended, good or failed; 0: none yet. One that was out when another was asked for is not
     /// counted: the next number is always a read begun after the last ask.

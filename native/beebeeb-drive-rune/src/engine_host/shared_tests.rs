@@ -957,6 +957,109 @@ fn a_link_row_keeps_the_item_it_is_a_link_to() {
     assert_eq!(held.link_items.len(), held.links.len());
 }
 
+#[test]
+fn a_half_made_change_says_people_for_a_share_with_people_and_a_part_for_a_link() {
+    let fake = fake("half");
+    let engine = signed_in(&fake);
+    let mut source = EngineSharedSource::new(engine.clone());
+    opened(&mut source);
+    let session = engine.session_turn();
+    source.take_in(Answer::Changed(TRIP.into(), session, Err(ShareChangeError::Partly)));
+    assert_eq!(source.notice, Some(Notice::PeopleChangedPartly));
+    assert_eq!(source.unmade, Some(Notice::PeopleChangedPartly));
+    source.take_in(Answer::Changed(REQ.into(), session, Err(ShareChangeError::Partly)));
+    assert_eq!(source.notice, Some(Notice::ChangedPartly));
+    assert_eq!(source.unmade, Some(Notice::ChangedPartly));
+    settle(&mut source);
+}
+
+/// Pump until no read of the files only the person can open is out (at most 10 s).
+fn only_yours_in(source: &mut EngineSharedSource<MemoryCredentials>) {
+    let began = Instant::now();
+    while source.only_yours_reading.is_some() {
+        source.pump();
+        assert!(began.elapsed() < Duration::from_secs(10), "the read did not come back");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_check_reads_only_yours_again_when_something_was_noted_here_or_the_last_read_is_old() {
+    use beebeeb_engine::state_db::StateDb;
+    let fake = fake("quiet");
+    let engine = signed_in(&fake);
+    let state = own_plan(&engine, &fake.first);
+    let mut source = EngineSharedSource::new(engine.clone());
+    opened(&mut source);
+    source.only_yours_read();
+    only_yours_in(&mut source);
+    let read = source.only_yours_rev;
+    let mark = source.only_yours_mark;
+    assert!(read > 0 && source.only_yours_last.is_some(), "a good read is remembered");
+
+    // Nothing came and nothing was answered: not read again.
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!((source.only_yours_rev, source.only_yours_mark), (read, mark));
+
+    // The last good read is old: read, whatever is noted here.
+    let notes = engine.only_yours_notes(engine.session_turn()).expect("the local state is read");
+    let long_ago = Instant::now()
+        .checked_sub(CHECK_ANYWAY + Duration::from_secs(1))
+        .expect("the clock goes back that far");
+    source.only_yours_last = Some((long_ago, notes));
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!(source.only_yours_rev, read + 1);
+
+    // A file was noted for the question.
+    let db = StateDb::open(&state.path().join("state.db")).unwrap();
+    db.owe_share_key(TRIP, PLAN, true, db.account_revision()).unwrap();
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!(source.only_yours_rev, read + 2);
+
+    // A check while a read is out: another follows.
+    source.only_yours_read();
+    assert!(!source.only_yours_again);
+    source.only_yours_check();
+    assert!(source.only_yours_again);
+    settle(&mut source);
+}
+
+#[test]
+fn the_folders_of_a_new_request_come_from_a_worker_and_go_with_forget() {
+    let fake = fake("folders");
+    let engine = signed_in(&fake);
+    let _state = own_plan(&engine, &fake.first);
+    let mut source = EngineSharedSource::new(engine);
+    let arrive = |source: &mut EngineSharedSource<MemoryCredentials>| {
+        let began = Instant::now();
+        while source.folders_here.is_none() {
+            source.pump();
+            assert!(began.elapsed() < Duration::from_secs(10), "the folders did not come");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    source.ask_folders();
+    arrive(&mut source);
+    assert_eq!(source.take_folders(), Some(Vec::new()), "a file is no folder");
+    assert_eq!(source.take_folders(), None, "each answer once");
+
+    // Here, and not taken yet.
+    source.ask_folders();
+    arrive(&mut source);
+    source.forget();
+    assert_eq!(source.take_folders(), None);
+
+    // Still on its way.
+    source.ask_folders();
+    source.forget();
+    std::thread::sleep(Duration::from_millis(500));
+    source.pump();
+    assert_eq!(source.take_folders(), None);
+}
+
 // w17-shared-links: the tests of the link calls.
 #[path = "shared_links_tests.rs"]
 mod shared_links_tests;
