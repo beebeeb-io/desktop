@@ -238,6 +238,16 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn download_progress(&self, _session: SessionGeneration, _file_id: &str) -> Option<(u64, u64)> {
         None
     }
+    /// macOS: the bytes of a recording or a video, read as it plays ([`Engine::open_media_for`]), FOR `session`. Asks
+    /// Beebeeb once: a worker's. `None`: it does not open. Default: none.
+    #[cfg(target_os = "macos")]
+    fn stream_bytes(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+    ) -> Option<Box<dyn crate::shell::platform::macos_preview::stream::StreamBytes>> {
+        None
+    }
     fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<EditFacts> {
         None
     }
@@ -766,6 +776,17 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
             .local_state_for_changes()
             .and_then(|state| state.with(|db| finder::refuse_shared(db, file_id).is_ok()));
         matches!(there, Ok(true))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stream_bytes(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+    ) -> Option<Box<dyn crate::shell::platform::macos_preview::stream::StreamBytes>> {
+        let mut reader = self.engine.open_media_for(session, file_id).ok()?;
+        reader.start_tail_fetch();
+        Some(Box::new(viewer_media::mac_preview::EngineStream(reader)))
     }
 
     fn download_progress(&self, session: SessionGeneration, file_id: &str) -> Option<(u64, u64)> {
