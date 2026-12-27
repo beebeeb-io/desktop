@@ -238,6 +238,7 @@ async fn two_shares_at_one_place_get_a_place_each_and_their_files_follow() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "on a Mac a refresh gives each of the two its own place at once")]
 async fn an_ordinary_file_keeps_two_shares_together_and_is_not_sent() {
     let pc = Pc::new();
     pc.two_in_one_place();
@@ -276,6 +277,7 @@ async fn an_ordinary_file_keeps_two_shares_together_and_is_not_sent() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "on a Mac a refresh gives each of the two its own place at once")]
 async fn two_shares_wait_for_what_is_queued() {
     let pc = Pc::new();
     pc.two_in_one_place();
@@ -293,6 +295,7 @@ async fn two_shares_wait_for_what_is_queued() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "on a Mac a refresh gives each of the two its own place at once")]
 async fn a_folder_that_cannot_be_read_separates_nothing() {
     let pc = Pc::new();
     pc.two_in_one_place();
