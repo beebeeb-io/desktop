@@ -792,7 +792,9 @@ pub struct OfflineEntry {
 /// listed; a kept folder's total counts every file under its path.
 pub fn offline_entries(rows: &[(FileEntry, bool, DriveItem)]) -> Vec<OfflineEntry> {
     let kept: HashMap<&str, bool> = rows.iter().map(|(e, k, _)| (e.file_id.as_str(), *k)).collect();
-    let mut out = Vec::new();
+    let mut out: Vec<OfflineEntry> = Vec::new();
+    // Each listed folder's places in `out`, by its path: an own folder and a shared one can have the same path.
+    let mut place: HashMap<&str, Vec<usize>> = HashMap::new();
     for (entry, is_kept, item) in rows {
         if !is_kept
             || entry
@@ -803,16 +805,12 @@ pub fn offline_entries(rows: &[(FileEntry, bool, DriveItem)]) -> Vec<OfflineEntr
             continue;
         }
         if entry.is_dir() {
-            let prefix = format!("{}/", entry.path.trim_matches('/'));
-            let files: Vec<&FileEntry> = rows
-                .iter()
-                .map(|(e, _, _)| e)
-                .filter(|e| !e.is_dir() && e.path.trim_start_matches('/').starts_with(&prefix))
-                .collect();
+            // Counted below, in one pass over the files for every kept folder.
+            place.entry(entry.path.trim_matches('/')).or_default().push(out.len());
             out.push(OfflineEntry {
                 item: item.clone(),
-                items: Some(files.len() as u64),
-                bytes: files.iter().map(|e| e.size_bytes.max(0)).sum(),
+                items: Some(0),
+                bytes: 0,
             });
         } else {
             out.push(OfflineEntry {
@@ -820,6 +818,17 @@ pub fn offline_entries(rows: &[(FileEntry, bool, DriveItem)]) -> Vec<OfflineEntr
                 items: None,
                 bytes: entry.size_bytes.max(0),
             });
+        }
+    }
+    // Each file is asked under every folder of its own path.
+    for (file, _, _) in rows.iter().filter(|(entry, _, _)| !entry.is_dir()) {
+        let path = file.path.trim_start_matches('/');
+        for (at, _) in path.match_indices('/') {
+            for &n in place.get(&path[..at]).into_iter().flatten() {
+                let entry: &mut OfflineEntry = &mut out[n];
+                *entry.items.get_or_insert(0) += 1;
+                entry.bytes += file.size_bytes.max(0);
+            }
         }
     }
     out.sort_by(|a, b| {

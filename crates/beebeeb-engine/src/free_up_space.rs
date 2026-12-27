@@ -255,9 +255,8 @@ pub enum Reclaimed {
 /// error, or kept since) is not "freed" while its bytes are here. A folder ROW is not a file to free: it never
 /// counts against its folder.
 ///
-/// Reads: a selection of files alone reads its own rows (one per id, before and after). Only a selected FOLDER
-/// reads every row once before and once after, to find what is under it (the state database has no query for the
-/// files under a path in any status yet).
+/// Reads: the rows of what is selected, once before and once after; a folder's through the path index, never every
+/// row of the account.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn free_selection(
     db: &crate::state_db::StateDb,
@@ -278,21 +277,28 @@ pub(crate) fn free_selection(
         let path = path.trim_matches('/');
         path == place || (path.len() > place.len() && path.starts_with(place) && path.as_bytes()[place.len()] == b'/')
     };
-    let a_folder_is_selected = places.iter().flatten().any(|(_, is_dir)| *is_dir);
-    // The files (never a folder's row) at or under a selected place, as the rows say now.
+    // The files (never a folder's row) at or under a selected place, as the rows say now: a folder's through the path
+    // index, so it costs what is in the folder and not the whole account. A path is stored with or without a slash
+    // before it: both are asked.
     let selected_files = || -> Option<Vec<FileEntry>> {
-        if a_folder_is_selected {
-            let rows = db.list_files().ok()?;
-            return Some(
-                rows.into_iter()
-                    .filter(|row| !row.is_dir() && places.iter().flatten().any(|(place, _)| under(&row.path, place)))
-                    .collect(),
-            );
-        }
+        let mut seen = std::collections::HashSet::new();
         let mut rows = Vec::new();
         for (id, place) in ids.iter().zip(&places) {
-            if place.is_some() {
-                rows.extend(db.get_file(id).ok()?);
+            let Some((place, is_dir)) = place else { continue };
+            let found = if *is_dir {
+                let mut below = db.ids_below(place).ok()?;
+                below.extend(db.ids_below(&format!("/{place}")).ok()?);
+                below
+            } else {
+                vec![id.clone()]
+            };
+            for id in found {
+                if seen.insert(id.clone())
+                    && let Some(row) = db.get_file(&id).ok()?
+                    && !row.is_dir()
+                {
+                    rows.push(row);
+                }
             }
         }
         Some(rows)
@@ -897,6 +903,10 @@ mod selection_tests {
     use crate::state_db::{FileEntry, FileStatus, ItemKind, OperationKind, PendingOperation, StateDb};
 
     fn row(db: &StateDb, id: &str, path: &str, status: FileStatus) {
+        row_of(db, id, path, status, ItemKind::File);
+    }
+
+    fn row_of(db: &StateDb, id: &str, path: &str, status: FileStatus, kind: ItemKind) {
         let entry = FileEntry {
             file_id: id.into(),
             path: path.into(),
@@ -906,9 +916,9 @@ mod selection_tests {
             content_hash: None,
             remote_updated_at: 1,
             parent_id: None,
-            item_kind: ItemKind::File,
+            item_kind: kind,
         };
-        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = ItemKind::File)
+        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = entry.item_kind.clone())
             .unwrap();
     }
 
@@ -964,5 +974,62 @@ mod selection_tests {
             ]
         );
         assert!(answer.iter().all(|a| !a.freed_some), "nothing was freed");
+    }
+
+    /// Frees `ids` of an account with two folders whose names begin the same, every path with `before` in front of it:
+    /// the ids handed to the reclaim, sorted, and the answers.
+    fn freed_of_two_folders(before: &str, ids: &[&str]) -> (Vec<String>, Vec<(String, Reclaimed, bool)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        for (id, path) in [("d-trip", "Trip"), ("d-sub", "Trip/Sub"), ("d-trip2", "Trip 2")] {
+            row_of(&db, id, &format!("{before}{path}"), FileStatus::Local, ItemKind::Folder);
+        }
+        let files = [
+            ("f-a", "Trip/a.txt"),
+            ("f-b", "Trip/b.txt"),
+            ("f-c", "Trip/Sub/c.txt"),
+            ("f-other", "Trip 2/d.txt"),
+        ];
+        let mut candidates = Vec::new();
+        for (id, path) in files {
+            let path = format!("{before}{path}");
+            row(&db, id, &path, FileStatus::Local);
+            candidates.push((id.to_string(), path, 10));
+        }
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let mut handed = Vec::new();
+        let answer = free_selection(&db, &ids, candidates, |wanted| {
+            for (id, path, _) in wanted {
+                row(&db, &id, &path, FileStatus::CloudOnly);
+                handed.push(id);
+            }
+        });
+        handed.sort();
+        (handed, answer.into_iter().map(|a| (a.id, a.what, a.freed_some)).collect())
+    }
+
+    #[test]
+    fn a_folder_hands_over_its_own_files_and_none_of_a_folder_whose_name_begins_the_same() {
+        // A path is stored with or without a slash before it.
+        for before in ["", "/"] {
+            let (handed, told) = freed_of_two_folders(before, &["d-trip"]);
+            assert_eq!(handed, ["f-a", "f-b", "f-c"], "before the path: {before:?}");
+            assert_eq!(told, [("d-trip".to_string(), Reclaimed::Freed, true)]);
+        }
+    }
+
+    #[test]
+    fn a_folder_and_a_file_in_it_hand_each_file_over_once() {
+        for before in ["", "/"] {
+            let (handed, told) = freed_of_two_folders(before, &["d-trip", "f-a"]);
+            assert_eq!(handed, ["f-a", "f-b", "f-c"], "before the path: {before:?}");
+            assert_eq!(
+                told,
+                [
+                    ("d-trip".to_string(), Reclaimed::Freed, true),
+                    ("f-a".to_string(), Reclaimed::Freed, true),
+                ]
+            );
+        }
     }
 }

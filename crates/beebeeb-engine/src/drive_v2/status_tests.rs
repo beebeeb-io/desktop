@@ -204,6 +204,52 @@ fn offline_list_has_top_most_kept_items_with_folder_totals() {
     assert_eq!(got, [("d", Some(2), 1_500), ("x", None, 84)]);
 }
 
+/// Each entry with whether it is kept, as `offline_entries` takes them: the id, items and bytes of every row it lists.
+fn offline_totals(rows: Vec<(FileEntry, bool)>) -> Vec<(String, Option<u64>, i64)> {
+    let rows: Vec<(FileEntry, bool, super::dto::DriveItem)> = rows
+        .into_iter()
+        .map(|(e, k)| {
+            let item = model::item_from(&e, None, None);
+            (e, k, item)
+        })
+        .collect();
+    offline_entries(&rows)
+        .into_iter()
+        .map(|o| (o.item.id, o.items, o.bytes))
+        .collect()
+}
+
+#[test]
+fn offline_list_counts_a_file_in_every_listed_folder_above_it() {
+    // "Inner" is kept, the folder it is in is not, and the one above that is: both kept ones are listed.
+    let got = offline_totals(vec![
+        (entry("o", "Outer", None, true, 0), true),
+        (entry("o1", "Outer/a.pdf", Some("o"), false, 1_000), true),
+        (entry("m", "Outer/Middle", Some("o"), true, 0), false),
+        (entry("m1", "Outer/Middle/b.pdf", Some("m"), false, 200), false),
+        (entry("i", "Outer/Middle/Inner", Some("m"), true, 0), true),
+        (entry("i1", "/Outer/Middle/Inner/c.pdf", Some("i"), false, 30), true),
+    ]);
+    assert_eq!(
+        got,
+        [("i".to_string(), Some(1), 30), ("o".to_string(), Some(3), 1_230)]
+    );
+}
+
+#[test]
+fn offline_list_gives_two_kept_folders_with_one_path_the_same_totals() {
+    let got = offline_totals(vec![
+        (entry("own", "Trip", None, true, 0), true),
+        (entry("shared", "Trip", None, true, 0), true),
+        (entry("t1", "Trip/a.jpg", Some("own"), false, 40), true),
+        (entry("t2", "Trip/b.jpg", Some("shared"), false, 2), true),
+    ]);
+    assert_eq!(
+        got,
+        [("own".to_string(), Some(2), 42), ("shared".to_string(), Some(2), 42)]
+    );
+}
+
 #[test]
 fn drive_status_serialises_unknowns_as_absent_and_no_secret_field() {
     let value = serde_json::to_value(DriveStatus::default()).unwrap();
