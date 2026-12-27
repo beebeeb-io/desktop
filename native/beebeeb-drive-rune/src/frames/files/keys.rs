@@ -23,6 +23,7 @@
 //! | Escape | close the menu, else clear the selection |
 //! | Right, Left (file menu) | into Open With's submenu on its first line; back to "Open With" (also Escape) |
 
+use super::source::Action;
 use super::Intent;
 use crate::State;
 use crate::ui::file_list::ROW_H;
