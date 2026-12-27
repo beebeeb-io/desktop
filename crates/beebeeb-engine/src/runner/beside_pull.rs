@@ -127,7 +127,13 @@ impl BesidePull {
                         biased;
                         () = self.stopping() => break,
                         applied = self.bridge.apply_ops_beside(&self.sync_root, &page) => match applied {
-                            Ok(ids) => ids,
+                            Ok(ids) => {
+                                // One answer holds 1,000 changes: when more wait, the next look comes right after this one.
+                                if page.has_more() {
+                                    self.live.say();
+                                }
+                                ids
+                            }
                             Err(error) => {
                                 tracing::warn!(%error, "the pull beside a queue step did not complete; the next one retries");
                                 missed = true;

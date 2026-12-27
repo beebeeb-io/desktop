@@ -18,8 +18,8 @@ Only the paths below are known NOT to reach it:
 There is no Tauri suite any more (the Tauri app went in 0.9.0, decision 2537), so there is no
 `rust` area.
 
-`builds` is every job that builds Rust. It is `false` only when each changed path is one of these,
-which no such job reads:
+`builds` is every job that builds Rust, except "Mac install service", which always runs. It is
+`false` only when each changed path is one of these, which no such job reads:
 
   RELEASE_NOTES.md     checked by the job "Changed areas" itself
   scripts/tests/**     the release script tests run in the job "Changed areas"

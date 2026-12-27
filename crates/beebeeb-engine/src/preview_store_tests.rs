@@ -93,6 +93,7 @@ fn a_picture_is_found_by_its_time_or_by_its_content() {
     assert_eq!((got.px, got.server_bytes, got.bytes.len()), (512, Some(400), 400));
     assert_eq!(&got.bytes[..16], MARK);
     assert!(at(FILE_A, 9, 8).is_none(), "another content");
+    assert!(at(FILE_A, 3, 8).is_none(), "another content at the same time");
     assert!(at(FILE_A, 9, 0).is_none(), "the row's content is not known");
     store.put(FILE_B, &picture(3, PictureSlot::Medium, 400)).unwrap();
     assert!(at(FILE_B, 9, 0).is_none(), "two unknown contents are no match");

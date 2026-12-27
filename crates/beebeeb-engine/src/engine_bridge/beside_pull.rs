@@ -60,7 +60,16 @@ pub struct OpsPage {
     since: i64,
     /// How far the log is read with this page.
     read_to: i64,
+    /// More changes wait at the server after this page.
+    more: bool,
     ops: crate::api_client::SyncOps,
+}
+
+impl OpsPage {
+    /// Whether the server has more changes after this page.
+    pub fn has_more(&self) -> bool {
+        self.more
+    }
 }
 
 impl EngineBridge {
@@ -72,10 +81,16 @@ impl EngineBridge {
         let (asked_from, mut all) = self.applied_ahead.read_from(since);
         let mut ops = self.api.sync_ops(asked_from).await?;
         let read_to = ops.ops.last().map_or(asked_from, |op| op.seq_id.max(asked_from));
+        let more = read_to > asked_from && ops.head_seq.is_some_and(|head| head > read_to);
         // The changes that waited stand before the new ones: the order of the log.
         all.append(&mut ops.ops);
         ops.ops = all;
-        Ok((!ops.ops.is_empty()).then_some(OpsPage { since, read_to, ops }))
+        Ok((!ops.ops.is_empty()).then_some(OpsPage {
+            since,
+            read_to,
+            more,
+            ops,
+        }))
     }
 
     /// Apply `page`; the ids of the items that are not what they were. The caller holds the runner's pull lock. A page

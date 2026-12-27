@@ -1150,6 +1150,13 @@ impl EngineBridge {
                                 super::refused_deletes::tell_refused(true);
                             }
                         }
+                        // Finder shows with the file why it is not sent.
+                        #[cfg(target_os = "macos")]
+                        if class == OperationFailureClass::Permission
+                            && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+                        {
+                            outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        }
                         outcome.paused_op_ids.push(op.op_id);
                     }
                     // The park settled the row in its transaction (spec §9.2).

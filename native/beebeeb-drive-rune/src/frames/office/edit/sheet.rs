@@ -598,15 +598,22 @@ pub(crate) fn set_refused(words: Option<Refused>) {
 
 /// Words the editor refused are in their cell's editor again, on their own sheet, with a line saying so. The line alone
 /// when there is nothing to give back: an emptied cell, or a sheet that is gone. While another cell is being typed in they
-/// wait until that editor is closed. One a call. `true`: something changed.
+/// wait until that editor is closed; an editor open on words nobody changed gives way. One a call. `true`: something
+/// changed.
 pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
-    let first = REFUSED.with(|refused| {
+    let tabs = match &ui.file.body {
+        Body::Sheet(view) => view.tabs.len(),
+        _ => 0,
+    };
+    // One line tells of all that came since the last call; what has nothing to give back goes with it.
+    let (told, first) = REFUSED.with(|refused| {
         let mut refused = refused.borrow_mut();
-        let (words, said) = refused.front_mut()?;
-        Some((words.sheet, words.words.is_empty(), std::mem::replace(said, true)))
+        let told = refused.iter_mut().fold(false, |told, (_, said)| !std::mem::replace(said, true) || told);
+        refused.retain(|(words, _)| !words.words.is_empty() && (words.sheet as usize) < tabs);
+        let first = refused.front().map(|(words, _)| words.sheet);
+        (told, first)
     });
-    let Some((sheet, empty, said)) = first else { return false };
-    if !said {
+    if told {
         ui.toast = Some(NOT_TAKEN.to_string());
         // A Save pressed over them does not come: they are not in the workbook.
         if let Some(edit) = ui.office.edit.as_mut() {
@@ -614,19 +621,14 @@ pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
             edit.cell_sent = None;
         }
     }
-    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
-    let view = match &mut ui.file.body {
-        Body::Sheet(view) if !empty && (sheet as usize) < view.tabs.len() => view,
-        _ => {
-            REFUSED.with(|refused| refused.borrow_mut().pop_front());
-            return true;
-        }
-    };
+    let Some(sheet) = first else { return told };
+    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some() && !g.unchanged()));
     if typing {
-        return !said;
+        return told;
     }
+    let Body::Sheet(view) = &mut ui.file.body else { return told };
     let Some((Refused { cell, words, .. }, _)) = REFUSED.with(|refused| refused.borrow_mut().pop_front()) else {
-        return !said;
+        return told;
     };
     if view.sheet != sheet {
         view.active = sheet as usize;

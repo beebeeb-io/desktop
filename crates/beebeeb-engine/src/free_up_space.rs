@@ -699,6 +699,10 @@ fn dehydrate_one(
     if db.served_version_unreadable(file_id).unwrap_or(true) {
         return Err(Left::Bytes(crate::windows_cf::placeholders::NotAgreed::CheckFailed));
     }
+    // Nor could that of a file the account's list does not name (`state_db/only_here.rs`): the copy here may be the last one.
+    if db.stays_without_a_list(file_id).unwrap_or(true) {
+        return Err(Left::Bytes(crate::windows_cf::placeholders::NotAgreed::CheckFailed));
+    }
     // Task 2240 (spec D2, the lead's ruling on self-review #1): confirm before evict. A pin made in Explorer
     // reaches the DB only when the tick's folder listing shows it, and a listing can lag while another process
     // holds the file open, so the DB's "unpinned" may be stale. The file's own attributes decide: pinned on disk

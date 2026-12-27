@@ -95,8 +95,8 @@ impl<C: CredentialStores> Engine<C> {
             .is_some_and(|(has, key)| has && self.session_is_still(session, &key))
     }
 
-    /// [`Self::stored_picture_for`], only if it was made from `version`, or from the content `content_version` under another
-    /// name or in another place (0: not known). Any other is stale.
+    /// [`Self::stored_picture_for`], only if it is of the content `content_version`; where either number is not known (0),
+    /// only if it was made from `version`. Any other is stale.
     pub fn stored_picture_at_for(
         &self,
         session: SessionGeneration,

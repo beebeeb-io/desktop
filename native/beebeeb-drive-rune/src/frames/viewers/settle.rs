@@ -108,10 +108,19 @@ impl Ui {
     /// document stays open, unsaved, with its draft. `true`: it did, and the copy is only said.
     fn stays_after_a_copy(&mut self, id: &str) -> bool {
         let sent = self.office.save.as_ref().filter(|sent| sent.id != id).map(|sent| sent.content);
-        let Some(edit) = self.office.edit.as_mut() else { return false };
-        if sent.is_none_or(|sent| sent == edit.content) {
+        let (Some(sent), Some(edit)) = (sent, self.office.edit.as_ref()) else { return false };
+        let (same, live, cell_sent) = (sent == edit.content, !edit.stopped, edit.cell_sent.is_some());
+        // Words still in a cell's editor, or an edit the editor has not answered yet: neither the copy nor a draft has
+        // them. The source is asked only while the content is the one that was sent.
+        let more = same
+            && live
+            && (cell_sent
+                || crate::frames::office::edit::sheet::holds_typed(self)
+                || self.source.counts_unsaved(&self.file.id, true));
+        if same && !more {
             return false;
         }
+        let Some(edit) = self.office.edit.as_mut() else { return false };
         edit.saving = false;
         self.office.save = None;
         // The question that was answered goes; Back's own stays the person's to answer.

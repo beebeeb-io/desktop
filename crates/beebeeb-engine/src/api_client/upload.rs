@@ -167,11 +167,12 @@ impl ApiClient {
 
     /// Whether the server still holds `upload_session_id` open under a live lease
     /// (`POST /api/v1/uploads/{session}/heartbeat`, which also renews it). `false` for every refusal
-    /// (reaped, completed, not this account's): the caller asks only to decide whether the file's
-    /// in-flight upload is its own. A request that did not arrive, and a server error, is an error.
+    /// (reaped, completed, not this account's): the caller asks to decide whether the file's in-flight
+    /// upload is its own, or whether a large upload goes on in it (`upload_goes_on`). A request that did
+    /// not arrive, and a server error, is an error.
     ///
-    /// It never declares a write into somebody else's item: the session it asks about is one that will not be continued,
-    /// and for such an item it is over with this question.
+    /// It never declares a write into somebody else's item: an upload into such an item is not continued,
+    /// and its session is over with this question.
     pub async fn upload_session_is_live(&self, upload_session_id: &str) -> anyhow::Result<bool> {
         let url = format!(
             "{}/heartbeat",

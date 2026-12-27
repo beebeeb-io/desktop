@@ -318,6 +318,12 @@ pub(super) fn rehome_kept_row_conn<C: std::ops::Deref<Target = Connection>>(conn
             "UPDATE operation_queue SET parent_id = NULL, metadata_json = ?2 WHERE op_id = ?1",
             params![op_id, metadata_json],
         )?;
+        // A session opened for the folder it was in is not continued.
+        conn.execute(
+            "UPDATE upload_resume SET acked_chunks = 0
+              WHERE op_id = ?1 AND completed_version IS NULL AND acked_chunks < chunk_count",
+            params![op_id],
+        )?;
     }
     send_rehomed_writes_conn(conn, file_id)?;
     record_file_change_conn(conn, file_id, FpChangeKind::Reparented, row.parent_id)

@@ -12,9 +12,9 @@
 //!   `RatePause`; a lane whose chunk was refused with a 429 sends it again only after that pause.
 //! - A transient failure (no answer, 502/503/504, a 429 that is not a policy refusal) is sent again by its own
 //!   lane, at most [`LANE_RETRIES`] times; once the server holds a chunk of this upload, for [`LANE_PATIENCE`]. An
-//!   upload that is given up starts over at its first byte, so a line that was gone for a while costs the wait and
-//!   not what was sent before it. Anything else is fatal: the other lanes are dropped (their requests cancelled), the
-//!   error is returned and the session stays as recorded.
+//!   upload that is given up starts over at its first byte, unless its plan is on disk (`upload_goes_on`), so a line
+//!   that was gone for a while costs the wait and not what was sent before it. Anything else is fatal: the other lanes
+//!   are dropped (their requests cancelled), the error is returned and the session stays as recorded.
 //! - A timed-out chunk says the lanes overrun the uplink: the upload drops to one lane, and the timed-out chunks are
 //!   sent again one at a time, in order, once the others in flight are done. Every chunk that then lands well within
 //!   its time ([`has_room`]) gives a lane back.

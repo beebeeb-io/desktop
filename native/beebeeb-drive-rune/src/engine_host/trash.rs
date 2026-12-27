@@ -461,7 +461,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             // Another account is here: never said to it, and nothing of the earlier account is kept through its
             // session.
             Some(here) if here != owed.account => false,
-            Some(_) if self.shown && self.current().is_some() => {
+            Some(_) if self.shown && self.current().is_some() && !self.partial => {
                 if notice.is_some() {
                     self.not_done = Some(owed);
                     return true;
@@ -472,8 +472,8 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                 }
                 false
             }
-            // Its own account, before its Trash is listed again or while Trash is not on screen; or no account at
-            // all (signed out, or the session not read back yet): kept.
+            // Its own account, before its whole Trash is listed again or while Trash is not on screen; or no account
+            // at all (signed out, or the session not read back yet): kept.
             _ => {
                 self.not_done = Some(owed);
                 false

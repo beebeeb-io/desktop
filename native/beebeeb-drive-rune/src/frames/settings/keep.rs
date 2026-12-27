@@ -376,7 +376,11 @@ fn tree_row(
             .radius(rad::SM)
             .hover(t.hover)
             .focusable(true)
-            .on_press(move |s: &mut State| adopted(&mut s.settings).toggle_open(&id_open))
+            // A list that grows past `LONG`, or shrinks to it, gives its rows another parent: focus stays on this arrow.
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                adopted(&mut s.settings).toggle_open(&id_open);
+                tx.focus(format!("tree-{id_open}-disc"), tx.focus_visible());
+            })
             .child(kit::glyph(
                 format!("{key}-disc-icon"),
                 if f.open { &ic::CARET_DOWN } else { &ic::CHEV_RIGHT_TREE },

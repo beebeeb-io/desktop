@@ -865,7 +865,8 @@ impl EngineBridge {
     /// The plan of `session`'s upload, when it can go on: the server still has the session (asking renews its hour), and
     /// the copy is the one the pieces were sealed from. A session without its completion name stopped right after its first
     /// piece was sealed: it starts over. So does one whose record says that nothing is acknowledged: the queue sets it
-    /// back to 0 when the session was opened for a folder or a name the file does not have any more (`local_moves`). No
+    /// back to 0 when the session was opened for a folder or a name the file does not have any more (`local_moves`,
+    /// `conn`, `parent_trashed`). No
     /// answer from the server is an error: the next attempt asks again.
     async fn goes_on(
         &self,

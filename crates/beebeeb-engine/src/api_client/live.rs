@@ -98,8 +98,15 @@ impl super::ApiClient {
         struct Minted {
             stream_token: String,
         }
-        let url = self.url(TOKEN_PATH);
-        let resp = Self::check_status(self.send_paced(&self.client, || self.client.post(&url)).await?).await?;
+        // Sent once, and how it went is not noted in the link's health either: the line is tried again by itself.
+        self.rate_pause.wait().await;
+        let resp = self
+            .client
+            .post(self.url(TOKEN_PATH))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send()
+            .await?;
+        let resp = Self::check_status(resp).await?;
         Ok(zeroize::Zeroizing::new(resp.json::<Minted>().await?.stream_token))
     }
 

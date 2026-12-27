@@ -1295,7 +1295,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let pumped = ui.pump();
     if gate_open && ui.file.id != before {
         // A save became another file, and the window went to it: the route goes along, and that file is opened as any
-        // file is. Back leads to the first one.
+        // file is. Back leads to the first one, whose kept draft goes here: the copy holds all of it.
+        ui.office_settle_save();
         let (copy, said) = (ui.file.id.clone(), ui.toast.take());
         close_stale(s);
         host::dispatch(s, Event::OpenItem(copy.clone()));

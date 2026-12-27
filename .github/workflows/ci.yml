@@ -37,7 +37,7 @@ jobs:
   # docs, design files or the native UI crates does not run the macOS-specific jobs ("File Provider Swift (macOS)",
   # "Engine crate test (macOS)"): they are then SKIPPED, and a skipped job satisfies a required check, so the job
   # names below still report. A pull request that changes only RELEASE_NOTES.md or scripts/tests/ builds no Rust
-  # (`builds`): a job with one fixed name is skipped, a matrix job runs with every step skipped, so that it still
+  # but the small crate of the job "Mac install service" (`builds`): a job with one fixed name is skipped, a matrix job runs with every step skipped, so that it still
   # reports under the name with its system. The release script tests run here. A push runs everything.
   changes:
     name: Changed areas

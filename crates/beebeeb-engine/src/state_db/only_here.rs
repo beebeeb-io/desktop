@@ -66,6 +66,16 @@ impl StateDb {
         tx.commit()?;
         Ok(stays)
     }
+
+    /// Whether `file_id` is noted: the account's list does not name it, so the copy here may be the last one.
+    pub fn stays_without_a_list(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_state AS note, json_each(note.value) AS one
+                           WHERE note.key = ?1 AND one.value = ?2)",
+        )?
+        .query_row(params![ONLY_HERE_KEY, file_id], |row| row.get(0))
+    }
 }
 
 #[cfg(test)]

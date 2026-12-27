@@ -1472,6 +1472,8 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
         ReadFor::Gate => {
             (s.listing, s.list_error) = (read, error);
             s.selected = None;
+            // In the sort that is set now: another one can be picked while the root is read.
+            s.apply_sort();
         }
     }
     true
@@ -1779,7 +1781,8 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     // The window went to the tray: nothing typed into sign-in waits in it, nor a half-done step's proof.
     crate::frames::signin::wipe::on_window_closed(s);
     crate::frames::account::on_window_closed(s);
-    // The person left Beebeeb ("Locks again after: Immediately" locks).
+    // The person left Beebeeb ("Locks again after: Immediately" locks): what is typed is kept first, also in a cell.
+    note_last_letters(s);
     let shell = &mut s.shell;
     shell
         .away

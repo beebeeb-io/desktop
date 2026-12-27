@@ -13,7 +13,8 @@ use super::*;
 /// held edit, a name that opens with the keys here (the content of one that does not cannot be fetched; an
 /// item of a share is read with the share's key, so a key record says nothing of it), and no save of
 /// this PC's own in its place (drive-complete win-04: those bytes are not the agreed content; their own pass puts the
-/// place back, `place_writes`).
+/// place back, `place_writes`), and not one the account's list does not name (`only_here`): the copy here may be the
+/// last one.
 const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
      AND local_hash IS NOT NULL AND local_base_version > 0 AND current_version > local_base_version
      AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
@@ -21,7 +22,9 @@ const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
      AND NOT EXISTS (SELECT 1 FROM place_writes p WHERE p.file_id = files.file_id)
      AND COALESCE(name_unreadable, 0) = 0
      AND (namespace = 'shared_with_me' OR NOT EXISTS (SELECT 1 FROM owned_key_records k WHERE k.file_id = files.file_id
-         AND CASE WHEN json_valid(k.record) THEN json_extract(k.record, '$.blocked_fingerprint') END IS NOT NULL))";
+         AND CASE WHEN json_valid(k.record) THEN json_extract(k.record, '$.blocked_fingerprint') END IS NOT NULL))
+     AND NOT EXISTS (SELECT 1 FROM sync_state AS note, json_each(note.value) AS one
+         WHERE note.key = 'only_here_ids' AND one.value = files.file_id)";
 
 /// One copy behind its current version, as the rule read it: the caller re-checks the bytes against `local_hash`
 /// and acts only while the row still reads the same (`base`, `local_hash`).

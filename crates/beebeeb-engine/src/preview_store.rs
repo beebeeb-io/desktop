@@ -362,8 +362,8 @@ impl<'a> PreviewStore<'a> {
         self.open(file_id, slot)
     }
 
-    /// The picture made from `version`, or from the same content under another name or in another place. Any other
-    /// entry is stale: nothing.
+    /// The picture of the content `content_version`, under whatever name and in whatever place; where the row or the
+    /// entry has no number, the one made from `version`. Any other entry is stale: nothing.
     pub fn get_at(
         &self,
         file_id: &str,
@@ -371,8 +371,13 @@ impl<'a> PreviewStore<'a> {
         version: i64,
         content_version: i64,
     ) -> Option<StoredPicture> {
-        self.open(file_id, slot)
-            .filter(|p| p.version == version || (content_version > 0 && p.content_version == content_version))
+        self.open(file_id, slot).filter(|p| {
+            if content_version > 0 && p.content_version > 0 {
+                p.content_version == content_version
+            } else {
+                p.version == version
+            }
+        })
     }
 
     /// WRITES (the disk): keep `picture` for `file_id`, replacing an older version's. Only a keep that takes the folder
