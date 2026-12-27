@@ -8,13 +8,14 @@
 //!   content view, over the toolkit's Metal surface. The toolkit says where the viewer's body was laid out
 //!   (`El::on_layout`, window points from the top left) and `place` puts the view there, so it follows a resize and
 //!   the details panel. A child view covers whatever the toolkit draws under it, so the viewer hides it
-//!   (`place(.., None)`) while one of its menus, toasts or dialogs is open. One view at a time.
+//!   (`place(.., None)`) while one of its menus, toasts or dialogs is open. One view at a time. A recording or a
+//!   video whose bytes still come in is hosted the same way, on a [`stream::Stream`] ([`embed_stream`]).
 //! - **The panel** ([`show`]): the standard Quick Look panel (`QLPreviewPanel`), a window of its own. Only the
 //!   fallback now, for when no view could be hosted (no window, no class).
 //!
 //! Threads: the type questions ([`plays_type`], [`playable`], [`quicklook_shows_type`]) may be asked anywhere. The
-//! views and the panel are AppKit: [`embed`], [`place`], [`show`] and [`showing`] do nothing (`false`) off the main
-//! thread, [`close`] hops to it.
+//! views and the panel are AppKit: [`embed`], [`embed_stream`], [`place`], [`show`] and [`showing`] do nothing
+//! (`false`) off the main thread, [`close`] hops to it.
 //!
 //! Must not: log a path or a name.
 
@@ -44,6 +45,9 @@ unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
 }
+
+#[path = "macos_stream.rs"]
+pub(crate) mod stream;
 
 /// The types Quick Look draws a real preview of (a type outside them gets a plain icon, which is not a preview):
 /// pictures (PSD, HEIC, RAW, TIFF), text, documents (Word, Pages, RTF), sheets, presentations and 3D models.
@@ -166,12 +170,16 @@ pub(crate) fn frame_in(height: f64, flipped: bool, rect: [f32; 4]) -> [f64; 4] {
     [x, if flipped { y } else { height - y - h }, w.max(0.0), h.max(0.0)]
 }
 
-/// An `AVPlayerView` on `url` with its player, already playing.
-fn player_view(url: &NSURL, frame: NSRect) -> Option<(Retained<NSView>, Option<Retained<AnyObject>>)> {
-    let (players, views) = (AnyClass::get(c"AVPlayer")?, AnyClass::get(c"AVPlayerView")?);
+/// An `AVPlayer` on the file at `url`.
+fn player_of(url: &NSURL) -> Option<Retained<AnyObject>> {
+    let players = AnyClass::get(c"AVPlayer")?;
     // SAFETY: `+[AVPlayer playerWithURL:]` takes an NSURL and returns a player.
-    let player: Option<Retained<AnyObject>> = unsafe { msg_send![players, playerWithURL: url] };
-    let player = player?;
+    unsafe { msg_send![players, playerWithURL: url] }
+}
+
+/// An `AVPlayerView` with `player`, already playing.
+fn player_view(player: Retained<AnyObject>, frame: NSRect) -> Option<(Retained<NSView>, Option<Retained<AnyObject>>)> {
+    let views = AnyClass::get(c"AVPlayerView")?;
     // SAFETY: AVPlayerView is an NSView; `-initWithFrame:` is its designated initialiser. On the main thread (the
     // caller holds its marker).
     let view: Option<Retained<NSView>> = unsafe {
@@ -233,9 +241,9 @@ fn unembed(file: Option<&Path>) {
     }
 }
 
-/// Hosts `file` inside the app's window, in place of what was hosted: hidden until [`place`] says where. `false`: not
-/// on the main thread, no window, or the system has no such view (the caller falls back to the panel).
-pub(crate) fn embed(kind: Hosted, file: &Path) -> bool {
+/// Puts the view `make` gives (made at the frame it gets) inside the app's window as the one that shows `file`, in place
+/// of what was hosted: hidden until [`place`] says where. `false`: not on the main thread, no window, or no view.
+fn host(file: &Path, make: impl FnOnce(NSRect) -> Option<(Retained<NSView>, Option<Retained<AnyObject>>)>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
@@ -243,13 +251,7 @@ pub(crate) fn embed(kind: Hosted, file: &Path) -> bool {
     let Some(content) = app_window(mtm).and_then(|window| window.contentView()) else {
         return false;
     };
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-    let frame = content.bounds();
-    let made = match kind {
-        Hosted::Player => player_view(&url, frame),
-        Hosted::QuickLook => quick_look_view(&url, frame).map(|view| (view, None)),
-    };
-    let Some((view, player)) = made else {
+    let Some((view, player)) = make(content.bounds()) else {
         return false;
     };
     view.setHidden(true);
@@ -262,6 +264,40 @@ pub(crate) fn embed(kind: Hosted, file: &Path) -> bool {
         });
     });
     true
+}
+
+/// Hosts `file` inside the app's window, in place of what was hosted: hidden until [`place`] says where. `false`: not
+/// on the main thread, no window, or the system has no such view (the caller falls back to the panel).
+pub(crate) fn embed(kind: Hosted, file: &Path) -> bool {
+    host(file, |frame| {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+        match kind {
+            Hosted::Player => player_view(player_of(&url)?, frame),
+            Hosted::QuickLook => quick_look_view(&url, frame).map(|view| (view, None)),
+        }
+    })
+}
+
+/// Hosts a player on `stream` inside the app's window, as [`embed`] does with a file; [`place`], [`showing`] and
+/// [`close`] know it by [`stream::Stream::key`]. `false`: not on the main thread, no window, or no such view.
+pub(crate) fn embed_stream(stream: &stream::Stream) -> bool {
+    host(stream.key(), |frame| {
+        let (items, players) = (AnyClass::get(c"AVPlayerItem")?, AnyClass::get(c"AVPlayer")?);
+        // SAFETY: on the main thread (`host` holds its marker). `+playerItemWithAsset:` takes the asset,
+        // `-setPreferredForwardBufferDuration:` seconds, `+playerWithPlayerItem:` the item,
+        // `-setAllowsExternalPlayback:` a BOOL (another device cannot ask our scheme for bytes).
+        let player: Option<Retained<AnyObject>> = unsafe {
+            let item: Option<Retained<AnyObject>> = msg_send![items, playerItemWithAsset: stream.asset()];
+            let item = item?;
+            let _: () = msg_send![&*item, setPreferredForwardBufferDuration: 30.0_f64];
+            let player: Option<Retained<AnyObject>> = msg_send![players, playerWithPlayerItem: &*item];
+            if let Some(player) = &player {
+                let _: () = msg_send![&**player, setAllowsExternalPlayback: false];
+            }
+            player
+        };
+        player_view(player?, frame)
+    })
 }
 
 /// Puts the view that shows `file` at `rect` (`[x, y, w, h]` in window points from the top left, as the toolkit
