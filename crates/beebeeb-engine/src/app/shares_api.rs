@@ -22,6 +22,7 @@
 //! Must not: log a name, an email, an id or anything the server sends.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -258,7 +259,7 @@ pub enum ShareChangeError {
     AlreadyAccepted,
     /// A file request that is still open cannot be taken off the list (409): close it first.
     RequestOpen,
-    /// A change to several links reached some of them only.
+    /// A change to several people or links reached some of them only.
     Partly,
     /// A Mac: the item cannot be kept offline while Finder does not have the folder "Shared with me".
     NotInFinder,
@@ -539,12 +540,10 @@ impl<C: CredentialStores> Engine<C> {
         }
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareChangeError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
-        let links = matches!(change, ShareChange::RevokeLinks { .. } | ShareChange::RevokeFolderLinks { .. });
         let mut ended = false;
         for req in reqs {
-            // Once a link of the item ended, a later refusal is never "nothing was changed".
-            let partly = links && ended;
-            let not_made = |why| if partly { ShareChangeError::Partly } else { why };
+            // Once a part of the change was made, a later refusal is never "nothing was changed".
+            let not_made = |why| if ended { ShareChangeError::Partly } else { why };
             let resp = self
                 .runtime
                 .block_on(auth_transport::send_to(base, &client, Some(&token), req))
@@ -568,6 +567,39 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
         Ok(())
+    }
+
+    /// A number for what this computer noted for its shared folders: which files wait for the question, and how each was
+    /// answered. The same number: nothing came and nothing was answered since. `None`: the local state is not handed out
+    /// for `session`, or could not be read. Local state only, never a request.
+    pub fn only_yours_notes(&self, session: SessionGeneration) -> Option<u64> {
+        let state = self.local_state().ok()?;
+        if state.session() != session {
+            return None;
+        }
+        state
+            .with(|db| {
+                let mut hasher = DefaultHasher::new();
+                let mut roots = db.roots_owed_share_keys()?;
+                roots.sort();
+                for root in &roots {
+                    root.hash(&mut hasher);
+                    let to_ask = db.owed_share_keys_to_ask(root)?;
+                    to_ask.len().hash(&mut hasher);
+                    for owed in &to_ask {
+                        (&owed.item, owed.not_now).hash(&mut hasher);
+                    }
+                    // Those with no change waiting in the queue: one that was sent since can be shared now.
+                    let sent = db.owed_share_keys(root)?;
+                    sent.len().hash(&mut hasher);
+                    for owed in &sent {
+                        owed.item.hash(&mut hasher);
+                    }
+                }
+                Ok::<_, rusqlite::Error>(hasher.finish())
+            })
+            .ok()?
+            .ok()
     }
 
     /// The shared folders with new items of the person's own in them whose key its members are still owed: one

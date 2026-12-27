@@ -89,6 +89,8 @@ struct Fake {
     phrase: String,
     /// The status every share route answers with (200: the bodies).
     status: Arc<AtomicU16>,
+    /// Not 0: what every share route answers after the next change.
+    then: Arc<AtomicU16>,
 }
 
 fn fake(tag: &str, empty: bool) -> Fake {
@@ -96,7 +98,8 @@ fn fake(tag: &str, empty: bool) -> Fake {
     let account = Arc::new(account);
     let rest = account_handler(account.clone());
     let status = Arc::new(AtomicU16::new(200));
-    let (answers, code) = (bodies(&account), status.clone());
+    let then = Arc::new(AtomicU16::new(0));
+    let (answers, code, after) = (bodies(&account), status.clone(), then.clone());
     let api = FakeApi::start(Arc::new(move |req: &Request| {
         let route = req.route();
         let at = [INCOMING, SENT, MINE, FILE_REQUESTS_PATH]
@@ -105,7 +108,14 @@ fn fake(tag: &str, empty: bool) -> Fake {
         if at.is_none() && !route.contains("/api/v1/shares/") && !route.contains("/api/v1/file-requests/") {
             return rest(req);
         }
-        match (code.load(Ordering::SeqCst), at) {
+        let now = code.load(Ordering::SeqCst);
+        if at.is_none() {
+            let next = after.swap(0, Ordering::SeqCst);
+            if next != 0 {
+                code.store(next, Ordering::SeqCst);
+            }
+        }
+        match (now, at) {
             (200, Some(_)) if empty => Reply::ok(json!({})),
             (200, Some(at)) => Reply::ok(answers[at].clone()),
             (200, None) => Reply::ok(json!({})),
@@ -117,6 +127,7 @@ fn fake(tag: &str, empty: bool) -> Fake {
         account,
         phrase,
         status,
+        then,
     }
 }
 
@@ -405,6 +416,30 @@ fn ending_a_share_is_the_requests_core_builds_one_per_item_and_an_unlisted_one_i
         .map(|l| (l.share_id.as_str(), l.links.len()))
         .collect();
     assert_eq!(ids, [(INV_OVER, 2), (INV_A, 1)]);
+}
+
+#[test]
+fn a_change_to_several_people_that_stops_halfway_is_partly_made() {
+    let fake = fake("partly", false);
+    let engine = engine(&fake, true);
+    let session = engine.session_turn();
+    let both = ShareChange::CancelInvites {
+        invite_ids: vec![INV_A.into(), INV_B.into()],
+    };
+    for (first, second, want) in [
+        (200, 500, ShareChangeError::Partly),
+        (500, 500, ShareChangeError::Refused),
+        // The first was off already: this press took nobody off.
+        (404, 500, ShareChangeError::Refused),
+    ] {
+        fake.status.store(first, Ordering::SeqCst);
+        fake.then.store(second, Ordering::SeqCst);
+        assert_eq!(
+            engine.share_change(session, &both),
+            Err(want),
+            "answered {first}, then {second}"
+        );
+    }
 }
 
 #[test]

@@ -359,6 +359,12 @@ fn a_new_folder_link_is_cores_and_its_custody_is_remembered_before_the_request_t
         "a plain Copy link reads the folder's links first"
     );
 
+    // Whether the folder is shared already is known before its key is asked for.
+    let routes = f.api.routes();
+    let custody = routes.iter().position(|r| r.starts_with(CUSTODY)).expect("the custody read");
+    let before = |route: &str| routes[..custody].iter().filter(|r| *r == route).count();
+    assert_eq!((before("GET /api/v1/shares/invites/sent"), before(LINKS)), (1, 2), "{routes:?}");
+
     // L7d: the folder was not remembered when its custody was first read, and was when the link was asked for.
     let seen = f.with(|s| s.seen.clone());
     let at = |route: &str| seen.iter().find(|(r, _)| r.starts_with(route)).expect(route).1;

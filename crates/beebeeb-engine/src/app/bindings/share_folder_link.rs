@@ -12,9 +12,9 @@
 //! Rules held here, before or while core runs:
 //! - One session only. `session` is [`Engine::session_turn`] as the host read it AT THE PRESS. The token and the vault
 //!   key of that session are copied together while it is the session in memory, and the same question is asked again
-//!   before EACH request and before the link is handed over: a press made under one session never sends under
-//!   another, and its link is never handed to another. Each of those checks is `link_session.rs`'s, shared with the
-//!   file requests.
+//!   before each request, or a pair of reads sent together, and before the link is handed over: a press made under
+//!   one session never sends under another, and its link is never handed to another. Each of those checks is
+//!   `link_session.rs`'s, shared with the file requests.
 //! - The folder comes from the account's local state: one of its own folders (never a received share, never the
 //!   Backups tree). A file, or an id the local state does not hold as the account's, is refused with nothing sent.
 //! - Every folder id core asks to remember (L7d) is written to the custody memory BEFORE the request that uses it; a
@@ -49,7 +49,7 @@ use beebeeb_core::share_flow::link::{CreateLink, LinkOptions, LinkStep};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::link_session::state_refusal;
+use super::link_session::{LinkRefusal, state_refusal};
 // The one `get` of the link code, for the callers outside `bindings` (the module is private to it).
 pub(in crate::app) use super::link_session::get;
 use crate::account::SessionGeneration;
@@ -165,16 +165,12 @@ impl<C: CredentialStores> Engine<C> {
 
         // A folder shared with nobody yet shares everything; one shared already leaves out what was answered
         // "Not now" (or left out). Any answer that does not prove nobody is there counts as shared.
-        let read_shared = |path: &str| -> Option<Value> {
-            match self.link_send(&run, get(path)) {
-                Ok(resp) if resp.status == 501 && path == FOLDER_LINKS => Some(Value::Null),
-                Ok(resp) if resp.ok() && resp.body.is_object() => Some(resp.body),
-                _ => None,
-            }
-        };
-        let shared_before = match (read_shared(SENT), read_shared(FOLDER_LINKS)) {
-            (Some(sent), Some(links)) => crate::app::shares_api::shared_with_somebody(&sent, &links, id, run.key()),
-            _ => true,
+        let shared_before = match self.link_send_both(&run, get(SENT), get(FOLDER_LINKS)) {
+            Ok([sent, links]) => match (shared_read(sent, SENT), shared_read(links, FOLDER_LINKS)) {
+                (Some(sent), Some(links)) => crate::app::shares_api::shared_with_somebody(&sent, &links, id, run.key()),
+                _ => true,
+            },
+            Err(_) => true,
         };
         // What is noted here, and with no change in the queue any more: forgotten when this first share hands it out.
         let noted = if shared_before {
@@ -364,6 +360,15 @@ fn remember_custody(db: &StateDb, folder: &str, revision: u64) -> rusqlite::Resu
         return Err(rusqlite::Error::InvalidQuery);
     }
     db.remember_folder_custody_at_revision(folder, revision)
+}
+
+/// The body of one of the two reads that say whether a folder is shared. `None`: it proves nothing.
+fn shared_read(answer: Result<HttpResponse, LinkRefusal>, path: &str) -> Option<Value> {
+    match answer {
+        Ok(resp) if resp.status == 501 && path == FOLDER_LINKS => Some(Value::Null),
+        Ok(resp) if resp.ok() && resp.body.is_object() => Some(resp.body),
+        _ => None,
+    }
 }
 
 fn text<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
