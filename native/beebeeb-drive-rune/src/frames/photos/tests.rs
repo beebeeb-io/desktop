@@ -645,6 +645,28 @@ fn a_thumbnail_that_is_not_there_yet_is_a_plain_tile_that_still_works() {
 }
 
 #[test]
+fn leaving_the_section_holds_the_rows_that_showed() {
+    let mut ui = Ui::new(Box::new(LargePhotos::new(20_000)));
+    ui.set_seen(40..52);
+    ui.leave_the_section();
+    assert!(ui.firsts[51].is_some());
+    assert_eq!(ui.back_to, ui.firsts[51].map(|id| (id, false)));
+
+    // At the top there is no place to hold.
+    ui.back_to = None;
+    ui.set_seen(0..9);
+    ui.leave_the_section();
+    assert_eq!(ui.back_to, None);
+
+    // With a photo open, closing it holds the place.
+    let mut ui = Ui::new(Box::new(FixturePhotos::new()));
+    ui.set_seen(1..3);
+    ui.open_tile(0, 4);
+    ui.leave_the_section();
+    assert_eq!(ui.back_to, None);
+}
+
+#[test]
 fn twenty_thousand_photos_build_only_the_rows_in_view() {
     let mut rt = runtime_of(Ui::new(Box::new(LargePhotos::new(20_000))));
     let ui = &rt.state.photos;

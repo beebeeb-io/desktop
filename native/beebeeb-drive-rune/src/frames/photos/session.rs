@@ -816,6 +816,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.later.ahead = true;
         changed = true;
     }
+    if !open && ui.later.was_open {
+        ui.leave_the_section();
+    }
     ui.later.was_open = open;
     ui.make_ready(shows, tx);
     let later = ui.source.answers_later();

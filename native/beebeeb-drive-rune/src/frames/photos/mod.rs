@@ -342,6 +342,16 @@ impl Ui {
         Some(viewer)
     }
 
+    /// Photos leaves the screen for another section: it comes back to the rows that showed. With a photo open the place
+    /// is held when that one closes; at the top already, a grid that comes on screen begins there.
+    pub(super) fn leave_the_section(&mut self) {
+        if self.viewer.is_some() || self.back_to.is_some() || self.seen.start == 0 {
+            return;
+        }
+        let last = self.seen.end.checked_sub(1).and_then(|row| self.firsts.get(row).copied().flatten());
+        self.back_to = last.map(|id| (id, false));
+    }
+
     /// The grid is on screen again, or was cut anew: back to the photos it showed.
     pub(crate) fn come_back(&mut self, tx: &mut Tx) {
         if self.viewer.is_some() {
