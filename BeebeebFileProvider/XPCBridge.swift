@@ -323,24 +323,44 @@ final class XPCBridge {
         return raw
     }
 
+    /// The most rows the app reads for one answer to a listing: far under the most a reply may hold.
+    private static let listingPart = 10_000
+
+    /// The whole folder, asked in parts. An app of an earlier version answers whole, without a `next`. An error in any part
+    /// is thrown: half a folder is never given as a whole one.
     func enumerate(containerIdentifier: NSFileProviderItemIdentifier) throws -> [BeebeebProviderItem] {
-        // The reply for a large folder takes many times the room of its items: let go of once they are read from it.
-        try autoreleasepool {
-            let response = try sendRequest([
-                "ListFileProviderItems": [
+        var items: [BeebeebProviderItem] = []
+        var after: String?
+        while true {
+            // The reply for a part takes many times the room of its items: let go of once they are read from it.
+            let next: String? = try autoreleasepool { () throws -> String? in
+                var question: [String: Any] = [
                     "container_id": containerIdentifier.rawValue,
-                ],
-            ])
+                    "limit": Self.listingPart,
+                ]
+                if let after {
+                    question["after"] = after
+                }
+                let response = try sendRequest(["ListFileProviderItems": question])
 
-            if let error = response["Error"] as? [String: Any] {
-                throw BeebeebIPCError.answered(error, otherwise: "daemon returned an error")
-            }
-            guard let payload = response["FileProviderItems"] as? [String: Any],
-                  let rawItems = payload["items"] as? [[String: Any]] else {
-                throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
-            }
+                if let error = response["Error"] as? [String: Any] {
+                    throw BeebeebIPCError.answered(error, otherwise: "daemon returned an error")
+                }
+                guard let payload = response["FileProviderItems"] as? [String: Any],
+                      let rawItems = payload["items"] as? [[String: Any]] else {
+                    throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
+                }
 
-            return rawItems.compactMap(Self.decodeItem)
+                items.append(contentsOf: rawItems.compactMap(Self.decodeItem))
+                return payload["next"] as? String
+            }
+            guard let next else {
+                return items
+            }
+            guard next != after else {
+                throw BeebeebIPCError.invalidResponse("daemon response named the same part of the listing again")
+            }
+            after = next
         }
     }
 
@@ -990,10 +1010,12 @@ final class TransientErrorTracker: @unchecked Sendable {
     }
 }
 
-/// The folders the system is taking the pages of. The app gives a folder whole, so one list is kept while its pages are
-/// taken, instead of read, sent and sorted again for each of them (a folder of 26,000 items has more than a hundred).
+/// The folders the system is taking the pages of. The app gives a folder by its ids and the system gets it by name, so one
+/// list is kept while its pages are taken, instead of read, sent and sorted again for each of them (a folder of 26,000
+/// items has more than a hundred).
 /// No page is given without the app: each asks it for its place in the change log first. When something changed in the
-/// folder since the list was read, the folder is listed again and the pages go on after the last item given.
+/// folder since the list was read, or the list was let go of, the folder is listed again and the pages go on after the last
+/// item given.
 final class ListedPages: @unchecked Sendable {
     struct Page {
         let items: ArraySlice<BeebeebProviderItem>
@@ -1010,6 +1032,8 @@ final class ListedPages: @unchecked Sendable {
     }
 
     static let tokenPrefix = "beebeeb-page:"
+    /// A longer identifier is left out of a token: the system takes at most 500 bytes.
+    private static let mostIdentifierBytes = 200
     /// The system asks for the next page at once: a list it does not take a page of for this long is let go.
     private static let unusedSeconds = 5.0
     private static let mostLists = 4
@@ -1019,11 +1043,13 @@ final class ListedPages: @unchecked Sendable {
     private var uses = 0
 
     /// The page of `container` from `offset` in the list a token names (`id` nil: a first page, or a token of an earlier
-    /// version, which starts over: the system takes an item it was given before as the same one).
+    /// version, which starts over: the system takes an item it was given before as the same one). `last` is the identifier
+    /// of the last item given, as the token names it.
     func page(
         of container: NSFileProviderItemIdentifier,
         from offset: Int,
         in id: String?,
+        after last: String?,
         size: Int,
         anchor: () throws -> String?,
         changedSince: (String) throws -> Bool,
@@ -1041,9 +1067,13 @@ final class ListedPages: @unchecked Sendable {
             return give(kept.items, from: offset, size: size, id: id, container: container, anchor: now)
         }
         let items = Self.sorted(try read())
-        var start = id == nil ? 0 : offset
+        let start: Int
         if let kept, offset > 0, offset <= kept.items.count {
             start = Self.place(after: kept.items[offset - 1], in: items)
+        } else if id != nil {
+            start = Self.place(after: last, before: offset, size: size, in: items)
+        } else {
+            start = 0
         }
         return give(
             items, from: start, size: size, id: String(UUID().uuidString.prefix(8)), container: container, anchor: now
@@ -1075,7 +1105,12 @@ final class ListedPages: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.unusedSeconds) { [weak self] in
             self?.letGo(id, unusedSince: use)
         }
-        return Page(items: items[start..<end], next: "\(Self.tokenPrefix)\(end):\(id)")
+        var token = "\(Self.tokenPrefix)\(end):\(id)"
+        let last = items[end - 1].identifier
+        if last.utf8.count <= Self.mostIdentifierBytes {
+            token += ":\(last)"
+        }
+        return Page(items: items[start..<end], next: token)
     }
 
     private func list(_ id: String, of container: NSFileProviderItemIdentifier) -> List? {
@@ -1108,5 +1143,17 @@ final class ListedPages: @unchecked Sendable {
     private static func place(after last: BeebeebProviderItem, in items: [BeebeebProviderItem]) -> Int {
         let given = (last.filename.lowercased(), last.identifier)
         return items.firstIndex { ($0.filename.lowercased(), $0.identifier) > given } ?? items.count
+    }
+
+    /// The place to go on at when the list before is not kept: after the item named `last`, when it does not stand later
+    /// than it did. Else half a page before `offset`: an item that is given twice is the same one for the system, one that
+    /// is passed over is missing.
+    private static func place(
+        after last: String?, before offset: Int, size: Int, in items: [BeebeebProviderItem]
+    ) -> Int {
+        if let last, let index = items.firstIndex(where: { $0.identifier == last }), index + 1 <= offset {
+            return index + 1
+        }
+        return max(0, offset - size / 2)
     }
 }

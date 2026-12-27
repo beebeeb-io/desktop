@@ -342,7 +342,11 @@ impl Connection {
     async fn dispatch(&mut self, request: IpcRequest) -> Option<IpcResponse> {
         let response = match request {
             IpcRequest::GetFileStatus { file_id } => self.file_status(ItemId::new(file_id)).await,
-            IpcRequest::ListFileProviderItems { container_id } => self.list_items(ContainerId::new(container_id)).await,
+            IpcRequest::ListFileProviderItems {
+                container_id,
+                after,
+                limit,
+            } => self.list_items(ContainerId::new(container_id), after, limit).await,
             IpcRequest::FindFileProviderChild {
                 container_id,
                 filename,
@@ -443,7 +447,9 @@ impl Connection {
 
     /// At most [`LISTING_READERS`] listings read the state at once; the rest wait here, off the
     /// blocking pool, so app reads and Finder writes never queue behind more than two.
-    async fn list_items(&self, container_id: ContainerId) -> IpcResponse {
+    ///
+    /// With a `limit` the answer is one part of the listing; a limit of 0 counts as 1, so every part goes on.
+    async fn list_items(&self, container_id: ContainerId, after: Option<String>, limit: Option<u32>) -> IpcResponse {
         let asked = std::time::Instant::now();
         let Ok(permit) = LISTING_GATE.acquire().await else {
             return IpcResponse::Error {
@@ -455,12 +461,17 @@ impl Connection {
         let response = on_blocking_pool(move || {
             let _permit = permit;
             let read = std::time::Instant::now();
-            let items = read_container_items(&db, container_id.as_str());
-            (items, read.elapsed().as_millis())
+            let part = read_container_items(
+                &db,
+                container_id.as_str(),
+                after.as_deref(),
+                limit.map(|limit| limit.max(1)),
+            );
+            (part, read.elapsed().as_millis())
         })
         .await;
         match response {
-            Some((Ok(items), ms)) => {
+            Some((Ok((items, next)), ms)) => {
                 if ms + waited_ms > SLOW_LISTING_MS {
                     eprintln!("finder: listing rows={} ms={ms} waited_ms={waited_ms}", items.len());
                     tracing::info!(
@@ -470,7 +481,7 @@ impl Connection {
                         "finder: slow listing"
                     );
                 }
-                IpcResponse::FileProviderItems { items }
+                IpcResponse::FileProviderItems { items, next }
             }
             Some((Err(_), _)) | None => engine_busy(),
         }

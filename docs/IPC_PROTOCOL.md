@@ -1134,6 +1134,20 @@ domain is registered).
 | `namespace:shared_with_me` | the shared items with no parent, while Finder has the folder; else empty |
 | a real folder id | children by contract parent; `Trashing` children only when the folder ITSELF is trashed (trash-view content) |
 
+A listing can be asked in parts:
+
+| field | in | meaning |
+| --- | --- | --- |
+| `after` (optional) | request | the last id of the part before; absent: from the start |
+| `limit` (optional) | request | at most this many rows are read for this answer (0 counts as 1); absent: the whole folder in one answer |
+| `next` (optional) | `FileProviderItems` | given as `after` it brings the next part; absent: this was the last |
+
+The rows go by id. The limit counts the rows that are read, before those that are
+no Finder item are left out: a part can hold fewer items than its limit, or none,
+and still have a `next`. The folder "Shared with me" comes with the root's last
+part. The extension asks for 10,000 rows at a time and gives the system a folder
+only when it has every part.
+
 A `Trashing` row is TOP of trash when its parent row is not itself
 `Trashing`; such rows are parented at the trash container in EVERY payload
 (enumeration, `GetFileStatus`, and change-feed ride-alongs), so the working
@@ -1279,6 +1293,8 @@ so no plaintext ever crosses the socket.
 
 | Extension | Daemon | Behaviour |
 | --- | --- | --- |
+| old (before listings in parts) | new | It sends no `limit`, so it gets the whole folder in one answer without a `next`, as before. |
+| new | old (before listings in parts) | The old daemon ignores `after` and `limit` and answers with the whole folder; without a `next` the extension takes that one answer as the last. |
 | new | old | The old daemon replies with no delimiter and keeps the connection open, and answers a hydrate with the bare string `"Ok"`. `IPCFrameReader` accepts a buffer that is already one complete JSON value without waiting for a newline, and `IPCFraming.decodeReply` maps a bare `"Ok"` to `{"Ok":{}}`. The old daemon ignores the unknown `progress` field, so no progress is shown. |
 | new | old (before 1684) | The old daemon's `serde` ignores the unknown `request_id` field, so the request works and is simply not deduplicated (the pre-1684 behaviour). |
 | new | old (before 1697) | The old daemon answers `ListChanges` with `unknown variant` — an `Error` reply the replica surfaces as `finishEnumeratingWithError`, and `currentSyncAnchor` falls back to the persisted App Group copy. The old daemon ignores the new payload fields (`created_at`, `modified_at`, `child_item_count`, `content_version`, `metadata_version`), so listings work with no dates/counts. |

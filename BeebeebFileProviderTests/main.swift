@@ -1237,6 +1237,96 @@ check("1697: page tokens — system initial pages decode to offset 0, minted tok
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data("corrupt".utf8))) == 0, "corrupt tokens restart (idempotent), never fail")
 }
 
+check("page tokens name the last item given, and the forms without it are still read") {
+    let read: (String) -> (offset: Int, list: String?, last: String?) = {
+        FileProviderEnumerator.pageToken(NSFileProviderPage(Data($0.utf8)))
+    }
+    let whole = read("beebeeb-page:120:ab12cd34:f-7")
+    try expect(whole.offset == 120 && whole.list == "ab12cd34" && whole.last == "f-7", "offset, list and item, got \(whole)")
+    let colon = read("beebeeb-page:120:ab12cd34:namespace:shared_with_me")
+    try expect(colon.last == "namespace:shared_with_me", "an identifier may hold a colon, got \(colon)")
+    let noItem = read("beebeeb-page:120:ab12cd34")
+    try expect(noItem.offset == 120 && noItem.list == "ab12cd34" && noItem.last == nil, "without an item, got \(noItem)")
+    let noList = read("beebeeb-page:120")
+    try expect(noList.offset == 120 && noList.list == nil && noList.last == nil, "without a list, got \(noList)")
+}
+
+/// Files whose names have the order of their numbers.
+func listedFiles(_ numbers: [Int], identifier: (Int) -> String = { "f-\($0)" }) -> [BeebeebProviderItem] {
+    numbers.map { number in
+        BeebeebProviderItem(
+            identifier: identifier(number),
+            parentIdentifier: "dir-1",
+            filename: String(format: "%03d.txt", number),
+            kind: .file,
+            sizeBytes: 1,
+            contentType: nil,
+            status: "local",
+            capabilities: BeebeebProviderItem.read,
+            versionIdentifier: nil
+        )
+    }
+}
+
+/// One page of ten; nothing changes while a list is kept.
+func listedPage(
+    _ pages: ListedPages, from offset: Int, in list: String?, after last: String?, of items: [BeebeebProviderItem]
+) throws -> ListedPages.Page {
+    try pages.page(
+        of: NSFileProviderItemIdentifier("dir-1"), from: offset, in: list, after: last, size: 10,
+        anchor: { "1" }, changedSince: { _ in false }, read: { items }
+    )
+}
+
+check("a page asked after its list was let go of goes on at the right item") {
+    let all = Array(1...40)
+    // Twenty were given, the last of them f-20; nobody keeps the list.
+    let page: ([Int], String?) throws -> [String] = { numbers, last in
+        try listedPage(ListedPages(), from: 20, in: "gone", after: last, of: listedFiles(numbers)).items.map(\.identifier)
+    }
+    try expect(try page(all, "f-20").first == "f-21", "nothing changed: the next item")
+    try expect(try page(all.filter { $0 != 5 }, "f-20").first == "f-21", "one before it was deleted: still the next item")
+    // f-20 itself is gone: half a page back.
+    try expect(try page(all.filter { $0 != 20 }, "f-20").first == "f-16", "the named item is gone: half a page back")
+    try expect(try page([0] + all, "f-20").first == "f-15", "the named item stands later: half a page back")
+    try expect(try page(all, nil).first == "f-16", "no item named: half a page back")
+    try expect(try page([1, 2, 3], "f-20").isEmpty, "a list that became shorter than the place ends")
+}
+
+check("every item that is left is given when no list is kept between the pages") {
+    for gone in [5, 10] {
+        var numbers = Array(1...40)
+        var given = Set<String>()
+        var token: (offset: Int, list: String?, last: String?) = (0, nil, nil)
+        var turns = 0
+        while true {
+            // A new `ListedPages` each time: nobody kept the list.
+            let page = try listedPage(
+                ListedPages(), from: token.offset, in: token.list, after: token.last, of: listedFiles(numbers)
+            )
+            given.formUnion(page.items.map(\.identifier))
+            turns += 1
+            try expect(turns < 20, "the pages end")
+            guard let next = page.next else { break }
+            token = FileProviderEnumerator.pageToken(NSFileProviderPage(Data(next.utf8)))
+            try expect(token.last == page.items.last?.identifier, "the token names the last item given")
+            numbers.removeAll { $0 == gone }
+        }
+        try expect(given.isSuperset(of: numbers.map { "f-\($0)" }), "every item that is left is given, without f-\(gone)")
+    }
+}
+
+check("a long identifier is left out of the token") {
+    let long = String(repeating: "x", count: 201)
+    let page = try listedPage(
+        ListedPages(), from: 0, in: nil, after: nil, of: listedFiles(Array(1...20)) { "\(long)\($0)" }
+    )
+    let next = page.next ?? ""
+    let token = FileProviderEnumerator.pageToken(NSFileProviderPage(Data(next.utf8)))
+    try expect(token.offset == 10 && token.list != nil && token.last == nil, "offset and list only")
+    try expect(next.utf8.count < 100, "the token stays short, got \(next.utf8.count)")
+}
+
 check("1697: XPCBridge decodes the change page (anchor + kinds + items)") {
     let bridge = XPCBridge()
     let page = bridge.test_decodeChangesPayload([

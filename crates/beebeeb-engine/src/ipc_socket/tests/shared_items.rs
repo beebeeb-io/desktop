@@ -251,3 +251,90 @@ fn a_new_item_in_a_shared_folder_is_only_looked_at() {
         assert_eq!(single(&db, id).metadata_version, listed.metadata_version, "{id}");
     }
 }
+
+/// The parts of a listing, each asked after the one before.
+fn parts(db: &StateDb, container: &str, limit: u32) -> Vec<Vec<FileProviderItemPayload>> {
+    let mut parts = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let (items, next) = read_container_items(db, container, after.as_deref(), Some(limit)).unwrap();
+        parts.push(items);
+        assert!(parts.len() < 100, "the listing ends");
+        match next {
+            Some(next) => after = Some(next),
+            None => return parts,
+        }
+    }
+}
+
+fn sizes(parts: &[Vec<FileProviderItemPayload>]) -> Vec<usize> {
+    parts.iter().map(Vec::len).collect()
+}
+
+/// An own folder "big" with 25 files in it.
+fn big_folder(db: &StateDb) {
+    item(db, "big", "/Big", None, OWN, ItemKind::Folder, EDIT);
+    for n in 0..25 {
+        let (id, path) = (format!("big-{n:02}"), format!("/Big/{n}.txt"));
+        item(db, &id, &path, Some("big"), OWN, ItemKind::File, EDIT);
+    }
+}
+
+#[test]
+fn a_folder_in_parts_is_the_whole_listing_with_each_item_once() {
+    let (_dir, db) = state(false);
+    big_folder(&db);
+    let whole = list_file_provider_items(&db, "big");
+    assert_eq!(whole.len(), 25);
+    let in_parts = parts(&db, "big", 10);
+    assert_eq!(sizes(&in_parts), [10, 10, 5]);
+    assert_eq!(ids(&in_parts.concat()), ids(&whole));
+    // As many rows as fill the last part: one more part, with nothing in it.
+    assert_eq!(sizes(&parts(&db, "big", 5)), [5, 5, 5, 5, 5, 0]);
+}
+
+#[test]
+fn a_row_that_is_not_listed_does_not_end_the_parts_early() {
+    let (_dir, db) = state(false);
+    big_folder(&db);
+    // No file name: never a Finder item.
+    for id in ["big-03", "big-04"] {
+        item(&db, id, "", Some("big"), OWN, ItemKind::File, EDIT);
+    }
+    let in_parts = parts(&db, "big", 10);
+    assert_eq!(sizes(&in_parts), [8, 10, 5]);
+    assert_eq!(ids(&in_parts.concat()), ids(&list_file_provider_items(&db, "big")));
+    assert_eq!(sizes(&parts(&db, "big", 2))[..3], [2, 1, 1]);
+}
+
+#[test]
+fn the_root_in_parts_has_the_shared_folder_once_in_the_last() {
+    let (_dir, db) = state(true);
+    let in_parts = parts(&db, FP_ROOT_APPLE, 1);
+    assert!(in_parts.len() > 1);
+    let (last, before) = in_parts.split_last().unwrap();
+    assert_eq!(ids(last), [NAMESPACE_SHARED_WITH_ME]);
+    assert!(before.iter().flatten().all(|item| item.identifier != NAMESPACE_SHARED_WITH_ME));
+    assert_eq!(ids(&in_parts.concat()), ids(&list_file_provider_items(&db, FP_ROOT_APPLE)));
+}
+
+#[test]
+fn without_a_limit_the_answer_is_whole_and_names_no_next() {
+    let (_dir, db) = state(true);
+    big_folder(&db);
+    let asked: IpcRequest = serde_json::from_str(r#"{"ListFileProviderItems":{"container_id":"big"}}"#).unwrap();
+    let IpcRequest::ListFileProviderItems {
+        container_id,
+        after,
+        limit,
+    } = asked
+    else {
+        panic!("another request");
+    };
+    assert_eq!((after.as_deref(), limit), (None, None));
+    let (items, next) = read_container_items(&db, &container_id, after.as_deref(), limit).unwrap();
+    assert_eq!((items.len(), next.as_deref()), (25, None));
+    let answer = serde_json::to_value(IpcResponse::FileProviderItems { items, next }).unwrap();
+    let answer = answer["FileProviderItems"].as_object().unwrap();
+    assert_eq!(answer.keys().collect::<Vec<_>>(), ["items"]);
+}

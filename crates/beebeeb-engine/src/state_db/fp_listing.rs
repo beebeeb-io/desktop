@@ -49,6 +49,18 @@ impl StateDb {
     /// The rows of `container` as a Finder lists them, in no particular order (the extension sorts).
     /// The device-manifest filter is the caller's: it needs the Backups roots, which are another read.
     pub fn fp_container_rows(&self, container: FpContainer<'_>) -> Result<Vec<FpListedRow>> {
+        Ok(self.fp_container_part(container, None, None)?.0)
+    }
+
+    /// [`Self::fp_container_rows`] in parts: at most `limit` rows, by id, that come after the id `after`, and the id the
+    /// next part goes on after (`None`: there are no more). Without a `limit` it is the whole container, and `after` is
+    /// not looked at.
+    pub fn fp_container_part(
+        &self,
+        container: FpContainer<'_>,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<FpListedRow>, Option<String>)> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
 
@@ -89,7 +101,15 @@ impl StateDb {
                 )
             }
         };
-        let mut stmt = tx.prepare_cached(&format!("SELECT {LISTED_COLUMNS} FROM files f WHERE {filter}"))?;
+        // The ids of a part are chosen first: the counts and the parent's state are then read for that part only.
+        let mut stmt = tx.prepare_cached(&match limit {
+            Some(_) => format!(
+                "SELECT {LISTED_COLUMNS} FROM files f WHERE f.file_id IN (
+                     SELECT f.file_id FROM files f WHERE ({filter}) AND (?3 IS NULL OR f.file_id > ?3)
+                     ORDER BY f.file_id LIMIT ?4)"
+            ),
+            None => format!("SELECT {LISTED_COLUMNS} FROM files f WHERE {filter}"),
+        })?;
         let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<FpListedRow> {
             let entry = FileEntry {
                 file_id: row.get(0)?,
@@ -156,9 +176,15 @@ impl StateDb {
                 parent_trashing,
             })
         };
-        let mut listed: Vec<FpListedRow> = match bind {
-            Some((id, trashed)) => stmt.query_map(params![id, trashed], map)?.collect::<Result<_>>()?,
-            None => stmt.query_map([], map)?.collect::<Result<_>>()?,
+        let mut listed: Vec<FpListedRow> = match (limit, bind) {
+            (Some(limit), bind) => {
+                let id = bind.map(|(id, _)| id);
+                let trashed = bind.is_some_and(|(_, trashed)| trashed);
+                stmt.query_map(params![id, trashed, after, limit], map)?
+                    .collect::<Result<_>>()?
+            }
+            (None, Some((id, trashed))) => stmt.query_map(params![id, trashed], map)?.collect::<Result<_>>()?,
+            (None, None) => stmt.query_map([], map)?.collect::<Result<_>>()?,
         };
         drop(stmt);
         // Only a row with a held write asks whether an op carries it (rare, and `idx_operation_queue_write_id`).
@@ -172,6 +198,12 @@ impl StateDb {
             }
         }
         tx.commit()?;
-        Ok(listed)
+        let next = match limit {
+            Some(limit) if listed.len() >= limit as usize => {
+                listed.iter().map(|row| row.entry.file_id.as_str()).max().map(str::to_string)
+            }
+            _ => None,
+        };
+        Ok((listed, next))
     }
 }
