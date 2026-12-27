@@ -146,6 +146,8 @@ mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
 use upload_v2::SharedMaterial;
+// A large upload that goes on where it was: its plan and its sealed pieces on disk.
+mod upload_goes_on;
 // A new file or folder in a folder somebody else shared with this account.
 mod shared_create;
 pub(crate) use shared_create::new_item_waits_on_disk_at;
@@ -445,6 +447,8 @@ mod tests {
     mod parent_trashed;
     // Chunk lanes: a chunk that fails twice is sent again by its lane; the session completes whole.
     mod chunk_lanes;
+    // A large upload goes on with the same version, and never with another copy or session.
+    mod upload_goes_on;
 
     use basics::{
         RecordedRequest, UploadMockServer, read_http_request_or_hangup, test_bridge, test_bridge_with_api,

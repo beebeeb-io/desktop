@@ -240,6 +240,25 @@ enum LaneEnd {
 pub(super) async fn send_in_lanes<Seal, SendFn, SendFut, Acked>(
     chunk_count: u64,
     lanes: usize,
+    seal: Seal,
+    send: SendFn,
+    acked: Acked,
+) -> Result<LanePeak, EngineError>
+where
+    Seal: FnMut(u64) -> Result<Vec<u8>, EngineError>,
+    SendFn: Fn(u64, Bytes) -> SendFut,
+    SendFut: Future<Output = anyhow::Result<Duration>>,
+    Acked: FnMut(ChunkAcked) -> Result<(), EngineError>,
+{
+    send_rest_in_lanes(chunk_count, lanes, BTreeSet::new(), seal, send, acked).await
+}
+
+/// [`send_in_lanes`] for an upload that goes on: the chunks in `held_before` are at the server already, so they are
+/// neither sealed nor sent, and count in every report. `seal` is still called in rising order, once for each other chunk.
+pub(super) async fn send_rest_in_lanes<Seal, SendFn, SendFut, Acked>(
+    chunk_count: u64,
+    lanes: usize,
+    held_before: BTreeSet<u64>,
     mut seal: Seal,
     send: SendFn,
     mut acked: Acked,
@@ -255,13 +274,20 @@ where
     // Set by a lane whose chunk timed out; read before any new send. Declared before the lanes that borrow it.
     let timed_out = AtomicBool::new(false);
     // Whether the server holds a chunk of this upload.
-    let held = AtomicBool::new(false);
+    let held = AtomicBool::new(!held_before.is_empty());
     let mut in_flight = FuturesUnordered::new();
     let mut in_flight_bytes = 0usize;
     let mut peak = LanePeak::default();
-    let mut next = 0u64;
-    let mut done_set = BTreeSet::new();
+    let mut done_set = held_before;
     let mut committed = 0u64;
+    while done_set.remove(&committed) {
+        committed += 1;
+    }
+    // The next chunk to seal: never one the server holds.
+    let mut next = committed;
+    while done_set.contains(&next) {
+        next += 1;
+    }
     // Timed-out chunks waiting for the one lane, by index, with the tries they have had.
     let mut resend: BTreeMap<u64, (Bytes, Tried)> = BTreeMap::new();
     let send = &send;
@@ -309,6 +335,9 @@ where
             } else if next < chunk_count {
                 let index = next;
                 next += 1;
+                while done_set.contains(&next) {
+                    next += 1;
+                }
                 let frame = Bytes::from(seal(index)?);
                 in_flight_bytes += frame.len();
                 (index, frame, Tried::default())

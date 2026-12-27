@@ -227,8 +227,11 @@ impl EngineBridge {
         // bytes are the same: `complete` is sent (again) and nothing else, so an answer lost on the
         // way never uploads the file twice. Anything else is abandoned and restarted from chunk 0 in
         // a fresh session: a new writer has a new version id, and its frames never join an older
-        // stream's, v1 (a session a build before v2 opened) or v2 (`upload_v2::resume_step`).
+        // stream's, v1 (a session a build before v2 opened) or v2 (`upload_v2::resume_step`). The exception is a large
+        // upload whose plan is on disk: core's writer goes on with the same version (`upload_goes_on`).
+        super::upload_goes_on::forget_ended(self.identity, &self.db);
         let mut session: Option<UploadResume> = None;
+        let mut going_on: Option<super::upload_goes_on::GoesOn> = None;
         // A fresh replacement's record and sealed name, as the server holds them (set at its init, below).
         let mut served: Option<(crate::content_record::ContentRecord, Option<String>)> = None;
         if let Some(previous) = self.db.get_upload_resume(&op.op_id)? {
@@ -284,13 +287,27 @@ impl EngineBridge {
                         session = Some(previous);
                     }
                     upload_v2::ResumeStep::Restart => {
-                        tracing::info!(
-                            op_id = %op.op_id,
-                            file_id = %previous.server_file_id,
-                            same_payload,
-                            "upload: the persisted session is not continued — abandoning it; this attempt uploads from the first chunk in a new one"
-                        );
-                        self.abandon_own_session(&previous).await?;
+                        if same_payload
+                            && shared.is_none()
+                            && let Some(plan) = self.goes_on(&previous, &metadata, payload_path).await?
+                        {
+                            tracing::info!(
+                                op_id = %op.op_id,
+                                file_id = %previous.server_file_id,
+                                held = plan.held().len(),
+                                "upload: the persisted session is continued from what the server holds"
+                            );
+                            going_on = Some(plan);
+                            session = Some(previous);
+                        } else {
+                            tracing::info!(
+                                op_id = %op.op_id,
+                                file_id = %previous.server_file_id,
+                                same_payload,
+                                "upload: the persisted session is not continued — abandoning it; this attempt uploads from the first chunk in a new one"
+                            );
+                            self.abandon_own_session(&previous).await?;
+                        }
                     }
                 }
             }
@@ -454,6 +471,7 @@ impl EngineBridge {
                 &session,
                 served,
                 shared,
+                going_on,
             )
             .await;
         // Backlog 1648: a resumed session the server no longer knows (404, 410) may be one whose
@@ -844,10 +862,43 @@ impl EngineBridge {
         })
     }
 
+    /// The plan of `session`'s upload, when it can go on: the server still has the session (asking renews its hour), and
+    /// the copy is the one the pieces were sealed from. A session without its completion name stopped right after its first
+    /// piece was sealed: it starts over. So does one whose record says that nothing is acknowledged: the queue sets it
+    /// back to 0 when the session was opened for a folder or a name the file does not have any more (`local_moves`). No
+    /// answer from the server is an error: the next attempt asks again.
+    async fn goes_on(
+        &self,
+        session: &UploadResume,
+        metadata: &serde_json::Value,
+        payload: &Path,
+    ) -> Result<Option<super::upload_goes_on::GoesOn>, EngineError> {
+        if session.acked_chunks == 0
+            || super::finder_edit::is_sealed_office(metadata)
+            || self.db.upload_completion_name(&session.op_id)?.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(dir) = super::upload_goes_on::folder(self.identity, &session.op_id).filter(|dir| dir.is_dir()) else {
+            return Ok(None);
+        };
+        if !self.api.upload_session_is_live(&session.upload_session_id).await? {
+            return Ok(None);
+        }
+        let staged_hash = self.db.staged_payload_hash(&payload.to_string_lossy())?;
+        let (session, payload) = (session.clone(), payload.to_path_buf());
+        Ok(tokio::task::spawn_blocking(move || {
+            super::upload_goes_on::restore(dir, &session, &payload, staged_hash.as_deref())
+        })
+        .await
+        .ok()
+        .flatten())
+    }
+
     /// Everything between init and a successful `complete`: the post-init
     /// metadata PATCH and the chunk PUTs from the acknowledged watermark on.
     /// Every step's success is persisted before the next await so a cut
-    /// resumes exactly where the server's acknowledgements stop.
+    /// resumes exactly where the server's acknowledgements stop. `going_on`: the plan of a session that is continued.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn upload_session_body(
         &self,
@@ -860,6 +911,7 @@ impl EngineBridge {
         session: &UploadResume,
         served: Option<(crate::content_record::ContentRecord, Option<String>)>,
         shared: Option<&SharedMaterial>,
+        mut going_on: Option<super::upload_goes_on::GoesOn>,
     ) -> Result<serde_json::Value, EngineError> {
         // SF-0001 (L13): never seal a name or send a chunk under an id this device
         // did not choose, even when the session was read back from disk.
@@ -946,8 +998,10 @@ impl EngineBridge {
             progress.update(payload_total);
             self.stored_completion_name(op, metadata, session, &name_key, shared).await?
         } else {
-            // A v2 writer never continues a stream it did not start: this session is a fresh one.
-            if acked != 0 {
+            // A v2 writer never continues a stream it did not start: this session is a fresh one, or core's plan of it
+            // is here and the writer goes on with the same version.
+            let resuming = going_on.is_some();
+            if acked != 0 && !resuming {
                 return Err(anyhow::anyhow!("an upload never continues a persisted session").into());
             }
             // A sealed Office save is opened here, as it is read: the plaintext lives in memory only, never on disk.
@@ -956,31 +1010,62 @@ impl EngineBridge {
             // the server never holds all of a damaged copy, nor does a session that is only completed after a restart.
             let staged_hash = self.db.staged_payload_hash(&payload_path.to_string_lossy())?;
             let mut check = None;
-            let source: Box<dyn std::io::Read + Send> = if super::finder_edit::is_sealed_office(metadata) {
-                let plain = self.open_sealed_office(op, payload_path, staged_hash.as_deref())?;
-                if plain.len() as u64 != session.payload_size as u64 {
-                    return Err(anyhow::anyhow!("staged upload payload could not be read").into());
-                }
-                Box::new(std::io::Cursor::new(plain))
+            let sealed_office = super::finder_edit::is_sealed_office(metadata);
+            let mut writer = if let Some(plan) = &going_on {
+                // The whole copy was compared when the plan was read (`upload_goes_on::restore`).
+                plan.writer(file_key)?
             } else {
-                let file = std::fs::File::open(payload_path)?;
-                check = staged_hash.map(crate::staged_payload::CopyCheck::new);
-                match &check {
-                    Some(check) => Box::new(check.read(file)),
-                    None => Box::new(file),
-                }
+                let source: Box<dyn std::io::Read + Send> = if sealed_office {
+                    let plain = self.open_sealed_office(op, payload_path, staged_hash.as_deref())?;
+                    if plain.len() as u64 != session.payload_size as u64 {
+                        return Err(anyhow::anyhow!("staged upload payload could not be read").into());
+                    }
+                    Box::new(std::io::Cursor::new(plain))
+                } else {
+                    let file = std::fs::File::open(payload_path)?;
+                    check = staged_hash.clone().map(crate::staged_payload::CopyCheck::new);
+                    match &check {
+                        Some(check) => Box::new(check.read(file)),
+                        None => Box::new(file),
+                    }
+                };
+                beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
+                    file_key,
+                    &server_file_id,
+                    session.payload_size as u64,
+                    chunk_size as u64,
+                    source,
+                )?
+                .with_recorded_pin(record.format)?
             };
-            let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
-                file_key,
-                &server_file_id,
-                session.payload_size as u64,
-                chunk_size as u64,
-                source,
-            )?
-            .with_recorded_pin(record.format)?;
-            progress.update(0);
+            if !resuming
+                && !sealed_office
+                && shared.is_none()
+                && writer.format() == beebeeb_core::chunk_stream::ChunkFormat::V2
+            {
+                going_on = super::upload_goes_on::folder(self.identity, &op.op_id).and_then(|dir| {
+                    super::upload_goes_on::start(dir, session, payload_path, staged_hash.as_deref())
+                });
+            }
+            let held = going_on.as_ref().map(|plan| plan.held()).unwrap_or_default();
+            if resuming {
+                // After a power cut the row can be behind the plan, and `complete` is never sent while the row says
+                // that pieces are missing.
+                let unbroken = (0..chunk_count).take_while(|index| held.contains(index)).count();
+                self.db.set_upload_resume_acked(&op.op_id, unbroken as i64)?;
+            }
+            let previous_counter = upload_v2::previous_counter(
+                record.version.map(|version| version.counter),
+                self.db.highest_file_version(&server_file_id)?,
+            );
+            // Locked only inside the two closures below, never over an await.
+            let plan = std::sync::Mutex::new(going_on);
+            let held_bytes =
+                crate::transfer_progress::uploaded_bytes(held.len() as u64, chunk_size as u64, payload_total);
+            progress.update(held_bytes);
             let on_the_way =
                 crate::transfer_progress::OnTheWay::new(self.transfers.clone(), local_file_id.as_str(), payload_total);
+            on_the_way.landed(held_bytes);
             let way = &on_the_way;
             // Rate-limit ceiling: read once per file, not per chunk (config is on
             // disk but the file is fast to parse; at most one read per upload op).
@@ -991,7 +1076,8 @@ impl EngineBridge {
             // Audit S12: an edit that did not rename the file publishes the name the server has now, not the one of
             // queue time. Read at this session's init (not again when no name was readable then), else here; a rename
             // after init makes `complete` refuse, and the next attempt reads it again.
-            let current_name = if session.is_create || metadata["name_changed"].as_bool() != Some(false) {
+            // One that goes on has its name already.
+            let current_name = if resuming || session.is_create || metadata["name_changed"].as_bool() != Some(false) {
                 None
             } else if let Some(read_at_init) = served_name {
                 read_at_init
@@ -1000,24 +1086,40 @@ impl EngineBridge {
             };
             let name_to_publish = current_name.as_deref().unwrap_or(name_encrypted);
 
-            let mut completion_name = None;
+            let mut completion_name = if resuming {
+                let stored = self.stored_completion_name(op, metadata, session, &name_key, shared).await?;
+                if stored.is_none() {
+                    return Err(anyhow::anyhow!("an upload never continues a persisted session").into());
+                }
+                stored
+            } else {
+                None
+            };
             let upload_session_id = session.upload_session_id.as_str();
             let op_id = op.op_id.as_str();
             // Up to four chunks in flight (`chunk_lanes`); each acknowledgement is persisted, in order, before
             // the next chunk is sealed.
-            super::chunk_lanes::send_in_lanes(
+            super::chunk_lanes::send_rest_in_lanes(
                 chunk_count,
                 super::chunk_lanes::lanes_for(upload_kbps_limit),
+                held,
                 |chunk_index| {
-                    let encrypted = writer
-                        .next_chunk()?
-                        .ok_or_else(|| anyhow::anyhow!("staged upload ended early"))?;
+                    let mut plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let frame = match plan.as_mut() {
+                        Some(plan) => plan.frame(chunk_index, &mut writer, previous_counter)?,
+                        None => {
+                            writer
+                                .next_chunk()?
+                                .ok_or_else(|| anyhow::anyhow!("staged upload ended early"))?
+                                .data
+                        }
+                    };
                     if chunk_index + 1 == chunk_count
                         && let Some(check) = &check
                     {
                         check.verify().map_err(anyhow::Error::new)?;
                     }
-                    if chunk_index == 0 {
+                    if chunk_index == 0 && !resuming {
                         // Frame 0 is sealed, so the version id exists: seal the name `complete` will
                         // publish and store it BEFORE the first chunk is sent. From here on a retry
                         // that finds every chunk acknowledged can complete without the writer.
@@ -1028,7 +1130,7 @@ impl EngineBridge {
                             content_type.as_deref(),
                         )?;
                         // A sealed copy is no photo, and its plaintext is not on the disk.
-                        let taken_ms = if super::finder_edit::is_sealed_office(metadata) {
+                        let taken_ms = if sealed_office {
                             None
                         } else {
                             upload_v2::taken_ms_of(payload_path, &name, mime.as_deref())
@@ -1047,7 +1149,7 @@ impl EngineBridge {
                         self.db.set_upload_completion_name(op_id, &sealed)?;
                         completion_name = Some(sealed);
                     }
-                    Ok(encrypted.data)
+                    Ok(frame)
                 },
                 |chunk_index, frame| async move {
                     // One count for every upload together; the chunks before this one are acknowledged and on disk.
@@ -1065,6 +1167,13 @@ impl EngineBridge {
                 },
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
+                    if let Some(plan) = plan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        plan.landed(acked.index);
+                    }
                     let bytes =
                         crate::transfer_progress::uploaded_bytes(acked.done, chunk_size as u64, payload_total);
                     on_the_way.landed(bytes);
@@ -1095,6 +1204,9 @@ impl EngineBridge {
             .complete_upload_session_for(&session.upload_session_id, completion_name.as_deref(), whose)
             .await
             .map_err(EngineError::from)?;
+        if let Some(dir) = super::upload_goes_on::folder(self.identity, &op.op_id) {
+            super::upload_goes_on::forget(&dir);
+        }
         progress.finish();
         Ok(completed)
     }
@@ -1397,6 +1509,9 @@ impl EngineBridge {
                     ),
                 }
             }
+        }
+        if let Some(dir) = super::upload_goes_on::folder(self.identity, &session.op_id) {
+            super::upload_goes_on::forget(&dir);
         }
         self.db.clear_upload_resume(&session.op_id)?;
         Ok(())
