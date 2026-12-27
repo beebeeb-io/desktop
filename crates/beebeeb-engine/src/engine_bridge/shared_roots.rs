@@ -1285,6 +1285,7 @@ impl EngineBridge {
             }
         }
         let on_disk = folders.items();
+        // Whether each share has its row, and one with a folder here the rows of what is in it, unless its keys do not open.
         let mut every_share = true;
 
         for root in &roots {
@@ -1336,6 +1337,8 @@ impl EngineBridge {
                         let error = land_error_to_anyhow(e);
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
+                        } else {
+                            every_share &= !folders.can_have(&root.file_id);
                         }
                     }
                 }
@@ -1468,8 +1471,9 @@ impl EngineBridge {
                         &mut back,
                     )
                     .await;
+                let asks_again = matches!(children, Ok(Some((_, true))));
                 let settled = match children {
-                    Ok(Some((named, asks_again))) => {
+                    Ok(Some((named, _))) => {
                         self.drop_left_out(&root.file_id, &named).map(|()| !asks_again)
                     }
                     Ok(None) => Ok(false),
@@ -1486,8 +1490,9 @@ impl EngineBridge {
                                 .insert(root.file_id.clone(), look);
                         }
                     }
-                    Ok(false) => {}
+                    Ok(false) => every_share &= !(asks_again && folders.can_have(&root.file_id)),
                     Err(e) => {
+                        every_share &= !folders.can_have(&root.file_id);
                         tracing::warn!(
                             invite_id = %root.invite_id,
                             error = %e,

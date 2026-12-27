@@ -35,6 +35,11 @@ pub(crate) enum ShareFolders {
 }
 
 impl ShareFolders {
+    /// Whether the share `id` can have a folder here.
+    pub fn can_have(&self, id: &str) -> bool {
+        matches!(self, Self::Unread) || self.of(id).is_some()
+    }
+
     /// The item each folder names, by its place.
     pub fn items(&self) -> HashMap<String, Option<String>> {
         match self {

@@ -72,6 +72,23 @@ fn is_at_conn(conn: &Connection, share: &str, place: &str) -> Result<Option<Stri
     Ok(path.filter(|path| path.trim_matches('/').to_lowercase() == place))
 }
 
+/// Whether the entry of the item `id` would be in a folder outside the one that was read: it, or a folder it is in, has a
+/// line and is not among the entries found (`here`).
+fn is_elsewhere_conn(conn: &Connection, id: &str, items: &HashMap<String, Item>, here: &HashSet<&str>) -> Result<bool> {
+    let mut at = Some(id);
+    // Not without end when rows name each other as their folder.
+    for _ in 0..=items.len() {
+        let Some(id) = at.filter(|id| !here.contains(id)) else {
+            return Ok(false);
+        };
+        if place_conn(conn, id)?.is_some() {
+            return Ok(true);
+        }
+        at = items.get(id).and_then(|item| item.parent_id.as_deref());
+    }
+    Ok(false)
+}
+
 impl StateDb {
     /// Whether nothing of the shared folders `shares`, or of what is in them, waits in the queue.
     pub(crate) fn shares_at_rest(&self, shares: &[&str]) -> Result<bool> {
@@ -142,9 +159,10 @@ impl StateDb {
                 entry_is_at_conn(&tx, &entry.file_id, at, &entry.name, 0)?;
             }
         }
-        // What has no entry is only online, so that it gets one at its row's place.
+        // What has no entry is only online, so that it gets one at its row's place. A folder of its own somewhere else was
+        // not read: what is in that one stays as it is.
         for (id, item) in &items {
-            if item.status == "local" && !here.contains(id.as_str()) && place_conn(&tx, id)?.is_none() {
+            if item.status == "local" && !here.contains(id.as_str()) && !is_elsewhere_conn(&tx, id, &items, &here)? {
                 tx.prepare_cached("UPDATE files SET status = 'cloud_only' WHERE file_id = ?1 AND status = 'local'")?
                     .execute(params![id])?;
                 if !item.is_folder {
@@ -156,7 +174,7 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The list of shares was taken in, each with its row.
+    /// The list of shares was taken in, each with its row, and what is in those with a folder here.
     pub(crate) fn note_shares_listed(&self) -> Result<()> {
         if self.shares_were_listed()? {
             return Ok(());

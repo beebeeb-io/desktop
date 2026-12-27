@@ -417,3 +417,52 @@ async fn no_new_share_is_placed_while_the_sync_folder_cannot_be_read() {
     assert!(pc.bridge.db.shares_were_listed().unwrap());
     drop(pc.server.finish());
 }
+
+#[tokio::test]
+async fn what_is_in_a_share_with_a_folder_elsewhere_stays_as_it_is() {
+    let pc = Pc::new();
+    for share in [FIRST, SECOND] {
+        pc.folder(share, BUDGET, None, share);
+    }
+    pc.dir(BUDGET, FIRST);
+    pc.shared(&[SECOND, FIRST]);
+    // The second one has its own folder under another name, with a file that is on this PC.
+    let elsewhere = "Shared with me/Old name";
+    pc.bridge.db.set_moved_place(SECOND, None, elsewhere).unwrap();
+    pc.dir(elsewhere, SECOND);
+    pc.file("there", &format!("{BUDGET}/there.txt"), SECOND, SECOND, FileStatus::Local);
+    pc.put(&format!("{elsewhere}/there.txt"), Some("there"));
+    // And the first one a file here that has no entry.
+    pc.file("gone", &format!("{BUDGET}/gone.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.refresh().await;
+
+    assert_eq!((pc.path(FIRST).as_str(), pc.path(SECOND).as_str()), (BUDGET, ITS_OWN));
+    assert_eq!(pc.at("there"), format!("{elsewhere}/there.txt"));
+    let status = |id: &str| pc.bridge.db.get_file(id).unwrap().unwrap().status;
+    assert_eq!(status("there"), FileStatus::Local, "its folder was not read");
+    assert_eq!(status("gone"), FileStatus::CloudOnly);
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn the_list_of_shares_is_in_once_what_is_in_them_was_asked_for() {
+    // The keys of `tests/shared.rs`. This server has no answer about the folder.
+    let share = "0bb0f451-986d-43e0-bbef-f1e8acb27a01";
+    for folder_here in [true, false] {
+        let mut pc = Pc::new();
+        pc.bridge = test_bridge_with_api(&pc.temp.path().join("other.db"), pc.server.base_url.clone(), [0x22u8; 32]);
+        if folder_here {
+            pc.dir(BUDGET, share);
+        }
+        pc.server.state.lock().unwrap().incoming_invites = Some(serde_json::json!({ "invites": [{
+            "status": "approved", "id": "invite", "file_id": share, "is_folder_share": true,
+            "sender_public_key": "zr4yc0fCIWlQgKPrOGWQG25jB3Kbm13rDDezBBz61Uc=",
+            "encrypted_folder_key":
+                "PVZ8a7JfzaV/m2p53h33xsIHsXtwaFmfcttbly6GoKnRVlnh8V5LbXiwCGFLbZhNLskOuwJX0NJQ3UzJ",
+        }]}));
+        pc.refresh().await;
+        assert!(pc.bridge.db.get_file(share).unwrap().is_some());
+        assert_eq!(pc.bridge.db.shares_were_listed().unwrap(), !folder_here);
+        drop(pc.server.finish());
+    }
+}

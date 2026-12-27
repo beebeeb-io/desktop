@@ -109,8 +109,13 @@ fn a_walk_without_the_list_of_shares_ends_but_knows_no_places() {
     assert!(!memo.owe_full, "not without end");
     assert!(memo.owe_shares && !bridge.db().places_known().unwrap());
 
-    // Once the list is in, one more walk knows them.
+    // Once the list is in, one more walk knows them. A folder it cannot read has as many walks as it has without the wait.
     bridge.db().note_shares_listed().unwrap();
+    let folder = root.join("Shared with me");
+    crate::unknown_check::identity_for_tests::unreadable(&folder);
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(memo.owe_full && !bridge.db().places_known().unwrap());
+    crate::unknown_check::identity_for_tests::names(&folder, "no item here");
     scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
     assert!(!memo.owe_shares && !memo.owe_full && bridge.db().places_known().unwrap());
 }

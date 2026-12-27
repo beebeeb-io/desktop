@@ -397,7 +397,7 @@ pub struct ScanMemo {
     pub(super) asked_folders: HashMap<PathBuf, (u64, String)>,
     /// 0.9.4: more renames were found than one pass sends.
     pub(super) renames_left: bool,
-    /// 0.9.4: full walks in a row that could not read every folder.
+    /// 0.9.4: full walks in a row that could not read every folder, or (0.9.7) began before the list of shares was in.
     pub(super) unread_walks: u32,
 }
 

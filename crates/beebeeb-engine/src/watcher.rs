@@ -538,6 +538,10 @@ struct Walked {
 fn walk_is_complete(bridge: &EngineBridge, sync_root: &std::path::Path, memo: &mut ScanMemo, walked: Walked) -> bool {
     let Walked { listed, read_all, shares_owed } = walked;
     memo.owe_listed = !listed;
+    if memo.owe_shares && !shares_owed {
+        // The walks that waited for the list say nothing of the folders this one could not read.
+        memo.unread_walks = 0;
+    }
     memo.owe_shares = shares_owed;
     if !listed || memo.owe_full || bridge.is_stopping() || !sync_root.is_dir() {
         return false;
