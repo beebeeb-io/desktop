@@ -1273,7 +1273,10 @@ impl EngineBridge {
         let folders = share_places::share_folders(&self.db);
         let with_keys: Vec<&str> =
             roots.iter().filter(|root| root.is_folder && !root.claimed).map(|root| root.file_id.as_str()).collect();
+        self.note_shares_together(&folders)?;
         self.separate_shares(&with_keys, &folders)?;
+        // What the owner of each shared folder calls it. `None`: that was not answered now.
+        let mut names: HashMap<String, Option<String>> = HashMap::new();
         let mut places = HashMap::new();
         for root in &roots {
             let row = self.db.get_file(&root.file_id)?;
@@ -1338,6 +1341,7 @@ impl EngineBridge {
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
                         } else {
+                            names.insert(root.file_id.clone(), None);
                             every_share &= !folders.can_have(&root.file_id);
                         }
                     }
@@ -1354,6 +1358,7 @@ impl EngineBridge {
                 && folder_material.is_none()
                 && let KnownFolderName::Named(name) = known_shared_folder_name(&self.db, &root.file_id)
             {
+                names.insert(root.file_id.clone(), Some(crate::shared_container::without_mark(&name, &root.file_id).into()));
                 display_name = name;
             }
             // The same for a file whose name does not open: it is marked, and keeps its name, size and times below.
@@ -1374,6 +1379,9 @@ impl EngineBridge {
                 display_name = name;
             }
             if root.is_folder && !root.claimed {
+                if folder_material.is_some() {
+                    names.insert(root.file_id.clone(), Some(display_name.clone()));
+                }
                 display_name = keeps_its_name.unwrap_or_else(|| {
                     crate::shared_container::shared_leaf(display_name, &root.file_id, &places, &on_disk)
                 });
@@ -1503,6 +1511,7 @@ impl EngineBridge {
             }
         }
 
+        self.settle_shares_together(&folders, &names)?;
         // From now on a walk can say of every folder in the container whose it is.
         if every_share {
             self.db.note_shares_listed()?;

@@ -502,6 +502,9 @@ impl Pass<'_> {
                 if id == row.file_id {
                     return Ok(true);
                 }
+                if self.is_in_another_share(at)? {
+                    return Ok(false);
+                }
                 if !row.is_dir() {
                     return Ok(matches!(crate::engine_bridge::item_by_place(self.db, identity, at)?,
                         crate::engine_bridge::ByPlace::Item(item) if item.file_id == row.file_id));
@@ -514,6 +517,25 @@ impl Pass<'_> {
             Seen::PlainFolder => Ok(row.is_dir() && self.other_row_at(at, &row.file_id)?.is_none()),
             Seen::Nothing | Seen::PlainFile | Seen::Other | Seen::Unreadable => Ok(false),
         }
+    }
+
+    /// Whether `at` is in a share's folder that names another item than the row there, or that several shares have, or is
+    /// itself such a folder: its place says nothing of an entry that names no live item.
+    fn is_in_another_share(&self, at: &str) -> rusqlite::Result<bool> {
+        let Some(shared) = crate::shared_container::shared_item_of(at) else {
+            return Ok(false);
+        };
+        if shared == at.trim_matches('/') {
+            return Ok(true);
+        }
+        let together = self.db.shares_together()?;
+        Ok(match self.disk.seen(shared) {
+            Seen::Names(named) => {
+                together.contains_key(&crate::engine_bridge::item_id_of(self.db, &named)?)
+                    || crate::engine_bridge::is_no_row_there(self.db, shared, &named)?
+            }
+            _ => together.contains_key(&shared.to_lowercase()),
+        })
     }
 
     /// A live row other than `own` whose entry belongs at `disk`: by its line, or by its path. Not one that is only online

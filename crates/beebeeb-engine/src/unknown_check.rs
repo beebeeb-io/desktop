@@ -249,6 +249,12 @@ pub(crate) mod identity_for_tests {
         GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::Names(file_id.into())));
     }
 
+    /// What is at `path` is an ordinary entry from now on.
+    pub(crate) fn ordinary(path: &Path) -> PathBuf {
+        GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::NotPlaceholder));
+        path.to_path_buf()
+    }
+
     pub(crate) fn unreadable(path: &Path) {
         GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::Unreadable));
     }
@@ -586,7 +592,11 @@ pub fn verify_orphan(
         }
     };
     // An id nothing knows, at the place of a live file: that file's own entry, never an orphan.
-    match item_by_place(db, &identity, rel_path)? {
+    let by_place = match crate::engine_bridge::place_decides(db, sync_root, rel_path)? {
+        true => item_by_place(db, &identity, rel_path)?,
+        false => ByPlace::No,
+    };
+    match by_place {
         ByPlace::No => {}
         ByPlace::Later => return Ok(false),
         ByPlace::Item(_) => {

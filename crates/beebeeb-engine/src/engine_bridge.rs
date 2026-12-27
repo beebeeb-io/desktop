@@ -210,7 +210,7 @@ mod line_waits; // What a gone connection made wait is due once it is back.
 pub(crate) use line_waits::line_is_back;
 // 0.9.7: whose a folder directly in "Shared with me" is, by what is on disk.
 mod share_places;
-pub(crate) use share_places::is_another_items_folder;
+pub(crate) use share_places::{SharesIn, is_another_items_folder, is_no_row_there, place_decides, shares_in};
 #[cfg(all(target_os = "windows", test))]
 pub(crate) use share_places::{folder_for_tests, share_folders};
 mod shared_roots;

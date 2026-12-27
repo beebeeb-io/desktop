@@ -83,6 +83,19 @@ impl StateDb {
         )
     }
 
+    /// Whether nothing says that the server's file `file_id` was ever at its place on this PC: no content of it is known, and
+    /// no placeholder was made there from a known version. An ordinary file there need not be a change of it.
+    pub(crate) fn nothing_known_here(&self, file_id: &str) -> Result<bool> {
+        let never_placed: bool = self.0.lock().expect("state_db mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'file'
+               AND status IN ('cloud_only', 'local') AND local_hash IS NULL AND local_base_version = 0
+               AND fetched_min_version = -1)",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        Ok(never_placed || (self.never_had_bytes(file_id)? && self.base_under_plain_file(file_id)?.is_none()))
+    }
+
     /// The placeholder of `file_id` is at its row's place, a folder's with what is in it: what stands there is what was
     /// made from the recorded version, so the number counts again ([`follow_the_place`]).
     pub fn placeholder_came_along(&self, file_id: &str) -> Result<()> {

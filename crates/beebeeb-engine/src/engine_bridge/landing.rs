@@ -968,6 +968,10 @@ pub(super) fn remove_pruned_entries(
             );
             continue;
         }
+        // 0.9.7: nor an ordinary file or folder where the place does not say whose it is: it stays where it is.
+        if !matches!(identity, EntryIdentity::Names(_)) && !matches!(place_decides(db, sync_root, &rel), Ok(true)) {
+            continue;
+        }
         // Review F4: a file whose kept entry still waits (a copy made, the original in use; a
         // file kept where it is) is the retry's. A second remote op (the trash emptied after a
         // web trash, a folder trash after a file trash) copies nothing again. Unreadable: kept.

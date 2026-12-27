@@ -356,7 +356,7 @@ pub(crate) fn run_scan(
             }
             if bridge.ensure_local_folder(sync_root, dir_path).is_none()
                 && (in_a_folder_in_doubt(bridge, sync_root, dir_path)
-                    || !matches!(bridge.has_two_shares(sync_root, dir_path), Ok(false)))
+                    || !matches!(bridge.shares_around(sync_root, dir_path), Ok(crate::engine_bridge::SharesIn::One)))
             {
                 ask_again.borrow_mut().push(dir_path.to_path_buf());
             }
@@ -1136,6 +1136,9 @@ fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &cra
 /// delete there threw away a place, not the item: nothing is sent, and the item comes back at its new place, online
 /// only ([`came_from_an_old_place`]); unless a program's save put its newest bytes there. A name that is never sent (Word's
 /// `~WRL0001.tmp`) is where a program puts the original while it saves: see [`left_a_name_never_sent`].
+///
+/// 0.9.7: in the folder of a share the live row at `rel` counts only while the place says whose an entry is
+/// ([`place_decides`](crate::engine_bridge::place_decides)). Else the entry was a file that only had the name of an item.
 fn event_row(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -1172,7 +1175,22 @@ fn event_row(
             }
         })
     };
+    // A share's folder itself, deleted or taken out, comes back whatever it was. Under another name here it counts as the
+    // share's only when it was an ordinary one, and that share's alone.
+    let by_place = || -> Result<bool, rusqlite::Error> {
+        if !crate::shared_container::is_directly_in(rel) {
+            return crate::engine_bridge::place_decides(db, sync_root, rel);
+        }
+        let renamed = renamed_to.and_then(|to| crate::engine_bridge::relative_db_path(sync_root, to)).is_some();
+        Ok(!renamed
+            || !crate::state_db::FOLLOWS_PLACES
+            || (identity.is_none()
+                && crate::engine_bridge::shares_in(db, sync_root, rel)? == crate::engine_bridge::SharesIn::One))
+    };
     let Some(identity) = identity else {
+        if !by_place()? {
+            return Ok(None);
+        }
         let mut rows = live_at_rel()?;
         if rows.len() > 1 {
             // The entry of an item that is only online is a placeholder that names it.
@@ -1192,7 +1210,7 @@ fn event_row(
     // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
     // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
     // id has that id; neither gets here. Nor does the original of a kept copy: its item is gone.
-    if named.is_none() && id == identity && !db.is_kept_original(rel)? {
+    if named.is_none() && id == identity && !db.is_kept_original(rel)? && by_place()? {
         let mut files = live_at_rel()?;
         if let Some(file) = files.pop().filter(|_| files.is_empty())
             && !file.is_dir()
@@ -1201,6 +1219,9 @@ fn event_row(
         }
     }
     let Some(row) = named.filter(live) else {
+        if !by_place()? {
+            return Ok(None);
+        }
         // A folder can keep a trashed folder's identity while a live one has its place (populate.rs finds the name
         // taken; a failed revert). Once something of the live folder was put in it on this PC, or the app renames it,
         // it is the live one. Never for a file: its bytes are the trashed item's.

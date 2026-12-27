@@ -93,8 +93,11 @@ fn is_own_by_place(db: &StateDb, place: &Path, identity: &str, file_id: &str) ->
     };
     let rel = db.disk_path_of(file_id, &row.path)?;
     let rel = rel.trim_matches('/');
-    Ok(!rel.is_empty()
-        && place.ends_with(rel)
+    if rel.is_empty() || !place.ends_with(rel) {
+        return Ok(false);
+    }
+    let sync_root = place.ancestors().nth(rel.split('/').count()).unwrap_or(place);
+    Ok(place_decides(db, sync_root, rel)?
         && matches!(item_by_place(db, identity, rel)?, ByPlace::Item(item) if item.file_id == file_id))
 }
 

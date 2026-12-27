@@ -4,22 +4,31 @@
 //! (`engine_bridge::share_places`).
 //!
 //! And whether the list of shares was taken in once in this database: before that, a folder in the container has no row
-//! to be judged by.
+//! to be judged by. And which folders two shares have, or had: the rows can say so no longer once one of the shares ended or
+//! has another name, while what was put in the folder is still there.
 
 use super::conn::{entry_is_at_conn, move_row_with_entry_conn};
 use super::moved_places::{forget_place_conn, place_conn};
 use super::over_placeholder::placeholder_is_gone_conn;
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// `sync_state`: the list of shares was taken in once in this database.
 const LISTED_KEY: &str = "shares_listed";
 
-/// An entry in the folder of several shares: the item it names, the item its folder names, and its name there.
+/// `sync_state`: the folders of several shares ([`StateDb::shares_together`]).
+const TOGETHER_KEY: &str = "shares_together";
+
+/// The folders in the container that several shares have or had, each by the item it names, or by its place when it names
+/// none. `false`: it is not known yet whether that is so.
+pub(crate) type SharesTogether = BTreeMap<String, bool>;
+
+/// An entry in the folder of several shares: the item it names, the item its folder names, and its name there. Without a
+/// folder of one of those shares `name` is its whole path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryHere {
     pub file_id: String,
-    pub folder_id: String,
+    pub folder_id: Option<String>,
     pub name: String,
 }
 
@@ -96,42 +105,86 @@ impl StateDb {
         Ok(at_rest_conn(&conn, shares)?.is_some())
     }
 
-    /// How many live shared folders have their row at `place` ([`crate::shared_container::place_of`]).
-    pub(crate) fn share_folders_at(&self, place: &str) -> Result<usize> {
+    /// The live shared folders, each with the place of its row ([`crate::shared_container::place_of`]).
+    pub(crate) fn share_folder_places(&self) -> Result<Vec<(String, String)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // Shared rows without a folder: few, where an index on the namespace would read all that is shared.
         let mut top = conn.prepare_cached(
-            "SELECT path FROM files WHERE parent_id IS NULL AND +namespace = ?1 AND +status != 'trashing'
+            "SELECT file_id, path FROM files WHERE parent_id IS NULL AND +namespace = ?1 AND +status != 'trashing'
                AND +item_kind = 'folder'",
         )?;
-        let mut rows = top.query(params![Namespace::SharedWithMe.as_str()])?;
-        let mut found = 0;
-        while let Some(row) = rows.next()? {
-            found += usize::from(row.get::<_, String>(0)?.trim_matches('/').to_lowercase() == place);
+        top.query_map(params![Namespace::SharedWithMe.as_str()], |row| {
+            Ok((row.get(0)?, row.get::<_, String>(1)?.trim_matches('/').to_lowercase()))
+        })?
+        .collect()
+    }
+
+    /// The folders several shares have or had. One stays among them, whatever becomes of the rows, until it was looked
+    /// through and has nothing in it that could be of either share.
+    pub(crate) fn shares_together(&self) -> Result<SharesTogether> {
+        if !super::moved_places::FOLLOWS_PLACES {
+            return Ok(SharesTogether::new());
         }
-        Ok(found)
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let text: Option<String> = conn
+            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+            .query_row(params![TOGETHER_KEY], |row| row.get(0))
+            .optional()?;
+        // A text that cannot be read is an error: nothing new in a shared folder is sent on it.
+        text.map_or(Ok(SharesTogether::new()), |text| {
+            serde_json::from_str(&text)
+                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+        })
+    }
+
+    /// Change [`Self::shares_together`], one at a time. Nothing is written when `change` changes nothing.
+    pub(crate) fn change_shares_together(&self, change: impl FnOnce(&mut SharesTogether)) -> Result<()> {
+        if !super::moved_places::FOLLOWS_PLACES {
+            return Ok(());
+        }
+        // One at a time: two of them would each write what the other did not read.
+        static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = self.shares_together()?;
+        let mut after = before.clone();
+        change(&mut after);
+        if after == before {
+            return Ok(());
+        }
+        let text = serde_json::to_string(&after).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![TOGETHER_KEY, text],
+        )?;
+        Ok(())
     }
 
     /// The shared folders `keeper` and `others` have their rows at `place`: `keeper` stays, and each of `others` goes to the
-    /// path given with it. `entries`: everything in the folder on disk, which is `keeper`'s; one whose folder on disk is
-    /// not its row's gets a line. Rows and lines in one transaction. `false`: nothing was written, as the rows are not as
-    /// the caller read them any more, or something of one of them waits in the queue.
+    /// path given with it. Without a keeper the folder there is of none of them. `entries`: what is in the folder on disk of
+    /// their items; one whose folder on disk is not its row's gets a line. Rows and lines in one transaction. `false`:
+    /// nothing was written, as the rows are not as the caller read them any more, or something of one of them waits in the
+    /// queue.
     pub(crate) fn separate_shares(
         &self,
         place: &str,
-        keeper: &str,
+        keeper: Option<&str>,
         others: &[(String, String)],
         entries: &[EntryHere],
     ) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let shares: Vec<&str> = std::iter::once(keeper).chain(others.iter().map(|(id, _)| id.as_str())).collect();
+        let shares: Vec<&str> = keeper.into_iter().chain(others.iter().map(|(id, _)| id.as_str())).collect();
         let Some(items) = at_rest_conn(&tx, &shares)? else {
             return Ok(false);
         };
         let live = |id: &str| items.get(id).is_some_and(|item| item.status != "trashing");
-        if is_at_conn(&tx, keeper, place)?.is_none()
-            || !entries.iter().all(|entry| live(&entry.file_id) && live(&entry.folder_id))
+        let entry_is_live = |entry: &EntryHere| live(&entry.file_id) && entry.folder_id.as_deref().is_none_or(live);
+        if !entries.iter().all(entry_is_live) {
+            return Ok(false);
+        }
+        if let Some(keeper) = keeper
+            && is_at_conn(&tx, keeper, place)?.is_none()
         {
             return Ok(false);
         }
@@ -143,16 +196,16 @@ impl StateDb {
             let elsewhere = place_conn(&tx, share)?.is_some();
             move_row_with_entry_conn(&tx, share, &was, path, None)?;
             if !elsewhere {
-                // The folder on disk is the keeper's: this one gets a new one.
+                // The folder on disk is not this one's: it gets a new one.
                 forget_place_conn(&tx, share)?;
             }
         }
-        let mut here: HashSet<&str> = HashSet::from([keeper]);
+        let mut here: HashSet<&str> = keeper.into_iter().collect();
         for entry in entries {
             here.insert(&entry.file_id);
             let line = place_conn(&tx, &entry.file_id)?;
-            let at = Some(entry.folder_id.as_str());
-            let in_its_folder = items.get(&entry.file_id).and_then(|item| item.parent_id.as_deref()) == at;
+            let at = entry.folder_id.as_deref();
+            let in_its_folder = at.is_some() && items.get(&entry.file_id).and_then(|item| item.parent_id.as_deref()) == at;
             let said = line.as_ref().is_some_and(|line| line.parent_id.as_deref() == at && line.name == entry.name);
             // By its folder's id, never by a path: that folder can be one that moves too.
             if !said && (line.is_some() || !in_its_folder) {
