@@ -2,7 +2,7 @@
 //! follow pass and the placeholder pass bring every entry to its row's place.
 
 use super::*;
-use crate::engine_bridge::{folder_for_tests, share_folders};
+use crate::engine_bridge::{SharesIn, folder_for_tests, share_folders, shares_in};
 use crate::state_db::{FileEntry, FileStatus, ItemKind, Namespace, StateDb};
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
@@ -64,6 +64,51 @@ impl Root {
     fn path(&self, id: &str) -> String {
         self.bridge.db().get_file(id).unwrap().unwrap().path
     }
+
+    /// The folder "Budget" is the first share's. `shares` have their rows there, and each has the file `<n>.txt` in it.
+    fn in_one_folder(&self, shares: &[(&str, i32)]) {
+        self.entry("Shared with me", "Budget", FIRST, true);
+        for (share, n) in shares {
+            self.row(share, BUDGET, None, share, ItemKind::Folder);
+            self.row(&format!("file-{n}"), &format!("{BUDGET}/{n}.txt"), Some(share), share, ItemKind::File);
+            self.entry(BUDGET, &format!("{n}.txt"), &format!("file-{n}"), false);
+        }
+    }
+
+    /// What a refresh does with the folders: `list` are the shares in it, each with its owner's name for it.
+    fn look(&self, list: &[(&str, &str)]) {
+        let folders = share_folders(self.bridge.db());
+        self.bridge.note_shares_together(&folders).unwrap();
+        let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
+        self.bridge.separate_shares(&ids, &folders).unwrap();
+        let names = list.iter().map(|(id, name)| (id.to_string(), Some(name.to_string()))).collect();
+        self.bridge.settle_shares_together(&folders, &names).unwrap();
+    }
+
+    /// The placeholder pass and the follow pass, until each entry had its turn.
+    fn follow(&self) {
+        let mut memo = populate::PlacedMemo::default();
+        for _ in 0..8 {
+            populate_placeholders(self.bridge.db(), &self.root, &mut memo);
+            self.bridge.db().test_execute("UPDATE moved_places SET retry_at = 0").unwrap();
+            follow_places::follow_for(&self.bridge, &self.root);
+        }
+        assert!(!self.bridge.db().any_moved_place().unwrap());
+    }
+
+    fn is_at_its_place(&self, id: &str) {
+        assert_eq!(entry_identity_at(&self.root.join(self.path(id))), EntryIdentity::Names(id.into()), "{id}");
+    }
+
+    fn put(&self, rel: &str) -> std::path::PathBuf {
+        let path = self.root.join(rel);
+        std::fs::write(&path, b"new").unwrap();
+        path
+    }
+
+    fn is_sent(&self, path: &std::path::Path) -> bool {
+        self.bridge.classify_local_path(&self.root, path).is_some()
+    }
 }
 
 impl Drop for Root {
@@ -98,14 +143,76 @@ fn the_entries_of_two_shares_with_one_name_come_to_a_place_each() {
     std::fs::remove_file(&ordinary).unwrap();
     r.bridge.separate_shares(&[SECOND, FIRST], &share_folders(r.bridge.db())).unwrap();
     assert_eq!((r.path(FIRST).as_str(), r.path(SECOND).as_str()), (BUDGET, ITS_OWN));
-    let mut memo = populate::PlacedMemo::default();
-    for _ in 0..8 {
-        populate_placeholders(r.bridge.db(), &r.root, &mut memo);
-        r.bridge.db().test_execute("UPDATE moved_places SET retry_at = 0").unwrap();
-        follow_places::follow_for(&r.bridge, &r.root);
-    }
-    assert!(!r.bridge.db().any_moved_place().unwrap());
+    r.follow();
     for id in [FIRST, SECOND, "file-1", "file-2", "old-1", "old-2", "deep-1", "deep-2"] {
-        assert_eq!(entry_identity_at(&r.root.join(r.path(id))), EntryIdentity::Names(id.into()), "{id}");
+        r.is_at_its_place(id);
     }
+}
+
+#[test]
+fn a_share_leaves_the_folder_of_an_ended_one_and_a_new_file_stays() {
+    let r = Root::new();
+    r.in_one_folder(&[(SECOND, 2)]);
+    let ordinary = r.put(&format!("{BUDGET}/new.txt"));
+    r.look(&[(SECOND, "Budget")]);
+    assert_eq!(r.path(SECOND), ITS_OWN);
+    r.follow();
+    r.is_at_its_place(SECOND);
+    r.is_at_its_place("file-2");
+    assert!(ordinary.exists());
+    assert!(!r.is_sent(&ordinary));
+
+    // The ended share is back: the file is still sent to nobody, until it was taken out.
+    r.row(FIRST, BUDGET, None, FIRST, ItemKind::Folder);
+    r.look(&[(SECOND, "Budget"), (FIRST, "Budget")]);
+    assert_eq!(shares_in(r.bridge.db(), &r.root, BUDGET).unwrap(), SharesIn::Several);
+    assert!(!r.is_sent(&ordinary));
+    std::fs::remove_file(&ordinary).unwrap();
+    r.look(&[(SECOND, "Budget"), (FIRST, "Budget")]);
+    assert_eq!(shares_in(r.bridge.db(), &r.root, BUDGET).unwrap(), SharesIn::One);
+    assert!(r.is_sent(&r.put(&format!("{BUDGET}/new.txt"))));
+}
+
+#[test]
+fn a_new_file_in_the_folder_of_two_shares_stays_unsent_when_an_owner_renames_one() {
+    let r = Root::new();
+    r.in_one_folder(&[(FIRST, 1), (SECOND, 2)]);
+    r.put(&format!("{BUDGET}/new.txt"));
+    r.look(&[(FIRST, "Budget"), (SECOND, "Budget")]);
+    assert_eq!(r.path(SECOND), BUDGET);
+
+    r.row(FIRST, "Shared with me/Plan", None, FIRST, ItemKind::Folder);
+    r.row("file-1", "Shared with me/Plan/1.txt", Some(FIRST), FIRST, ItemKind::File);
+    follow_places::follow_for(&r.bridge, &r.root);
+    r.is_at_its_place(FIRST);
+    let ordinary = r.root.join("Shared with me/Plan/new.txt");
+    assert!(ordinary.exists(), "it is still in the folder it was put in");
+    r.look(&[(FIRST, "Plan"), (SECOND, "Budget")]);
+    assert!(!r.is_sent(&ordinary));
+
+    std::fs::remove_file(&ordinary).unwrap();
+    r.look(&[(FIRST, "Plan"), (SECOND, "Budget")]);
+    assert!(r.is_sent(&r.put("Shared with me/Plan/new.txt")));
+}
+
+#[test]
+fn in_a_new_database_a_new_file_in_a_folder_with_the_name_of_two_shares_is_not_sent() {
+    let r = Root::new();
+    r.bridge.db().test_execute("DELETE FROM sync_state WHERE key = 'places_known'").unwrap();
+    r.entry("Shared with me", "Budget", FIRST, true);
+    let ordinary = r.put(&format!("{BUDGET}/new.txt"));
+    let folders = share_folders(r.bridge.db());
+    r.bridge.note_shares_together(&folders).unwrap();
+    // The rows of the list, as a refresh writes them.
+    r.row(FIRST, BUDGET, None, FIRST, ItemKind::Folder);
+    r.row(SECOND, ITS_OWN, None, SECOND, ItemKind::Folder);
+    assert!(!r.is_sent(&ordinary));
+    let names = [FIRST, SECOND].map(|id| (id.to_string(), Some("Budget".to_string()))).into();
+    r.bridge.settle_shares_together(&folders, &names).unwrap();
+    assert_eq!(shares_in(r.bridge.db(), &r.root, BUDGET).unwrap(), SharesIn::Several);
+    assert!(!r.is_sent(&ordinary));
+
+    std::fs::remove_file(&ordinary).unwrap();
+    r.look(&[(FIRST, "Budget"), (SECOND, "Budget")]);
+    assert!(r.is_sent(&r.put(&format!("{BUDGET}/new.txt"))));
 }
