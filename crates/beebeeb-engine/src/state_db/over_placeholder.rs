@@ -88,12 +88,22 @@ impl StateDb {
     pub(crate) fn nothing_known_here(&self, file_id: &str) -> Result<bool> {
         let never_placed: bool = self.0.lock().expect("state_db mutex poisoned").query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'file'
-               AND status IN ('cloud_only', 'local') AND local_hash IS NULL AND local_base_version = 0
+               AND status IN ('cloud_only', 'local', 'error') AND local_hash IS NULL AND local_base_version = 0
                AND fetched_min_version = -1)",
             params![file_id],
             |row| row.get(0),
         )?;
         Ok(never_placed || (self.never_had_bytes(file_id)? && self.base_under_plain_file(file_id)?.is_none()))
+    }
+
+    /// Whether the placeholder of `file_id` is known to be gone, or not to be at its row's place ([`follow_the_place`]).
+    pub(crate) fn placeholder_is_elsewhere(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND minted_version_number <= 0)",
+            params![file_id],
+            |row| row.get(0),
+        )
     }
 
     /// The placeholder of `file_id` is at its row's place, a folder's with what is in it: what stands there is what was

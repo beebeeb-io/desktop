@@ -499,6 +499,20 @@ impl Pass<'_> {
                 return None;
             }
         }
+        // 0.9.7: nor in an ordinary folder in the folder of several shares: it can be a new one that only has the item's name,
+        // and what is made in it would go with it.
+        if crate::shared_container::shared_item_of(&place).is_some_and(|shared| self.sync_root.join(shared) != parent_dir)
+            && !crate::shared_container::is_directly_in(&place)
+            && placeholders::entry_identity(&parent_dir) == crate::unknown_check::EntryIdentity::NotPlaceholder
+            && !matches!(
+                crate::engine_bridge::shares_in(self.db, self.sync_root, &place),
+                Ok(crate::engine_bridge::SharesIn::One)
+            )
+            && parent_dir.is_dir()
+        {
+            self.stats.waiting += 1;
+            return None;
+        }
         // 0.9.4: a folder just deleted in Explorer is not made again, nor anything in it, before its delete is judged.
         // 0.9.5: nor an item whose delete the journal named and the scan has not handled yet.
         if crate::watcher::folder_gone_here(&local_path)

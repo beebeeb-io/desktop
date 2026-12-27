@@ -1274,7 +1274,7 @@ impl EngineBridge {
         let with_keys: Vec<&str> =
             roots.iter().filter(|root| root.is_folder && !root.claimed).map(|root| root.file_id.as_str()).collect();
         self.note_shares_together(&folders)?;
-        self.separate_shares(&with_keys, &folders)?;
+        self.separate_shares(&with_keys, &active_shared_root_ids, &folders)?;
         // What the owner of each shared folder calls it. `None`: that was not answered now.
         let mut names: HashMap<String, Option<String>> = HashMap::new();
         let mut places = HashMap::new();
@@ -1301,6 +1301,12 @@ impl EngineBridge {
                     every_share = false;
                     continue;
                 }
+            }
+            // One that stands in the folder of another keeps its name until it has a place of its own: under another one its
+            // entries would be left there.
+            if keeps_its_name.is_none() && root.is_folder && !root.claimed {
+                let leaf = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
+                keeps_its_name = leaf.filter(|leaf| folders.is_anothers(leaf, &root.file_id));
             }
             accepted |= self.db.get_file(&root.file_id)?.is_none();
             // A file shared on its own that is also in a shared folder stays in that folder: two places in turn would be a

@@ -55,7 +55,8 @@ fn at_rest_conn(conn: &Connection, shares: &[&str]) -> Result<Option<HashMap<Str
         let mut rows = inside.query(params![share])?;
         while let Some(row) = rows.next()? {
             let item = Item { status: row.get(1)?, is_folder: row.get(2)?, parent_id: row.get(3)? };
-            if !matches!(item.status.as_str(), "local" | "cloud_only" | "trashing") {
+            // One whose download failed is at rest too; a failed upload is in the queue.
+            if !matches!(item.status.as_str(), "local" | "cloud_only" | "error" | "trashing") {
                 return Ok(None);
             }
             items.insert(row.get::<_, String>(0)?, item);
@@ -215,8 +216,8 @@ impl StateDb {
         // What has no entry is only online, so that it gets one at its row's place. A folder of its own somewhere else was
         // not read: what is in that one stays as it is.
         for (id, item) in &items {
-            if item.status == "local" && !here.contains(id.as_str()) && !is_elsewhere_conn(&tx, id, &items, &here)? {
-                tx.prepare_cached("UPDATE files SET status = 'cloud_only' WHERE file_id = ?1 AND status = 'local'")?
+            if matches!(item.status.as_str(), "local" | "error") && !here.contains(id.as_str()) && !is_elsewhere_conn(&tx, id, &items, &here)? {
+                tx.prepare_cached("UPDATE files SET status = 'cloud_only' WHERE file_id = ?1 AND status IN ('local', 'error')")?
                     .execute(params![id])?;
                 if !item.is_folder {
                     placeholder_is_gone_conn(&tx, id)?;

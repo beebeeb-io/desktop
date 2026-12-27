@@ -514,7 +514,9 @@ impl Pass<'_> {
                     && self.db.has_items_put_in(&row.file_id)?
                     && self.other_row_at(at, &row.file_id)?.is_none())
             }
-            Seen::PlainFolder => Ok(row.is_dir() && self.other_row_at(at, &row.file_id)?.is_none()),
+            Seen::PlainFolder => Ok(row.is_dir()
+                && self.other_row_at(at, &row.file_id)?.is_none()
+                && (crate::shared_container::is_directly_in(at) || !self.is_in_another_share(at)?)),
             Seen::Nothing | Seen::PlainFile | Seen::Other | Seen::Unreadable => Ok(false),
         }
     }

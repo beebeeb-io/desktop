@@ -80,7 +80,8 @@ impl Root {
         let folders = share_folders(self.bridge.db());
         self.bridge.note_shares_together(&folders).unwrap();
         let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
-        self.bridge.separate_shares(&ids, &folders).unwrap();
+        let listed: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        self.bridge.separate_shares(&ids, &listed, &folders).unwrap();
         let names = list.iter().map(|(id, name)| (id.to_string(), Some(name.to_string()))).collect();
         self.bridge.settle_shares_together(&folders, &names).unwrap();
     }
@@ -136,12 +137,12 @@ fn the_entries_of_two_shares_with_one_name_come_to_a_place_each() {
 
     let ordinary = r.root.join(BUDGET).join("new.txt");
     std::fs::write(&ordinary, b"new").unwrap();
-    r.bridge.separate_shares(&[SECOND, FIRST], &share_folders(r.bridge.db())).unwrap();
+    r.look(&[(SECOND, "Budget"), (FIRST, "Budget")]);
     assert_eq!(r.path(SECOND), BUDGET, "an ordinary file is in it");
     assert!(ordinary.exists());
 
     std::fs::remove_file(&ordinary).unwrap();
-    r.bridge.separate_shares(&[SECOND, FIRST], &share_folders(r.bridge.db())).unwrap();
+    r.look(&[(SECOND, "Budget"), (FIRST, "Budget")]);
     assert_eq!((r.path(FIRST).as_str(), r.path(SECOND).as_str()), (BUDGET, ITS_OWN));
     r.follow();
     for id in [FIRST, SECOND, "file-1", "file-2", "old-1", "old-2", "deep-1", "deep-2"] {

@@ -524,7 +524,7 @@ async fn a_folder_of_two_shares_stays_one_under_another_name() {
 /// A new database has no rows to say that two shares had a folder: the list and the folders do.
 #[tokio::test]
 async fn in_a_new_database_a_folder_with_the_name_of_two_shares_is_looked_through_first() {
-    for (other, together) in [(Some(Some("budget")), true), (Some(Some("Plan")), false), (Some(None), false), (None, false)] {
+    for (other, together) in [(Some(Some("budget")), true), (Some(Some("Plan")), false), (Some(None), true), (None, false)] {
         let pc = Pc::new();
         pc.bridge.db.test_execute("DELETE FROM sync_state WHERE key = 'places_known'").unwrap();
         pc.dir(BUDGET, FIRST);
@@ -544,11 +544,6 @@ async fn in_a_new_database_a_folder_with_the_name_of_two_shares_is_looked_throug
         if together {
             assert_eq!(pc.why(&new), Some(NotSentHere::TwoShares));
             std::fs::remove_file(&new).unwrap();
-            pc.bridge.settle_shares_together(&folders, &names).unwrap();
-        } else if other == Some(None) {
-            // The other name was not answered: asked again.
-            assert_eq!(several(&pc), SharesIn::NotKnown);
-            names.insert(SECOND.to_string(), Some("Plan".to_string()));
             pc.bridge.settle_shares_together(&folders, &names).unwrap();
         }
         assert_eq!(several(&pc), SharesIn::One);
@@ -707,5 +702,101 @@ async fn the_copy_of_an_entry_that_is_not_of_the_share_goes_to_the_top() {
         let dir = if beside { pc.root.join(BUDGET) } else { pc.root.clone() };
         assert_eq!(copy.parent(), Some(dir.as_path()), "{name}");
     }
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_share_leaves_the_folder_of_an_ended_one_that_still_has_a_row() {
+    let pc = Pc::new();
+    in_the_folder_of_an_ended_one(&pc);
+    // It is not in the list any more, and has its row as this refresh begins; and a download of the other one's failed.
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.bridge.db.test_execute("UPDATE files SET status = 'error' WHERE file_id = 'file-2'").unwrap();
+    pc.refresh().await;
+    assert_eq!(pc.path(SECOND), ITS_OWN);
+    assert_eq!(pc.at("file-2"), format!("{BUDGET}/2.txt"));
+    drop(pc.server.finish());
+}
+
+/// A folder of the second share was not made here, as what is left of an older one has its name.
+#[tokio::test]
+async fn what_is_in_a_folder_that_still_names_a_gone_one_goes_along() {
+    let pc = Pc::new();
+    in_the_folder_of_an_ended_one(&pc);
+    std::fs::remove_file(pc.root.join(BUDGET).join("Old/1.txt")).unwrap();
+    pc.dir(&format!("{BUDGET}/Old"), "old-2");
+    pc.dir(&format!("{BUDGET}/Old/In"), "gone");
+    pc.folder("in-2", &format!("{BUDGET}/Old/In"), Some("old-2"), SECOND);
+    pc.file("in-file", &format!("{BUDGET}/Old/In/2.txt"), "in-2", SECOND, FileStatus::Local);
+    pc.put(&format!("{BUDGET}/Old/In/2.txt"), Some("in-file"));
+    pc.refresh().await;
+    assert_eq!(pc.path(SECOND), ITS_OWN);
+    assert_eq!(pc.at("old-2"), format!("{BUDGET}/Old"));
+    assert_eq!(pc.at("in-file"), format!("{BUDGET}/Old/In/2.txt"));
+    drop(pc.server.finish());
+}
+
+/// The item was here once and came back while a file of the person's had its name: that file is no change of it.
+#[tokio::test]
+async fn a_file_with_the_name_of_an_item_that_was_here_is_not_its_change() {
+    let pc = Pc::new();
+    pc.two_in_one_place();
+    let hash = "0".repeat(64);
+    let mut contract = pc.bridge.db.get_file_contract_state("file-2").unwrap().unwrap();
+    contract.local_hash = Some(hash.clone());
+    pc.bridge.db.set_file_contract_state(&contract).unwrap();
+    pc.bridge.db.record_local_baseline("file-2", 1, &hash).unwrap();
+    let path = pc.root.join(BUDGET).join("2.txt");
+    identity_for_tests::ordinary(&path);
+    let save = pc.bridge.classify_local_path(&pc.root, &path).expect("a save over its placeholder");
+    assert_eq!(save.file_id.as_deref(), Some("file-2"));
+    pc.bridge.db.placeholder_is_gone("file-2").unwrap();
+    assert_eq!(pc.why(&path), Some(NotSentHere::TwoShares));
+    // What keeps the shares together is on the list, whatever its name.
+    let left = pc.put(&format!("{BUDGET}/notes.txt~"), None);
+    assert_eq!(pc.why(&left), Some(NotSentHere::TwoShares));
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_share_keeps_its_name_while_it_stands_in_the_folder_of_another() {
+    let pc = Pc::new();
+    pc.two_in_one_place();
+    pc.put(&format!("{BUDGET}/new.txt"), None);
+    let folders = share_places::share_folders(&pc.bridge.db);
+    assert!(folders.is_anothers("budget", SECOND));
+    assert!(!folders.is_anothers("Budget", FIRST));
+    assert!(!folders.is_anothers("Plan", SECOND));
+    drop(pc.server.finish());
+}
+
+/// An ordinary folder in the folder of another share is not renamed as the item that has its name.
+#[test]
+fn an_ordinary_folder_in_the_folder_of_an_ended_share_is_not_moved() {
+    struct OneFolder;
+    impl Disk for OneFolder {
+        fn seen(&self, rel: &str) -> Seen {
+            match rel {
+                BUDGET => Seen::Names(FIRST.into()),
+                "Shared with me/Budget/Offers" => Seen::PlainFolder,
+                _ => Seen::Nothing,
+            }
+        }
+        fn spelled(&self, rel: &str) -> bool {
+            self.seen(rel) != Seen::Nothing
+        }
+        fn rename(&self, _from: &str, _to: &str, _is_it: &dyn Fn(&Seen) -> bool) -> Renamed {
+            panic!("nothing is renamed");
+        }
+        fn let_go(&self, _row: &FileEntry) -> bool {
+            true
+        }
+    }
+    let pc = Pc::new();
+    pc.folder(SECOND, BUDGET, None, SECOND);
+    pc.folder("offers", &format!("{BUDGET}/Offers"), Some(SECOND), SECOND);
+    pc.folder("offers", &format!("{BUDGET}/Archive"), Some(SECOND), SECOND);
+    assert!(pc.bridge.db.moved_place("offers").unwrap().is_some());
+    crate::follow_places::follow(&pc.bridge.db, &OneFolder, 1_000, &|| false).unwrap();
     drop(pc.server.finish());
 }

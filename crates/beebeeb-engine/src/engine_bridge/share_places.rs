@@ -55,6 +55,14 @@ impl ShareFolders {
         }
     }
 
+    /// Whether the folder at the place of the share `id`, called `leaf` here, names another item.
+    pub fn is_anothers(&self, leaf: &str, id: &str) -> bool {
+        let Self::Here(_, folders) = self else {
+            return false;
+        };
+        folders.get(&place_of(leaf)).and_then(|folder| folder.item.as_deref()).is_some_and(|item| item != id)
+    }
+
     /// The path of the folder that names the item `file_id`.
     pub fn of(&self, file_id: &str) -> Option<&str> {
         let Self::Here(_, folders) = self else {
@@ -286,14 +294,18 @@ impl Look<'_> {
             }
             if is_dir {
                 if own.is_none() && !self.names_something(&path).map_err(|_| stuck(&path))? {
-                    self.left.push(rel);
+                    self.left.push(rel.clone());
                 }
                 let moves = above.moves
                     || match &own {
                         Some(id) => !self.is_the_keepers(id).map_err(|_| stuck(&path))?,
                         None => false,
                     };
-                self.through(&path, Above { folder: own.as_deref(), moves })?;
+                let folder = match own {
+                    None if above.folder.is_some() => self.folder_by_place(&path, &rel, moves).map_err(|_| stuck(&path))?,
+                    own => own,
+                };
+                self.through(&path, Above { folder: folder.as_deref(), moves })?;
             }
         }
         Ok(())
@@ -301,7 +313,12 @@ impl Look<'_> {
 
     fn what(&self, path: &Path, rel: &str, is_dir: bool, above: Above<'_>) -> Result<What, rusqlite::Error> {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        if !is_dir && is_ignored_finder_name(name) && !is_left_out_only_when_new(name) {
+        // The app's own name for an entry it puts aside is no such name: that is an item's.
+        if !is_dir
+            && is_ignored_finder_name(name)
+            && !is_left_out_only_when_new(name)
+            && !crate::follow_places::is_temporary_name(name)
+        {
             return Ok(What::Stays);
         }
         // What stays in a folder that moves would not stay where it is.
@@ -325,7 +342,13 @@ impl Look<'_> {
             return Ok(if in_the_way { What::InTheWay } else { What::Stays });
         };
         if !self.is_of_them(&id)? {
-            return Ok(What::Stays);
+            // One that was moved to another share and is not there yet: its line says where it is by a folder that would go.
+            let folder = self.db.moved_place(&id)?.and_then(|line| line.parent_id);
+            let waits = match &folder {
+                Some(folder) => self.is_of_them(folder)? && !self.is_the_keepers(folder)?,
+                None => false,
+            };
+            return Ok(if waits { What::InTheWay } else { What::Stays });
         }
         if row.status == FileStatus::Trashing {
             return Ok(What::InTheWay);
@@ -342,6 +365,20 @@ impl Look<'_> {
         })
     }
 
+    /// The folder of `shares` whose entries are in the one at `path`, which still names an item that is gone (the new one of
+    /// that name was not made here while the old one is there). It stays with the folder it is in, as that one does.
+    fn folder_by_place(&self, path: &Path, rel: &str, moves: bool) -> Result<Option<String>, rusqlite::Error> {
+        if self.names_something(path)? {
+            return Ok(None);
+        }
+        let mut rows = self.db.file_rows_at_disk(rel)?;
+        rows.retain(|row| row.status != FileStatus::Trashing);
+        let Some(row) = rows.pop().filter(|row| rows.is_empty() && row.is_dir()) else {
+            return Ok(None);
+        };
+        Ok((self.is_of_them(&row.file_id)? && self.is_the_keepers(&row.file_id)? != moves).then_some(row.file_id))
+    }
+
     fn is_of_them(&self, id: &str) -> Result<bool, rusqlite::Error> {
         let share = self.db.get_file_contract_state(id)?.and_then(|item| item.shared_root_id);
         Ok(share.is_some_and(|share| self.shares.contains(&share.as_str())))
@@ -356,7 +393,7 @@ impl Look<'_> {
     fn is_a_save(&self, rel: &str) -> Result<bool, rusqlite::Error> {
         for row in self.db.file_rows_at_disk(rel)? {
             if !row.is_dir()
-                && row.status == FileStatus::Local
+                && matches!(row.status, FileStatus::Local | FileStatus::Error)
                 && self.is_of_them(&row.file_id)?
                 && !self.db.nothing_known_here(&row.file_id)?
             {
@@ -459,7 +496,9 @@ impl EngineBridge {
     }
 
     /// After a refresh: the folders that were not known are of several shares when another share of the list, without a folder
-    /// here, has the same name. `names`: what the owner of each share calls it; `None`: that was not answered now. And a
+    /// here, has the same name. Also with one, when the folder's own share is not in the list: where the other one was before,
+    /// nothing says. `names`: what the owner of each share calls it; `None`: that was not answered now, so it may be the same.
+    /// Each is looked through at once, so only one with something in it that is not certain stays among them. And a
     /// folder that has one share now, and nothing in it that could be of another, is that one's from here on.
     pub(crate) fn settle_shares_together(
         &self,
@@ -481,11 +520,13 @@ impl EngineBridge {
             let leaf = folder.rel.rsplit('/').next().unwrap_or_default();
             let mut called = vec![place_of(without_mark(leaf, item))];
             called.extend(names.get(item).cloned().flatten().map(|name| place_of(&name)));
-            let others = || names.iter().filter(|(id, _)| *id != item && folders.of(id).is_none());
-            if others().any(|(_, name)| name.as_ref().is_some_and(|name| called.contains(&place_of(name)))) {
+            let of_another = names.iter().any(|(id, name)| {
+                id != item
+                    && (folders.of(id).is_none() || !names.contains_key(item))
+                    && name.as_ref().is_none_or(|name| called.contains(&place_of(name)))
+            });
+            if of_another {
                 now.insert(item.clone(), true);
-            } else if others().any(|(_, name)| name.is_none()) {
-                now.insert(item.clone(), false);
             }
         }
         together.retain(|_, known| *known);
@@ -529,7 +570,14 @@ impl EngineBridge {
     /// something in it cannot be read, an operation of one of them is in the queue, or a rename made here is not sent. Nor
     /// while something in the folder of one that keeps it, or in a folder that would move, is no entry of an item (an
     /// ordinary file, a new folder).
-    pub(crate) fn separate_shares(&self, active: &[&str], folders: &ShareFolders) -> Result<(), rusqlite::Error> {
+    ///
+    /// `listed`: every share in the list. One that is not in it ended, also when it has a row for a change that was not sent.
+    pub(crate) fn separate_shares(
+        &self,
+        active: &[&str],
+        listed: &[String],
+        folders: &ShareFolders,
+    ) -> Result<(), rusqlite::Error> {
         let ShareFolders::Here(sync_root, here) = folders else {
             return Ok(());
         };
@@ -552,8 +600,8 @@ impl EngineBridge {
             let keeper = folder.item.as_deref().filter(|item| shares.iter().any(|(id, _)| id == item));
             let leaves_it = match (&folder.item, keeper) {
                 (_, Some(_)) | (None, None) => shares.len() > 1,
-                // One that has a row is on its way to another place, or its share ends now.
-                (Some(item), None) => self.db.get_file(item)?.is_none(),
+                // One in the list that has a row is on its way to another place.
+                (Some(item), None) => !listed.contains(item) || self.db.get_file(item)?.is_none(),
             };
             if leaves_it {
                 leaves.push((place, shares, folder, keeper));

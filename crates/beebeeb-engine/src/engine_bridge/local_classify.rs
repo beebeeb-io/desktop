@@ -162,6 +162,13 @@ impl EngineBridge {
             {
                 *not_sent = Some(NotSentHere::UnfinishedName);
             }
+            // One a program left in the folder of several shares keeps them together: the person sees which file it is.
+            if is_left_out_only_when_new(&file_name)
+                && crate::unknown_check::entry_identity_at(path) == EntryIdentity::NotPlaceholder
+                && matches!(self.shares_around(sync_root, path), Ok(SharesIn::Several))
+            {
+                *not_sent = Some(NotSentHere::TwoShares);
+            }
             tracing::debug!("classify_local_path: rejected ignored/temp filename");
             return LocalPathVerdict::Skip;
         }
@@ -269,7 +276,8 @@ impl EngineBridge {
                     && !existing.is_dir()
                     && !matches!(place_decides(&self.db, sync_root, &rel), Ok(true))
                 {
-                    let unknown_here = self.db.nothing_known_here(&existing.file_id).unwrap_or(true);
+                    let unknown_here = self.db.nothing_known_here(&existing.file_id).unwrap_or(true)
+                        || self.db.placeholder_is_elsewhere(&existing.file_id).unwrap_or(true);
                     let several = self.shares_around(sync_root, path);
                     if unknown_here && matches!(several, Ok(SharesIn::Several)) {
                         *not_sent = Some(NotSentHere::TwoShares);
