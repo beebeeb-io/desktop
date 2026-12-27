@@ -440,7 +440,7 @@ impl Stream {
         // SAFETY: a label that lives for ever and no attributes: a serial queue, which is ours to release (or null).
         let queue = unsafe {
             Retained::from_raw(dispatch_queue_create(
-                c"io.beebeeb.media-stream".as_ptr(),
+                c"media-stream".as_ptr(),
                 std::ptr::null(),
             ))
         }?;

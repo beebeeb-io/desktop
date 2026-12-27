@@ -119,8 +119,8 @@ fn open_in_file_explorer_is_the_last_icon_button_of_every_window_and_opens_the_b
 }
 
 #[test]
-fn a_refused_open_in_file_explorer_changes_nothing_in_the_window() {
-    // The source refuses: the window stays as it was (the refusal is logged; only Files has a toast).
+fn a_refused_open_in_file_explorer_is_said_and_changes_nothing_else() {
+    // The source refuses: the window stays as it was, with the message over it (`shell::window_message`).
     let (asked, mut rt) = window(crate::frames::trash::scenes::dw_0747);
     asked
         .refuse
@@ -131,7 +131,7 @@ fn a_refused_open_in_file_explorer_changes_nothing_in_the_window() {
     click(&mut rt, "open-explorer");
     assert!(asked.files().is_empty(), "a refused call is not recorded as done");
     assert_eq!(marks(&rt), before);
-    assert!(rt.state.actions.toast.is_none());
+    assert!(rt.state.actions.toast.is_some(), "the refusal is said");
 }
 
 #[test]

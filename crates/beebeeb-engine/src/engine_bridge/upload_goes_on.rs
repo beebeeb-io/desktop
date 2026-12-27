@@ -103,7 +103,7 @@ fn begin(dir: &Path, session: &UploadResume, payload: &Path, staged_hash: Option
         out: BTreeMap::new(),
     };
     // A folder that takes no plan is found here, before a piece depends on it.
-    goes_on.save().ok()?;
+    goes_on.write_down().ok()?;
     Some(goes_on)
 }
 
@@ -145,7 +145,7 @@ pub(super) fn restore(
         payload: payload.to_path_buf(),
         out: BTreeMap::new(),
     };
-    goes_on.save().ok()?;
+    goes_on.write_down().ok()?;
     goes_on.take_out();
     Some(goes_on)
 }
@@ -192,7 +192,7 @@ impl GoesOn {
             self.planner
                 .record_staged_plaintext_hash(payload)
                 .map_err(anyhow::Error::new)?;
-            self.save()?;
+            self.write_down()?;
             self.take_out();
         }
         let request = self
@@ -210,7 +210,7 @@ impl GoesOn {
             return;
         };
         self.planner.transfer_finished(&request.ticket, 200, None, None, b"", 0);
-        if self.save().is_ok() {
+        if self.write_down().is_ok() {
             self.planner.delete_committed();
         }
     }
@@ -226,7 +226,7 @@ impl GoesOn {
     }
 
     /// The plan as it is now, on disk: written beside the old one and put in its place whole.
-    fn save(&mut self) -> Result<(), EngineError> {
+    fn write_down(&mut self) -> Result<(), EngineError> {
         let bytes = self.planner.to_bytes().map_err(anyhow::Error::new)?;
         self.put_plan(&bytes).map_err(|error| told(error, NOT_WRITTEN))
     }

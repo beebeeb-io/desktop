@@ -100,8 +100,12 @@ fn a_fetch_given_up_after_its_first_piece_leaves_nothing() {
     let f = fetch(vec![vec![b'x'; 10]; 8], Duration::from_millis(100));
     let first_piece = Arc::new(tokio::sync::Notify::new());
     let ring = first_piece.clone();
+    let (place, file) = (f.out.path().to_path_buf(), f.dest.clone());
+    // Looked at from inside the fetch: `select!` has dropped it by the time an arm of it runs.
     let progress = move |done: u64, _total: u64| {
         if done > 0 {
+            assert_eq!(names_in(&place).len(), 1, "the part is there while the fetch runs");
+            assert!(!file.exists(), "and not under the name of the file");
             ring.notify_one();
         }
     };
@@ -112,10 +116,7 @@ fn a_fetch_given_up_after_its_first_piece_leaves_nothing() {
             result = f.bridge.hydrate_file_with_progress(TEST_FILE_ID, &f.dest, &roots, Some(&progress)) => {
                 panic!("the fetch must still be running, got {result:?}");
             }
-            () = first_piece.notified() => {
-                assert_eq!(names_in(f.out.path()).len(), 1, "the part is there while the fetch runs");
-                assert!(!f.dest.exists(), "and not under the name of the file");
-            }
+            () = first_piece.notified() => {}
         }
     });
 

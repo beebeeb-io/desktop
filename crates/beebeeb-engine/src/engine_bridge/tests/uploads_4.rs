@@ -41,7 +41,8 @@ async fn an_upload_reports_its_bytes_chunk_by_chunk_and_a_cut_one_leaves_nothing
     );
     assert!(cut.is_err(), "the first pass is cut mid-upload");
     let seen = seen.expect("the board showed the upload after chunk 0 was acknowledged");
-    assert!([8, 16].contains(&seen.done), "one or two pieces arrived: {}", seen.done);
+    // What went out of the piece that hangs counts as well, but never the whole.
+    assert!((8..20).contains(&seen.done), "a part of it arrived: {}", seen.done);
     assert_eq!(
         seen,
         crate::transfer_progress::Transfer {
