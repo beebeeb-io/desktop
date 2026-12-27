@@ -687,11 +687,13 @@ impl StateDb {
     }
     /// A full walk of the sync folder ended, reading what it needed to, with the account's list in since it began.
     /// Missing entries are given up by the next follow pass, whose ended lines ask for the placeholder pass.
-    pub fn full_walk_ended(&self) -> Result<()> {
+    /// `every_place`: false when it saw folders of shares whose rows are not here yet. New items need not wait any longer
+    /// then, but where every entry is, is not known before the walk after that.
+    pub fn full_walk_ended(&self, every_place: bool) -> Result<()> {
         if !FOLLOWS_PLACES {
             return Ok(());
         }
-        {
+        if every_place {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             conn.execute(
                 "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
