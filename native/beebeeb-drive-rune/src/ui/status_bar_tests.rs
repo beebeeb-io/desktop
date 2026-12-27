@@ -117,7 +117,9 @@ fn dot_for_follows_the_sync_word() {
     assert_eq!(dot_for(UP_TO_DATE), Dot::Green);
     assert_eq!(dot_for(SYNCING), Dot::Busy);
     assert_eq!(dot_for(PAUSED), Dot::Idle);
+    assert_eq!(dot_for(SOME_NOT_SYNCED), Dot::Warn);
     assert_eq!(status_line::UP_TO_DATE, UP_TO_DATE);
+    assert_eq!(status_line::SOME_NOT_SYNCED, SOME_NOT_SYNCED);
 }
 
 #[test]
@@ -193,7 +195,7 @@ fn a_paused_bar_offers_resume_and_no_other_bar_does() {
     let resume = get(&paused, "status-resume");
     assert_eq!(resume.text.as_deref(), Some("Resume"));
     assert_eq!(resume.role, "button");
-    for word in [UP_TO_DATE, SYNCING, CHECKING, SYNC_STOPPED] {
+    for word in [UP_TO_DATE, SYNCING, CHECKING, SYNC_STOPPED, SOME_NOT_SYNCED] {
         let others = render(|t| bar(None, Some("x"), "", t), false);
         assert!(find(&others, "status-resume").is_none(), "{word}");
     }

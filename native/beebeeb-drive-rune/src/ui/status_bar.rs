@@ -19,6 +19,8 @@ pub const PAUSED: &str = "Paused";
 pub const UP_TO_DATE: &str = "Up to date";
 pub const CHECKING: &str = "Checking";
 pub const SYNC_STOPPED: &str = "Sync stopped";
+/// It runs, and something of this computer did not sync.
+pub const SOME_NOT_SYNCED: &str = "Some items didn't sync";
 pub const SYNC_IS_OFF: &str = "Sync is off";
 pub const SIGN_IN_AGAIN: &str = "Sign in again";
 
@@ -57,6 +59,8 @@ pub fn dot_for(state: &str) -> Dot {
         Dot::Green
     } else if state == SYNCING {
         Dot::Busy
+    } else if state == SOME_NOT_SYNCED {
+        Dot::Warn
     } else {
         Dot::Idle
     }

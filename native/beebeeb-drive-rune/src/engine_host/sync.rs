@@ -126,7 +126,7 @@ pub fn sync_word(view: &SyncView) -> Option<&'static str> {
             Some(Reported::Offline) => OFFLINE,
             Some(Reported::Syncing) => words::SYNCING,
             // As This PC's line says it while its list of what did not sync has one.
-            Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SYNC_STOPPED,
+            Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SOME_NOT_SYNCED,
             Some(Reported::Idle) if view.last_check_at.is_some() => words::UP_TO_DATE,
             Some(Reported::Error) => words::SYNC_STOPPED,
             _ => words::CHECKING,
@@ -157,8 +157,8 @@ pub fn tray_inputs_of(sync: &SyncView, status: &EngineStatusView) -> TrayInputs 
     let running = sync.start == Start::Running;
     let engine = match super::tray::engine_state(status) {
         _ if !running => EngineState::NotRunning,
-        // The flyout's "Sync stopped": something of this PC is not in the account and not on its way.
-        EngineState::Idle if sync.not_synced > 0 => EngineState::Error,
+        // Something of this PC is not in the account and not on its way; the rest syncs.
+        EngineState::Idle if sync.not_synced > 0 => EngineState::SomeNotSynced,
         engine => engine,
     };
     TrayInputs {

@@ -9,7 +9,7 @@ use rune::El;
 use super::status_bar::{bar, dot_for};
 
 pub use super::status_bar::{
-    CHECKING, PAUSED, SIGN_IN_AGAIN, STARTING, SYNC_IS_OFF, SYNC_STOPPED, SYNCING, UP_TO_DATE,
+    CHECKING, PAUSED, SIGN_IN_AGAIN, SOME_NOT_SYNCED, STARTING, SYNC_IS_OFF, SYNC_STOPPED, SYNCING, UP_TO_DATE,
 };
 
 pub fn status_line(state: Option<&str>, details: &str, t: &Theme) -> El {

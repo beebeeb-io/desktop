@@ -47,8 +47,8 @@ const BUILT: [(&str, &str, &str, Option<(&str, bool)>); 19] = [
     ),
     (
         "DW-1207",
-        "Sync stopped",
-        "3 files couldn't upload. Nothing was lost.",
+        "3 files didn't sync",
+        "Nothing was lost. The rest keeps syncing.",
         Some(("Show", true)),
     ),
     (
@@ -347,7 +347,7 @@ fn each_status_button_does_what_the_board_says() {
             "DW-1207",
             Action::ShowProblems,
             &[OpenSyncHistory { problems: true }, Close],
-            "Sync stopped",
+            "3 files didn't sync",
         ),
         ("DW-1208", Action::AddStorage, &[Close], "Storage almost full"),
         ("DW-1209", Action::AddStorage, &[Close], "Your storage is full"),

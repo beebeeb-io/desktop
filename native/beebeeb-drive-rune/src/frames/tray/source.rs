@@ -46,7 +46,7 @@ pub enum Status {
     NeedsChoice { files: u32 },
     /// DW-1206.
     Offline,
-    /// DW-1207.
+    /// DW-1207. No files: sync itself stopped. With files: those did not sync and the rest goes on.
     Stopped { files: u32 },
     /// DW-1208.
     StorageAlmostFull { used: String, plan: String },
@@ -175,7 +175,8 @@ impl Status {
                 plural(*files, "file needs", "files need")
             ),
             Status::Offline => format!("Can't reach {name}"),
-            Status::Stopped { .. } => "Sync stopped".into(),
+            Status::Stopped { files: 0 } => "Sync stopped".into(),
+            Status::Stopped { files } => format!("{} {} didn't sync", count(*files), plural(*files, "file", "files")),
             Status::StorageAlmostFull { .. } => "Storage almost full".into(),
             Status::StorageFull { .. } => "Your storage is full".into(),
             Status::UpdateAvailable(update) => update.title(),
@@ -221,11 +222,7 @@ impl Status {
             Status::Offline => concat!("Files on ", beebeeb_engine::device_word!(), " are unchanged").into(),
             // Stopped by an error on this PC with no file given up: nothing to count.
             Status::Stopped { files: 0 } => return None,
-            Status::Stopped { files } => format!(
-                "{} {} couldn't upload. Nothing was lost.",
-                count(*files),
-                plural(*files, "file", "files")
-            ),
+            Status::Stopped { .. } => "Nothing was lost. The rest keeps syncing.".into(),
             Status::StorageAlmostFull { used, plan } => format!("{used} of {plan}"),
             Status::StorageFull { waiting } => format!(
                 "{} {} can't upload. They stay on {os}.",
@@ -267,8 +264,9 @@ impl Status {
             Status::NeedsDecision { .. }
             | Status::NeedsChoice { .. }
             | Status::SignedOut
-            | Status::NeedsRecoveryPhrase => Tone::Warn,
-            Status::Stopped { .. }
+            | Status::NeedsRecoveryPhrase
+            | Status::Stopped { files: 1.. } => Tone::Warn,
+            Status::Stopped { files: 0 }
             | Status::StorageFull { .. }
             | Status::UpdateRequired
             | Status::ExplorerFailed { .. }
@@ -320,7 +318,8 @@ impl Status {
             Status::WaitingMetered => "waiting",
             Status::NeedsDecision { .. } | Status::NeedsChoice { .. } => "needs a decision",
             Status::Offline => "offline",
-            Status::Stopped { .. } => "stopped",
+            Status::Stopped { files: 0 } => "stopped",
+            Status::Stopped { .. } => "some items didn't sync",
             Status::StorageAlmostFull { .. } => "storage almost full",
             Status::StorageFull { .. } => "storage full",
             Status::UpdateAvailable(..) => "update available",

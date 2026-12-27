@@ -276,10 +276,24 @@ fn an_error_on_this_pc_stops_sync_and_counts_nothing_it_does_not_know() {
     assert_eq!(s.status, Status::Stopped { files: 0 });
     assert_eq!(s.status.title(NAME), "Sync stopped");
     assert_eq!(s.status.line(NAME), None);
-    assert_eq!(
-        Status::Stopped { files: 3 }.line(NAME).as_deref(),
-        Some("3 files couldn't upload. Nothing was lost.")
-    );
+    let some = Status::Stopped { files: 3 };
+    assert_eq!(some.title(NAME), "3 files didn't sync");
+    assert_eq!(some.line(NAME).as_deref(), Some("Nothing was lost. The rest keeps syncing."));
+    assert_eq!(Status::Stopped { files: 1 }.title(NAME), "1 file didn't sync");
+    // A real stop with files given up is still a stop: nothing says that the rest goes on.
+    let s = snap(&with_local(
+        Facts {
+            report: Report::Failed,
+            ..ready()
+        },
+        Local {
+            gave_up: 3,
+            ..Local::default()
+        },
+    ));
+    assert_eq!(s.status, Status::Stopped { files: 0 });
+    assert_eq!(s.status.title(NAME), "Sync stopped");
+    assert_eq!(s.status.line(NAME), None);
 }
 
 /// DW-1203 from the engine's numbers: what is left and how far the batch is, each only when the

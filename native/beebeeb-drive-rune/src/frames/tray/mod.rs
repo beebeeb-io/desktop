@@ -548,7 +548,7 @@ pub(crate) fn frame_for(shell: &TrayInputs) -> &'static str {
         "DW-1209"
     } else if shell.engine == EngineState::Offline {
         "DW-1206"
-    } else if shell.engine == EngineState::Error {
+    } else if matches!(shell.engine, EngineState::Error | EngineState::SomeNotSynced) {
         "DW-1207"
     } else if shell.conflicts > 0 {
         "DW-1205"

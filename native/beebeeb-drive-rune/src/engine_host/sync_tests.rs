@@ -71,6 +71,7 @@ fn the_status_is_never_up_to_date_without_an_engine() {
         words::PAUSED,
         words::CHECKING,
         words::SYNC_STOPPED,
+        words::SOME_NOT_SYNCED,
         OFFLINE,
     ];
     let views = without_an_engine();
@@ -117,6 +118,11 @@ fn the_status_is_never_up_to_date_without_an_engine() {
         sync_word(&running(Some(Reported::Error), true)),
         Some(words::SYNC_STOPPED)
     );
+    let one_left = SyncView {
+        not_synced: 1,
+        ..running(Some(Reported::Idle), true)
+    };
+    assert_eq!(sync_word(&one_left), Some(words::SOME_NOT_SYNCED));
     let paused = SyncView {
         paused: true,
         ..running(Some(Reported::Idle), true)
