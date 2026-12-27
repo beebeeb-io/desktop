@@ -203,6 +203,7 @@ async fn run(
         resume,
     } = controls;
 
+    QUITTING.store(false, Ordering::SeqCst);
     // The token this runner sends: a 401 it feeds is held against the session only while this is still the session's
     // token (`AuthHealth::bind_feed_token`; a password change replaces it while this runner runs on).
     auth_health.bind_feed_token(&session_token);
@@ -720,6 +721,8 @@ async fn run(
     // tick, not after it: the sync changes only, the backup's uploads stay the tick's.
     let loop_state = Arc::new(LoopState::default());
     loop_state.set_reconciled(cfg!(target_os = "macos"));
+    // What the server says over the live line: something changed, look now.
+    let live = Arc::new(LiveLink::default());
     // The other devices' changes keep coming in while a queue step sends, however long that takes.
     let beside = BesidePull {
         bridge: bridge.clone(),
@@ -728,6 +731,7 @@ async fn run(
         paused: Arc::clone(&sync_paused),
         tracker: tracker.clone(),
         app: app.clone(),
+        live: Arc::clone(&live),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -743,10 +747,32 @@ async fn run(
     // A forced abort of this task ends the sender too: it holds the bridge.
     let _mid_tick_abort = AbortWorkerOnDrop(mid_tick_sender.abort_handle());
     let _soon = AbortWorkerOnDrop(
-        tokio::spawn(run_soon(Arc::clone(&send_phase), transfers.clone(), Arc::clone(&sync_paused))).abort_handle(),
+        tokio::spawn(run_soon(
+            Arc::clone(&send_phase),
+            transfers.clone(),
+            Arc::clone(&sync_paused),
+            Arc::clone(&live),
+        ))
+        .abort_handle(),
     );
+    // The line on which the server says that something changed. It holds the client (the session's token): it ends
+    // before the teardown, as the sender does.
+    let live_line = tokio::spawn(run_live(
+        api.clone(),
+        Arc::clone(&live),
+        transfers.clone(),
+        Arc::clone(&sync_paused),
+    ));
+    let _live_abort = AbortWorkerOnDrop(live_line.abort_handle());
 
+    // Windows at rest: when the running tick began, and from when the server's word may bring the next one forward.
+    let mut tick_began: Option<tokio::time::Instant> = None;
+    let mut looks_from = tokio::time::Instant::now();
     loop {
+        if let Some(began) = tick_began.take() {
+            let now = tokio::time::Instant::now();
+            looks_from = now + (now - began).saturating_mul(10).max(GAP_AT_REST);
+        }
         loop_state.set_busy(false);
         // Fix-all 2 (04-first-sync): while the list has not come, the loop wakes when the wait a failure left is over.
         let retry_at = if awaiting_first_list {
@@ -758,11 +784,25 @@ async fn run(
         // A Mac looks at what changed elsewhere while it waits too: the change is in Finder as soon as its row is here. (A
         // new file's entry on Windows waits for the tick's own passes.)
         let looks = cfg!(target_os = "macos") && pulled_this_run && crate::power::current().is_none();
-        let wake = if looks { beside.beside(PullLock::Free, at_rest).await } else { at_rest.await };
+        let wake = if looks {
+            beside.beside(PullLock::Free, at_rest).await
+        } else if cfg!(not(target_os = "macos")) && pulled_this_run && crate::power::current().is_none() {
+            // Windows: a new file's entry in File Explorer is the tick's own work, so the server's word brings the whole
+            // tick forward, but never so often that the ticks take more than a tenth of the time.
+            tokio::select! {
+                biased;
+                wake = at_rest => wake,
+                () = live.look_due(looks_from) => Wake::Tick,
+            }
+        } else {
+            at_rest.await
+        };
         loop_state.set_busy(true);
         match wake {
             Wake::Cancel => break,
             Wake::Tick => {
+                tick_began = Some(tokio::time::Instant::now());
+                live.looked();
                 // Fix-all 2 (04-first-sync): a Try again a person pressed lifts the first list's wait before the pull,
                 // so the pull below is a request to the server, not a tick that is held.
                 crate::first_list_retry::on_tick_wake(&transfers, &db, awaiting_first_list);
@@ -1492,6 +1532,8 @@ async fn run(
     // w36: the sender holds the bridge (the database, the key): it ends before the teardown below.
     mid_tick_sender.abort();
     let _ = mid_tick_sender.await;
+    live_line.abort();
+    let _ = live_line.await;
 
     emit_payload(&app, tracker.stopped());
 
@@ -1586,7 +1628,7 @@ const MOVABLE_ITEMS_PER_TICK: usize = 2000;
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// mac-282: the app is quitting (the process ends right after the engine's stop); the runner's teardown skips its
-/// network and peer waits. Never cleared: the process ends.
+/// network and peer waits. Cleared where a runner starts: a quit can be called off.
 pub fn mark_quitting() {
     QUITTING.store(true, Ordering::SeqCst);
 }
@@ -1755,6 +1797,7 @@ mod tests {
 
     mod abort;
     mod heartbeat;
+    mod live;
     mod mid_tick;
     mod tick;
     mod working_set;
@@ -1771,6 +1814,9 @@ use telemetry::*;
 
 mod beside_pull;
 use beside_pull::{BesidePull, PullLock};
+
+mod live; // The server says that something changed: the change log is asked at once.
+use live::{GAP_AT_REST, LiveLink, run_live};
 
 mod soon; // A change made here, a wake-up from sleep and a window that opens do not wait for the next tick.
 use soon::run_soon;

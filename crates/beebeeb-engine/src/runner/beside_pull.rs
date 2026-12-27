@@ -1,10 +1,12 @@
 //! The pull beside a queue step. A step runs for as long as there is something to send, hours for a large upload, and
 //! the loop's own pull waits for it: until the step ends, this asks for the other devices' changes every
 //! [`PULL_EVERY`] and applies them. On a Mac the wait for the next tick is such a step too: what changed elsewhere is in
-//! Finder within ten seconds, for one small request each time.
+//! Finder within ten seconds, for one small request each time. With the live line open ([`super::live`]) a look comes
+//! when the server says so, and the timed one only every [`LIVE_EVERY`].
 //!
 //! It is polled with the step, on the runner's own task: it ends with it, and holds nothing after it.
 
+use super::live::{GAP_AT_REST, GAP_IN_A_STEP, LIVE_EVERY, LiveLink};
 use super::*;
 use std::future::Future;
 
@@ -34,6 +36,7 @@ pub(super) struct BesidePull {
     pub(super) paused: Arc<AtomicBool>,
     pub(super) tracker: Arc<StatusTracker>,
     pub(super) app: Host,
+    pub(super) live: Arc<LiveLink>,
     #[cfg(target_os = "windows")]
     pub(super) kept: Arc<crate::engine_bridge::KeptRefetch>,
 }
@@ -64,11 +67,17 @@ impl BesidePull {
         #[cfg(target_os = "windows")]
         let mut places = Places::default();
         let mut told_down = false;
+        let mut asked_last = tokio::time::Instant::now();
+        // The last look did not get through: the next one comes after `every`, also with the live line open.
+        let mut missed = false;
         loop {
+            let gap = if self.state.is_busy() { GAP_IN_A_STEP } else { GAP_AT_REST };
+            let every_now = if self.live.is_open() && !missed { every.max(LIVE_EVERY) } else { every };
             tokio::select! {
                 biased;
                 _ = ended.wait_for(|over| *over) => break,
-                () = tokio::time::sleep(every) => {}
+                () = self.live.look_due(asked_last + gap) => {}
+                () = tokio::time::sleep(every_now) => {}
             }
             if self.bridge.is_stopping() {
                 break;
@@ -79,12 +88,19 @@ impl BesidePull {
             // Only the request is given up when the step ends (the tick that follows asks again), never an apply: that
             // one is short, and it is dropped by a stop alone.
             let asked_at = now_secs();
+            self.live.looked();
+            asked_last = tokio::time::Instant::now();
             let asked = tokio::select! {
                 biased;
-                _ = ended.wait_for(|over| *over) => break,
+                _ = ended.wait_for(|over| *over) => {
+                    // Not every step is followed by a tick: what the server said is left to the next look.
+                    self.live.say();
+                    break;
+                }
                 () = self.stopping() => break,
                 asked = self.bridge.ask_ops_beside() => asked,
             };
+            missed = asked.is_err();
             // A step can wait long for a line that is gone, and the tick says how it is only at its end: the windows hear
             // here that it went, and that it is back.
             match &asked {
@@ -101,7 +117,10 @@ impl BesidePull {
                         PullLock::Held => None,
                         PullLock::Free => match self.state.pull.try_lock() {
                             Ok(turn) => Some(turn),
-                            Err(_) => continue,
+                            Err(_) => {
+                                self.live.say();
+                                continue;
+                            }
                         },
                     };
                     tokio::select! {
@@ -111,6 +130,7 @@ impl BesidePull {
                             Ok(ids) => ids,
                             Err(error) => {
                                 tracing::warn!(%error, "the pull beside a queue step did not complete; the next one retries");
+                                missed = true;
                                 continue;
                             }
                         },

@@ -1,6 +1,7 @@
 //! What does not wait for the next tick ([`TICK_INTERVAL`]): a change made here, what changed elsewhere while this
 //! computer slept or the window was not in front, and what waited for the connection once it is back.
 
+use super::live::LiveLink;
 use super::*;
 use crate::link_health::LinkFailureKind;
 
@@ -42,6 +43,7 @@ pub(super) async fn run_soon(
     send_phase: Arc<SendPhaseLink>,
     transfers: Arc<crate::transfer_progress::TransferBoard>,
     sync_paused: Arc<AtomicBool>,
+    live: Arc<LiveLink>,
 ) {
     let mut ticker = tokio::time::interval(LOOK_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -55,6 +57,7 @@ pub(super) async fn run_soon(
         let paused = sync_paused.load(Ordering::Relaxed) || crate::power::current().is_some();
         if now - std::mem::replace(&mut looked_at, now) >= SLEPT_SECS {
             transfers.ask_pull_now();
+            live.open_again();
             woke = Some((tokio::time::Instant::now(), 0));
         }
         if let Some((at, asked)) = woke {

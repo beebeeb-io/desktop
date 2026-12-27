@@ -81,6 +81,7 @@ mod backups;
 mod digests;
 pub use digests::DigestsAnswer;
 mod files;
+pub(crate) mod live;
 mod search;
 mod shares;
 pub use shares::FolderKeysError;
@@ -271,6 +272,7 @@ mod tests {
     mod errors;
     mod ids;
     mod link;
+    mod live;
     mod pins;
     mod provenance;
     mod proxy;
