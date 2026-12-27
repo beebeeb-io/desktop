@@ -349,7 +349,10 @@ pub(crate) fn run_scan(
                 }
                 return;
             }
-            if bridge.ensure_local_folder(sync_root, dir_path).is_none() && in_a_folder_in_doubt(bridge, sync_root, dir_path) {
+            if bridge.ensure_local_folder(sync_root, dir_path).is_none()
+                && (in_a_folder_in_doubt(bridge, sync_root, dir_path)
+                    || !matches!(bridge.has_two_shares(sync_root, dir_path), Ok(false)))
+            {
                 ask_again.borrow_mut().push(dir_path.to_path_buf());
             }
         };

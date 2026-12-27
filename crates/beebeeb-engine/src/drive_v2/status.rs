@@ -595,6 +595,9 @@ fn not_sent_here_words(why: NotSentHere) -> &'static str {
             ". Nothing was lost."
         ),
         NotSentHere::ReadOnlyShare => NO_PERMISSION,
+        NotSentHere::TwoShares => {
+            "Two folders shared with you have this name. Add this file on the web, or in the folder's own place in Beebeeb."
+        }
         NotSentHere::UnfinishedName => concat!(
             "Not sent: this file got a name that programs use for unfinished files. In Beebeeb it still has its old name. Give it another name on ",
             device_word!(),
@@ -621,7 +624,7 @@ pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
                 at: (file.since > 0).then(|| super::model::iso(file.since)),
                 // A new file in a folder that cannot be synced would not be sent either: the person moves it.
                 exits: match file.why {
-                    NotSentHere::NoFolder | NotSentHere::ReadOnlyShare => Vec::new(),
+                    NotSentHere::NoFolder | NotSentHere::ReadOnlyShare | NotSentHere::TwoShares => Vec::new(),
                     NotSentHere::LeftBehind | NotSentHere::NoItem | NotSentHere::UnfinishedName => vec![Exit::UploadAsNew],
                 },
                 version: None,

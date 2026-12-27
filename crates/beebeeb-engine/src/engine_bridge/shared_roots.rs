@@ -1268,15 +1268,36 @@ impl EngineBridge {
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
         let mut accepted = false;
         let mut back = 0;
-        // Where each share is now: two folders with one name do not become one here.
+        // Where each share is now: two folders with one name do not become one here. One without a row is where its
+        // folder is on disk, whatever the order of the list.
+        let folders = share_places::share_folders(&self.db);
+        let with_keys: Vec<&str> =
+            roots.iter().filter(|root| root.is_folder && !root.claimed).map(|root| root.file_id.as_str()).collect();
+        self.separate_shares(&with_keys, &folders)?;
         let mut places = HashMap::new();
         for root in &roots {
-            if let Some(leaf) = self.db.get_file(&root.file_id)?.and_then(|row| kept_shared_leaf(&row)) {
+            let row = self.db.get_file(&root.file_id)?;
+            let on_disk = row.is_none().then(|| folders.of(&root.file_id)).flatten();
+            if let Some(place) = on_disk {
+                places.insert(root.file_id.clone(), place.to_lowercase());
+            } else if let Some(leaf) = row.and_then(|row| kept_shared_leaf(&row)) {
                 places.insert(root.file_id.clone(), crate::shared_container::place_of(&leaf));
             }
         }
+        let on_disk = folders.items();
+        let mut every_share = true;
 
         for root in &roots {
+            // The folders could not be read: a share that has a name here keeps it, and another one waits for the next
+            // refresh.
+            let mut keeps_its_name = None;
+            if matches!(folders, share_places::ShareFolders::Unread) && root.is_folder && !root.claimed {
+                keeps_its_name = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
+                if keeps_its_name.is_none() {
+                    every_share = false;
+                    continue;
+                }
+            }
             accepted |= self.db.get_file(&root.file_id)?.is_none();
             // A file shared on its own that is also in a shared folder stays in that folder: two places in turn would be a
             // change at every refresh. When that folder's share ends, the file goes to the top below, before the purge.
@@ -1350,7 +1371,9 @@ impl EngineBridge {
                 display_name = name;
             }
             if root.is_folder && !root.claimed {
-                display_name = crate::shared_container::shared_leaf(display_name, &root.file_id, &places);
+                display_name = keeps_its_name.unwrap_or_else(|| {
+                    crate::shared_container::shared_leaf(display_name, &root.file_id, &places, &on_disk)
+                });
             }
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
             // Finder has one item of a name in a folder. Windows has its own rule (`drive_v2/case_place.rs`).
@@ -1419,6 +1442,13 @@ impl EngineBridge {
                 record_name_readability(&self.db, &root.file_id, unreadable, false, &root_path)?;
             }
             new_items_follow_a_shared_folder(&self.db, before.as_ref(), &root_path)?;
+            // Its folder is here under another name: it follows its row, and that name is not sent.
+            if before.is_none()
+                && let Some(at) = folders.of(&root.file_id)
+                && !same_place(at, &root_path)
+            {
+                self.db.set_moved_place(&root.file_id, None, at)?;
+            }
             row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material {
@@ -1466,6 +1496,11 @@ impl EngineBridge {
                     }
                 }
             }
+        }
+
+        // From now on a walk can say of every folder in the container whose it is.
+        if every_share {
+            self.db.note_shares_listed()?;
         }
 
         self.settle_shared_roots(&roots, back).await;

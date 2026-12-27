@@ -182,6 +182,11 @@ impl EngineBridge {
             }
         }
 
+        // A new folder in one that is the place of two shares: neither gets it.
+        if !matches!(self.has_two_shares(sync_root, path), Ok(false)) {
+            return None;
+        }
+
         // Parent linkage: resolve THIS directory's parent dir to its folder id
         // (None at the Backup root level — a top-level folder under the vault).
         let parent_id = match self.parent_folder_of(sync_root, path) {

@@ -263,6 +263,14 @@ impl EngineBridge {
                 {
                     return LocalPathVerdict::Skip;
                 }
+                // Nor one in a share's folder that names another item: nothing of this row was ever here, so the file is not
+                // a change of it.
+                if existing.status == FileStatus::CloudOnly
+                    && !matches!(is_another_items_folder(&self.db, sync_root, &rel), Ok(false))
+                {
+                    *not_sent = Some(NotSentHere::NoFolder);
+                    return LocalPathVerdict::Skip;
+                }
                 return self.classify_tracked_edit(path, existing, os_in_sync);
             }
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
@@ -307,6 +315,19 @@ impl EngineBridge {
             }
             tracing::debug!("classify_local_path: rejected Cloud Files placeholder");
             return LocalPathVerdict::Skip;
+        }
+
+        // A folder that is the place of two shares takes nothing new until each has its own.
+        match self.has_two_shares(sync_root, path) {
+            Ok(false) => {}
+            Ok(true) => {
+                *not_sent = Some(NotSentHere::TwoShares);
+                return LocalPathVerdict::Skip;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "classify_local_path: whose a folder is could not be read; skipping to be safe");
+                return LocalPathVerdict::Skip;
+            }
         }
 
         // parent_id resolution: a survivor at `<parent_dir>/<name>`. If the parent

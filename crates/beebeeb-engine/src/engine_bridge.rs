@@ -208,6 +208,11 @@ pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
 mod line_waits; // What a gone connection made wait is due once it is back.
 pub(crate) use line_waits::line_is_back;
+// 0.9.7: whose a folder directly in "Shared with me" is, by what is on disk.
+mod share_places;
+pub(crate) use share_places::is_another_items_folder;
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use share_places::{folder_for_tests, share_folders};
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
@@ -391,6 +396,7 @@ mod tests {
     mod review_t3;
     mod scan;
     mod shared_2;
+    mod shared_places; // 0.9.7: two shares with one name on a PC.
     // Task 2523: another device's version reaches the copy on this PC; a held edit is never hydrated over.
     mod stale_2523;
     // The data loss of 2026-12-17: bytes the engine placed itself are never the person's change.

@@ -395,6 +395,10 @@ impl Pass<'_> {
             return self.waits(&seen, Some(PlaceWait::NameRefused));
         }
         let same_place = CaseRule::Insensitive.same_name(&at, &to);
+        if same_place && self.db.goes_with_another_folder(&seen, &row)? {
+            // That folder goes first, and this entry comes back out of it.
+            return self.waits(&seen, None);
+        }
         if same_place && self.disk.spelled(&to) {
             return self.is_there(&seen, &row, Step::Ended, true);
         }

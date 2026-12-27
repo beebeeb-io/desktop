@@ -384,7 +384,12 @@ pub(super) fn send_rename(
     let leaves_its_share = !same_folder && leaves_its_share(db, file_id, parent_id.as_deref());
     let into_a_share = !same_folder
         && match goes_into_a_share(db, &row, parent_id.as_deref()) {
-            Ok(into) => into,
+            Ok(false) => match bridge.has_two_shares(sync_root, target) {
+                // An item made here that the account does not have yet: the folder is the place of two shares.
+                Ok(two) => two && !db.get_file_contract_state(file_id).is_ok_and(|item| item.is_some_and(|item| item.is_shared())),
+                Err(_) => return Rename::Later,
+            },
+            Ok(true) => true,
             Err(_) => return Rename::Later,
         };
     // Another item whose entry this one was dropped on: it comes back at its place, also when the move is not sent.

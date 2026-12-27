@@ -22,6 +22,16 @@ const WITH_IT_SQL: &str = "WITH RECURSIVE moved(id) AS (
           WHERE NOT EXISTS (SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id))
      SELECT id FROM moved";
 
+/// [`StateDb::placeholder_is_gone`] for a writer inside its own transaction.
+pub(super) fn placeholder_is_gone_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "UPDATE files SET minted_version_number = {NO_NUMBER}
+         WHERE minted_version_number IS NOT {NO_NUMBER} AND file_id IN ({WITH_IT_SQL})"
+    ))?
+    .execute(params![file_id])?;
+    Ok(())
+}
+
 impl StateDb {
     /// The base an upload of such a file is sent with: the number of the version its placeholder was made from, so the
     /// server refuses it when the file moved on. Only where no byte of the server's was ever on this PC for `file_id`:
@@ -82,15 +92,7 @@ impl StateDb {
     /// The placeholder of `file_id` is gone, a folder's with what was in it: no file is one that was put over it. Said
     /// before its line goes.
     pub fn placeholder_is_gone(&self, file_id: &str) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
-            &format!(
-                "UPDATE files SET minted_version_number = {NO_NUMBER}
-                 WHERE minted_version_number IS NOT {NO_NUMBER} AND file_id IN ({WITH_IT_SQL})"
-            ),
-            params![file_id],
-        )?;
-        Ok(())
+        placeholder_is_gone_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
     }
 
     /// The placeholder of `made` was created now, from that row as the pass read it: its version's number is recorded.

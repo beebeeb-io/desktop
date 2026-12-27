@@ -916,6 +916,9 @@ impl Folders {
     /// folder is known to be that item and nothing of it is on its way to another place.
     fn row_of_plain(&self, bridge: &EngineBridge, sync_root: &Path, path: &Path, folder: u64) -> Option<FileEntry> {
         let rel = crate::engine_bridge::relative_db_path(sync_root, path)?;
+        if !matches!(crate::engine_bridge::is_another_items_folder(bridge.db(), sync_root, &rel), Ok(false)) {
+            return None;
+        }
         let mut rows = bridge.db().file_rows_at_disk(&rel).ok()?;
         rows.retain(|row| row.status != FileStatus::Trashing);
         let row = rows.pop().filter(|row| rows.is_empty() && row.is_dir())?;

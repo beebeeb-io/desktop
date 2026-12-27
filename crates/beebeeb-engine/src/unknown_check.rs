@@ -249,6 +249,10 @@ pub(crate) mod identity_for_tests {
         GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::Names(file_id.into())));
     }
 
+    pub(crate) fn unreadable(path: &Path) {
+        GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::Unreadable));
+    }
+
     /// Only while something is there: a removed entry has no identity.
     pub(super) fn of(path: &Path) -> Option<EntryIdentity> {
         let ordinary = || ORDINARY.with(|folders| folders.borrow().iter().any(|folder| path.starts_with(folder)));

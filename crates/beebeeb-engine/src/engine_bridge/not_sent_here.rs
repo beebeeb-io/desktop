@@ -18,6 +18,8 @@ pub enum NotSentHere {
     NoItem,
     /// A new file in a folder somebody else shared to be looked at only.
     ReadOnlyShare,
+    /// A new file in a folder that is the place of two shares: nobody can say for whom it is.
+    TwoShares,
     /// An item of the account that got a name for unfinished files while nobody watched.
     UnfinishedName,
 }

@@ -507,6 +507,19 @@ impl StateDb {
         tx.commit()?;
         Ok(still_there)
     }
+    /// Whether the entry of `row` is, by its line `seen`, in another folder than its row's, and that folder waits to be moved
+    /// itself. The entry can be at its row's path all the same (two folders of one name change places); it would go away
+    /// with the folder it is in, so its line stays until that one moved.
+    pub(crate) fn goes_with_another_folder(&self, seen: &MovedPlace, row: &FileEntry) -> Result<bool> {
+        let Some(folder) = seen.parent_id.as_deref().filter(|folder| row.parent_id.as_deref() != Some(*folder)) else {
+            return Ok(false);
+        };
+        let Some(folder) = self.get_file(folder)? else {
+            return Ok(false);
+        };
+        let on_disk = self.disk_path_of(&folder.file_id, &folder.path)?;
+        Ok(on_disk.trim_matches('/').to_lowercase() != folder.path.trim_matches('/').to_lowercase())
+    }
     /// The entry of `file_id` was found (or put) at `name` in `parent_id` (`None`: `name` is the whole path), which is
     /// not its row's place. It is due at once. Nothing is written for a row that is gone: no trigger would end that line.
     pub fn set_moved_place(&self, file_id: &str, parent_id: Option<&str>, name: &str) -> Result<()> {
