@@ -51,6 +51,7 @@ bip39 = { version = "2", default-features = false, features = ["std"] }
 beebeeb-sync = { git = "https://github.com/beebeeb-io/core", rev = "63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe" }
 beebeeb-transfer = { git = "https://github.com/beebeeb-io/core", rev = "63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe" }
 hostname = "0.4"
+http-body = "1"
 # Production on unix (staged copies) and the test-support helpers.
 tempfile = "3"
 

@@ -979,6 +979,9 @@ impl EngineBridge {
             )?
             .with_recorded_pin(record.format)?;
             progress.update(0);
+            let on_the_way =
+                crate::transfer_progress::OnTheWay::new(self.transfers.clone(), local_file_id.as_str(), payload_total);
+            let way = &on_the_way;
             // Rate-limit ceiling: read once per file, not per chunk (config is on
             // disk but the file is fast to parse; at most one read per upload op).
             let upload_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
@@ -1050,17 +1053,22 @@ impl EngineBridge {
                     // One count for every upload together; the chunks before this one are acknowledged and on disk.
                     super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
                     self.api
-                        .upload_session_chunk_for(upload_session_id, chunk_index as u32, frame, whose)
+                        .upload_session_chunk_told(
+                            upload_session_id,
+                            chunk_index as u32,
+                            frame,
+                            whose,
+                            Some(way.clone()),
+                        )
                         .await?;
                     Ok(Duration::ZERO)
                 },
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
-                    progress.update(crate::transfer_progress::uploaded_bytes(
-                        acked.done,
-                        chunk_size as u64,
-                        payload_total,
-                    ));
+                    let bytes =
+                        crate::transfer_progress::uploaded_bytes(acked.done, chunk_size as u64, payload_total);
+                    on_the_way.landed(bytes);
+                    progress.update(bytes);
                     // P1 — wire-byte counter: count plaintext bytes (the user-data rate).
                     self.wire
                         .upload_bytes

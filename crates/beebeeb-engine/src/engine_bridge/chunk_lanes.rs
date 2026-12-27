@@ -128,9 +128,12 @@ pub(super) async fn pace_upload(frame_len: usize, kbps: u64) {
     }
 }
 
-/// Whether a failed chunk PUT is sent again by its lane.
+/// Whether a failed chunk PUT is sent again by its lane. One whose line stood still is.
 pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
     use crate::api_client::DesktopApiError;
+    if crate::api_client::line_stalled(error) {
+        return true;
+    }
     let transient_status = |status: u16| matches!(status, 429 | 502..=504);
     for cause in error.chain() {
         if let Some(api) = cause.downcast_ref::<DesktopApiError>() {
@@ -156,9 +159,13 @@ pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
     false
 }
 
-/// Whether a failed chunk PUT ran out of time: the lanes overran the link, so fewer must share it.
+/// Whether a failed chunk PUT ran out of time, or its line stood still: the lanes overran the link, so fewer must
+/// share it.
 pub(super) fn lane_timed_out(error: &anyhow::Error) -> bool {
     use crate::api_client::DesktopApiError;
+    if crate::api_client::line_stalled(error) {
+        return true;
+    }
     error.chain().any(|cause| {
         cause
             .downcast_ref::<DesktopApiError>()

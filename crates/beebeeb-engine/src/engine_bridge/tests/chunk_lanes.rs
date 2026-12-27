@@ -383,6 +383,20 @@ async fn a_timed_out_request() -> anyhow::Error {
     anyhow::Error::new(error)
 }
 
+/// A request given up because its line stood still counts as one that ran out of time; the same kind of error of a local
+/// operation does not.
+#[test]
+fn a_piece_whose_line_stood_still_is_sent_again() {
+    use crate::engine_bridge::chunk_lanes::{lane_retryable, lane_timed_out};
+    use std::io::{Error, ErrorKind};
+    let stalled = anyhow::Error::from(Error::new(ErrorKind::TimedOut, crate::api_client::LineStalled));
+    assert!(lane_retryable(&stalled));
+    assert!(lane_timed_out(&stalled));
+    let local = anyhow::Error::from(Error::from(ErrorKind::TimedOut));
+    assert!(!lane_retryable(&local));
+    assert!(!lane_timed_out(&local));
+}
+
 /// After a chunk times out it goes again, once, and the lanes come back as the next chunks land well within their time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chunk_lanes_a_timed_out_chunk_goes_again_and_the_lanes_come_back() {

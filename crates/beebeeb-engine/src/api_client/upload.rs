@@ -92,18 +92,38 @@ impl ApiClient {
         data: bytes::Bytes,
         whose: SealedFor,
     ) -> anyhow::Result<UploadChunkResponse> {
+        self.upload_session_chunk_told(upload_session_id, chunk_idx, data, whose, None)
+            .await
+    }
+
+    /// [`Self::upload_session_chunk_for`], telling `told` what leaves. A line that takes nothing for a minute ends the
+    /// request: the piece is sent again by who called.
+    pub(crate) async fn upload_session_chunk_told(
+        &self,
+        upload_session_id: &str,
+        chunk_idx: u32,
+        data: bytes::Bytes,
+        whose: SealedFor,
+        told: Option<std::sync::Arc<dyn super::Sending>>,
+    ) -> anyhow::Result<UploadChunkResponse> {
         let url = self.upload_chunk_url(UploadSessionId::new(upload_session_id), chunk_idx);
         let timeout = super::direct::storage_timeout(data.len() as u64);
-        let resp = self
-            .send_paced(&self.client, || {
-                self.client
-                    .put(&url)
-                    .timeout(timeout)
-                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
-                    .header("Content-Type", "application/octet-stream")
-                    .body(data.clone())
-            })
-            .await?;
+        let moved = super::sent_body::Moved::new(told);
+        let _over = super::sent_body::OverAtEnd(moved.clone());
+        let sent = self.send_paced(&self.client, || {
+            self.client
+                .put(&url)
+                .timeout(timeout)
+                .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
+                .header("Content-Type", "application/octet-stream")
+                .body(moved.body(data.clone()))
+        });
+        let resp = tokio::select! {
+            sent = sent => sent?,
+            () = moved.stalls() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, super::sent_body::LineStalled).into());
+            }
+        };
         Ok(upload_response(resp).await?.json().await?)
     }
 
