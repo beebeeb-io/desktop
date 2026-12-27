@@ -93,8 +93,11 @@ fn is_own_by_place(db: &StateDb, place: &Path, identity: &str, file_id: &str) ->
     };
     let rel = db.disk_path_of(file_id, &row.path)?;
     let rel = rel.trim_matches('/');
-    Ok(!rel.is_empty()
-        && place.ends_with(rel)
+    if rel.is_empty() || !place.ends_with(rel) {
+        return Ok(false);
+    }
+    let sync_root = place.ancestors().nth(rel.split('/').count()).unwrap_or(place);
+    Ok(place_decides(db, sync_root, rel)?
         && matches!(item_by_place(db, identity, rel)?, ByPlace::Item(item) if item.file_id == file_id))
 }
 
@@ -196,6 +199,10 @@ pub(crate) fn folder_at(db: &StateDb, sync_root: &Path, dir: &Path) -> ParentFol
         EntryIdentity::Unreadable => return ParentFolder::Unknown,
         EntryIdentity::NotPlaceholder | EntryIdentity::Nameless => {}
     }
+    // The place says nothing in a share's folder that names another item than the row there.
+    if !matches!(share_places::is_another_items_folder(db, sync_root, &rel), Ok(false)) {
+        return ParentFolder::Unknown;
+    }
     let mut above = rel.as_str();
     loop {
         match db.get_file_by_disk_path(above) {
@@ -265,7 +272,9 @@ pub(crate) fn entry_found(
     if same_place(&home, &rel) {
         // Moved there, and the line was not dropped any more (a stop between the two). A name that differs by case
         // alone is still the mover's. A row that was changed since it was read here keeps a line.
-        if let Some(line) = line.filter(|_| home.trim_matches('/') == rel) {
+        if let Some(line) = line.filter(|_| home.trim_matches('/') == rel)
+            && !db.goes_with_another_folder(&line, &row)?
+        {
             db.placeholder_came_along(&id)?;
             db.moved_place_followed(&line, &row)?;
         }

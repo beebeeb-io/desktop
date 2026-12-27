@@ -209,6 +209,8 @@ pub(crate) fn run_scan(
     // 0.9.4: whether the account's list was in as this pass began. Until then no entry on disk has a row to be judged by,
     // so a walk that began before it says nothing of where the entries are.
     let listed = matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
+    // 0.9.7: the same for the list of shares. A database that knows the places had its rows.
+    let shares_owed = !shares_are_in(bridge) && !bridge.db().places_known().unwrap_or(false);
     // Items with no entry at their place that were noted before this walk looks everywhere (R17).
     let without_entry = if only.is_none() { bridge.take_without_entry() } else { HashMap::new() };
     memo.classified = 0;
@@ -221,6 +223,8 @@ pub(crate) fn run_scan(
     let renames_sent = std::cell::Cell::new(0usize);
     let unread = std::cell::Cell::new(false);
     let owe_full = std::cell::Cell::new(false);
+    // 0.9.7: a folder directly in "Shared with me".
+    let share_seen = std::cell::Cell::new(false);
     let mut dispatched = 0usize;
     tracing::debug!(sync_root = %sync_root.display(), "enumeration scan: starting pass");
 
@@ -272,6 +276,7 @@ pub(crate) fn run_scan(
                 walk.saw_folder(sync_root, dir_path);
             }
             // The app's own folder for what others shared: never made in the account.
+            share_seen.set(share_seen.get() || shared_folder::is_directly_in_it(sync_root, dir_path));
             if shared_folder::is_the_container(sync_root, dir_path) {
                 shared_folder::found(bridge, sync_root, dir_path, stamp.entry_id(), &renames_sent, &unread, &ask_again);
                 return;
@@ -349,7 +354,10 @@ pub(crate) fn run_scan(
                 }
                 return;
             }
-            if bridge.ensure_local_folder(sync_root, dir_path).is_none() && in_a_folder_in_doubt(bridge, sync_root, dir_path) {
+            if bridge.ensure_local_folder(sync_root, dir_path).is_none()
+                && (in_a_folder_in_doubt(bridge, sync_root, dir_path)
+                    || !matches!(bridge.shares_around(sync_root, dir_path), Ok(crate::engine_bridge::SharesIn::One)))
+            {
                 ask_again.borrow_mut().push(dir_path.to_path_buf());
             }
         };
@@ -486,7 +494,8 @@ pub(crate) fn run_scan(
         skipped = memo.skipped,
         "enumeration scan: pass done"
     );
-    let complete = only.is_none() && walk_is_complete(bridge, sync_root, memo, listed, saw_everything && !unread.get());
+    let walked = Walked { listed, read_all: saw_everything && !unread.get(), shares_owed: shares_owed && share_seen.get() };
+    let complete = only.is_none() && walk_is_complete(bridge, sync_root, memo, walked);
     if !without_entry.is_empty() {
         // Files this pass did not get to are looked at by the full one that follows. With a rename that was found and
         // cannot be sent yet, the entry of a noted item may be that one, or in that folder; the other items need not wait.
@@ -496,16 +505,24 @@ pub(crate) fn run_scan(
         later.iter().for_each(|(id, seen)| bridge.note_without_entry(id, seen.as_deref()));
         settle_without_entry(bridge, sync_root, now.into_iter().map(|(id, _)| id).collect());
     }
-    if complete && let Err(e) = bridge.db().full_walk_ended() {
+    if complete && let Err(e) = bridge.db().full_walk_ended(!memo.owe_shares) {
         tracing::debug!(error = %e, "enumeration scan: its end could not be recorded");
     }
     // A rename in a folder that was in doubt until this walk ended can be sent now, and no change names it again.
     memo.renames_left |= complete && bridge.any_renamed_here();
 }
 
+/// What a full walk that ended says of itself. `listed`: the account's list was in as it began. `read_all`: it read every
+/// folder. `shares_owed`: it saw a folder directly in "Shared with me" and began before a row said whose that is.
+#[derive(Clone, Copy)]
+struct Walked {
+    listed: bool,
+    read_all: bool,
+    shares_owed: bool,
+}
+
 /// 0.9.4: whether a full walk that ended says where every entry is: it left nothing for a next one, so what it did not
-/// find is not there. `listed`: the account's list was in as it began; else the walk is made again once it is. `read_all`: it read
-/// every folder.
+/// find is not there. When the account's list was not in as it began, the walk is made again once it is.
 ///
 /// One it could not read may hold an entry, so the walk is made again, [`UNREAD_WALKS_AGAIN`] times at most. After that
 /// it counts, or one folder this user may not open would keep new items out of Explorer for a quarter of an hour at
@@ -513,18 +530,23 @@ pub(crate) fn run_scan(
 /// that folder, but not at its row's place, gets a second one there, and once the folder can be read the first is a copy
 /// that was left behind (listed when it holds changes, never deleted). And when an item in it was renamed elsewhere
 /// under an older version, and its row's place has no entry then, it is taken for renamed here: its old name is sent.
-fn walk_is_complete(
-    bridge: &EngineBridge,
-    sync_root: &std::path::Path,
-    memo: &mut ScanMemo,
-    listed: bool,
-    read_all: bool,
-) -> bool {
+///
+/// 0.9.7: nor does one that saw the folder of a share before the list of shares was taken in once in this database: no row
+/// says whose that folder is. It is made again as many times. After that new items wait no longer, but no entry is taken
+/// for renamed here (`places_known`) before one more walk, once the list is in ([`ScanMemo::owe_shares`]). An account
+/// without shares has no such folder, and a database that knew the places before this version goes on as it did.
+fn walk_is_complete(bridge: &EngineBridge, sync_root: &std::path::Path, memo: &mut ScanMemo, walked: Walked) -> bool {
+    let Walked { listed, read_all, shares_owed } = walked;
     memo.owe_listed = !listed;
+    if memo.owe_shares && !shares_owed {
+        // The walks that waited for the list say nothing of the folders this one could not read.
+        memo.unread_walks = 0;
+    }
+    memo.owe_shares = shares_owed;
     if !listed || memo.owe_full || bridge.is_stopping() || !sync_root.is_dir() {
         return false;
     }
-    if read_all {
+    if read_all && !memo.owe_shares {
         memo.unread_walks = 0;
         return true;
     }
@@ -533,8 +555,18 @@ fn walk_is_complete(
         memo.owe_full = true;
         return false;
     }
-    tracing::info!(attempts = memo.unread_walks, "enumeration scan: a folder could not be read; the walk ended without it");
+    if !read_all {
+        tracing::info!(attempts = memo.unread_walks, "enumeration scan: a folder could not be read; the walk ended without it");
+    }
+    if memo.owe_shares {
+        tracing::info!(attempts = memo.unread_walks, "enumeration scan: the list of shares is not in; the walk ended without it");
+    }
     true
+}
+
+/// Whether the list of shares was taken in once in this database.
+fn shares_are_in(bridge: &EngineBridge) -> bool {
+    bridge.db().shares_were_listed().unwrap_or(false)
 }
 
 /// Whether `path` is in a backup folder that is not enabled now (`enabled`: the enabled ones; `None`: the settings
@@ -1104,6 +1136,9 @@ fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &cra
 /// delete there threw away a place, not the item: nothing is sent, and the item comes back at its new place, online
 /// only ([`came_from_an_old_place`]); unless a program's save put its newest bytes there. A name that is never sent (Word's
 /// `~WRL0001.tmp`) is where a program puts the original while it saves: see [`left_a_name_never_sent`].
+///
+/// 0.9.7: in the folder of a share the live row at `rel` counts only while the place says whose an entry is
+/// ([`place_decides`](crate::engine_bridge::place_decides)). Else the entry was a file that only had the name of an item.
 fn event_row(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -1140,7 +1175,22 @@ fn event_row(
             }
         })
     };
+    // A share's folder itself, deleted or taken out, comes back whatever it was. Under another name here it counts as the
+    // share's only when it was an ordinary one, and that share's alone.
+    let by_place = || -> Result<bool, rusqlite::Error> {
+        if !crate::shared_container::is_directly_in(rel) {
+            return crate::engine_bridge::place_decides(db, sync_root, rel);
+        }
+        let renamed = renamed_to.and_then(|to| crate::engine_bridge::relative_db_path(sync_root, to)).is_some();
+        Ok(!renamed
+            || !crate::state_db::FOLLOWS_PLACES
+            || (identity.is_none()
+                && crate::engine_bridge::shares_in(db, sync_root, rel)? == crate::engine_bridge::SharesIn::One))
+    };
     let Some(identity) = identity else {
+        if !by_place()? {
+            return Ok(None);
+        }
         let mut rows = live_at_rel()?;
         if rows.len() > 1 {
             // The entry of an item that is only online is a placeholder that names it.
@@ -1160,7 +1210,7 @@ fn event_row(
     // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
     // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
     // id has that id; neither gets here. Nor does the original of a kept copy: its item is gone.
-    if named.is_none() && id == identity && !db.is_kept_original(rel)? {
+    if named.is_none() && id == identity && !db.is_kept_original(rel)? && by_place()? {
         let mut files = live_at_rel()?;
         if let Some(file) = files.pop().filter(|_| files.is_empty())
             && !file.is_dir()
@@ -1169,6 +1219,9 @@ fn event_row(
         }
     }
     let Some(row) = named.filter(live) else {
+        if !by_place()? {
+            return Ok(None);
+        }
         // A folder can keep a trashed folder's identity while a live one has its place (populate.rs finds the name
         // taken; a failed revert). Once something of the live folder was put in it on this PC, or the app renames it,
         // it is the live one. Never for a file: its bytes are the trashed item's.

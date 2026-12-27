@@ -213,13 +213,12 @@ pub(super) fn trash_waits_for_its_create_conn(tx: &Connection, op: &PendingOpera
     )
 }
 
-/// Whether the change `op_id` is the first upload of a new file the account had no room for, or took no changes for, that is
-/// in the Trash here with its delete still in the queue: a Mac keeps the only copy for a put back
-/// ([`is_last_copy_in_trash_conn`]). Never once its completion is recorded: the account has the file then.
-pub(super) fn is_refused_new_file_in_trash_conn(conn: &Connection, op_id: &str) -> Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM operation_queue c JOIN files f ON f.file_id = c.file_id
-          WHERE c.op_id = ?1 AND c.kind IN ('upload_version', 'upload_file')
+/// A first upload of a new file the account had no room for, or took no changes for, that is in the Trash here with its
+/// delete still in the queue: the change of the file in `files`, the queue row in `operation_queue` as `c`. A Mac keeps
+/// the only copy for a put back ([`is_last_copy_in_trash_conn`]). Never once its completion is recorded: the account has
+/// the file then. Selected with `FROM` and `WHERE` together, to be joined with conditions of its own.
+pub(super) const REFUSED_IN_TRASH_SQL: &str = "FROM operation_queue c JOIN files f ON f.file_id = c.file_id
+          WHERE c.kind IN ('upload_version', 'upload_file')
             AND CASE WHEN json_valid(c.metadata_json)
                 THEN json_extract(c.metadata_json, '$.operation') END = 'create_file'
             AND c.last_error IN ('quota_exceeded', 'account_refused')
@@ -227,9 +226,13 @@ pub(super) fn is_refused_new_file_in_trash_conn(conn: &Connection, op_id: &str) 
             AND f.current_version <= 0 AND f.remote_updated_at <= 0
             AND EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = c.file_id AND t.kind = 'trash_file')
             AND NOT EXISTS (SELECT 1 FROM upload_resume r
-                             WHERE r.op_id = c.op_id AND r.completed_version IS NOT NULL))",
-    )?
-    .query_row(params![op_id], |row| row.get(0))
+                             WHERE r.op_id = c.op_id AND r.completed_version IS NOT NULL)";
+
+/// Whether the change `op_id` is the first upload of a new file the account had no room for, or took no changes for, that is
+/// in the Trash here with its delete still in the queue ([`REFUSED_IN_TRASH_SQL`]).
+pub(super) fn is_refused_new_file_in_trash_conn(conn: &Connection, op_id: &str) -> Result<bool> {
+    conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 {REFUSED_IN_TRASH_SQL} AND c.op_id = ?1)"))?
+        .query_row(params![op_id], |row| row.get(0))
 }
 
 /// What was in the Trash already in the folder `folder_id`, before its own delete marks the rest: each item (nothing of

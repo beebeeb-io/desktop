@@ -243,9 +243,13 @@ impl EngineBridge {
     }
 
     /// Copy `place` under a free name in its folder (or the nearest one above it that takes a new file), named as every
-    /// other copy that is kept beside an original. The copy and the SHA-256 of its bytes; `None`: there is none.
-    fn copy_held_beside(&self, sync_root: &Path, place: &Path, device: &str, hhmm: &str) -> Option<(PathBuf, String)> {
-        let dir = kept_copy_dir(&self.db, sync_root, place, &removed_folder_paths(&self.db, sync_root));
+    /// other copy that is kept beside an original. In a share's folder that is not certain to be its item's, the copy goes to
+    /// the top of the sync folder instead, as that of a deleted one does (`deleted_copy_dir`). The copy and the SHA-256 of its bytes; `None`: there is none.
+    pub(super) fn copy_held_beside(&self, sync_root: &Path, place: &Path, device: &str, hhmm: &str) -> Option<(PathBuf, String)> {
+        let mut dir = kept_copy_dir(&self.db, sync_root, place, &removed_folder_paths(&self.db, sync_root));
+        if !share_places::takes_a_copy_of(&self.db, sync_root, &dir, place).ok()? {
+            dir = sync_root.to_path_buf();
+        }
         let parent = match folder_at(&self.db, sync_root, &dir) {
             ParentFolder::Root => None,
             ParentFolder::Live(folder) => Some(folder),

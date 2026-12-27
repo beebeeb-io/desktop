@@ -208,6 +208,11 @@ pub(crate) use refused_deletes::{SharedReadOnly, take_untold, tell_refused};
 mod retry_rule;
 mod line_waits; // What a gone connection made wait is due once it is back.
 pub(crate) use line_waits::line_is_back;
+// 0.9.7: whose a folder directly in "Shared with me" is, by what is on disk.
+mod share_places;
+pub(crate) use share_places::{SharesIn, is_another_items_folder, is_no_row_there, place_decides, shares_in};
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use share_places::{folder_for_tests, share_folders};
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
@@ -220,7 +225,7 @@ pub(crate) use kept_refetch::queue_kept_step;
 #[cfg(target_os = "windows")]
 pub(crate) use kept_refetch::spawn_kept_batch;
 #[cfg(target_os = "macos")]
-pub(crate) use kept_refetch::{press_waits, spawn_finder_step};
+pub(crate) use kept_refetch::{kept_changed_by_a_press, press_waits, spawn_finder_step};
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };
@@ -391,6 +396,7 @@ mod tests {
     mod review_t3;
     mod scan;
     mod shared_2;
+    mod shared_places; // 0.9.7: two shares with one name on a PC.
     // Task 2523: another device's version reaches the copy on this PC; a held edit is never hydrated over.
     mod stale_2523;
     // The data loss of 2026-12-17: bytes the engine placed itself are never the person's change.
@@ -664,6 +670,7 @@ pub use meta_2::shared_roots_from_invite_response;
 
 mod meta_2;
 pub(crate) use meta_2::decrypt_shared_name_with_key;
+pub(crate) use meta_2::is_opening_name;
 pub use meta_2::parse_base_version_number;
 use meta_2::*;
 

@@ -169,7 +169,7 @@ fn a_rejected_write_keeps_the_connection_open_for_the_next_request() {
             .await
             .unwrap();
         let err = parse(&lines.next_line().await);
-        assert!(err["Error"]["message"].as_str().unwrap_or_default().contains("read-only"), "got {err}");
+        assert_eq!(err["Error"]["message"], crate::ipc_socket::shared_items::THIS_FOLDER, "got {err}");
         lines.client.write_all(b"\"GetSyncSummary\"\n").await.unwrap();
         let next = parse(&lines.next_line().await);
         assert!(next.get("SyncSummary").is_some(), "connection must still be usable: {next}");

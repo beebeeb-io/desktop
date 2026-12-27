@@ -162,10 +162,10 @@ impl DeviceRequestRefused {
 }
 
 /// What arrived from the approving device, opened. Every secret wipes on drop; no `Debug`.
-struct Received {
-    token: Zeroizing<String>,
-    key: Zeroizing<[u8; 32]>,
-    by: String,
+pub(super) struct Received {
+    pub(super) token: Zeroizing<String>,
+    pub(super) key: Zeroizing<[u8; 32]>,
+    pub(super) by: String,
 }
 
 /// The code the server issued, as read from its first answer.
@@ -238,7 +238,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The arriving session, in the engine's step and the press's turn (module doc, step 5). A refusal ends the new
     /// session at the server.
-    async fn install_device_session(
+    pub(super) async fn install_device_session(
         &self,
         turn: SessionGeneration,
         received: Received,

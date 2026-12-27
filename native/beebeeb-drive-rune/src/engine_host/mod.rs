@@ -1527,7 +1527,8 @@ fn remove_open_copies(temp: &Path) {
 /// system's own ([`SystemMacOpen`]), a test's stand-in.
 #[cfg(target_os = "macos")]
 pub(crate) trait MacOpenSteps: Send + Sync {
-    /// The row is shared with the account, or not known on this Mac: it has no place in Finder (ruling 1701).
+    /// The row is shared with the account while "Shared with me" is not in Finder, or not known on this Mac: it has no
+    /// place in Finder.
     fn shared(&self, db: &StateDb, id: &str) -> bool;
     /// Finder setup is `Ready`.
     fn ready(&self) -> bool;
@@ -1544,9 +1545,10 @@ pub(crate) trait MacOpenSteps: Send + Sync {
 
 /// Dm-91: the path a Mac hands an app for the file `id` at `path`: Finder's copy, made present by the system. Never a
 /// copy the engine decrypts (RC20's review: a shared file, or an open during setup, left the whole file in plain
-/// text in the temp folder and still said "Couldn't open"). A shared file is refused ("not available on this
-/// computer yet": the in-app viewer or the web app shows it); an open during setup waits for setup and is refused
-/// the same way when Finder is still not there. Blocks: the launch worker's, outside the launch lock.
+/// text in the temp folder and still said "Couldn't open"). A shared file is refused while "Shared with me" is not in
+/// Finder ("not available on this computer yet": the in-app viewer or the web app shows it); an open during setup waits
+/// for setup and is refused the same way when Finder is still not there. Blocks: the launch worker's, outside the
+/// launch lock.
 #[cfg(target_os = "macos")]
 fn mac_copy_to_open<C: CredentialStores>(
     steps: &dyn MacOpenSteps,
@@ -1983,6 +1985,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         }
         let (path, openable) = self.local(|db, sync_root| {
             let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
+            // A Mac opens and shows Finder's copy, so what is not in Finder is refused at the press.
+            #[cfg(target_os = "macos")]
+            crate::shell::platform::macos::macos_fp::open::refuse_shared(db, &entry.file_id)
+                .map_err(|_| ActionError::NotOnThisSystem)?;
             let path = file_ops::item_path_for(db, sync_root, &entry).map_err(map_drive_err)?;
             Ok((path, path_the_system_opens(db, sync_root, &item.id).is_ok()))
         })?;
@@ -2413,6 +2419,9 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         let path = self.local(|db, sync_root| match folder {
             Some(id) => {
                 let entry = file_ops::resolve(db, id).map_err(map_drive_err)?;
+                #[cfg(target_os = "macos")]
+                crate::shell::platform::macos::macos_fp::open::refuse_shared(db, &entry.file_id)
+                    .map_err(|_| ActionError::NotOnThisSystem)?;
                 let path = file_ops::item_path_for(db, sync_root, &entry).map_err(map_drive_err)?;
                 #[cfg(target_os = "macos")]
                 crate::shell::platform::macos::macos_fp::open::register_item(&path, id);

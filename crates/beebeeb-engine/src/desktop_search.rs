@@ -346,8 +346,8 @@ mod tests {
     }
 
     /// Task 1885 fix round 1 (I3): the results say which rows are shared with the person. A shared file is in the index
-    /// (the search finds it), but it is not in Finder, so the flag is what lets the quick-search overlay stop offering to
-    /// show it there. A shared root's CHILD is flagged too: its contract carries the namespace, not only the root's.
+    /// (the search finds it), but is in Finder only while the folder "Shared with me" is there, and quick search leaves
+    /// it out: the flag is what lets it. A shared root's CHILD is flagged too: its contract carries the namespace, not only the root's.
     #[test]
     fn test_1885_results_say_which_rows_are_shared_with_me() {
         use crate::state_db::Namespace;

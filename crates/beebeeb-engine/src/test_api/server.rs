@@ -850,7 +850,7 @@ mod tests {
         let calls = [
             with_token("GET", "/api/v1/sync/snapshot", Value::Null),
             with_token("GET", "/api/v1/auth/me", Value::Null),
-            with_token("POST", "/api/v1/clients/devices", json!({ "hostname": "fixture-pc" })),
+            with_token("POST", "/api/v1/clients/devices", json!({ "platform": "windows" })),
         ];
         // A message OPAQUE cannot read, for the fixture's email: OPAQUE's own 400, before and after the end.
         let sign_in_leg = post(

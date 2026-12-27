@@ -178,10 +178,10 @@ fn a_sign_out_removal_that_failed_is_owed_until_a_removal_is_confirmed() {
         src.contains("fn clear_removal_owed(&self) {\n        set_removal_owed(self.config_path().as_deref(), false);"),
         "a confirmed removal releases the saved debt"
     );
-    assert!(
-        src.contains("restore_removal_owed(config.as_ref());\n        let persisted"),
-        "the launch restores the debt before the driver is spawned"
-    );
+    let launch = &src[src.find("// Before the driver exists:").expect("the launch")..];
+    let restored = launch.find("restore_removal_owed(config.as_ref());").expect("the launch restores the debt");
+    let spawned = launch.find("spawn_with(").expect("the launch spawns the driver");
+    assert!(restored < spawned, "the launch restores the debt before the driver is spawned");
 }
 
 /// dm-90: a quit between a failed sign-out removal and the next sign-in keeps the debt, and the sign-in that clears
@@ -319,6 +319,8 @@ mod on_ports {
         state: Mutex<DomainState>,
         log: Log,
         fail_remove: AtomicBool,
+        /// The owed flag at the moment `remove` was called.
+        owed_at_remove: Mutex<Option<bool>>,
     }
 
     impl FpBridge for FakeBridge {
@@ -335,6 +337,7 @@ mod on_ports {
         }
         fn remove(&self) -> Result<DomainRemoval, RemovalFailure> {
             self.log.lock().unwrap().push("remove");
+            *self.owed_at_remove.lock().unwrap() = Some(removal_owed_now());
             if self.fail_remove.load(Ordering::SeqCst) {
                 return Err("the removal failed".to_string().into());
             }
@@ -365,6 +368,7 @@ mod on_ports {
                 state: Mutex::new(domain),
                 log: log.clone(),
                 fail_remove: AtomicBool::new(false),
+                owed_at_remove: Mutex::new(None),
             }),
             log,
         }
@@ -717,6 +721,38 @@ mod on_ports {
             .await;
             ready(&handle).await;
         });
+    }
+
+    /// A sign-out notes the debt before the removal starts, so a quit while it runs still gets it removed at the
+    /// next start; a confirmed removal releases it again.
+    #[test]
+    fn a_sign_out_owes_the_removal_while_it_runs() {
+        let _turn = debt_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.toml");
+        REMOVAL_OWED.store(false, Ordering::SeqCst);
+
+        let w = world_on_disk(SIGNED_IN, DomainState::NotRegistered, &path, false);
+        run(async {
+            let handle = start(&w);
+            ready(&handle).await;
+            *w.session.facts.lock().unwrap() = SessionFacts::default();
+            let config = path.clone();
+            let removing = handle.clone();
+            let removed = tokio::task::spawn_blocking(move || remove_on(&removing, Some(&config), Trigger::SignOut))
+                .await
+                .unwrap();
+            assert!(removed.is_ok(), "the removal worked");
+        });
+        assert_eq!(
+            *w.bridge.owed_at_remove.lock().unwrap(),
+            Some(true),
+            "owed when the removal was called"
+        );
+        assert!(
+            !removal_owed_now() && !owed_on_disk(&path),
+            "released once the removal worked"
+        );
     }
 }
 

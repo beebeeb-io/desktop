@@ -1013,18 +1013,18 @@ check("1697-T1: a raw daemon decimal fails decodeAnchor — the bug this fixes �
     try expect(WorkingSetStore.encodeDaemonAnchor("garbage-anchor") == nil, "an unparseable daemon anchor must never be handed to the system (callers keep the starting anchor)")
 }
 
-check("1701: working-set filter — the root container is always materialized; namespace ids are gone") {
+check("1701: working-set filter — the root container is always materialized; a namespace id only once it is listed") {
     let materialized: Set<String> = ["some-unrelated-folder"]
     try expect(
         WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: NSFileProviderItemIdentifier.rootContainer.rawValue, materialized: materialized),
         "changes under the root container must always be reported"
     )
-    // Task 1701: the synthetic namespace ids are no longer a Finder surface
-    // (one "Beebeeb" root). A change parented to one must be dropped.
+    // Task 1701: no namespace id is always materialized. "Shared with me" is a folder like any other (its changes
+    // pass once the system has listed it, SharedItemsTests.swift); the other three are no longer in Finder.
     for ns in ["namespace:my_files", "namespace:shared_with_me", "namespace:offline", "namespace:conflicts"] {
         try expect(
             !WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: ns, materialized: materialized),
-            "\(ns) is no longer enumerated (1701): its changes must be dropped by the working-set filter"
+            "\(ns) is not in the materialized set: its changes must be dropped by the working-set filter"
         )
     }
 }

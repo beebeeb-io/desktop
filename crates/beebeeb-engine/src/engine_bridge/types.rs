@@ -173,6 +173,8 @@ pub struct TransferLoopOutcome {
     /// The server refused the account for longer than a pause (a ban, or a wait above a minute): the step starts
     /// nothing more.
     pub refused_for_now: bool,
+    /// A change that was never sent left the queue with its rows: the lists here changed, and nothing was sent.
+    pub dropped: bool,
 }
 
 impl TransferLoopOutcome {
@@ -188,6 +190,7 @@ impl TransferLoopOutcome {
         self.account_refused |= one.account_refused;
         self.storage_country_refusals.extend(one.storage_country_refusals);
         self.refused_for_now |= one.refused_for_now;
+        self.dropped |= one.dropped;
     }
 }
 

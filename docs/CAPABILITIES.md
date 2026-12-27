@@ -17,11 +17,14 @@ core supplies shared crypto/protocol primitives.
 | History | Global dialog, Versions & conflicts | Global dialog, Files action | list_file_versions / restore_file_version / list_version_conflict_center |
 | Activity | No timeline; native compact menu falls back to Status | Home summary, Activity; Windows tray recent list | account_activity / account_activity_feed / desktop_file_overview; the tray: desktop_recent_files |
 | Notifications | Local preferences | Activity inbox, Settings preferences | account_notifications (read-only inbox; no mark-read handler registered) |
-| Recipient shares | Mac File Provider namespace; Shared.tsx unmounted | Filesystem read access, no administration page | list_shared_roots; EngineBridge shared metadata/decryption |
+| Recipient shares | Mac: the folder "Shared with me" in Finder, look only; Shared.tsx unmounted | Filesystem read access, no administration page | list_shared_roots; EngineBridge shared metadata/decryption |
 
 Preserve supported routes and File Provider behavior. Unsupported actions are
 absent, including deep-link entry points, with a web alternative. Do not expose
 the unfinished Shared.tsx. Share creation/invites stay in the web app (1243/1245).
+On a Mac, Finder has one root: the person's own files and, while something is
+shared with them, the folder "Shared with me", look only. `finder_shows_shared = false`
+in the settings file takes that folder out of Finder.
 
 Backend capabilities describe implemented support, not authenticated state or
 successful installation. File Provider and CFAPI availability do not mean the
@@ -212,7 +215,7 @@ shell's `lib.rs` (tag `desktop-v0.8.25`).
 | U59 | Tray context Open Beebeeb, Hide, Start at login, Quit | `show_main_app_window_impl`, window.hide, autostart manager, Tauri quit | Wired; process count/window visibility/autostart state |
 | U60 | Auth-expired banner Sign in again | `forceReauth`: on Windows/Linux `clear_session` then `open_onboarding_window`; on macOS `open_reauth_window` (R8) | Wired; Windows/Linux stop if clearing fails and the old account is never retained; macOS clears nothing, the same account keeps its keys, queue and Finder, and another account gets the switch warning |
 | U61 | Conflict window Keep mine/Keep theirs/Keep both | `conflict_content_preview`, `resolve_conflict(local/remote/both)` | Wired; exact queued operation and version bytes, W-lane durability |
-| U62 | Shared-with-me / share administration | `list_shared_roots` exists but Shared.tsx unmounted | Dead page/unoffered; recipient read/decrypt in engine/filesystem only; creation/invites in web app |
+| U62 | Shared-with-me / share administration | `list_shared_roots` exists but Shared.tsx unmounted | Dead page/unoffered; recipient read/decrypt in engine/filesystem, on a Mac also the folder "Shared with me" in Finder (look only); creation/invites in web app |
 | U63 | Error toasts close; modals Escape/backdrop/Cancel; disabled busy controls | ToastProvider/Modal/local state | Wired/local; focus returns correctly, duplicate submissions prevented |
 
 ### Native menu and keyboard checklist

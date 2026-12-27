@@ -2115,6 +2115,22 @@ fn cells_merge_into_the_sheet_by_place() {
     assert_eq!(sheet.anchors.len(), 1, "an anchor is listed once");
     assert_eq!(sheet.col_widths, vec![50.0; 3]);
     assert_eq!(sheet.row_heights, vec![16.0; 3]);
+    let read = sheet.read.as_ref().expect("a live sheet's read");
+    let held = |row: u32, col: u32| {
+        read.iter()
+            .any(|(a, b)| row >= a.row && row <= b.row && col >= a.col && col <= b.col)
+    };
+    for r in 0..=1 {
+        for c in 0..=1 {
+            assert!(held(r, c), "the first block's cell ({r}, {c}) is here");
+        }
+    }
+    for r in 1..=2 {
+        for c in 1..=2 {
+            assert!(held(r, c), "the second block's cell ({r}, {c}) is here");
+        }
+    }
+    assert!(!held(0, 2), "a cell outside every block is not here");
 }
 
 #[test]

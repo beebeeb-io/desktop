@@ -627,6 +627,7 @@ mod custody;
 mod files;
 pub(crate) use files::held_name_in;
 pub mod fp_listing;
+pub mod fp_shared;
 // Items an earlier version listed without the right to be moved, told to Finder again.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 mod fp_movable;
@@ -685,6 +686,7 @@ pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // 0.9.4: items whose entry in the sync folder is not where their row says.
 mod moved_places;
 mod shared_container;
+pub(crate) mod share_places; // 0.9.7: two shares whose rows have one place.
 pub use moved_places::{
     FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_can_begin, first_walk_owed, note_entry_gone, note_places_freed,
     take_places_freed,

@@ -85,11 +85,13 @@ enum WorkingSetStore {
     // MARK: - Materialized-set filter
 
     /// Container identifiers that are ALWAYS treated as materialized.
-    /// Task 1701: only the root container — Finder shows ONE root
-    /// ("Beebeeb"); the synthetic namespace roots that used to sit beside it
-    /// in this set are gone. Task 1698: the trash container joins it — a
-    /// SYSTEM container (never entering the system's materialized-set
-    /// enumeration), so changes parented at it are always reported.
+    /// Task 1701: only the root container. Finder shows one root, with the
+    /// person's own files and, while something is shared with them, the folder
+    /// "Shared with me", an item of the daemon like any other: it is in the
+    /// system's materialized set once Finder has listed it. Task 1698: the
+    /// trash container joins it, a SYSTEM container (never entering the
+    /// system's materialized-set enumeration), so changes parented at it are
+    /// always reported.
     static func alwaysMaterializedIdentifiers() -> Set<String> {
         [
             NSFileProviderItemIdentifier.rootContainer.rawValue,
@@ -104,12 +106,12 @@ enum WorkingSetStore {
     /// and the container enumeration of a LATER-materialized folder covers
     /// the gap (dataless-dir traversal re-enumerates against us).
     ///
-    /// Task 1701 exception: a row with NO parent on either side is a
-    /// ROOT-CHILD change. In state.db `files.parent_id` is NULL only for
-    /// items at the vault root (server root), so both-parents-nil means a
-    /// top-level create/modify — or a top-level DELETION, which carries no
-    /// item payload and whose old parent is gone with the row. The root is
-    /// always materialized, so report it.
+    /// Task 1701 exception: a row with NO parent on either side is reported.
+    /// In state.db `files.parent_id` is NULL for items at the vault root and
+    /// for what is directly in "Shared with me"; a change with an item brings
+    /// its parent from the item, so both-parents-nil is a DELETION of one of
+    /// those, which carries no item payload and whose old parent is gone with
+    /// the row. The root is always materialized, so report it.
     static func changeTouchesMaterialized(oldParent: String?, newParent: String?, materialized: Set<String>?) -> Bool {
         guard let materialized, !materialized.isEmpty else {
             // Fail open: an empty/unknown set means the working set is the

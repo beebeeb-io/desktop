@@ -52,7 +52,6 @@ pub struct RevokeAllResult {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClientDevice {
     pub id: String,
-    pub hostname: String,
     pub platform: String,
     #[serde(default)]
     pub bb_version: Option<String>,

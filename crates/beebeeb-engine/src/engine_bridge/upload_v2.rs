@@ -358,9 +358,7 @@ impl SharedMaterial {
     /// The item's new `name`, on its current record and in the type its sealed name carries. A name that only stands
     /// in for one this device could not read yet is not a new name: the item keeps the one it has.
     pub(super) fn seal_new_name(&self, name: &str) -> Result<String, EngineError> {
-        if is_placeholder_name(name)
-            || [ItemKind::File, ItemKind::Folder].iter().any(|kind| name == shared_claimed_name(kind))
-        {
+        if is_placeholder_name(name) || is_opening_name(name) {
             return Ok(self.name.clone());
         }
         let current = beebeeb_core::encrypt::decrypt_file_metadata_with_key(&self.key, &self.name)?;

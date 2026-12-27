@@ -1,18 +1,77 @@
-# Beebeeb Desktop 0.9.6 - what you change arrives sooner
+# Beebeeb Desktop 0.9.7 - what others share with you, in Finder
 
-0.9.6 is the sixth alpha of the native Beebeeb Drive app, and the biggest one so far. A change you make goes out within seconds, Undo of a deleted folder brings back all its files, small files no longer wait behind a large one when you set an upload limit, and a photo stands under the day it was taken. Much of the work went into speed, above all with very many files. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.7 is the seventh alpha of the native Beebeeb Drive app. On a Mac, the files and folders others share with you now stand in Finder, and if another Beebeeb app on that Mac is signed in, Drive can sign in with it. On a Mac and on Windows, some things that could go wrong when signing out, in a spreadsheet and in the list of what waits are repaired. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
+- **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
+- **Shared files (Mac):** a file somebody shared with you cannot be edited in the app yet.
 - **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
 - **"Not now":** when Beebeeb asks whether others may open a file and you choose Not now, that counts for this computer only.
 - **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now. Moving items between your own folders and somebody else's folder is not possible yet either.
 - **Files that are only online in OneDrive (Windows):** they are not backed up. The Backups page names what could not be backed up.
 - **Names with an unfinished ending (Windows):** a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed is listed as not sent. It keeps its old name in your account, and you can upload it as a new file from the list.
-- **Folders shared with you (Mac):** Finder does not show them. Open them in the app or on the web.
-- **Shared files (Mac):** a file somebody shared with you cannot be made available offline or edited in the app yet.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
+
+- **Shared with me in Finder (Mac).** Files and folders others share with you stand in a folder "Shared with me" in Beebeeb. A new version, another name or a deleted file from the owner shows there by itself, and a share that ends goes away. If you have a folder with that name yourself, it stays beside it with a few characters after its name, on this Mac only.
+- **Shared files offline (Mac).** Make available offline works for files and folders others share with you.
+- **Continue as (Mac).** When another Beebeeb app on your Mac is signed in, Drive's sign-in page shows that account. One press and Touch ID, or your Mac's password, signs you in, without your Beebeeb password or your 12 words. It never happens by itself, and signing out of one app leaves the other signed in. It works with versions of our other apps that have it too.
+
+### Bug Fixes / Hardening
+
+**Your account**
+
+- **Signing out:** it ends the session on our servers first, and when your computer's password store does not answer, Beebeeb says so and finishes at the next start.
+- **Signing out (Mac):** the Beebeeb folder leaves Finder also when Beebeeb was stopped halfway.
+- **Cancelling the deletion of your account:** it goes on when you leave the page, and says so when it did not work.
+
+**Files and sync**
+
+- **A folder whose list could not be read:** it is tried again. It never counts as an empty folder.
+- **"Back this up anyway":** your choice is kept from the moment you press.
+- **A new file you throw away before it was sent:** it no longer counts as waiting.
+- **What did not sync:** the number goes down as soon as nothing is left of a change.
+- **Open in another app (Mac):** it works from the preview too, and says what became of it.
+
+**Shared folders (Windows)**
+
+- **Folders shared with you under the same name:** the ones that showed as one folder in File Explorer get a place each. Did you add something there that was not sent yet? Then Beebeeb lists it: take it out of the folder, and each of them gets its own place.
+- **A share that ended:** what you added there and was not sent yet stays in that folder on your PC. A new share with that name gets a folder of its own.
+
+**Documents and sheets**
+
+- **Leaving a sheet right after Enter:** Beebeeb asks about the change you just typed.
+- **Sum, Average and Count:** they show once every selected cell is read.
+
+### Verification
+
+- Tests on macOS, on the final code: the sync engine's library 4211 pass / 0 fail (`test result: ok. 4211 passed`), app 4490 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4394 pass / 0 fail, app 4257 pass / 0 fail. On Windows: sync engine 4253 pass / 0 fail, two of them at the second try.
+- By hand on a Mac, with two test accounts: the update from 0.9.6, signing out and in, and 18 shared files and folders in Finder: opening and copying them, every way to change them refused, a rename, a new version and a delete by the owner, a share that ends and one that is left, offline without a connection, and an own folder with the same name. Continue as in both directions with Beebeeb Pass: the right address, cancelling signs nothing in, and signing out of one leaves the other signed in.
+- By hand on Windows 11, with two test accounts: the update from 0.9.5, folders shared under the same name that stood in one place, a new file among them, a share that ended and another with its name, a start with the list on the PC made anew, a file sent and one opened that was online only, signing out and in, and deleting an account asked for and cancelled. Every step was right.
+- Read and compiled, not tried by hand: the other repairs under Bug Fixes.
+- Not verified: Linux on real hardware.
+
+### Install / Update
+
+This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
+
+Coming from 0.8.25 on Windows:
+
+- All your Windows PCs need this update, so update each one. A Windows PC that still has 0.8.25 can no longer send changes to files that this version saved.
+- Was Beebeeb installed for all users of a PC? Windows asks for an administrator's permission, and this version is installed for you only. Other people on that PC no longer have Beebeeb until they install it themselves. Their files in Beebeeb stay.
+
+For Macs that still have Beebeeb 0.9.2 or older:
+
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
+
+For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+
+## The version before: 0.9.6
+
+0.9.6 was the biggest alpha so far: changes go out within seconds, and much of the work went into speed with very many files. What it could not do yet is on its own release page; what still applies is in the list above.
+
+### What's New in 0.9.6
 
 - **Changes go out within seconds.** What you save, rename or add is sent a few seconds later, where it could take half a minute. What waited for a connection goes as soon as the connection is back.
 - **Undo brings back the whole folder (Windows).** Undo in File Explorer after deleting a folder also brings back the files that were online only.
@@ -23,7 +82,7 @@
 - **Large folders open much faster in Finder (Mac),** and files from your other devices show their own kind, icon and app.
 - **A start at login is quiet (Mac).** Only the b in the menu bar shows, without a window.
 
-### Bug Fixes / Hardening
+### Bug Fixes / Hardening in 0.9.6
 
 **Sending and receiving**
 
@@ -72,7 +131,7 @@
 - **Backups:** Back up now, and a folder you add or switch on, start at once. A folder on a disk that is not connected no longer says that it is off.
 - **Copies for other apps (Windows):** when you open a file in another app, Beebeeb makes a read-only copy for it. Those copies are removed after 7 days.
 
-### Verification
+### Verification in 0.9.6
 
 - Tests: all existing tests of the engine, the app and the updater ran on Linux, on a Mac and, for the engine and the updater, on Windows. What was red asked for something that 0.9.6 does differently on purpose; those tests were adapted.
 - Tests on macOS, on the final code: sync engine 4264 pass / 0 fail (its library alone: `test result: ok. 4130 passed`), app 4484 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4309 pass / 0 fail, app 4252 pass / 0 fail. On Windows: sync engine 4186 pass / 0 fail.
@@ -81,102 +140,30 @@
 - Still not right, and no file is lost: a folder you put back from the Recycle Bin after its delete was sent is complete, but the files in it that were on your PC can stay without their green mark. A file you received through a file request cannot be edited in the app or in Finder yet. A large upload starts over when you quit Beebeeb or the computer sleeps for more than an hour. On a Mac, video and sound start only when the whole file is there.
 - Not verified: Linux on real hardware.
 
-### Install / Update
-
-This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
-
-Coming from 0.8.25 on Windows:
-
-- All your Windows PCs need this update, so update each one. A Windows PC that still has 0.8.25 can no longer send changes to files that this version saved.
-- Was Beebeeb installed for all users of a PC? Windows asks for an administrator's permission, and this version is installed for you only. Other people on that PC no longer have Beebeeb until they install it themselves. Their files in Beebeeb stay.
-
-For Macs that still have Beebeeb 0.9.2 or older:
-
-On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
-
-For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
-
-## The version before: 0.9.5
-
-0.9.5 was about many small files, and about adding to folders others share with you. What it could not do yet is on its own release page; what still applies is in the list above.
-
-### What's New in 0.9.5
-
-- **Add to a folder somebody else shared.** With "Can edit", new files and folders you put there are sent, and the others can open them. New files and folders that 0.9.4 kept on your computer for this reason are tried again by themselves.
-- **Files come back out of Finder's Trash (Mac).** Drag a file out of Finder's Trash into a Beebeeb folder and it comes back in your account too, in that folder. For a folder, use Restore in Beebeeb's own Trash.
-- **Small files go side by side.** Many small files are sent a few at a time instead of one by one, and changes from your other devices come in while a long upload runs.
-- **Backups of folders that were moved (Windows).** When OneDrive or you moved Desktop, Documents or Pictures, Beebeeb asks which copy to back up. The Backups page says what waits and names what could not be backed up.
-- **A click on a notification opens what it is about (Mac).** That is Activity or Home.
-- **An update tells you it is there.** You see it in the window, not only in Settings, and one press installs it.
-
-### Bug Fixes / Hardening in 0.9.5
-
-**Shared folders**
-
-- **Names:** a folder shared with you shows its real name in Shared.
-- **Links:** Copy link never makes a new link, a link to a folder made on the web is listed, and Stop sharing says so when a link could not be ended.
-- **Who can open it:** the details say how an item is shared only when Beebeeb knows it.
-- **A newer version you cannot open:** a shared file says so, instead of showing the older version as if it were the latest.
-- **Deleting in somebody else's folder:** when Undo in the app could not bring the item back, Beebeeb asks the first time, because it goes for everybody.
-
-**Deleting, moving and renaming**
-
-- **Deletes (Windows):** a delete in File Explorer that Windows did not report is noticed at the next check.
-- **Putting back (Windows):** when a folder you put back was deleted for good on another device, its files stay on your PC and are sent as new.
-- **Put back after a rename elsewhere (Windows):** the renamed file arrives at once, and the one you put back is sent as a new file.
-- **Programs that save through a backup copy (Windows):** such a save no longer renames the file in your account or moves it to the Trash.
-- **Names such as `.tmp` and `.part`:** renaming or moving a file that is in your account already is sent, also when its name ends like that.
-- **A new file you throw away before it was sent (Mac):** it stays thrown away, also when your storage is full.
-- **A file sent into a folder that is in the Trash (Mac):** it says why it waits, and goes on when the folder is back.
-- **A move into a folder your account refuses (Mac):** it is no longer undone after some hours.
-
-**Everything else**
-
-- **Partly downloaded files (Windows):** a file that does not open because part of it is missing is listed under This PC, with Download again.
-- **Very many files:** Settings, Photos and the sidebar read much less, renaming a large folder on another device takes less work here, and a window in which nothing happens draws only what changed.
-- **Coming from 0.8.25 (Windows):** the first start shows a window while your list of files gets its new form, folder backups stay on, and changes the older version could not send are sent or listed with their reason.
-- **Sync notice:** it no longer says "Up to date" while changes found during a pause still wait for you.
-- **Dark mode, dates and sizes:** the same greys as the other Beebeeb apps, and one way of writing dates and sizes on every page.
-- **Clearer words:** about your master key, encryption and signing in a new device.
-- **Menus and names (Mac):** menus show the keys as they are on a Mac, and a new sign-in carries the name of this Mac instead of "This computer".
-
-### Verification in 0.9.5
-
-- Tests: all existing tests of the engine, the app and the updater ran on Linux, on a Mac and for the engine on Windows. They stopped one serious fault: an app without any data counted as holding the data of another account, so signing in on a new computer was refused. It is repaired. Most of the other red ones asked for older words and rules.
-- Tests on macOS, on the final code: sync engine 4186 pass / 0 fail (its library alone: `test result: ok. 4052 passed`), app 4455 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4229 pass / 0 fail, app 4212 pass / 0 fail. On Windows: sync engine 4108 pass / 0 fail.
-- By hand on Windows 11, with a second device on the same account: the update from 0.9.4 with 4,898 files and folders (still signed in, the same files, a change sent), and 62 steps with saves, renames, moves, deletes, undo, two devices at once, the app closed or stopped half way, no connection, a lost sync folder and a shared folder with "Can edit". 57 were right. One was repaired after it: a file that is only online, renamed on another device, was downloaded.
-- By hand on a Mac: the update from 0.9.4, signing out and in with another account, a new install, a file out of Finder's Trash, a full account and a click on a notification. No file, key or sign-in was lost. Finder has no Put Back for files from Beebeeb, and a folder can't be dragged out of its Trash. Adding files to a folder somebody else shared was tried by hand on Windows only.
-- Not right in 0.9.5, and no file was lost: Undo of a deleted folder on Windows did not bring back files that were online only, and a file with a name that Windows does not allow, moved to another folder on the PC, stayed where it was in your account.
-- Not verified: Linux on real hardware.
-
-<!-- app-notes 0.9.6
+<!-- app-notes 0.9.7
 - All your PCs need this update: update each one.
 - Was Beebeeb installed for all users of a PC? Windows asks for an administrator's permission, and other people on that PC install Beebeeb themselves.
-- Changes you make are sent within seconds.
-- Windows: Undo of a deleted folder brings back all its files.
-- With an upload limit, small files go beside a large one.
-- Photos you add stand under the day they were taken.
-- A photo opens at once and then sharpens.
-- Mac: large folders open much faster in Finder.
-- Mac: a start at login shows only the b in the menu bar.
-- New folders you move into a shared folder are sent.
-- Signing in again asks for your password once.
-- Less work for your computer with very many files.
+- Mac: what others share with you stands in Finder, in "Shared with me". You can open and copy it there.
+- Mac: shared files can be made available offline.
+- Windows: folders shared with you under the same name get a place each.
+- Mac: signed in to another Beebeeb app? Continue with that account, with Touch ID.
+- Signing out ends your session on our servers first.
+- Cancelling the deletion of your account goes on when you leave the page.
+- A sheet asks about what you typed last when you leave it.
+- What waits to be sent is counted right after you throw a new file away.
 -->
 
 <!-- changelog
-title: Desktop 0.9.6: what you change arrives sooner
-date: 2026-12-26
+title: Desktop 0.9.7: what others share with you, in Finder
+date: 2026-12-27
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.6
-summary: The sixth alpha of the native app: changes are sent within seconds, Undo brings back a whole folder, and photos stand under the day they were taken.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.7
+summary: The seventh alpha of the native app: on a Mac, shared files and folders stand in Finder, and Drive can sign in with another Beebeeb app that is signed in.
 new:
-- Photos you add stand under the day they were taken
-- Undo in File Explorer brings back all files of a deleted folder
+- Shared with me in Finder on a Mac, to open and copy
+- Continue with the account of another Beebeeb app on your Mac
 improved:
-- Changes you make are sent within seconds
-- With an upload limit, small files go beside a large one
-- Photos open at once, and large folders open faster in Finder
-- Less work for your computer with very many files
+- Shared files can be made available offline on a Mac
+- Signing out ends your session on our servers first
 note: Alpha channel only.
 -->

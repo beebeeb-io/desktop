@@ -63,6 +63,7 @@ pub fn board() -> SheetView {
         col_widths: COL_WIDTHS.to_vec(),
         row_heights: vec![ROW_HEIGHT; ROWS],
         cells,
+        read: None,
         // B2:B9.
         selection: Some((Cell { row: 1, col: 1 }, Cell { row: 8, col: 1 })),
         // B10.

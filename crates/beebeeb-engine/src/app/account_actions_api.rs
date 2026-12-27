@@ -122,8 +122,8 @@ impl<C: CredentialStores> Engine<C> {
     /// store and memory ([`Engine::sign_out_keeping_local_data`]). The check and the sign-out are ONE hold of the
     /// engine's step lock: a session that moved on since the press (another sign-in, another account) is never
     /// signed out by a press made under the one before ([`ActionError::NotSignedIn`], nothing done).
-    /// [`ActionError::Failed`]: the engine did not confirm its stop or the credential store could not be cleared;
-    /// still signed in.
+    /// [`ActionError::Failed`]: the engine did not confirm its stop (still signed in), or the credential store could
+    /// not be cleared (the session is ended on the server all the same).
     pub fn sign_out_for(&self, session: SessionGeneration) -> Result<(), ActionError> {
         self.sign_out_for_as(session, false)
     }

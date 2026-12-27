@@ -144,10 +144,10 @@ fn keep_on_this_pc_of_a_twin_is_refused_and_writes_nothing() {
     });
 }
 
-/// On a Mac a kept copy is Finder's, and what another person shares is not in Finder: keeping it is refused and writes
-/// nothing. Releasing one an earlier build kept still works, and another system keeps it as before.
+/// On a Mac a kept copy is Finder's: what another person shares is kept only while Finder has the folder "Shared with
+/// me". Without it keeping is refused and writes nothing, and releasing still works. Another system always keeps it.
 #[test]
-fn on_a_mac_an_item_another_person_shares_is_not_kept() {
+fn on_a_mac_an_item_another_person_shares_is_kept_only_while_finder_has_its_folder() {
     use crate::state_db::Namespace;
     let dir = tempfile::tempdir().unwrap();
     let sync_root = tempfile::tempdir().unwrap();
@@ -166,4 +166,11 @@ fn on_a_mac_an_item_another_person_shares_is_not_kept() {
     assert_eq!(kept(), 1);
     crate::file_provider_port::with_finder_copies(Default::default(), || keep(false).expect("released"));
     assert_eq!(kept(), 0);
+    assert!(db.settle_fp_shared(true).unwrap());
+    crate::file_provider_port::with_finder_copies(Default::default(), || keep(true).expect("kept in Finder"));
+    assert_eq!(kept(), 1);
+    assert!(db.settle_fp_shared(false).unwrap());
+    crate::file_provider_port::with_finder_copies(Default::default(), || {
+        assert_eq!(keep(true).err().as_deref(), Some(super::NOT_IN_FINDER), "the folder went");
+    });
 }

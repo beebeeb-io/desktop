@@ -176,6 +176,7 @@ cannot
 cap
 capped
 capture
+card
 carries
 category
 certain
@@ -200,6 +201,7 @@ checked
 checks
 child
 children_ms
+choice
 chosen
 chunk
 chunk_count
@@ -452,6 +454,7 @@ finder_ms
 fine
 finish
 finished
+finishes
 fired
 first
 first-listing
@@ -613,6 +616,7 @@ keeps
 kept
 kept-folder
 key
+key-store
 keys
 kind
 known
@@ -774,6 +778,7 @@ not_moved
 not_queued
 not_there
 not_wholly_on_disk
+note
 noted
 nothing
 notice
@@ -1186,6 +1191,8 @@ shard
 shards
 share
 shared
+shared_look_only
+shares
 shell
 shell_id
 show
@@ -1338,6 +1345,7 @@ timeout
 timing
 to
 toast
+together
 toggle
 token
 tokio
@@ -1368,6 +1376,7 @@ true_size_bytes
 try
 trying
 ttl
+turn
 turn-off
 turned
 turned_off

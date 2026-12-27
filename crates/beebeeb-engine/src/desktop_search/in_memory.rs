@@ -17,8 +17,8 @@ pub struct LocalSearchRecord {
     pub status: String,
     pub size_bytes: i64,
     pub modified_at: i64,
-    /// A row of the `SharedWithMe` namespace. Shared content is webapp-only by ruling 1701: it is not in Finder, so
-    /// quick search must not offer to show it there (task 1885, I3).
+    /// A row of the `SharedWithMe` namespace. Finder has it only while the folder "Shared with me" is there; quick
+    /// search leaves shared items out (task 1885, I3).
     pub shared_with_me: bool,
 }
 

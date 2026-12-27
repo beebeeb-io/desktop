@@ -20,6 +20,11 @@ fn retry_after_of(headers: &reqwest::header::HeaderMap, now: chrono::DateTime<ch
     Some(u64::try_from((at.with_timezone(&chrono::Utc) - now).num_seconds()).unwrap_or(0))
 }
 
+/// The `files` array of a listing answer: a missing or non-array field is an error, never an empty folder.
+pub(super) fn files_of(body: &serde_json::Value) -> Result<Vec<serde_json::Value>, DesktopApiError> {
+    body["files"].as_array().cloned().ok_or(DesktopApiError::InvalidListResponse)
+}
+
 impl ApiClient {
     /// `GET /api/v1/files[?parent_id=...]` — returns the children of a
     /// folder (or the root if `parent_id` is `None`). Each entry is a
@@ -44,7 +49,7 @@ impl ApiClient {
         // inside `send_with_retry`, so it must NOT be added here.
         let resp = self.send_with_retry(|| self.client.get(&url)).await?;
         let body: serde_json::Value = resp.json().await?;
-        Ok(body["files"].as_array().cloned().unwrap_or_default())
+        Ok(files_of(&body)?)
     }
 
     /// `GET /api/v1/sync/snapshot` — the ENTIRE non-trashed tree + the latest
@@ -207,7 +212,7 @@ impl ApiClient {
             });
             let resp = self.send_with_retry(|| self.client.get(&url)).await?;
             let body: serde_json::Value = resp.json().await?;
-            let files = body["files"].as_array().cloned().unwrap_or_default();
+            let files = files_of(&body)?;
             out.extend(files);
             if out.len() > HARD_CAP {
                 return Err(DesktopApiError::ListingTooLarge {

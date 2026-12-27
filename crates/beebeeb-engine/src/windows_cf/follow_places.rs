@@ -19,9 +19,11 @@ use windows::Win32::Storage::FileSystem::{
 /// number. Returns how many lines ended: their rows may need an entry now. Under the tick's pull lock, off the
 /// async workers; the placeholder passes wait (`placed_memo`), so no entry is made for an item halfway.
 pub fn follow_moved_places(sync_root: &Path) -> usize {
-    let Some(bridge) = super::bridge() else {
-        return 0;
-    };
+    super::bridge().map_or(0, |bridge| follow_for(&bridge, sync_root))
+}
+
+/// [`follow_moved_places`] for `bridge`.
+pub(super) fn follow_for(bridge: &crate::engine_bridge::EngineBridge, sync_root: &Path) -> usize {
     let _no_placeholder_pass = super::placed_memo();
     let disk = SyncFolder {
         root: sync_root,

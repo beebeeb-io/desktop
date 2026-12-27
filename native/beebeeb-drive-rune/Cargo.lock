@@ -534,7 +534,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "beebeeb-api"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "beebeeb-core",
  "beebeeb-types",
@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "beebeeb-backup"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "beebeeb-core",
  "beebeeb-types",
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "beebeeb-client"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "base64 0.23.1",
  "beebeeb-api",
@@ -577,9 +577,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "beebeeb-continue"
+version = "0.3.0"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
+dependencies = [
+ "base64 0.23.1",
+ "beebeeb-core",
+ "core-foundation 0.10.1",
+ "getrandom 0.4.3",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-local-authentication",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "beebeeb-core"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -669,6 +691,7 @@ dependencies = [
  "beebeeb-api",
  "beebeeb-backup",
  "beebeeb-client",
+ "beebeeb-continue",
  "beebeeb-core",
  "beebeeb-sync",
  "beebeeb-transfer",
@@ -723,7 +746,7 @@ dependencies = [
 [[package]]
 name = "beebeeb-sync"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "beebeeb-core",
  "beebeeb-types",
@@ -741,7 +764,7 @@ dependencies = [
 [[package]]
 name = "beebeeb-transfer"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "beebeeb-core",
  "beebeeb-types",
@@ -756,7 +779,7 @@ dependencies = [
 [[package]]
 name = "beebeeb-types"
 version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=be4de7c30fd77e8d8f12e4578c8d2306d59e790a#be4de7c30fd77e8d8f12e4578c8d2306d59e790a"
+source = "git+https://github.com/beebeeb-io/core?rev=63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe#63bd90ea2c75f9bfbaf2bc4ef0008f942f1f88fe"
 dependencies = [
  "serde",
  "uuid",

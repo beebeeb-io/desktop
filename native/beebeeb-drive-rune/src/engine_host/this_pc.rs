@@ -697,6 +697,19 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
     }
     // A change that did not sync is in the history too, at the time it was queued: Try again reaches it from both.
     history.extend(problems.iter().filter(|(at, _)| *at >= since || *at == 0).cloned());
+    // A new file in the Trash here (a Mac) that was never sent: nothing to repair, so it is no problem and in no count, but
+    // deleting it there for good ends its only copy.
+    for c in queue.iter().filter(|c| c.in_trash && !c.backup) {
+        let Some(words) = status::reason_for(c) else { continue };
+        let name = c.path.trim_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+        let what = What::Failed {
+            problem: c.id.clone(),
+            reason: Reason::Said(words),
+            exits: Vec::new(),
+        };
+        let n = history.len();
+        history.push((c.queued_at, change(None, &name, what, c.queued_at, n)));
+    }
     history.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
 
     let (kept, kept_files) = kept(db, &backups)?;

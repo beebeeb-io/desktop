@@ -8,7 +8,8 @@
 //!   the app's; a kind AVFoundation reads is a [`Shower::Player`] one, a kind Quick Look previews a
 //!   [`Shower::QuickLook`] one; any other kind keeps the page with the other apps (dm-63). A player kind is asked
 //!   again of the file itself (`AVURLAsset.isPlayable`) once the file is there.
-//! - **Finder's copy first** (dm-74, [`Finder`]): the account's own file has a place in Finder, and the system is
+//! - **Finder's copy first** (dm-74, [`Finder`]): the account's own file, and one shared with it while
+//!   "Shared with me" is in Finder, has a place there, and the system is
 //!   handed THAT file by its URL. The app decrypts nothing, copies nothing and reads none of it into memory. A file
 //!   that is only in the cloud is first asked of the File Provider (the whole file, the one download Finder's own
 //!   open would make, through dm-75's one call `macos_fp::materialise`); the page shows how far it is, and a
@@ -16,8 +17,8 @@
 //!   reason, and in the log. The security scope of Finder's URL lasts as long as
 //!   the port's read call does, so the worker's thread stays inside that call for as long as the file is on screen
 //!   ([`FinderCopy`]); leaving the file lets the thread go.
-//! - **The temp copy** (dm-70) is only for a file Finder holds no place for (Beebeeb is not in Finder, a file shared
-//!   with the account): the decrypted bytes are written where Files' Open puts its own (`<temp>/beebeeb-open/`, here
+//! - **The temp copy** (dm-70) is only for a file Finder holds no place for (Beebeeb is not in Finder, or a file shared
+//!   with the account while that folder is not there): the decrypted bytes are written where Files' Open puts its own (`<temp>/beebeeb-open/`, here
 //!   `<id>.preview/<name>`, the folder 0700 and the file 0600). Those bytes pass through memory, so the limit is a
 //!   document's ([`PREVIEW_MAX`]); a larger file gets the page that says so, and nothing of it is downloaded.
 //! - **In the window:** the seam hosts a view ([`Host::embed`]: `AVPlayerView`, `QLPreviewView`) and the viewer's

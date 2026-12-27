@@ -162,6 +162,13 @@ impl EngineBridge {
             {
                 *not_sent = Some(NotSentHere::UnfinishedName);
             }
+            // One a program left in the folder of several shares keeps them together: the person sees which file it is.
+            if is_left_out_only_when_new(&file_name)
+                && crate::unknown_check::entry_identity_at(path) == EntryIdentity::NotPlaceholder
+                && matches!(self.shares_around(sync_root, path), Ok(SharesIn::Several))
+            {
+                *not_sent = Some(NotSentHere::TwoShares);
+            }
             tracing::debug!("classify_local_path: rejected ignored/temp filename");
             return LocalPathVerdict::Skip;
         }
@@ -263,6 +270,29 @@ impl EngineBridge {
                 {
                     return LocalPathVerdict::Skip;
                 }
+                // Nor one in a share's folder that names another item, or that several shares have: nothing of this row is
+                // known to have been here, so the file is not a change of it.
+                if matches!(existing.status, FileStatus::CloudOnly | FileStatus::Local)
+                    && !existing.is_dir()
+                    && !matches!(place_decides(&self.db, sync_root, &rel), Ok(true))
+                {
+                    let unknown_here = self.db.nothing_known_here(&existing.file_id).unwrap_or(true)
+                        || self.db.placeholder_is_elsewhere(&existing.file_id).unwrap_or(true);
+                    let several = self.shares_around(sync_root, path);
+                    if unknown_here && matches!(several, Ok(SharesIn::Several)) {
+                        *not_sent = Some(NotSentHere::TwoShares);
+                        return LocalPathVerdict::Skip;
+                    }
+                    if (unknown_here || existing.status == FileStatus::CloudOnly)
+                        && !matches!(is_another_items_folder(&self.db, sync_root, &rel), Ok(false))
+                    {
+                        *not_sent = Some(NotSentHere::NoFolder);
+                        return LocalPathVerdict::Skip;
+                    }
+                    if unknown_here && !matches!(several, Ok(SharesIn::One)) {
+                        return LocalPathVerdict::Skip;
+                    }
+                }
                 return self.classify_tracked_edit(path, existing, os_in_sync);
             }
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
@@ -272,6 +302,9 @@ impl EngineBridge {
                     rows,
                     "sync folder: several synced files share one path and its bytes are none of them; kept on this PC, not sent"
                 );
+                if matches!(self.shares_around(sync_root, path), Ok(SharesIn::Several)) {
+                    *not_sent = Some(NotSentHere::TwoShares);
+                }
                 return LocalPathVerdict::Settled;
             }
             Ok(RowAtPath::NotWhollyOnDisk) => {
@@ -307,6 +340,20 @@ impl EngineBridge {
             }
             tracing::debug!("classify_local_path: rejected Cloud Files placeholder");
             return LocalPathVerdict::Skip;
+        }
+
+        // A folder that is the place of two shares takes nothing new until each has its own.
+        match self.shares_around(sync_root, path) {
+            Ok(SharesIn::One) => {}
+            Ok(SharesIn::Several) => {
+                *not_sent = Some(NotSentHere::TwoShares);
+                return LocalPathVerdict::Skip;
+            }
+            Ok(SharesIn::NotKnown) => return LocalPathVerdict::Skip,
+            Err(e) => {
+                tracing::warn!(error = %e, "classify_local_path: whose a folder is could not be read; skipping to be safe");
+                return LocalPathVerdict::Skip;
+            }
         }
 
         // parent_id resolution: a survivor at `<parent_dir>/<name>`. If the parent
@@ -486,7 +533,11 @@ impl EngineBridge {
                 }
                 // An id nothing here knows: its place says which file it is.
                 let unknown = match identity {
-                    EntryIdentity::Names(id) => item_by_place(&self.db, id, rel),
+                    EntryIdentity::Names(id) => match place_decides(&self.db, sync_root, rel) {
+                        Ok(true) => item_by_place(&self.db, id, rel),
+                        Ok(false) => Ok(ByPlace::No),
+                        Err(e) => Err(e),
+                    },
                     _ => Ok(ByPlace::No),
                 };
                 match unknown {

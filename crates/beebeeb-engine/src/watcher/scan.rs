@@ -384,6 +384,8 @@ pub struct ScanMemo {
     pub(super) owe_full: bool,
     /// 0.9.4: a full walk began before the account's list was in: one more is owed once it is, not every tick until then.
     pub(super) owe_listed: bool,
+    /// 0.9.7: a full walk saw folders of shares before the list of shares was in: one more is owed once it is.
+    pub(super) owe_shares: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
     /// 0.9.4: the folders of this run, for the ones made or deleted on this PC.
@@ -395,7 +397,7 @@ pub struct ScanMemo {
     pub(super) asked_folders: HashMap<PathBuf, (u64, String)>,
     /// 0.9.4: more renames were found than one pass sends.
     pub(super) renames_left: bool,
-    /// 0.9.4: full walks in a row that could not read every folder.
+    /// 0.9.4: full walks in a row that could not read every folder, or (0.9.7) began before the list of shares was in.
     pub(super) unread_walks: u32,
 }
 
@@ -581,6 +583,7 @@ pub fn scan_tick(
     let full = backstop
         || memo.owe_full
         || ((memo.owe_listed || bridge.wants_a_walk_for_an_entry()) && list_is_in())
+        || (memo.owe_shares && super::shares_are_in(bridge))
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);
     if full {
@@ -590,6 +593,7 @@ pub fn scan_tick(
             None if changes == Changes::Unknown => "changes unknown",
             None if backstop => "due by time",
             None if memo.owe_listed && list_is_in() => "list in",
+            None if memo.owe_shares && super::shares_are_in(bridge) => "list in",
             None if bridge.wants_a_walk_for_an_entry() && list_is_in() => "entry missing",
             None => "backup folders changed",
         };

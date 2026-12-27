@@ -22,6 +22,16 @@ const WITH_IT_SQL: &str = "WITH RECURSIVE moved(id) AS (
           WHERE NOT EXISTS (SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id))
      SELECT id FROM moved";
 
+/// [`StateDb::placeholder_is_gone`] for a writer inside its own transaction.
+pub(super) fn placeholder_is_gone_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "UPDATE files SET minted_version_number = {NO_NUMBER}
+         WHERE minted_version_number IS NOT {NO_NUMBER} AND file_id IN ({WITH_IT_SQL})"
+    ))?
+    .execute(params![file_id])?;
+    Ok(())
+}
+
 impl StateDb {
     /// The base an upload of such a file is sent with: the number of the version its placeholder was made from, so the
     /// server refuses it when the file moved on. Only where no byte of the server's was ever on this PC for `file_id`:
@@ -73,6 +83,29 @@ impl StateDb {
         )
     }
 
+    /// Whether nothing says that the server's file `file_id` was ever at its place on this PC: no content of it is known, and
+    /// no placeholder was made there from a known version. An ordinary file there need not be a change of it.
+    pub(crate) fn nothing_known_here(&self, file_id: &str) -> Result<bool> {
+        let never_placed: bool = self.0.lock().expect("state_db mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'file'
+               AND status IN ('cloud_only', 'local', 'error') AND local_hash IS NULL AND local_base_version = 0
+               AND fetched_min_version = -1)",
+            params![file_id],
+            |row| row.get(0),
+        )?;
+        Ok(never_placed || (self.never_had_bytes(file_id)? && self.base_under_plain_file(file_id)?.is_none()))
+    }
+
+    /// Whether the placeholder of `file_id` is known to be gone, or not to be at its row's place ([`follow_the_place`]).
+    pub(crate) fn placeholder_is_elsewhere(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND minted_version_number <= 0)",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
+
     /// The placeholder of `file_id` is at its row's place, a folder's with what is in it: what stands there is what was
     /// made from the recorded version, so the number counts again ([`follow_the_place`]).
     pub fn placeholder_came_along(&self, file_id: &str) -> Result<()> {
@@ -82,15 +115,7 @@ impl StateDb {
     /// The placeholder of `file_id` is gone, a folder's with what was in it: no file is one that was put over it. Said
     /// before its line goes.
     pub fn placeholder_is_gone(&self, file_id: &str) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
-            &format!(
-                "UPDATE files SET minted_version_number = {NO_NUMBER}
-                 WHERE minted_version_number IS NOT {NO_NUMBER} AND file_id IN ({WITH_IT_SQL})"
-            ),
-            params![file_id],
-        )?;
-        Ok(())
+        placeholder_is_gone_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
     }
 
     /// The placeholder of `made` was created now, from that row as the pass read it: its version's number is recorded.

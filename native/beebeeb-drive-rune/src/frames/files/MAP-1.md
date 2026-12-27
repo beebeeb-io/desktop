@@ -37,6 +37,7 @@ Modules 1–40, sorted by path.
 | `mod.rs` | The Files frames: the list with its menus, selection, toasts and details (`FRAMES.md` is the checklist). | has_in_front, view |
 | `names.rs` | The rules for a file's or a folder's name (DW-0410, DW-0410b), the same for Rename, New folder and a move into a folder that already has the | — |
 | `nav.rs` | Back, Forward and the enclosing folder of the Files window, as the toolbar's arrows and the keys take them: one place for the steps and for | — |
+| `offer_tests.rs` | Only what is true and what works is shown: no "Shared" facts the source does not have, and Share and Copy link only where the engine can do | — |
 | `offline_progress_tests.rs` | Make available offline: the status bar names the running download, and the row shows its progress. | — |
 | `open_in_app_tests.rs` | w29: every open from inside the app goes to the app's own viewer first. | — |
 | `open_with_menu.rs` | DW-1562: Open With, for a Word, Excel or PowerPoint file the Office viewer shows (decision D-OV-14). | — |
@@ -45,4 +46,3 @@ Modules 1–40, sorted by path.
 | `pins.rs` | Pinned folders in the Files window: "Pin to sidebar" / "Unpin from sidebar" in the file menu and the Details pane, and a pinned folder opene | MAX_PINS |
 | `pins_tests.rs` | Pinned folders: Pin to sidebar / Unpin from sidebar in the file menu, the sidebar's Pinned list, the limit. | — |
 | `preview.rs` | Preview in the window (DW-0408), and what it says of a file it cannot show (DW-0408b). | — |
-| `preview_panel_tests.rs` | The Preview panel over a source that answers later (as the engine's does): the panel says it is getting the preview, then shows the page or | — |

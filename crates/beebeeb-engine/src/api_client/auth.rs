@@ -163,20 +163,18 @@ impl ApiClient {
 
     /// `POST /api/v1/clients/devices` — register (UPSERT) THIS device.
     ///
-    /// The server upserts on `(user_id, hostname, platform)`, so calling this
+    /// The server upserts on `(user_id, platform)`, so calling this
     /// repeatedly on every login/relaunch is safe and just refreshes
-    /// `last_seen` + `bb_version`. Goes through `send_with_retry` so a transient
+    /// `last_seen` + `bb_version`. The computer's name is not sent. Goes through `send_with_retry` so a transient
     /// 429 during a busy login doesn't drop the registration. Returns the device
     /// row (the caller needs `id` to open a sync session).
     pub async fn register_device(
         &self,
-        hostname: &str,
         platform: &str,
         bb_version: &str,
     ) -> anyhow::Result<RegisteredDevice> {
         let url = self.url("/api/v1/clients/devices");
         let body = serde_json::json!({
-            "hostname": hostname,
             "platform": platform,
             "bb_version": bb_version,
         });
@@ -189,23 +187,18 @@ impl ApiClient {
     /// Unlike device registration this is NOT idempotent server-side (each call
     /// inserts a new `client_sessions` row), so the runner calls it exactly once
     /// per engine spawn. `session_type` must be one of the server's accepted set
-    /// (`sync`/`backup`/`mount`/`webdav`); the desktop uses `"sync"`.
+    /// (`sync`/`backup`/`mount`/`webdav`); the desktop uses `"sync"`. Where the folder is, and what it is called, is not
+    /// sent.
     pub async fn create_session(
         &self,
         device_id: &str,
-        name: &str,
         session_type: &str,
-        local_path: Option<&str>,
-        remote_path: &str,
         heartbeat_interval_secs: i32,
     ) -> anyhow::Result<CreatedSession> {
         let url = self.url("/api/v1/clients/sessions");
         let body = serde_json::json!({
             "device_id": device_id,
-            "name": name,
             "session_type": session_type,
-            "local_path": local_path,
-            "remote_path": remote_path,
             "heartbeat_interval_secs": heartbeat_interval_secs,
         });
         let resp = self.send_with_retry(|| self.client.post(&url).json(&body)).await?;

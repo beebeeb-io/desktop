@@ -207,6 +207,19 @@ impl Model {
                 continue;
             }
             view.extent = (view.extent.0.max(rows), view.extent.1.max(cols));
+            if let Some(read) = view.read.as_mut()
+                && range.rows > 0
+                && range.cols > 0
+            {
+                let cut = (
+                    sheets::Cell { row: range.row, col: range.col },
+                    sheets::Cell {
+                        row: range.row.saturating_add(range.rows - 1),
+                        col: range.col.saturating_add(range.cols - 1),
+                    },
+                );
+                *read = read.drain(..).flat_map(|held| sheets::without(held, cut)).collect();
+            }
             self.asked.retain(|asked| !touches(asked, range));
             here.push(*range);
         }
@@ -280,6 +293,7 @@ impl Model {
         view.anchors.clear();
         view.frozen = (0, 0);
         view.selection = None;
+        view.read = Some(Vec::new());
         view.missing_content = false;
         view.current = sheets::Cell { row: 0, col: 0 };
         view.top_left = sheets::Cell { row: 0, col: 0 };
@@ -302,6 +316,36 @@ impl Model {
         let Body::Sheet(view) = &mut self.body else {
             return;
         };
+        if let Some(read) = view.read.as_mut()
+            && range.rows > 0
+            && range.cols > 0
+        {
+            let mut block = (
+                sheets::Cell { row: range.row, col: range.col },
+                sheets::Cell {
+                    row: range.row.saturating_add(range.rows - 1),
+                    col: range.col.saturating_add(range.cols - 1),
+                },
+            );
+            *read = read.drain(..).flat_map(|held| sheets::without(held, block)).collect();
+            let join = read.iter().position(|held| {
+                held.0.col == block.0.col
+                    && held.1.col == block.1.col
+                    && (held.1.row.checked_add(1) == Some(block.0.row)
+                        || block.1.row.checked_add(1) == Some(held.0.row))
+            });
+            match join {
+                Some(at) => {
+                    let held = read[at];
+                    block = (
+                        sheets::Cell { row: held.0.row.min(block.0.row), col: block.0.col },
+                        sheets::Cell { row: held.1.row.max(block.1.row), col: block.1.col },
+                    );
+                    read[at] = block;
+                }
+                None => read.push(block),
+            }
+        }
         let CellData {
             cells,
             col_widths,

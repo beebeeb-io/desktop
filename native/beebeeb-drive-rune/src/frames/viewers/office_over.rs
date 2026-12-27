@@ -175,6 +175,19 @@ impl Ui {
             }
             return;
         }
+        // The words of a cell are still on their way and nothing else is unsaved: the save is asked when the editor has
+        // answered them (`edit::poll`), so it holds them.
+        if keep.is_none()
+            && !edit.stopped
+            && !edit.unsaved()
+            && self.office.over.is_none()
+            && let Some(before) = edit.cell_sent
+        {
+            if let Some(edit) = self.office.edit.as_mut() {
+                edit.save_typed = Some(before);
+            }
+            return;
+        }
         // A conflict's answer is asked of an edit that is unsaved by definition.
         if edit.stopped || (keep.is_none() && (!save::can_begin(edit) || self.office.over.is_some())) {
             return;
@@ -215,8 +228,12 @@ impl Ui {
             SaveOutcome::Opened(file) => {
                 self.office.over = None;
                 self.replace(file);
+                // The file is open again in a new editing session: its revisions and content ids start at 0, and nothing of
+                // the old one's holds. The layouts stay: they are asked once per file (`slide::ask_layouts_once`).
                 if let Some(edit) = self.office.edit.as_mut() {
-                    save::dropped(edit);
+                    let layouts = std::mem::take(&mut edit.layouts);
+                    *edit = crate::frames::office::edit::EditUi::new(edit.kind);
+                    edit.layouts = layouts;
                 }
             }
             // Nothing was written: the edit stays unsaved, the question opens over it.
@@ -381,7 +398,7 @@ impl Ui {
         // A lock or sign-out closed the document (its pane says so, and its text was sealed as a recovery snapshot
         // or left with the key): nothing is on screen to keep, and a question about it would be drawn nowhere, so
         // Files and the gear would answer nothing.
-        let unsaved = edit.unsaved() || crate::frames::office::edit::sheet::holds_typed(self);
+        let unsaved = edit.holds_changes() || crate::frames::office::edit::sheet::holds_typed(self);
         if edit.stopped || !unsaved || matches!(self.file.body, Body::Stopped(_)) {
             return false;
         }
@@ -1671,5 +1688,19 @@ mod tests {
         assert!(unsaved(&ui), "Keep editing keeps the edit");
         ui.office.edit.as_mut().expect("edit").saved_content = 1;
         assert!(!ui.office_hold_for_changes(), "nothing unsaved: Back leaves");
+    }
+
+    #[test]
+    fn back_right_after_a_cell_was_kept_asks_first() {
+        let (mut ui, _, _) = live();
+        {
+            let edit = ui.office.edit.as_mut().expect("edit");
+            edit.saved_content = 1;
+            edit.cell_sent = Some(1);
+        }
+        assert!(ui.office_hold_for_changes(), "words on their way count as unsaved");
+        assert!(matches!(ui.office.over, Some(Over::Leave)));
+        ui.office.edit.as_mut().expect("edit").cell_sent = None;
+        assert!(!ui.office_hold_for_changes(), "the editor answered: Back leaves");
     }
 }

@@ -371,6 +371,8 @@ impl StateDb {
             CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
             -- mac-253: `doubled_live_places_in_folder` asks for the twins of a folder's places (same expression).
             CREATE INDEX IF NOT EXISTS idx_files_trimmed_path ON files(TRIM(path, '/'));
+            -- `free_shared_place`: once per shared item at every refresh on a Mac.
+            CREATE INDEX IF NOT EXISTS idx_files_shared_place ON files(path COLLATE NOCASE) WHERE namespace = 'shared_with_me';
             -- Task 2243: the tray's recent list reads the newest rows through it, not every row.
             CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
             -- Task 2243: `queue_hold_summary`, polled by the tray every few seconds, reads this alone. It starts

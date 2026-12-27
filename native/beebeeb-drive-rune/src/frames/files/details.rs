@@ -108,12 +108,11 @@ const PANE_W_EMPTY: f32 = 284.0;
 
 /// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar. `not_shared_yet`: the item is
 /// somebody else's and has no name or content here, so the pane says who can share it and offers nothing that needs
-/// them. `offers_offline`: what is in this folder can be kept on this PC (`State::offers_offline`).
+/// them.
 pub fn details_pane(
     item: Option<(&DriveItem, Details, Option<Note>)>,
     pin: Option<bool>,
     not_shared_yet: bool,
-    offers_offline: bool,
     t: &Theme,
 ) -> El {
     let Some((item, d, note)) = item else {
@@ -121,8 +120,9 @@ pub fn details_pane(
         // the second click of a double-click lands on the pane that just opened and the row never opens.
         return el().key("detail-pane-empty").w(PANE_W_EMPTY).h_full();
     };
-    // Free up space, under the Available offline card: where the item has a copy on this PC.
-    let on_this_pc = matches!(item.place(), Some("on_this_pc" | "available_offline"));
+    // Free up space, under the Available offline card: where the item has a copy on this PC and the engine can free it.
+    let on_this_pc = (cfg!(test) || beebeeb_engine::free_up_space::SELECTION_RECLAIM)
+        && matches!(item.place(), Some("on_this_pc" | "available_offline"));
     let kind_line = if d.size.is_empty() {
         d.kind.clone()
     } else {
@@ -161,7 +161,7 @@ pub fn details_pane(
         facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
     }
 
-    let offline = (offers_offline && !not_shared_yet)
+    let offline = (!not_shared_yet)
         .then(|| offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t));
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no
     // box. It is a child of the panel like the card above it and the two buttons below it.

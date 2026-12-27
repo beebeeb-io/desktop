@@ -6,7 +6,7 @@
 //! than its row's with no line, which the next walk finds (R6); after it, the op, the row and the entry agree.
 
 use super::*;
-use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, ParentFolder, entry_found, entry_is_at, place_as_line};
+use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, ParentFolder, SharesIn, entry_found, entry_is_at, place_as_line};
 use crate::state_db::{FileEntry, FileStatus, PlaceOfNew, StateDb};
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
@@ -384,7 +384,19 @@ pub(super) fn send_rename(
     let leaves_its_share = !same_folder && leaves_its_share(db, file_id, parent_id.as_deref());
     let into_a_share = !same_folder
         && match goes_into_a_share(db, &row, parent_id.as_deref()) {
-            Ok(into) => into,
+            Ok(false) => match bridge.shares_around(sync_root, target) {
+                Ok(SharesIn::One) => false,
+                // An item made here that the account does not have yet: the folder is the place of two shares.
+                Ok(shares) => {
+                    let new = !db.get_file_contract_state(file_id).is_ok_and(|item| item.is_some_and(|item| item.is_shared()));
+                    if new && shares == SharesIn::NotKnown {
+                        return Rename::Later;
+                    }
+                    new
+                }
+                Err(_) => return Rename::Later,
+            },
+            Ok(true) => true,
             Err(_) => return Rename::Later,
         };
     // Another item whose entry this one was dropped on: it comes back at its place, also when the move is not sent.

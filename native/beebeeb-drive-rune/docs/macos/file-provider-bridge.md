@@ -11,8 +11,13 @@ in the engine: `crates/beebeeb-engine/src/finder_setup/error.rs` (the error and 
 `crates/beebeeb-engine/src/surfaces/phase.rs`, `crates/beebeeb-engine/src/ipc_socket.rs` (App Group) and
 `crates/beebeeb-engine/src/file_provider_port.rs` (the port the runner uses to ask for a working-set signal, plus the
 pure rule `should_signal_working_set`: a batch that changed items signals, an empty batch never touches the bridge). The
-Finder visibility rule for shared items is in `crates/beebeeb-engine/src/finder_show.rs`. All of these exist at
+rule for asking about a shared item is in `crates/beebeeb-engine/src/finder_show.rs`. All of these exist at
 `a57b9592`.
+
+Finder has one root: the person's own files and, while something is shared with them, the folder "Shared with me", look
+only. A shared item is asked of the File Provider only while that folder is there (`finder_show::item_in_finder`).
+`finder_shows_shared = false` in the app's settings file (default `true`, not on the Settings page) takes the folder out
+of Finder at the next tick; no row and nothing on the server changes.
 
 ## Reference implementation
 
@@ -183,9 +188,9 @@ Rules:
   the bridge answers (`file_provider_open_location`, which turns the gated resolve plus the open into the command's
   result through `finder_open_outcome`). It never runs `open <path>` as a child.
 - `open_in_finder` ("Show in Finder" for one item): on macOS the identifier is checked first
-  (`macos_validate_hydrate_item_identifier`, the same check as every identifier off the wire), then the namespace check
-  `finder_may_show(&item_id, ...)` against the state database (an unknown item is "That item is not known on this Mac
-  yet."; shared-with-me rows are refused, see `finder_open.rs`), then `file_provider_reveal_item(&item_id)` is the last
+  (`macos_validate_hydrate_item_identifier`, the same check as every identifier off the wire), then the check
+  `finder_may_show(&item_id, ...)` with `item_in_finder` against the state database (an unknown item is "That item is not
+  known on this Mac yet."; a shared item is refused while it is not in Finder, see `finder_open.rs`), then `file_provider_reveal_item(&item_id)` is the last
   expression and its outcome is the result. A missing state database is also "That item is not known on this Mac yet.".
   The item's Finder location is the URL macOS returns for its File Provider identifier, never `sync_root/<path>` (on a Mac
   the sync root is the app's private state folder, not a Finder location).
@@ -332,8 +337,9 @@ Rules:
 - Outcome sentences (verbatim):
   - "Beebeeb isn’t in Finder right now, so there is nothing to open there." (open, when macOS reports no location)
   - "Beebeeb isn’t in Finder right now, so there is nothing to show there." (reveal, no location for the item)
-  - "Files shared with you are not in Finder; they open in the web app." (a shared-with-me item or its pseudo folder
-    `namespace:shared_with_me`; the File Provider is never asked about it)
+  - "Files shared with you are not in Finder; they open in the web app." (a shared item, or the folder
+    `namespace:shared_with_me` itself, while the folder "Shared with me" is not in Finder, or a shared item on its way to
+    its owner's Trash; the File Provider is not asked about it then)
   - "That item is not known on this Mac yet." (no row for the id)
   - "Beebeeb couldn’t open its Finder location." (the alert sentence for a failed menu open)
   - The alert's title is "Open in Finder".
@@ -356,8 +362,8 @@ Tests (acceptance list):
 | `an_opened_location_is_ok` | `finder_open_outcome(Ok(true), ...)` is `Ok(())` |
 | `no_location_is_an_error_with_the_given_sentence_never_a_success` | `Ok(false)` returns the sentence it was given, for both the open and the show sentences, which differ |
 | `a_bridge_failure_reaches_the_commands_err_as_domain_and_code_only` | a Cocoa 256 error with a POSIX 1 underlying, a bridge `OPEN_TIMEOUT` and a gate-busy app error all come back as their `redacted()` text, which holds none of a home-folder path, `CloudStorage`, `couldn`, `Beebeeb-Beebeeb`; a gate-busy error is exactly "io.beebeeb.app 6" |
-| `test_1885_a_shared_with_me_item_is_never_asked_of_the_file_provider` | a shared-with-me row and the pseudo folder are refused with the shared sentence (the pseudo folder without a lookup); own namespaces (my files, offline, conflicts) pass; an unknown id and a failing lookup are refused |
-| `test_1885_open_in_finder_checks_the_namespace_before_it_asks_the_file_provider` | in the macOS body of `open_in_finder_blocking`, the order is shape check, then namespace check (`?`-propagated, via `item_namespace`), then the reveal; `item_namespace` follows the alias before reading the contract row (reads the engine's `finder_show.rs`) |
+| `only_what_is_in_finder_is_shown_and_the_rest_is_refused_before_any_bridge_call` (`src/shell/platform/macos_fp/open_tests.rs`; the reference has `test_1885_a_shared_with_me_item_is_never_asked_of_the_file_provider`) | an own item, a shared one and the folder "Shared with me" pass while Finder has them; the shared item and the folder are refused with the shared sentence while it does not; an unknown id and a failing lookup are refused |
+| `test_1885_open_in_finder_checks_the_namespace_before_it_asks_the_file_provider` | in the macOS body of `open_in_finder_blocking`, the order is shape check, then the check of what is in Finder (`?`-propagated; in the reference via `item_namespace`, now via `item_in_finder`), then the reveal; the check follows the alias before reading the contract row (reads the engine's `finder_show.rs`) |
 | `test_1885_every_test_that_asks_the_real_nsworkspace_is_ignored_with_a_reason` | exactly 2 tests in `macos_workspace.rs` ask the real `NSWorkspace`, and each is `#[ignore = "..."]` naming a GUI session |
 | `test_1885_the_search_command_drops_shared_rows_only_for_finder_on_a_mac` | the search command's `exclude_shared` is the caller's flag AND macOS, and is passed to the query (the React pins were removed at `a57b9592`) |
 | `test_1885_the_fallback_opens_never_block_the_caller` | the upload and new-folder fallbacks call `open_finder_location_in_background`, which uses the blocking pool and logs a failure; `open_finder_location_blocking(` has exactly 4 callers |

@@ -4,7 +4,7 @@
 //! client side) against the real handler over loopback.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -49,9 +49,9 @@ fn the_device_and_session_replies_carry_the_names_the_client_reads() {
     let (_api, client, _account) = serve(Switches::default());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let outcome = runtime.block_on(async {
-        let device = client.register_device("fixture-pc", "windows", "0.9.0").await?;
+        let device = client.register_device("windows", "0.9.0").await?;
         let session = client
-            .create_session(&device.id, "Beebeeb", "sync", Some("C:\\Beebeeb"), "/", 30)
+            .create_session(&device.id, "sync", 30)
             .await?;
         client
             .post_heartbeat(
@@ -76,13 +76,43 @@ fn the_device_and_session_replies_carry_the_names_the_client_reads() {
 }
 
 #[test]
+fn the_device_and_session_requests_name_neither_the_computer_nor_the_folder() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        let body = req.json();
+        let mut fields: Vec<String> = body.as_object().expect("an object").keys().cloned().collect();
+        fields.sort();
+        seen.lock().unwrap().push((req.route(), fields));
+        super::Reply::ok(json!({ "id": "row" }))
+    }));
+    let client = ApiClient::new(api.base.clone(), "token".into(), [0; 32]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        client.register_device("windows", "0.9.0").await.unwrap();
+        client.create_session("row", "sync", 30).await.unwrap();
+    });
+    let fields = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [
+            ("POST /api/v1/clients/devices".to_string(), fields(&["bb_version", "platform"])),
+            (
+                "POST /api/v1/clients/sessions".to_string(),
+                fields(&["device_id", "heartbeat_interval_secs", "session_type"])
+            ),
+        ]
+    );
+}
+
+#[test]
 fn heartbeat_off_refuses_the_device_route_and_nothing_else() {
     let switches = Switches::default();
     let (_api, client, account) = serve(switches.clone());
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let before = runtime.block_on(client.register_device("fixture-pc", "windows", "0.9.0"));
+    let before = runtime.block_on(client.register_device("windows", "0.9.0"));
     switches.heartbeat_off.store(true, Ordering::SeqCst);
-    let after = runtime.block_on(client.register_device("fixture-pc", "windows", "0.9.0"));
+    let after = runtime.block_on(client.register_device("windows", "0.9.0"));
     let handler = fixture_handler(
         account.clone(),
         Arc::new(|_: &str| {}),
@@ -95,7 +125,7 @@ fn heartbeat_off_refuses_the_device_route_and_nothing_else() {
         "POST",
         "/api/v1/clients/devices",
         token,
-        json!({ "hostname": "h" }),
+        json!({ "platform": "windows" }),
     );
     let snapshot = call(&handler, "GET", "/api/v1/sync/snapshot", token, Value::Null);
     let me = call(&handler, "GET", "/api/v1/auth/me", token, Value::Null);

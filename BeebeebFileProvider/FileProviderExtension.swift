@@ -41,13 +41,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let progress = Progress(totalUnitCount: 1)
         let answer: () -> Void = { [self] in
             do {
-                // Task 1701: no synthetic namespace lookup any more — every
-                // identifier is either the root (answered locally by
-                // `XPCBridge.item`), the trash container (a SYSTEM container,
-                // answered locally — task 1698), or a real item served by the
-                // daemon. A stale cached namespace identifier from a pre-1701
-                // replica now fails the daemon lookup honestly instead of
-                // resurrecting a folder that no longer exists.
+                // Task 1701: one root, with the person's own files and, while
+                // something is shared with them, the folder "Shared with me",
+                // an item of the daemon like any other. The root and the trash
+                // container (a SYSTEM container, task 1698) are answered
+                // locally by `XPCBridge.item`; every other identifier is the
+                // daemon's to answer, and one it doesn't know fails.
                 let model = try ipc.item(identifier: identifier)
                 completionHandler(FileProviderItem(model: model), nil)
                 signalErrorResolvedIfPending()
@@ -178,7 +177,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
                 // Copy the decrypted plaintext into the SYSTEM's own handoff
                 // directory BEFORE we ever call completionHandler.
-                let handoffURL = try copyToSystemTemporaryDirectory(stagedAt: destinationURL)
+                let handoffURL = try handOffCopy(of: model, stagedAt: destinationURL)
 
                 // Our staging copy was never handed to the system — only
                 // `handoffURL` is, below. Delete it now; there is nothing left
@@ -289,7 +288,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     /// lease/heartbeat protocol between this extension and the daemon
     /// (flagged as a follow-up, out of scope for this patch). `try?`:
     /// best-effort — a failed touch should not block the real copy below.
-    private func copyToSystemTemporaryDirectory(stagedAt sourceURL: URL) throws -> URL {
+    func copyToSystemTemporaryDirectory(stagedAt sourceURL: URL) throws -> URL {
         guard let manager = NSFileProviderManager(for: domain) else {
             throw BeebeebIPCError.daemonUnavailable
         }
@@ -651,6 +650,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         contents newContents: URL?,
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) {
+        if let same = Self.unchangedShared(changedFields, contents: newContents, item: { try? ipc.item(identifier: item.itemIdentifier) }) {
+            completionHandler(FileProviderItem(model: same), [], false, nil)
+            return
+        }
         // LD-0113 §6.3, Amendment 7: a rename, move, trash or content edit of a protected item is refused here too.
         if let refusal = BeebeebProviderItem.protectedRefusal(
             changedFields: changedFields, newParent: item.parentItemIdentifier, model: { try? ipc.item(identifier: item.itemIdentifier) }
@@ -1062,8 +1065,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     /// Filtering rules per container:
     /// - `.workingSet` (the ONLY container Replicated honors): Apple's
     ///   materialized-set filter — report when old-or-new parent is
-    ///   materialized (the root container always is; task 1701 removed the
-    ///   synthetic namespace roots that used to be always-materialized too).
+    ///   materialized (the root container always is; the folder "Shared with
+    ///   me" is, like any folder, once Finder has listed it).
     ///   A kept item always passes: the system must hear that it is kept to
     ///   download it, also in a folder nobody opened in Finder yet. So does a
     ///   change of what is kept (`kept`): the system must hear of the release

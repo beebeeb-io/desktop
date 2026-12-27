@@ -287,7 +287,7 @@ pub(super) fn kind_of(error: &anyhow::Error) -> AccountCallError {
             return match api {
                 DesktopApiError::HttpStatus { status, .. } => status_kind(status.as_u16()),
                 DesktopApiError::Transport(error) => transport_kind(error),
-                DesktopApiError::InvalidCountResponse => AccountCallError::Unreadable,
+                DesktopApiError::InvalidCountResponse | DesktopApiError::InvalidListResponse => AccountCallError::Unreadable,
                 _ => AccountCallError::ServerError,
             };
         }

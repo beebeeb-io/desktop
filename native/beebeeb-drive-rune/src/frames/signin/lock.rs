@@ -345,7 +345,8 @@ impl Ui {
             "unlock: touch id answered {}",
             match outcome {
                 HelloOutcome::Succeeded(_) => "verified",
-                HelloOutcome::Cancelled => "cancelled",
+                // A refusal is the Continue as page's: none comes here.
+                HelloOutcome::Cancelled | HelloOutcome::Refused(_) => "cancelled",
                 HelloOutcome::NotRecognized => "not recognised",
                 HelloOutcome::Unavailable => "unavailable",
                 HelloOutcome::UsePassword => "use password",
@@ -357,7 +358,10 @@ impl Ui {
             return;
         }
         self.lock.said = match outcome {
-            HelloOutcome::Succeeded(_) | HelloOutcome::Cancelled | HelloOutcome::UsePassword => None,
+            HelloOutcome::Succeeded(_)
+            | HelloOutcome::Cancelled
+            | HelloOutcome::Refused(_)
+            | HelloOutcome::UsePassword => None,
             HelloOutcome::NotRecognized => Some(Said::NotRecognized),
             HelloOutcome::Unavailable => Some(Said::Unavailable),
         };

@@ -991,16 +991,15 @@ pub fn account_handler(account: Arc<FakeAccount>) -> Handler {
                     return Reply::error(401, "unauthorized");
                 }
                 let body = req.json();
-                // The server upserts on (hostname, platform); the row is named by `id`, as the client reads it.
+                // The server upserts on the platform; the row is named by `id`, as the client reads it.
                 let mut devices = account.devices.lock().expect("devices");
                 let at = devices
                     .iter()
-                    .position(|d| d["hostname"] == body["hostname"] && d["platform"] == body["platform"]);
+                    .position(|d| d["platform"] == body["platform"]);
                 let device = json!({
                     "id": at
                         .map(|i| devices[i]["id"].clone())
                         .unwrap_or_else(|| json!(format!("device-{}", uuid::Uuid::new_v4()))),
-                    "hostname": body.get("hostname"),
                     "platform": body.get("platform"),
                     "bb_version": body.get("bb_version"),
                     "last_seen": "2026-11-15T05:00:00Z",
@@ -1037,10 +1036,7 @@ pub fn account_handler(account: Arc<FakeAccount>) -> Handler {
                 let session = json!({
                     "id": session_id,
                     "device_id": body.get("device_id"),
-                    "name": body.get("name"),
                     "session_type": body.get("session_type"),
-                    "local_path": body.get("local_path"),
-                    "remote_path": body.get("remote_path"),
                     "status": "idle",
                     "heartbeat_interval_secs": interval,
                     "created_at": "2026-11-15T05:00:00Z",

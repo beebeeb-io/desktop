@@ -188,7 +188,7 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
     else {
         return KnownFolderName::NotRead;
     };
-    if leaf == shared_claimed_name(&ItemKind::Folder) {
+    if is_opening_name(&leaf) {
         KnownFolderName::NotRead
     } else if is_placeholder_name(&leaf) {
         KnownFolderName::Unreadable
@@ -1256,22 +1256,77 @@ impl EngineBridge {
         if !body["invites"].is_array() {
             anyhow::bail!("the answer has no list of shares");
         }
-        let roots = shared_roots_from_invite_response(&body);
+        let mut roots = shared_roots_from_invite_response(&body);
+        // An item shared by two invites is one item in Finder: the newest invite whose key is here speaks for it.
+        if cfg!(target_os = "macos") {
+            roots.sort_by_key(|root| root.claimed);
+            let mut seen = HashSet::new();
+            roots.retain(|root| seen.insert(root.file_id.clone()));
+        }
         let active_shared_root_ids: Vec<String> = roots.iter().map(|root| root.file_id.clone()).collect();
         let now = now_secs();
         // dc-136d: a share accepted since the last refresh (a root this PC has no row for yet) brings a key.
         let mut accepted = false;
         let mut back = 0;
-        // Where each share is now: two folders with one name do not become one here.
+        // Where each share is now: two folders with one name do not become one here. One without a row is where its
+        // folder is on disk, whatever the order of the list.
+        let folders = share_places::share_folders(&self.db);
+        let with_keys: Vec<&str> =
+            roots.iter().filter(|root| root.is_folder && !root.claimed).map(|root| root.file_id.as_str()).collect();
+        self.note_shares_together(&folders)?;
+        self.separate_shares(&with_keys, &active_shared_root_ids, &folders)?;
+        // What the owner of each shared folder calls it. `None`: that was not answered now.
+        let mut names: HashMap<String, Option<String>> = HashMap::new();
         let mut places = HashMap::new();
         for root in &roots {
-            if let Some(leaf) = self.db.get_file(&root.file_id)?.and_then(|row| kept_shared_leaf(&row)) {
+            let row = self.db.get_file(&root.file_id)?;
+            let on_disk = row.is_none().then(|| folders.of(&root.file_id)).flatten();
+            if let Some(place) = on_disk {
+                places.insert(root.file_id.clone(), place.to_lowercase());
+            } else if let Some(leaf) = row.and_then(|row| kept_shared_leaf(&row)) {
                 places.insert(root.file_id.clone(), crate::shared_container::place_of(&leaf));
             }
         }
+        let on_disk = folders.items();
+        // Whether each share has its row, and one with a folder here the rows of what is in it, unless its keys do not open.
+        let mut every_share = true;
 
         for root in &roots {
+            // The folders could not be read: a share that has a name here keeps it, and another one waits for the next
+            // refresh.
+            let mut keeps_its_name = None;
+            if matches!(folders, share_places::ShareFolders::Unread) && root.is_folder && !root.claimed {
+                keeps_its_name = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
+                if keeps_its_name.is_none() {
+                    every_share = false;
+                    continue;
+                }
+            }
+            // One that stands in the folder of another keeps its name until it has a place of its own: under another one its
+            // entries would be left there.
+            if keeps_its_name.is_none() && root.is_folder && !root.claimed {
+                let leaf = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
+                let together = self.db.shares_together()?;
+                keeps_its_name = leaf.filter(|leaf| {
+                    folders.is_anothers(leaf, &root.file_id) || folders.is_of_several(leaf, &together)
+                });
+            }
             accepted |= self.db.get_file(&root.file_id)?.is_none();
+            // A file shared on its own that is also in a shared folder stays in that folder: two places in turn would be a
+            // change at every refresh. When that folder's share ends, the file goes to the top below, before the purge.
+            if cfg!(target_os = "macos")
+                && !root.is_folder
+                && let Some(contract) = self.db.get_file_contract_state(&root.file_id)?
+                && contract.is_shared()
+                && contract.parent_id.is_some()
+                && contract
+                    .shared_root_id
+                    .as_ref()
+                    .is_some_and(|share| *share != root.file_id && active_shared_root_ids.contains(share))
+                && !self.db.name_unreadable(&root.file_id)?
+            {
+                continue;
+            }
             let mut folder_material = None;
             if root.is_folder && !root.claimed {
                 let scope = self.owner_key_scope();
@@ -1294,6 +1349,9 @@ impl EngineBridge {
                         let error = land_error_to_anyhow(e);
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
+                        } else {
+                            names.insert(root.file_id.clone(), None);
+                            every_share &= !folders.can_have(&root.file_id);
                         }
                     }
                 }
@@ -1309,6 +1367,7 @@ impl EngineBridge {
                 && folder_material.is_none()
                 && let KnownFolderName::Named(name) = known_shared_folder_name(&self.db, &root.file_id)
             {
+                names.insert(root.file_id.clone(), Some(crate::shared_container::without_mark(&name, &root.file_id).into()));
                 display_name = name;
             }
             // The same for a file whose name does not open: it is marked, and keeps its name, size and times below.
@@ -1329,9 +1388,20 @@ impl EngineBridge {
                 display_name = name;
             }
             if root.is_folder && !root.claimed {
-                display_name = crate::shared_container::shared_leaf(display_name, &root.file_id, &places);
+                if folder_material.is_some() {
+                    names.insert(root.file_id.clone(), Some(display_name.clone()));
+                }
+                display_name = keeps_its_name.unwrap_or_else(|| {
+                    crate::shared_container::shared_leaf(display_name, &root.file_id, &places, &on_disk)
+                });
             }
             let root_path = format!("{}/{display_name}", crate::shared_container::NAME);
+            // Finder has one item of a name in a folder. Windows has its own rule (`drive_v2/case_place.rs`).
+            let root_path = if cfg!(target_os = "macos") {
+                self.db.free_shared_place(root_path, &root.file_id, root.is_folder)?
+            } else {
+                root_path
+            };
             crate::reject_unsafe_rel_path(&root_path)
                 .map_err(|e| anyhow::anyhow!("unsafe shared root path for {}: {e}", root.file_id))?;
 
@@ -1348,8 +1418,10 @@ impl EngineBridge {
             let (status, content_hash) = before
                 .as_ref()
                 .map_or((FileStatus::CloudOnly, None), |row| (row.status.clone(), row.content_hash.clone()));
+            // A share without a date keeps the one its row has: a new one at every refresh is a change every time.
+            let approved_at = root.approved_at.unwrap_or_else(|| before.as_ref().map_or(now, |row| row.modified_at));
             let (mut size_bytes, modified_at, remote_updated_at) = before.as_ref().filter(|_| unreadable).map_or(
-                (root.size_bytes, root.approved_at.unwrap_or(now), root.approved_at.unwrap_or(0)),
+                (root.size_bytes, approved_at, root.approved_at.unwrap_or(0)),
                 |row| (row.size_bytes, row.modified_at, row.remote_updated_at),
             );
             if let Some(row) = before.as_ref().filter(|_| keeps_size) {
@@ -1390,6 +1462,13 @@ impl EngineBridge {
                 record_name_readability(&self.db, &root.file_id, unreadable, false, &root_path)?;
             }
             new_items_follow_a_shared_folder(&self.db, before.as_ref(), &root_path)?;
+            // Its folder is here under another name: it follows its row, and that name is not sent.
+            if before.is_none()
+                && let Some(at) = folders.of(&root.file_id)
+                && !same_place(at, &root_path)
+            {
+                self.db.set_moved_place(&root.file_id, None, at)?;
+            }
             row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material {
@@ -1427,8 +1506,10 @@ impl EngineBridge {
                                 .insert(root.file_id.clone(), look);
                         }
                     }
+                    // Asked again by the next refresh. Each file has its row, so a walk can say whose its entry is.
                     Ok(false) => {}
                     Err(e) => {
+                        every_share &= !folders.can_have(&root.file_id);
                         tracing::warn!(
                             invite_id = %root.invite_id,
                             error = %e,
@@ -1437,6 +1518,12 @@ impl EngineBridge {
                     }
                 }
             }
+        }
+
+        self.settle_shares_together(&folders, &names)?;
+        // From now on a walk can say of every folder in the container whose it is.
+        if every_share {
+            self.db.note_shares_listed()?;
         }
 
         self.settle_shared_roots(&roots, back).await;
@@ -1475,7 +1562,7 @@ impl EngineBridge {
             if let Some(path) = cache.cache_path {
                 if let Err(e) = std::fs::remove_file(&path)
                     && e.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(path = %path, error = %e, "failed to remove revoked shared cache file");
+                        tracing::warn!(reason = ?e.kind(), "failed to remove revoked shared cache file");
                     }
                 removed_cache_paths.push(path);
             }

@@ -410,6 +410,10 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
             }
         }
     }
+    // A refused new file in the Trash here (a Mac) that was never sent is no work: it is neither given up nor waiting for
+    // space.
+    let (no_room, refused) = db.refused_in_trash_counts().unwrap_or((0, 0));
+    gave_up = gave_up.saturating_sub(refused);
     // What happened: the finished transfers and the moves to Trash, newest first.
     let mut happened: Vec<Row> = Vec::new();
     let transfers = db.list_recent_transfer_activity(read).unwrap_or_default();
@@ -455,12 +459,15 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
         gave_up: gave_up.saturating_add(not_synced),
         undecided,
         unsent: hold.as_ref().map_or(0, |hold| count(hold.waiting)),
-        held_for_quota: hold.as_ref().map_or(0, |hold| {
-            hold.held
-                .iter()
-                .filter(|group| group.reason == "quota")
-                .fold(0, |held, group| held.saturating_add(count(group.count)))
-        }),
+        held_for_quota: hold
+            .as_ref()
+            .map_or(0_u32, |hold| {
+                hold.held
+                    .iter()
+                    .filter(|group| group.reason == "quota")
+                    .fold(0_u32, |held, group| held.saturating_add(count(group.count)))
+            })
+            .saturating_sub(no_room),
         moving: with_status(FileStatus::Downloading)
             + with_status(FileStatus::Uploading).saturating_sub(resting.len() as u32),
         rows,

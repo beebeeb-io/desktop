@@ -11,6 +11,11 @@ pub(super) fn is_the_container(sync_root: &Path, path: &Path) -> bool {
     crate::engine_bridge::relative_db_path(sync_root, path).is_some_and(|rel| is_container(&rel))
 }
 
+/// Whether the folder at `path` is directly in the container.
+pub(super) fn is_directly_in_it(sync_root: &Path, path: &Path) -> bool {
+    crate::engine_bridge::relative_db_path(sync_root, path).is_some_and(|rel| is_directly_in(&rel))
+}
+
 /// The scan met the container at `path`: nothing is made for it. An identity an earlier version left on it goes, and an
 /// item of the person that was given its name goes back to its place.
 pub(super) fn found(

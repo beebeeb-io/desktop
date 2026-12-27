@@ -13,7 +13,7 @@ Modules 1–44, sorted by path.
 | `backups_kit.rs` | What the Backups frames (DW-0737, DW-1411, DW-1410, DW-0739, DW-0742, DW-0741) draw beyond the settings kit. | — |
 | `banner.rs` | The banner under the toolbar (`.mk-banner`): one sentence about the whole window, an action where there is a place to solve it, and a way to | — |
 | `blocked_preview.rs` | The preview panel when the file cannot be shown (DW-0121): the panel's bar with the file's name and its cross, and under it what is needed, | — |
-| `button.rs` | The one button (`.kit-btn`): four variants, three sizes, four states. | — |
+| `button.rs` | The one button (`.kit-btn`): five variants, three sizes, four states. | — |
 | `button_tests.rs` | The one button, rendered in a runtime: each variant and size, its keys, its states, and the width it hugs. | — |
 | `caption.rs` | Caption bar (`.kit-wincap`): the Beebeeb mark, the window title, and the window's minimize / maximize / close buttons. | — |
 | `detail_pane.rs` | Details panel (`.mk-det`): a preview, the name, kind and size, the encryption mark, the facts, the Available offline switch and the two acti | — |

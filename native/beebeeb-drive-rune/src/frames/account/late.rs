@@ -68,7 +68,7 @@ pub(super) fn notice(answer: &Result<(), Refused>) -> &'static str {
 /// Whether the notice is drawn now: there is one, the vault is open, and no toast stands under it. It waits for the
 /// toast (which may hold Undo) and is never dropped for it.
 pub fn shows(s: &State) -> bool {
-    s.account.late_change.is_some()
+    (s.account.late_change.is_some() || s.account.pages.delete.not_done.is_some())
         && s.shell.app.gate() == crate::shell::app::GateState::Ready
         && s.live_toast().is_none()
 }
@@ -87,19 +87,23 @@ pub fn for_test() -> Late {
 /// hover) when the notice comes and goes.
 pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let window = el().key("window-with-late-change").w_full().h_full().child(behind);
-    let Some(late) = s.account.late_change.as_ref().filter(|_| shows(s)) else {
-        return window;
+    let deletion = s.account.pages.delete.not_done;
+    let said = if !shows(s) {
+        None
+    } else if let Some(words) = deletion {
+        Some((words, Lead::Warn))
+    } else {
+        s.account.late_change.as_ref().map(|late| {
+            (notice(&late.answer), if late.answer.is_ok() { Lead::Check } else { Lead::Warn })
+        })
     };
+    let Some((words, lead)) = said else { return window };
     let t = tokens::theme(crate::theme::dark(cx));
-    let lead = match late.answer {
-        Ok(()) => Lead::Check,
-        Err(_) => Lead::Warn,
-    };
     // Show: the page the answer belongs to. Dismiss: the notice goes, and nothing of it is said later (#440 review, P3).
     let show = el()
         .key("late-change-action")
         .role("button")
-        .label("Show the password change")
+        .label(if deletion.is_some() { "Show the deletion" } else { "Show the password change" })
         .h(24.0)
         .px(crate::theme::scale::space::S8)
         .radius(crate::theme::scale::radius::DIALOG)
@@ -121,8 +125,18 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .center()
         .child(kit::glyph("late-change-close-icon", &global_icons::CLOSE, 12.0, t.text_secondary));
     let action = row().key("late-change-buttons").center_y().gap(3.0)
-        .child(banner::pressable(show, |s: &mut State, _: &mut Tx| super::go(s, "DW-A67")))
-        .child(banner::pressable(dismiss, |s: &mut State, _: &mut Tx| s.account.late_change = None));
+        .child(banner::pressable(show, |s: &mut State, _: &mut Tx| {
+            if s.account.pages.delete.not_done.take().is_some() {
+                super::go(s, "DW-A81")
+            } else {
+                super::go(s, "DW-A67")
+            }
+        }))
+        .child(banner::pressable(dismiss, |s: &mut State, _: &mut Tx| {
+            if s.account.pages.delete.not_done.take().is_none() {
+                s.account.late_change = None;
+            }
+        }));
     window.child(
         // One toast line above a toast's own place (`ui::toast::layer`: 42 pt): it stands until Show, so it never
         // covers a screen's own toast (an account page's notice); for Files' toast it waits (`shows`).
@@ -136,7 +150,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
             .items_end()
             .child(toast::toast_with(
                 "late-change",
-                notice(&late.answer),
+                words,
                 lead,
                 Some(action),
                 &t,

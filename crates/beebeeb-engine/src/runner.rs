@@ -504,7 +504,7 @@ async fn run(
         let (hb_cancel_tx, mut hb_cancel_rx) = oneshot::channel::<()>();
         let registered_as = Arc::new(std::sync::OnceLock::new());
         let handle = tokio::spawn({
-            let (api, db, sync_root) = (api.clone(), db.clone(), sync_root.clone());
+            let (api, db) = (api.clone(), db.clone());
             let (telemetry, sync_paused) = (telemetry.clone(), sync_paused.clone());
             let (wire, auth_health) = (bridge.wire.clone(), auth_health.clone());
             let registered_as = registered_as.clone();
@@ -513,7 +513,7 @@ async fn run(
                 let registered = tokio::select! {
                     biased;
                     _ = &mut hb_cancel_rx => return,
-                    registered = register_session(&api, &sync_root, &auth_health) => registered,
+                    registered = register_session(&api, &auth_health) => registered,
                 };
                 phase_timing("plan ask", plan_started, usize::from(registered.is_some()));
                 let Some((session_id, interval)) = registered else {
@@ -932,6 +932,8 @@ async fn run(
                 let pull_and_passes = loop_state.pull.lock().await;
 
                 let mut shared_roots_changed = false;
+                #[cfg(target_os = "macos")]
+                let log_before = db.fp_change_tip();
                 // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
                 // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
                 // first.
@@ -955,6 +957,27 @@ async fn run(
                     Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "shared root refresh failed");
+                    }
+                }
+                // Also after a refresh that failed: it may have written a part of it, and the setting may be another one.
+                // A setting that cannot be read changes nothing.
+                #[cfg(target_os = "macos")]
+                if let Ok(log_before) = log_before {
+                    if let Ok(config) = crate::config::DesktopConfig::load_for(bridge.identity) {
+                        match db.settle_fp_shared(config.finder_shows_shared) {
+                            // Every kept file is looked at once more: Finder's copies come and go with the folder.
+                            Ok(true) => crate::engine_bridge::kept_changed_by_a_press(),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                reason = crate::engine_bridge::error_category(&error),
+                                "the folder of shared items could not be told to Finder; next tick retries"
+                            ),
+                        }
+                    }
+                    let told = db.fp_changed_after(log_before).unwrap_or_default();
+                    if !told.is_empty() {
+                        shared_roots_changed = true;
+                        signal_working_set_owing(&mut owed_working_set_signal, &db, "shared_items_changed", &told);
                     }
                 }
                 let pull_started = std::time::Instant::now();
@@ -1201,6 +1224,7 @@ async fn run(
                             &mut owed_working_set_signal,
                             &tick.applied_item_ids,
                             &send_phase,
+                            &tracker,
                         );
                         let completed_sync_work = beside.beside(PullLock::Free, step).await + kept_both;
                         step_ended("queue", completed_sync_work as usize);
@@ -1379,8 +1403,8 @@ async fn run(
                         );
                         set_telemetry_state(&telemetry, "error");
                         // A failed tick reaches none of the signal sites after the tick. Only the
-                        // shared-roots signal runs earlier in the same iteration, and a delivered
-                        // signal pays the debt, so at most one signal is delivered per tick. A
+                        // two signals of the shared items run earlier in the same iteration, and
+                        // a delivered signal pays the debt: what it told is not owed here. A
                         // pending debt (the startup resets, or a signal a busy gate dropped) is
                         // paid here.
                         signal_owed_debt_after_a_failed_tick(&mut owed_working_set_signal, &db);
@@ -1410,7 +1434,15 @@ async fn run(
                     continue;
                 }
                 last_phase_run = Some(now);
-                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                let step = queue_step(
+                    &bridge,
+                    &sync_root,
+                    &db,
+                    &mut owed_working_set_signal,
+                    &[],
+                    &send_phase,
+                    &tracker,
+                );
                 beside.beside(PullLock::Free, step).await;
             }
             // Task 2409: Try again made a failed change due; the queue step alone sends it now, as the phase's arm does,
@@ -1438,7 +1470,15 @@ async fn run(
                     continue;
                 }
                 last_nudge_run = Some(now);
-                let step = queue_step(&bridge, &sync_root, &db, &mut owed_working_set_signal, &[], &send_phase);
+                let step = queue_step(
+                    &bridge,
+                    &sync_root,
+                    &db,
+                    &mut owed_working_set_signal,
+                    &[],
+                    &send_phase,
+                    &tracker,
+                );
                 beside.beside(PullLock::Free, step).await;
                 // A press that changed what is kept: Finder is asked for the downloads now, not at the next tick.
                 #[cfg(target_os = "macos")]
@@ -1594,11 +1634,18 @@ async fn queue_step(
     owed_working_set_signal: &mut OwedWorkingSetSignal,
     applied: &[String],
     send_phase: &SendPhaseLink,
+    tracker: &StatusTracker,
 ) -> u32 {
     match bridge.process_due_operations(sync_root, now_secs()).await {
         Ok(outcome) => {
             if send_phase.is_armed() {
                 send_phase.note(&outcome);
+            }
+            if outcome.dropped {
+                // The windows read their lists again; not a completed transfer, so nothing is said to be synced. Counted
+                // again now, so the report this tick ends with does not say "Sync stopped" for a change that is gone.
+                recount_not_synced(db);
+                tracker.note_change();
             }
             let completed = outcome.completed_op_ids.len() as u32;
             // Task 1697 review fix (T3): ONE signal per tick
@@ -1644,6 +1691,10 @@ async fn mid_tick_step(beside: BesidePull, send_phase: Arc<SendPhaseLink>) {
             }
             #[cfg(target_os = "macos")]
             owe_working_set_signal(&outcome.invalidated_item_ids);
+            if outcome.dropped {
+                recount_not_synced(beside.bridge.db());
+                beside.tracker.note_change();
+            }
             tracing::debug!(
                 completed = outcome.completed_op_ids.len(),
                 paused = outcome.paused_op_ids.len(),

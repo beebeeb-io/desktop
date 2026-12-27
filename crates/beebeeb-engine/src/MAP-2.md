@@ -12,7 +12,7 @@ Modules 32–68, sorted by path.
 | `file_ops_containment_tests.rs` | Tests that `file_ops::full_path` keeps every sync-root path inside the root. | — |
 | `file_provider_port.rs` | What the engine asks of the macOS File Provider bridge: a working-set signal, and a signal for one folder's listing, through the shell's bri | — |
 | `finder_setup.rs` | The part of the macOS Finder setup that is pure policy: the failure record, the error classifier and retry schedule (§6.2, §7), and the laun | — |
-| `finder_show.rs` | Whether a Mac may ask for an item's Finder location: only for one of the person's own rows. | — |
+| `finder_show.rs` | Whether a Mac may ask for an item's Finder location: only for what is in Finder. | — |
 | `first_list_retry.rs` | The account's first file list, when it did not come: how soon it is asked for again, and what a person's Try again does about it (fix-all 2, | — |
 | `first_list_retry_tests.rs` | Fix-all 2, row 04-first-sync: the first file list that failed, how soon it is asked for again, and what Try again does. | — |
 | `follow_places.rs` | 0.9.4: the entry follows a rename or move made elsewhere. | — |
@@ -25,7 +25,7 @@ Modules 32–68, sorted by path.
 | `identity.rs` | Which app this process is: the real Beebeeb, or the test build that is installed beside it. | — |
 | `identity_pin_tests.rs` | The identity pin: a per-app name exists in ONE file per crate, and every consumer reads it from the identity it was handed. | — |
 | `ipc_frame.rs` | Wire framing for the desktop daemon's Unix-socket IPC (task 1670 issue 3). | — |
-| `ipc_socket.rs` | Unix-domain-socket IPC between the desktop daemon and the macOS File Provider extension (and the Linux FUSE mount). | CAP_WRITE, FP_TRASH_APPLE, FileProviderChangePayload (5), FileProviderItemPayload (22), IpcRequest (12), IpcResponse (11), file_entry_payload_for_db, persist_thumbnail_plaintext, thumbnail_variant, StagedContents, StagingDir, StagingDirRefusal (3), … (+11 more) |
+| `ipc_socket.rs` | Unix-domain-socket IPC between the desktop daemon and the macOS File Provider extension (and the Linux FUSE mount). | CAP_WRITE, FP_TRASH_APPLE, FileProviderChangePayload (5), FileProviderItemPayload (23), IpcRequest (11), IpcResponse (11), file_entry_payload_for_db, persist_thumbnail_plaintext, thumbnail_variant, StagedContents, StagingDir, StagingDirRefusal (3), … (+11 more) |
 | `ipc_socket_framing_tests.rs` | End-to-end framing tests for the daemon IPC socket (task 1670 issue 3). | — |
 | `ipc_write_dedup.rs` | Idempotency table for Finder write-queue requests (task 1684). | — |
 | `ipc_write_dedup_tests.rs` | Unit tests for the write-queue idempotency table (task 1684). | — |
@@ -34,7 +34,7 @@ Modules 32–68, sorted by path.
 | `known_folder/segment.rs` | The one pure part of the desktop's `known_folder`: a device name as a safe path segment. | — |
 | `left_in_place.rs` | A staged copy that cannot be read, and that the person went on without at an account switch (`app::lost_folder_keep`): it is never deleted. | — |
 | `left_in_place_tests.rs` | The notes of staged copies that stay where they are: every name is invented. | — |
-| `lib.rs` | The Beebeeb desktop engine without a UI toolkit. | free_up_space_blocking, free_up_space_windows, is_disposable_cache_path, purge_macos_hydrate_cache, is_contained, reject_unsafe_rel_path |
+| `lib.rs` | The Beebeeb desktop engine without a UI toolkit. | format_compact, free_up_space_blocking, free_up_space_windows, is_disposable_cache_path, purge_macos_hydrate_cache, is_contained, reject_unsafe_rel_path |
 | `link_health.rs` | Can Beebeeb reach its server, and when did it last get an answer? | — |
 | `linux_thumbnail.rs` | Freedesktop thumbnails for Linux: encode a synced file's preview into the user's thumbnail cache and delete it on removal. | — |
 | `local_state.rs` | Local state the engine itself opens or empties: the state database for a configuration, and the macOS hydrate cache; and the one gate every | — |

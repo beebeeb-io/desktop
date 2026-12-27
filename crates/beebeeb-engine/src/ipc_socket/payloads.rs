@@ -10,7 +10,7 @@ pub fn file_entry_payload_for_db(
     // Spec §5.3: the row and the queue come from ONE read, so the predicate never
     // sees a row from before a landing beside a queue from after it.
     let read = db.item_presentation(&entry.file_id);
-    file_entry_payload_from_read(db, entry, parent_identifier, read, None, None, None)
+    file_entry_payload_from_read(db, entry, parent_identifier, read, None, None, None, None)
 }
 
 /// mac-261: the payload of a row a listing read together with its presentation, child count and parent
@@ -20,6 +20,7 @@ pub(super) fn file_entry_payload_from_listed(
     row: &crate::state_db::fp_listing::FpListedRow,
     parent_identifier: &str,
     tree: &crate::backup_protect::BackupsTree,
+    shared: super::shared_items::SharedView,
 ) -> FileProviderItemPayload {
     file_entry_payload_from_read(
         db,
@@ -29,10 +30,12 @@ pub(super) fn file_entry_payload_from_listed(
         row.child_count,
         Some(row.parent_trashing),
         Some(tree),
+        Some(shared),
     )
 }
 
 /// The one payload builder. The `known` arguments are what a listing already read; `None` reads them here.
+#[allow(clippy::too_many_arguments)]
 fn file_entry_payload_from_read(
     db: &crate::state_db::StateDb,
     entry: &crate::state_db::FileEntry,
@@ -41,6 +44,7 @@ fn file_entry_payload_from_read(
     known_child_count: Option<i64>,
     known_parent_trashing: Option<bool>,
     known_tree: Option<&crate::backup_protect::BackupsTree>,
+    known_shared: Option<super::shared_items::SharedView>,
 ) -> FileProviderItemPayload {
     builder_seam();
     // §9.1: a Finder upload that has not parked keeps the item writable and not evictable
@@ -59,6 +63,8 @@ fn file_entry_payload_from_read(
     if read.is_ok() {
         presentation_read_ok(&mut presentation_warned(), &entry.file_id);
     }
+    // The contract, read again on its own when the read above failed.
+    let mut read_alone = None;
     let mut payload = match &read {
         Ok(Some(p)) => file_entry_payload(entry, &p.contract, parent_identifier),
         Ok(None) => file_entry_payload_without_contract(entry, parent_identifier),
@@ -91,9 +97,18 @@ fn file_entry_payload_from_read(
                     "item presented from its contract alone"
                 );
             }
-            match db.get_file_contract_state(&entry.file_id).ok().flatten() {
-                Some(contract) => file_entry_payload(entry, &contract, parent_identifier),
-                None => file_entry_payload_without_contract(entry, parent_identifier),
+            read_alone = db.get_file_contract_state(&entry.file_id).ok().flatten();
+            match &read_alone {
+                Some(contract) => file_entry_payload(entry, contract, parent_identifier),
+                // Whose it is could not be read: its own folder, and nothing to change until it can.
+                None => {
+                    let folder = entry.parent_id.as_deref().unwrap_or(parent_identifier);
+                    let mut payload = file_entry_payload_without_contract(entry, folder);
+                    if super::shared_items::IN_FINDER {
+                        payload.capabilities &= CAP_READ;
+                    }
+                    payload
+                }
             }
         }
     };
@@ -176,6 +191,16 @@ fn file_entry_payload_from_read(
     if matches!(&read, Ok(Some(p)) if p.name_unreadable) {
         payload.capabilities &= !CAP_REPARENT;
     }
+    // What somebody shared, and an own item called like their folder. After every right and before the suffixes below, which
+    // look at the rights that are left. A failed read never gives a shared item more rights.
+    let contract = match &read {
+        Ok(Some(p)) => Some(&p.contract),
+        _ => read_alone.as_ref(),
+    };
+    if let Some(contract) = contract {
+        let view = known_shared.unwrap_or_else(|| super::shared_items::SharedView::read(db));
+        super::shared_items::present(db, view, entry, contract, &mut payload);
+    }
     // An earlier version listed these items without the right to be moved or put in the Trash. A suffix for each right
     // changes their metadata version once, so the system reads the item again; the content version is untouched, so
     // nothing is downloaded. The extension takes these suffixes off to read the status (`wasInTrash`).
@@ -246,7 +271,11 @@ pub(super) fn file_entry_payload(
     contract: &crate::state_db::FileContractState,
     fallback_parent_identifier: &str,
 ) -> FileProviderItemPayload {
-    let parent_identifier = contract.parent_id.as_deref().unwrap_or(fallback_parent_identifier);
+    // Decided here and nowhere else: the parent is also in the metadata version, which is the same on every way to Finder.
+    let parent_identifier = contract.parent_id.as_deref().unwrap_or(match contract.namespace {
+        crate::state_db::Namespace::SharedWithMe if super::shared_items::IN_FINDER => NAMESPACE_SHARED_WITH_ME,
+        _ => fallback_parent_identifier,
+    });
     let kind = match contract.item_kind {
         crate::state_db::ItemKind::Folder => "folder",
         crate::state_db::ItemKind::File => "file",
@@ -327,6 +356,9 @@ pub(super) fn file_entry_payload(
         pinned,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
+        // `shared_items::present` says it, where the DB is at hand.
+        from_a_share: false,
+        known_sha256: None,
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.
         protected: false,
         protected_reason: None,
@@ -390,6 +422,9 @@ pub(super) fn file_entry_payload_without_contract(
         pinned: false,
         // L12: the mark comes from the id's class, never from a server field.
         added_by_someone_else: beebeeb_core::item_id::is_foreign_item_id(&entry.file_id).unwrap_or(false),
+        // `shared_items::present` says it, where the DB is at hand.
+        from_a_share: false,
+        known_sha256: None,
         // LD-0113: `file_entry_payload_for_db` decides protection, where the DB is at hand.
         protected: false,
         protected_reason: None,

@@ -273,11 +273,12 @@ impl NotSynced {
             return None;
         }
         self.pulses = 0;
-        let now = unsent_at_rest(db, resting_upload_count(db));
-        let before = self.counted.replace(now);
-        crate::sync_view::NOT_SYNCED.store(now, Ordering::Relaxed);
+        // What a report may have carried since the last count: a queue step that dropped a change counts by itself.
+        let said = crate::sync_view::NOT_SYNCED.load(Ordering::Relaxed);
+        let now = recount_not_synced(db);
+        let before = self.counted.replace(now).unwrap_or(0);
         // The first count of a run is new only when there is something to say.
-        (before.unwrap_or(0) != now).then(|| tracker.note_change_now()).flatten()
+        (before != now || said != now).then(|| tracker.note_change_now()).flatten()
     }
 }
 
@@ -330,6 +331,15 @@ pub(super) fn sync_in_flight_count(db: &StateDb, resting: u32) -> u32 {
         .saturating_add(file_status_count(db, FileStatus::Uploading).saturating_sub(resting))
 }
 
+/// Count again what is not synced, now, for the next report's [`crate::sync_view::SyncView::not_synced`]: a change that
+/// was dropped (its rows gone) is no work any more, and the cached count is otherwise up to [`NOT_SYNCED_PULSES`]
+/// pulses old. Returns the count.
+pub(super) fn recount_not_synced(db: &StateDb) -> u32 {
+    let now = unsent_at_rest(db, resting_upload_count(db));
+    crate::sync_view::NOT_SYNCED.store(now, Ordering::Relaxed);
+    now
+}
+
 /// What is not synced and not on its way either: the uploads that rest, the changes that wait for the key of their
 /// item, whose row can say `error` after a restart, and the changes that were refused, are held or were given up on. As in
 /// the tray, also what has nothing in the queue: held edits, items not renamed or moved here yet, and files no row can
@@ -346,12 +356,17 @@ fn unsent_at_rest(db: &StateDb, resting: u32) -> u32 {
 }
 
 /// The changes in the queue that are not sent as things are now. From the queue: a row that says `error` can be a
-/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. A failed read
-/// counts as none.
+/// download that failed. Not an upload that landed and could not be marked as synced: Beebeeb has it. Nor a new file in
+/// the Trash here that was never sent. A failed read counts as none.
 fn stopped_change_count(db: &StateDb) -> u32 {
+    let (no_room, refused) = db.refused_in_trash_counts().unwrap_or((0, 0));
     db.queue_hold_summary().map_or(0, |queue| {
         let held = queue.held.iter().filter(|group| group.reason != "not_marked_synced").map(|group| group.count);
-        u32::try_from(held.sum::<i64>().saturating_add(queue.gave_up).max(0)).unwrap_or(u32::MAX)
+        let total = held.sum::<i64>().saturating_add(queue.gave_up).max(0);
+        u32::try_from(total)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(no_room)
+            .saturating_sub(refused)
     })
 }
 

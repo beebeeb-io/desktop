@@ -226,7 +226,8 @@ mod native {
 /// later, as the file's note (`unsupported::note_of`). The page of a file with no viewer says its note itself; every
 /// other open file has no place for it, so here it is the window's message ([`Ui::say_open_with`], at every poll).
 impl Ui {
-    fn open_with_from_menu(&mut self) {
+    /// Also the press in the Files preview (`frames::files::preview`).
+    pub(crate) fn open_with_from_menu(&mut self) {
         // The last press's words go: this press says its own.
         super::unsupported::set_note(&self.file.id, None);
         self.intent(Intent::ChooseApp);

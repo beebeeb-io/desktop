@@ -248,7 +248,7 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     fn allow_skipped(&self, path: &str) {
         let path = Path::new(path);
         let stored = self
-            .local_state()
+            .local_state_for_changes()
             .ok()
             .and_then(|h| h.with(|db| beebeeb_engine::backup::skips::allow_and_store(db, path)).ok());
         if stored.is_none() {
@@ -1119,7 +1119,15 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
     }
 
     fn allow_skipped(&mut self, path: &str) {
-        self.engine.allow_skipped(path);
+        // Held at once, so the page and the next pass know it; the write can wait for the database, never on this thread.
+        beebeeb_engine::backup::skips::allow_folder(Path::new(path));
+        let (engine, path) = (self.engine.clone(), path.to_string());
+        let started = std::thread::Builder::new()
+            .name("backup-skip".into())
+            .spawn(move || engine.allow_skipped(&path));
+        if started.is_err() {
+            log("backups: the choice to back a folder up anyway is kept for this run only");
+        }
     }
 
     fn folders(&self) -> Vec<Folder> {

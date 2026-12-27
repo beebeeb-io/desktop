@@ -2499,6 +2499,7 @@ impl OfficeView {
                     col_widths: Vec::new(),
                     row_heights: Vec::new(),
                     cells: Vec::new(),
+                    read: Some(Vec::new()),
                     selection: None,
                     current: sheets::Cell { row: 0, col: 0 },
                     formula: String::new(),

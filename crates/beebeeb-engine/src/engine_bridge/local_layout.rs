@@ -160,6 +160,11 @@ impl EngineBridge {
             }
         }
 
+        // A new folder in one that is the place of two shares: neither gets it.
+        if !matches!(self.shares_around(sync_root, path), Ok(SharesIn::One)) {
+            return None;
+        }
+
         // Task 1640 (review F3): a folder deleted elsewhere that stays on disk only for what this PC
         // keeps (an original still open, a file partly on disk) is never created again on the
         // server; one the person put something new into is wanted again.

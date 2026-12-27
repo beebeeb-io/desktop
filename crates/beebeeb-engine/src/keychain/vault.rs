@@ -456,6 +456,11 @@ impl<S: AuthSecretStore> AuthVault<S> {
         self.store.save_account_email(email)
     }
 
+    /// Remove the stored address. Fine when there is none.
+    pub fn remove_account_email(&self) -> AuthResult<()> {
+        self.store.delete_account_email()
+    }
+
     /// Read the persisted account email, or `None` if none was stored (e.g. a
     /// session created before email persistence existed). On a store that does
     /// not support email persistence (the Unsupported error), treat it as
@@ -582,17 +587,23 @@ impl<S: AuthSecretStore> AuthVault<S> {
         // `delete_account_email` is a no-op success when absent, so this stays
         // idempotent and never fails just because email was never stored.
         let email = self.store.delete_account_email();
-        let key_owner = self.store.delete_vault_key_owner();
-        let session_owner = self.store.delete_session_owner();
-        // The lock's flags belong to the account on this computer: they leave with its session (core removes them
-        // at the same place).
-        let flags = self.clear_lock_entries();
-        // The signing-out account's kept key. An owner that could not be read is a sign-out that cannot name what it
-        // left: it fails like any other removal.
+        // The kept key goes before the tags that name it: when it stays, the tags stay too, so the next try still knows
+        // whose it is. An owner that could not be read is a sign-out that cannot name what it left: it fails like any other
+        // removal. A tag that is no account id names no kept key, and must not hold the tags for good.
+        let named = leaving.is_some();
         let kept = match leaving {
             Some(owner) => self.store.delete_account_key(&owner),
             None => session_owner_id.and(key_owner_id).map(|_| ()),
         };
+        let tags_stay = named && matches!(&kept, Err(error) if !matches!(error, AuthStoreError::InvalidSecret(_)));
+        let (key_owner, session_owner) = if tags_stay {
+            (Ok(()), Ok(()))
+        } else {
+            (self.store.delete_vault_key_owner(), self.store.delete_session_owner())
+        };
+        // The lock's flags belong to the account on this computer: they leave with its session (core removes them
+        // at the same place).
+        let flags = self.clear_lock_entries();
         app_lock
             .and(token)
             .and(key)

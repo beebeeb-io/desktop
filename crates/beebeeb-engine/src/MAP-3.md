@@ -11,7 +11,7 @@ Modules 69–106, sorted by path.
 | `os_words.rs` | OS words: the platform-specific nouns and shortcuts every sentence the app shows is built from. | — |
 | `os_words_tests.rs` | (no //! header) | — |
 | `own_data_proof.rs` | Task 2267 (P1): a Windows PC whose local data had no recorded owner, or an owner recorded only by an email the account no longer uses, refus | name_opens, Listing (2), Outcome (2), Probe (5), REQUIRED_PROOFS, Tally (10), Verdict (5), listing_from_status, eligible, listing_of, probe, verdict, … (+3 more) |
-| `owner_keys.rs` | Opaque owner-key state and account-scoped transport. | AccountScope (4), normalize_wrap, RequestName (2), RequestNameKey (4), block_malformed_row, request_envelope, request_upload_fields, OwnedKeyRecord (12), blocked_name |
+| `owner_keys.rs` | Opaque owner-key state and account-scoped transport. | MoveNeedsAdoption, AccountScope (4), normalize_wrap, RequestName (2), RequestNameKey (4), block_malformed_row, request_envelope, request_upload_fields, OwnedKeyRecord (12), blocked_name |
 | `passkey_windows.rs` | v2 B15: the Windows platform call for core's passkey flows: webauthn.dll `WebAuthNAuthenticatorMakeCredential` / `WebAuthNAuthenticatorGetAs | — |
 | `path_safety.rs` | Path guards for a relative path that arrives from outside (an IPC call, a server row): no traversal, and containment under a root. | — |
 | `path_safety_tests.rs` | Tests of the path guards in `path_safety.rs`. | — |
@@ -22,16 +22,17 @@ Modules 69–106, sorted by path.
 | `reauth.rs` | Ruling R8 (spec 2026-10-06 §3): a sign-in on a Mac that already holds an account is either the same account signing in again (only the sessi | — |
 | `reconcile_measure_tests.rs` | Tasks 1888 + 2226, plan Task 1 Step 7: the reconcile pass on a copy of a real queue, timed per transaction, to set [`super::RECONCILE_UNITS_ | — |
 | `resnapshot_stage.rs` | mac-257: stage a re-snapshot that a quit cuts, so RC45 check 250 can be watched on a real launch. | — |
-| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (4), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, RunMode (2), … (+5 more) |
+| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, window_in_front, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (4), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, … (+6 more) |
 | `session.rs` | The signed-in session as the engine holds it: the token and the vault key, wiped when dropped. | — |
 | `session_commands.rs` | Windows command admission, independent of whether a sync root/runner exists. | — |
 | `session_tests.rs` | The engine's signed-in `Session` (the token and the vault key) wipes itself when dropped and prints neither. | — |
+| `shared_container.rs` | 0.9.4: the folder "Shared with me" at the top of the sync folder. | — |
 | `shared_folder_index.rs` | Shared-folder index repair. | — |
 | `source_census.rs` | The one walker the source censuses share: every `.rs` file of the engine crate (`crates/beebeeb-engine/src`), and, for the rules that hold f | — |
 | `source_pin.rs` | Test-only helper for the tests that read this crate's own source text. | — |
 | `staged_payload.rs` | Durable ownership of plaintext copies, including work cancelled before an upload session exists. | — |
 | `staged_payload/unfinished.rs` | Which staged copies nothing names can go ([`settle`]). | — |
-| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), LocalFile (6), MarkKind (3), is_unreadable_mark, normalized_email, StaleCopy (8), UnfinishedCopy (2), DeadPlaceWrite (5), OwnPlacement (4), PlaceRecorded (2), … (+125 more) |
+| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), LocalFile (6), SubtreeDelete (2), UnsentCopy (3), UnsentFile (2), UnsentKeeping (4), PutBack (3), DeleteEnd (3), RefusedDelete (4), MarkKind (3), … (+144 more) |
 | `state_paths.rs` | Where `state.db`, the lock and the device identity live, and the one-way move out of the legacy `.beebeeb` dir. | — |
 | `status_views.rs` | What the status surfaces list from the state database and the transfer board: the recent files, the overview's rows, the transfers a locked | — |
 | `stored_path.rs` | Task 2413, path checks: what a server row's name and stored path may be, and the one map from a stored path onto the sync folder. | — |
@@ -43,4 +44,3 @@ Modules 69–106, sorted by path.
 | `sync_root_owner.rs` | Whose sync folder is this? | — |
 | `sync_root_port.rs` | The three answers of the OS a sync start needs (contract `docs/superpowers/specs/2026-11-12-native-sync-start-and-sign-out.md`, §4.2): whose | — |
 | `sync_start_tests.rs` | The S1 unit tests of the sync start (contract `docs/superpowers/specs/2026-11-12-native-sync-start-and-sign-out.md`, §8 S1) that need the ha | — |
-| `sync_view.rs` | What a window may read of sync from any thread without waiting (contract `docs/superpowers/specs/2026-11-12-native-sync-start-and-sign-out.m | — |

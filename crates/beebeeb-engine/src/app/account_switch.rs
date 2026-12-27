@@ -1635,12 +1635,7 @@ impl<C: CredentialStores> Engine<C> {
         let cleared = clear_parked(&store);
         let mut vault = self.vault();
         let forgotten = vault.forget_account_key(user_id.trim());
-        if cleared.is_err() || forgotten.is_err() {
-            return Err(SwitchRefused::Store);
-        }
-        self.unlist_parked(user_id.trim());
-        self.forget_kept_marks_of(user_id);
-        self.wipe_office_recovery_aside(user_id);
+        // Also when the store refused: a token that left the slot could not be ended later.
         if let Some(token) = token {
             // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
             self.runtime.block_on(async {
@@ -1652,6 +1647,12 @@ impl<C: CredentialStores> Engine<C> {
                 );
             });
         }
+        if cleared.is_err() || forgotten.is_err() {
+            return Err(SwitchRefused::Store);
+        }
+        self.unlist_parked(user_id.trim());
+        self.forget_kept_marks_of(user_id);
+        self.wipe_office_recovery_aside(user_id);
         tracing::info!("account switch: an account signed in on this PC was signed out");
         self.publish();
         Ok(())

@@ -103,12 +103,15 @@ pub fn kept_words(edit: &EditUi, version: u32) -> String {
     }
 }
 
-/// The edit was dropped (Discard my changes and reopen): nothing is unsaved any more.
+/// The edit was dropped (the leave question's Discard changes): nothing is unsaved any more.
 pub fn dropped(edit: &mut EditUi) {
     edit.saved_revision = edit.revision;
     edit.saved_content = edit.content;
     edit.saving = false;
     edit.refusal_seen = false;
+    // Words still on their way to the editor were dropped too: they are not asked about again, and no Save waits for them.
+    edit.cell_sent = None;
+    edit.save_typed = None;
 }
 
 /// What became of `sent`: the engine's answer if it came ([`Sent::answer`]), else a moved version (or another

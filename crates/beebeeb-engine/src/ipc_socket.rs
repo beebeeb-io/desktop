@@ -694,6 +694,8 @@ mod tests {
     // LD-0113 D2: the payload of a protected item.
     mod ld0113_protect;
     mod presentation_write;
+    // What others share, in Finder.
+    mod shared_items;
     mod upload_staging;
 }
 
@@ -754,3 +756,5 @@ use write_path::*;
 mod listing;
 use listing::*;
 pub use listing::{file_provider_change_payloads, list_file_provider_items};
+
+mod shared_items;

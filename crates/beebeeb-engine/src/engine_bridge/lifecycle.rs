@@ -245,8 +245,7 @@ impl EngineBridge {
         &self.db
     }
 
-    /// LD-0105 W2: the database for a range session's identity recorder, which outlives one call.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The database for work that outlives one call: a range session's identity recorder, a read on the blocking pool.
     pub fn db_arc(&self) -> Arc<StateDb> {
         self.db.clone()
     }
@@ -740,6 +739,7 @@ impl EngineBridge {
             ClaimOutcome::Dropped(released) => {
                 self.unlink_released(&released);
                 outcome.invalidated_item_ids.extend(op.file_id.clone());
+                outcome.dropped = true;
                 return Ok(Start::Skip);
             }
             // The hand-over committed (spec §8.4); the successor itself still waits.
@@ -1639,6 +1639,15 @@ impl EngineBridge {
                 let name = match (&shared, metadata["name_encrypted"].as_str()) {
                     // A move that keeps the name sends none: the item may have a newer one by now.
                     (Some(_), _) if name_stands || metadata["name_changed"].as_bool() == Some(false) => None,
+                    // On a Mac the row's name can be one it has only there (`StateDb::free_shared_place`).
+                    (Some(_), _)
+                        if cfg!(target_os = "macos")
+                            && op.kind == OperationKind::MoveFile
+                            && metadata["vacated_path"].as_str().and_then(|path| path.rsplit('/').next())
+                                == metadata_display_name(&metadata, op).as_deref() =>
+                    {
+                        None
+                    }
                     (Some(item), _) => {
                         let name = metadata_display_name(&metadata, op)
                             .ok_or_else(|| anyhow::anyhow!("a rename or move without a name"))?;

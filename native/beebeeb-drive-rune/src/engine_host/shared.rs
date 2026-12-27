@@ -207,9 +207,17 @@ impl Held {
 }
 
 enum Answer {
-    /// The read's number, the overview, which of its with-me rows the engine says are kept on this PC, which have a
-    /// newer version that this account can't open, and what the server can do.
-    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>, HashSet<String>, ShareRoutes),
+    /// The read's number, the overview, which of its with-me rows the engine says are kept on this PC, which of those
+    /// Finder has not brought yet (a Mac), which have a newer version that this account can't open, and what the server
+    /// can do.
+    Read(
+        u64,
+        Result<SharesOverview, AccountCallError>,
+        HashSet<String>,
+        HashSet<String>,
+        HashSet<String>,
+        ShareRoutes,
+    ),
     /// Names of shared folders came after the lists; the engine holds them for the session.
     Named,
     /// The change for this id, the session it was sent for, and what Beebeeb said.
@@ -342,7 +350,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let overview = engine.shares_overview();
                 // Which with-me rows are kept comes from the engine's own state, on this same worker.
-                let (kept, newer) = match &overview {
+                let (kept, waiting, newer) = match &overview {
                     Ok(overview) => {
                         let ids: Vec<String> = overview
                             .incoming
@@ -354,11 +362,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             log("shared: whether shared files are kept could not be read");
                             HashSet::new()
                         });
+                        let waiting = not_here_yet(&*engine, &kept);
                         let newer = engine.shared_newer_not_opened_for(overview.session, &ids).unwrap_or_else(|_| {
                             log("shared: whether shared files are kept could not be read");
                             HashSet::new()
                         });
-                        (kept, newer)
+                        (kept, waiting, newer)
                     }
                     Err(_) => Default::default(),
                 };
@@ -367,12 +376,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     Ok(overview) if !known.complete() => engine.share_routes_for(overview.session, known),
                     _ => known,
                 };
-                (overview, kept, newer, routes)
+                (overview, kept, waiting, newer, routes)
             }))
-            .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), HashSet::new(), known));
-            let (read, kept, newer, routes) = read;
+            .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), HashSet::new(), HashSet::new(), known));
+            let (read, kept, waiting, newer, routes) = read;
             let unnamed = read.as_ref().ok().filter(|lists| lists.folder_names_due).map(|lists| lists.session);
-            let _ = answers.send(Answer::Read(number, read, kept, newer, routes));
+            let _ = answers.send(Answer::Read(number, read, kept, waiting, newer, routes));
             engine.wake_host();
             // The lists are over: the names they lack come after them, on this same worker.
             if unnamed.is_some_and(|session| engine.shared_folder_names_for(session)) {
@@ -440,7 +449,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         }
         let now = self.engine.session_turn();
         match answer {
-            Answer::Read(number, result, kept, newer, routes) => {
+            Answer::Read(number, result, kept, waiting, newer, routes) => {
                 let drawn = (self.loaded(), self.unmade);
                 let mut moved = false;
                 if self.reading == Some(number) {
@@ -459,7 +468,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         moved |= self.routes != Some((overview.session, routes));
                         self.routes = Some((overview.session, routes));
                         let mut held = held_of(overview, Local::now());
-                        mark_kept(&mut held, &kept);
+                        mark_kept(&mut held, &kept, &waiting);
                         for row in &mut held.with_me {
                             row.newer_not_opened = newer.contains(&row.id);
                         }
@@ -534,10 +543,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
                             ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
                         self.unmade = Some(match kind {
                             ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
                     }
@@ -1156,12 +1167,31 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     }
 }
 
-/// A with-me row whose id the engine named as kept on this PC is drawn as available offline; every other row stays
-/// "no claim". Nothing here reads anything: the set is the engine's answer.
-pub(crate) fn mark_kept(held: &mut Held, kept: &HashSet<String>) {
+/// A Mac: which of the kept ids Finder has not brought here yet, by the mark the Files list gives the same row. Elsewhere
+/// none. Blocks: a worker's.
+fn not_here_yet<C: CredentialStores>(engine: &Engine<C>, kept: &HashSet<String>) -> HashSet<String> {
+    if !cfg!(all(target_os = "macos", not(test))) || kept.is_empty() {
+        return HashSet::new();
+    }
+    let ids: Vec<String> = kept.iter().cloned().collect();
+    // Not read: no copy is claimed.
+    let Ok(marks) = super::files::FilesEngine::states_of(engine, &ids) else {
+        return kept.clone();
+    };
+    ids.into_iter()
+        .zip(marks)
+        .filter(|(_, mark)| matches!(mark, Some(Some(word)) if word == "keeping"))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// A with-me row whose id the engine named as kept on this PC is drawn as available offline, or as not on this Mac yet
+/// while Finder has not brought it (`waiting`); every other row stays "no claim". Nothing here reads anything: the sets are
+/// the engine's answers.
+pub(crate) fn mark_kept(held: &mut Held, kept: &HashSet<String>, waiting: &HashSet<String>) {
     for row in &mut held.with_me {
         if kept.contains(&row.id) {
-            row.pc = Some(PcState::AvailableOffline);
+            row.pc = Some(if waiting.contains(&row.id) { PcState::Keeping } else { PcState::AvailableOffline });
         }
     }
 }

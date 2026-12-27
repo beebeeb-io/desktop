@@ -18,6 +18,8 @@ pub enum FpContainer<'a> {
     Trash,
     /// A real folder: its children, the Trashing ones only when the folder is itself trashed.
     Folder(&'a str),
+    /// The folder "Shared with me" (`fp_shared.rs`): the shared rows with no parent, not trashing.
+    Shared,
 }
 
 /// One listed row with everything its payload needs, read with the rows.
@@ -70,6 +72,10 @@ impl StateDb {
         let (filter, bind): (&str, Option<(&str, bool)>) = match container {
             FpContainer::Root => ("f.parent_id IS NULL AND f.status != 'trashing'", None),
             FpContainer::Trash => ("f.status = 'trashing'", None),
+            FpContainer::Shared => (
+                "f.parent_id IS NULL AND f.namespace = 'shared_with_me' AND f.status != 'trashing'",
+                None,
+            ),
             FpContainer::Folder(id) => {
                 let trashed = tx
                     .query_row("SELECT status FROM files WHERE file_id = ?1", params![id], |row| {

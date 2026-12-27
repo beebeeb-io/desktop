@@ -10,7 +10,8 @@ use std::collections::HashMap;
 /// Its name, in the sync folder and in front of the path of every shared row.
 pub(crate) const NAME: &str = "Shared with me";
 
-/// Whether this build shows it as a folder on disk (test builds follow Windows). Elsewhere the two never meet.
+/// Whether this build shows it as a folder on disk (test builds follow Windows). In Finder an own item of that
+/// name is only shown under another one (`ipc_socket/shared_items.rs`).
 const ON_DISK: bool = crate::state_db::FOLLOWS_PLACES;
 
 /// Whether `rel`, a path in the sync folder or of a row, is the container itself (Windows reads names whatever their case).
@@ -63,7 +64,14 @@ const MARKS: [usize; 3] = [4, 12, 32];
 /// The name on this PC of the shared folder `file_id`, which its owner calls `name`. Two shares can have one name, and what
 /// is put in a folder goes to the people of that folder, so each has a place of its own: the second one gets
 /// [`beside`]'s name and keeps it. `places`: where the shared items are now, by id, each as [`place_of`] gives it.
-pub(crate) fn shared_leaf(name: String, file_id: &str, places: &HashMap<String, String>) -> String {
+/// `on_disk`: the folders in the container by their place, each with the item it names. One that names another item, or
+/// none, has its name taken too, whatever the rows say.
+pub(crate) fn shared_leaf(
+    name: String,
+    file_id: &str,
+    places: &HashMap<String, String>,
+    on_disk: &HashMap<String, Option<String>>,
+) -> String {
     if !ON_DISK {
         return name;
     }
@@ -73,6 +81,7 @@ pub(crate) fn shared_leaf(name: String, file_id: &str, places: &HashMap<String, 
     let taken = |leaf: &String| {
         let here = place_of(leaf);
         places.iter().any(|(id, place)| id != file_id && *place == here)
+            || on_disk.get(&here).is_some_and(|item| item.as_deref() != Some(file_id))
     };
     let at = names.iter().position(|leaf| own == Some(&place_of(leaf)));
     let at = at.or_else(|| names.iter().position(|leaf| !taken(leaf)));
@@ -88,6 +97,19 @@ pub(crate) fn without_mark<'a>(leaf: &'a str, file_id: &str) -> &'a str {
 /// The place of the shared item called `leaf`, whatever its case.
 pub(crate) fn place_of(leaf: &str) -> String {
     format!("{NAME}/{}", leaf.trim_matches('/')).to_lowercase()
+}
+
+/// [`beside`] for a file too: in front of its extension, so that it still opens with its own app.
+pub(crate) fn beside_as(name: &str, file_id: &str, is_folder: bool) -> String {
+    let name = name.trim_matches('/');
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !is_folder && !stem.is_empty() && (1..=16).contains(&extension.len()) && !extension.contains(' ') =>
+        {
+            format!("{}.{extension}", beside(stem, file_id))
+        }
+        _ => beside(name, file_id),
+    }
 }
 
 /// Whether nothing of the person's own can get the name `name` in the folder `parent_id` here.
@@ -106,7 +128,7 @@ mod tests {
     fn two_shared_folders_with_one_name_have_two_places_and_keep_them() {
         let mut places = HashMap::new();
         let mut look = |name: &str, id: &str| {
-            let leaf = shared_leaf(name.to_string(), id, &places);
+            let leaf = shared_leaf(name.to_string(), id, &places, &HashMap::new());
             places.insert(id.to_string(), place_of(&leaf));
             leaf
         };
@@ -121,7 +143,7 @@ mod tests {
 
         // The first share ended: the second one stays where it is.
         let alone = HashMap::from([(SECOND.to_string(), place_of("Budget (a002)"))]);
-        assert_eq!(shared_leaf("Budget".into(), SECOND, &alone), "Budget (a002)");
+        assert_eq!(shared_leaf("Budget".into(), SECOND, &alone, &HashMap::new()), "Budget (a002)");
     }
 
     #[test]
@@ -130,7 +152,24 @@ mod tests {
             (FIRST.to_string(), place_of("Budget")),
             ("another".to_string(), place_of("Budget (a002)")),
         ]);
-        assert_eq!(shared_leaf("Budget".into(), SECOND, &places), "Budget (76209640a002)");
+        assert_eq!(shared_leaf("Budget".into(), SECOND, &places, &HashMap::new()), "Budget (76209640a002)");
+    }
+
+    #[test]
+    fn a_folder_of_another_item_on_disk_has_its_name() {
+        let leaf = |places: &[(&str, &str)], item: Option<&str>| {
+            let places = places.iter().map(|(id, leaf)| (id.to_string(), place_of(leaf))).collect();
+            let on_disk = HashMap::from([(place_of("Budget"), item.map(str::to_string))]);
+            shared_leaf("Budget".into(), SECOND, &places, &on_disk)
+        };
+        // One of an item that is no share now, an ordinary one, and one that could not be read.
+        assert_eq!(leaf(&[], Some("ended")), "Budget (a002)");
+        assert_eq!(leaf(&[], None), "Budget (a002)");
+        // Its own.
+        assert_eq!(leaf(&[], Some(SECOND)), "Budget");
+        // A share that has a row keeps its place.
+        assert_eq!(leaf(&[(SECOND, "Budget")], Some("ended")), "Budget");
+        assert_eq!(leaf(&[(SECOND, "Budget (a002)")], Some(SECOND)), "Budget (a002)");
     }
 
     #[test]

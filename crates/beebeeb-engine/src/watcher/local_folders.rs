@@ -916,10 +916,20 @@ impl Folders {
     /// folder is known to be that item and nothing of it is on its way to another place.
     fn row_of_plain(&self, bridge: &EngineBridge, sync_root: &Path, path: &Path, folder: u64) -> Option<FileEntry> {
         let rel = crate::engine_bridge::relative_db_path(sync_root, path)?;
+        if !matches!(crate::engine_bridge::is_another_items_folder(bridge.db(), sync_root, &rel), Ok(false)) {
+            return None;
+        }
         let mut rows = bridge.db().file_rows_at_disk(&rel).ok()?;
         rows.retain(|row| row.status != FileStatus::Trashing);
         let row = rows.pop().filter(|row| rows.is_empty() && row.is_dir())?;
         let known = bridge.plain_folders.ids().folder_of.get(&row.file_id).copied();
+        // In the folder of several shares, or as that folder itself, an ordinary one only has the name of the row, but for
+        // one that is known to be its item.
+        if known != Some(folder)
+            && !matches!(crate::engine_bridge::shares_in(bridge.db(), sync_root, &rel), Ok(crate::engine_bridge::SharesIn::One))
+        {
+            return None;
+        }
         let is_it = match known {
             Some(known) => known == folder,
             None => {

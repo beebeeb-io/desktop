@@ -80,3 +80,55 @@ fn walk_does_not_follow_symlinks() {
         "must not descend through a symlink, got: {found:?}"
     );
 }
+
+/// A sync folder on a new database, with the account's list in: a folder in the container when `share`.
+fn on_a_new_database(share: bool) -> (tempfile::TempDir, std::path::PathBuf, EngineBridge) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("Shared with me")).unwrap();
+    if share {
+        fs::create_dir(root.join("Shared with me/Budget")).unwrap();
+        crate::unknown_check::identity_for_tests::names(&root.join("Shared with me/Budget"), "share");
+    }
+    let api = Arc::new(ApiClient::new("http://127.0.0.1:9".into(), "token".into(), [17u8; 32]));
+    let db = Arc::new(StateDb::open(temp.path().join("state.db")).unwrap());
+    db.set_sync_cursor(1).unwrap();
+    let bridge = EngineBridge::new(&crate::identity::TEST, db, api);
+    (temp, root, bridge)
+}
+
+#[test]
+fn a_walk_without_the_list_of_shares_ends_but_knows_no_places() {
+    let (_temp, root, bridge) = on_a_new_database(true);
+    let mut memo = ScanMemo::default();
+    for _ in 0..UNREAD_WALKS_AGAIN {
+        scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+        assert!(memo.owe_full, "made again");
+    }
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(!memo.owe_full, "not without end");
+    assert!(memo.owe_shares && !bridge.db().places_known().unwrap());
+
+    // Once the list is in, one more walk knows them. A folder it cannot read has as many walks as it has without the wait.
+    bridge.db().note_shares_listed().unwrap();
+    let folder = root.join("Shared with me");
+    crate::unknown_check::identity_for_tests::unreadable(&folder);
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(memo.owe_full && !bridge.db().places_known().unwrap());
+    crate::unknown_check::identity_for_tests::names(&folder, "no item here");
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(!memo.owe_shares && !memo.owe_full && bridge.db().places_known().unwrap());
+}
+
+#[test]
+fn a_walk_that_saw_no_share_or_knew_the_places_waits_for_no_list() {
+    let (_temp, root, bridge) = on_a_new_database(false);
+    let mut memo = ScanMemo::default();
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(!memo.owe_full && !memo.owe_shares && bridge.db().places_known().unwrap());
+
+    let (_temp, root, bridge) = on_a_new_database(true);
+    bridge.db().full_walk_ended(true).unwrap();
+    scan_tick(&bridge, &root, &mut memo, &mut NoFeed);
+    assert!(!memo.owe_full && !memo.owe_shares);
+}

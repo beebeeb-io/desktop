@@ -507,6 +507,19 @@ impl StateDb {
         tx.commit()?;
         Ok(still_there)
     }
+    /// Whether the entry of `row` is, by its line `seen`, in another folder than its row's, and that folder waits to be moved
+    /// itself. The entry can be at its row's path all the same (two folders of one name change places); it would go away
+    /// with the folder it is in, so its line stays until that one moved.
+    pub(crate) fn goes_with_another_folder(&self, seen: &MovedPlace, row: &FileEntry) -> Result<bool> {
+        let Some(folder) = seen.parent_id.as_deref().filter(|folder| row.parent_id.as_deref() != Some(*folder)) else {
+            return Ok(false);
+        };
+        let Some(folder) = self.get_file(folder)? else {
+            return Ok(false);
+        };
+        let on_disk = self.disk_path_of(&folder.file_id, &folder.path)?;
+        Ok(on_disk.trim_matches('/').to_lowercase() != folder.path.trim_matches('/').to_lowercase())
+    }
     /// The entry of `file_id` was found (or put) at `name` in `parent_id` (`None`: `name` is the whole path), which is
     /// not its row's place. It is due at once. Nothing is written for a row that is gone: no trigger would end that line.
     pub fn set_moved_place(&self, file_id: &str, parent_id: Option<&str>, name: &str) -> Result<()> {
@@ -674,11 +687,13 @@ impl StateDb {
     }
     /// A full walk of the sync folder ended, reading what it needed to, with the account's list in since it began.
     /// Missing entries are given up by the next follow pass, whose ended lines ask for the placeholder pass.
-    pub fn full_walk_ended(&self) -> Result<()> {
+    /// `every_place`: false when it saw folders of shares whose rows are not here yet. New items need not wait any longer
+    /// then, but where every entry is, is not known before the walk after that.
+    pub fn full_walk_ended(&self, every_place: bool) -> Result<()> {
         if !FOLLOWS_PLACES {
             return Ok(());
         }
-        {
+        if every_place {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             conn.execute(
                 "INSERT INTO sync_state (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",

@@ -40,6 +40,11 @@ struct BeebeebProviderItem: Codable {
     /// surfaced as the "Added by someone else" badge when no sync-state badge
     /// takes the one slot Finder renders.
     let addedBySomeoneElse: Bool
+    /// The item is one that others share with the person, or in a folder they share. The daemon decides it. What may be
+    /// done with it comes in `capabilities` and the `protected` words, as for any other item.
+    let fromAShare: Bool
+    /// Of a shared file this Mac fetched: the SHA-256 of its current version. The content version of such a file has none.
+    let knownSHA256: String?
     /// LD-0113 §6.3: the daemon's words for refusing the delete or trash, the rename and the move of
     /// a protected item (anything at or under the Backups root, Amendment 6).
     /// Present only on a protected item; core decides them, the daemon sends them.
@@ -126,6 +131,8 @@ struct BeebeebProviderItem: Codable {
         metadataVersion: String? = nil,
         pinned: Bool = false,
         addedBySomeoneElse: Bool = false,
+        fromAShare: Bool = false,
+        knownSHA256: String? = nil,
         isProtected: Bool = false,
         protectedReason: String? = nil,
         protectedRenameReason: String? = nil,
@@ -149,6 +156,8 @@ struct BeebeebProviderItem: Codable {
         self.metadataVersion = metadataVersion
         self.pinned = pinned
         self.addedBySomeoneElse = addedBySomeoneElse
+        self.fromAShare = fromAShare
+        self.knownSHA256 = knownSHA256
         self.isProtected = isProtected
         self.protectedReason = protectedReason
         self.protectedRenameReason = protectedRenameReason
@@ -157,10 +166,10 @@ struct BeebeebProviderItem: Codable {
         self.readOnlyBadge = readOnlyBadge
     }
 
-    /// Task 1701 (ruling: one root, no synthetic split): the SINGLE root
-    /// container — "Beebeeb", the user's own files, matching the Windows
-    /// app. The old synthetic namespace roots (`My files`, `Shared with me`,
-    /// `Offline`, `Conflicts`) are gone; shared files live in the webapp.
+    /// Task 1701 (ruling: one root): the SINGLE root container, "Beebeeb",
+    /// matching the Windows app: one root, with the person's own files and,
+    /// while something is shared with them, the folder "Shared with me", an
+    /// item of the daemon like any other.
     /// Root keeps READ | ADD_SUBITEMS (1694 semantics: drops into the root
     /// must keep working).
     static func root() -> BeebeebProviderItem {
@@ -397,7 +406,11 @@ extension BeebeebProviderItem {
         } else {
             words = item.protectedWriteReason ?? deleteWords
         }
-        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: shown(words))
+        // Definitive, as every other refusal here (`BeebeebIPCError.daemonRejected`): an error the system does not list is
+        // retried without end.
+        return NSError(
+            domain: NSFileProviderErrorDomain, code: NSFileProviderError.cannotSynchronize.rawValue, userInfo: shown(words)
+        )
     }
 }
 
