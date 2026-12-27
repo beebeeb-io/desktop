@@ -630,10 +630,8 @@ pub fn keep_typed(s: &mut State) {
         true
     } else {
         let taken = send(s, op);
-        if taken {
-            if let Some(ui) = viewers::ui(s) {
-                cell_sent(ui);
-            }
+        if taken && let Some(ui) = viewers::ui(s) {
+            cell_sent(ui);
         }
         taken
     };

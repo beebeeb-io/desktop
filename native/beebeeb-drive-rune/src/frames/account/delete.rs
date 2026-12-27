@@ -1145,8 +1145,10 @@ mod tests {
         let confirmation = board
             .step_up(Password::from_field(BOARD_PASSWORD), Purpose::DeleteAccount)
             .expect("the board's password proves");
-        let mut ui = AccountUi::default();
-        ui.source = Some(Box::new(board));
+        let mut ui = AccountUi {
+            source: Some(Box::new(board)),
+            ..AccountUi::default()
+        };
         ui.pages.delete.out = Some((1, super::Step::Ask(super::DeletionAsk::Cancel)));
         ui.pages.delete.leave();
         super::settle(&mut ui, 1, DeletionAnswered::Password(Ok(confirmation)));
@@ -1156,8 +1158,10 @@ mod tests {
     /// A wrong password after the page was left changes nothing.
     #[test]
     fn a_wrong_password_after_the_page_was_left_changes_nothing() {
-        let mut ui = AccountUi::default();
-        ui.source = Some(Box::new(scheduled_board()));
+        let mut ui = AccountUi {
+            source: Some(Box::new(scheduled_board())),
+            ..AccountUi::default()
+        };
         ui.pages.delete.out = Some((1, super::Step::Ask(super::DeletionAsk::Cancel)));
         ui.pages.delete.leave();
         super::settle(&mut ui, 1, DeletionAnswered::Password(Err(Refused::WrongPassword)));
