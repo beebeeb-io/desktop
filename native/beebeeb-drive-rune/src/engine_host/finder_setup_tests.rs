@@ -73,6 +73,7 @@ fn the_session_edge_sites_report_and_remember() {
     assert!(own.contains("remember(after_lock);") && own.contains("remember(after_sign_out);"));
     assert!(include_str!("signin.rs").contains("unlock_screen_for(asked_for).is_ok() {\n"));
     assert!(include_str!("account_actions.rs").contains("finder_setup::session_changed();"));
+    assert!(include_str!("signin_device.rs").contains("finder_setup::session_changed();"));
 }
 
 #[test]

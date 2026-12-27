@@ -623,10 +623,9 @@ impl Ui {
             self.source.cancel_hello();
             self.hello_waiting = false;
         }
-        if self.passkey_waiting {
-            self.source.cancel_passkey();
-            self.passkey_waiting = false;
-        }
+        // The gate moved by itself, most often by this very passkey: the source is not told that the person left, since
+        // it would undo the sign-in. An answer that still comes finds no wait and is dropped (`apply_step`).
+        self.passkey_waiting = false;
         if matches!(self.screen, Screen::Device { .. }) {
             self.source.cancel_device_request();
         }
