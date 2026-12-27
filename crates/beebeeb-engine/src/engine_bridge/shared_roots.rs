@@ -1471,9 +1471,8 @@ impl EngineBridge {
                         &mut back,
                     )
                     .await;
-                let asks_again = matches!(children, Ok(Some((_, true))));
                 let settled = match children {
-                    Ok(Some((named, _))) => {
+                    Ok(Some((named, asks_again))) => {
                         self.drop_left_out(&root.file_id, &named).map(|()| !asks_again)
                     }
                     Ok(None) => Ok(false),
@@ -1490,7 +1489,8 @@ impl EngineBridge {
                                 .insert(root.file_id.clone(), look);
                         }
                     }
-                    Ok(false) => every_share &= !(asks_again && folders.can_have(&root.file_id)),
+                    // Asked again by the next refresh. Each file has its row, so a walk can say whose its entry is.
+                    Ok(false) => {}
                     Err(e) => {
                         every_share &= !folders.can_have(&root.file_id);
                         tracing::warn!(
