@@ -18,6 +18,7 @@
 // those blocks; nothing here draws a value that was not asked of the renderer.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
@@ -574,31 +575,59 @@ pub struct Refused {
 }
 
 thread_local! {
-    /// The last words refused, on their way from the source's answers to [`give_back`] (both on the window's thread).
-    static REFUSED: RefCell<Option<Refused>> = const { RefCell::new(None) };
+    /// The words refused, oldest first, on their way from the source's answers to [`give_back`] (both on the window's
+    /// thread); with each, whether the person was told.
+    static REFUSED: RefCell<VecDeque<(Refused, bool)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// The editor refused `words`; `None`: the document is closed, nothing of it stays here.
 pub(crate) fn set_refused(words: Option<Refused>) {
-    REFUSED.with(|refused| *refused.borrow_mut() = words);
+    REFUSED.with(|refused| {
+        let mut refused = refused.borrow_mut();
+        match words {
+            Some(words) => refused.push_back((words, false)),
+            None => refused.clear(),
+        }
+    });
 }
 
-/// Words the editor refused are in the cell's editor again, with a line saying so. The line alone when there is nothing to
-/// give back: an emptied cell, another sheet open, or another cell being typed in by now. `true`: there were some.
+/// Words the editor refused are in their cell's editor again, on their own sheet, with a line saying so. The line alone
+/// when there is nothing to give back: an emptied cell, or a sheet that is gone. While another cell is being typed in they
+/// wait until that editor is closed. One a call. `true`: something changed.
 pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
-    let Some(Refused { sheet, cell, words }) = REFUSED.with(|refused| refused.borrow_mut().take()) else {
-        return false;
-    };
-    ui.toast = Some(NOT_TAKEN.to_string());
-    // A Save pressed over them does not come: they are not in the workbook.
-    if let Some(edit) = ui.office.edit.as_mut() {
-        edit.save_typed = None;
-        edit.cell_sent = None;
+    let first = REFUSED.with(|refused| {
+        let mut refused = refused.borrow_mut();
+        let (words, said) = refused.front_mut()?;
+        Some((words.sheet, words.words.is_empty(), std::mem::replace(said, true)))
+    });
+    let Some((sheet, empty, said)) = first else { return false };
+    if !said {
+        ui.toast = Some(NOT_TAKEN.to_string());
+        // A Save pressed over them does not come: they are not in the workbook.
+        if let Some(edit) = ui.office.edit.as_mut() {
+            edit.save_typed = None;
+            edit.cell_sent = None;
+        }
     }
     let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
-    let Body::Sheet(view) = &mut ui.file.body else { return true };
-    if words.is_empty() || typing || view.sheet != sheet {
-        return true;
+    let view = match &mut ui.file.body {
+        Body::Sheet(view) if !empty && (sheet as usize) < view.tabs.len() => view,
+        _ => {
+            REFUSED.with(|refused| refused.borrow_mut().pop_front());
+            return true;
+        }
+    };
+    if typing {
+        return !said;
+    }
+    let Some((Refused { cell, words, .. }, _)) = REFUSED.with(|refused| refused.borrow_mut().pop_front()) else {
+        return !said;
+    };
+    if view.sheet != sheet {
+        view.active = sheet as usize;
+        view.sheet = sheet;
+        view.top_left = Cell { row: 0, col: 0 };
+        view.more.open = false;
     }
     select(view, cell, cell);
     reveal(view, cell, room);

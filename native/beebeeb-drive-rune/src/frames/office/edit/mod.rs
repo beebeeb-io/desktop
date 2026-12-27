@@ -75,8 +75,8 @@ pub struct EditUi {
     /// The helper restarted with nothing typed since the last save: the document is the saved copy, so there is
     /// nothing unsaved and Save stays off until an edit changes it.
     pub restored_clean: bool,
-    /// Save was pressed over words being typed in a cell: the revision before they were sent. The save is asked when the
-    /// editor answered them, however long a large workbook takes to.
+    /// Save was pressed while an edit was on its way (words of a cell, a paste, typing): the revision before it. The save
+    /// is asked when the editor answered it, however long a large workbook takes to.
     pub save_typed: Option<u64>,
     /// Words of a cell were sent and the editor has not answered them yet: the revision before them. They count as unsaved.
     pub cell_sent: Option<u64>,
@@ -123,7 +123,7 @@ impl EditUi {
         self.unsaved() || self.cell_sent.is_some()
     }
 
-    /// A Save was pressed over words being typed in a cell, and the editor has not answered them yet: it is still to be asked.
+    /// A Save was pressed while an edit was on its way, and the editor has not answered it yet: it is still to be asked.
     pub fn save_waits(&self) -> bool {
         !self.stopped && self.save_typed.is_some()
     }
@@ -204,6 +204,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed |= sheet::give_back(ui, tx);
     if save {
         ui.office_save_kept();
+    } else if ui
+        .office
+        .edit
+        .as_ref()
+        .is_some_and(|edit| edit.save_typed.is_some() && !edit.unsaved())
+        && !ui.office_owes_an_answer()
+        && let Some(edit) = ui.office.edit.as_mut()
+    {
+        // The edit this Save waited for changed nothing: there is nothing to save.
+        edit.save_typed = None;
+        changed = true;
     }
     clipboard::flush_clip(s, tx);
     changed

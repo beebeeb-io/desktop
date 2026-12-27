@@ -1000,3 +1000,71 @@ fn office_focus_an_arrow_makes_the_cell_the_focused_element() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Words the editor refused
+// ---------------------------------------------------------------------------
+
+fn refuse(sheet: u32, row: u32, col: u32, words: &str) {
+    set_refused(Some(Refused {
+        sheet,
+        cell: Cell { row, col },
+        words: Zeroizing::new(words.to_string()),
+    }));
+}
+
+#[test]
+fn office_sheets_refused_words_come_back_on_their_own_sheet() {
+    let mut rig = rig();
+    if let Body::Sheet(view) = &mut viewers::ui(&mut rig.rt.state).expect("a file").file.body {
+        view.active = 1;
+        view.sheet = 1;
+    }
+    rig.settle();
+    refuse(0, 3, 1, "=SUM(");
+    rig.settle();
+    let view = rig.sheet();
+    assert_eq!((view.active, view.sheet), (0, 0), "their sheet is open again");
+    assert_eq!(view.current, Cell { row: 3, col: 1 });
+    assert_eq!(
+        rig.editing().map(|e| (e.sheet, e.cell)),
+        Some((0, Cell { row: 3, col: 1 }))
+    );
+    assert_eq!(rig.typed(), "=SUM(");
+    assert_eq!(
+        viewers::ui(&mut rig.rt.state).expect("a file").toast.as_deref(),
+        Some(NOT_TAKEN)
+    );
+}
+
+#[test]
+fn office_sheets_refused_words_wait_while_another_cell_is_typed_in() {
+    let mut rig = rig();
+    rig.click(7, 1);
+    rig.text("4");
+    refuse(0, 3, 1, "=SUM(");
+    rig.settle();
+    assert_eq!(rig.editing().map(|e| e.cell), Some(Cell { row: 7, col: 1 }));
+    assert_eq!(rig.typed(), "4", "what is being typed stays");
+    rig.key(Key::Escape);
+    rig.settle();
+    assert_eq!(rig.editing().map(|e| e.cell), Some(Cell { row: 3, col: 1 }));
+    assert_eq!(rig.typed(), "=SUM(");
+}
+
+#[test]
+fn office_sheets_two_refusals_come_back_one_after_the_other() {
+    let mut rig = rig();
+    refuse(0, 3, 1, "=SUM(");
+    refuse(0, 5, 0, "=A1+");
+    rig.settle();
+    assert_eq!(rig.editing().map(|e| e.cell), Some(Cell { row: 3, col: 1 }));
+    assert_eq!(rig.typed(), "=SUM(");
+    rig.key(Key::Escape);
+    rig.settle();
+    assert_eq!(rig.editing().map(|e| e.cell), Some(Cell { row: 5, col: 0 }));
+    assert_eq!(rig.typed(), "=A1+");
+    rig.key(Key::Escape);
+    rig.settle();
+    assert_eq!(rig.editing(), None, "nothing is left to give back");
+}

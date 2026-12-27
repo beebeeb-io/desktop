@@ -162,10 +162,25 @@ impl Ui {
         self.office_outcome(outcome);
     }
 
+    /// An edit is with the editor and not answered yet. Its answer can still change the document.
+    pub(crate) fn office_owes_an_answer(&mut self) -> bool {
+        let Some(edit) = self.office.edit.as_ref().filter(|edit| !edit.stopped) else { return false };
+        if edit.cell_sent.is_some() {
+            return true;
+        }
+        // Unsaved already, or a save is on its way: the callers look at those themselves.
+        if edit.unsaved() || edit.saving {
+            return false;
+        }
+        let as_saved = !edit.restore_asked;
+        self.source.counts_unsaved(&self.file.id, as_saved)
+    }
+
     /// A live editor's save (`keep`: the answer to a conflict, else a plain save): the revision it holds is kept
     /// until the answer comes, so what is typed meanwhile stays unsaved.
     fn office_ask(&mut self, keep: Option<Keep>) {
         self.consent = None;
+        let owed = keep.is_none() && self.office_owes_an_answer();
         let Some(edit) = self.office.edit.as_ref() else { return };
         // One save at a time (the source refuses a second). A Save pressed meanwhile is kept on the one on its way and
         // asked when that one answers (`office_settle_save`): it was dropped here, and what was typed stayed unsaved.
@@ -175,14 +190,10 @@ impl Ui {
             }
             return;
         }
-        // The words of a cell are still on their way and nothing else is unsaved: the save is asked when the editor has
-        // answered them (`edit::poll`), so it holds them.
-        if keep.is_none()
-            && !edit.stopped
-            && !edit.unsaved()
-            && self.office.over.is_none()
-            && let Some(before) = edit.cell_sent
-        {
+        // An edit is still on its way and nothing else is unsaved: the save is asked when the editor has answered it
+        // (`edit::poll`), so it holds it.
+        if owed && !edit.stopped && !edit.unsaved() && self.office.over.is_none() {
+            let before = edit.cell_sent.unwrap_or(edit.revision);
             if let Some(edit) = self.office.edit.as_mut() {
                 edit.save_typed = Some(before);
             }
@@ -398,8 +409,10 @@ impl Ui {
         // A lock or sign-out closed the document (its pane says so, and its text was sealed as a recovery snapshot
         // or left with the key): nothing is on screen to keep, and a question about it would be drawn nowhere, so
         // Files and the gear would answer nothing.
-        let unsaved = edit.holds_changes() || crate::frames::office::edit::sheet::holds_typed(self);
-        if edit.stopped || !unsaved || matches!(self.file.body, Body::Stopped(_)) {
+        let (stopped, holds) = (edit.stopped, edit.holds_changes());
+        let unsaved =
+            holds || crate::frames::office::edit::sheet::holds_typed(self) || self.office_owes_an_answer();
+        if stopped || !unsaved || matches!(self.file.body, Body::Stopped(_)) {
             return false;
         }
         if self.office.over.is_none() {
@@ -1438,7 +1451,7 @@ mod tests {
     use crate::frames::office::edit::EditUi;
     use crate::frames::viewers::source::{Body, OpenError, OpenFile, Settled, ViewerSource};
     use beebeeb_office_protocol::office::EditKind;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
 
@@ -1449,6 +1462,8 @@ mod tests {
         settled: Rc<RefCell<VecDeque<Settled>>>,
         /// What the source was asked to drop for good: "file id, how".
         discards: Rc<RefCell<Vec<String>>>,
+        /// An edit is with the editor and not answered yet.
+        owes: Rc<Cell<bool>>,
     }
 
     impl ViewerSource for Later {
@@ -1472,6 +1487,9 @@ mod tests {
         fn discard_unsaved(&mut self, id: &str, how: &str) {
             self.discards.borrow_mut().push(format!("{id} {how}"));
         }
+        fn counts_unsaved(&mut self, _: &str, _: bool) -> bool {
+            self.owes.get()
+        }
     }
 
     type Saves = Rc<RefCell<u32>>;
@@ -1479,12 +1497,18 @@ mod tests {
 
     /// The agreement live in the editor, one change typed (revision 1, nothing saved).
     fn live() -> (Ui, Saves, Answers) {
+        live_owing(Rc::default())
+    }
+
+    /// [`live`], with a source that owes an answer while `owes` says so.
+    fn live_owing(owes: Rc<Cell<bool>>) -> (Ui, Saves, Answers) {
         let (saves, settled) = (Saves::default(), Answers::default());
         let source = Later {
             inner: FixtureViewerSource::new(),
             saves: saves.clone(),
             settled: settled.clone(),
             discards: Default::default(),
+            owes,
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -1503,6 +1527,7 @@ mod tests {
             saves: Saves::default(),
             settled: Answers::default(),
             discards: discards.clone(),
+            owes: Rc::default(),
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -1702,5 +1727,29 @@ mod tests {
         assert!(matches!(ui.office.over, Some(Over::Leave)));
         ui.office.edit.as_mut().expect("edit").cell_sent = None;
         assert!(!ui.office_hold_for_changes(), "the editor answered: Back leaves");
+    }
+
+    #[test]
+    fn back_while_an_answer_is_owed_asks_first() {
+        let owes = Rc::new(Cell::new(true));
+        let (mut ui, _, _) = live_owing(owes.clone());
+        ui.office.edit.as_mut().expect("edit").saved_content = 1;
+        assert!(ui.office_hold_for_changes(), "an edit on its way counts as unsaved");
+        assert!(matches!(ui.office.over, Some(Over::Leave)));
+        ui.office_close_over();
+        owes.set(false);
+        assert!(!ui.office_hold_for_changes(), "the editor answered: Back leaves");
+    }
+
+    #[test]
+    fn save_while_an_answer_is_owed_waits_for_it() {
+        let owes = Rc::new(Cell::new(true));
+        let (mut ui, saves, _) = live_owing(owes);
+        ui.office.edit.as_mut().expect("edit").saved_content = 1;
+        ui.office_save();
+        assert_eq!(*saves.borrow(), 0, "nothing is saved before the answer");
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert_eq!(edit.save_typed, Some(1), "the save is asked at the answer to it");
+        assert!(edit.save_waits() && !edit.saving);
     }
 }

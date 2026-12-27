@@ -44,6 +44,18 @@ struct Snapshot {
     at: SystemTime,
 }
 
+/// What a restart opens, and what it is.
+pub(super) struct Reopen {
+    /// `None`: a new document with no snapshot, or nothing that is kept can be read.
+    pub(super) bytes: Option<Zeroizing<Vec<u8>>>,
+    /// When `bytes` are from.
+    pub(super) at: SystemTime,
+    /// `bytes` are the last snapshot, not the document as it was opened.
+    pub(super) from_snapshot: bool,
+    /// There is a snapshot and it cannot be read.
+    pub(super) lost: bool,
+}
+
 pub(super) struct Held {
     opened: Option<Bytes>,
     opened_at: SystemTime,
@@ -87,10 +99,6 @@ impl Held {
         });
     }
 
-    pub(super) fn has_snapshot(&self) -> bool {
-        self.snapshot.is_some()
-    }
-
     /// When the state a restart opens is from: the snapshot's time, else when the document was opened.
     pub(super) fn at(&self) -> SystemTime {
         self.snapshot.as_ref().map_or(self.opened_at, |snapshot| snapshot.at)
@@ -101,9 +109,23 @@ impl Held {
         self.snapshot.as_ref().and_then(|snapshot| snapshot.bytes.copy())
     }
 
-    /// What a new helper opens: the last snapshot, else the opened bytes. `None`: a new document with no snapshot.
-    pub(super) fn restart_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
-        self.snapshot_copy().or_else(|| self.opened.as_ref().and_then(Bytes::copy))
+    /// What a new helper opens: the last snapshot when it can be read, else the opened bytes.
+    pub(super) fn reopen(&self) -> Reopen {
+        if let (Some(bytes), at) = (self.snapshot_copy(), self.at()) {
+            return Reopen {
+                bytes: Some(bytes),
+                at,
+                from_snapshot: true,
+                lost: false,
+            };
+        }
+        let bytes = self.opened.as_ref().and_then(Bytes::copy);
+        Reopen {
+            at: if bytes.is_some() { self.opened_at } else { self.at() },
+            bytes,
+            from_snapshot: false,
+            lost: self.snapshot.is_some(),
+        }
     }
 }
 
@@ -142,11 +164,11 @@ mod tests {
         let opened = doc(300_000);
         let snap = doc(400_000);
         let mut held = Held::with_limit(Some(Zeroizing::new(opened.clone())), Some(store(tmp.path())), 100_000);
-        assert_eq!(&**held.restart_bytes().unwrap(), &opened[..]);
+        assert_eq!(&**held.reopen().bytes.unwrap(), &opened[..]);
         held.store_snapshot(&snap, 1);
         assert_eq!(file_count(tmp.path()), 2);
         assert!(!scratch_has_marker(tmp.path()));
-        assert_eq!(&**held.restart_bytes().unwrap(), &snap[..]);
+        assert_eq!(&**held.reopen().bytes.unwrap(), &snap[..]);
         assert_eq!(&**held.snapshot_copy().unwrap(), &snap[..]);
         held.store_snapshot(&opened, 2); // the older snapshot's file goes
         assert_eq!(file_count(tmp.path()), 2);
@@ -160,7 +182,7 @@ mod tests {
         let mut held = Held::with_limit(Some(Zeroizing::new(doc(1000))), Some(store(tmp.path())), 100_000);
         held.store_snapshot(&doc(5000), 1);
         assert_eq!(file_count(tmp.path()), 0);
-        assert_eq!(held.restart_bytes().unwrap().len(), 5000);
+        assert_eq!(held.reopen().bytes.unwrap().len(), 5000);
     }
 
     #[test]
@@ -169,7 +191,33 @@ mod tests {
         let mut held = Held::with_limit(None, Some(store(tmp.path())), 100);
         held.store_snapshot(&doc(10_000), 1);
         beebeeb_engine::app::office_scratch::end_for_test(tmp.path());
-        assert!(held.restart_bytes().is_none());
+        assert!(held.reopen().bytes.is_none());
         assert_eq!(file_count(tmp.path()), 0);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_read_gives_the_opened_bytes_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opened = doc(50);
+        let mut held = Held::with_limit(Some(Zeroizing::new(opened.clone())), Some(store(tmp.path())), 100);
+        held.store_snapshot(&doc(10_000), 1);
+        assert!(held.reopen().from_snapshot);
+        beebeeb_engine::app::office_scratch::end_for_test(tmp.path());
+        let reopen = held.reopen();
+        assert_eq!(&**reopen.bytes.as_ref().unwrap(), &opened[..]);
+        assert_eq!(reopen.at, held.opened_at);
+        assert!(!reopen.from_snapshot && reopen.lost);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_read_without_opened_bytes_gives_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut held = Held::with_limit(None, Some(store(tmp.path())), 100);
+        assert!(!held.reopen().lost, "a new document with no snapshot lost nothing");
+        held.store_snapshot(&doc(10_000), 1);
+        beebeeb_engine::app::office_scratch::end_for_test(tmp.path());
+        let reopen = held.reopen();
+        assert!(reopen.bytes.is_none());
+        assert!(!reopen.from_snapshot && reopen.lost);
     }
 }
