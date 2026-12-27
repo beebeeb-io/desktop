@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use rune::{Color, El, ScrollSpec, col, el, row};
 
 use super::chrome::{self, Bar, Tone, rgb, style};
-use super::source::{Kind, Photo, Shape, Totals};
+use super::source::{Kind, Photo, Totals};
 use super::{Intent, Menu, Ui, icons};
 use crate::State;
 use crate::theme::file_icons::icon_for;

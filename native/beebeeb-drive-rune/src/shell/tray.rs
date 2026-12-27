@@ -379,7 +379,7 @@ mod tests {
             change(&mut inputs);
             inputs
         };
-        let cases: [(TrayInputs, TrayIconState, &str, &str); 13] = [
+        let cases: [(TrayInputs, TrayIconState, &str, &str); 14] = [
             // No account on this PC: the plain b, no badge (DW-1230).
             (
                 TrayInputs::default(),

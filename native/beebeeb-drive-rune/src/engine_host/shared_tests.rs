@@ -1013,7 +1013,7 @@ fn a_check_reads_only_yours_again_when_something_was_noted_here_or_the_last_read
     assert_eq!(source.only_yours_rev, read + 1);
 
     // A file was noted for the question.
-    let db = StateDb::open(&state.path().join("state.db")).unwrap();
+    let db = StateDb::open(state.path().join("state.db")).unwrap();
     db.owe_share_key(TRIP, PLAN, true, db.account_revision()).unwrap();
     source.only_yours_check();
     only_yours_in(&mut source);

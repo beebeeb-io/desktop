@@ -446,18 +446,19 @@ fn a_read_worker_that_died_leaves_the_error_and_not_an_empty_folder() {
 
 /// The names a worker hands over for a folder that holds `items`, asked for in the order of `sort`.
 fn names_read(items: Vec<DriveItem>, sort: Option<super::Sort>) -> Vec<String> {
-    let mut reads = FolderReads::default();
-    reads.reader = Some(Arc::new(move |_: Option<&str>| {
+    let reader = move |_: Option<&str>| {
         let here = crumb("f-1", "Folder");
-        (
-            Listing {
-                folder: here.clone(),
-                path: vec![here],
-                items: items.clone(),
-            },
-            None,
-        )
-    }));
+        let read = Listing {
+            folder: here.clone(),
+            path: vec![here],
+            items: items.clone(),
+        };
+        (read, None)
+    };
+    let mut reads = FolderReads {
+        reader: Some(Arc::new(reader)),
+        ..FolderReads::default()
+    };
     assert!(reads.ask_sorted(Some("f-1".into()), None, ReadFor::Open, sort));
     let (_, read, error) = reads.take_within(Duration::from_secs(5)).expect("the worker answers");
     assert!(error.is_none());

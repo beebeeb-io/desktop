@@ -2514,13 +2514,12 @@ impl OfficeView {
                     },
                 });
                 model.named();
-                if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS) {
-                    if let Some(host) = self.host.get_mut()
-                        && host.request_cells(0, range)
-                    {
-                        model.expect(0, range);
-                        model.remember(range);
-                    }
+                if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS)
+                    && let Some(host) = self.host.get_mut()
+                    && host.request_cells(0, range)
+                {
+                    model.expect(0, range);
+                    model.remember(range);
                 }
             }
             (Phase::State(shown), state) => {

@@ -1645,7 +1645,7 @@ fn a_block_of_cells_asked_before_an_edit_is_not_drawn_after_it() {
 #[test]
 fn a_new_workbook_open_for_editing_has_a_grid_to_type_in() {
     let fake = Fake::default();
-    let mut view = editing_view(&fake, EditKind::Xlsx, sheets(0, 0));
+    let view = editing_view(&fake, EditKind::Xlsx, sheets(0, 0));
     let Body::Sheet(sheet) = view.held_body() else {
         panic!("a sheet")
     };

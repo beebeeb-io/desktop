@@ -106,9 +106,10 @@ fn a_fetch_given_up_after_its_first_piece_leaves_nothing() {
         }
     };
 
+    let roots = [f.out.path()];
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         tokio::select! {
-            result = f.bridge.hydrate_file_with_progress(TEST_FILE_ID, &f.dest, &[f.out.path()], Some(&progress)) => {
+            result = f.bridge.hydrate_file_with_progress(TEST_FILE_ID, &f.dest, &roots, Some(&progress)) => {
                 panic!("the fetch must still be running, got {result:?}");
             }
             () = first_piece.notified() => {

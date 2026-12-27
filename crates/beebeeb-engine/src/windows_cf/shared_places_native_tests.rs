@@ -79,12 +79,12 @@ impl Root {
     /// What a refresh does with the folders: `list` are the shares in it, each with its owner's name for it.
     fn look(&self, list: &[(&str, &str)]) {
         let folders = share_folders(self.bridge.db());
-        self.bridge.note_shares_together(&folders).unwrap();
+        let known = self.bridge.note_shares_together(&folders).unwrap();
         let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
         let listed: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
         self.bridge.separate_shares(&ids, &listed, &folders).unwrap();
         let names = list.iter().map(|(id, name)| (id.to_string(), Some(name.to_string()))).collect();
-        self.bridge.settle_shares_together(&folders, &names).unwrap();
+        self.bridge.settle_shares_together(&folders, &names, known).unwrap();
     }
 
     /// The placeholder pass and the follow pass, until each entry had its turn.
@@ -204,13 +204,13 @@ fn in_a_new_database_a_new_file_in_a_folder_with_the_name_of_two_shares_is_not_s
     r.entry("Shared with me", "Budget", FIRST, true);
     let ordinary = r.put(&format!("{BUDGET}/new.txt"));
     let folders = share_folders(r.bridge.db());
-    r.bridge.note_shares_together(&folders).unwrap();
+    let known = r.bridge.note_shares_together(&folders).unwrap();
     // The rows of the list, as a refresh writes them.
     r.row(FIRST, BUDGET, None, FIRST, ItemKind::Folder);
     r.row(SECOND, ITS_OWN, None, SECOND, ItemKind::Folder);
     assert!(!r.is_sent(&ordinary));
     let names = [FIRST, SECOND].map(|id| (id.to_string(), Some("Budget".to_string()))).into();
-    r.bridge.settle_shares_together(&folders, &names).unwrap();
+    r.bridge.settle_shares_together(&folders, &names, known).unwrap();
     assert_eq!(shares_in(r.bridge.db(), &r.root, BUDGET).unwrap(), SharesIn::Several);
     assert!(!r.is_sent(&ordinary));
 
