@@ -1254,7 +1254,14 @@ fn on_gate_change(s: &mut State) {
     s.folder_reads.drop_pending();
     let ready = s.shell.app.gate() == super::app::GateState::Ready;
     let account = s.shell.app.account().map(str::to_owned);
-    let (listing, list_error) = if ready && !s.folder_reads.ask(None, account, ReadFor::Gate) {
+    if ready {
+        s.actions.sort = s.actions.source.sort_of(None).unwrap_or_default();
+    }
+    let (listing, list_error) = if ready
+        && !s
+            .folder_reads
+            .ask_sorted(None, account, ReadFor::Gate, Some(s.actions.sort))
+    {
         super::state::load(s.source.as_ref(), None)
     } else {
         // A gate that opened in the running app: its root is read on the worker ([`take_folder_read`]); until it

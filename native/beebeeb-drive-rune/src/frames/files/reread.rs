@@ -358,6 +358,17 @@ pub struct FolderReads {
 impl FolderReads {
     /// Asks the worker for `folder`. `false`: no reader is wired, nothing was asked.
     pub(crate) fn ask(&mut self, folder: Option<String>, account: Option<String>, kind: ReadFor) -> bool {
+        self.ask_sorted(folder, account, kind, None)
+    }
+
+    /// [`FolderReads::ask`], with the rows in the order of `sort` when they come (`None`: as they were read).
+    pub(crate) fn ask_sorted(
+        &mut self,
+        folder: Option<String>,
+        account: Option<String>,
+        kind: ReadFor,
+        sort: Option<super::Sort>,
+    ) -> bool {
         let Some(reader) = self.reader.clone() else {
             return false;
         };
@@ -370,6 +381,13 @@ impl FolderReads {
         let spawned = std::thread::Builder::new().name("files-read".into()).spawn(move || {
             let started = std::time::Instant::now();
             let answer = on_worker(asked.as_deref());
+            let answer = match (answer, sort) {
+                ((mut listing, None), Some(sort)) => {
+                    listing.items = super::sorting::in_order(sort, std::mem::take(&mut listing.items));
+                    (listing, None)
+                }
+                (answer, _) => answer,
+            };
             // Milliseconds only: never a name or an id.
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             took.store(ms, Ordering::Relaxed);

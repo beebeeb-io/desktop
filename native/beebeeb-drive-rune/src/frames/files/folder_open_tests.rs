@@ -443,3 +443,83 @@ fn a_read_worker_that_died_leaves_the_error_and_not_an_empty_folder() {
     assert!(state.list_error.is_some(), "the folder says it could not be read, with Try again");
     assert!(!state.lose_read(), "said once");
 }
+
+/// The names a worker hands over for a folder that holds `items`, asked for in the order of `sort`.
+fn names_read(items: Vec<DriveItem>, sort: Option<super::Sort>) -> Vec<String> {
+    let mut reads = FolderReads::default();
+    reads.reader = Some(Arc::new(move |_: Option<&str>| {
+        let here = crumb("f-1", "Folder");
+        (
+            Listing {
+                folder: here.clone(),
+                path: vec![here],
+                items: items.clone(),
+            },
+            None,
+        )
+    }));
+    assert!(reads.ask_sorted(Some("f-1".into()), None, ReadFor::Open, sort));
+    let (_, read, error) = reads.take_within(Duration::from_secs(5)).expect("the worker answers");
+    assert!(error.is_none());
+    read.items.into_iter().map(|item| item.name).collect()
+}
+
+fn named(name: &str, size: Option<i64>) -> DriveItem {
+    DriveItem {
+        name: name.into(),
+        is_folder: size.is_none(),
+        size,
+        ..file(name, "f-1")
+    }
+}
+
+#[test]
+fn the_worker_hands_the_rows_over_in_the_order_of_the_folder() {
+    let items = || {
+        vec![
+            named("small", Some(1)),
+            named("folder", None),
+            named("large", Some(300)),
+            named("middle", Some(20)),
+        ]
+    };
+    let by_size = super::Sort {
+        by: super::SortBy::Size,
+        ..super::Sort::default()
+    };
+    assert_eq!(names_read(items(), Some(by_size)), ["folder", "large", "middle", "small"]);
+    assert_eq!(
+        names_read(items(), None),
+        ["small", "folder", "large", "middle"],
+        "without a sort the rows come as they were read"
+    );
+}
+
+#[test]
+fn the_worker_puts_a_name_with_an_accent_at_its_letter() {
+    let items = ["Zeta", "Écluse", "alpha"].map(|name| named(name, Some(1))).to_vec();
+    assert_eq!(names_read(items, Some(super::Sort::default())), ["alpha", "Écluse", "Zeta"]);
+}
+
+#[test]
+fn the_root_of_another_account_is_read_behind_an_empty_list() {
+    let mut state = crate::init();
+    let (go, reader) = blocked_reader();
+    state.folder_reads.reader = Some(reader);
+    assert!(!state.listing.items.is_empty(), "the rows of the account before");
+    super::reset::read_the_root_again(&mut state);
+    assert!(state.listing.items.is_empty(), "they are gone at once");
+    assert!(state.listing.folder.id.is_none() && state.list_error.is_none());
+    assert_eq!(state.folder_reads.pending.as_ref().map(|read| read.kind), Some(ReadFor::Gate));
+    assert!(state.skeleton(), "skeleton rows until the answer");
+    go.send(()).unwrap();
+    let (_, read, error) = state
+        .folder_reads
+        .take_within(Duration::from_secs(5))
+        .expect("the worker answers");
+    // As the shell takes the answer of a gate's read.
+    state.folder_reads.opening = None;
+    (state.listing, state.list_error) = (read, error);
+    assert_eq!(state.listing.items[0].id, "a-file", "the rows are there");
+    assert!(!state.skeleton());
+}

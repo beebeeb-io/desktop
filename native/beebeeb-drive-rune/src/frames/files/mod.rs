@@ -782,7 +782,12 @@ impl State {
         let account = self.shell.app.account().map(str::to_owned);
         let (stood, waited) = (self.list_place(), self.skeleton());
         let read = self.list_error.is_none() && !self.folder_reads.unseen();
-        if self.folder_reads.ask(id.clone(), account.clone(), reread::ReadFor::Open) {
+        // A Backups folder keeps the order it is read in. Every other one comes in the order it was given.
+        let protected = self.in_protected_folder()
+            || self.actions.source.protection(id.as_deref(), None).is_some()
+            || self.listing.items.iter().any(|item| item.is_protected && Some(&item.id) == id.as_ref());
+        let sort = (!protected).then(|| self.actions.source.sort_of(id.as_deref()).unwrap_or_default());
+        if self.folder_reads.ask_sorted(id.clone(), account.clone(), reread::ReadFor::Open, sort) {
             if !waited {
                 self.folder_reads.places.insert(self.listing.folder.id.clone(), stood);
             }
