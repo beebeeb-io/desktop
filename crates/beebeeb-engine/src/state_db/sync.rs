@@ -995,6 +995,14 @@ impl StateDb {
             "UPDATE operation_queue SET claim_id = NULL, claimed_at = NULL WHERE claim_id IS NOT NULL",
             [],
         )?;
+        // 0.9.8: what waited for the line is tried at once: the line is another one by now, or it fails once and waits again. Its count stays.
+        let now = now_secs();
+        tx.execute(
+            "UPDATE operation_queue SET next_retry_at = ?1
+              WHERE next_retry_at > ?1 AND attempts > 0 AND attempts < max_attempts AND paused_reason IS NULL
+                AND last_error IN (?2, ?3)",
+            params![now, WAITS_FOR_LINE, NO_CONNECTION],
+        )?;
         if cfg!(target_os = "macos") {
             super::local_moves::resume_paused_renames_conn(&tx, now_secs())?;
         }

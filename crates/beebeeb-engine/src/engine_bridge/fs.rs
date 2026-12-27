@@ -212,13 +212,15 @@ pub(super) fn verify_staging_root_writable(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The name at the end of `path`. A path this app keeps has only `/`, and a name may begin with a letter and a colon; a
+/// text with a `\` in it comes from the system and is read as one.
 pub(super) fn display_name_for_path(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(path)
-        .to_string()
+    let name = if path.contains('\\') {
+        Path::new(path).file_name().and_then(|s| s.to_str())
+    } else {
+        path.trim_end_matches('/').rsplit('/').next()
+    };
+    name.filter(|name| !name.is_empty()).unwrap_or(path).to_string()
 }
 
 /// Resolve the plaintext relative path for a server file row.
@@ -461,5 +463,19 @@ mod rel_under_tests {
         }
         assert_eq!(rel_under(&root, &root.join("d").join("b.md")), "d/b.md");
         assert_eq!(rel_under(&root, &std::path::PathBuf::from("/other/c")), "");
+    }
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_name_is_what_stands_after_the_last_slash() {
+        for (path, name) in
+            [("x: 1.txt", "x: 1.txt"), ("a/x: 1.txt", "x: 1.txt"), ("a/b/", "b"), ("a.txt", "a.txt")]
+        {
+            assert_eq!(display_name_for_path(path), name, "{path}");
+        }
     }
 }

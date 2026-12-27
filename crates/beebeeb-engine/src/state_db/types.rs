@@ -293,6 +293,9 @@ pub const WAITS_FOR_OTHER_UPLOAD: &str = "upload_in_progress";
 /// 0.9.4: the `last_error` of a trash of an item somebody else shared of which no try reached the server: each one met
 /// no connection. It can be taken back as one that was never tried. The next failure of another kind takes its place.
 pub const NO_CONNECTION: &str = "no_connection";
+/// 0.9.8: the `last_error` of a change whose last try got no answer: no connection, or one that broke off. The next start tries it at once
+/// ([`StateDb::engine_start_repair`]). For a trash it says nothing about whether the server heard it; only [`NO_CONNECTION`] does.
+pub const WAITS_FOR_LINE: &str = "network_unreachable";
 
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on

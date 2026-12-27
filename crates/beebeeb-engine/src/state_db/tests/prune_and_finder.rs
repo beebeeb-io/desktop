@@ -925,6 +925,37 @@ fn engine_start_clears_claims_and_releases_only_unreferenced_completed_payloads(
     );
 }
 
+#[test]
+fn engine_start_makes_what_waited_for_the_line_due_and_nothing_else() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    for (op_id, attempts, word) in [
+        ("line", 2, WAITS_FOR_LINE),
+        ("trash", 2, NO_CONNECTION),
+        ("space", 2, WAITS_FOR_SPACE),
+        ("parked", 25, WAITS_FOR_LINE),
+        ("paused", 2, WAITS_FOR_LINE),
+    ] {
+        let kind = if op_id == "trash" { OperationKind::TrashFile } else { OperationKind::UploadVersion };
+        db.enqueue_operation(&queued(op_id, kind, &format!("file-{op_id}"), None)).unwrap();
+        db.record_operation_attempt(op_id, attempts, now_secs() + 600, Some(word)).unwrap();
+    }
+    db.0.lock()
+        .unwrap()
+        .execute("UPDATE operation_queue SET paused_reason = 'auth' WHERE op_id = 'paused'", [])
+        .unwrap();
+
+    db.engine_start_repair().unwrap();
+
+    let mut due: Vec<(String, i64)> =
+        db.list_due_operations(now_secs()).unwrap().into_iter().map(|op| (op.op_id, op.attempts)).collect();
+    due.sort();
+    assert_eq!(due, vec![("line".to_string(), 2), ("trash".to_string(), 2)], "due at once, and the count stays");
+    for op_id in ["space", "parked", "paused"] {
+        assert!(db.get_operation(op_id).unwrap().unwrap().next_retry_at > now_secs(), "{op_id} keeps its wait");
+    }
+}
+
 /// The sign-in's auth resume (spec 2026-10-06, F9) never makes a parked Finder write due again. That holds
 /// for one its own attempt parked (`stale_base`, `payload_missing`) and for one the snapshot count parked
 /// (`base_unknown`) while it was paused for `auth`, so a parked write is never resumed as if it were only

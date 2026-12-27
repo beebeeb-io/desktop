@@ -1240,6 +1240,8 @@ impl EngineBridge {
                             crate::state_db::NO_CONNECTION.to_string()
                         } else if other_upload_open {
                             crate::state_db::WAITS_FOR_OTHER_UPLOAD.to_string()
+                        } else if super::line_waits::is_the_line(&error) {
+                            crate::state_db::WAITS_FOR_LINE.to_string()
                         } else {
                             super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                         };
