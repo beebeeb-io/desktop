@@ -133,7 +133,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = four(&dir);
 
-        assert_eq!(db.stay_without_the_list(&ids(&["named"]), true).unwrap(), ids(&["unnamed"]));
+        assert_eq!(
+            db.stay_without_the_list(&ids(&["named"]), true).unwrap(),
+            ids(&["unnamed"])
+        );
         assert!(line(&db).is_some());
     }
 
@@ -146,7 +149,11 @@ mod tests {
         // Ordinary again: what was noted stays, and an item this list leaves out is not added.
         assert_eq!(db.stay_without_the_list(&ids(&[]), false).unwrap(), ids(&["unnamed"]));
 
-        assert!(db.stay_without_the_list(&ids(&["named", "unnamed"]), false).unwrap().is_empty());
+        assert!(
+            db.stay_without_the_list(&ids(&["named", "unnamed"]), false)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(line(&db), None);
     }
 
