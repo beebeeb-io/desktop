@@ -5,13 +5,16 @@
 //!
 //! And whether the list of shares was taken in once in this database: before that, a folder in the container has no row
 //! to be judged by. And which folders two shares have, or had: the rows can say so no longer once one of the shares ended or
-//! has another name, while what was put in the folder is still there.
+//! has another name, while what was put in the folder is still there. That list is also in a small file beside the database
+//! ([`StateDb::keep_shares_together_beside`]), so a database that is made anew begins with it.
 
 use super::conn::{entry_is_at_conn, move_row_with_entry_conn};
 use super::moved_places::{forget_place_conn, place_conn};
 use super::over_placeholder::placeholder_is_gone_conn;
 use super::*;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// `sync_state`: the list of shares was taken in once in this database.
 const LISTED_KEY: &str = "shares_listed";
@@ -22,6 +25,101 @@ const TOGETHER_KEY: &str = "shares_together";
 /// The folders in the container that several shares have or had, each by the item it names, or by its place when it names
 /// none. `false`: it is not known yet whether that is so.
 pub(crate) type SharesTogether = BTreeMap<String, bool>;
+
+/// What the file beside the database is called after it: `state.db.shares-together`. It holds the text of
+/// [`TOGETHER_KEY`] letter for letter: ids of items, and for a folder that names no item its place, as in the database.
+const BESIDE: &str = ".shares-together";
+
+/// How long after a first try the file is read once more.
+const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// One change of the list at a time, in the database and in the file: two of them would each write what the other did not
+/// read. Taken before the connection.
+fn changing() -> MutexGuard<'static, ()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The file beside the database of `conn`, and the one it is written to first. `None`: a database in memory.
+fn beside_conn(conn: &Connection) -> Option<(PathBuf, PathBuf)> {
+    let path = conn.path().filter(|path| !path.is_empty())?;
+    Some((format!("{path}{BESIDE}").into(), format!("{path}{BESIDE}.tmp").into()))
+}
+
+/// The text of the file beside the database. `None`: it is not there, or holds no such list.
+fn read_beside_conn(conn: &Connection) -> std::io::Result<Option<String>> {
+    let Some((file, _)) = beside_conn(conn) else {
+        return Ok(None);
+    };
+    let read = || match std::fs::read(&file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    let bytes = read().or_else(|_| {
+        std::thread::sleep(READ_AGAIN_AFTER);
+        read()
+    })?;
+    Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|text| list_in(text).is_ok()))
+}
+
+/// The file beside the database holds `text`. One that cannot be written now is written by the next refresh.
+fn write_beside_conn(conn: &Connection, text: &str) {
+    let Some((file, tmp)) = beside_conn(conn) else {
+        return;
+    };
+    if let Err(error) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file)) {
+        tracing::warn!(kind = ?error.kind(), "the folders of several shares could not be written beside the database");
+    }
+}
+
+/// The list is of the account that leaves: the file beside the database goes with its rows. Never an error of the sign-out.
+pub(super) fn forget_beside_conn(conn: &Connection) {
+    let Some((file, tmp)) = beside_conn(conn) else {
+        return;
+    };
+    for path in [file, tmp] {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(kind = ?error.kind(), "the folders of several shares beside the database could not be removed");
+        }
+    }
+}
+
+/// A text that cannot be read is an error: nothing new in a shared folder is sent on it.
+fn list_in(text: &str) -> Result<SharesTogether> {
+    serde_json::from_str(text)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+}
+
+/// The text of the list in the database. `None`: there is none, which is not an empty list.
+fn together_text_conn(conn: &Connection) -> Result<Option<String>> {
+    conn.prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+        .query_row(params![TOGETHER_KEY], |row| row.get(0))
+        .optional()
+}
+
+fn set_together_text_conn(conn: &Connection, text: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TOGETHER_KEY, text],
+    )?;
+    Ok(())
+}
+
+/// [`together_text_conn`]; a database without a list takes the one of the file beside it. A file that cannot be read is an
+/// error then: whether it has a list is not known.
+fn together_text_or_beside_conn(conn: &Connection) -> Result<Option<String>> {
+    if let Some(text) = together_text_conn(conn)? {
+        return Ok(Some(text));
+    }
+    let text = read_beside_conn(conn)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))?;
+    if let Some(text) = &text {
+        set_together_text_conn(conn, text)?;
+    }
+    Ok(text)
+}
 
 /// An entry in the folder of several shares: the item it names, the item its folder names, and its name there. Without a
 /// folder of one of those shares `name` is its whole path.
@@ -127,37 +225,71 @@ impl StateDb {
             return Ok(SharesTogether::new());
         }
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let text: Option<String> = conn
-            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
-            .query_row(params![TOGETHER_KEY], |row| row.get(0))
-            .optional()?;
-        // A text that cannot be read is an error: nothing new in a shared folder is sent on it.
-        text.map_or(Ok(SharesTogether::new()), |text| {
-            serde_json::from_str(&text)
-                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
-        })
+        together_text_conn(&conn)?.map_or(Ok(SharesTogether::new()), |text| list_in(&text))
     }
 
-    /// Change [`Self::shares_together`], one at a time. Nothing is written when `change` changes nothing.
+    /// The list of [`Self::shares_together`] is in the database and in the file beside it: a database without one takes the
+    /// file's, and else the file gets the text of the database. A refresh of the shares begins with this, before it writes
+    /// a row: until a share has its row nothing in its folder is sent.
+    ///
+    /// Whether the list is known: it was in one of the two, and has no folder of which it is not known. An error when the
+    /// database has none and the file cannot be read.
+    pub(crate) fn keep_shares_together_beside(&self) -> Result<bool> {
+        if !super::moved_places::FOLLOWS_PLACES {
+            return Ok(true);
+        }
+        let _changing = changing();
+        // Held for both: a sign-out in between would find the list of its account written again.
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(text) = together_text_conn(&conn)? else {
+            let text = together_text_or_beside_conn(&conn)?;
+            return text.map_or(Ok(false), |text| Ok(list_in(&text)?.values().all(|known| *known)));
+        };
+        let together = list_in(&text)?;
+        // One that cannot be read now is left for the next refresh.
+        if read_beside_conn(&conn).is_ok_and(|beside| beside.as_ref() != Some(&text)) {
+            write_beside_conn(&conn, &text);
+        }
+        Ok(together.values().all(|known| *known))
+    }
+
+    /// Every share was looked at: without a list by now no folder has several, and an empty one says so from here on.
+    pub(crate) fn note_shares_together_known(&self) -> Result<()> {
+        if !super::moved_places::FOLLOWS_PLACES {
+            return Ok(());
+        }
+        let _changing = changing();
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        if together_text_or_beside_conn(&conn)?.is_none() {
+            let none = "{}";
+            set_together_text_conn(&conn, none)?;
+            write_beside_conn(&conn, none);
+        }
+        Ok(())
+    }
+
+    /// Change [`Self::shares_together`], one at a time: in the database, then in the file beside it. Nothing is written when
+    /// `change` changes nothing.
     pub(crate) fn change_shares_together(&self, change: impl FnOnce(&mut SharesTogether)) -> Result<()> {
         if !super::moved_places::FOLLOWS_PLACES {
             return Ok(());
         }
-        // One at a time: two of them would each write what the other did not read.
-        static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = self.shares_together()?;
+        let _changing = changing();
+        // With the file's list when the database has none: it would be written over here.
+        let before = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            together_text_or_beside_conn(&conn)?.map_or(Ok(SharesTogether::new()), |text| list_in(&text))?
+        };
         let mut after = before.clone();
         change(&mut after);
         if after == before {
             return Ok(());
         }
         let text = serde_json::to_string(&after).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        // Held for both, as in [`Self::keep_shares_together_beside`].
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
-            "INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![TOGETHER_KEY, text],
-        )?;
+        set_together_text_conn(&conn, &text)?;
+        write_beside_conn(&conn, &text);
         Ok(())
     }
 

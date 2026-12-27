@@ -466,10 +466,12 @@ impl EngineBridge {
 
     /// Before a refresh writes a row: the folders that several shares have by the rows as they are now, and each one whose
     /// item has no row before every place is known. Which shares have that one's name, only the list says
-    /// ([`Self::settle_shares_together`]).
-    pub(crate) fn note_shares_together(&self, folders: &ShareFolders) -> Result<(), rusqlite::Error> {
+    /// ([`Self::settle_shares_together`]). Whether the list of them was known when the refresh began
+    /// (`StateDb::keep_shares_together_beside`).
+    pub(crate) fn note_shares_together(&self, folders: &ShareFolders) -> Result<bool, rusqlite::Error> {
+        let known = self.db.keep_shares_together_beside()?;
         let ShareFolders::Here(_, here) = folders else {
-            return Ok(());
+            return Ok(known);
         };
         let several = self.folders_of_several(here)?;
         let places_known = self.db.places_known()?;
@@ -484,7 +486,8 @@ impl EngineBridge {
                 together.entry(item).or_insert(false);
             }
             together.extend(several.into_iter().map(|key| (key, true)));
-        })
+        })?;
+        Ok(known)
     }
 
     /// The folders of `here` that are the place of several shares, as `StateDb::shares_together` has them: more than one row
@@ -507,13 +510,16 @@ impl EngineBridge {
 
     /// After a refresh: the folders that were not known are of several shares when another share of the list, without a folder
     /// here, has the same name. Also with one, when the folder's own share is not in the list: where the other one was before,
-    /// nothing says. `names`: what the owner of each share calls it; `None`: that was not answered now, so it may be the same.
+    /// nothing says. `names`: what the owner of each share calls it; `None`: that is not known now, so it may be the same.
+    /// Not when the list was `known` ([`Self::note_shares_together`]): it has every folder that had two, and only the same
+    /// name adds one.
     /// Each is looked through at once, so only one with something in it that is not certain stays among them. And a
     /// folder that has one share now, and nothing in it that could be of another, is that one's from here on.
     pub(crate) fn settle_shares_together(
         &self,
         folders: &ShareFolders,
         names: &HashMap<String, Option<String>>,
+        known: bool,
     ) -> Result<(), rusqlite::Error> {
         let ShareFolders::Here(sync_root, here) = folders else {
             return Ok(());
@@ -533,7 +539,7 @@ impl EngineBridge {
             let of_another = names.iter().any(|(id, name)| {
                 id != item
                     && (folders.of(id).is_none() || !names.contains_key(item))
-                    && name.as_ref().is_none_or(|name| called.contains(&place_of(name)))
+                    && name.as_ref().map_or(!known, |name| called.contains(&place_of(name)))
             });
             if of_another {
                 now.insert(item.clone(), true);
