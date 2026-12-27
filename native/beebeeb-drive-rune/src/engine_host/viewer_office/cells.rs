@@ -3,6 +3,21 @@
 
 use super::*;
 
+/// An edited sheet goes on past its last filled cell, so there is always a row below and a column beside it to type in.
+const ROOM_ROWS: u32 = 100;
+const ROOM_COLS: u32 = 10;
+/// What a small or a new sheet has at least.
+const LEAST_ROWS: u32 = 200;
+const LEAST_COLS: u32 = 26;
+
+/// The rows and columns the grid of an edited sheet has, for one whose filled cells take `size`.
+fn with_room(size: (u32, u32)) -> (u32, u32) {
+    (
+        size.0.saturating_add(ROOM_ROWS).clamp(LEAST_ROWS, check::MAX_SHEET_ROWS),
+        size.1.saturating_add(ROOM_COLS).clamp(LEAST_COLS, check::MAX_SHEET_COLS),
+    )
+}
+
 /// A block the host took and has not answered yet. A range too large for one frame is answered in parts, so `left`
 /// counts the cells still to come; `stale`: an edit was sent after it was asked, so its answer is older than the edit.
 pub(super) struct Inflight {
@@ -117,6 +132,11 @@ impl Model {
         }
     }
 
+    /// The rows and columns the grid has for a sheet whose filled cells take `size`.
+    pub(super) fn extent_of(&self, size: (u32, u32)) -> (u32, u32) {
+        if self.room { with_room(size) } else { size }
+    }
+
     /// The block of the active sheet to ask for the cells from (`first_row`, `first_col`), `rows` × `cols`: on the
     /// block grid, inside the sheet, cut to `office_host::MAX_ASKED_CELLS`. `None`: nothing of it is in the sheet.
     pub(super) fn block(&self, first_row: u32, first_col: u32, rows: u32, cols: u32) -> Option<CellRange> {
@@ -188,7 +208,7 @@ impl Model {
 
     /// The editor changed these ranges: the cells held in them are overwritten and dropped, their blocks are no longer
     /// asked (the next draw asks again, and the answer replaces the block whole; the cells around the changed ones stay
-    /// on screen until then), and the sheet grows to hold them.
+    /// on screen until then), and the sheet grows to hold them (an edited one with its room past them).
     pub(super) fn edited_cells(&mut self, changed: &[(u32, CellRange)]) {
         let mut here = Vec::new();
         for (sheet, range) in changed {
@@ -196,17 +216,21 @@ impl Model {
                 range.row.saturating_add(range.rows),
                 range.col.saturating_add(range.cols),
             );
-            if let Some(size) = self.sheets.get_mut(*sheet as usize) {
-                size.0 = size.0.max(rows);
-                size.1 = size.1.max(cols);
-            }
+            let filled = match self.sheets.get_mut(*sheet as usize) {
+                Some(size) => {
+                    *size = (size.0.max(rows), size.1.max(cols));
+                    *size
+                }
+                None => (rows, cols),
+            };
+            let grown = self.extent_of(filled);
             let Body::Sheet(view) = &mut self.body else {
                 continue;
             };
             if view.sheet != *sheet {
                 continue;
             }
-            view.extent = (view.extent.0.max(rows), view.extent.1.max(cols));
+            view.extent = (view.extent.0.max(grown.0), view.extent.1.max(grown.1));
             if let Some(read) = view.read.as_mut()
                 && range.rows > 0
                 && range.cols > 0
@@ -274,7 +298,7 @@ impl Model {
         let extent = self
             .sheets
             .get(sheet as usize)
-            .copied()
+            .map(|size| self.extent_of(*size))
             .unwrap_or((check::MAX_SHEET_ROWS, check::MAX_SHEET_COLS));
         let Body::Sheet(view) = &mut self.body else {
             return false;

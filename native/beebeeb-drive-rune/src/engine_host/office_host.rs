@@ -1375,16 +1375,15 @@ impl OfficeHost {
 
     /// Asks for the cells of `range` on sheet `sheet` (a range too large for one frame is asked again in halves,
     /// each half its own [`Event::Cells`], within the budget of [`MAX_SPLIT_OUTSTANDING`], [`MAX_SPLIT_REQUESTS`] and
-    /// [`SPLIT_BUDGET`]). `false`, and nothing asked, for an empty range, one over [`MAX_ASKED_CELLS`], or one
-    /// outside the sheet: its rows and columns for a sheet with a name here, the protocol's largest sheet for one of
-    /// the `more` sheets.
+    /// [`SPLIT_BUDGET`]). `false`, and nothing asked, for an empty range, one over [`MAX_ASKED_CELLS`], one
+    /// outside the protocol's largest sheet, or a sheet the workbook does not have: the view cuts an ask to the sheet.
     pub fn request_cells(&mut self, sheet: u32, range: CellRange) -> bool {
         let fits = self.read(|state| {
             let OfficeState::Sheets { sheets, more } = state else {
                 return false;
             };
             let (rows, cols) = match sheets.get(sheet as usize) {
-                Some(named) => (named.rows, named.cols),
+                Some(_) => (check::MAX_SHEET_ROWS, check::MAX_SHEET_COLS),
                 None if u64::from(sheet) < sheets.len() as u64 + u64::from(*more) => {
                     (check::MAX_SHEET_ROWS, check::MAX_SHEET_COLS)
                 }

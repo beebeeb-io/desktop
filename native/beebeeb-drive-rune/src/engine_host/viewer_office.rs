@@ -531,9 +531,11 @@ struct Model {
     /// Rows and columns of each named sheet, and how many sheets follow without a name.
     sheets: Vec<(u32, u32)>,
     more: u32,
+    /// The workbook is open for editing: the grid goes on past the last filled cell.
+    room: bool,
     /// Where each held cell is in the sheet's `cells`.
     index: HashMap<(u32, u32), usize>,
-    /// The blocks asked of the active sheet (asked once, whether the host took them or not).
+    /// The blocks of the active sheet the host took (each asked once).
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
     inflight: Vec<Inflight>,
@@ -1117,6 +1119,7 @@ impl OfficeView {
                 sizes: Vec::new(),
                 sheets: Vec::new(),
                 more: 0,
+                room: false,
                 index: HashMap::new(),
                 asked: Vec::new(),
                 inflight: Vec::new(),
@@ -1464,8 +1467,8 @@ impl OfficeView {
             && host.request_cells(sheet, range)
         {
             model.expect(sheet, range);
+            model.remember(range);
         }
-        model.remember(range);
     }
 
     /// Try again after the renderer stopped (once per open: the host's rule). `false`: not possible now.
@@ -2414,6 +2417,7 @@ impl OfficeView {
             None => return,
         };
         let kind = self.kind;
+        let editing = self.editing.is_some();
         let failure = |state| Phase::State(state);
         let phase = match &state {
             HostState::Opening => failure(ViewState::Opening),
@@ -2488,7 +2492,8 @@ impl OfficeView {
             (Phase::Sheets(_), HostState::Sheets { sheets: named, more }) => {
                 model.sheets = named.iter().map(|sheet| (sheet.rows, sheet.cols)).collect();
                 model.more = more;
-                let extent = model.sheets.first().copied().unwrap_or((0, 0));
+                model.room = editing;
+                let extent = model.extent_of(model.sheets.first().copied().unwrap_or((0, 0)));
                 let mut tabs = Vec::with_capacity(named.len());
                 for mut sheet in named {
                     tabs.push(std::mem::take(&mut sheet.name));
@@ -2521,8 +2526,8 @@ impl OfficeView {
                         && host.request_cells(0, range)
                     {
                         model.expect(0, range);
+                        model.remember(range);
                     }
-                    model.remember(range);
                 }
             }
             (Phase::State(shown), state) => {

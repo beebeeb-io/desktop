@@ -63,10 +63,15 @@ fn office_sheets_asks_the_cells_in_view() {
         "the viewports agree"
     );
     let asked = log.cells.borrow().clone();
-    assert_eq!(asked.len(), 1, "one ask per frame: {asked:?}");
+    assert_eq!(asked.len(), 3, "the view, the screen above and the one to the left: {asked:?}");
     let (sheet, row, col, rows, cols) = asked[0];
     assert_eq!((sheet, row, col), (0, 100, 3), "from the first row and column in view");
     assert!(rows >= 34 && cols >= 14, "at least the view: {rows} x {cols}");
+    let (sheet, row, col, rows, _) = asked[1];
+    assert_eq!((sheet, row + rows, col), (0, 100, 3), "the screen above ends at the view");
+    assert!(rows >= 34, "a whole screen of rows: {rows}");
+    let (sheet, row, col, _, cols) = asked[2];
+    assert_eq!((sheet, row, col + cols), (0, 100, 3), "the columns to the left end at the view");
 }
 
 #[test]

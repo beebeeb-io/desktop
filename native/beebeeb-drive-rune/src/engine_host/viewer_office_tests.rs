@@ -1543,10 +1543,10 @@ fn cells_of(view: &mut OfficeView) -> Vec<(u32, u32, String)> {
 fn an_edited_drops_the_cell_blocks_it_changed_and_a_re_asked_block_replaces_the_old_one_whole() {
     let fake = Fake::default();
     let mut view = sheet_view(&fake);
-    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 10))]);
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 26))]);
     fake.cells(
         0,
-        range(0, 0, 64, 10),
+        range(0, 0, 64, 26),
         vec![
             cell(0, 0, "a", None, None),
             cell(1, 1, "b", None, None),
@@ -1569,21 +1569,21 @@ fn an_edited_drops_the_cell_blocks_it_changed_and_a_re_asked_block_replaces_the_
     // The next draw asks the block again; the answer replaces it whole (A1 is empty now).
     view.wants_cells(0, 0, 0, 10, 4);
     assert_eq!(fake.log().cells.len(), 2, "asked again");
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(1, 1, "b2", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(1, 1, "b2", None, None)], Vec::new());
     view.poll();
     assert_eq!(
         cells_of(&mut view),
         vec![(1, 1, "b2".to_string()), (70, 1, "far".to_string())],
         "a cell missing from the answer is empty now"
     );
-    // A cell edited past the sheet's last row grows the sheet.
+    // A cell edited past the last filled row grows the sheet, and there is room below it again.
     let mut change = edited(4, Dirty::Rects(Vec::new()));
     change.cells = vec![(0, range(120, 0, 1, 1))];
     fake.answer(HostEdit::Edited(Box::new(change)));
     let Some(Body::Sheet(sheet)) = view.poll() else {
         panic!("a sheet")
     };
-    assert_eq!(sheet.extent.0, 121);
+    assert_eq!(sheet.extent, (221, 26));
 }
 
 #[test]
@@ -1597,15 +1597,73 @@ fn a_block_of_cells_asked_before_an_edit_is_not_drawn_after_it() {
         col: 0,
         text: "new".into(),
     }));
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(0, 0, "old", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(0, 0, "old", None, None)], Vec::new());
     view.poll();
     assert!(cells_of(&mut view).is_empty(), "older than the edit: dropped");
     // It is asked again, and that answer is drawn.
     view.wants_cells(0, 0, 0, 10, 4);
     assert_eq!(fake.log().cells.len(), 2);
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(0, 0, "new", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(0, 0, "new", None, None)], Vec::new());
     view.poll();
     assert_eq!(cells_of(&mut view), vec![(0, 0, "new".to_string())]);
+}
+
+#[test]
+fn a_new_workbook_open_for_editing_has_a_grid_to_type_in() {
+    let fake = Fake::default();
+    let mut view = editing_view(&fake, EditKind::Xlsx, sheets(0, 0));
+    let Body::Sheet(sheet) = view.held_body() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (200, 26));
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 26))], "its first block at once");
+}
+
+#[test]
+fn an_edit_past_the_last_filled_cell_is_asked_and_drawn() {
+    let fake = Fake::default();
+    let mut view = editing_view(&fake, EditKind::Xlsx, sheets(10, 4));
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(9, 0, "last", None, None)], Vec::new());
+    view.poll();
+    // Row 11, right under the table.
+    let mut change = edited(1, Dirty::Rects(Vec::new()));
+    change.cells = vec![(0, range(10, 0, 1, 1))];
+    fake.answer(HostEdit::Edited(Box::new(change)));
+    view.poll();
+    view.wants_cells(0, 0, 0, 20, 4);
+    let (sheet, block) = *fake.log().cells.last().unwrap();
+    assert_eq!((sheet, block), (0, range(0, 0, 32, 8)), "the block past the filled cells");
+    fake.cells(
+        0,
+        block,
+        vec![cell(9, 0, "last", None, None), cell(10, 0, "next", None, None)],
+        Vec::new(),
+    );
+    view.poll();
+    assert_eq!(
+        cells_of(&mut view),
+        vec![(9, 0, "last".to_string()), (10, 0, "next".to_string())]
+    );
+}
+
+#[test]
+fn a_workbook_that_is_only_viewed_ends_at_its_last_filled_cell() {
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(0, 0));
+    let Some(Body::Sheet(sheet)) = view.poll() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (0, 0));
+    assert!(fake.log().cells.is_empty(), "nothing to ask of an empty sheet");
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(10, 4));
+    let Some(Body::Sheet(sheet)) = view.poll() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (10, 4));
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 10, 4))]);
 }
 
 #[test]
