@@ -262,3 +262,25 @@ async fn a_dates_op_without_a_day_or_that_does_not_open_leaves_the_photo_where_i
     assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(LISTED));
     assert_eq!(shown(&db), DAY);
 }
+
+#[test]
+fn an_item_listed_in_a_shared_folder_gets_its_day_and_keeps_it_without_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bridge) = bridge_in(dir.path());
+    list(&bridge);
+    let entry = db.get_file(PHOTO).unwrap().unwrap();
+    let key = file_key_for(&KEY, PHOTO);
+    let listed = |day: i64, created_at: &str| {
+        serde_json::json!({
+            "id": PHOTO, "name_encrypted": sealed_with(KEY, "IMG_0001.heic", Some(day)), "created_at": created_at,
+        })
+    };
+    let note = crate::engine_bridge::shared_roots::note_days_of_a_shared_item;
+    note(&db, &listed(DAY, UPLOADED_TEXT), &entry, Some(&key)).unwrap();
+    assert_eq!(db.photo_taken_at(PHOTO).unwrap(), Some(DAY));
+    assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(LISTED));
+    // The record does not open without a key: the day stays, the server's date is in the open.
+    note(&db, &listed(DAY + 86_400, TAKEN_TEXT), &entry, None).unwrap();
+    assert_eq!(db.photo_taken_at(PHOTO).unwrap(), Some(DAY));
+    assert_eq!(db.server_created_at(PHOTO).unwrap(), Some(TAKEN));
+}
