@@ -27,8 +27,10 @@ const CHECK_RETRY: Duration = Duration::from_secs(60);
 /// How long a source must be quiet after a change before its pass runs.
 pub const DEBOUNCE: Duration = Duration::from_secs(5);
 /// What one pass of one folder may queue (core plans a prefix in key order; the next pass takes the rest).
+/// Every pass reads the whole folder, so the number of files decides how often that happens: with 2,000 a first backup
+/// of 300,000 files takes 150 passes. The bytes keep a pass of large files short.
 pub const PASS_BUDGET: PassBudget = PassBudget {
-    max_uploads: 500,
+    max_uploads: 2_000,
     max_bytes: 4 << 30,
 };
 
@@ -794,11 +796,11 @@ mod pace_tests {
     }
 
     #[test]
-    fn a_backlog_of_1500_files_finishes_in_3_back_to_back_passes() {
+    fn a_backlog_of_6000_files_finishes_in_3_back_to_back_passes() {
         let mut s = BackupScheduler::new();
         let t0 = Instant::now();
         let tick = Duration::from_secs(1);
-        let mut left = 1500usize;
+        let mut left = 6_000usize;
         let mut passes = 0;
         let mut now = t0;
         while s.due(now) && passes < 10 {
