@@ -15,6 +15,7 @@ fn picture(version: i64, slot: PictureSlot, len: usize) -> StoredPicture {
     bytes[..16].copy_from_slice(MARK);
     StoredPicture {
         version,
+        content_version: 0,
         slot,
         format: PictureFormat::Webp,
         px: 512,
@@ -53,13 +54,13 @@ fn round_trip_and_versions() {
         store.get(FILE_A, PictureSlot::Large).is_none(),
         "another slot is another entry"
     );
-    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3).is_some());
+    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3, 0).is_some());
     assert!(
-        store.get_at(FILE_A, PictureSlot::Medium, 4).is_none(),
+        store.get_at(FILE_A, PictureSlot::Medium, 4, 0).is_none(),
         "another version answers nothing"
     );
     store.put(FILE_A, &picture(4, PictureSlot::Medium, 500)).unwrap();
-    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3).is_none());
+    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3, 0).is_none());
     assert_eq!(store.get(FILE_A, PictureSlot::Medium).unwrap().bytes.len(), 500);
     assert_eq!(
         store.put(FILE_A, &picture(2, PictureSlot::Medium, 100)),
@@ -74,6 +75,62 @@ fn round_trip_and_versions() {
         store.put(FILE_A, &picture(5, PictureSlot::Medium, 16).with_empty()),
         Err(StoreRefused::Refused)
     );
+}
+
+#[test]
+fn a_picture_is_found_by_its_time_or_by_its_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    let numbered = StoredPicture {
+        content_version: 7,
+        ..picture(3, PictureSlot::Medium, 400)
+    };
+    store.put(FILE_A, &numbered).unwrap();
+    let at = |id: &str, version, content| store.get_at(id, PictureSlot::Medium, version, content);
+    let got = at(FILE_A, 9, 7).expect("the same content at another time");
+    assert_eq!((got.version, got.content_version), (3, 7));
+    assert_eq!((got.px, got.server_bytes, got.bytes.len()), (512, Some(400), 400));
+    assert_eq!(&got.bytes[..16], MARK);
+    assert!(at(FILE_A, 9, 8).is_none(), "another content");
+    assert!(at(FILE_A, 9, 0).is_none(), "the row's content is not known");
+    store.put(FILE_B, &picture(3, PictureSlot::Medium, 400)).unwrap();
+    assert!(at(FILE_B, 9, 0).is_none(), "two unknown contents are no match");
+    assert!(at(FILE_B, 3, 0).is_some());
+    let negative = StoredPicture {
+        content_version: -1,
+        ..picture(4, PictureSlot::Medium, 400)
+    };
+    assert_eq!(store.put(FILE_A, &negative), Err(StoreRefused::Refused));
+}
+
+#[test]
+fn an_entry_with_the_first_head_opens_without_a_content_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    let old = picture(3, PictureSlot::Medium, 400);
+    let mut plain = b"BPS1".to_vec();
+    plain.push(old.slot.code());
+    plain.push(old.format.code());
+    plain.extend_from_slice(&old.px.to_be_bytes());
+    plain.push(1);
+    plain.extend_from_slice(&400u64.to_be_bytes());
+    assert_eq!(plain.len(), 19);
+    plain.extend_from_slice(&old.bytes);
+    let meta = SnapshotMeta {
+        base_version: old.version,
+        saved_at: now(),
+        kind: SEAL_KIND,
+    };
+    let sealed = seal_recovery_snapshot(&k, FILE_A, &meta, &plain).unwrap();
+    let path = store.entry_path(FILE_A, PictureSlot::Medium);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, sealed).unwrap();
+    let got = store.get(FILE_A, PictureSlot::Medium).expect("it opens");
+    assert_eq!((got.version, got.content_version, got.px), (3, 0, 512));
+    assert_eq!(got.server_bytes, Some(400));
+    assert_eq!(got.bytes, old.bytes, "every byte of the picture");
 }
 
 impl StoredPicture {

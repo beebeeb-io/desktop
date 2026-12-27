@@ -562,12 +562,25 @@ impl<C: CredentialStores> Engine<C> {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(ThumbRefused::NotSignedIn)?;
-        // The file's version and whether this PC is uploading a change of it, read once (dm-156): a picture kept for
-        // this version is the picture, whatever the network does.
-        let (version, uploading) = state
-            .with_shared(|db| match db.get_file(file_id) {
-                Ok(Some(row)) => (Some(row.remote_updated_at.max(0)), row.status == FileStatus::Uploading),
-                _ => (None, false),
+        // The file's version, the number of its content and whether this PC is uploading a change of it, read once
+        // (dm-156): a picture kept for this version or this content is the picture, whatever the network does. The
+        // number is read before the row: a change that lands between the two reads never gives its number to a
+        // picture found by the time before it.
+        let (version, content, uploading) = state
+            .with_shared(|db| {
+                let content = db
+                    .get_file_contract_state(file_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |row| row.current_version.max(0));
+                match db.get_file(file_id) {
+                    Ok(Some(row)) => (
+                        Some(row.remote_updated_at.max(0)),
+                        content,
+                        row.status == FileStatus::Uploading,
+                    ),
+                    _ => (None, 0, false),
+                }
             })
             .map_err(refused)?;
         let slot = if cut == ThumbCut::Whole {
@@ -577,11 +590,23 @@ impl<C: CredentialStores> Engine<C> {
         };
         // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
         if let (Some(version), false) = (version, uploading)
-            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version)
+            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version, content)
             && let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut)
         {
             if !self.session_is_still(session, &key) {
                 return Err(ThumbRefused::NotSignedIn);
+            }
+            // Kept without the number of its content: it is this content's (found by the row's time), so it gets the
+            // number now.
+            if kept.content_version == 0 && content > 0 {
+                let _ = self.keep_picture_for(
+                    session,
+                    file_id,
+                    StoredPicture {
+                        content_version: content,
+                        ..kept
+                    },
+                );
             }
             return Ok(ThumbPixels {
                 session,
@@ -652,6 +677,7 @@ impl<C: CredentialStores> Engine<C> {
                 file_id,
                 StoredPicture {
                     version,
+                    content_version: content,
                     slot,
                     format,
                     px: width.max(height),

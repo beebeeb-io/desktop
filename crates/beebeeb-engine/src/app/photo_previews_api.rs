@@ -1252,6 +1252,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let picture = |bytes: Zeroizing<Vec<u8>>| StoredPicture {
             version,
+            content_version: 0,
             slot: PictureSlot::Preview,
             format: PictureFormat::Jpeg,
             px,

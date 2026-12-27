@@ -559,6 +559,76 @@ fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
     assert_eq!(thumbnail_requests(&fake), 2);
 }
 
+/// The row of `HARBOUR` at `path`, changed at `modified`, holding the content `version`.
+fn harbour_at(db: &StateDb, path: &str, modified: i64, version: i64) {
+    let entry = FileEntry {
+        file_id: HARBOUR.into(),
+        path: path.into(),
+        status: FileStatus::CloudOnly,
+        size_bytes: 1_000,
+        modified_at: modified,
+        content_hash: None,
+        remote_updated_at: modified,
+        parent_id: None,
+        item_kind: ItemKind::File,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = ItemKind::File;
+        contract.current_version = version;
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_renamed_photo_keeps_its_picture_and_a_new_content_is_fetched() {
+    let fake = fake("renamed");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let look = || {
+        engine
+            .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+            .expect("a picture");
+        thumbnail_requests(&fake)
+    };
+    harbour_at(&db, "Trip/Invented harbour.jpg", 800, 4);
+    assert_eq!(look(), 1, "fetched once");
+    harbour_at(&db, "Summer/Invented quay.jpg", 801, 4);
+    assert_eq!(look(), 1, "the same content under another name makes no request");
+    harbour_at(&db, "Summer/Invented quay.jpg", 802, 5);
+    assert_eq!(look(), 2, "a new content is asked for");
+}
+
+#[test]
+fn a_picture_kept_without_a_content_number_gets_it_when_it_is_looked_at() {
+    let fake = fake("numbered");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let kept = StoredPicture {
+        version: 800,
+        content_version: 0,
+        slot: PictureSlot::Medium,
+        format: PictureFormat::Png,
+        px: 40,
+        server_bytes: None,
+        bytes: Zeroizing::new(picture(40, 20)),
+    };
+    engine.keep_picture_for(session, HARBOUR, kept).expect("kept");
+    let look = || {
+        engine
+            .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+            .expect("the kept picture");
+        thumbnail_requests(&fake)
+    };
+    harbour_at(&db, "Trip/Invented harbour.jpg", 800, 4);
+    assert_eq!(look(), 0, "found by its time");
+    harbour_at(&db, "Summer/Invented quay.jpg", 801, 4);
+    assert_eq!(look(), 0, "found by the number it was given");
+}
+
 #[test]
 fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
     let fake = fake("relaunch");
