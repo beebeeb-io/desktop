@@ -1954,7 +1954,11 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
 
     fn open(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {
         // The paths are resolved under the handle; the OS is asked after it answered.
+        #[cfg(target_os = "macos")]
+        let mut from_a_share = Vec::with_capacity(items.len());
         let paths = self.local(|db, sync_root| {
+            #[cfg(target_os = "macos")]
+            from_a_share.extend(items.iter().map(|item| save_copy::is_from_a_share(db, &item.id)));
             items
                 .iter()
                 .map(|item| path_the_system_opens(db, sync_root, &item.id))
@@ -1962,11 +1966,11 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         })?;
         // A Mac opens a file through the File Provider's URL for its row (never the path); a folder is shown.
         #[cfg(target_os = "macos")]
-        for (item, path) in items.iter().zip(&paths) {
+        for ((item, path), from_a_share) in items.iter().zip(&paths).zip(from_a_share) {
             if item.is_folder {
                 crate::shell::platform::macos::macos_fp::open::register_item(path, &item.id);
             } else {
-                crate::shell::platform::macos::macos_fp::open::register_open_item(path, &item.id);
+                crate::shell::platform::macos::macos_fp::open::register_open_item(path, &item.id, from_a_share);
             }
         }
         let open = self.starts.open;
@@ -1983,8 +1987,14 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         if item.is_folder {
             return Err(ActionError::Failed);
         }
+        #[cfg(target_os = "macos")]
+        let mut from_a_share = false;
         let (path, openable) = self.local(|db, sync_root| {
             let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
+            #[cfg(target_os = "macos")]
+            {
+                from_a_share = save_copy::is_from_a_share(db, &entry.file_id);
+            }
             // A Mac opens and shows Finder's copy, so what is not in Finder is refused at the press.
             #[cfg(target_os = "macos")]
             crate::shell::platform::macos::macos_fp::open::refuse_shared(db, &entry.file_id)
@@ -1994,7 +2004,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         })?;
         #[cfg(target_os = "macos")]
         if openable && (self.starts.has_default_app)(&path) {
-            crate::shell::platform::macos::macos_fp::open::register_open_item(&path, &item.id);
+            crate::shell::platform::macos::macos_fp::open::register_open_item(&path, &item.id, from_a_share);
         } else {
             crate::shell::platform::macos::macos_fp::open::register_item(&path, &item.id);
         }

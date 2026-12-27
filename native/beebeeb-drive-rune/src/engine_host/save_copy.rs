@@ -12,6 +12,9 @@
 //! the press is still the session and nobody cancelled. Any other end removes the part file: no partial file is ever
 //! left at the destination, and a session that ended writes nothing at all.
 //!
+//! A copy of an item from somebody else's share gets the system's mark of a download (Windows and macOS), so the system
+//! asks before a program in it runs. The person's own items never get it.
+//!
 //! Must not: log a path, a name or a byte. The words of a refusal name no file.
 
 use std::fs::File;
@@ -24,6 +27,7 @@ use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::viewer_api::OpenFileError;
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
+use beebeeb_engine::state_db::{Namespace, StateDb};
 
 pub use super::viewer::IN_MEMORY_MAX;
 
@@ -118,7 +122,12 @@ pub fn save_copy<C: CredentialStores>(
     {
         return Err(SaveRefused::InSyncRoot);
     }
-    place(dest, &still, cancel, |out| {
+    // Read before the copy: the row may be gone by the time the bytes are here.
+    let from_a_share = engine
+        .local_state_for_changes()
+        .and_then(|state| state.with(|db| is_from_a_share(db, file_id)))
+        .unwrap_or(false);
+    place_copy(dest, from_a_share, &still, cancel, |out| {
         if let Some(source) = kept_path(engine, file_id) {
             return copy_stream(&source, out, &still, cancel, progress);
         }
@@ -133,6 +142,44 @@ pub fn save_copy<C: CredentialStores>(
         progress(total, total);
         Ok(())
     })
+}
+
+/// Whether the item is of a share another account owns. A row that is not there or cannot be read counts as not.
+pub(super) fn is_from_a_share(db: &StateDb, file_id: &str) -> bool {
+    matches!(db.get_file_contract_state(file_id), Ok(Some(contract)) if contract.namespace == Namespace::SharedWithMe)
+}
+
+/// [`place`], and the mark of a download on the copy when the item is `from_a_share`. A mark that cannot be set (a
+/// volume without room for one) is a line in the log: the copy is whole and counts as saved.
+fn place_copy(
+    dest: &Path,
+    from_a_share: bool,
+    still: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
+    fill: impl FnOnce(&mut File) -> Result<(), SaveRefused>,
+) -> Result<(), SaveRefused> {
+    place(dest, still, cancel, fill)?;
+    if from_a_share && !mark_as_download(dest) {
+        tracing::warn!("files: the saved copy could not be marked as a download");
+    }
+    Ok(())
+}
+
+/// The system's own mark of a download on `file`; `false` when it could not be set.
+#[cfg(target_os = "windows")]
+fn mark_as_download(file: &Path) -> bool {
+    beebeeb_engine::windows_cf::mark_of_web::mark(file).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn mark_as_download(file: &Path) -> bool {
+    crate::shell::platform::macos::macos_fp::open::mark_as_download(file)
+}
+
+/// Linux has no such mark, so there is nothing to set and nothing that failed.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn mark_as_download(_file: &Path) -> bool {
+    true
 }
 
 /// Whether `dest` is at or below `root`. The destination itself may not exist yet, so its folder is resolved; a
@@ -362,6 +409,48 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(*seen.lock().unwrap(), data.len() as u64);
         assert_eq!(names(dir.path()), ["a.bin", "copy.bin"]);
+    }
+
+    /// A saved copy of a share's file carries the mark of a download with its bytes as they were; a copy of an own
+    /// file, and of an item with no row, carries none.
+    #[cfg(windows)]
+    #[test]
+    fn save_copy_marks_a_copy_from_a_share_and_no_other() {
+        use beebeeb_engine::state_db::{FileEntry, FileStatus, ItemKind};
+        use beebeeb_engine::windows_cf::mark_of_web::{ZONE_STREAM_CONTENT, zone_stream_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        for (id, namespace) in [("own", Namespace::MyFiles), ("shared", Namespace::SharedWithMe)] {
+            let entry = FileEntry {
+                file_id: id.to_string(),
+                path: format!("/{id}.exe"),
+                status: FileStatus::CloudOnly,
+                size_bytes: 5,
+                modified_at: 1_794_000_000,
+                content_hash: None,
+                remote_updated_at: 1_794_000_000,
+                parent_id: None,
+                item_kind: ItemKind::File,
+            };
+            db.upsert_file_with_contract(&entry, |contract| {
+                contract.item_kind = entry.item_kind.clone();
+                contract.namespace = namespace;
+            })
+            .unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        for (id, marked) in [("own", false), ("shared", true), ("no-row", false)] {
+            let dest = out.path().join(format!("{id}.exe"));
+            let from_a_share = is_from_a_share(&db, id);
+            place_copy(&dest, from_a_share, &|| true, &AtomicBool::new(false), |out| {
+                out.write_all(b"whole").map_err(|_| SaveRefused::Failed)
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"whole", "{id}");
+            let mark = std::fs::read_to_string(zone_stream_path(&dest)).ok();
+            assert_eq!(mark.as_deref(), marked.then_some(ZONE_STREAM_CONTENT), "{id}");
+        }
     }
 
     #[test]

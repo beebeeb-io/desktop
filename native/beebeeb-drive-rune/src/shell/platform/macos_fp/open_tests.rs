@@ -44,10 +44,10 @@ impl Workspace for Fake {
             .push(format!("resolve_item {item_id} gate_free={}", Fake::gate_free()));
         Ok(self.item.filter(|has| *has).map(|_| "item"))
     }
-    fn open(&self, _url: &'static str) -> Result<(), FpError> {
+    fn open(&self, _url: &'static str, as_download: bool) -> Result<(), FpError> {
         self.calls
             .borrow_mut()
-            .push(format!("open gate_free={}", Fake::gate_free()));
+            .push(format!("open as_download={as_download} gate_free={}", Fake::gate_free()));
         self.fail_open.clone().map_or(Ok(()), Err)
     }
     fn reveal(&self, _url: &'static str) -> Result<(), FpError> {
@@ -65,7 +65,7 @@ fn the_gate_is_held_for_the_resolve_and_free_for_the_open() {
     open_location_with(&fake).unwrap();
     assert_eq!(
         *fake.calls.borrow(),
-        ["resolve_location gate_free=false", "open gate_free=true"]
+        ["resolve_location gate_free=false", "open as_download=false gate_free=true"]
     );
     let fake = Fake::with_location();
     reveal_item_with(&fake, "f1").unwrap();
@@ -203,17 +203,17 @@ fn a_finder_that_is_not_set_up_answers_with_a_line() {
 fn a_plain_file_opens_with_its_default_app_and_a_folder_is_revealed() {
     let _one = GATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
     let fake = Fake::with_location();
-    open_item_with(&fake, "f1").unwrap();
+    open_item_with(&fake, "f1", false).unwrap();
     assert_eq!(
         *fake.calls.borrow(),
-        ["resolve_item f1 gate_free=false", "open gate_free=true"]
+        ["resolve_item f1 gate_free=false", "open as_download=false gate_free=true"]
     );
 
     let (file, folder) = (
         std::path::Path::new("/t/dm38/plain.txt"),
         std::path::Path::new("/t/dm38/folder"),
     );
-    register_open_item(file, "f1");
+    register_open_item(file, "f1", false);
     register_item(folder, "d1");
     let fake = Fake::with_location();
     start_registered_with(&fake, file).unwrap();
@@ -222,7 +222,7 @@ fn a_plain_file_opens_with_its_default_app_and_a_folder_is_revealed() {
         *fake.calls.borrow(),
         [
             "resolve_item f1 gate_free=false",
-            "open gate_free=true",
+            "open as_download=false gate_free=true",
             "resolve_item d1 gate_free=false",
             "reveal gate_free=true"
         ]
@@ -230,6 +230,32 @@ fn a_plain_file_opens_with_its_default_app_and_a_folder_is_revealed() {
     assert_eq!(
         start_registered_with(&fake, std::path::Path::new("/t/dm38/nobody")),
         Err(OpenFailure::NoLocation)
+    );
+}
+
+#[test]
+fn only_a_file_from_a_share_is_opened_as_a_download() {
+    let _one = GATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    let (own, shared) = (
+        std::path::Path::new("/t/w191/own.dmg"),
+        std::path::Path::new("/t/w191/shared.dmg"),
+    );
+    register_open_item(own, "f1", false);
+    register_open_item(shared, "s1", true);
+    let fake = Fake::with_location();
+    start_registered_with(&fake, own).unwrap();
+    start_registered_with(&fake, shared).unwrap();
+    open_location_with(&fake).unwrap();
+    assert_eq!(
+        *fake.calls.borrow(),
+        [
+            "resolve_item f1 gate_free=false",
+            "open as_download=false gate_free=true",
+            "resolve_item s1 gate_free=false",
+            "open as_download=true gate_free=true",
+            "resolve_location gate_free=false",
+            "open as_download=false gate_free=true"
+        ]
     );
 }
 

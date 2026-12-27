@@ -128,7 +128,7 @@ fn emit_source_offer() {
 }
 
 /// macOS targets only: compiles `packaging/macos/FileProviderBridge.m` (the one Objective-C file that talks to
-/// `NSFileProviderManager` and `NSWorkspace`) with ARC, and links the three frameworks it uses. Deployment target 14.0:
+/// `NSFileProviderManager` and `NSWorkspace`) with ARC, and links the four frameworks it uses. Deployment target 14.0:
 /// the bridge has no fallback for older systems. A compile failure stops the build.
 fn emit_file_provider_bridge() {
     let source = "../../packaging/macos/FileProviderBridge.m";
@@ -149,7 +149,7 @@ fn compile_file_provider_bridge(source: &str) {
         .flag("-mmacosx-version-min=14.0")
         .warnings(false)
         .compile("beebeeb_file_provider_bridge");
-    for framework in ["Foundation", "AppKit", "FileProvider"] {
+    for framework in ["Foundation", "AppKit", "CoreServices", "FileProvider"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }
