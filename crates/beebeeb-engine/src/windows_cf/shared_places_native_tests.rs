@@ -52,6 +52,7 @@ impl Root {
                 contract.shared_root_id = Some(share.into());
                 contract.item_kind = kind;
                 contract.current_version = 1;
+                contract.permission_bits = i64::MAX;
             })
             .unwrap();
     }
