@@ -139,6 +139,11 @@ fn note_told(sync_root: &Path, event: &NotifyEvent) {
     note_delete_told(as_scanned.as_deref().unwrap_or(path));
 }
 
+/// How often [`debounce_loop`] wakes while no file settles and no delete waits. What is left to look at then (the trashes
+/// of shared items, suppressions nobody asked for) can wait a second, and ten wakes a second keep a processor from
+/// resting. An event is handled when it comes, and sets the pace back to [`DEBOUNCE_TICK`].
+const AT_REST: Duration = Duration::from_secs(1);
+
 /// Drain NOTIFY events: debounce close-completions per path and dispatch
 /// deletes/renames immediately. Once a close-completion path has settled, run
 /// the shared classifier and (if it survives) enqueue an encrypted upload.
@@ -154,7 +159,7 @@ pub(super) async fn debounce_loop(
     // path → last time we saw a close-completion for it. We flush a path only
     // once its last event is older than DEBOUNCE (it has stopped changing).
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut tick = tokio::time::interval(DEBOUNCE_TICK);
+    let mut look_at = tokio::time::Instant::now() + DEBOUNCE_TICK;
     // 0.9.4: trashes the last run left waiting for more deletes: none come any more.
     trash_hold::release(&bridge, &sync_root, true, true);
 
@@ -176,7 +181,10 @@ pub(super) async fn debounce_loop(
                 let maybe_event = match maybe_event {
                     Some(event) => match local_folders::as_delete(&bridge, &sync_root, event) {
                         Some(event) => Some(event),
-                        None => continue,
+                        None => {
+                            look_at = look_at.min(tokio::time::Instant::now() + DEBOUNCE_TICK);
+                            continue;
+                        }
                     },
                     None => None,
                 };
@@ -223,8 +231,9 @@ pub(super) async fn debounce_loop(
                     // Sender dropped (handle gone) — exit.
                     None => break,
                 }
+                look_at = look_at.min(tokio::time::Instant::now() + DEBOUNCE_TICK);
             }
-            _ = tick.tick() => {
+            _ = tokio::time::sleep_until(look_at) => {
                 // task 0806: sweep stale engine-delete suppressions so a registered
                 // delete whose NOTIFY never arrived can't shadow a later user delete.
                 prune_stale_engine_suppressions();
@@ -250,6 +259,8 @@ pub(super) async fn debounce_loop(
                         tracing::warn!(error = %e, "upload driver: settling a closed file panicked; continuing");
                     }
                 }
+                let busy = !pending.is_empty() || bridge.trash_hold.is_armed();
+                look_at = tokio::time::Instant::now() + if busy { DEBOUNCE_TICK } else { AT_REST };
             }
         }
     }
