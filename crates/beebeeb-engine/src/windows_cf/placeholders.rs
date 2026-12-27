@@ -1163,6 +1163,10 @@ pub fn promote_fetched_content(
 /// gave the new file the row's identity again: no status icon, never in sync, never freed, and no later version
 /// ever reached that path. Under the same handle and the same checks it becomes the row's placeholder, in sync, and
 /// kept on this PC when the row says so (the pin went with the old file).
+///
+/// 0.9.8: a plain file whose row has no agreed content but fetched content of one version (its row was online only
+/// while the file was away) is the row's file too when its bytes are that content: the row's content becomes agreed
+/// and the file its placeholder, under the same handle and the same checks.
 pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> anyhow::Result<bool> {
     stamp_agreed(db, file_id, path, false)
 }
@@ -1204,9 +1208,20 @@ fn stamp_agreed(
     let Some(contract) = db.get_file_contract_state(file_id)? else {
         return Ok(false);
     };
-    let Some(agreed) = contract.local_hash.as_deref() else {
-        return Ok(false);
+    // 0.9.8: the version of the fetched content the bytes are compared with, when the row has no agreed content.
+    let (agreed, fetched_version) = match contract.local_hash.clone() {
+        Some(agreed) => (agreed, None),
+        None if state.is_none() => match fetched_of_one_version(db, file_id)? {
+            Some((version, fetched)) => (fetched, Some(version)),
+            None => return Ok(false),
+        },
+        None => return Ok(false),
     };
+    // Read before the bytes: a write during the read gives the file another fingerprint than the one remembered.
+    let compared = fetched_version.and_then(|_| crate::engine_bridge::ContentFingerprint::of(path).ok());
+    if compared.is_some_and(|now| differs_from_fetched(file_id, &agreed, now)) {
+        return Ok(false);
+    }
     // Task 2199 N4: hash through a SHARED read handle first, so a user's open during the hash is not refused; only
     // a file whose bytes are the agreed content is then opened exclusively, and its size and mtime are re-checked
     // there so no write landed after the hash.
@@ -1215,6 +1230,9 @@ fn stamp_agreed(
         return Ok(false);
     };
     if before.0 != agreed {
+        if let Some(seen) = compared {
+            remember_differs_from_fetched(file_id, agreed, seen);
+        }
         return Ok(false);
     }
     // Task 2270: without write-data access, so a read-only file is marked too. Exclusive: while this
@@ -1240,6 +1258,13 @@ fn stamp_agreed(
     if (meta.len(), meta.modified().ok()) != before.1 {
         return Ok(false);
     }
+    if let Some(version) = fetched_version {
+        // Only an ordinary file, and only while the row still has that fetched content: the row and the file change
+        // together. Should the mark below fail, the content is agreed already and the next pass marks the file by it.
+        if !plain || !db.promote_fetched_content(file_id, version, &agreed)? {
+            return Ok(false);
+        }
+    }
     if plain {
         stamp_identity(handle, false, file_id, true)?;
         if matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned)
@@ -1254,6 +1279,48 @@ fn stamp_agreed(
     // SAFETY: the handle belongs to `file`, open for the whole call.
     unsafe { CfSetInSyncState(handle, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) }?;
     Ok(true)
+}
+
+/// The fetched content of the `Local` row `file_id`, `(version, hash)`, when it is of one version and known: a mixed one
+/// has no hash, and what a stream that was cut off leaves in its place is no SHA-256, so neither has the file read.
+fn fetched_of_one_version(db: &crate::state_db::StateDb, file_id: &str) -> anyhow::Result<Option<(i64, String)>> {
+    if !db
+        .get_file(file_id)?
+        .is_some_and(|row| row.status == crate::state_db::FileStatus::Local)
+    {
+        return Ok(None);
+    }
+    Ok(match db.fetched_content(file_id)? {
+        Some((version, Some(hash))) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some((version, hash))
+        }
+        _ => None,
+    })
+}
+
+/// The ordinary files that were read and are not their row's fetched content: that content and the file's fingerprint
+/// before the read, by file id. While both are the same the file still differs, so it is not read again at every pass.
+type DiffersFromFetched = std::collections::HashMap<String, (String, crate::engine_bridge::ContentFingerprint)>;
+static DIFFERS_FROM_FETCHED: std::sync::LazyLock<std::sync::Mutex<DiffersFromFetched>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn differs_from_fetched(file_id: &str, fetched: &str, now: crate::engine_bridge::ContentFingerprint) -> bool {
+    DIFFERS_FROM_FETCHED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(file_id)
+        .is_some_and(|(hash, seen)| hash == fetched && *seen == now)
+}
+
+/// Only a file that was not written just now: file times are coarse, and a write in the same timer tick would leave the
+/// fingerprint as it was.
+fn remember_differs_from_fetched(file_id: &str, fetched: String, seen: crate::engine_bridge::ContentFingerprint) {
+    if seen.settled_at(std::time::SystemTime::now()) {
+        DIFFERS_FROM_FETCHED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(file_id.to_string(), (fetched, seen));
+    }
 }
 
 /// Task 2199 N4: the SHA-256 of `path`'s bytes read through a shared handle, with the size and mtime the file had
