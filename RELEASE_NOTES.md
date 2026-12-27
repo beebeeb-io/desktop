@@ -34,6 +34,11 @@
 - **What did not sync:** the number goes down as soon as nothing is left of a change.
 - **Open in another app (Mac):** it works from the preview too, and says what became of it.
 
+**Shared folders (Windows)**
+
+- **Folders shared with you under the same name:** the ones that showed as one folder in File Explorer get a place each. Did you add something there that was not sent yet? Then Beebeeb lists it: take it out of the folder, and each of them gets its own place.
+- **A share that ended:** what you added there and was not sent yet stays in that folder on your PC. A new share with that name gets a folder of its own.
+
 **Documents and sheets**
 
 - **Leaving a sheet right after Enter:** Beebeeb asks about the change you just typed.
@@ -140,6 +145,7 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 - Was Beebeeb installed for all users of a PC? Windows asks for an administrator's permission, and other people on that PC install Beebeeb themselves.
 - Mac: what others share with you stands in Finder, in "Shared with me". You can open and copy it there.
 - Mac: shared files can be made available offline.
+- Windows: folders shared with you under the same name get a place each.
 - Mac: signed in to another Beebeeb app? Continue with that account, with Touch ID.
 - Signing out ends your session on our servers first.
 - Cancelling the deletion of your account goes on when you leave the page.
