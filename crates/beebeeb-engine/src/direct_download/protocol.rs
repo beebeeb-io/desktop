@@ -1,5 +1,5 @@
 //! The driver's contract: `Request` (one whole file, with its version pin), `Progress` (the two
-//! numbers the caller sees), `Outcome`, the typed `DirectError`, and the internal event and task
+//! numbers the caller sees), `PlainOut` (where the plaintext goes), `Landed` and `Outcome`, the typed `DirectError`, and the internal event and task
 //! types the download loop multiplexes.
 //!
 //! Data and names only: no I/O and no policy. `download` decides, this module names.
@@ -17,7 +17,7 @@ pub struct Request<'a> {
     pub record: crate::content_record::ContentRecord,
     /// The user's download ceiling in KB/s (`0`: none), as on the API path.
     pub download_kbps_limit: u64,
-    /// Sizes the plaintext buffer only.
+    /// Only a hint for the place the plaintext goes to ([`PlainOut::expect`]).
     pub approx_size: usize,
     /// The version the metadata named, with its manifest (task 1643). The first window pins
     /// whatever is current, so landing on another version means the file was replaced after the
@@ -41,7 +41,48 @@ pub trait Progress {
     fn decrypted(&self, plaintext_bytes: u64);
 }
 
-/// The result of an attempt to download over the direct transport.
+/// Where a download puts its plaintext, in the file's order. Nothing of it may be used before the whole file is there.
+pub trait PlainOut: Send {
+    /// The size the file is said to have. Only a hint.
+    fn expect(&mut self, _plaintext_bytes: usize) {}
+    /// An attempt starts (again): what an earlier one put here goes.
+    fn restart(&mut self) -> std::io::Result<()>;
+    fn put(&mut self, plaintext: &[u8]) -> std::io::Result<()>;
+    /// The bytes put here since the last [`Self::restart`].
+    fn held(&self) -> u64;
+}
+
+impl PlainOut for Zeroizing<Vec<u8>> {
+    fn expect(&mut self, plaintext_bytes: usize) {
+        if self.is_empty() {
+            self.reserve_exact(plaintext_bytes);
+        }
+    }
+
+    fn restart(&mut self) -> std::io::Result<()> {
+        Zeroize::zeroize(&mut **self);
+        Ok(())
+    }
+
+    fn put(&mut self, plaintext: &[u8]) -> std::io::Result<()> {
+        self.extend_from_slice(plaintext);
+        Ok(())
+    }
+
+    fn held(&self) -> u64 {
+        self.as_slice().len() as u64
+    }
+}
+
+/// The end of an attempt that put its plaintext in a [`PlainOut`].
+pub enum Landed {
+    /// The file is complete and every chunk authenticated.
+    Done(FileTransport),
+    /// As [`Outcome::UseApi`]: what the attempt put there is no file, and the API path starts with a restart.
+    UseApi,
+}
+
+/// The result of an attempt to download over the direct transport into memory.
 pub enum Outcome {
     /// The file is complete and every chunk authenticated.
     Done {
@@ -64,6 +105,8 @@ pub enum DirectError {
     Refused(u16),
     /// A chunk did not authenticate from storage, nor from the API.
     Corrupt,
+    /// The plaintext could not be put where the caller wanted it.
+    NotWritten(std::io::ErrorKind),
 }
 
 impl std::fmt::Display for DirectError {
@@ -74,6 +117,7 @@ impl std::fmt::Display for DirectError {
             DirectError::Corrupt => f.write_str(
                 "a chunk did not authenticate from storage or from the API: the file is damaged or was tampered with",
             ),
+            DirectError::NotWritten(_) => f.write_str("the download could not be written"),
         }
     }
 }

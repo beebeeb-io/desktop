@@ -155,6 +155,8 @@ pub(crate) mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;
+#[cfg(unix)]
+mod staged_plain; // A file written beside its place as it comes, put there whole.
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
@@ -377,6 +379,8 @@ mod tests {
     mod follow_places_marks; // W22 (a): an online-only file moved here is marked in sync only when nothing of it waits.
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
+    #[cfg(unix)]
+    mod staged_plain; // A download written to disk as it comes: whole at its place, or nothing.
     mod ipc;
     // S6: a kept file this PC does not hold is fetched again (Linux, through the queue).
     mod kept_refetch_s6;

@@ -410,8 +410,9 @@ pub(crate) fn failure(error: EngineError) -> OpenFileError {
             // No longer allowed: said as that, never as a failed decryption.
             DirectError::Refused(403) => OpenFileError::NoAccess,
             DirectError::VersionChanged => OpenFileError::ChangedWhileOpening,
-            // Another refusal, a chunk that did not authenticate: the download failed, and nothing changed.
-            DirectError::Refused(_) | DirectError::Corrupt => OpenFileError::Failed,
+            // Another refusal, a chunk that did not authenticate or could not be kept: the download failed, and
+            // nothing changed.
+            DirectError::Refused(_) | DirectError::Corrupt | DirectError::NotWritten(_) => OpenFileError::Failed,
         };
     }
     if error.caused_by::<ChunkUnreachable>().is_some() {

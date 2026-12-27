@@ -529,6 +529,9 @@ pub(super) struct HydrateReport<'a> {
     /// The bytes this report has put on the wire counter and not taken back, so a failed attempt
     /// can take all of them back ([`Self::discard_attempt`]).
     pub(super) counted: std::sync::atomic::AtomicU64,
+    /// The most this report has shown since its attempt began: what arrived runs ahead of what was opened, and the
+    /// bar never goes back.
+    pub(super) shown: std::sync::atomic::AtomicU64,
 }
 
 impl crate::direct_download::Progress for HydrateReport<'_> {
@@ -537,6 +540,14 @@ impl crate::direct_download::Progress for HydrateReport<'_> {
         self.counted.fetch_add(wire_bytes, Ordering::Relaxed);
         if let Some(meter) = self.meter {
             meter.add(wire_bytes);
+        } else {
+            // The bar moves inside a chunk too, in steps, and is full only once the last chunk is opened. A fetch with
+            // a meter has a row of its own.
+            let got = self.counted.load(Ordering::Relaxed).min(self.total.saturating_sub(1));
+            let step = (self.total / 1000).clamp(256 * 1024, 4 * 1024 * 1024);
+            if got >= self.shown.load(Ordering::Relaxed).saturating_add(step) {
+                self.decrypted_bytes(got);
+            }
         }
     }
 
@@ -570,7 +581,14 @@ impl HydrateReport<'_> {
         take_back(&self.bridge.wire.download_bytes, all);
     }
 
+    /// `done` bytes of the file are here; 0 starts an attempt. Never less than was shown before in it.
     pub(super) fn decrypted_bytes(&self, done: u64) {
+        let done = if done == 0 {
+            self.shown.store(0, Ordering::Relaxed);
+            0
+        } else {
+            self.shown.fetch_max(done, Ordering::Relaxed).max(done)
+        };
         self.bridge.transfers.report(self.file_id, done, self.total);
         if let Some(report) = self.progress {
             report(done, self.total);
@@ -792,131 +810,9 @@ pub(super) fn write_hydrated_from_reader_checked(
     reader: &mut dyn std::io::Read,
     place_unchanged: &mut dyn FnMut() -> bool,
 ) -> std::io::Result<u64> {
-    use std::os::unix::io::AsRawFd;
-    use std::path::Component;
-
-    let deny = |m: &'static str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, m);
-
-    let parent = match dest_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => return Err(deny("hydrate destination has no parent directory")),
-    };
-    let leaf = dest_path
-        .file_name()
-        .ok_or_else(|| deny("hydrate destination has no file name"))?;
-
-    // Pick the allowed root that is a lexical prefix of the parent, and the
-    // component chain from that root to the parent. This is a pure string
-    // operation (no filesystem access), so there is nothing to race here — the
-    // openat descent below is the real, atomic enforcement.
-    let (root, rel) = allowed_roots
-        .iter()
-        .find_map(|&root| parent.strip_prefix(root).ok().map(|rel| (root, rel)))
-        .ok_or_else(|| deny("hydrate destination is not within an allowed root"))?;
-
-    // Every relative component must be a plain name — reject `.`/`..`/root/prefix
-    // (defense in depth; a legit dest built by root.join(rel) never has these).
-    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(c) => components.push(c),
-            _ => return Err(deny("hydrate destination has a non-normal path component")),
-        }
-    }
-
-    // Descend from the trusted root to the immediate parent, one component at a
-    // time, entirely via fd-relative opens. Each `OwnedFd` reassignment drops the
-    // previous one.
-    let mut dir_fd = open_dir_no_follow(root)?;
-    for comp in components {
-        dir_fd = open_dir_relative_no_follow(dir_fd.as_raw_fd(), comp)?;
-    }
-
-    // Refuse (without creating or writing anything) if the leaf currently
-    // exists as a symlink — same ELOOP-producing O_NOFOLLOW semantics the
-    // previous direct-open implementation used, reproduced here via a
-    // read-only probe open so the observable failure mode for
-    // `write_hydrated_plaintext_refuses_symlink_and_sets_0600` is unchanged.
-    // ENOENT (no existing leaf — the common, fresh-hydrate case) is fine; the
-    // rename below creates it. Any other pre-existing entry (a regular file)
-    // is also fine — it gets atomically replaced below, same as before.
-    let leaf_c = path_to_cstring(leaf)?;
-    // SAFETY: `dir_fd` is a live, already-validated directory fd; `leaf_c` is
-    // NUL-terminated. We only inspect the syscall's return value / errno.
-    let probe = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            leaf_c.as_ptr(),
-            libc::O_NOFOLLOW | libc::O_RDONLY | libc::O_CLOEXEC,
-        )
-    };
-    if probe < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOENT) {
-            return Err(err);
-        }
-    } else {
-        // SAFETY: `probe` is a valid fd just returned by the openat above.
-        unsafe { libc::close(probe) };
-    }
-
-    // Stage under a per-call, randomly-suffixed temp name in the same
-    // directory (see the fn doc comment).
-    let temp_leaf_name = format!(".{}.{}.part", leaf.to_string_lossy(), uuid::Uuid::new_v4());
-    let temp_leaf = std::ffi::OsStr::new(&temp_leaf_name);
-    let temp_leaf_c = path_to_cstring(temp_leaf)?;
-    let remove_temp = || {
-        // SAFETY: `dir_fd` is still live (we only ever drop it by falling out
-        // of this function); `temp_leaf_c` is NUL-terminated and owned for the
-        // duration of this closure's use. Best-effort — errors are ignored,
-        // matching every other cleanup-on-failure path in this module.
-        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), temp_leaf_c.as_ptr(), 0) };
-    };
-
-    // Create/open the temp leaf relative to the anchored parent fd, refusing a
-    // symlink at the leaf itself (it never pre-exists — the name is fresh —
-    // but O_NOFOLLOW costs nothing and matches the invariant every other leaf
-    // open in this function keeps), then force owner-only perms on the fd
-    // unconditionally (before any plaintext is written).
-    let file_fd = create_leaf_relative(dir_fd.as_raw_fd(), temp_leaf)?;
-    if unsafe { libc::fchmod(file_fd.as_raw_fd(), 0o600 as libc::mode_t) } != 0 {
-        let err = std::io::Error::last_os_error();
-        remove_temp();
-        return Err(err);
-    }
-
-    let written = match std::io::copy(reader, &mut std::fs::File::from(file_fd)) {
-        Ok(written) => written,
-        Err(e) => {
-            remove_temp();
-            return Err(e);
-        }
-    };
-
-    // Task 2523 (review P2-1): the last look, after the whole copy is written and right before the place is replaced.
-    if !place_unchanged() {
-        remove_temp();
-        return Err(std::io::Error::other(PlaceChangedBeforeReplace));
-    }
-
-    // Atomically publish: same `dir_fd` for both sides, so this is anchored to
-    // the already-validated directory inode, not a fresh path resolution.
-    // SAFETY: both name arguments are NUL-terminated `CString`s alive for this
-    // call; `dir_fd` is a live, already-validated directory fd.
-    let rc = unsafe {
-        libc::renameat(
-            dir_fd.as_raw_fd(),
-            temp_leaf_c.as_ptr(),
-            dir_fd.as_raw_fd(),
-            leaf_c.as_ptr(),
-        )
-    };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        remove_temp();
-        return Err(err);
-    }
-
+    let mut staged = super::staged_plain::StagedPlain::create(dest_path, allowed_roots, false)?;
+    let written = staged.copy_from(reader)?;
+    staged.publish(place_unchanged)?;
     Ok(written)
 }
 
