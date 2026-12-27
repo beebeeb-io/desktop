@@ -115,6 +115,10 @@ pub trait TrashSource {
     fn loaded(&self) -> Loaded {
         Loaded::Ready
     }
+    /// The rows here are the first of the list, and the rest is on its way: no total is said and Empty Trash waits.
+    fn partial(&self) -> bool {
+        false
+    }
     /// The Trash section opened: read the list if it is missing or old. Trash is on screen from here on.
     fn opened(&mut self) {}
     /// A sync check finished: the list may have changed. A source that reads late reads it again when it holds one;

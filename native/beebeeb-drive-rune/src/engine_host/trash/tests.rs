@@ -6,7 +6,7 @@
 //! account signed in. Engine handles are on the process's state folder, which nothing here writes in. Every name is
 //! invented.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,10 @@ struct Fake {
     /// The next restore request says on the first that it reached the fake, then waits on the second before
     /// anything is done with it.
     restore_hold: RestoreHold,
+    /// The listing answers in two pages: one item, then the others.
+    paged: Arc<AtomicBool>,
+    /// As `restore_hold`, for the next request of a second page.
+    page_hold: RestoreHold,
     /// The permanent deletes of the first account: what the fake purged, and how it answers.
     purge: purge::PurgeFake,
 }
@@ -95,6 +99,9 @@ fn fake(tag: &str) -> Fake {
     let count_in = count_mode.clone();
     let restore_hold = RestoreHold::default();
     let hold_in = restore_hold.clone();
+    let paged = Arc::new(AtomicBool::new(false));
+    let page_hold = RestoreHold::default();
+    let (paged_in, page_hold_in) = (paged.clone(), page_hold.clone());
     let purge = purge::PurgeFake::new(first.clone());
     let purge_in = purge.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
@@ -140,8 +147,11 @@ fn fake(tag: &str) -> Fake {
         if !is_listing(req) && !restoring {
             return rest(req);
         }
+        let second_page = !restoring && req.query("cursor").is_some();
         let held = if restoring {
             hold_in.lock().unwrap().take()
+        } else if second_page {
+            page_hold_in.lock().unwrap().take()
         } else {
             None
         };
@@ -161,7 +171,17 @@ fn fake(tag: &str) -> Fake {
         // The fake answers `items`; the server (and the engine's client) say `files` and `next_cursor`.
         let body: Value = serde_json::from_slice(&rest(req).body).expect("the fake's listing");
         std::thread::sleep(Duration::from_millis(delay_in.load(Ordering::SeqCst)));
-        Reply::ok(json!({ "files": purge_in.without_purged(&body["items"]), "next_cursor": null }))
+        let files = purge_in.without_purged(&body["items"]);
+        if !paged_in.load(Ordering::SeqCst) {
+            return Reply::ok(json!({ "files": files, "next_cursor": null }));
+        }
+        // The fake's items come in any order: by id, so the two pages are parts of one list.
+        let mut files = files.as_array().cloned().unwrap_or_default();
+        files.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        if second_page {
+            return Reply::ok(json!({ "files": files.get(1..).unwrap_or_default(), "next_cursor": null }));
+        }
+        Reply::ok(json!({ "files": files.get(..1).unwrap_or_default(), "next_cursor": "1" }))
     }));
     // The first account: a folder, a PDF and a photo in Trash, one file not. The second: one item in Trash.
     first.add_item(DOCS, None, "Invented old invoices", true, 0);
@@ -184,6 +204,8 @@ fn fake(tag: &str) -> Fake {
         count_mode,
         list_delay_ms,
         restore_hold,
+        paged,
+        page_hold,
         purge,
     }
 }
@@ -344,6 +366,96 @@ fn a_list_and_a_count_that_say_the_same_ask_no_redraw_and_different_ones_do() {
     source.count_moved();
     assert!(settle_changed(&mut source), "another number");
     assert_eq!(source.count(), Some(1));
+}
+
+/// The next request of a second page waits at the fake: the first says it arrived, the second lets it go on.
+fn hold_second_page(fake: &Fake) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let ((reached, was_reached), (release, released)) = (mpsc::channel(), mpsc::channel());
+    *fake.page_hold.lock().unwrap() = Some((reached, released));
+    (was_reached, release)
+}
+
+/// The second page was asked for, so the first is in the inbox: the read hands it over before it asks on.
+fn first_page_is_in(source: &mut EngineTrashSource<MemoryCredentials>, reached: &mpsc::Receiver<()>) {
+    reached
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the second page is asked for");
+    source.pump();
+}
+
+#[test]
+fn the_first_page_is_shown_while_the_rest_is_on_its_way() {
+    let fake = fake("first-page");
+    fake.paged.store(true, Ordering::SeqCst);
+    let (reached, release) = hold_second_page(&fake);
+    let mut source = EngineTrashSource::new(signed_in(&fake));
+    source.opened();
+    assert!(!source.partial(), "nothing is here yet");
+    first_page_is_in(&mut source, &reached);
+    assert_eq!(names(&source), ["Invented old invoices"], "the rows of the first page");
+    assert!(source.partial());
+    assert_eq!(source.loaded(), Loaded::Ready);
+    let rev = source.rev();
+
+    release.send(()).expect("the fake waits");
+    assert!(settle(&mut source).is_empty());
+    assert_eq!(source.items().len(), 3, "the whole list");
+    assert!(!source.partial());
+    assert_ne!(source.rev(), rev);
+    assert_eq!(listings(&fake.fake), 2, "two pages, one read");
+
+    // A list is held: the first page of a new read changes nothing.
+    fake.first.restore_item(CONTRACT);
+    let (reached, release) = hold_second_page(&fake);
+    let rows = names(&source);
+    source.expire();
+    source.opened();
+    first_page_is_in(&mut source, &reached);
+    assert_eq!(names(&source), rows);
+    assert!(!source.partial());
+    release.send(()).expect("the fake waits");
+    settle(&mut source);
+    assert_eq!(source.items().len(), 2);
+}
+
+#[test]
+fn a_second_page_that_fails_keeps_the_first_and_the_next_opening_reads_again() {
+    let fake = fake("second-page");
+    fake.paged.store(true, Ordering::SeqCst);
+    let (reached, release) = hold_second_page(&fake);
+    let mut source = EngineTrashSource::new(signed_in(&fake));
+    source.opened();
+    first_page_is_in(&mut source, &reached);
+    fake.list_mode.store(SERVER_ERROR, Ordering::SeqCst);
+    release.send(()).expect("the fake waits");
+    assert_eq!(settle(&mut source), [Notice::RefreshFailed]);
+    assert_eq!(source.items().len(), 1, "the rows stay");
+    assert!(source.partial(), "they are still a part");
+
+    // At once, not after `FRESH_FOR`.
+    fake.list_mode.store(ANSWER, Ordering::SeqCst);
+    assert!(opened(&mut source).is_empty());
+    assert_eq!(source.items().len(), 3);
+    assert!(!source.partial());
+}
+
+/// Every row of the first page was put back while the rest is on its way: that is a list still loading.
+#[test]
+fn a_first_page_that_was_put_back_whole_is_not_an_empty_trash() {
+    let fake = fake("bare-page");
+    fake.paged.store(true, Ordering::SeqCst);
+    let (reached, release) = hold_second_page(&fake);
+    let mut source = EngineTrashSource::new(signed_in(&fake));
+    source.opened();
+    first_page_is_in(&mut source, &reached);
+    assert!(source.restore(DOCS));
+    assert!(source.items().is_empty());
+    assert_eq!(source.loaded(), Loaded::Loading);
+
+    release.send(()).expect("the fake waits");
+    settle(&mut source);
+    assert_eq!(source.loaded(), Loaded::Ready);
+    assert_eq!(names(&source), ["IMG_0001.HEIC", "Invented contract.pdf"]);
 }
 
 #[test]

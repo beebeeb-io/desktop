@@ -194,15 +194,20 @@ impl ApiClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// Enumerate every trashed row by following the `/files?trashed=true`
-    /// `next_cursor`, mirroring the web app's `listAllFiles(..., { trashed:
-    /// true })`. The hard cap prevents a bad cursor loop from growing memory
-    /// without bound.
+    /// Every trashed row (`GET /api/v1/files?trashed=true`, every page) as one list: [`Self::trashed_pages`], kept
+    /// until the last page is in.
     pub async fn list_trashed_files_all(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        const HARD_CAP: usize = 50_000;
         let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
+        self.trashed_pages(|page, _| out.extend(page)).await?;
+        Ok(out)
+    }
 
+    /// Every trashed row, a page of at most 500 at a time: `each` gets the rows of a page, and whether more follow. The
+    /// cap ends a cursor that goes round.
+    pub async fn trashed_pages(&self, mut each: impl FnMut(Vec<serde_json::Value>, bool)) -> anyhow::Result<()> {
+        const HARD_CAP: usize = 500_000;
+        let mut seen = 0usize;
+        let mut cursor: Option<String> = None;
         loop {
             let url = self.list_files_url(ListFilesScope {
                 parent_id: None,
@@ -210,11 +215,13 @@ impl ApiClient {
                 trashed: Some(true),
                 cursor: cursor.as_deref(),
             });
+            let url = format!("{url}&limit=500");
             let resp = self.send_with_retry(|| self.client.get(&url)).await?;
             let body: serde_json::Value = resp.json().await?;
+            // An answer without a list is an error, never an empty Trash.
             let files = files_of(&body)?;
-            out.extend(files);
-            if out.len() > HARD_CAP {
+            seen += files.len();
+            if seen > HARD_CAP {
                 return Err(DesktopApiError::ListingTooLarge {
                     listing: Listing::Trashed,
                     cap: HARD_CAP,
@@ -222,12 +229,11 @@ impl ApiClient {
                 .into());
             }
             cursor = body["next_cursor"].as_str().map(str::to_string);
+            each(files, cursor.is_some());
             if cursor.is_none() {
-                break;
+                return Ok(());
             }
         }
-
-        Ok(out)
     }
 
     /// `GET /api/v1/files/count` — how many items are in the account's Trash (`trashed_files`), counted by the

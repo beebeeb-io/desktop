@@ -64,8 +64,9 @@ pub struct BulkPurged {
 /// 30 s stays for everything else.
 pub const BULK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// An unconfirmed delete, settled by a second read of Trash (`listed`: the ids Trash lists now, `None` if that read
-/// failed): the sent ids no longer listed are deleted. All gone: the normal success. Some left: `left` says how many.
+/// An unconfirmed delete, settled by a second read of Trash (`listed`: every id the server lists in Trash, `None` if
+/// that read failed): the sent ids no longer listed are deleted. All gone: the normal success. Some left: `left` says
+/// how many.
 pub fn settle_unconfirmed(out: &mut BulkPurged, sent: &[String], listed: Option<&std::collections::HashSet<String>>) {
     if out.error != Some(PurgeError::NotConfirmed) {
         return;
@@ -210,16 +211,17 @@ impl<C: CredentialStores> Engine<C> {
             .block_on(purge_many(&base, &self.client, token.as_str(), sent, password));
         out.left_out = left_out;
         if out.error == Some(PurgeError::NotConfirmed) {
-            // The answer never came: read Trash again before saying anything.
+            // The answer never came: read Trash again before saying anything. Every id the server lists counts, also
+            // one that Trash shows under its folder.
             let listed = self
-                .trash_listing()
+                .account_call_for_within(session, BULK_TIMEOUT, |api| async move {
+                    api.list_trashed_files_all().await
+                })
                 .ok()
-                .filter(|listing| listing.session == session)
-                .map(|listing| {
-                    listing
-                        .items
-                        .into_iter()
-                        .map(|item| item.id)
+                .map(|listed| {
+                    listed
+                        .iter()
+                        .filter_map(|item| item["id"].as_str().map(str::to_string))
                         .collect::<std::collections::HashSet<_>>()
                 });
             settle_unconfirmed(&mut out, sent, listed.as_ref());

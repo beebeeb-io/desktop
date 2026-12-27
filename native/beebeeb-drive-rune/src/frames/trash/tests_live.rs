@@ -19,6 +19,8 @@ use rune::{Key, Runtime};
 struct Held {
     rows: Vec<Row>,
     loaded: Loaded,
+    /// The rows are the first of the list only.
+    partial: bool,
     notice: Option<Notice>,
     restored: Vec<String>,
     /// How often the window told the source to forget.
@@ -56,6 +58,9 @@ impl TrashSource for Stub {
     }
     fn loaded(&self) -> Loaded {
         self.0.borrow().loaded
+    }
+    fn partial(&self) -> bool {
+        self.0.borrow().partial
     }
     fn pump(&mut self) -> Pumped {
         Pumped {
@@ -161,6 +166,30 @@ fn every_state_of_a_list_that_is_not_here_is_drawn_and_none_says_trash_is_empty(
         Some("Trash is empty"),
         "a list read as empty"
     );
+}
+
+/// The first page of a long list: its rows are there, no total is said, and Empty Trash waits for the rest.
+#[test]
+fn the_first_rows_of_a_longer_list_say_no_total_and_empty_trash_waits() {
+    let (mut rt, held) = window(Held {
+        rows: three(),
+        partial: true,
+        ..Held::default()
+    });
+    assert!(rt.find("row-2").is_some(), "the rows are there");
+    let total = |rt: &Runtime<State>| {
+        rt.find("item-count").is_some() && info(rt, "item-count").text.as_deref().is_some_and(|words| !words.is_empty())
+    };
+    assert!(!total(&rt), "no total of a part");
+    assert!(!info(&rt, "btn-empty-trash").focusable, "Empty Trash… waits");
+    click(&mut rt, "btn-empty-trash");
+    assert!(rt.state.frames.shared.dialog.is_none(), "a press does nothing");
+    assert!(rt.state.frames.trash.notice.is_none());
+
+    held.borrow_mut().partial = false;
+    poll(&mut rt);
+    assert!(total(&rt), "the whole list has its total");
+    assert!(info(&rt, "btn-empty-trash").focusable);
 }
 
 #[test]

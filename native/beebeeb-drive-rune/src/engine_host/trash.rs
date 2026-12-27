@@ -21,7 +21,8 @@
 //!   facts), with no file written to disk and no editor.
 //!
 //! When it reads: when the Trash section opens and the list is missing or older than [`FRESH_FOR`], and after a
-//! restore was answered. Never from a draw call: `items`, `totals`, `loaded` and `count` only read what is here.
+//! restore was answered. A window with no list yet shows the first page while the rest is on its way
+//! ([`TrashSource::partial`]). Never from a draw call: `items`, `totals`, `loaded` and `count` only read what is here.
 //!
 //! Session rule: every answer carries the session it was made for (`TrashListing::session`, the engine's session
 //! generation); the window drops one that is not the current session's, and drops the list it holds the moment the
@@ -75,6 +76,8 @@ pub struct EngineTrashSource<C: CredentialStores> {
     inbox: mpsc::Receiver<Answer>,
     /// The last list read, and the session it belongs to.
     listing: Option<Listing>,
+    /// The rows held are the first page only: the rest is on its way, or did not come.
+    partial: bool,
     /// What the view draws while there is no list.
     loaded: Loaded,
     /// When the last read was answered (a failure too).
@@ -151,6 +154,8 @@ impl std::fmt::Debug for Listed {
 }
 
 enum Answer {
+    /// The first page of the read with this number, while more follow.
+    First(u64, SessionGeneration, Vec<Listed>),
     /// The read with this number, and the list with its session, or why not.
     Listed(u64, Result<(SessionGeneration, Vec<Listed>), AccountCallError>),
     /// A restore of this item, the session and account of its press, and whether Beebeeb took it.
@@ -188,6 +193,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             answers,
             inbox,
             listing: None,
+            partial: false,
             loaded: Loaded::Loading,
             read_at: None,
             reading: None,
@@ -217,6 +223,18 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             .filter(|listing| listing.session == self.engine.session_turn() && self.engine.has_session())
     }
 
+    /// Whether a row of the read `number` belongs in the list: one whose restore is on its way, or that Beebeeb
+    /// restored after that read began, stays out.
+    fn stays(&self, number: u64, listed: &Listed) -> bool {
+        let id = &listed.row.id;
+        !self.restoring.contains_key(id) && self.restored.get(id).is_none_or(|&before| number > before)
+    }
+
+    /// Every row of the first page left the list and the rest is not here: that is no empty Trash.
+    fn bare(&self) -> bool {
+        self.partial && self.current().is_some_and(|listing| listing.rows.is_empty())
+    }
+
     /// Ask Beebeeb for the Trash on a worker, unless a read is on its way.
     fn read(&mut self) {
         if self.reading.is_some() {
@@ -230,7 +248,11 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             // A panic in this worker must not leave `reading` set for good: send an error.
             let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 engine
-                    .trash_listing()
+                    .trash_listing_with(|part| {
+                        let rows = rows_of(part.items, Local::now());
+                        let _ = answers.send(Answer::First(number, part.session, rows));
+                        engine.wake_host();
+                    })
                     .map(|listing| (listing.session, rows_of(listing.items, Local::now())))
             }))
             .unwrap_or(Err(AccountCallError::Offline));
@@ -261,6 +283,20 @@ impl<C: CredentialStores> EngineTrashSource<C> {
         }
         let now = self.engine.session_turn();
         match answer {
+            Answer::First(number, session, mut rows) => {
+                // Only while the window has no list of this session: a list that is shown waits for the whole new one.
+                if self.reading != Some(number) || session != now || self.current().is_some() {
+                    return false;
+                }
+                rows.retain(|listed| self.stays(number, listed));
+                // Nothing to show of this page: "Trash is empty" is never said before the whole list is here.
+                if rows.is_empty() {
+                    return false;
+                }
+                self.listing = Some(Listing { session, rows });
+                self.loaded = Loaded::Ready;
+                self.partial = true;
+            }
             Answer::Listed(number, result) => {
                 let drawn = self.loaded();
                 let mut moved = false;
@@ -274,18 +310,15 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                     // Made for a session that is gone: dropped, never drawn.
                     Ok((session, _)) if session != now => {}
                     Ok((session, mut rows)) => {
-                        // Rows whose restore is on its way, or that Beebeeb restored after this read began, stay out.
-                        rows.retain(|listed| {
-                            let id = &listed.row.id;
-                            !self.restoring.contains_key(id)
-                                && self.restored.get(id).is_none_or(|&before| number > before)
-                        });
+                        rows.retain(|listed| self.stays(number, listed));
                         // A read that began after a restore answered is the truth about it.
                         self.restored.retain(|_, before| number <= *before);
-                        moved = !self
-                            .listing
-                            .as_ref()
-                            .is_some_and(|held| held.session == session && held.rows == rows);
+                        // The first page alone and the whole list are drawn differently, also with the same rows.
+                        moved = std::mem::take(&mut self.partial)
+                            || !self
+                                .listing
+                                .as_ref()
+                                .is_some_and(|held| held.session == session && held.rows == rows);
                         self.listing = Some(Listing { session, rows });
                         self.loaded = Loaded::Ready;
                     }
@@ -293,14 +326,16 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                         if kind != AccountCallError::NotSignedIn {
                             log(format!("trash: the list did not load ({kind})"));
                         }
-                        let have = self.current().is_some();
+                        let have = self.current().is_some() && !self.bare();
                         match kind {
                             AccountCallError::NotSignedIn => {
                                 moved = self.listing.take().is_some();
+                                self.partial = false;
                                 self.loaded = Loaded::SignedOut;
                             }
                             AccountCallError::SessionEnded => {
                                 moved = self.listing.take().is_some();
+                                self.partial = false;
                                 self.loaded = Loaded::SessionEnded;
                             }
                             // A list is shown: it stays (no row comes back), and the view says it may be old.
@@ -566,11 +601,20 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
     fn loaded(&self) -> Loaded {
         if !self.engine.has_session() {
             Loaded::SignedOut
+        } else if self.bare() {
+            match self.loaded {
+                failed @ (Loaded::Offline | Loaded::Failed) if self.reading.is_none() => failed,
+                _ => Loaded::Loading,
+            }
         } else if self.current().is_some() {
             Loaded::Ready
         } else {
             self.loaded
         }
+    }
+
+    fn partial(&self) -> bool {
+        self.partial && self.current().is_some()
     }
 
     fn opened(&mut self) {
@@ -580,7 +624,8 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
         }
         // The badge is read again too: the section is where it is looked at hardest.
         self.count_moved();
-        let fresh = self.current().is_some() && self.read_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
+        let fresh =
+            !self.partial && self.current().is_some() && self.read_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
         if !fresh {
             self.read();
         }
@@ -641,6 +686,7 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
     fn forget(&mut self) {
         self.rev += 1;
         self.listing = None;
+        self.partial = false;
         self.restoring.clear();
         self.restored.clear();
         self.again = false;
