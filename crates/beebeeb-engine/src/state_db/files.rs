@@ -1516,8 +1516,9 @@ impl StateDb {
         })?;
         rows.collect()
     }
-    /// Remove everything that is here of the shares that are not in `active_shared_root_ids`, the changes that were not
-    /// sent too: on a Mac the system has its own copy of those. Elsewhere the refresh calls `purge_ended_shares`.
+    /// For tests: everything that is here of the shares that are not in `active_shared_root_ids` goes, the changes that were
+    /// not sent too. The refresh calls `purge_ended_shares`, which keeps those.
+    #[cfg(test)]
     pub fn purge_revoked_shared_content(&self, active_shared_root_ids: &[String]) -> Result<Vec<RevokedSharedCache>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

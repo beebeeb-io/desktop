@@ -1559,9 +1559,6 @@ impl EngineBridge {
             tracing::warn!(%error, "could not ask to read the unreadable names again after a share was accepted");
         }
 
-        #[cfg(target_os = "macos")]
-        let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
-        #[cfg(not(target_os = "macos"))]
         let removed = {
             let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
             only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
@@ -1707,10 +1704,10 @@ fn change_is_not_in_the_folder(db: &StateDb, file_id: &str, path: &str) -> bool 
     })
 }
 
-/// The other systems have no placeholders: the row says it.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// Linux has no placeholders: the row says it. A Mac has no sync folder this app reads: the staged copy is all there is.
+#[cfg(not(target_os = "windows"))]
 fn change_is_not_in_the_folder(_db: &StateDb, _file_id: &str, _path: &str) -> bool {
-    false
+    cfg!(target_os = "macos")
 }
 
 /// Whether nothing is at `row`'s place in the sync folder now.

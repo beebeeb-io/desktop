@@ -921,7 +921,7 @@ impl StateDb {
     ///
     /// Unlike the other `operation_queue`/cache purges in this file —
     /// `purge_backup_source_ops` (scoped to one backup tag),
-    /// `purge_revoked_shared_content` (scoped to revoked share roots),
+    /// `purge_ended_shares` (scoped to ended shares),
     /// `evict_unpinned_cache_until_under` / `disposable_unpinned_cache_paths`
     /// (both explicitly skip pinned and non-`local`-status files) — this
     /// clears EVERY row regardless of tag, pause state, pin state, or

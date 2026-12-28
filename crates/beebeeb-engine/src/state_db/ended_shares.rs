@@ -1,5 +1,5 @@
 //! 0.9.4: what stays of a share that ended (its owner took the access away, it ran out, it is not in the list of shares
-//! any more). Not on a Mac: there the system keeps its own copy of a change (`StateDb::purge_revoked_shared_content`).
+//! any more).
 //!
 //! Everything of the share goes, but for a change made in the app that was not sent yet: its only bytes are in its staged
 //! copy, which nobody finds without it. It rests as a change this account may not make (`permission_denied`), so it is
