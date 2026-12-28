@@ -133,6 +133,8 @@ pub struct Shell {
     first_list_awaited: bool,
     /// This PC's date at the last poll: "Today" on a row is yesterday's once it moves ([`a_new_day`]).
     day: Option<chrono::NaiveDate>,
+    /// How long the messages of the open file, Settings and Photos still stay (`message_clock`).
+    pub(super) messages: super::message_clock::MessageClock,
     /// A finished check whose read of the folder shown waits for what is open over the rows to close
     /// (`State::reread_waits`).
     files_reread_due: bool,
@@ -218,6 +220,7 @@ impl Shell {
             asked_again: None,
             first_list_awaited: false,
             day: None,
+            messages: Default::default(),
             files_reread_due: false,
             away: super::away::AwayLock::default(),
             flyout_covered: None,
@@ -717,6 +720,10 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = poll_screen(s, _seconds, tx);
     changed |= poll_capture(s, tx);
     changed |= a_new_day(s, chrono::Local::now().date_naive());
+    // Only the running app has the reader: a scene keeps its message for its picture.
+    if s.folder_reads.reader.is_some() {
+        changed |= super::message_clock::poll(s, tx, Instant::now());
+    }
     // Last, so a clear that `media::stop_all` posted above (a lock, a sign-out) reaches Windows in this same poll.
     // The poll also runs for a hidden window whenever it is woken (rune's `poll_hidden`), so the tray case is covered.
     (s.shell.media_pump)();
