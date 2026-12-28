@@ -152,7 +152,7 @@ impl ContinueRefused {
             Self::HolderSignedOut => "other app signed out",
             Self::NotOffered => "not offered",
             Self::HolderNotProven => "other app not proven",
-            Self::Suspended => "account suspended",
+            Self::Suspended => "account paused",
             Self::Deleted => "account deleted",
             Self::OtherAccountHere => "other account here",
             Self::Offline => "offline",

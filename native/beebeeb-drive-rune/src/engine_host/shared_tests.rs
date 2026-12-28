@@ -985,7 +985,7 @@ fn only_yours_in(source: &mut EngineSharedSource<MemoryCredentials>) {
 
 #[test]
 fn a_check_reads_only_yours_again_when_something_was_noted_here_or_the_last_read_is_old() {
-    use beebeeb_engine::state_db::StateDb;
+    use beebeeb_engine::state_db::{FileStatus, StateDb};
     let fake = fake("quiet");
     let engine = signed_in(&fake);
     let state = own_plan(&engine, &fake.first);
@@ -1018,6 +1018,22 @@ fn a_check_reads_only_yours_again_when_something_was_noted_here_or_the_last_read
     source.only_yours_check();
     only_yours_in(&mut source);
     assert_eq!(source.only_yours_rev, read + 2);
+
+    // It is being sent, and then it was sent.
+    db.set_status(PLAN, FileStatus::Uploading).unwrap();
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!(source.only_yours_rev, read + 3);
+    db.set_status(PLAN, FileStatus::Local).unwrap();
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!(source.only_yours_rev, read + 4, "it was sent: asked at once");
+
+    // Made online only: nothing to ask.
+    db.set_status(PLAN, FileStatus::CloudOnly).unwrap();
+    source.only_yours_check();
+    only_yours_in(&mut source);
+    assert_eq!(source.only_yours_rev, read + 4);
 
     // A check while a read is out: another follows.
     source.only_yours_read();

@@ -31,6 +31,7 @@ const MADE: &str = "a0000000-0000-4000-8000-000000000512";
 const LEFT: &str = "a0000000-0000-4000-8000-000000000513";
 const FOUND: &str = "a0000000-0000-4000-8000-000000000514";
 const ADDED: &str = "a0000000-0000-4000-8000-000000000515";
+const OTHER: &str = "a0000000-0000-4000-8000-000000000516";
 
 fn engine_at(base: &str, slot: &str) -> Engine<MemoryCredentials> {
     let (host, _messages) = ChannelHost::new(|| {});
@@ -142,6 +143,26 @@ fn trip_api() -> FakeApi {
     }))
 }
 
+/// Writes one row of the list as the server's answer leaves it.
+fn put_row(db: &StateDb, id: &str, path: &str, kind: ItemKind, parent: Option<&str>, status: FileStatus) {
+    let entry = FileEntry {
+        file_id: id.into(),
+        path: path.into(),
+        status,
+        size_bytes: 10,
+        modified_at: 1_794_000_000,
+        content_hash: None,
+        remote_updated_at: 1_794_000_000,
+        parent_id: parent.map(str::to_string),
+        item_kind: kind,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = entry.item_kind.clone();
+        contract.parent_id = entry.parent_id.clone();
+    })
+    .unwrap();
+}
+
 /// The local state of that folder: two files made on this computer, and one that was found there, whose name does not
 /// open here.
 fn trip_state(engine: &Engine<MemoryCredentials>) -> (tempfile::TempDir, StateDb) {
@@ -154,22 +175,7 @@ fn trip_state(engine: &Engine<MemoryCredentials>) -> (tempfile::TempDir, StateDb
         (LEFT, "/Trip/budget.xlsx", ItemKind::File),
         (FOUND, "/Trip/ferry.pdf", ItemKind::File),
     ] {
-        let entry = FileEntry {
-            file_id: id.into(),
-            path: path.into(),
-            status: FileStatus::CloudOnly,
-            size_bytes: 10,
-            modified_at: 1_794_000_000,
-            content_hash: None,
-            remote_updated_at: 1_794_000_000,
-            parent_id: (id != TRIP).then(|| TRIP.to_string()),
-            item_kind: kind,
-        };
-        db.upsert_file_with_contract(&entry, |contract| {
-            contract.item_kind = entry.item_kind.clone();
-            contract.parent_id = entry.parent_id.clone();
-        })
-        .unwrap();
+        put_row(&db, id, path, kind, (id != TRIP).then_some(TRIP), FileStatus::CloudOnly);
     }
     db.set_owner(&Identity::new(Some(OWNER_ID), Some(OWNER_EMAIL))).unwrap();
     let revision = db.account_revision();
@@ -264,4 +270,69 @@ fn the_number_of_what_was_noted_moves_with_every_note_and_answer_and_asks_beebee
 
     engine.lock();
     assert_eq!(engine.only_yours_notes(session), None);
+}
+
+#[test]
+fn the_number_moves_when_an_item_can_be_shared_and_not_when_it_is_opened() {
+    let api = trip_api();
+    let engine = engine_at(&api.base, "an-invented-can-be-shared-slot");
+    let (_dir, db) = trip_state(&engine);
+    let session = engine.session_turn();
+    let noted = || engine.only_yours_notes(session).expect("the local state is this session's");
+    let asked_before = api.routes().len();
+
+    let first = noted();
+    db.set_status(LEFT, FileStatus::Uploading).unwrap();
+    assert_ne!(noted(), first, "it is being sent");
+    db.set_status(LEFT, FileStatus::Local).unwrap();
+    assert_eq!(noted(), first, "it was sent");
+
+    db.set_status(LEFT, FileStatus::CloudOnly).unwrap();
+    assert_eq!(noted(), first, "it was made online only");
+    db.set_status(LEFT, FileStatus::Local).unwrap();
+    assert_eq!(noted(), first, "it was opened");
+
+    put_row(&db, ADDED, "/Trip/New", ItemKind::Folder, Some(TRIP), FileStatus::Uploading);
+    put_row(&db, LEFT, "/Trip/New/budget.xlsx", ItemKind::File, Some(ADDED), FileStatus::Local);
+    let in_new_folder = noted();
+    assert_ne!(in_new_folder, first, "it moved into a folder that is being sent");
+    db.set_status(ADDED, FileStatus::Local).unwrap();
+    let folder_sent = noted();
+    assert_ne!(folder_sent, in_new_folder, "the folder it is in was sent");
+
+    db.enqueue_operation(&PendingOperation {
+        op_id: "op-added".into(),
+        kind: OperationKind::UploadVersion,
+        file_id: Some(ADDED.into()),
+        parent_id: None,
+        target_path: Some("x".into()),
+        metadata_json: None,
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 5,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    assert_ne!(noted(), folder_sent, "a change of the folder it is in waits in the queue");
+    db.remove_operation("op-added").unwrap();
+    assert_eq!(noted(), folder_sent, "that change is done");
+
+    db.put_owned_key_record(&crate::owner_keys::OwnedKeyRecord {
+        file_id: LEFT.into(),
+        name_encrypted: "{}".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let with_record = noted();
+    assert_ne!(with_record, folder_sent, "its key record came");
+
+    put_row(&db, OTHER, "/Other.txt", ItemKind::File, None, FileStatus::Local);
+    assert_eq!(noted(), with_record, "a file in no shared folder");
+    assert_eq!(api.routes().len(), asked_before, "no request");
 }

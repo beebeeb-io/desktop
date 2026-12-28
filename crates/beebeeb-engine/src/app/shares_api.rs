@@ -569,9 +569,10 @@ impl<C: CredentialStores> Engine<C> {
         Ok(())
     }
 
-    /// A number for what this computer noted for its shared folders: which files wait for the question, and how each was
-    /// answered. The same number: nothing came and nothing was answered since. `None`: the local state is not handed out
-    /// for `session`, or could not be read. Local state only, never a request.
+    /// A number for all of this computer that the question depends on: which files wait for it, how each was answered,
+    /// whether each is sent, where it is and whether its key is proven here. The same number: asking again would give the
+    /// same answer. `None`: the local state is not handed out for `session`, or could not be read. Local state only,
+    /// never a request.
     pub fn only_yours_notes(&self, session: SessionGeneration) -> Option<u64> {
         let state = self.local_state().ok()?;
         if state.session() != session {
@@ -583,18 +584,7 @@ impl<C: CredentialStores> Engine<C> {
                 let mut roots = db.roots_owed_share_keys()?;
                 roots.sort();
                 for root in &roots {
-                    root.hash(&mut hasher);
-                    let to_ask = db.owed_share_keys_to_ask(root)?;
-                    to_ask.len().hash(&mut hasher);
-                    for owed in &to_ask {
-                        (&owed.item, owed.not_now).hash(&mut hasher);
-                    }
-                    // Those with no change waiting in the queue: one that was sent since can be shared now.
-                    let sent = db.owed_share_keys(root)?;
-                    sent.len().hash(&mut hasher);
-                    for owed in &sent {
-                        owed.item.hash(&mut hasher);
-                    }
+                    (root, db.owed_share_keys_mark(root)?).hash(&mut hasher);
                 }
                 Ok::<_, rusqlite::Error>(hasher.finish())
             })
