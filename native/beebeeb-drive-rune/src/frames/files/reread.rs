@@ -333,6 +333,15 @@ pub struct Opening {
 /// Wakes the window (the engine's `wake_host`): called by a worker after it sent its answer.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// The folder shown when the screen locked ([`FolderReads::back_to`]).
+pub(crate) struct BackTo {
+    /// Whose folder it is: another account never gets it.
+    pub account: Option<String>,
+    pub folder: String,
+    /// How far down its list stood.
+    pub place: f32,
+}
+
 /// The Files window's folder reads on a worker (task 050): while one is out the rows shown stay (no flash); ONE read
 /// is out at a time, and a newer open replaces the one before (its answer is dropped). `reader: None` (a scene, a
 /// test, a `--db` window): every read is made at once on the caller's thread, as before.
@@ -353,6 +362,10 @@ pub struct FolderReads {
     pub(crate) place: Option<f32>,
     /// The kind of a read whose worker died without answering, until the window has said so ([`State::lose_read`]).
     pub(crate) lost: Option<ReadFor>,
+    /// The folder shown when the screen locked: opened again after the unlock; an id, in memory only.
+    pub(crate) back_to: Option<BackTo>,
+    /// The folder being opened again after an unlock.
+    pub(crate) after_lock: Option<String>,
 }
 
 impl FolderReads {
@@ -444,6 +457,8 @@ impl FolderReads {
         self.cache = ListingCache::default();
         self.places.clear();
         self.place = None;
+        self.after_lock = None;
+        // `back_to` stays: a lock drops the reads and returns to that folder (`reset::keep_the_place` forgets it).
     }
 
     /// Skeleton rows are drawn: an open, or the read after an unlock, is out and nothing of the folder is shown yet.

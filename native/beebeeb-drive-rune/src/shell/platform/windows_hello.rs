@@ -14,7 +14,8 @@
 //! itself. The prompt is Windows' own (`UserConsentVerifier` through
 //! `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`), owned by the window that asks; its PIN
 //! fallback and its retry limit are Windows', never counted here. Bringing that window to the front first is the
-//! caller's: this module moves no window. Nothing is logged: not the reason line, not an OS error text.
+//! caller's: this module moves no window. Windows disables that window for as long as the prompt is up;
+//! [`give_presses_back`] enables it when the prompt is gone and Windows did not. Nothing is logged: not the reason line, not an OS error text.
 //!
 //! Threads: [`availability`] and [`verify`] wait for Windows, so they are for a worker thread, never the UI
 //! thread. [`start`] is the one for UI code: read the [`HelloWindow`] on the UI thread, hand it over, and the
@@ -247,8 +248,33 @@ impl Control {
         true
     }
 
+    /// [`Control::wait`] for at most `limit`. `None`: neither happened in that time.
+    #[cfg(any(windows, test))]
+    fn wait_for(&self, limit: Duration) -> Option<Woken> {
+        let until = Instant::now() + limit;
+        let mut progress = lock(&self.progress);
+        loop {
+            if progress.cancel_asked || progress.superseded {
+                return Some(Woken::TakenAway);
+            }
+            if let Some(status) = progress.ended {
+                return Some(Woken::PromptEnded(status));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            progress = self
+                .changed
+                .wait_timeout(progress, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Waits for the prompt to end or to be taken away, whichever is first; taken away wins when both are in. The
     /// wait does not depend on Windows taking the prompt away: a cancel ends it by itself.
+    #[cfg(any(not(windows), test))]
     fn wait(&self) -> Woken {
         let mut progress = lock(&self.progress);
         loop {
@@ -283,6 +309,70 @@ impl Control {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the window that owned a prompt is to be enabled, look by look ([`give_presses_back`]).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct GiveBack {
+    /// Looks in a row that found the window disabled with nothing asked over it.
+    free: u8,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Give {
+    /// The window takes presses.
+    Done,
+    /// Look again.
+    Later,
+    /// Nothing is asked over the disabled window: enable it.
+    Now,
+}
+
+#[cfg(any(windows, test))]
+impl GiveBack {
+    /// `disabled`: the window takes no presses. `asked`: a question stands over it, which keeps it disabled. Two looks
+    /// in a row have to find it free: between two questions there is a moment without one.
+    fn look(&mut self, disabled: bool, asked: bool) -> Give {
+        if !disabled {
+            return Give::Done;
+        }
+        if asked {
+            self.free = 0;
+            return Give::Later;
+        }
+        self.free = self.free.saturating_add(1);
+        if self.free >= 2 { Give::Now } else { Give::Later }
+    }
+}
+
+/// Whether the prompt's dialog went without an answer, look by look.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Gone {
+    /// The dialog was on screen at an earlier look.
+    seen: bool,
+    /// Looks in a row without it since.
+    away: u8,
+}
+
+#[cfg(any(windows, test))]
+impl Gone {
+    /// `shows`: the dialog is on screen now. `true`: it was, and has been away for ten looks. A dialog that was never
+    /// found is never gone.
+    fn look(&mut self, shows: bool) -> bool {
+        if shows {
+            self.seen = true;
+            self.away = 0;
+            return false;
+        }
+        if !self.seen {
+            return false;
+        }
+        self.away = self.away.saturating_add(1);
+        self.away >= 10
+    }
 }
 
 /// The one prompt that is up, app-wide.
@@ -395,6 +485,10 @@ pub fn start(
             control.finished();
             UP.leave(&control);
             control.answer(seen, on_done);
+            // Last, after `finished`: a quit waits for that on the window's thread, and enabling a window sends that
+            // thread a message.
+            #[cfg(windows)]
+            imp::give_back_now(window);
         }
     };
     if std::thread::Builder::new()
@@ -408,9 +502,45 @@ pub fn start(
     Some(HelloRequest { control })
 }
 
+/// A look at the window is on its way ([`give_presses_back`]).
+#[cfg(windows)]
+static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `window` takes clicks and keys again when it is still disabled and no question stands over it. Windows disables
+/// the owner of a prompt and enables it at the prompt's end; a prompt whose program stopped leaves it disabled.
+/// Returns at once, so it is for the UI thread: one query when the window takes presses, else the looks are made on a
+/// thread of their own, one at a time. Off Windows there is nothing to give back.
+pub fn give_presses_back(window: HelloWindow) {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        /// Clears [`GIVING_BACK`] however the thread ends, also when it never started.
+        struct OneAtATime;
+        impl Drop for OneAtATime {
+            fn drop(&mut self) {
+                GIVING_BACK.store(false, SeqCst);
+            }
+        }
+
+        if !imp::takes_no_presses(window) || GIVING_BACK.swap(true, SeqCst) {
+            return;
+        }
+        let one = OneAtATime;
+        // No thread: the closure is dropped unrun and the guard with it. The next caller looks again.
+        let _ = std::thread::Builder::new().name("give-presses-back".into()).spawn(move || {
+            let _one = one;
+            imp::give_back_now(window);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use windows::core::HSTRING;
     use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
@@ -420,7 +550,15 @@ mod imp {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
 
-    use super::{availability_from_raw, raw, Control, HelloAvailability, HelloWindow, Seen, Woken};
+    use super::{
+        availability_from_raw, lock, raw, Control, Give, GiveBack, Gone, HelloAvailability, HelloWindow, Seen, Woken, UP,
+    };
+
+    /// How often the prompt's thread looks whether the dialog is still there.
+    const LOOK_AGAIN: Duration = Duration::from_millis(500);
+    /// The looks at a window that takes no presses, and the time between two.
+    const GIVE_BACK_LOOKS: u32 = 20;
+    const GIVE_BACK_EVERY: Duration = Duration::from_millis(250);
 
     // The mapping above is written (and tested on every platform) against these numbers.
     const _: () = {
@@ -480,7 +618,18 @@ mod imp {
             dialogs::close_ours(window.0, &before);
             return Seen::Refused;
         }
-        match control.wait() {
+        // Windows says nothing about a prompt whose program stopped: the dialog is looked at from here.
+        let mut gone = Gone::default();
+        let woken = loop {
+            if let Some(woken) = control.wait_for(LOOK_AGAIN) {
+                break woken;
+            }
+            if gone.look(dialogs::ours_shows(window.0, &before)) {
+                let _ = prompt.Cancel();
+                return Seen::Refused;
+            }
+        };
+        match woken {
             Woken::PromptEnded(status) => {
                 // Only a completed operation has a result to read. `Verified` is the result's zero value, so
                 // nothing is read from one that was cancelled or failed.
@@ -506,19 +655,48 @@ mod imp {
         }
     }
 
+    /// The window takes no clicks and keys now.
+    pub(super) fn takes_no_presses(window: HelloWindow) -> bool {
+        dialogs::takes_no_presses(window.0)
+    }
+
+    /// Enables the window once two looks in a row find it disabled with no question over it. Looks for a few seconds,
+    /// then leaves it as it is. Not for the window's own thread.
+    pub(super) fn give_back_now(window: HelloWindow) {
+        let mut give = GiveBack::default();
+        for look in 0..GIVE_BACK_LOOKS {
+            if look > 0 {
+                std::thread::sleep(GIVE_BACK_EVERY);
+            }
+            let disabled = dialogs::takes_no_presses(window.0);
+            // The slot's lock is released before the desktop's windows are read.
+            let prompt_up = lock(&UP.up).is_some();
+            let asked = prompt_up || (disabled && dialogs::a_question_is_open(window.0));
+            match give.look(disabled, asked) {
+                Give::Done => return,
+                Give::Later => {}
+                Give::Now => {
+                    dialogs::enable(window.0);
+                    return;
+                }
+            }
+        }
+    }
+
     /// The "Windows Security" dialog Windows Hello shows lives in CredentialUIBroker.exe, not in this process:
     /// closing the request does not close it, so it is found by window class and sent `WM_CLOSE`.
     mod dialogs {
         use std::time::{Duration, Instant};
 
-        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, TRUE};
+        use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HWND, LPARAM, TRUE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_TERMINATE,
         };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
-            WM_CLOSE,
+            EnumWindows, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+            GW_OWNER, WM_CLOSE,
         };
 
         const CLASS: &str = "Credential Dialog Xaml Host";
@@ -554,6 +732,57 @@ mod imp {
         fn visible(h: isize) -> bool {
             // SAFETY: plain window queries on a handle that may have gone: Windows answers with an error.
             unsafe { IsWindowVisible(h as HWND) != 0 }
+        }
+
+        fn owned_by(h: isize, owner: isize) -> bool {
+            // SAFETY: plain window query on a handle that may have gone.
+            unsafe { GetWindow(h as HWND, GW_OWNER) as isize == owner }
+        }
+
+        /// The dialog belongs to this request: owned by `owner` (our window), or new since `before`.
+        fn is_ours(h: isize, owner: isize, before: &[isize]) -> bool {
+            owned_by(h, owner) || !before.contains(&h)
+        }
+
+        /// A dialog of this request is on screen.
+        pub(super) fn ours_shows(owner: isize, before: &[isize]) -> bool {
+            all().into_iter().any(|h| visible(h) && is_ours(h, owner, before))
+        }
+
+        /// What [`a_question_is_open`] looks for, and whether it was found.
+        struct Question {
+            owner: isize,
+            open: bool,
+        }
+
+        unsafe extern "system" fn find_question(hwnd: HWND, out: LPARAM) -> i32 {
+            // SAFETY: `out` is the `Question` `a_question_is_open` passed, alive for the whole `EnumWindows` call.
+            let question = unsafe { &mut *(out as *mut Question) };
+            let h = hwnd as isize;
+            question.open = visible(h) && (owned_by(h, question.owner) || is_dialog(hwnd));
+            // The first one is enough.
+            if question.open { FALSE } else { TRUE }
+        }
+
+        /// Something is asked over `owner`: a visible window it owns (a file picker and a print window too), or any
+        /// visible Credential Dialog.
+        pub(super) fn a_question_is_open(owner: isize) -> bool {
+            let mut question = Question { owner, open: false };
+            // SAFETY: the callback only queries windows and writes into `question`, which outlives the call.
+            unsafe { EnumWindows(Some(find_question), &mut question as *mut Question as LPARAM) };
+            question.open
+        }
+
+        /// `owner` is a window and is disabled.
+        pub(super) fn takes_no_presses(owner: isize) -> bool {
+            // SAFETY: plain window queries on a handle that may have gone: `IsWindow` says so.
+            unsafe { IsWindow(owner as HWND) != 0 && IsWindowEnabled(owner as HWND) == 0 }
+        }
+
+        /// Clicks and keys reach `owner` again.
+        pub(super) fn enable(owner: isize) {
+            // SAFETY: a call by handle; one that names no window any more is refused.
+            unsafe { EnableWindow(owner as HWND, TRUE) };
         }
 
         /// Ends the process that owns `hwnd`, but only when it is `CredentialUIBroker.exe`: Windows starts a broker
@@ -594,9 +823,7 @@ mod imp {
             let mut posted: Vec<isize> = Vec::new();
             loop {
                 for h in all() {
-                    // SAFETY: plain window query on a handle that may have gone.
-                    let ours = unsafe { GetWindow(h as HWND, GW_OWNER) } as isize == owner || !before.contains(&h);
-                    if ours && visible(h) && !posted.contains(&h) {
+                    if is_ours(h, owner, before) && visible(h) && !posted.contains(&h) {
                         // SAFETY: posting a message to a window of another process is allowed and non-blocking.
                         unsafe { PostMessageW(h as HWND, WM_CLOSE, 0, 0) };
                         posted.push(h);
@@ -818,6 +1045,59 @@ mod tests {
         both.prompt_ended(raw::STATUS_COMPLETED);
         both.cancel();
         assert_eq!(both.wait(), Woken::TakenAway);
+    }
+
+    #[test]
+    fn a_bounded_wait_ends_with_its_time_and_a_cancel_ends_it_too() {
+        let control = Control::default();
+        let began = Instant::now();
+        assert_eq!(control.wait_for(Duration::from_millis(20)), None);
+        assert!(began.elapsed() >= Duration::from_millis(20));
+        control.cancel();
+        assert_eq!(control.wait_for(Duration::from_secs(10)), Some(Woken::TakenAway));
+        let ended = Control::default();
+        ended.prompt_ended(raw::STATUS_COMPLETED);
+        assert_eq!(
+            ended.wait_for(Duration::from_secs(10)),
+            Some(Woken::PromptEnded(raw::STATUS_COMPLETED))
+        );
+    }
+
+    #[test]
+    fn a_window_is_enabled_only_after_two_looks_in_a_row_with_no_question_over_it() {
+        assert_eq!(GiveBack::default().look(false, false), Give::Done);
+        assert_eq!(GiveBack::default().look(false, true), Give::Done);
+
+        let mut asked = GiveBack::default();
+        assert!((0..300).all(|_| asked.look(true, true) == Give::Later));
+
+        let mut free = GiveBack::default();
+        assert_eq!(free.look(true, false), Give::Later);
+        assert_eq!(free.look(true, false), Give::Now);
+
+        let mut between = GiveBack::default();
+        assert_eq!(between.look(true, false), Give::Later);
+        assert_eq!(between.look(true, true), Give::Later);
+        assert_eq!(between.look(true, false), Give::Later, "counted anew");
+        assert_eq!(between.look(true, false), Give::Now);
+    }
+
+    #[test]
+    fn a_dialog_is_gone_only_after_it_was_seen_and_stayed_away_for_ten_looks() {
+        let mut never = Gone::default();
+        assert!((0..300).all(|_| !never.look(false)));
+
+        let mut gone = Gone::default();
+        assert!(!gone.look(true));
+        assert!((0..9).all(|_| !gone.look(false)));
+        assert!(gone.look(false));
+
+        let mut back = Gone::default();
+        assert!(!back.look(true));
+        assert!((0..9).all(|_| !back.look(false)));
+        assert!(!back.look(true));
+        assert!((0..9).all(|_| !back.look(false)), "counted anew");
+        assert!(back.look(false));
     }
 
     /// L274: after the owner's cancel no answer is handed out; a prompt a newer one replaced is told `Cancelled`.

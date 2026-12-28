@@ -781,7 +781,21 @@ impl State {
         self.show_folder_at(id, place);
     }
 
+    /// Opens the folder shown at the lock again, over the top of Files that was just read: Back leads to the top.
+    pub(crate) fn return_after_a_lock(&mut self, back: reread::BackTo) {
+        if self.refused_without_session() {
+            return;
+        }
+        // It still says the scroll of the folder shown at the lock: Back opens the top of Files at its top.
+        self.actions.list_scroll.set(0.0);
+        self.files.back.push(None);
+        self.folder_reads.after_lock = Some(back.folder.clone());
+        self.show_folder_at(Some(back.folder), back.place);
+    }
+
     fn show_folder_at(&mut self, id: Option<String>, place: f32) {
+        // A folder the person or a link opens wins over the one shown at a lock.
+        self.folder_reads.back_to = None;
         let account = self.shell.app.account().map(str::to_owned);
         let (stood, waited) = (self.list_place(), self.skeleton());
         let read = self.list_error.is_none() && !self.folder_reads.unseen();
@@ -910,6 +924,18 @@ impl State {
         error: Option<crate::source::SourceError>,
     ) -> Option<f32> {
         let opening = self.folder_reads.opening.take();
+        // The folder of before a lock is gone or in Trash: the top of Files. The error is set first, so no empty rows of
+        // that folder are kept for its next open.
+        let after_lock = self.folder_reads.after_lock.take();
+        if after_lock.is_some()
+            && after_lock == self.listing.folder.id
+            && error == Some(crate::source::SourceError::NotFound)
+        {
+            self.list_error = error;
+            self.files.back.clear();
+            self.show_folder(None);
+            return None;
+        }
         if opening.is_some_and(|o| o.cached) && listing.folder.id == self.listing.folder.id {
             let scroll = self.take_reread(listing, error).1;
             return self.place_opened(scroll);
