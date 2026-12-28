@@ -229,7 +229,7 @@ pub struct SettingsUi {
     /// (`shell/message_clock.rs`).
     pub toast: Option<&'static str>,
     /// A toast built from figures (what Free up space freed), drawn while `toast` says nothing; until the pane
-    /// changes or the next thing is said.
+    /// changes, the next thing is said or its time is over.
     pub said: Option<String>,
     pub source: Box<dyn SettingsSource>,
     pub intents: Vec<Intent>,

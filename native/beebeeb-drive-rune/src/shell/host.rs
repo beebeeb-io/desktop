@@ -1008,6 +1008,10 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             crate::frames::files::reset::read_the_root_again(s);
             changed = true;
         }
+        // Another account starts at the top of Files: the folder shown was the earlier account's.
+        if other_account {
+            s.folder_reads.back_to = None;
+        }
     }
     // A closed vault under a lock of the screen that was covering open documents (the lock screen's "Lock and pause
     // sync", or a session the server ended): the gate stays "locked", so no edge says it, and the key has left memory:

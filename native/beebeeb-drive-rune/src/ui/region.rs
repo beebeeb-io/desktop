@@ -75,6 +75,8 @@ impl Region {
             }
         }
         if let Some(pattern) = short_time {
+            // Quoted text is no pattern letter ("HH 'h' mm").
+            let pattern: String = pattern.split('\'').step_by(2).collect();
             if pattern.contains('h') {
                 region.hour12 = true;
             } else if pattern.contains('H') {

@@ -24,9 +24,10 @@ const LONG: Duration = Duration::from_secs(8);
 const PAST: Duration = Duration::from_millis(20);
 
 /// What [`stays`] finds in the words of a message about what the person made and is not (known to be) saved.
-const OWN_WORDS: [&str; 7] = [
+const OWN_WORDS: [&str; 8] = [
     "not saved",
     "not confirmed",
+    "not taken",
     "unsaved",
     "still kept",
     "still here",
