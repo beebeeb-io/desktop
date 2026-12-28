@@ -1230,11 +1230,12 @@ impl StateDb {
     }
     /// The newest `limit` files (folders left out), newest first and ties by path, in the row shape of
     /// [`StateDb::file_overview_rows`]: the tray's recent list (task 2243). `compute_file_overview` sorts by the same
-    /// keys, so its newest `limit` files are among these. Read through `idx_files_modified_at`, not by loading every row.
+    /// keys, so its newest `limit` files are among these. Read through `idx_files_modified_at`, not by loading every row:
+    /// the plus keeps SQLite from `idx_files_totals`, which holds every file.
     pub fn newest_file_rows(&self, limit: usize) -> Result<Vec<(FileEntry, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE item_kind != 'folder'
+            "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE +item_kind != 'folder'
              ORDER BY modified_at DESC, path ASC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], file_overview_row)?;
@@ -1574,30 +1575,15 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
     Ok(())
 }
 
-/// This connection's note of its own changes to the columns the heartbeat's numbers come from: a TEMP counter and TEMP
-/// triggers, gone with the connection and never written to the database file.
-const FILES_MARK_SQL: &str = "
-    CREATE TEMP TABLE IF NOT EXISTS files_mark (n INTEGER NOT NULL);
-    INSERT INTO temp.files_mark SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.files_mark);
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_insert AFTER INSERT ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_delete AFTER DELETE ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_update AFTER UPDATE OF status, size_bytes, item_kind ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;";
-
 impl super::StateDb {
     /// The heartbeat's numbers, folders left out: `[synced, total, in flight, bytes synced, bytes total]`, summed in
-    /// SQL (no row leaves SQLite). `None`: nothing that moves them changed since the call that wrote `seen`. This
-    /// connection's changes bump the TEMP counter; another connection's commit moves `data_version`.
-    pub(crate) fn file_totals_since(&self, seen: &mut Option<(i64, i64)>) -> super::Result<Option<[i64; 5]>> {
+    /// SQL from `idx_files_totals` alone (no row leaves SQLite). `None`: nothing that moves them changed since the call
+    /// that wrote `seen` (`files_mark.rs`).
+    pub(crate) fn file_totals_since(&self, seen: &mut Option<i64>) -> super::Result<Option<[i64; 5]>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        // Inside an open write batch a rollback would take the counter back: answer, but remember nothing.
+        // Inside an open write batch a rollback would take the number back: answer, but remember nothing.
         let mark = if conn.is_autocommit() {
-            conn.execute_batch(FILES_MARK_SQL)?;
-            let others = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            let own = conn.query_row("SELECT n FROM temp.files_mark", [], |row| row.get(0))?;
-            Some((others, own))
+            super::files_mark::read_conn(&conn)?
         } else {
             None
         };

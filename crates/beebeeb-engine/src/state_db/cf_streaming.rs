@@ -362,7 +362,8 @@ mod tests {
             db.0.lock()
                 .unwrap()
                 .execute_batch(
-                    "DROP INDEX idx_files_marked_stale; ALTER TABLE files DROP COLUMN minted_object_version_id;",
+                    "DROP INDEX idx_files_marked_stale; DROP INDEX idx_files_behind;
+                     ALTER TABLE files DROP COLUMN minted_object_version_id;",
                 )
                 .unwrap();
         }

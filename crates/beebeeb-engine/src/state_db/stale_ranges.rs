@@ -42,25 +42,32 @@ pub struct StaleRanges {
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl StateDb {
-    /// Up to `limit` rows the rule names, oldest row first.
+    /// Up to `limit` rows the rule names, oldest row first. Asked on every tick, so read through `idx_files_behind`,
+    /// which holds only the rows whose two versions differ. Its own term stands in front, as SQLite asks for it, and
+    /// takes no row away: the rule names only such rows (`'stale'` is no version of a listing).
     pub fn list_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
-        self.stale_ranges_where(STALE_RANGES_SQL, limit)
+        self.stale_ranges_where(
+            "files INDEXED BY idx_files_behind",
+            &format!("minted_object_version_id IS NOT current_object_version_id AND {STALE_RANGES_SQL}"),
+            limit,
+        )
     }
 
     /// Of those rows, the ones a fetch marked ([`super::STALE_RANGES`]): asked on every tick, so read through their own
     /// index (`idx_files_marked_stale`), which holds only them.
     pub fn list_marked_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
         self.stale_ranges_where(
+            "files",
             &format!("minted_object_version_id = 'stale' AND {STALE_RANGES_SQL}"),
             limit,
         )
     }
 
-    fn stale_ranges_where(&self, rule: &str, limit: usize) -> Result<Vec<StaleRanges>> {
+    fn stale_ranges_where(&self, from: &str, rule: &str, limit: usize) -> Result<Vec<StaleRanges>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT file_id, path, minted_object_version_id, size_bytes, modified_at
-             FROM files WHERE {rule} ORDER BY rowid LIMIT ?1"
+             FROM {from} WHERE {rule} ORDER BY rowid LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(StaleRanges {
@@ -177,6 +184,19 @@ mod tests {
             !db.record_stale_ranges_wiped(&stale[0], db.content_seq("F").unwrap().unwrap())
                 .unwrap()
         );
+    }
+
+    /// A row marked `'stale'` whose listing names no version (a legacy row) is named by both lists.
+    #[test]
+    fn a_marked_row_without_a_listed_version_is_named() {
+        let (_dir, db) = file_with_v1_ranges();
+        db.test_execute(
+            "UPDATE files SET minted_object_version_id = 'stale', current_object_version_id = NULL WHERE file_id = 'F'",
+        )
+        .unwrap();
+        let named = db.list_stale_ranges(10).unwrap();
+        assert_eq!(named.iter().map(|s| s.file_id.as_str()).collect::<Vec<_>>(), ["F"]);
+        assert_eq!(db.list_marked_stale_ranges(10).unwrap(), named);
     }
 
     /// A fetch recorded after the sequence was read (an opener after the handle closed) keeps its record: nothing is

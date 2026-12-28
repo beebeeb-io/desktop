@@ -583,7 +583,7 @@ impl StateDb {
         };
         let own = disk_rel_conn(&conn, path.trim_matches('/'), Some(file_id), 0)?.to_lowercase() + "/";
         let mut lines = conn.prepare_cached(
-            "SELECT m.file_id, TRIM(f.path, '/'), f.parent_id FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
+            "SELECT m.file_id, TRIM(f.path, '/'), f.parent_id FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id
              WHERE f.status != 'trashing' AND f.parent_id IS NOT NULL",
         )?;
         let mut lines = lines.query([])?;
@@ -600,7 +600,7 @@ impl StateDb {
     pub fn moved_row_paths(&self) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let paths = conn
-            .prepare_cached("SELECT TRIM(f.path, '/') FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id")
+            .prepare_cached("SELECT TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id")
             .and_then(|mut paths| paths.query_map([], |r| r.get(0))?.collect());
         or_empty(&conn, paths, HashSet::new())
     }
@@ -609,7 +609,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let rows: Vec<(String, String)> = conn
             .prepare_cached(
-                "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id",
+                "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;

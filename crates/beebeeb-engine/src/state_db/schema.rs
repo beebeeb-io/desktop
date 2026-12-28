@@ -405,6 +405,8 @@ impl StateDb {
             CREATE INDEX IF NOT EXISTS idx_files_system_role ON files(system_role) WHERE system_role IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_files_namespace ON files(namespace);
             CREATE INDEX IF NOT EXISTS idx_files_shared_root ON files(shared_root_id);
+            -- The rows whose newest name could not be read (`unreadable_name_ids`, `unreadable_name_count`): only those.
+            CREATE INDEX IF NOT EXISTS idx_files_name_unreadable ON files(namespace) WHERE name_unreadable <> 0;
             -- Task 2229: `FILE_BY_PATH_SQL`, once per file and folder on every enumeration pass.
             CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
             -- mac-253: `doubled_live_places_in_folder` asks for the twins of a folder's places (same expression).
@@ -743,7 +745,14 @@ impl StateDb {
         // The placeholders marked to be emptied, asked for on every tick (`list_marked_stale_ranges`): only those rows.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
-                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
+                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';
+             -- The rows whose placeholder is not of the version the listing shows (`list_stale_ranges` on every tick,
+             -- `files_needing_identity` at every placeholder pass).
+             CREATE INDEX IF NOT EXISTS idx_files_behind ON files(file_id)
+                 WHERE minted_object_version_id IS NOT current_object_version_id;
+             -- The heartbeat's sums (`file_totals_since`) are read from this alone, never from the rows.
+             CREATE INDEX IF NOT EXISTS idx_files_totals ON files(status, item_kind, size_bytes)
+                 WHERE item_kind <> 'folder';",
         )?;
         // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
         let first = !has_column(conn, "files", "minted_version_number")?;
@@ -781,6 +790,7 @@ impl StateDb {
         super::moved_places::create_table(conn)?;
         super::trash_fold::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
+        super::files_mark::create_table(conn)?;
         super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;

@@ -92,7 +92,7 @@ impl StateDb {
     /// The ids of the rows with the mark, in one read (a folder's listing asks once, not once per row).
     pub fn unreadable_name_ids(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached("SELECT file_id FROM files WHERE COALESCE(name_unreadable, 0) <> 0")?;
+        let mut stmt = conn.prepare_cached("SELECT file_id FROM files WHERE name_unreadable <> 0")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
     }
 
@@ -105,7 +105,7 @@ impl StateDb {
 
     fn unreadable_name_count_conn(conn: &Connection) -> Result<usize> {
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE COALESCE(name_unreadable, 0) <> 0 AND namespace <> 'shared_with_me'",
+            "SELECT COUNT(*) FROM files WHERE name_unreadable <> 0 AND namespace <> 'shared_with_me'",
             [],
             |r| r.get(0),
         )?;

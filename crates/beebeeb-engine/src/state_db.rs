@@ -626,6 +626,8 @@ pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
 pub(crate) use files::held_name_in;
+// The number that moves with every change of the rows the sums and the sidebar's figures come from.
+mod files_mark;
 pub mod fp_listing;
 pub mod fp_shared;
 // Items an earlier version listed without the right to be moved, told to Finder again.

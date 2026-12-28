@@ -97,7 +97,7 @@ pub(super) fn guarded_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardedRo
 }
 
 /// Per-device tables: not counted as account data, emptied by a reset anyway.
-pub(super) const DEVICE_TABLES: [&str; 5] = [
+pub(super) const DEVICE_TABLES: [&str; 6] = [
     // The search index's work: which `files` rows it has still to read (ids, last deletes included), a number per
     // bucket and which ids it leaves out. They follow `files` and `search_names`, which are counted; alone they are no
     // account's data.
@@ -107,6 +107,8 @@ pub(super) const DEVICE_TABLES: [&str; 5] = [
     "bandwidth_samples",
     // LD-0113 Amendment 9: which of this device's folders OneDrive moved and the question about each (paths).
     "backup_source_questions",
+    // One number that moves with the rows of `files` (`files_mark.rs`): no item in it.
+    "files_mark",
 ];
 
 pub(super) const OWNER_USER_ID_KEY: &str = "owner_user_id";

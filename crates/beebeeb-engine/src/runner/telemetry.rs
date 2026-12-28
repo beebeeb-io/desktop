@@ -419,7 +419,7 @@ pub(super) struct SyncSnapshot {
 /// The last beat's numbers and the change mark they were summed at, so an unchanged files table is not read again.
 #[derive(Default)]
 pub(super) struct SnapshotCache {
-    mark: Option<(i64, i64)>,
+    mark: Option<i64>,
     snap: SyncSnapshot,
 }
 
