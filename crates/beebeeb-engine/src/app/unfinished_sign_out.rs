@@ -31,9 +31,7 @@ use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 use crate::account::AccountRuntime;
-#[cfg(not(target_os = "macos"))]
-use crate::keychain::AuthSecretStore;
-use crate::keychain::AuthVault;
+use crate::keychain::{AuthSecretStore, AuthVault};
 use crate::runner::AbortOutcome;
 #[cfg(not(target_os = "macos"))]
 use crate::signin::key_owner;

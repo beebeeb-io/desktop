@@ -449,7 +449,7 @@ pub(crate) mod mac {
         fn default_app(&self, file: &Path) -> Option<PathBuf>;
         /// The item is of a share another account owns: its file is marked as a download before an app gets it.
         /// Default: not.
-        fn from_a_share(&self, _item_id: &str) -> bool {
+        fn is_from_a_share(&self, _item_id: &str) -> bool {
             false
         }
         /// Sets the system's mark of a download on `file`. `false`: it could not be set. Default: set.
@@ -655,7 +655,7 @@ pub(crate) mod mac {
                     Some(_) if !still() => Err(Failure::Moved),
                     Some(app) => {
                         // A mark that cannot be set is a line in the log: the open goes on, as the Files list's does.
-                        if platform.from_a_share(item_id) && !platform.mark_as_download(file) {
+                        if platform.is_from_a_share(item_id) && !platform.mark_as_download(file) {
                             tracing::warn!("open with: the file could not be marked as a download");
                         }
                         platform.open_with(&app, file).map_err(Failure::Open).map(|()| {
@@ -739,7 +739,7 @@ pub(crate) mod mac {
     /// the press is still the one. `wake`: the window draws again (the page reads its note). `Err`: nothing started;
     /// the page says so (its note is set here too). `progress`: how far the item's download is, from the transfer board.
     /// `may_open`: the hand-over's own checks, asked once Finder is ready ([`Platform::may_open`]).
-    /// `from_a_share`: whether the item is somebody else's, asked before an app gets it ([`Platform::from_a_share`]).
+    /// `from_a_share`: whether the item is somebody else's, asked before an app gets it ([`Platform::is_from_a_share`]).
     pub(crate) fn start(
         item_id: &str,
         pick: Pick,
@@ -891,7 +891,7 @@ pub(crate) mod mac {
                 (self.may_open)(item_id)
             }
 
-            fn from_a_share(&self, item_id: &str) -> bool {
+            fn is_from_a_share(&self, item_id: &str) -> bool {
                 (self.from_a_share)(item_id)
             }
 

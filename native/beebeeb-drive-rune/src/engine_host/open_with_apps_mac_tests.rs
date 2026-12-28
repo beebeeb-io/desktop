@@ -145,7 +145,7 @@ impl Platform for Fake {
         self.note(format!("default app of {}", file.display()));
         (!self.no_default.load(SeqCst)).then(|| PathBuf::from(PAGES))
     }
-    fn from_a_share(&self, _item_id: &str) -> bool {
+    fn is_from_a_share(&self, _item_id: &str) -> bool {
         self.theirs.load(SeqCst)
     }
     fn mark_as_download(&self, file: &Path) -> bool {
@@ -542,7 +542,7 @@ fn open_with_start_puts_the_failure_on_the_files_page_and_takes_its_words_away_o
     );
     // And the test build's own platform is none: no test reaches the File Provider or NSWorkspace.
     assert_eq!(
-        start("f-73-test", Pick::Default, || true, || {}, |_| None, |_| true),
+        start("f-73-test", Pick::Default, || true, || {}, |_| None, |_| true, |_| false),
         Err(())
     );
 }
