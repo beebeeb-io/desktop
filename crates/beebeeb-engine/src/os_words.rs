@@ -67,7 +67,7 @@ pub const fn primary_key() -> &'static str {
 
 /// A shortcut in this OS's notation. `key` is the key with optional `Shift+` / `Alt+` prefixes
 /// ("C", "Shift+N"): "⌘C" / "Ctrl+C", "⇧⌘N" / "Ctrl+Shift+N". "Delete" alone is the key of Move to Trash:
-/// "⌘⌫" / "Delete".
+/// "⌘⌫" / "Delete". On a Mac the keys `Plus` and `Minus` are written as their signs: "⌘+", "⌘−".
 pub fn shortcut(key: &str) -> String {
     if key == "Delete" {
         return if cfg!(target_os = "macos") { "⌘⌫" } else { "Delete" }.to_string();
@@ -87,6 +87,11 @@ pub fn shortcut(key: &str) -> String {
     }
     if cfg!(target_os = "macos") {
         // Apple order: ⌥ ⇧ ⌘ then the key.
+        let rest = match rest {
+            "Plus" => "+",
+            "Minus" => "\u{2212}",
+            other => other,
+        };
         format!(
             "{}{}{}{}",
             if alt { "⌥" } else { "" },
@@ -114,6 +119,8 @@ pub fn for_this_os(board_text: &str) -> String {
     }
     let mut s = board_text.to_string();
     if cfg!(target_os = "macos") {
+        s = s.replace("Ctrl+Plus", "\u{2318}+");
+        s = s.replace("Ctrl+Minus", "\u{2318}\u{2212}");
         s = s.replace("Ctrl+Alt+Shift+", "⌥⇧⌘");
         s = s.replace("Ctrl+Shift+", "⇧⌘");
         s = s.replace("Ctrl+Alt+", "⌥⌘");

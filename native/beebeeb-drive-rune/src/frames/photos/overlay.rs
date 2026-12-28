@@ -54,7 +54,7 @@ fn entries(ui: &Ui, which: Menu) -> Vec<Entry> {
                     Entry::Item {
                         id: label,
                         label,
-                        shortcut: Some(concat!(beebeeb_engine::primary_key!(), "Plus")),
+                        shortcut: Some(if cfg!(target_os = "macos") { "\u{2318}+" } else { "Ctrl+Plus" }),
                         checked,
                         danger: false,
                         off: false,

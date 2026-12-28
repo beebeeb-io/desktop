@@ -1057,6 +1057,10 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             })
     }
 
+    fn known_email(&self) -> Option<String> {
+        self.engine.has_session().then(|| self.engine.account_email()).flatten()
+    }
+
     /// Drive, this app. Which other Beebeeb products hold a session on this PC is not read here, so none of
     /// them is listed (never "Not signed in" for a product that was not checked).
     fn products(&self) -> Vec<(ProductKind, ProductState)> {

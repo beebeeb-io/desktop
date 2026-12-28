@@ -66,7 +66,7 @@ Rules:
    View › Back, Forward and Enclosing Folder (⌘[, ⌘], ⌘↑: Finder's keys, set as a character and ⌘ so AppKit matches them on every
    layout) take the step of the window's own toolbar arrow (`shell::history`: in Files the folders it opened, in Photos the open
    photo, in another section the shell's route history) and are on exactly when that arrow is; the window's poll tells the menu
-   (`macos_menu::set_nav`). A key leaves one line, `files: back (key) depth=N moved=...` (stderr and the log file).
+   (`macos_menu::follow`). A key leaves one line, `files: back (key) depth=N moved=...` (stderr and the log file).
 3. **Navigation requests:** one slot keeps the latest request (`Home`, `Back`, `Settings(section)`) and gives it to the Beebeeb window
    once; no other window can take it. The menu around the window follows §8.2 (`main_menu_state`).
 4. **Quit Beebeeb is the menu's exit** (`app.exit(0)`); closing the last window does not quit (section 3).
@@ -194,15 +194,15 @@ Sources: `src-tauri/src/surfaces/launch.rs`, `launch_wiring_tests.rs`, `update_w
 | login item | nothing: the menu-bar icon only |
 | updater relaunch | what the person had open: the window comes back if it was open and they were signed in; sign-in if signed out |
 
-1. **The source:** the login item's signal (one seam, `login_item_signal`; until task 1845 it says nothing, so every non-updater
-   launch is manual) and the relaunch flag. A fresh flag makes an updater relaunch and wins over the login signal; a stale flag is not
-   an update.
+1. **The source:** the launch event says whether the login started the app (`shell::instance::started_at_login`, asked in the
+   event loop's first turn); without that word every launch is one by hand. The relaunch flag stands beside it. A fresh flag makes
+   an updater relaunch and wins over the login signal; a stale flag is not an update.
 2. **The flag:** `relaunch.json` in the directory it is handed, holding exactly `signed_in`, `window_open`, `written_at` (nothing that
    identifies anyone); fresh for `RELAUNCH_FLAG_MAX_AGE_SECS` = 120 s to the second (a flag from the future is not fresh); read once
    and removed, stale or not; a missing directory or file, or a file that is not a flag, is no flag (and is removed); writing again
    replaces it. The updater leaves it just before every restart; a failure is logged and the restart goes on.
 3. **Only two restarts exist,** both after leaving the flag; a third is a relaunch with no flag and must be decided on purpose.
-4. **The login item mechanism** is the LaunchAgent the autostart plugin installs; task 1845 changes it on purpose.
+4. **The login item** is SMAppService.mainAppService (shell/platform/macos_autostart.rs).
 5. Windows and Linux ignore the source (their start rows are their own; the native Windows start at login is `shell/autostart.rs`).
 
 ## 8. Not carried (and why)
