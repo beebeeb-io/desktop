@@ -225,7 +225,8 @@ pub struct SettingsUi {
     pub pane: Pane,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
-    /// What a toast over the pane says, until the next thing happens.
+    /// What a toast over the pane says, until the next thing happens or its time is over
+    /// (`shell/message_clock.rs`).
     pub toast: Option<&'static str>,
     /// A toast built from figures (what Free up space freed), drawn while `toast` says nothing; until the pane
     /// changes or the next thing is said.

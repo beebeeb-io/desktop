@@ -276,7 +276,8 @@ pub struct Ui {
     pub editor: Option<Editor>,
     pub editor_view: editor_view::EditorView,
     pub dialog: Option<Dialog>,
-    /// The message after a save ("Saved · encrypted · version 4"), until the next action.
+    /// The message after a save ("Saved · encrypted · version 4"), until the next action or its time is over
+    /// (`shell/message_clock.rs`).
     pub toast: Option<String>,
     /// When this session last saved the file ("09:41"): the status line says so.
     pub saved_at: Option<String>,
