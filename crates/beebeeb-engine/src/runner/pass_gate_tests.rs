@@ -210,8 +210,7 @@ fn dirs_listed_on_the_next_tick_when_a_pass_left_work_to_retry() {
     );
 }
 
-/// 2026-12-21, a 341,597-row account: 38 names Windows refuses kept both passes running in full on every tick, for
-/// days. A pass that always leaves work slows down to the hourly backstop; a change still runs it at once.
+/// A pass that always leaves work slows down to the hourly backstop; a change still runs it at once.
 #[test]
 fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
     let (t0, w0) = (Instant::now(), SystemTime::now());

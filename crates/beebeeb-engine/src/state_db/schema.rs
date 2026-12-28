@@ -750,13 +750,16 @@ impl StateDb {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
                  ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';
-             -- The rows whose placeholder is not of the version the listing shows (`list_stale_ranges` on every tick,
-             -- `files_needing_identity` at every placeholder pass).
-             CREATE INDEX IF NOT EXISTS idx_files_behind ON files(file_id)
-                 WHERE minted_object_version_id IS NOT current_object_version_id;
              -- The heartbeat's sums (`file_totals_since`) are read from this alone, never from the rows.
              CREATE INDEX IF NOT EXISTS idx_files_totals ON files(status, item_kind, size_bytes)
                  WHERE item_kind <> 'folder';",
+        )?;
+        // The rows whose placeholder is not of the version the listing shows (`list_stale_ranges` on every tick,
+        // `files_needing_identity` at every placeholder pass). Only Windows records what a placeholder was made from.
+        #[cfg(any(target_os = "windows", test))]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_behind ON files(file_id)
+                 WHERE minted_object_version_id IS NOT current_object_version_id;",
         )?;
         // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
         let first = !has_column(conn, "files", "minted_version_number")?;

@@ -180,8 +180,8 @@ fn passes_in(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMemo, s
 }
 
 /// Rows left for the next pass: a folder not made or not on disk yet, a create that failed, a name check that did not
-/// finish. Not `skipped` / `name_conflicts` / `refused`: those wait for a change (38 names with a `"` kept a 341,597-row
-/// account in a full pass on every tick for days, 2026-12-21).
+/// finish. Not `skipped` / `name_conflicts` / `refused`: those wait for a change, so a name Windows does not
+/// allow asks for no pass.
 fn left_by(placed: &PopulateStats) -> usize {
     placed.ensure_dir_errors + placed.create_errors + placed.name_check_errors + placed.deferred
 }
@@ -193,6 +193,16 @@ fn pass_over_all(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMem
         tracing::debug!(error = %e, "placeholder passes: the written rows are looked at once more");
     }
     let placed = super::refresh_placeholders(db, sync_root, memo, None);
+    // A lock waits for the caller's hold on the engine (`super::revoke_callbacks`): the second pass does not begin then.
+    if super::REVOCATION_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        let outcome = PassOutcome {
+            retry: true,
+            left: left_by(&placed).max(1),
+            narrow: false,
+            rows: placed.rows,
+        };
+        return (outcome, 0);
+    }
     let reconciled = super::reconcile_placeholder_state(db, sync_root);
     let counts = reconciled.counts;
     if placed.whole && rows_were_read(&counts) {
@@ -248,7 +258,7 @@ fn pass_around(
         match db.forget_touched_with_room(memo.touched_upto) {
             Ok(complete) => {
                 memo.touched_upto = around.touched.upto;
-                memo.is_whole = complete;
+                memo.is_whole = complete && placed.waiting == 0;
             }
             // Their lines stay, so they are looked at once more.
             Err(e) => {
@@ -325,7 +335,7 @@ fn find_rows_around(
     };
     let mut folders = std::collections::BTreeSet::new();
     let mut ids = touched.ids.clone();
-    // The live folder rows at each path asked for: an older version can have left several at one.
+    // The live folder rows at each path asked for: there can be several at one.
     let mut folders_at: std::collections::HashMap<String, Vec<String>> = Default::default();
     for path in paths {
         if crate::engine_bridge::path_is_engine_internal(sync_root, path) {
@@ -550,7 +560,8 @@ fn populate_only(
     memo.refused = done.refused;
     memo.missed = done.missed;
     note_refused(refused_before, memo.refused.len());
-    stats.whole = only.is_none() && done.all_read;
+    // While a row waits for something that is not always told, every pass looks at everything.
+    stats.whole = only.is_none() && done.all_read && stats.waiting == 0;
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     stats
 }
