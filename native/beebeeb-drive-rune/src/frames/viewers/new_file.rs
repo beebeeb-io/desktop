@@ -143,7 +143,9 @@ impl NewFile {
         nf.name = TextEdit::new(crate::frames::office::edit::new_document::default_name(kind));
         nf.name
             .set_selection(0, crate::frames::office::edit::new_document::UNTITLED.len());
-        nf.focus = Some(NAME_INPUT);
+        // The field has the keyboard from the frame that shows it: a letter typed at once is the name's.
+        nf.name.focused = true;
+        nf.focus = None;
         nf.doc = Some(doc);
         nf
     }
@@ -281,7 +283,9 @@ pub fn go_on(s: &mut State) {
     nf.name.set_selection(0, UNTITLED.len());
     nf.ext = TextEdit::new(nf.kind.ext());
     nf.error = None;
-    nf.focus = Some(NAME_INPUT);
+    // The field has the keyboard from the frame that shows it: a letter typed at once is the name's.
+    nf.name.focused = true;
+    nf.focus = None;
 }
 
 /// A suggested extension (DW-1522's chips): it goes into the extension's field.
