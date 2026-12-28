@@ -27,6 +27,8 @@
 //! When it reads: when the Shared section opens and the lists are missing or older than [`FRESH_FOR`], after a change was
 //! answered, and once after the first finished check of a session, so that the section opens on lists that are there.
 //! After a later check: while the section shows, and behind it when the lists are used and older than [`BEHIND_FOR`].
+//! The files only the person can open are asked for after a check only when something was noted here since the last good
+//! read, or when that is older than [`CHECK_ANYWAY`].
 //! Never from a draw call: every accessor only reads what is here.
 //!
 //! What the server can do: Change expiry, a link's Password and Leave need server routes that not every server has.
@@ -91,6 +93,8 @@ mod shared_safety;
 pub const FRESH_FOR: Duration = Duration::from_secs(30);
 /// Nor after a finished check while another section shows: a check ends every half minute.
 const BEHIND_FOR: Duration = Duration::from_secs(5 * 60);
+/// What another device or the web did shows within this time.
+const CHECK_ANYWAY: Duration = Duration::from_secs(5 * 60);
 
 /// The owner's row in People with access. Never an invite's id (those are UUIDs).
 pub const OWNER: &str = "owner";
@@ -155,6 +159,12 @@ pub struct EngineSharedSource<C: CredentialStores> {
     only_yours_mark: u64,
     /// It failed for want of a connection: asked again once Beebeeb was reached.
     only_yours_unreached: bool,
+    /// The last good read, and what was noted here when it began.
+    only_yours_last: Option<(Instant, u64)>,
+    /// The read of the top-level folders on its way, with its session.
+    folders_reading: Option<SessionGeneration>,
+    /// The folders asked for last, until the window takes them.
+    folders_here: Option<Vec<(String, String)>>,
     /// The folder whose files are being shared: one at a time.
     sharing: Option<(String, SessionGeneration)>,
     /// What the last share said, for the view, with `only_yours_rev` when it came in.
@@ -224,8 +234,12 @@ enum Answer {
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
     Invited(String, Stamp, InviteAnswer),
-    /// Files only you can open yet, for the session they were read under.
-    OnlyYours(SessionGeneration, Result<Vec<OnlyYours>, AccountCallError>),
+    /// Files only you can open yet, for the session they were read under, and what was noted here when the read began.
+    OnlyYours(SessionGeneration, Result<Vec<OnlyYours>, AccountCallError>, Option<u64>),
+    /// Nothing was noted or answered here since the last read: Beebeeb was not asked.
+    OnlyYoursSame(SessionGeneration),
+    /// The account's top-level folders (id, name), for the session they were read under.
+    Folders(SessionGeneration, Vec<(String, String)>),
     /// Share these items in this folder: the session, and what the engine said.
     Shared(String, SessionGeneration, Result<Shared, ShareRefused>),
     /// "Not now" was written down, or not.
@@ -269,20 +283,30 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             only_yours_failed: false,
             only_yours_mark: 0,
             only_yours_unreached: false,
+            only_yours_last: None,
+            folders_reading: None,
+            folders_here: None,
             sharing: None,
             shared_answer: None,
         }
     }
 
     /// Starts the read of the folders whose files only the person can open yet. One that cannot start ends as a failed
-    /// one, so nothing waits for it.
-    fn only_yours_start(&mut self) {
+    /// one, so nothing waits for it. `quiet_if`: Beebeeb is not asked while what is noted here is still this.
+    fn only_yours_start(&mut self, quiet_if: Option<u64>) {
         let session = self.engine.session_turn();
         let (engine, answers) = (self.engine.clone(), self.answers.clone());
         let started = std::thread::Builder::new().name("shared-only-yours".into()).spawn(move || {
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.files_only_yours(session)))
-                .unwrap_or(Err(AccountCallError::Offline));
-            let _ = answers.send(Answer::OnlyYours(session, read));
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Before the read: what is noted during it counts as new at the next check.
+                let notes = engine.only_yours_notes(session);
+                if quiet_if.is_some() && notes == quiet_if {
+                    return Answer::OnlyYoursSame(session);
+                }
+                Answer::OnlyYours(session, engine.files_only_yours(session), notes)
+            }))
+            .unwrap_or(Answer::OnlyYours(session, Err(AccountCallError::Offline), None));
+            let _ = answers.send(answer);
             engine.wake_host();
         });
         // Nothing that is drawn says that it is read: a finished check alone never draws the window again.
@@ -442,9 +466,12 @@ impl<C: CredentialStores> EngineSharedSource<C> {
     /// `true`: something the view draws may differ now. A read that says what is held already is no change (a redraw
     /// of the whole window is dear on a PC without a graphics card).
     fn take_in(&mut self, answer: Answer) -> bool {
-        // The lists' revision: a read moves it only when the lists differ, and the files only the person can open are not
-        // in them.
-        if !matches!(answer, Answer::Read(..) | Answer::OnlyYours(..)) {
+        // The lists' revision: a read moves it only when the lists differ, and the files only the person can open and the
+        // folders of a new request are not in them.
+        if !matches!(
+            answer,
+            Answer::Read(..) | Answer::OnlyYours(..) | Answer::OnlyYoursSame(..) | Answer::Folders(..)
+        ) {
             self.rev += 1;
         }
         let now = self.engine.session_turn();
@@ -536,18 +563,24 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     }
                     Err(kind) => {
                         log(format!("shared: a change was not made ({kind})"));
+                        // A share with people says people; a link's id names none.
+                        let half = if self.held.as_ref().is_some_and(|held| held.people.iter().any(|share| share.id == id)) {
+                            Notice::PeopleChangedPartly
+                        } else {
+                            Notice::ChangedPartly
+                        };
                         self.failed.insert(id, kind == ShareChangeError::Partly);
                         // Lists asked for by hand before this answer are not about it.
                         self.by_hand = false;
                         self.notice = Some(match kind {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
-                            ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::Partly => half,
                             ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
                         self.unmade = Some(match kind {
-                            ShareChangeError::Partly => Notice::ChangedPartly,
+                            ShareChangeError::Partly => half,
                             ShareChangeError::NotInFinder => Notice::NotOnThisPc,
                             _ => Notice::ChangeRefused,
                         });
@@ -579,25 +612,40 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 self.invite_answers.push_back((share, result));
             }
-            Answer::OnlyYours(session, result) => {
+            Answer::Folders(session, folders) => {
                 // Not the read that is out: `forget` took its place already.
-                if self.only_yours_reading != Some(session) {
-                    return true;
+                if self.folders_reading != Some(session) {
+                    return false;
                 }
-                self.only_yours_reading = None;
-                // The session was written again meanwhile, for the same person: what came is dropped, and read again.
+                self.folders_reading = None;
                 if session != now {
-                    self.only_yours_again = false;
-                    self.only_yours_read();
+                    return false;
+                }
+                self.folders_here = Some(folders);
+            }
+            Answer::OnlyYoursSame(session) => {
+                if self.only_yours_dropped(session, now) {
                     return true;
                 }
+                // Asked for by a press meanwhile: that one always asks Beebeeb.
+                if std::mem::take(&mut self.only_yours_again) {
+                    self.only_yours_start(None);
+                }
+                return false;
+            }
+            Answer::OnlyYours(session, result, notes) => {
+                if self.only_yours_dropped(session, now) {
+                    return true;
+                }
+                self.only_yours_last =
+                    if result.is_ok() { notes.map(|notes| (Instant::now(), notes)) } else { None };
                 // Read after every finished check: one that says the same draws the same.
                 let mut moved = self.only_yours_failed != result.is_err();
                 self.only_yours_failed = result.is_err();
                 self.only_yours_unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 // One that began before it was asked for again does not count.
                 if std::mem::take(&mut self.only_yours_again) {
-                    self.only_yours_start();
+                    self.only_yours_start(None);
                 } else {
                     self.only_yours_rev += 1;
                 }
@@ -660,6 +708,23 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             }
         }
         true
+    }
+
+    /// The read of the files only the person can open that was out for `session` is in. `true`: its answer does not
+    /// count.
+    fn only_yours_dropped(&mut self, session: SessionGeneration, now: SessionGeneration) -> bool {
+        // Not the read that is out: `forget` took its place already.
+        if self.only_yours_reading != Some(session) {
+            return true;
+        }
+        self.only_yours_reading = None;
+        // The session was written again meanwhile, for the same person: what came is dropped, and read again.
+        if session != now {
+            self.only_yours_again = false;
+            self.only_yours_read();
+            return true;
+        }
+        false
     }
 
     /// Lays the folder names that came after the lists over the rows still waiting for one, or whose name did not open.
@@ -958,9 +1023,23 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         if self.only_yours_reading.is_some() {
             self.only_yours_again = true;
         } else {
-            self.only_yours_start();
+            self.only_yours_start(None);
         }
         true
+    }
+
+    /// Beebeeb is asked only when something was noted here since the last good read, or that is older than
+    /// [`CHECK_ANYWAY`].
+    fn only_yours_check(&mut self) {
+        if !self.engine.has_session() {
+            return;
+        }
+        if self.only_yours_reading.is_some() {
+            self.only_yours_again = true;
+            return;
+        }
+        let quiet = self.only_yours_last.filter(|(at, _)| at.elapsed() < CHECK_ANYWAY).map(|(_, notes)| notes);
+        self.only_yours_start(quiet);
     }
 
     fn only_yours_rev(&self) -> u64 {
@@ -1043,24 +1122,28 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.shared_answer.take()
     }
 
-    /// The account's top-level folders from this PC's copy of the list, by name (a read on the window's thread, as
-    /// Files' own listing is); none when the list cannot be read yet.
-    fn folders(&self) -> Vec<(String, String)> {
-        use beebeeb_engine::drive_v2::model::{self, Sort};
-        let read = |db: &beebeeb_engine::state_db::StateDb| {
-            model::children_of(db, None, Sort::default(), 0, usize::MAX)
-                .map(|(rows, _)| rows)
-                .unwrap_or_default()
-        };
-        let rows = self
-            .engine
-            .local_state()
-            .and_then(|state| state.with(read))
-            .unwrap_or_default();
-        rows.into_iter()
-            .filter(|row| row.is_folder)
-            .map(|row| (row.id, row.name))
-            .collect()
+    /// Read on a worker, one at a time: a second press while one is out gets that one's answer.
+    fn ask_folders(&mut self) {
+        let session = self.engine.session_turn();
+        self.folders_here = None;
+        if self.folders_reading == Some(session) {
+            return;
+        }
+        let (engine, answers) = (self.engine.clone(), self.answers.clone());
+        let started = std::thread::Builder::new().name("shared-folders".into()).spawn(move || {
+            let folders = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| top_folders(&engine)))
+                .unwrap_or_default();
+            let _ = answers.send(Answer::Folders(session, folders));
+            engine.wake_host();
+        });
+        self.folders_reading = started.is_ok().then_some(session);
+        if started.is_err() {
+            log("shared: could not start a thread for the folders of a request");
+        }
+    }
+
+    fn take_folders(&mut self) -> Option<Vec<(String, String)>> {
+        self.folders_here.take()
     }
 
     fn create_request(&mut self, form: RequestForm) -> bool {
@@ -1162,9 +1245,31 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.only_yours_rev = 0;
         self.only_yours_failed = false;
         self.only_yours_unreached = false;
+        self.only_yours_last = None;
+        self.folders_reading = None;
+        self.folders_here = None;
         self.sharing = None;
         self.shared_answer = None;
     }
+}
+
+/// The account's top-level folders from this PC's copy of the list, by name; none when the list cannot be read yet.
+/// Blocks: a worker's.
+fn top_folders<C: CredentialStores>(engine: &Engine<C>) -> Vec<(String, String)> {
+    use beebeeb_engine::drive_v2::model::{self, Sort};
+    let read = |db: &beebeeb_engine::state_db::StateDb| {
+        model::children_of(db, None, Sort::default(), 0, usize::MAX)
+            .map(|(rows, _)| rows)
+            .unwrap_or_default()
+    };
+    let rows = engine
+        .local_state()
+        .and_then(|state| state.with(read))
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| row.is_folder)
+        .map(|row| (row.id, row.name))
+        .collect()
 }
 
 /// A Mac: which of the kept ids Finder has not brought here yet, by the mark the Files list gives the same row. Elsewhere

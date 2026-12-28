@@ -1324,3 +1324,57 @@ fn media_tail_fetch_runs_beside_the_head_read() {
         "the head and the tail chunks, each once"
     );
 }
+
+// ── The client and the runtime of the parts ──────────────────────────────────────────────────────────────────────
+
+/// Two parts after each other go in one client. Its slot is one for the whole process, so another test may take it
+/// between the two: one time the same, out of twenty, is enough.
+#[test]
+fn media_parts_share_one_client() {
+    let (_fake, engine, _state) = clip_setup("one-client");
+    let shared = (0..20).any(|_| {
+        let (first, _) = engine.media_client(engine.session_turn()).expect("signed in");
+        let (second, _) = engine.media_client(engine.session_turn()).expect("signed in");
+        Arc::ptr_eq(&first, &second)
+    });
+    assert!(shared, "the second part takes the first one's client");
+}
+
+/// A client is for the session it was made for: the turn before a sign-in gets none, the turn after it another one.
+#[test]
+fn media_client_ends_with_the_session() {
+    let (fake, engine, _state) = clip_setup("client-session");
+    let before = engine.session_turn();
+    // Held to the end of the test, so that the later client cannot stand at the same address.
+    let (earlier, _) = engine.media_client(before).expect("signed in");
+
+    signed_in(&engine, &fake.account);
+
+    assert!(
+        engine.media_client(before).is_none(),
+        "nothing for the session that is over"
+    );
+    let (later, _) = engine.media_client(engine.session_turn()).expect("signed in again");
+    assert!(!Arc::ptr_eq(&earlier, &later), "the new session has its own client");
+}
+
+/// An open and a first read do not wait for the engine's own runtime: every worker of it is held (more sleeping tasks
+/// than workers, 8 s each), and the clip's first bytes are there within 2.2 s.
+#[test]
+fn media_reads_while_the_engines_runtime_is_busy() {
+    let (_fake, engine, _state) = clip_setup("busy-runtime");
+    let in_flight = 4 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let started = Instant::now();
+    for _ in 0..in_flight {
+        engine.runtime.spawn(async {
+            std::thread::sleep(Duration::from_secs(8));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut reader = open(&engine, CLIP);
+    let first = read(&mut reader, 0, 100).expect("the first bytes");
+    let took = started.elapsed();
+    assert!(first[..] == clip()[..100]);
+    assert!(took < Duration::from_millis(2_200), "the first bytes after {took:?}");
+}

@@ -25,7 +25,7 @@ Modules 32–68, sorted by path.
 | `identity.rs` | Which app this process is: the real Beebeeb, or the test build that is installed beside it. | — |
 | `identity_pin_tests.rs` | The identity pin: a per-app name exists in ONE file per crate, and every consumer reads it from the identity it was handed. | — |
 | `ipc_frame.rs` | Wire framing for the desktop daemon's Unix-socket IPC (task 1670 issue 3). | — |
-| `ipc_socket.rs` | Unix-domain-socket IPC between the desktop daemon and the macOS File Provider extension (and the Linux FUSE mount). | CAP_WRITE, FP_TRASH_APPLE, FileProviderChangePayload (5), FileProviderItemPayload (23), IpcRequest (11), IpcResponse (11), file_entry_payload_for_db, persist_thumbnail_plaintext, thumbnail_variant, StagedContents, StagingDir, StagingDirRefusal (3), … (+11 more) |
+| `ipc_socket.rs` | Unix-domain-socket IPC between the desktop daemon and the macOS File Provider extension (and the Linux FUSE mount). | CAP_WRITE, FP_TRASH_APPLE, FileProviderChangePayload (5), FileProviderItemPayload (25), IpcRequest (11), IpcResponse (11), file_entry_payload_for_db, persist_thumbnail_plaintext, thumbnail_variant, StagedContents, StagingDir, StagingDirRefusal (3), … (+11 more) |
 | `ipc_socket_framing_tests.rs` | End-to-end framing tests for the daemon IPC socket (task 1670 issue 3). | — |
 | `ipc_write_dedup.rs` | Idempotency table for Finder write-queue requests (task 1684). | — |
 | `ipc_write_dedup_tests.rs` | Unit tests for the write-queue idempotency table (task 1684). | — |

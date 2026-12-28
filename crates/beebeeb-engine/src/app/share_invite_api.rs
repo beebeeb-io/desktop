@@ -6,10 +6,10 @@
 //! ```mermaid
 //! flowchart TD
 //!   P[invite_for: session, item, email] --> R[the item from the account's local state: folder or file, its own]
-//!   R --> S[GET the sent invites: already on it? the person's account ids]
+//!   R --> S[GET the sent invites, a folder's flag and links with them: already on it? the account ids]
 //!   S --> M[the person's compared marks: Compared or NotCompared, an unreadable mark stops]
 //!   M -->|file| F[core MemberInvite]
-//!   M -->|folder| G[flag read now, custody memory, core FolderShare]
+//!   M -->|folder| G[the flag, custody memory, core FolderShare]
 //!   F --> D[core's steps over HTTP, session checked before each send]
 //!   G --> D
 //!   D --> O[outcome: record the key bytes it carried, or withdraw an invite that holds no key]
@@ -170,6 +170,33 @@ fn approval_may_have_landed(outcome: &InviteOutcome, status: u16) -> bool {
 /// A request that got no answer (the network dropped, or it never left).
 struct Unanswered;
 
+/// The body of a read of the invite, or why there is none.
+fn body_of(answer: Result<HttpResponse, Unanswered>) -> Result<Value, InviteRefused> {
+    let resp = answer.map_err(|Unanswered| InviteRefused::Offline)?;
+    match resp.status {
+        200..=299 if resp.body.is_object() => Ok(resp.body),
+        401 => Err(InviteRefused::SessionEnded),
+        _ => Err(InviteRefused::Failed),
+    }
+}
+
+/// Web `sharedFoldersEnabledForWrite`: the flag now, or a refusal. Never "off" for a read that failed.
+fn folder_writes(answer: Result<HttpResponse, Unanswered>) -> Result<bool, InviteRefused> {
+    let resp = answer.map_err(|Unanswered| InviteRefused::Offline)?;
+    if resp.status == 401 {
+        return Err(InviteRefused::SessionEnded);
+    }
+    if !resp.ok() {
+        return Err(InviteRefused::SharedFoldersFlagUnknown);
+    }
+    let flags = resp
+        .body
+        .get("flags")
+        .and_then(Value::as_object)
+        .ok_or(InviteRefused::SharedFoldersFlagUnknown)?;
+    Ok(flags.get(SHARED_FOLDERS_FLAG).and_then(Value::as_bool) == Some(true))
+}
+
 impl<C: CredentialStores> Engine<C> {
     /// WRITES on the server: invite `email` to the account's item `item_id`, for the account of `session`. Blocks.
     /// See the module's doc for every rule; refused before anything is sent when `session` is not the session in
@@ -226,7 +253,15 @@ impl<C: CredentialStores> Engine<C> {
             None => self.invite_me(&run)?,
         };
 
-        let sent = self.invite_read(&run, SENT)?;
+        // A folder needs three reads: asked at once, looked at one by one below. A file needs the sent list only.
+        let mut reads = vec![get(SENT)];
+        if is_folder {
+            reads.extend([get(FLAGS), get(FOLDER_LINKS)]);
+        }
+        let mut answers = self.invite_send_all(&run, reads)?.into_iter();
+        let mut next_answer = || answers.next().unwrap_or(Err(Unanswered));
+
+        let sent = body_of(next_answer())?;
         let person = normalized_email(email);
         if already_on_it(&sent, item, &person) {
             return Err(InviteRefused::AlreadyOnIt);
@@ -239,16 +274,16 @@ impl<C: CredentialStores> Engine<C> {
         let peer_key = expectation_of(&marks).ok_or(InviteRefused::Failed)?;
 
         let (outcome, approval_sent) = if is_folder {
-            let shared_folders_write = self.shared_folders_write(&run)?;
+            let shared_folders_write = folder_writes(next_answer())?;
             let seen = state
                 .with(|db| db.custody_seen_ids())
                 .map_err(state_refusal)?
                 .map_err(|_| InviteRefused::Failed)?;
             // A folder shared with nobody yet shares everything; one shared already leaves out what was answered
             // "Not now" (or left out). Any answer that does not prove nobody is there counts as shared.
-            let links = match self.invite_send(&run, get(FOLDER_LINKS)) {
-                Ok(Ok(resp)) if resp.status == 501 => Some(Value::Null),
-                Ok(Ok(resp)) if resp.ok() && resp.body.is_object() => Some(resp.body),
+            let links = match next_answer() {
+                Ok(resp) if resp.status == 501 => Some(Value::Null),
+                Ok(resp) if resp.ok() && resp.body.is_object() => Some(resp.body),
                 _ => None,
             };
             let shared_before = links
@@ -348,34 +383,28 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|_| Unanswered))
     }
 
-    fn invite_read(&self, run: &Run<'_>, path: &str) -> Result<Value, InviteRefused> {
-        let resp = self
-            .invite_send(run, get(path))?
-            .map_err(|Unanswered| InviteRefused::Offline)?;
-        match resp.status {
-            200..=299 if resp.body.is_object() => Ok(resp.body),
-            401 => Err(InviteRefused::SessionEnded),
-            _ => Err(InviteRefused::Failed),
-        }
-    }
-
-    /// Web `sharedFoldersEnabledForWrite`: the flag now, or a refusal. Never "off" for a read that failed.
-    fn shared_folders_write(&self, run: &Run<'_>) -> Result<bool, InviteRefused> {
-        let resp = self
-            .invite_send(run, get(FLAGS))?
-            .map_err(|Unanswered| InviteRefused::Offline)?;
-        if resp.status == 401 {
+    /// Asks several reads of the invite at once, only while its session is the session in memory. The answers stand in
+    /// the order asked.
+    fn invite_send_all(
+        &self,
+        run: &Run<'_>,
+        reqs: Vec<HttpRequest>,
+    ) -> Result<Vec<Result<HttpResponse, Unanswered>>, InviteRefused> {
+        if !self.session_is_still(run.session, &run.key) {
             return Err(InviteRefused::SessionEnded);
         }
-        if !resp.ok() {
-            return Err(InviteRefused::SharedFoldersFlagUnknown);
-        }
-        let flags = resp
-            .body
-            .get("flags")
-            .and_then(Value::as_object)
-            .ok_or(InviteRefused::SharedFoldersFlagUnknown)?;
-        Ok(flags.get(SHARED_FOLDERS_FLAG).and_then(Value::as_bool) == Some(true))
+        let sends = reqs
+            .into_iter()
+            .map(|req| auth_transport::send_to(run.base, &run.client, Some(&run.token), req));
+        let answers = self.runtime.block_on(futures_util::future::join_all(sends));
+        Ok(answers
+            .into_iter()
+            .map(|answer| answer.map_err(|_| Unanswered))
+            .collect())
+    }
+
+    fn invite_read(&self, run: &Run<'_>, path: &str) -> Result<Value, InviteRefused> {
+        body_of(self.invite_send(run, get(path))?)
     }
 
     fn drive_file(

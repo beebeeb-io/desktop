@@ -57,8 +57,16 @@ pub(super) fn copies<E: super::drive_settings::DriveEngine>(
 ) -> Result<Vec<Item>, String> {
     let items = source.items()?;
     let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    // A file the account's list does not name counts as kept: the copy here may be the last one.
     let kept = engine
-        .local_state(|db| db.sizes_and_kept(&ids))
+        .local_state(|db| {
+            db.sizes_and_kept(&ids).and_then(|mut kept| {
+                for (id, (_, stays)) in &mut kept {
+                    *stays = *stays || db.stays_without_a_list(id)?;
+                }
+                Ok(kept)
+            })
+        })
         .map_err(|_| "not handed out".to_string())?
         .map_err(|_| "kept".to_string())?;
     Ok(removable(&items, &kept))

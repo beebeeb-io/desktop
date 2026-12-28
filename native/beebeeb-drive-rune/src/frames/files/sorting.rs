@@ -48,33 +48,53 @@ impl State {
         }
         let sort = self.actions.sort;
         // A folder opened again, one row renamed: the rows mostly stand so already.
-        if self.listing.items.is_sorted_by(|a, b| compare(sort, a, b).is_le()) {
+        let Some(order) = order_of(sort, &self.listing.items) else {
             return;
-        }
-        let items = std::mem::take(&mut self.listing.items);
-        // One key per name, not two per comparison: a folder of thousands of rows is sorted within the frame of the press.
-        let keys: Vec<String> = match sort.by {
-            SortBy::Name => items.iter().map(|item| long_list::sort_key(&item.name)).collect(),
-            _ => Vec::new(),
         };
-        let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|&a, &b| {
-            compare_by(sort, &items[a], &items[b], || match (keys.get(a), keys.get(b)) {
-                (Some(a), Some(b)) => a.cmp(b),
-                _ => long_list::compare_names(&items[a].name, &items[b].name),
-            })
-        });
         // Where each row stands now, by where it stood.
-        let mut now = vec![0; items.len()];
+        let mut now = vec![0; order.len()];
         for (row, &before) in order.iter().enumerate() {
             now[before] = row;
         }
-        let mut items: Vec<Option<DriveItem>> = items.into_iter().map(Some).collect();
-        self.listing.items = order.iter().filter_map(|&before| items[before].take()).collect();
+        self.listing.items = moved(std::mem::take(&mut self.listing.items), &order);
         let row_of = |before: usize| now.get(before).copied();
         self.selected = self.selected.and_then(row_of);
         self.actions.anchor = self.actions.anchor.and_then(row_of);
         self.actions.selection = self.actions.selection.iter().filter_map(|&before| row_of(before)).collect();
+    }
+}
+
+/// For each place, the row of `items` that stands there under `sort`. `None`: they stand so already.
+fn order_of(sort: Sort, items: &[DriveItem]) -> Option<Vec<usize>> {
+    if items.is_sorted_by(|a, b| compare(sort, a, b).is_le()) {
+        return None;
+    }
+    // One key per name, not two per comparison.
+    let keys: Vec<String> = match sort.by {
+        SortBy::Name => items.iter().map(|item| long_list::sort_key(&item.name)).collect(),
+        _ => Vec::new(),
+    };
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        compare_by(sort, &items[a], &items[b], || match (keys.get(a), keys.get(b)) {
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => long_list::compare_names(&items[a].name, &items[b].name),
+        })
+    });
+    Some(order)
+}
+
+/// `items`, moved into `order`.
+fn moved(items: Vec<DriveItem>, order: &[usize]) -> Vec<DriveItem> {
+    let mut items: Vec<Option<DriveItem>> = items.into_iter().map(Some).collect();
+    order.iter().filter_map(|&before| items[before].take()).collect()
+}
+
+/// `items` in the order of `sort`. For a worker: a folder of tens of thousands takes several frames.
+pub(super) fn in_order(sort: Sort, items: Vec<DriveItem>) -> Vec<DriveItem> {
+    match order_of(sort, &items) {
+        Some(order) => moved(items, &order),
+        None => items,
     }
 }
 

@@ -42,7 +42,7 @@ use crate::engine_host::office_host::{
 };
 use crate::frames::office::docs::{DocBody, DocView};
 use crate::frames::office::edit::sheet as cell_editor;
-use crate::frames::office::sheets::{self, SheetAnchor, SheetView};
+use crate::frames::office::sheets::{self, BLOCK_COLS, BLOCK_ROWS, SheetAnchor, SheetView};
 use crate::frames::office::slides::{DeckBody, DeckView, SlideThumb};
 use crate::frames::office::states::{self, OfficeState as ViewState, Reason, StateBody};
 use crate::frames::viewers::kinds::{
@@ -55,6 +55,7 @@ mod cells;
 #[path = "viewer_office/edit.rs"]
 mod edit;
 pub(crate) use edit::wait_for_dropped_saves;
+pub(in crate::engine_host::viewer) use edit::{SAVE_LAND_WAIT, wait_until_landed};
 #[path = "viewer_office/glue.rs"]
 mod glue;
 #[path = "viewer_office/recovery.rs"]
@@ -77,9 +78,6 @@ const UNWANTED_POLLS: u8 = 2;
 /// A sheet's first block, asked as soon as its sheets are known.
 const FIRST_ROWS: u32 = 64;
 const FIRST_COLS: u32 = 26;
-/// Blocks of cells are asked on this grid, so a scroll of a row or two asks nothing new.
-const BLOCK_ROWS: u32 = 32;
-const BLOCK_COLS: u32 = 8;
 /// A column or row the file has not sized yet (Excel's defaults, in points).
 const DEFAULT_COL_PT: f32 = 48.0;
 const DEFAULT_ROW_PT: f32 = 15.0;
@@ -531,9 +529,9 @@ struct Model {
     /// Rows and columns of each named sheet, and how many sheets follow without a name.
     sheets: Vec<(u32, u32)>,
     more: u32,
-    /// Where each held cell is in the sheet's `cells`.
-    index: HashMap<(u32, u32), usize>,
-    /// The blocks asked of the active sheet (asked once, whether the host took them or not).
+    /// The workbook is open for editing: the grid goes on past the last filled cell.
+    room: bool,
+    /// The blocks of the active sheet the host took (each asked once).
     asked: Vec<CellRange>,
     /// The blocks the host took and has not answered yet: an edit sent meanwhile makes the answer stale.
     inflight: Vec<Inflight>,
@@ -1117,7 +1115,7 @@ impl OfficeView {
                 sizes: Vec::new(),
                 sheets: Vec::new(),
                 more: 0,
-                index: HashMap::new(),
+                room: false,
                 asked: Vec::new(),
                 inflight: Vec::new(),
                 names: cells::Names::default(),
@@ -1464,8 +1462,8 @@ impl OfficeView {
             && host.request_cells(sheet, range)
         {
             model.expect(sheet, range);
+            model.remember(range);
         }
-        model.remember(range);
     }
 
     /// Try again after the renderer stopped (once per open: the host's rule). `false`: not possible now.
@@ -2394,7 +2392,6 @@ impl OfficeView {
         model.sizes.clear();
         model.sheets.clear();
         model.more = 0;
-        model.index.clear();
         model.asked.clear();
         model.inflight.clear();
         model.names = cells::Names::default();
@@ -2414,6 +2411,7 @@ impl OfficeView {
             None => return,
         };
         let kind = self.kind;
+        let editing = self.editing.is_some();
         let failure = |state| Phase::State(state);
         let phase = match &state {
             HostState::Opening => failure(ViewState::Opening),
@@ -2488,7 +2486,8 @@ impl OfficeView {
             (Phase::Sheets(_), HostState::Sheets { sheets: named, more }) => {
                 model.sheets = named.iter().map(|sheet| (sheet.rows, sheet.cols)).collect();
                 model.more = more;
-                let extent = model.sheets.first().copied().unwrap_or((0, 0));
+                model.room = editing;
+                let extent = model.extent_of(model.sheets.first().copied().unwrap_or((0, 0)));
                 let mut tabs = Vec::with_capacity(named.len());
                 for mut sheet in named {
                     tabs.push(std::mem::take(&mut sheet.name));
@@ -2498,8 +2497,7 @@ impl OfficeView {
                     active: 0,
                     col_widths: Vec::new(),
                     row_heights: Vec::new(),
-                    cells: Vec::new(),
-                    read: Some(Vec::new()),
+                    cells: sheets::Cells::live(),
                     selection: None,
                     current: sheets::Cell { row: 0, col: 0 },
                     formula: String::new(),
@@ -2516,12 +2514,11 @@ impl OfficeView {
                     },
                 });
                 model.named();
-                if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS) {
-                    if let Some(host) = self.host.get_mut()
-                        && host.request_cells(0, range)
-                    {
-                        model.expect(0, range);
-                    }
+                if let Some(range) = model.block(0, 0, FIRST_ROWS, FIRST_COLS)
+                    && let Some(host) = self.host.get_mut()
+                    && host.request_cells(0, range)
+                {
+                    model.expect(0, range);
                     model.remember(range);
                 }
             }

@@ -36,13 +36,16 @@ jobs:
   # Which areas the change touches (scripts/ci-changed-areas.py; it fails open). A pull request that changes only
   # docs, design files or the native UI crates does not run the macOS-specific jobs ("File Provider Swift (macOS)",
   # "Engine crate test (macOS)"): they are then SKIPPED, and a skipped job satisfies a required check, so the job
-  # names below still report. A push runs everything.
+  # names below still report. A pull request that changes only RELEASE_NOTES.md or scripts/tests/ builds no Rust
+  # but the small crate of the job "Mac install service" (`builds`): a job with one fixed name is skipped, a matrix job runs with every step skipped, so that it still
+  # reports under the name with its system. The release script tests run here. A push runs everything.
   changes:
     name: Changed areas
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       macos: ${{ steps.areas.outputs.macos }}
+      builds: ${{ steps.areas.outputs.builds }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -107,10 +110,21 @@ jobs:
       - name: Core pin check (the engine crate and the native app pin the same core rev)
         run: sh scripts/check-core-pin.sh
 
+      # The same tests as the release test gate in release-native-windows.yml, already on the pull request.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Release script tests
+        run: |
+          bun test scripts/tests/nativeChannelManifest.test.ts scripts/tests/releaseChannelChecks.test.ts scripts/tests/updaterSignatureKey.test.ts scripts/tests/releaseNativeWindowsWorkflow.test.ts scripts/tests/releaseNativeMacosWorkflow.test.ts
+          node --test scripts/native-channel-manifest.test.mjs
+
   # The native updater (crates/beebeeb-updater): its rules decide what an install will run, so a pull request that
   # weakens one fails here, not at the next release. The count line is asserted: a run without tests is a failure.
   updater:
     name: Updater crate (tests, Windows check)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -177,6 +191,8 @@ jobs:
   # which they were filtered out or compiled away is a failure. A hosted runner, no secret, no environment.
   updater-windows:
     name: Updater crate (Windows-only tests)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -379,6 +395,8 @@ jobs:
   # a standalone job reports SKIPPED under its literal name, which satisfies the required check.
   engine-crate:
     name: Engine crate test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     # 90, not 30 or 60: the Windows job's full test run took 28 minutes on a clean re-run and 60+ on a loaded runner
     # (its post-step cache save was cancelled with every test green), so a lower limit cancels it. Raised rather
@@ -394,28 +412,32 @@ jobs:
             os: windows-latest
     steps:
       - name: Checkout
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
 
       # The running engine moved in (step 2): its Linux mount links libfuse.
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libfuse2 libfuse-dev pkg-config
 
       - name: Setup Rust
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: clippy
 
       - name: Cache cargo
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
           workspaces: crates/beebeeb-engine
 
       - name: Test count guard self-test
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
@@ -424,6 +446,7 @@ jobs:
       # Every target of the crate is one the test run compiles: a bench target or an unknown kind fails here, and a
       # crate with no target is a failure, not a pass (the guard prints the count per kind).
       - name: Every target is covered by the test build
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         working-directory: crates/beebeeb-engine
         shell: bash
         run: |
@@ -432,13 +455,14 @@ jobs:
           "$py" ../../scripts/assert-test-build-covers-all-targets.py "$RUNNER_TEMP/engine-metadata.json"
 
       - name: Flaky-test retry self-test (Windows)
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && needs.changes.outputs.builds != 'false' }}
         shell: bash
         run: bash scripts/ci-retry-flaky-tests.sh --self-test
 
       # The engine's OS-gated code (Windows Cloud Files rows, the macOS release journal) compiles and runs here on
       # its own OS; the shell's tests reach it only with the `test-support` feature on.
       - name: Run the engine crate's tests
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         working-directory: crates/beebeeb-engine
         shell: bash
         env:
@@ -479,16 +503,17 @@ jobs:
           "$py" ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/engine-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_engine- $retried_ok $allow_empty
 
       - name: Release build of the engine (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         working-directory: crates/beebeeb-engine
         run: cargo build --locked --release
 
       - name: Clippy, zero warnings
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         working-directory: crates/beebeeb-engine
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Upload engine test evidence
-        if: always()
+        if: ${{ always() && needs.changes.outputs.builds != 'false' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-test-${{ matrix.name }}
@@ -501,7 +526,7 @@ jobs:
     # Non-blocking until drive-macos-07 lands (see File Provider Swift above).
     continue-on-error: true
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -547,6 +572,8 @@ jobs:
   # (continue-on-error), and its name must NOT be added to the required checks. Read its result as a trend.
   timing-tests:
     name: Timing tests (non-blocking, ${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 60
@@ -562,23 +589,26 @@ jobs:
             key: windows
     steps:
       - name: Checkout
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev pkg-config libfuse2 libfuse-dev
 
       # 1.99.1 builds both crates (the native app needs it).
       - name: Setup Rust
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.99.1
 
       - name: Run the timing tests
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         shell: bash
         env:
           TEMP: ${{ runner.temp }}/beebeeb-tmp
@@ -590,6 +620,8 @@ jobs:
 
   engine-boundary:
     name: Engine boundary (no tauri, test-support dev-only)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -621,6 +653,8 @@ jobs:
 
   native-rune:
     name: Native Rune app (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     # The macOS leg is non-blocking until drive-macos-07 lands; the Linux and Windows legs still block.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
@@ -637,6 +671,7 @@ jobs:
             os: macos-latest
     steps:
       - name: Checkout
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
@@ -644,29 +679,32 @@ jobs:
       # Headless rendering needs a Vulkan driver: Mesa's software one (lavapipe). There is no GPU on the runner, so
       # a test that renders and finds no adapter fails; none is skipped for it.
       - name: Install Linux dependencies (software Vulkan, window system headers)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev pkg-config libfuse2 libfuse-dev
 
       # Rune needs 1.99.1 (native/beebeeb-drive-rune/Cargo.toml).
       - name: Setup Rust
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.99.1
           components: clippy
 
       - name: Cache cargo
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
           workspaces: native/beebeeb-drive-rune
 
       - name: Clippy, zero warnings
-        if: runner.os != 'macOS'
+        if: ${{ runner.os != 'macOS' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Every target is covered by the test build
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         shell: bash
         run: |
@@ -675,7 +713,7 @@ jobs:
           "$py" ../../scripts/assert-test-build-covers-all-targets.py "$RUNNER_TEMP/native-metadata.json"
 
       - name: Run the native app's tests (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         env:
           TMPDIR: ${{ runner.temp }}/beebeeb-tmp
@@ -697,7 +735,7 @@ jobs:
       # The app binary itself, built as each identity: exactly one identity mark, the build's own; and the checker
       # refuses the other app's name (it is seen to fail). An unnamed build is the test app.
       - name: Each identity's binary carries exactly one identity mark (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         run: |
           set -euo pipefail
@@ -715,12 +753,12 @@ jobs:
       # macOS: the crate must compile with every target (tests included). Its tests that open an Engine are
       # refused on macOS under the test identity unless the macos-test-engine dev feature is on (dc-084, in).
       - name: Check the native app (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ runner.os == 'macOS' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         run: cargo check --locked --all-targets
 
       - name: Run the native app's tests (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ runner.os == 'macOS' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         env:
           TMPDIR: ${{ runner.temp }}/beebeeb-tmp
@@ -732,12 +770,12 @@ jobs:
 
       # A non-test release build of what ships: the app and, through its path dependency, the engine.
       - name: Release build of the native app (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         run: cargo build --locked --release
 
       - name: Build the native app (Windows)
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && needs.changes.outputs.builds != 'false' }}
         working-directory: native/beebeeb-drive-rune
         shell: bash
         run: |
@@ -748,7 +786,7 @@ jobs:
           ls -l "${CARGO_TARGET_DIR:-target}/debug/beebeeb-drive.exe"
 
       - name: Upload native evidence
-        if: always()
+        if: ${{ always() && needs.changes.outputs.builds != 'false' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-rune-${{ matrix.name }}
@@ -762,6 +800,8 @@ jobs:
   # cfg-gated, so their tests run on Linux; the run must pass and run at least one test.
   native-helpers:
     name: Native helpers (${{ matrix.crate }} tests)
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -770,19 +810,23 @@ jobs:
         crate: [beebeeb-media-helper, beebeeb-office-render]
     steps:
       - name: Checkout
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
 
       - name: Setup Rust
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Cache cargo
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
           workspaces: native/${{ matrix.crate }}
 
       - name: Run the tests
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         working-directory: native/${{ matrix.crate }}
         run: |
           set -uo pipefail

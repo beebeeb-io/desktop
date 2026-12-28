@@ -161,6 +161,7 @@ impl<C: CredentialStores> Engine<C> {
         let plain = seal::open_preview(&key, file_id, &sealed).map_err(|_| ThumbRefused::Unreadable)?;
         let picture = StoredPicture {
             version: expected.updated_at.unwrap_or(0).max(0),
+            content_version: 0,
             slot: PictureSlot::Preview,
             format: picture_format(format),
             px,
@@ -176,6 +177,7 @@ impl<C: CredentialStores> Engine<C> {
             file_id,
             StoredPicture {
                 version: picture.version,
+                content_version: picture.content_version,
                 slot: picture.slot,
                 format: picture.format,
                 px: picture.px,

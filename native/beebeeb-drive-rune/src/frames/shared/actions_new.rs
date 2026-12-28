@@ -18,8 +18,13 @@ pub fn take(s: &mut State, _tx: &mut Tx, intent: &Intent) -> bool {
         Intent::Frame("DW-0504") => {
             let ui = &mut s.frames.shared;
             ui.open_dialog(Dialog::NewRequest);
-            let folders = ui.source.folders();
-            ui.fields.request.set_folders(folders);
+            // All files alone until the folders are here: the window's poll takes them in.
+            ui.fields.request.set_folders(Vec::new());
+            ui.source.ask_folders();
+            // A source that answers at once.
+            if let Some(folders) = ui.source.take_folders() {
+                ui.fields.request.set_folders(folders);
+            }
             true
         }
         Intent::Frame("DW-0414") => open_files_new(s),

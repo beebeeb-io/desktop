@@ -764,6 +764,7 @@ impl StateDb {
         let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let trouble_before = trouble_before_conn(&tx, op_id)?;
         let n = tx.execute(
             "UPDATE operation_queue
              SET attempts = ?3, next_retry_at = ?4, last_error = ?5, last_error_class = NULL,
@@ -785,6 +786,7 @@ impl StateDb {
             if let Some(Some(file_id)) = given_up {
                 settle_status_after_park_conn(&tx, &file_id)?;
             }
+            record_changed_trouble_conn(&tx, trouble_before)?;
         }
         tx.commit()?;
         Ok(n == 1)
@@ -800,8 +802,10 @@ impl StateDb {
         now: i64,
     ) -> Result<bool> {
         let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let n = conn.execute(
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let trouble_before = trouble_before_conn(&tx, op_id)?;
+        let n = tx.execute(
             "UPDATE operation_queue
              SET paused_reason = ?3, last_error_class = ?3, last_error = ?4, updated_at = ?5,
                  claim_id = NULL, claimed_at = NULL
@@ -814,6 +818,10 @@ impl StateDb {
                 now
             ],
         )?;
+        if n == 1 {
+            record_changed_trouble_conn(&tx, trouble_before)?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
     /// Park with the bytes kept: attempts used up, so nothing retries it (spec §8.4).

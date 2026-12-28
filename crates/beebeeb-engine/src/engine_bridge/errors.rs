@@ -427,8 +427,11 @@ pub(super) fn finder_write_failure_is_transient(class: OperationFailureClass, er
 /// not connect, timed out, or failed while sending), or, below a `reqwest::Error`, an I/O error of a
 /// kind the network path gives (a refused, reset, aborted or broken connection, a timeout, an
 /// early end). The same I/O kinds with no request above them come from a local operation and are
-/// not a transport failure.
+/// not a transport failure. A request given up because its line stood still is one.
 pub(super) fn has_transport_cause(error: &anyhow::Error) -> bool {
+    if crate::api_client::line_stalled(error) {
+        return true;
+    }
     let mut on_the_network_path = false;
     for cause in error.chain() {
         if let Some(request) = cause.downcast_ref::<reqwest::Error>() {

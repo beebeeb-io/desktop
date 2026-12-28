@@ -36,6 +36,8 @@ struct Script {
     /// These leave the library when the source is asked to read again (`refresh`): a finished check brings it.
     leave_on_refresh: Vec<PhotoId>,
     opened: usize,
+    /// How often Photos was to be made ready before anybody opened it.
+    ahead: usize,
     forgot: usize,
     refreshed: usize,
     /// The folders of Files that Add a folder… handed over, and the rows Remove was pressed on.
@@ -81,6 +83,9 @@ impl PhotosSource for Later {
     }
     fn opened(&mut self) {
         self.script.lock().unwrap().opened += 1;
+    }
+    fn ahead(&mut self) {
+        self.script.lock().unwrap().ahead += 1;
     }
     fn forget(&mut self) {
         self.script.lock().unwrap().forgot += 1;
@@ -1078,4 +1083,22 @@ fn a_video_this_pc_cannot_play_has_no_play_button() {
         .elements()
         .iter()
         .any(|e| e.text.as_deref().is_some_and(|t| t.contains("playing it here is not available"))));
+}
+
+/// Photos is made ready once the account's first file list is in, and once only.
+#[test]
+fn photos_is_made_ready_once_the_file_list_is_in() {
+    use crate::frames::global::source::{GlobalFixture, board as global_board};
+    let (mut rt, script) = window();
+    rt.state.global.source = Box::new(GlobalFixture::of(global_board::loading()));
+    rt.frame(0.0);
+    assert!(!rt.state.photos.later.ahead);
+    assert_eq!(script.lock().unwrap().ahead, 0);
+    rt.state.global.source = Box::new(GlobalFixture::default());
+    rt.state.photos.later.ready_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    rt.frame(0.0);
+    assert!(rt.state.photos.later.ahead);
+    assert_eq!(script.lock().unwrap().ahead, 1);
+    rt.frame(0.0);
+    assert_eq!(script.lock().unwrap().ahead, 1);
 }

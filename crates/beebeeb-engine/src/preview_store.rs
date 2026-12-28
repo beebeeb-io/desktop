@@ -37,9 +37,13 @@ pub const MIN_CAP_BYTES: u64 = GB;
 pub const DEFAULT_CAP_CEILING_BYTES: u64 = 20 * GB;
 /// The largest picture one entry holds.
 pub const MAX_PICTURE_BYTES: usize = 64 * 1024 * 1024;
-/// The plaintext inside the seal: `MAGIC || slot(1) || format(1) || px(4) || has_server_bytes(1) || server_bytes(8) || bytes`.
-const MAGIC: &[u8; 4] = b"BPS1";
-const HEAD: usize = 19;
+/// The plaintext inside the seal:
+/// `MAGIC || slot(1) || format(1) || px(4) || has_server_bytes(1) || server_bytes(8) || content_version(8) || bytes`.
+/// An entry of `BPS1` has no content version.
+const MAGIC: &[u8; 4] = b"BPS2";
+const HEAD: usize = 27;
+const MAGIC_1: &[u8; 4] = b"BPS1";
+const HEAD_1: usize = 19;
 /// The snapshot kind the seal records (core knows document kinds only; this store is told apart by its magic and folder).
 const SEAL_KIND: u8 = 1;
 /// A keep past the cap evicts down to the cap less one part in this many, so a full store walks its folder once per
@@ -114,6 +118,8 @@ impl PictureFormat {
 /// An encoded picture as the store holds it: the file version it was made from, and its bytes.
 pub struct StoredPicture {
     pub version: i64,
+    /// The number of the file's version it was made from (`current_version`). 0: not known, matches nothing.
+    pub content_version: i64,
     pub slot: PictureSlot,
     pub format: PictureFormat,
     /// The long edge in pixels.
@@ -127,6 +133,7 @@ impl std::fmt::Debug for StoredPicture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredPicture")
             .field("version", &self.version)
+            .field("content_version", &self.content_version)
             .field("slot", &self.slot)
             .field("format", &self.format)
             .field("px", &self.px)
@@ -287,7 +294,12 @@ impl<'a> PreviewStore<'a> {
         let opened = open_recovery_snapshot(self.master, file_id, &sealed)
             .ok()
             .and_then(|(meta, plain)| {
-                if plain.len() <= HEAD || &plain[0..4] != MAGIC || plain[4] != slot.code() {
+                let (head, content_version) = match plain.get(0..4)? {
+                    magic if magic == MAGIC => (HEAD, i64::from_be_bytes(plain.get(19..27)?.try_into().ok()?)),
+                    magic if magic == MAGIC_1 => (HEAD_1, 0),
+                    _ => return None,
+                };
+                if plain.len() <= head || plain[4] != slot.code() {
                     return None;
                 }
                 let format = PictureFormat::from_code(plain[5])?;
@@ -299,11 +311,12 @@ impl<'a> PreviewStore<'a> {
                 };
                 Some(StoredPicture {
                     version: meta.base_version,
+                    content_version,
                     slot,
                     format,
                     px,
                     server_bytes,
-                    bytes: Zeroizing::new(plain[HEAD..].to_vec()),
+                    bytes: Zeroizing::new(plain[head..].to_vec()),
                 })
             });
         let Some(picture) = opened else {
@@ -349,15 +362,32 @@ impl<'a> PreviewStore<'a> {
         self.open(file_id, slot)
     }
 
-    /// The picture made from `version`. An entry of another version is stale: nothing.
-    pub fn get_at(&self, file_id: &str, slot: PictureSlot, version: i64) -> Option<StoredPicture> {
-        self.open(file_id, slot).filter(|p| p.version == version)
+    /// The picture of the content `content_version`, under whatever name and in whatever place; where the row or the
+    /// entry has no number, the one made from `version`. Any other entry is stale: nothing.
+    pub fn get_at(
+        &self,
+        file_id: &str,
+        slot: PictureSlot,
+        version: i64,
+        content_version: i64,
+    ) -> Option<StoredPicture> {
+        self.open(file_id, slot).filter(|p| {
+            if content_version > 0 && p.content_version > 0 {
+                p.content_version == content_version
+            } else {
+                p.version == version
+            }
+        })
     }
 
     /// WRITES (the disk): keep `picture` for `file_id`, replacing an older version's. Only a keep that takes the folder
     /// past the cap walks it, to evict the least recently used entries; the picture just kept stays.
     pub fn put(&self, file_id: &str, picture: &StoredPicture) -> Result<(), StoreRefused> {
-        if picture.version < 0 || picture.bytes.is_empty() || picture.bytes.len() > MAX_PICTURE_BYTES {
+        if picture.version < 0
+            || picture.content_version < 0
+            || picture.bytes.is_empty()
+            || picture.bytes.len() > MAX_PICTURE_BYTES
+        {
             return Err(StoreRefused::Refused);
         }
         let mut totals = write_lock();
@@ -378,6 +408,7 @@ impl<'a> PreviewStore<'a> {
         plain.extend_from_slice(&picture.px.to_be_bytes());
         plain.push(u8::from(picture.server_bytes.is_some()));
         plain.extend_from_slice(&picture.server_bytes.unwrap_or(0).to_be_bytes());
+        plain.extend_from_slice(&picture.content_version.to_be_bytes());
         plain.extend_from_slice(&picture.bytes);
         let meta = SnapshotMeta {
             base_version: picture.version,

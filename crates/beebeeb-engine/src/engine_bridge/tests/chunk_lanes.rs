@@ -3,7 +3,7 @@
 
 use super::uploads_3::{ResumableUploadMock, ResumeMockMode};
 use super::*;
-use crate::engine_bridge::chunk_lanes::{ChunkAcked, UPLOAD_LANES, UploadPace, send_in_lanes};
+use crate::engine_bridge::chunk_lanes::{ChunkAcked, UPLOAD_LANES, UploadPace, send_in_lanes, send_rest_in_lanes};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{Read, Write};
@@ -383,6 +383,20 @@ async fn a_timed_out_request() -> anyhow::Error {
     anyhow::Error::new(error)
 }
 
+/// A request given up because its line stood still counts as one that ran out of time; the same kind of error of a local
+/// operation does not.
+#[test]
+fn a_piece_whose_line_stood_still_is_sent_again() {
+    use crate::engine_bridge::chunk_lanes::{lane_retryable, lane_timed_out};
+    use std::io::{Error, ErrorKind};
+    let stalled = anyhow::Error::from(Error::new(ErrorKind::TimedOut, crate::api_client::LineStalled));
+    assert!(lane_retryable(&stalled));
+    assert!(lane_timed_out(&stalled));
+    let local = anyhow::Error::from(Error::from(ErrorKind::TimedOut));
+    assert!(!lane_retryable(&local));
+    assert!(!lane_timed_out(&local));
+}
+
 /// After a chunk times out it goes again, once, and the lanes come back as the next chunks land well within their time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chunk_lanes_a_timed_out_chunk_goes_again_and_the_lanes_come_back() {
@@ -499,4 +513,39 @@ fn two_uploads_share_one_limit() {
     let later = t0 + Duration::from_secs(60);
     assert_eq!(pace.before(FRAME, 1024, later), Duration::ZERO, "all of it is paid for");
     assert_eq!(pace.before(FRAME, 1024, later), Duration::from_secs(1), "the quiet time is no credit");
+}
+
+/// An upload that goes on: what the server has is neither sealed nor sent, and counts in the record.
+#[tokio::test]
+async fn the_pieces_the_server_has_are_not_sent_again() {
+    for (held, left) in [(vec![0, 2, 5], vec![1, 3, 4]), ((0..6).collect(), Vec::new())] {
+        let mut sealed = Vec::new();
+        let sent = Mutex::new(Vec::new());
+        let mut acks: Vec<ChunkAcked> = Vec::new();
+        send_rest_in_lanes(
+            6,
+            UPLOAD_LANES,
+            held.into_iter().collect(),
+            |index| {
+                sealed.push(index);
+                Ok(vec![0u8; 64])
+            },
+            |index, _frame| {
+                sent.lock().unwrap().push(index);
+                async move { Ok(Duration::ZERO) }
+            },
+            |acked| {
+                acks.push(acked);
+                Ok(())
+            },
+        )
+        .await
+        .expect("every chunk is held");
+        let mut sent = sent.into_inner().unwrap();
+        sent.sort_unstable();
+        assert_eq!(sealed, left);
+        assert_eq!(sent, left);
+        let whole = if left.is_empty() { None } else { Some((6, 6)) };
+        assert_eq!(acks.last().map(|a| (a.committed, a.done)), whole);
+    }
 }

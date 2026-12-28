@@ -420,7 +420,7 @@ impl StateDb {
     /// be backed up before is found again by its next pass.
     pub fn forget_backup_outcome(&self, category: &str) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(owner) = owner_key_conn(&tx)? else {
             return Ok(());
         };

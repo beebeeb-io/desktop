@@ -6,11 +6,12 @@
 //! - [`Engine::link_run`]: when the token and the key are copied. A press of a session that is not the one in memory
 //!   is refused before the local state or Beebeeb is asked anything (each flow checks the shape of its own input,
 //!   an id, a title, a password, first).
-//! - [`Engine::link_send`]: before EACH request. A press made under one session never sends under another.
+//! - [`Engine::link_send`] and [`Engine::link_send_both`]: before each request, or a pair of reads sent together. A
+//!   press made under one session never sends under another.
 //! - [`Engine::hand_over`]: before the link is handed over. A link made for one session is never handed to another.
 //!
-//! The token never leaves this file except on a request [`Engine::link_send`] sends. Must not: log or format a
-//! token, a key, a request or an answer.
+//! The token never leaves this file except on a request, or a pair of reads sent together, that one of those two
+//! sends. Must not: log or format a token, a key, a request or an answer.
 
 use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method};
 use serde_json::Value;
@@ -102,8 +103,8 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// Send one request of the press, only while its session is still the session in memory.
-    pub(super) fn link_send(&self, run: &LinkRun<'_>, req: HttpRequest) -> Result<HttpResponse, LinkRefusal> {
+    /// The check before a send: the session of the press is still the session in memory.
+    fn link_may_send(&self, run: &LinkRun<'_>) -> Result<(), LinkRefusal> {
         #[cfg(test)]
         if let Some(hook) = tests::BEFORE_SEND.with(|hook| hook.borrow_mut().take()) {
             hook();
@@ -111,9 +112,33 @@ impl<C: CredentialStores> Engine<C> {
         if !self.session_is_still(run.session, &run.key) {
             return Err(LinkRefusal::NotSignedIn);
         }
+        Ok(())
+    }
+
+    /// Send one request of the press, only while its session is still the session in memory.
+    pub(super) fn link_send(&self, run: &LinkRun<'_>, req: HttpRequest) -> Result<HttpResponse, LinkRefusal> {
+        self.link_may_send(run)?;
         self.runtime
             .block_on(auth_transport::send_to(run.base, &run.client, Some(&run.token), req))
             .map_err(|_| LinkRefusal::Offline)
+    }
+
+    /// Send two reads of the press at once, only while its session is still the session in memory. The answers stand in
+    /// the order asked.
+    pub(super) fn link_send_both(
+        &self,
+        run: &LinkRun<'_>,
+        first: HttpRequest,
+        second: HttpRequest,
+    ) -> Result<[Result<HttpResponse, LinkRefusal>; 2], LinkRefusal> {
+        self.link_may_send(run)?;
+        let (first, second) = self.runtime.block_on(async {
+            tokio::join!(
+                auth_transport::send_to(run.base, &run.client, Some(&run.token), first),
+                auth_transport::send_to(run.base, &run.client, Some(&run.token), second),
+            )
+        });
+        Ok([first, second].map(|answer| answer.map_err(|_| LinkRefusal::Offline)))
     }
 
     /// The hand-over: only while the session in memory is the very one the token and the key were copied from. The
@@ -155,8 +180,8 @@ pub(super) mod tests {
     use std::cell::RefCell;
 
     thread_local! {
-        /// Test seam: runs once at the top of the next [`super::Engine::link_send`] on this thread, before its session
-        /// check (the session moves between the press's run and its request).
+        /// Test seam: runs once at the top of the next [`super::Engine::link_send`] or
+        /// [`super::Engine::link_send_both`] on this thread, before its session check (the session moves between the press's run and its request).
         pub(in crate::app::bindings) static BEFORE_SEND: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
     }

@@ -568,6 +568,14 @@ fn decode(bytes: &[u8]) -> Option<Pixels> {
     decode_why(bytes, "").ok()
 }
 
+/// The photo from half its size, both sides at most `max_side`. `None`: it does not decode that way.
+fn halved(bytes: &[u8], max_side: u32) -> Option<Pixels> {
+    let (width, height, mut rgba) = beebeeb_engine::app::viewer_api::picture_at_half(bytes, max_side)?;
+    let pixels = Pixels::new();
+    pixels.set(width, height, std::mem::take(&mut *rgba));
+    Some(pixels)
+}
+
 /// [`decode`] with the reason there is no picture: the bytes are here, and this says why nothing was made of them.
 /// `name`: the photo's, which says what camera's RAW it is (a Mac's decoder asks for that).
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -579,10 +587,10 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
     match HelperPicture::of_bytes(bytes) {
         Some(HelperPicture::Heif) => return decode_heic_why(bytes, 3840),
         Some(HelperPicture::Raw) if HelperPicture::of_name(name) == Some(HelperPicture::Raw) => {
-            // It does not say why there is none (busy with a document, or not one it reads): it may be asked again.
-            let mut made = super::media::mac_picture(bytes, name).ok_or(Unshowable {
-                word: "service",
-                always: false,
+            // Busy, stopped or closed by a lock may be asked again; a file this Mac does not read is not.
+            let mut made = super::media::mac_picture_why(bytes, name).map_err(|why| Unshowable {
+                word: why.word(),
+                always: !why.may_pass(),
             })?;
             let pixels = Pixels::new();
             pixels.set(made.width, made.height, std::mem::take(&mut *made.rgba));
@@ -616,11 +624,7 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
     match viewer_picture::check(bytes) {
         // Far larger than any window: from half its size, for a quarter of the memory, as the viewer of Files draws it.
         Ok(declared) if declared.drawn_at_half() => {
-            if let Some((width, height, mut rgba)) =
-                beebeeb_engine::app::viewer_api::picture_at_half(bytes, viewer_picture::SIDE_MAX)
-            {
-                let pixels = Pixels::new();
-                pixels.set(width, height, std::mem::take(&mut *rgba));
+            if let Some(pixels) = halved(bytes, viewer_picture::SIDE_MAX) {
                 return Ok(pixels);
             }
         }
@@ -631,7 +635,12 @@ fn decode_why(bytes: &[u8], name: &str) -> Result<Pixels, Unshowable> {
                 always: true,
             });
         }
-        Err(viewer_picture::Refused::TooBig(_)) => {
+        Err(viewer_picture::Refused::TooBig(declared)) => {
+            if viewer_picture::only_at_half(bytes, declared)
+                && let Some(pixels) = halved(bytes, viewer_picture::HALVED_SIDE_MAX)
+            {
+                return Ok(pixels);
+            }
             return Err(Unshowable {
                 word: "large",
                 always: true,
@@ -1080,7 +1089,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
             (Some(medium), Some(Shown::Medium))
         } else if let Some(small) = self
             .thumbs
-            .held(&photo.id, ThumbCut::Square)
+            .held(&photo.id, ThumbCut::SquareLarge)
+            .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Square))
             .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Strip))
         {
             (Some(small), Some(Shown::Small))
@@ -1284,12 +1294,17 @@ impl<C: CredentialStores> EnginePhotos<C> {
         if self.asked {
             self.start_fill();
         } else if let Some(library) = &self.library {
-            // Read before anybody opened Photos: the pictures of its first screen that are kept on this PC are read now.
-            // The others wait for the person: nothing is asked of the server for a page nobody opened.
-            let newest = library.shown.iter().take(AHEAD).map(|place| &library.photos[*place].id);
-            for id in newest.filter(|id| self.engine.picture_is_stored_for(library.session, id, PictureSlot::Medium)) {
-                self.thumbs.picture(id, ThumbCut::Square);
+            // Read before anybody opened Photos: the pictures of its first screen that are kept on this PC are read now, the
+            // others are put in the store behind the screen (at most `AHEAD`, about 4 MB). The rest of the library waits for
+            // the person.
+            let newest: Vec<String> =
+                library.shown.iter().take(AHEAD).map(|place| library.photos[*place].id.clone()).collect();
+            for id in &newest {
+                if self.engine.picture_is_stored_for(library.session, id, PictureSlot::Medium) {
+                    self.thumbs.picture(id, ThumbCut::Square);
+                }
             }
+            super::thumbs::prefetch::start_first(self.engine.clone(), library.session, newest);
         }
     }
 
@@ -1882,7 +1897,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     fn ahead(&mut self) {
         let now = stamp(&self.engine);
         self.look(&now);
-        if self.library.is_none() && self.reading.is_none() {
+        if !self.asked {
             self.read();
         }
     }
@@ -2272,7 +2287,19 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels> {
         let photo = self.file_of(id)?;
         let cut = match shape {
-            Shape::Square => ThumbCut::Square,
+            // The other square stands in while this one is cut: no tile goes empty when the number across changes.
+            Shape::Square => {
+                return self
+                    .thumbs
+                    .picture(&photo.id, ThumbCut::Square)
+                    .or_else(|| self.thumbs.held(&photo.id, ThumbCut::SquareLarge));
+            }
+            Shape::SquareLarge => {
+                return self
+                    .thumbs
+                    .picture(&photo.id, ThumbCut::SquareLarge)
+                    .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Square));
+            }
             Shape::Strip => ThumbCut::Strip,
             Shape::Preview => return self.preview_picture(id).0,
         };

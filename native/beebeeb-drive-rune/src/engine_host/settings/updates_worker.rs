@@ -19,6 +19,7 @@ pub(super) fn work(
     let to = Reports {
         reports: &reports,
         wake: &*tuning.wake,
+        pauses: tuning.pauses,
     };
     let background = |channel| Event::Check {
         channel,
@@ -60,6 +61,8 @@ pub(super) fn work(
 struct Reports<'a> {
     reports: &'a mpsc::Sender<Report>,
     wake: &'a dyn Fn(),
+    /// [`Tuning::pauses`].
+    pauses: &'static [Duration],
 }
 
 impl Reports<'_> {
@@ -95,7 +98,9 @@ fn run(updater: &mut dyn Drive, serial: u64, event: Event, ends: bool, to: &Repo
         return None;
     }
     let mut said = Instant::now();
+    let mut tries = 0;
     while busy(&state) {
+        let before = received_of(&state);
         state = updater.step(Event::Tick);
         if !busy(&state) || said.elapsed() >= PROGRESS_EVERY {
             if !to.send(updater, serial, &state, ends && !busy(&state)) {
@@ -103,11 +108,28 @@ fn run(updater: &mut dyn Drive, serial: u64, event: Event, ends: bool, to: &Repo
             }
             said = Instant::now();
         }
+        // A tick of a download that added no byte lost its connection: wait a little before the next one.
+        if before.is_some() && received_of(&state) == before {
+            if let Some(pause) = to.pauses.get(tries).or(to.pauses.last()) {
+                std::thread::sleep(*pause);
+            }
+            tries += 1;
+        } else {
+            tries = 0;
+        }
     }
     if let Some(words) = end_words(&event, &state) {
         log(&words);
     }
     Some(state)
+}
+
+/// The bytes a running download has; `None` in every other state.
+fn received_of(state: &State) -> Option<u64> {
+    match state {
+        State::Downloading { received, .. } => Some(*received),
+        _ => None,
+    }
 }
 
 /// `state` offers `version` itself for a download (on offer, or a download that can be resumed): never an older

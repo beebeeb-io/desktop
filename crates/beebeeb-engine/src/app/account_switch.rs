@@ -415,6 +415,8 @@ impl<C: CredentialStores> Engine<C> {
     fn forget_the_rest_of(&self, db: &StateDb, previous: &Identity) {
         self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
         self.wipe_preview_store_at_session_end();
+        // The sealed pieces of A's uploads that were on their way (`engine_bridge/upload_goes_on.rs`): their rows are gone.
+        let _ = std::fs::remove_dir_all(self.config.state_dir.join("going-out"));
         // Forgotten last, only once A's data is gone. A failure here no longer keeps B out (the owner record is B's
         // to take now): what is left is A's alone, keyed by A's id, and B never reads it.
         if let Err(why) = self.forget_its_settings(previous) {
@@ -1703,6 +1705,7 @@ impl<C: CredentialStores> Engine<C> {
         self.end_office_scratch_at_session_end();
         self.wipe_thumb_cache_at_session_end();
         self.wipe_preview_store_at_session_end();
+        crate::purge_macos_hydrate_cache(self.identity, "account-switch");
         self.forget_session(SessionTransition::SignOut);
         let cleared = vault
             .clear_session_token()

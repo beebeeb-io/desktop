@@ -125,6 +125,13 @@ impl<C: CredentialStores> Engine<C> {
     /// session that changed while the call ran (a lock, a sign-out, another sign-in): `NotSignedIn` too, and the
     /// answer is dropped here, never handed over.
     pub fn trash_listing(&self) -> Result<TrashListing, AccountCallError> {
+        self.trash_listing_with(|_| {})
+    }
+
+    /// [`Engine::trash_listing`], and its first page as soon as that is here, when more pages follow: `first` is called
+    /// at most once, on the calling thread, and only while the session is the one that asked. What it hands over is
+    /// part of the Trash: a folder's size is that of the files seen so far.
+    pub fn trash_listing_with(&self, first: impl FnOnce(TrashListing)) -> Result<TrashListing, AccountCallError> {
         // The token, the key and the session's generation leave the session's lock together, as copies of their own,
         // wiped when this call ends (the token inside the call's client, which wipes it on drop; the key in a
         // `Zeroizing`).
@@ -134,18 +141,28 @@ impl<C: CredentialStores> Engine<C> {
             })
             .map_err(|_| AccountCallError::NotSignedIn)?;
         let api = ApiClient::new(self.config.api_base.clone(), token, [0; 32]);
-        let raw = self
-            .runtime
-            .block_on(api.list_trashed_files_all())
+        // Each page is decrypted as it comes; its JSON goes with it.
+        let mut items: Vec<DesktopTrashItem> = Vec::new();
+        let mut first = Some(first);
+        self.runtime
+            .block_on(api.trashed_pages(|page, more| {
+                items.extend(page.iter().filter_map(|meta| trash_item_from_meta(meta, &key)));
+                if more && let Some(first) = first.take() {
+                    let mut part = items.clone();
+                    self.fill_places_from_here(&mut part, session);
+                    if self.session_is_still(session, &key) {
+                        first(TrashListing {
+                            session,
+                            items: trash_roots(part),
+                        });
+                    }
+                }
+            }))
             .map_err(|error| kind_of(&error))?;
         drop(api);
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
-        let mut items: Vec<DesktopTrashItem> = raw
-            .iter()
-            .filter_map(|meta| trash_item_from_meta(meta, &key))
-            .collect();
         self.fill_places_from_here(&mut items, session);
         let items = trash_roots(items);
         // The hand-over: only while the session in memory is the one the token and the key were copied from, asked

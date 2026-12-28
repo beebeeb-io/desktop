@@ -455,6 +455,38 @@ fn a_passkey_asks_windows_once_and_its_answers_are_frames() {
 }
 
 #[test]
+fn a_gate_that_opens_while_a_passkey_waits_ends_the_wait_and_keeps_the_sign_in() {
+    use crate::shell::app::GateState;
+    let (mut rt, calls) = form(Script {
+        hold: true,
+        ..Script::default()
+    });
+    click(&mut rt, "link-1-box");
+    assert!(ui(&mut rt).passkey_waiting());
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    assert!(ui(&mut rt).passkey_waiting(), "the first gate a window sees ends no wait");
+    ui(&mut rt).follow_gate(GateState::Ready);
+    assert!(!ui(&mut rt).passkey_waiting());
+    assert!(
+        !calls.borrow().contains(&"cancel_passkey"),
+        "the source is not told that the person left"
+    );
+}
+
+#[test]
+fn going_back_to_the_form_while_a_passkey_waits_tells_the_source_once() {
+    let (mut rt, calls) = form(Script {
+        hold: true,
+        ..Script::default()
+    });
+    click(&mut rt, "link-1-box");
+    assert!(ui(&mut rt).passkey_waiting());
+    ui(&mut rt).open_sign_in();
+    assert!(!ui(&mut rt).passkey_waiting());
+    assert_eq!(calls.borrow().iter().filter(|call| **call == "cancel_passkey").count(), 1);
+}
+
+#[test]
 fn after_a_passkey_the_vault_password_is_asked_with_focus_in_its_field() {
     let (mut rt, calls) = form(Script::default());
     click(&mut rt, "link-1-box");

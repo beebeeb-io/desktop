@@ -735,6 +735,102 @@ fn promote_reads_a_read_only_file() {
     assert_eq!(fetches("t10-"), 0, "I2");
 }
 
+/// An ordinary file `name` with `bytes`, and its row `file_id` with version 3 of `fetched` as its fetched content and no
+/// agreed content.
+fn plain_with_fetched(
+    root: &Root,
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    bytes: &[u8],
+    fetched: &str,
+) -> PathBuf {
+    let path = root.path.join(format!("{file_id}.txt"));
+    std::fs::write(&path, bytes).unwrap();
+    track(db, file_id, None);
+    assert!(db.mark_no_fetched_content(file_id).unwrap());
+    db.record_fetched_version(file_id, 3, fetched).unwrap();
+    path
+}
+
+/// 0.9.8: an ordinary file whose bytes are its row's fetched content is the item's placeholder, in sync, and that
+/// content is the row's agreed content.
+#[test]
+fn a_plain_file_with_the_fetched_content_is_the_items_placeholder() {
+    use crate::unknown_check::OnDisk;
+    let root = Root::new();
+    let db = root.db();
+    let bytes = b"version three, back at its place".as_slice();
+    let path = plain_with_fetched(&root, &db, "t25-same", bytes, &sha256(bytes));
+    assert!(placeholders::stamp_if_agreed_put_back(&db, "t25-same", &path).unwrap());
+    assert_eq!(
+        placeholders::platform_view(&path),
+        placeholder(OnDisk::Wholly, true, "t25-same")
+    );
+    let contract = db.get_file_contract_state("t25-same").unwrap().unwrap();
+    assert_eq!(
+        (contract.local_base_version, contract.local_hash),
+        (3, Some(sha256(bytes)))
+    );
+    assert_eq!(db.fetched_content("t25-same").unwrap(), None, "agreed now");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    settle();
+    assert_eq!(fetches("t25-"), 0, "I2");
+}
+
+/// 0.9.8: an ordinary file with other bytes than its row's fetched content stays an ordinary file, at every pass, and so
+/// does one whose fetched content is not known; the row stays as it was. With the fetched bytes it is the placeholder.
+#[test]
+fn a_plain_file_with_other_bytes_than_the_fetched_content_stays_plain() {
+    use crate::unknown_check::{OnDisk, PlatformView};
+    let root = Root::new();
+    let db = root.db();
+    let fetched = b"version three".as_slice();
+    let path = plain_with_fetched(&root, &db, "t26-other", b"changed while it was away", &sha256(fetched));
+    let cut_off = plain_with_fetched(&root, &db, "t26-cut-off", fetched, "not a hash");
+    for _ in 0..2 {
+        assert!(!placeholders::stamp_if_agreed_put_back(&db, "t26-other", &path).unwrap());
+        assert!(!placeholders::stamp_if_agreed_put_back(&db, "t26-cut-off", &cut_off).unwrap());
+    }
+    for (file_id, path, hash) in [
+        ("t26-other", &path, sha256(fetched)),
+        ("t26-cut-off", &cut_off, "not a hash".to_string()),
+    ] {
+        assert_eq!(placeholders::platform_view(path), PlatformView::PlainFile, "{file_id}");
+        assert_eq!(db.fetched_content(file_id).unwrap(), Some((3, Some(hash))), "{file_id}");
+        let contract = db.get_file_contract_state(file_id).unwrap().unwrap();
+        assert_eq!(contract.local_hash, None, "{file_id}");
+    }
+    std::fs::write(&path, fetched).unwrap();
+    assert!(placeholders::stamp_if_agreed_put_back(&db, "t26-other", &path).unwrap());
+    assert_eq!(
+        placeholders::platform_view(&path),
+        placeholder(OnDisk::Wholly, true, "t26-other")
+    );
+}
+
+/// 0.9.8: with an upload of the file queued, an ordinary file with the fetched content and its row stay as they are.
+#[test]
+fn a_plain_file_with_an_upload_queued_is_left_alone() {
+    use crate::unknown_check::PlatformView;
+    let root = Root::new();
+    let db = root.db();
+    let bytes = b"version three, and an upload waits".as_slice();
+    let path = plain_with_fetched(&root, &db, "t27-queued", bytes, &sha256(bytes));
+    db.test_execute(
+        "INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('t27-op', 'upload_version', 't27-queued')",
+    )
+    .unwrap();
+    assert!(db.sync_folder_upload_queued("t27-queued").unwrap());
+    assert!(!placeholders::stamp_if_agreed_put_back(&db, "t27-queued", &path).unwrap());
+    assert_eq!(placeholders::platform_view(&path), PlatformView::PlainFile);
+    assert_eq!(
+        db.fetched_content("t27-queued").unwrap(),
+        Some((3, Some(sha256(bytes))))
+    );
+    let contract = db.get_file_contract_state("t27-queued").unwrap().unwrap();
+    assert_eq!(contract.local_hash, None);
+}
+
 /// A finalization journal row for the upload `prefix` of the file at `target` (relative to the root).
 fn journal(db: &crate::state_db::StateDb, prefix: &str, target: &str, payload: &Path) {
     db.put_upload_finalization(&crate::state_db::UploadFinalization {

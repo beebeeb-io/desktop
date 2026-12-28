@@ -18,6 +18,8 @@ pub enum EngineState {
     Offline,
     /// Stopped: an error the engine could not get past (DW-1207, "Sync stopped").
     Error,
+    /// It runs, and something of this computer did not sync.
+    SomeNotSynced,
     /// It runs, and since it started or was resumed it has not finished a check, or what it said
     /// last is not known (DW-1212: "never a guess such as Up to date").
     Checking,
@@ -292,6 +294,8 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         (I::Offline, "Offline", "offline")
     } else if inputs.engine == EngineState::Error {
         (I::Stopped, "Stopped", "stopped")
+    } else if inputs.engine == EngineState::SomeNotSynced {
+        (I::NeedsDecision, "Some items didn't sync", "some items didn't sync")
     } else if inputs.conflicts > 0 {
         (I::NeedsDecision, "Needs a decision", "needs a decision")
     } else if inputs.update.is_some() {
@@ -375,7 +379,7 @@ mod tests {
             change(&mut inputs);
             inputs
         };
-        let cases: [(TrayInputs, TrayIconState, &str, &str); 13] = [
+        let cases: [(TrayInputs, TrayIconState, &str, &str); 14] = [
             // No account on this PC: the plain b, no badge (DW-1230).
             (
                 TrayInputs::default(),
@@ -436,6 +440,12 @@ mod tests {
                 TrayIconState::Stopped,
                 "Stopped",
                 "Beebeeb: stopped",
+            ),
+            (
+                with(|i| i.engine = EngineState::SomeNotSynced),
+                TrayIconState::NeedsDecision,
+                "Some items didn't sync",
+                "Beebeeb: some items didn't sync",
             ),
             (
                 with(|i| i.conflicts = 2),

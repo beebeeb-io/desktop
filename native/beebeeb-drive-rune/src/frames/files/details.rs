@@ -68,7 +68,7 @@ fn only_yours_note(note: Note, t: &Theme) -> El {
 }
 
 /// What the details say of an item that is somebody else's and not shared with this account yet (DW-0524c).
-fn closed_words(is_folder: bool) -> &'static str {
+pub(super) fn closed_words(is_folder: bool) -> &'static str {
     if is_folder {
         "This folder isn't shared with you yet. Ask its owner to open Beebeeb and share it."
     } else {

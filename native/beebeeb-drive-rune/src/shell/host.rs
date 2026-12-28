@@ -1002,14 +1002,15 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // The away lock: how long this PC had no input, to the engine, while the engine's lock is open
     // (`away.rs`), whatever the window shows: the first-run steps and the no-plan screen too (a review
     // finding: no exception).
+    let (open, idle) = (s.shell.actions.screen_open(), s.shell.platform.idle_for());
+    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep).
+    if s.shell.away.may_lock_at_this_look(open, idle) {
+        note_last_letters(s);
+    }
     let shell = &mut s.shell;
-    changed |= shell.away.poll(
-        shell.actions.screen_open(),
-        shell.platform.idle_for(),
-        &shell.actions,
-        shell.wiring.main.as_ref(),
-        tx,
-    );
+    changed |= shell
+        .away
+        .poll(open, idle, &shell.actions, shell.wiring.main.as_ref(), tx);
     // While covered, the flyout shows the lock's state too.
     let covered = registry::covered(s).then(|| s.shell.sync_runs());
     s.shell.tell_flyout_covered(covered);
@@ -1254,7 +1255,14 @@ fn on_gate_change(s: &mut State) {
     s.folder_reads.drop_pending();
     let ready = s.shell.app.gate() == super::app::GateState::Ready;
     let account = s.shell.app.account().map(str::to_owned);
-    let (listing, list_error) = if ready && !s.folder_reads.ask(None, account, ReadFor::Gate) {
+    if ready {
+        s.actions.sort = s.actions.source.sort_of(None).unwrap_or_default();
+    }
+    let (listing, list_error) = if ready
+        && !s
+            .folder_reads
+            .ask_sorted(None, account, ReadFor::Gate, Some(s.actions.sort))
+    {
         super::state::load(s.source.as_ref(), None)
     } else {
         // A gate that opened in the running app: its root is read on the worker ([`take_folder_read`]); until it
@@ -1464,6 +1472,8 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
         ReadFor::Gate => {
             (s.listing, s.list_error) = (read, error);
             s.selected = None;
+            // In the sort that is set now: another one can be picked while the root is read.
+            s.apply_sort();
         }
     }
     true
@@ -1699,6 +1709,12 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
     }
 }
 
+/// The Beebeeb folder could not be shown from outside the window: the window opens and says so.
+pub(crate) fn place_refused(s: &mut State, tx: &mut Tx) {
+    s.shell.open_main();
+    crate::frames::place_did_not_open(s, crate::frames::files::source::ActionError::Unavailable, tx);
+}
+
 /// One item of the b's menu (DW-1231).
 pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
     s.shell.hide_flyout();
@@ -1724,6 +1740,9 @@ pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
     };
     if let Err(error) = result {
         log(format!("the b's menu: {action:?} did not run ({error:?})"));
+        if action == MenuAction::OpenInFileExplorer {
+            place_refused(s, tx);
+        }
     }
     if s.shell.refresh() {
         sync_sidebar(s);
@@ -1762,7 +1781,8 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     // The window went to the tray: nothing typed into sign-in waits in it, nor a half-done step's proof.
     crate::frames::signin::wipe::on_window_closed(s);
     crate::frames::account::on_window_closed(s);
-    // The person left Beebeeb ("Locks again after: Immediately" locks).
+    // The person left Beebeeb ("Locks again after: Immediately" locks): what is typed is kept first, also in a cell.
+    note_last_letters(s);
     let shell = &mut s.shell;
     shell
         .away

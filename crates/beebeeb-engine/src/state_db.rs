@@ -662,6 +662,10 @@ mod refused_deletes;
 pub use refused_deletes::{DeleteEnd, RefusedDelete};
 mod trash_settle;
 mod schema;
+// 0.9.8: why a file is not sent, for its mark in Finder.
+mod send_trouble;
+pub use send_trouble::SendTrouble;
+use send_trouble::{record_changed_trouble_conn, trouble_before_conn};
 // drive-mac-093-10: the names the search index matches, read by query.
 pub(crate) mod search;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
@@ -752,6 +756,8 @@ pub use superseded::Superseded;
 mod new_in_share;
 pub use new_in_share::PlaceOfNew;
 mod new_folder_id;
+// What stays here although the list of an older server does not name it.
+mod only_here;
 // Which keys open the content of a shared file's version.
 mod content_opens;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
@@ -780,7 +786,7 @@ pub use types::{
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,
-    WAITS_FOR_OTHER_UPLOAD, WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
+    WAITS_FOR_LINE, WAITS_FOR_OTHER_UPLOAD, WAITS_FOR_SPACE, WaitingRow, WriteOrigin,
 };
 
 pub use types::{SERVER_TIME_UNKNOWN, date_is_known};

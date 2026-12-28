@@ -252,6 +252,11 @@ fn mac_home(board: &str) -> Option<&'static str> {
         "Alt+\u{2190}" => "\u{2318}[",
         "Alt+\u{2192}" => "\u{2318}]",
         "Alt+\u{2191}" => "\u{2318}\u{2191}",
+        // The app's own menu (macos_menu.rs).
+        "Minimize, or close the window: the b stays" => "\u{2318}H",
+        "the b's menu" => "\u{2318}Q",
+        // ⌘M is Minimize on a Mac: a new slide is on the ribbon.
+        "Ctrl+M" => "ribbon: Home",
         // Move to Trash.
         "Delete" => crate::frames::files::key_label("Delete"),
         // The keys a menu shows too, in the menu's words.

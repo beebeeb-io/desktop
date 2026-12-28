@@ -274,6 +274,29 @@ pub(super) fn is_no_answer_about_keys(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Keep the server's date of a photo or video in a shared folder, and the day it was taken as its encrypted record says,
+/// as [`process_metadata_row`] does for an item of this account. A record that `key` does not open leaves the stored day.
+pub(super) fn note_days_of_a_shared_item(
+    db: &StateDb,
+    child: &serde_json::Value,
+    entry: &FileEntry,
+    key: Option<&beebeeb_core::kdf::FileKey>,
+) -> Result<(), EngineError> {
+    let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+    if entry.item_kind == ItemKind::Folder || !crate::drive_v2::model::is_photo_or_video(name) {
+        return Ok(());
+    }
+    if let Some(created) = json_timestamp_secs(child, &["created_at"]).filter(|at| *at > 0) {
+        db.set_server_created_at(&entry.file_id, created)?;
+    }
+    if let (Some(key), Some(sealed)) = (key, child["name_encrypted"].as_str())
+        && let Ok(opened) = beebeeb_core::encrypt::decrypt_file_metadata_with_key(key, sealed)
+    {
+        db.set_photo_taken_at(&entry.file_id, opened.taken_ms.map(|ms| ms.div_euclid(1_000)))?;
+    }
+    Ok(())
+}
+
 impl EngineBridge {
     /// The shares asked for from now on are kept until the guard drops ([`KeysOfPass`]).
     pub(super) fn keep_share_keys(&self) -> KeepsShareKeys<'_> {
@@ -1014,6 +1037,7 @@ impl EngineBridge {
                     whole = false;
                     continue;
                 };
+                note_days_of_a_shared_item(&self.db, &child, &entry, child_file_key.as_ref())?;
 
                 let mut is_live = folder_is_live && entry.status != FileStatus::Trashing;
                 if self.is_out_of_the_trash(&entry) && folder_is_live {
@@ -1273,9 +1297,9 @@ impl EngineBridge {
         let folders = share_places::share_folders(&self.db);
         let with_keys: Vec<&str> =
             roots.iter().filter(|root| root.is_folder && !root.claimed).map(|root| root.file_id.as_str()).collect();
-        self.note_shares_together(&folders)?;
+        let together_known = self.note_shares_together(&folders)?;
         self.separate_shares(&with_keys, &active_shared_root_ids, &folders)?;
-        // What the owner of each shared folder calls it. `None`: that was not answered now.
+        // What the owner of each shared folder calls it. `None`: that was not answered now, or its keys do not open.
         let mut names: HashMap<String, Option<String>> = HashMap::new();
         let mut places = HashMap::new();
         for root in &roots {
@@ -1346,11 +1370,11 @@ impl EngineBridge {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&root.file_id);
+                        names.insert(root.file_id.clone(), None);
                         let error = land_error_to_anyhow(e);
                         if !is_no_answer_about_keys(&error) && scope.check().is_ok() {
                             self.db.mark_share_unreadable(&root.file_id)?;
                         } else {
-                            names.insert(root.file_id.clone(), None);
                             every_share &= !folders.can_have(&root.file_id);
                         }
                     }
@@ -1520,9 +1544,10 @@ impl EngineBridge {
             }
         }
 
-        self.settle_shares_together(&folders, &names)?;
+        self.settle_shares_together(&folders, &names, together_known)?;
         // From now on a walk can say of every folder in the container whose it is.
         if every_share {
+            self.db.note_shares_together_known()?;
             self.db.note_shares_listed()?;
         }
 

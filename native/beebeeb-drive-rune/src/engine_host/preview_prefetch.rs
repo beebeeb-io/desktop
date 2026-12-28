@@ -7,7 +7,8 @@
 //! - It waits while sync is paused or the connection is metered (the engine's own hold), and goes on after.
 //! - It stops for good at the store's cap: it never evicts a picture to make room for another.
 //! - It reads the store first: a picture kept for the version in hand is not fetched again.
-//! - It yields to the grid: it starts no fetch while a tile's wish waits or is in flight (fixall C4).
+//! - It yields to the grid: it starts no fetch while a tile's wish waits or is in flight (fixall C4). It fetches at most
+//!   [`LANES`] thumbnails side by side.
 //! - A pass that ended `Done` or `Cap` is not run again for the same session and the same library: a library read
 //!   after every sync check does not walk the store again (fixall C4).
 //!
@@ -47,6 +48,8 @@ const RATE_RUN: usize = 3;
 const LOG_EVERY: usize = 1000;
 /// How long the fill waits before it asks again whether the grid still wants something.
 const GRID_POLL: Duration = Duration::from_millis(50);
+/// How many thumbnails the fill fetches side by side. The budget and the grid's turn hold for them together.
+const LANES: usize = 3;
 
 /// The clock of the fill: a seam so the pacing is tested with no sleep.
 pub trait Clock {
@@ -293,6 +296,7 @@ pub fn start<S: FillSource>(
                 &SystemClock::new(),
                 FETCHES_PER_MINUTE,
                 &grid,
+                LANES,
             )
         }));
         PASSES
@@ -322,6 +326,41 @@ pub fn start<S: FillSource>(
             .ended(session, mark, None, false);
         log("preview fill: could not start the worker");
     }
+}
+
+/// The newest photos while nobody opened Photos yet: their medium thumbnails go into the store, so the first look draws from disk.
+/// One after another, and not while sync is paused, the connection is metered or battery saver is on. Never waits.
+pub fn start_first<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneration, photos: Vec<String>) {
+    // The Photos source's own tests count the requests of a look: nothing is started under test.
+    if cfg!(test) || photos.is_empty() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("preview-first".into()).spawn(move || {
+        let n = first_screen(&*source, session, &photos);
+        log(format!("preview: {n} thumbnails of the first screen"));
+    });
+    if started.is_err() {
+        log("preview: could not start the worker");
+    }
+}
+
+/// How many of `photos` were fetched and kept. Ends at the first refusal that is not this one picture's.
+fn first_screen<S: FillSource>(source: &S, session: SessionGeneration, photos: &[String]) -> usize {
+    let mut kept = 0;
+    for id in photos {
+        if !source.session_is(session) || source.held() {
+            break;
+        }
+        if source.medium_stored(session, id) || source.medium_absent(session, id) {
+            continue;
+        }
+        match source.medium(session, id) {
+            Ok(()) => kept += 1,
+            Err(ThumbRefused::NoThumbnail | ThumbRefused::Unreadable) => {}
+            Err(_) => break,
+        }
+    }
+    kept
 }
 
 /// Why the fill ended.
@@ -462,7 +501,19 @@ fn step<S: FillSource>(
     if !wait_for_grid(source, session, budget.clock, grid) {
         return Step::End(End::SessionEnded);
     }
-    match fetch() {
+    answered(source, session, out, budget, fetch(), count)
+}
+
+/// What one fetch answered: the counts, the 429 rule, and whether the fill ends for it.
+fn answered<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
+    out: &mut Filled,
+    budget: &mut Budget<'_>,
+    answer: Result<(), ThumbRefused>,
+    count: fn(&mut Filled),
+) -> Step {
+    match answer {
         Ok(()) => {
             budget.rate_run = 0;
             count(out);
@@ -492,6 +543,52 @@ fn step<S: FillSource>(
     }
 }
 
+/// Fetches the thumbnails of `batch` side by side and takes the answers in their order.
+fn fetch_batch<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
+    out: &mut Filled,
+    budget: &mut Budget<'_>,
+    grid: &dyn Fn() -> bool,
+    batch: &mut Vec<&FillPhoto>,
+) -> Step {
+    for _ in 0..batch.len() {
+        budget.spend();
+    }
+    // The grid first: nothing is fetched here while a tile on screen waits for its picture.
+    if !wait_for_grid(source, session, budget.clock, grid) {
+        return Step::End(End::SessionEnded);
+    }
+    let photos = std::mem::take(batch);
+    let answers: Vec<Result<(), ThumbRefused>> = match photos[..] {
+        [only] => vec![source.medium(session, &only.id)],
+        _ => std::thread::scope(|scope| {
+            let asked: Vec<_> = photos
+                .iter()
+                .map(|photo| scope.spawn(move || source.medium(session, &photo.id)))
+                .collect();
+            asked
+                .into_iter()
+                .map(|asked| asked.join().unwrap_or(Err(ThumbRefused::Failed)))
+                .collect()
+        }),
+    };
+    // Three 429s of one batch are one refusal of the server, not three in a row.
+    let mut waited = false;
+    for answer in answers {
+        if let Err(refused @ ThumbRefused::RateLimited { .. }) = answer
+            && std::mem::replace(&mut waited, true)
+        {
+            *out.refused.entry(refused.kind()).or_insert(0) += 1;
+            continue;
+        }
+        if let Step::End(end) = answered(source, session, out, budget, answer, |out| out.thumbnails += 1) {
+            return Step::End(end);
+        }
+    }
+    Step::Next
+}
+
 fn progress_line(out: &Filled, n: usize) {
     log(format!(
         "preview fill: {n} photos, {} thumbnails, {} previews, {} already kept, refused [{}]",
@@ -519,10 +616,12 @@ pub fn fill_paced<S: FillSource>(
     clock: &dyn Clock,
     per_minute: usize,
 ) -> Filled {
-    fill_yielding(source, session, photos, poll, clock, per_minute, &|| false)
+    fill_yielding(source, session, photos, poll, clock, per_minute, &|| false, 1)
 }
 
-/// The fill itself. `grid`: a tile's wish waits or is in flight; no fetch is started while it says so.
+/// The fill itself. `grid`: a tile's wish waits or is in flight; no fetch is started while it says so. `lanes`: how many
+/// thumbnails are fetched side by side.
+#[allow(clippy::too_many_arguments)]
 pub fn fill_yielding<S: FillSource>(
     source: &S,
     session: SessionGeneration,
@@ -531,6 +630,7 @@ pub fn fill_yielding<S: FillSource>(
     clock: &dyn Clock,
     per_minute: usize,
     grid: &dyn Fn() -> bool,
+    lanes: usize,
 ) -> Filled {
     let mut out = Filled {
         thumbnails: 0,
@@ -547,6 +647,7 @@ pub fn fill_yielding<S: FillSource>(
     };
     let at_cap = |source: &S| source.usage(session).is_some_and(|(bytes, cap)| bytes >= cap);
     // Phase 1: the medium thumbnail of every photo and video.
+    let mut batch: Vec<&FillPhoto> = Vec::with_capacity(lanes);
     for (n, photo) in photos.iter().enumerate() {
         if !wait_while_held(source, session, poll) {
             out.end = End::SessionEnded;
@@ -565,19 +666,24 @@ pub fn fill_yielding<S: FillSource>(
             *out.refused.entry(ThumbRefused::NoThumbnail.kind()).or_insert(0) += 1;
             continue;
         }
-        if let Step::End(end) = step(
-            source,
-            session,
-            &mut out,
-            &mut budget,
-            grid,
-            stored,
-            || source.medium(session, &photo.id),
-            |out| out.thumbnails += 1,
-        ) {
+        if stored {
+            budget.rate_run = 0;
+            out.kept += 1;
+            continue;
+        }
+        batch.push(photo);
+        if batch.len() >= lanes.max(1)
+            && let Step::End(end) = fetch_batch(source, session, &mut out, &mut budget, grid, &mut batch)
+        {
             out.end = end;
             return out;
         }
+    }
+    if !batch.is_empty()
+        && let Step::End(end) = fetch_batch(source, session, &mut out, &mut budget, grid, &mut batch)
+    {
+        out.end = end;
+        return out;
     }
     // Phase 2: the stored previews of the newest photos.
     let states = match source.preview_states(session) {
@@ -843,7 +949,7 @@ mod tests {
         // A tile's wish waits (or is in flight) for the first three seconds.
         let busy_until = Duration::from_secs(3);
         let grid = || clock.now() < busy_until;
-        let out = fill_yielding(&fake, session(), &photos(20), Duration::ZERO, clock, 1000, &grid);
+        let out = fill_yielding(&fake, session(), &photos(20), Duration::ZERO, clock, 1000, &grid, 1);
         assert_eq!((out.thumbnails, out.end), (20, End::Done));
         let times = fake.times.lock().unwrap();
         assert_eq!(
@@ -866,7 +972,7 @@ mod tests {
             let from = *from.lock().unwrap().get_or_insert(clock.now());
             clock.now() < from + Duration::from_secs(2)
         };
-        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &grid);
+        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &grid, 1);
         assert_eq!((out.thumbnails, out.end), (10, End::Done));
         let times = fake.times.lock().unwrap();
         assert_eq!(times[4], Duration::ZERO);
@@ -879,7 +985,7 @@ mod tests {
         let mut fake = Fake::new(clock);
         fake.stored = (0..50).map(|i| format!("p{i}")).collect();
         // The grid never stops asking: a pass over a filled store still ends, with no fetch.
-        let out = fill_yielding(&fake, session(), &photos(50), Duration::ZERO, clock, 1000, &|| true);
+        let out = fill_yielding(&fake, session(), &photos(50), Duration::ZERO, clock, 1000, &|| true, 1);
         assert_eq!((out.kept, out.end), (50, End::Done));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     }
@@ -891,7 +997,7 @@ mod tests {
             session_ends_at: 10,
             ..Fake::new(clock)
         };
-        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &|| true);
+        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &|| true, 1);
         assert_eq!(out.end, End::SessionEnded);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     }
@@ -989,5 +1095,60 @@ mod tests {
         let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::SessionEnded);
         assert!(clock.now() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_batch_that_the_server_refuses_with_429_waits_once() {
+        let clock = clock();
+        // The first three are fetched; the two batches after them are refused whole.
+        let fake = Fake {
+            refuse_from: 3,
+            ..Fake::new(clock)
+        };
+        let out = fill_yielding(&fake, session(), &photos(9), Duration::ZERO, clock, 1000, &|| false, 3);
+        assert_eq!((out.thumbnails, out.end), (3, End::Done));
+        assert_eq!(out.refused.get("rate limited"), Some(&6));
+        assert_eq!(clock.now(), RATE_WAIT * 2);
+    }
+
+    #[test]
+    fn three_side_by_side_hold_to_the_same_budget() {
+        let clock = clock();
+        let fake = Fake::new(clock);
+        let out = fill_yielding(&fake, session(), &photos(600), Duration::ZERO, clock, 60, &|| false, 3);
+        assert_eq!((out.thumbnails, out.end), (600, End::Done));
+        let times = fake.times.lock().unwrap();
+        assert_eq!(times.iter().filter(|t| **t < WINDOW).count(), 60);
+        // Any sliding minute holds at most 60.
+        for (i, t) in times.iter().enumerate() {
+            assert!(times.iter().skip(i).take_while(|u| **u - *t < WINDOW).count() <= 60);
+        }
+    }
+
+    fn ids(n: usize) -> Vec<String> {
+        photos(n).into_iter().map(|photo| photo.id).collect()
+    }
+
+    #[test]
+    fn the_first_screen_asks_only_for_what_is_not_here_and_may_exist() {
+        let clock = clock();
+        let mut fake = Fake::new(clock);
+        fake.stored = HashSet::from(["p1".to_owned()]);
+        fake.absent = HashSet::from(["p3".to_owned()]);
+        assert_eq!(first_screen(&fake, session(), &ids(5)), 3);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_first_screen_ends_at_the_first_ask_without_a_connection() {
+        let clock = clock();
+        let fake = Fake {
+            refuse_from: 0,
+            refuse_with: ThumbRefused::Offline,
+            ..Fake::new(clock)
+        };
+        assert_eq!(first_screen(&fake, session(), &ids(5)), 0);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }
 }

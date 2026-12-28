@@ -40,4 +40,4 @@ Modules 68–102, sorted by path.
 | `macos_downloaded.rs` | dm-65: what Beebeeb holds on a Mac, from the File Provider itself. | — |
 | `media.rs` | The player's bytes from the engine. | ImageRefusal (4) |
 | `media_tests.rs` | Slice M7: `EngineViewerSource` playing, against an engine of the test's own (`World`), a real `PlayerHandle` and a helper that is a fake (`F | — |
-| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (11), EngineGlobalSource (2), EngineTraySource (5) |
+| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (13), EngineGlobalSource (2), EngineTraySource (5) |

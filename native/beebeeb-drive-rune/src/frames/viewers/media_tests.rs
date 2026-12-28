@@ -385,6 +385,166 @@ fn a_photo_steps_through_its_folder_and_back_returns_to_the_list() {
     assert!(calls.borrow().is_empty());
 }
 
+/// The names of the folder the walk is through, by id: three photos, a text file and one more photo.
+const WALK: [(&str, &str); 5] = [
+    ("w-1", "Invented one.jpg"),
+    ("w-2", "Invented two.jpg"),
+    ("w-3", "Invented three.jpg"),
+    ("w-text", "Invented notes.txt"),
+    ("w-4", "Invented four.jpg"),
+];
+
+/// Photos without a strip of their own, as the engine's are.
+struct Walk {
+    /// Every photo is still on its way.
+    reading: bool,
+    /// The file that is not in Beebeeb any more.
+    gone: Option<&'static str>,
+    calls: Calls,
+}
+
+impl ViewerSource for Walk {
+    fn open(&mut self, id: &str) -> Result<OpenFile, OpenError> {
+        if self.gone == Some(id) {
+            return Err(OpenError::NotFound);
+        }
+        let name = WALK.iter().find(|(known, _)| *known == id).map_or("Invented other.jpg", |(_, name)| *name);
+        let body = if self.reading {
+            Body::Decrypting { done: 0, total: 10 }
+        } else {
+            Body::Photo(super::kinds::PhotoDoc {
+                pill: None,
+                note: String::new(),
+                strip: Vec::new(),
+            })
+        };
+        Ok(OpenFile {
+            id: id.to_string(),
+            path: vec!["Files".into()],
+            name: name.to_string(),
+            facts: "Photo".into(),
+            version: 1,
+            body,
+            details: super::source::Details::default(),
+            newer: None,
+        })
+    }
+    fn poll(&mut self, _: &str) -> Option<Body> {
+        None
+    }
+    fn cancel(&mut self, _: &str) {}
+    fn retry(&mut self, id: &str) -> Result<OpenFile, OpenError> {
+        self.open(id)
+    }
+    fn ahead(&mut self, ids: Vec<String>) {
+        self.calls.borrow_mut().push(format!("ahead {}", ids.join(" ")));
+    }
+}
+
+/// A window on the folder of [`WALK`], with `file` open.
+fn walk(file: &str, reading: bool, gone: Option<&'static str>) -> (Runtime<State>, Calls) {
+    let calls = Calls::default();
+    let mut state = init();
+    state.listing.items = WALK.iter().map(|(id, name)| item(id, name)).collect();
+    let for_source = calls.clone();
+    super::wire(
+        &mut state,
+        Box::new(move || {
+            Box::new(Walk {
+                reading,
+                gone,
+                calls: for_source.clone(),
+            })
+        }),
+    );
+    assert!(super::open(&mut state, file));
+    (runtime_of(state, false), calls)
+}
+
+fn open_id(rt: &Runtime<State>) -> &str {
+    &viewer(rt).file.id
+}
+
+#[test]
+fn the_arrows_walk_the_photos_of_the_folder_on_screen() {
+    let (mut rt, _) = walk("w-2", false, None);
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-3");
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-4", "the text file is walked over");
+    press(&mut rt, Key::Left);
+    assert_eq!(open_id(&rt), "w-3");
+    press(&mut rt, Key::Home);
+    assert_eq!(open_id(&rt), "w-1");
+    press(&mut rt, Key::End);
+    assert_eq!(open_id(&rt), "w-4");
+    // At the end the key is still the photo's, and nothing moves.
+    for key in [Key::Right, Key::End] {
+        let ev = KeyEvent { key, mods: Mods::default() };
+        assert!(super::media::on_key(&mut rt.state, &ev));
+        assert_eq!(open_id(&rt), "w-4");
+    }
+}
+
+#[test]
+fn the_strip_shows_the_open_photo_and_its_neighbours() {
+    let (mut rt, _) = walk("w-2", false, None);
+    let names = |rt: &Runtime<State>| -> Vec<String> {
+        (0..4).filter_map(|i| info(rt, &format!("gallery-{i}")).label).collect()
+    };
+    let photos = ["Invented one.jpg", "Invented two.jpg", "Invented three.jpg", "Invented four.jpg"];
+    assert_eq!(names(&rt), photos);
+    assert!(!has(&rt, "gallery-4"));
+    assert_eq!(info(&rt, "gallery-1").target[2], 52.0, "the open one is the wide one");
+    click(&mut rt, "gallery-3");
+    assert_eq!(open_id(&rt), "w-4");
+    assert_eq!(info(&rt, "gallery-3").target[2], 52.0);
+
+    // Not of the folder on screen: no strip, and no empty band where it would be.
+    let (rt, calls) = walk("w-elsewhere", false, None);
+    assert!(has(&rt, "photo") && !has(&rt, "gallery"));
+    assert!(calls.borrow().is_empty(), "no neighbours to ask for");
+}
+
+#[test]
+fn the_neighbours_are_asked_for_once_per_photo() {
+    let (mut rt, calls) = walk("w-2", false, None);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(*calls.borrow(), ["ahead w-3 w-1"]);
+    press(&mut rt, Key::Right);
+    assert_eq!(*calls.borrow(), ["ahead w-3 w-1", "ahead w-4 w-2"]);
+}
+
+#[test]
+fn the_walk_goes_on_past_a_photo_that_is_not_shown() {
+    // Still on its way.
+    let (mut rt, calls) = walk("w-1", true, None);
+    press(&mut rt, Key::Right);
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-3");
+    assert!(matches!(viewer(&rt).file.body, Body::Decrypting { .. }));
+    assert!(calls.borrow().is_empty(), "nothing is asked ahead of a photo that is not here");
+
+    // Not in Beebeeb any more: it says so in its place, and its row is still where the walk goes on from.
+    let (mut rt, _) = walk("w-2", false, Some("w-3"));
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-3");
+    assert_eq!(viewer(&rt).file.body, Body::Stopped(super::source::Stopped::Gone));
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-4");
+}
+
+#[test]
+fn the_details_panel_stays_open_from_photo_to_photo() {
+    let (mut rt, _) = walk("w-1", false, None);
+    click(&mut rt, "action-2");
+    assert!(viewer(&rt).show_details);
+    press(&mut rt, Key::Right);
+    assert_eq!(open_id(&rt), "w-2");
+    assert!(viewer(&rt).show_details);
+}
+
 #[test]
 fn a_photos_actions_share_keep_offline_show_details_and_trash() {
     let (mut rt, calls) = recording(board::RAW);

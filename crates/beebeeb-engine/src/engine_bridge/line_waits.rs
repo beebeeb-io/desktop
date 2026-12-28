@@ -1,8 +1,8 @@
 //! Changes that wait for the line. Without a connection each try of a queued change fails, and the wait for the next one
 //! grows to a quarter of an hour ([`retry_delay_seconds`]). Once the line is back those changes are due at once.
 //!
-//! In memory only: after a start they wait for their own time, as before. Nothing here writes the queue, and the count of
-//! their tries stays. Must not: name a change whose last try got an answer, a refusal or a 5xx (its wait is meant).
+//! In memory only; a start finds them by the word in their row (`WAITS_FOR_LINE`). Nothing here writes the queue, and the
+//! count of their tries stays. Must not: name a change whose last try got an answer, a refusal or a 5xx (its wait is meant).
 
 use super::*;
 use crate::link_health::{LinkReason, classify_error};
@@ -23,9 +23,14 @@ fn line_waits() -> MutexGuard<'static, LineWaits> {
     LINE_WAITS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a try that failed with `error` got no answer: no connection, or one that broke off. Not a refusal or a 5xx.
+pub(super) fn is_the_line(error: &anyhow::Error) -> bool {
+    classify_error(error).is_some_and(|failure| !matches!(failure.reason, LinkReason::Http5xx(_)))
+}
+
 /// A try of `op_id` failed with `error`, and the next one is at `next_retry_at`.
 pub(super) fn note_failed_try(op_id: &str, error: &anyhow::Error, next_retry_at: i64) {
-    if classify_error(error).is_some_and(|failure| !matches!(failure.reason, LinkReason::Http5xx(_))) {
+    if is_the_line(error) {
         line_waits().waiting.insert(op_id.to_string(), next_retry_at);
     }
 }

@@ -91,6 +91,7 @@ pub(super) fn forget() {
     // `try_with`: also while the thread itself ends.
     let _ = COLOURS.try_with(|c| c.take());
     let _ = RUNS.try_with(|c| c.take());
+    editor_find_bar::forget();
     live_md::forget();
     live_html::forget();
     live_json::forget();

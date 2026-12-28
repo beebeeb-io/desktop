@@ -236,6 +236,18 @@ fn a_side_a_pixel_count_and_an_animations_total_each_have_their_own_limit() {
     assert!(check(&png_header(8_000, 6_000, None)).is_ok());
 }
 
+#[test]
+fn a_jpeg_over_the_limits_may_be_drawn_from_half_its_size_within_its_own() {
+    let half = |bytes: Vec<u8>| {
+        let Err(Refused::TooBig(declared)) = check(&bytes) else { panic!("over the limits") };
+        only_at_half(&bytes, declared)
+    };
+    assert!(half(jpeg_header(12_000, 9_000, 0xC0)), "108 megapixels");
+    assert!(!half(jpeg_header(17_000, 100, 0xC0)), "a side");
+    assert!(!half(jpeg_header(16_000, 8_000, 0xC0)), "the pixels");
+    assert!(!half(png_header(12_000, 9_000, None)), "not a JPEG");
+}
+
 /// A lossy bitstream's first bytes, stating `width` x `height`.
 fn lossy(width: u16, height: u16) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 0x9D, 0x01, 0x2A];

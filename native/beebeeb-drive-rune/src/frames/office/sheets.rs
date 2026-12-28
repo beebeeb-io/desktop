@@ -14,7 +14,6 @@
 //! `sh-corner`, `sh-col-<C>` and `sh-row-<R>` (the headers), `sh-cell-<R>-<C>` and its text `sh-cell-<R>-<C>-t`
 //! (zero-based), `sh-tab-<I>`, `vbar` (zoom, Open in another app…), and `st-<N>` (the status line's parts, numbered as the other Office frames').
 
-use std::collections::HashMap;
 use std::fmt;
 
 use rune::tok::Family;
@@ -37,6 +36,10 @@ use super::states::QUIET_LINE;
 
 #[path = "sheets_fixture.rs"]
 pub mod sheets_fixture;
+
+#[path = "sheets_cells.rs"]
+mod sheets_cells;
+pub use sheets_cells::{BLOCK_COLS, BLOCK_ROWS, Cells};
 
 /// The group's board frames and the scene that shows each (`frames::scenes`).
 pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
@@ -92,9 +95,8 @@ pub struct SheetView {
     /// Points, one per column / row drawn.
     pub col_widths: Vec<f32>,
     pub row_heights: Vec<f32>,
-    pub cells: Vec<CellText>,
-    /// The blocks of the open sheet that are here, corners included; an empty cell has no entry in `cells`, so only this tells it from one not read yet. `None`: all of it is here (the board).
-    pub read: Option<Vec<(Cell, Cell)>>,
+    /// The cells that are here, and which places they cover: an empty cell is not in it.
+    pub cells: Cells,
     /// The selected range, corners in any order. `None`: nothing selected (the status shows no figures).
     pub selection: Option<(Cell, Cell)>,
     pub current: Cell,
@@ -139,13 +141,7 @@ impl SheetView {
         for tab in &mut self.tabs {
             tab.zeroize();
         }
-        for cell in &mut self.cells {
-            cell.text.zeroize();
-            if let Some(f) = cell.formula.as_mut() {
-                f.zeroize();
-            }
-            cell.value = None;
-        }
+        self.cells.clear();
         self.formula.zeroize();
         self.selection = None;
     }
@@ -198,13 +194,9 @@ fn number(text: &str) -> Option<f64> {
 /// The figures of the selection; `None` without a selection.
 pub fn stats(view: &SheetView) -> Option<Stats> {
     let (a, b) = view.selection?;
-    let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
-    let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+    let (r0, r1, c0, c1) = bounds((a, b));
     let mut out = Stats { sum: 0.0, count: 0 };
-    for cell in &view.cells {
-        if cell.row < r0 || cell.row > r1 || cell.col < c0 || cell.col > c1 {
-            continue;
-        }
+    for cell in view.cells.in_rect(r0, r1, c0, c1) {
         if let Some(v) = cell.value.or_else(|| number(&cell.text)) {
             out.sum += v;
             out.count += 1;
@@ -213,60 +205,44 @@ pub fn stats(view: &SheetView) -> Option<Stats> {
     Some(out)
 }
 
-/// What is left of `block` without `cut`: at most four blocks.
-pub(crate) fn without(block: (Cell, Cell), cut: (Cell, Cell)) -> Vec<(Cell, Cell)> {
-    let (a, b) = block;
-    let (c, d) = cut;
-    if a.row > d.row || c.row > b.row || a.col > d.col || c.col > b.col {
-        return vec![block];
-    }
-    let mut out = Vec::new();
-    if a.row < c.row {
-        out.push((a, Cell { row: c.row - 1, col: b.col }));
-    }
-    if d.row < b.row {
-        out.push((Cell { row: d.row + 1, col: a.col }, b));
-    }
-    let (r0, r1) = (a.row.max(c.row), b.row.min(d.row));
-    if r0 <= r1 {
-        if a.col < c.col {
-            out.push((Cell { row: r0, col: a.col }, Cell { row: r1, col: c.col - 1 }));
-        }
-        if d.col < b.col {
-            out.push((Cell { row: r0, col: d.col + 1 }, Cell { row: r1, col: b.col }));
-        }
-    }
-    out
+/// What the status line can say of the selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Figures {
+    Whole(Stats),
+    /// Some of its cells are still to come.
+    Adding,
+    /// More cells than are fetched for a sum.
+    TooMany,
 }
 
-/// Whether every cell of the selection is here: no selection, or all of it is held.
-fn all_read(view: &SheetView) -> bool {
-    let Some((a, b)) = view.selection else {
-        return true;
-    };
-    let Some(read) = &view.read else {
-        return true;
-    };
-    let (rows, cols) = view.extent;
-    if rows == 0 || cols == 0 {
-        return true;
+/// The most blocks a selection may touch for its cells to be fetched: 131,072 rows of one to eight columns.
+const FIGURES_BLOCKS: u64 = 4_096;
+
+/// The selection cut to the sheet, as (first row, first column, rows, columns); `None`: nothing of the sheet is selected.
+fn selected(view: &SheetView) -> Option<(u32, u32, u32, u32)> {
+    let (r0, r1, c0, c1) = bounds(view.selection?);
+    let (r1, c1) = (r1.min(view.extent.0.checked_sub(1)?), c1.min(view.extent.1.checked_sub(1)?));
+    (r0 <= r1 && c0 <= c1).then(|| (r0, c0, r1 - r0 + 1, c1 - c0 + 1))
+}
+
+/// Why the selection has no figures: some of its cells are not here ([`Figures::Adding`], [`Figures::TooMany`]). `None`:
+/// all of them are, or nothing is selected.
+pub(crate) fn waiting(view: &SheetView) -> Option<Figures> {
+    let (row, col, rows, cols) = selected(view)?;
+    if view.cells.holds(row, col, rows, cols) {
+        return None;
     }
-    let first = Cell { row: a.row.min(b.row), col: a.col.min(b.col) };
-    let last = Cell {
-        row: a.row.max(b.row).min(rows - 1),
-        col: a.col.max(b.col).min(cols - 1),
-    };
-    if first.row > last.row || first.col > last.col {
-        return true;
+    let blocks = |first: u32, len: u32, of: u32| u64::from((first + len - 1) / of - first / of + 1);
+    if blocks(row, rows, BLOCK_ROWS) * blocks(col, cols, BLOCK_COLS) > FIGURES_BLOCKS {
+        Some(Figures::TooMany)
+    } else {
+        Some(Figures::Adding)
     }
-    let mut open = vec![(first, last)];
-    for block in read {
-        open = open.into_iter().flat_map(|o| without(o, *block)).collect();
-        if open.is_empty() {
-            return true;
-        }
-    }
-    false
+}
+
+/// The figures of the selection, never of a part of it; `None` without a selection.
+pub fn figures(view: &SheetView) -> Option<Figures> {
+    waiting(view).or_else(|| stats(view).map(Figures::Whole))
 }
 
 /// `13220` as "13,220".
@@ -293,20 +269,24 @@ fn figure(v: f64) -> String {
     format!("{sign}{}.{:02}", grouped(hundredths / 100), hundredths % 100)
 }
 
-/// The words of the status line's left side, in order: where the sheet is, then the selection's figures. No figures
-/// while a selected cell is not read yet: they would be too low.
+/// The words of the status line's left side, in order: where the sheet is, then the selection's figures. While some of
+/// its cells are still to come: "Adding up", and for a selection too large to fetch: "Too many cells to add up". A figure
+/// of a part would be too low.
 pub fn status_words(view: &SheetView) -> Vec<String> {
     let sheets = view.tabs.len().saturating_add(view.more.unnamed as usize);
     let mut words = vec![format!("Sheet {} of {}", view.active + 1, sheets.max(1))];
-    if let Some(stats) = stats(view).filter(|_| all_read(view)) {
-        match stats.average() {
+    match figures(view) {
+        Some(Figures::Whole(stats)) => match stats.average() {
             Some(avg) => {
                 words.push(format!("Sum {}", figure(stats.sum)));
                 words.push(format!("Average {}", figure(avg)));
                 words.push(format!("Count {}", stats.count));
             }
             None => words.push("Count 0".to_string()),
-        }
+        },
+        Some(Figures::Adding) => words.push("Adding up\u{2026}".to_string()),
+        Some(Figures::TooMany) => words.push("Too many cells to add up".to_string()),
+        None => {}
     }
     words
 }
@@ -353,10 +333,7 @@ fn fitted(key: impl Into<String>, words: &str, style: TextStyle, color: rune::Co
 
 /// What the formula bar says of the current cell: its formula, else what the host prepared, else the cell's own text.
 pub fn formula_text(view: &SheetView) -> String {
-    let here = view
-        .cells
-        .iter()
-        .find(|c| c.row == view.current.row && c.col == view.current.col);
+    let here = view.cells.at(view.current.row, view.current.col);
     if let Some(f) = here.and_then(|c| c.formula.as_ref()) {
         return f.clone();
     }
@@ -610,15 +587,6 @@ fn anchors_of(view: &SheetView, shown: &Shown, live: Option<&Live>, t: &Theme) -
 
 /// The grid: the corner and the column letters, then each row with its number and its cells.
 fn grid(view: &SheetView, shown: &Shown, anchors: El, layer: Option<El>, t: &Theme) -> El {
-    // Only the cells on a drawn row and column are indexed: a sheet held at its cell cap costs a scan, not 65,536 inserts.
-    let (rows_in, cols_in): (std::collections::HashSet<u32>, std::collections::HashSet<u32>) =
-        (shown.rows.iter().copied().collect(), shown.cols.iter().copied().collect());
-    let by_place: HashMap<(u32, u32), &CellText> = view
-        .cells
-        .iter()
-        .filter(|c| rows_in.contains(&c.row) && cols_in.contains(&c.col))
-        .map(|c| ((c.row, c.col), c))
-        .collect();
     let width = |c: u32| view.col_widths.get(c as usize).copied().unwrap_or(0.0);
     let merges = MergesShown::of(view, &shown.rows, &shown.cols, width);
     let selected = view.selection.map(bounds);
@@ -696,10 +664,11 @@ fn grid(view: &SheetView, shown: &Shown, anchors: El, layer: Option<El>, t: &The
                 }
             };
             let here = Cell { row: r, col: c };
+            let text = view.cells.at(r, c);
             let mut cell = row()
                 .key(format!("sh-cell-{r}-{c}"))
                 .role("gridcell")
-                .label(match by_place.get(&(r, c)) {
+                .label(match text {
                     Some(text) => format!("{}, {}", a1(here), text.text),
                     None => format!("{}, empty", a1(here)),
                 })
@@ -718,7 +687,7 @@ fn grid(view: &SheetView, shown: &Shown, anchors: El, layer: Option<El>, t: &The
                 cell.border_sides([0.0, kit::HAIR, under, 0.0], t.separator)
                     .border_layout()
             };
-            if let Some(text) = by_place.get(&(r, c)) {
+            if let Some(text) = text {
                 // The board sets figures (the right-aligned cells) in mono 11.5, words in sans 12.
                 let style = match (text.right_aligned, text.bold) {
                     (true, true) => CELL_MONO_BOLD,
@@ -869,7 +838,8 @@ pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, view: &SheetView) -> El {
 }
 
 /// The window of a workbook the Office engine renders: the grid from the first row and column in view, the cells in
-/// view and one screen more asked of the source each frame, the charts and pictures at their places.
+/// view and one screen more on every side asked of the source each frame, then what is still to come of the selection, the
+/// charts and pictures at their places.
 pub fn window_live(
     s: &State,
     cx: &mut Cx<State>,
@@ -879,7 +849,18 @@ pub fn window_live(
     cells: &dyn Fn(u32, u32, u32, u32, u32),
 ) -> El {
     let shown = Shown::from_top_left(view, live.screen);
-    for (row, col, rows, cols) in asks(view, &shown, live.screen) {
+    let drawn = asks(view, &shown, live.screen);
+    let waiting = waiting(view);
+    // A selection that is not added up has no cells to keep for it.
+    let keep = view.selection.filter(|_| waiting != Some(Figures::TooMany));
+    view.cells.look(view.top_left, keep, drawn.clone());
+    for (row, col, rows, cols) in drawn {
+        cells(view.sheet, row, col, rows, cols);
+    }
+    // The selection's cells, one ask at a time: the answer draws again and asks the next.
+    if waiting == Some(Figures::Adding)
+        && let Some((row, col, rows, cols)) = selected(view).and_then(|(r, c, h, w)| view.cells.missing(r, c, h, w))
+    {
         cells(view.sheet, row, col, rows, cols);
     }
     window_with(s, cx, ui, view, &shown, Some(live))
@@ -887,15 +868,26 @@ pub fn window_live(
 
 /// The blocks of cells one frame asks, as (first row, first column, rows, columns): the frozen block first (the corner,
 /// then the frozen rows across the scrolled columns, then the frozen columns down the scrolled rows), then the cells in
-/// view and one screen more. Together at most `MAX_DRAWN_CELLS` cells, the earlier blocks keeping theirs.
+/// view and one screen more below and to the right, then the screen above and the screen to the left. Together at most
+/// `MAX_DRAWN_CELLS` cells, the earlier blocks keeping theirs.
 fn asks(view: &SheetView, shown: &Shown, screen: (f32, f32)) -> Vec<(u32, u32, u32, u32)> {
     let (rows, cols) = fit(view, screen);
     let (r0, c0) = (view.top_left.row, view.top_left.col);
     let (fr, fc) = (shown.rows.frozen_walked(), shown.cols.frozen_walked());
     let (sr, sc) = (rows.saturating_mul(2), cols.saturating_mul(2));
+    // Where the screen above and the screen to the left begin: never inside the frozen block, which is asked already.
+    let up = r0.saturating_sub(rows).max(fr).min(r0);
+    let back = c0.saturating_sub(cols).max(fc).min(c0);
     let mut left = MAX_DRAWN_CELLS as u64;
     let mut out = Vec::new();
-    for (row, col, h, w) in [(0, 0, fr, fc), (0, c0, fr, sc), (r0, 0, sr, fc), (r0, c0, sr, sc)] {
+    for (row, col, h, w) in [
+        (0, 0, fr, fc),
+        (0, c0, fr, sc),
+        (r0, 0, sr, fc),
+        (r0, c0, sr, sc),
+        (up, c0, r0 - up, sc),
+        (r0, back, sr, c0 - back),
+    ] {
         if h == 0 || w == 0 || left == 0 {
             continue;
         }

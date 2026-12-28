@@ -367,6 +367,30 @@ fn the_go_list_names_the_keys_the_view_menu_has_on_a_mac() {
     assert_eq!(said("Enclosing folder"), "\u{2318}\u{2191}");
 }
 
+/// The lines the board gives in other words than keys, or with a key a Mac has in use.
+#[cfg(target_os = "macos")]
+#[test]
+fn hide_quit_and_new_slide_say_what_works_on_a_mac() {
+    let rows = || [APP, WINDOW, EDITOR].into_iter().flat_map(|lists| lists.iter().flat_map(|list| list.commands));
+    let said = |name: &str| {
+        rows()
+            .find(|(command, _)| *command == name)
+            .map(|(_, home)| shortcuts::os_text(home))
+            .unwrap_or_else(|| panic!("{name} is listed"))
+    };
+    assert_eq!(said("Hide Beebeeb"), "\u{2318}H");
+    assert_eq!(said("Quit Beebeeb"), "\u{2318}Q");
+    assert_eq!(said("New slide"), "ribbon: Home");
+    for (name, home) in rows() {
+        // The key itself, not a name that begins with its letter (Zoom out's "Minus").
+        let keys = shortcuts::os_text(home);
+        let takes_m = keys
+            .split(|c: char| !(c.is_alphanumeric() || c == '\u{2318}'))
+            .any(|key| key == "\u{2318}M");
+        assert!(*name == "Minimize" || !takes_m, "{name}: {home}");
+    }
+}
+
 /// A key in the list does something: the ones no handler takes are not listed.
 #[test]
 fn no_command_is_listed_with_a_key_that_does_nothing() {

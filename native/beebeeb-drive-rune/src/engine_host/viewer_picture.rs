@@ -7,7 +7,8 @@
 //! - a file that is not a PNG, a JPEG, a GIF or a WebP BY ITS CONTENT (whatever its name says) is not handed to
 //!   a decoder at all: the toolkit picks a decoder by content, and only these four are the viewer's;
 //! - a side over [`SIDE_MAX`], more pixels than [`PIXELS_MAX`], or (an animation) more decoded bytes over all
-//!   frames than [`DECODED_BYTES_MAX`] is refused with the figures, for the view to say.
+//!   frames than [`DECODED_BYTES_MAX`] is refused with the figures, for the view to say. A JPEG over the first two is
+//!   still drawn from half its size, within limits of its own ([`only_at_half`]).
 //!
 //! The decode itself cannot be stopped part-way (the toolkit has no call for it). It is bounded by the limits
 //! here; the worker asks whether it was cancelled before it starts one and drops the pixels after one that was.
@@ -20,6 +21,11 @@ pub const SIDE_MAX: u32 = 8192;
 pub const PIXELS_MAX: u64 = 50_000_000;
 /// The most decoded bytes over every frame of an animation (RGBA, 4 bytes a pixel).
 pub const DECODED_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+/// The longest side of a JPEG that is read at half its size.
+pub const HALVED_SIDE_MAX: u32 = 16_384;
+/// And its most pixels.
+pub const HALVED_PIXELS_MAX: u64 = 120_000_000;
 
 /// What a picture's header declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +50,15 @@ impl Declared {
             && self.width.max(self.height) > HALVED_OVER
             && u64::from(self.width) * u64::from(self.height) > HALVED_PIXELS
     }
+}
+
+/// Whether a picture [`check`] says is too big may be drawn from half its size: a JPEG by its content, a still, and
+/// within [`HALVED_SIDE_MAX`] and [`HALVED_PIXELS_MAX`] (the photos of 100 megapixels a phone makes).
+pub fn only_at_half(bytes: &[u8], declared: Declared) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && declared.frames == 1
+        && declared.width.max(declared.height) <= HALVED_SIDE_MAX
+        && u64::from(declared.width) * u64::from(declared.height) <= HALVED_PIXELS_MAX
 }
 
 /// Why a file is not decoded.

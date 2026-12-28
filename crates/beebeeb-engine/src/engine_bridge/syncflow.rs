@@ -1848,6 +1848,18 @@ fn apply_snapshot_rows(
     batch.finish()?;
     progress.phase("prune");
 
+    // The server's change log never gets shorter: a list older than what is known here means its data was put back from a
+    // copy. What that list does not name was not deleted by anyone, and the copy here may be the last one: it stays.
+    let went_back = bridge.db().get_sync_cursor()?.is_some_and(|cursor| cursor > snapshot.seq_id);
+    let stays = bridge.db().stay_without_the_list(&seen, went_back)?;
+    if went_back {
+        tracing::warn!(count = stays.len(), "sync_tick: the server went back; what its list does not name stays here");
+    }
+    // An empty list stays empty: `prune_absent` takes nothing away on one.
+    if !seen.is_empty() {
+        seen.extend(stays);
+    }
+
     // Deletion reconciliation: anything in the local own-tree the snapshot did
     // NOT mention was deleted/trashed server-side. `prune_absent` excludes shared
     // rows, rows with a pending upload/op, rows touched at/after the snapshot

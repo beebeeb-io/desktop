@@ -1,6 +1,30 @@
 //! Opening the database and its schema migration (split out of `state_db.rs`).
 
 use super::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+/// What the schema of a database looked like right after this process brought it up to date: SQLite's own count of
+/// changes to it, and how much of it there is.
+type SchemaMark = (i64, i64, i64);
+
+/// By path. A new file at the same path counts from nought again, so it is never taken for the one before it.
+static BROUGHT_UP: LazyLock<Mutex<HashMap<PathBuf, SchemaMark>>> = LazyLock::new(Default::default);
+
+/// Held for one look or one note, never over SQLite.
+fn brought_up() -> MutexGuard<'static, HashMap<PathBuf, SchemaMark>> {
+    BROUGHT_UP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn schema_mark(conn: &Connection) -> Result<SchemaMark> {
+    let changes = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(sql)), 0) FROM sqlite_master",
+        [],
+        |row| Ok((changes, row.get(0)?, row.get(1)?)),
+    )
+}
 
 /// Tests only: how many read-write opens ([`StateDb::open`]) this process has started.
 #[cfg(any(test, feature = "test-support"))]
@@ -12,16 +36,16 @@ static READ_WRITE_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub(crate) const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl StateDb {
-    /// Tests only: how many read-write opens this process has started (each is the journal mode, a write lock and the
-    /// schema migration). A proof counts them around a path that must only read.
+    /// Tests only: how many read-write opens this process has started (each sets the journal mode; the write
+    /// lock and the schema migration belong to the first of a file). A proof counts them around a path that must only read.
     #[cfg(any(test, feature = "test-support"))]
     pub fn read_write_opens() -> u64 {
         READ_WRITE_OPENS.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Open or create the state database at `path`. Idempotent — the
-    /// schema migration uses `CREATE TABLE IF NOT EXISTS` so re-opens
-    /// are cheap.
+    /// schema migration uses `CREATE TABLE IF NOT EXISTS`, and a re-open
+    /// in the same run finds its schema as it was left and skips it.
     ///
     /// Task 2488: `pub` only with the `direct-state-db` feature (the Tauri shell, tests). Without it the constructor
     /// is the crate's own, and a shell reaches the local state through `app::Engine::local_state` alone.
@@ -58,12 +82,26 @@ impl StateDb {
         // ... ADD COLUMN`, with no transaction around them — and the second ALTER returned "duplicate column
         // name: fetched_min_version" (macOS CI, 2026-10-29, `a_sign_out_leaves_no_account_row_and_no_owner`).
         // A second opener now waits on the busy timeout above for this transaction, then finds the schema done.
-        {
+        // Once per file and run: a later opening finds the schema as this process left it and takes no lock.
+        let known = brought_up().get(path).copied();
+        if known.is_none() || schema_mark(&conn).ok() != known {
             let migration = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             Self::migrate_schema(&migration)?;
+            // Read before the commit, so no other connection comes in between. One that cannot be read is not kept,
+            // and the next opening migrates again.
+            let mark = schema_mark(&migration).ok();
             migration.commit()?;
+            match mark {
+                Some(mark) => brought_up().insert(path.to_path_buf(), mark),
+                None => brought_up().remove(path),
+            };
         }
         Ok(Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0)))
+    }
+    /// Tests only: the next opening of `path` is the first of a new run.
+    #[cfg(test)]
+    pub(crate) fn forget_brought_up(path: &Path) {
+        brought_up().remove(path);
     }
     /// Whether the database at `path` has the form an older version gave it: a column or an index of today's schema is
     /// missing, so the next [`StateDb::open`] writes them, which takes a while on a large library. Reads only. No
@@ -756,6 +794,8 @@ impl StateDb {
         ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
+        // Only for the sessions of an older version, so once per run is enough: `put_upload_resume_claimed` and
+        // `put_upload_resume` write the journal in the same step as the session.
         conn.execute(
             // LD-0113: never a queued backup source (the `staged_payloads` trigger would abort the open itself).
             "INSERT OR IGNORE INTO staged_payloads(path, completed) SELECT payload_path, 0 FROM upload_resume
@@ -772,7 +812,7 @@ impl StateDb {
     ///
     /// - a backup op never has a `payload_path`, and only a backup op has a `source_path`;
     /// - no backup op ever gets an `upload_resume` row (its `payload_path` is copied into the staged-copy journal at
-    ///   every open, above) or an `upload_finalizations` row (finalization unlinks its `payload_path`);
+    ///   the first open of a run, above) or an `upload_finalizations` row (finalization unlinks its `payload_path`);
     /// - the staged-copy journal never names the source of a queued backup op.
     ///
     /// A backup session persists in `backup_upload_resume`, which has no path column at all. `backup_records` is what
@@ -935,6 +975,7 @@ mod save_lock_wait_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         drop(StateDb::open(&path).unwrap());
+        StateDb::forget_brought_up(&path);
         // The engine's own connection, in the middle of a stretch of work.
         let engine = Connection::open(&path).unwrap();
         engine.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -950,5 +991,66 @@ mod save_lock_wait_tests {
         assert!(began.elapsed() >= Duration::from_millis(300), "and it waited for it");
         release.join().unwrap();
         assert!(SAVE_LOCK_WAIT > Duration::from_secs(5), "a save waits longer than every other connection");
+    }
+}
+
+#[cfg(test)]
+mod brought_up_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_second_opening_takes_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateDb::open(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let second = StateDb::open(&path);
+        let took = began.elapsed();
+        assert!(second.is_ok(), "the second opening does not need the write lock");
+        assert!(took < Duration::from_millis(200), "and does not wait for it: {took:?}");
+        writer.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn a_column_taken_away_is_back_after_the_next_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateDb::open(&path).unwrap());
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("ALTER TABLE cf_poison DROP COLUMN key_size").unwrap();
+        assert!(!has_column(&other, "cf_poison", "key_size").unwrap());
+        drop(StateDb::open(&path).unwrap());
+        assert!(has_column(&other, "cf_poison", "key_size").unwrap());
+    }
+
+    #[test]
+    fn a_file_made_again_at_the_same_path_gets_its_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateDb::open(&path).unwrap());
+        // The last connection to close takes the side files along.
+        std::fs::remove_file(&path).unwrap();
+        drop(Connection::open(&path).unwrap());
+        let again = StateDb::open(&path).unwrap();
+        assert!(has_column(&again.0.lock().unwrap(), "files", "file_id").unwrap());
+    }
+
+    #[test]
+    fn two_openings_of_a_new_file_at_once_both_get_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    let db = StateDb::open(&path).unwrap();
+                    assert!(has_column(&db.0.lock().unwrap(), "files", "minted_version_id").unwrap());
+                });
+            }
+        });
     }
 }

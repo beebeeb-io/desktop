@@ -35,6 +35,10 @@ impl State {
         }
         let rows = self.selected_rows();
         let [row] = rows[..] else { return false };
+        let item = self.listing.items[row].clone();
+        if self.says_not_shared_yet(Action::Rename, std::slice::from_ref(&item), tx) {
+            return true;
+        }
         if self.keeps_unchanged(std::slice::from_ref(&self.listing.items[row])) {
             self.failed(Action::Rename, ActionError::Protected, tx);
             return true;

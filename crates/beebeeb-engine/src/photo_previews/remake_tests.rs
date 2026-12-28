@@ -209,6 +209,7 @@ fn an_older_viewer_preview_is_replaced_the_next_look_shows_the_new_facts_and_no_
     assert_eq!((old.px, old.format.is_some()), (Some(640), true));
     let kept_old = crate::preview_store::StoredPicture {
         version: 1_700_000_000,
+        content_version: 0,
         slot: PictureSlot::Preview,
         format: PictureFormat::Heic,
         px: 640,

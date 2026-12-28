@@ -321,6 +321,33 @@ fn every_page_of_the_trash_is_listed() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
+fn the_first_page_is_handed_over_once_and_only_when_more_pages_follow() {
+    let account = account("trash-first-page@example.eu");
+    for id in [DOCS, CONTRACT, OLD] {
+        account.vault.add_item(id, None, "An invented name", false, 1);
+        account.vault.trash_item(id);
+    }
+    account.paged.store(true, Ordering::SeqCst);
+    let engine = signed_in(&account);
+    let mut parts = Vec::new();
+    let whole = engine
+        .trash_listing_with(|part| parts.push(part))
+        .expect("the fake answers");
+    assert_eq!(parts.len(), 1, "called once");
+    assert_eq!(parts[0].session, whole.session);
+    let first: Vec<_> = parts[0].items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(first, [DOCS], "the item of the first page");
+    assert_eq!(whole.items.len(), 3, "the answer has all three");
+
+    account.paged.store(false, Ordering::SeqCst);
+    let mut called = false;
+    let whole = engine.trash_listing_with(|_| called = true).expect("the fake answers");
+    assert!(!called, "one page is the whole answer");
+    assert_eq!(whole.items.len(), 3);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
 fn a_listing_is_bound_to_its_session_and_one_that_outlives_it_is_dropped() {
     let account = account("trash-session@example.eu");
     account

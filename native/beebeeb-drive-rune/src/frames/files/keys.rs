@@ -23,6 +23,7 @@
 //! | Escape | close the menu, else clear the selection |
 //! | Right, Left (file menu) | into Open With's submenu on its first line; back to "Open With" (also Escape) |
 
+use super::source::Action;
 use super::Intent;
 use crate::State;
 use crate::ui::file_list::ROW_H;
@@ -238,7 +239,10 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         // Preview: of a file. On a folder Space does nothing (DW-0402: "Preview is dimmed").
-        Key::Text(ref space) if space == " " && s.selected.is_some() => s.preview(),
+        Key::Text(ref space) if space == " " && s.selected.is_some() => {
+            let items = s.selected_items();
+            s.says_not_shared_yet(Action::Open, &items, tx) || s.preview()
+        }
         Key::Function(2) if s.selected.is_some() => s.begin_rename(tx),
         Key::Delete => s.trash_selection(tx),
         Key::ContextMenu if s.selected.is_some() => {

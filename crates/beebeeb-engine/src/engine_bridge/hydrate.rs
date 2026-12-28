@@ -268,6 +268,42 @@ impl EngineBridge {
             .map(|entry| entry.path)
             .unwrap_or_default();
         let transfer = self.transfers.begin_download(file_id, &path, 0);
+        // A place that is nobody's only copy gets the file as it comes, never gathered in memory first.
+        #[cfg(unix)]
+        if !in_sync_folder {
+            let landed = self
+                .download_to_disk(
+                    file_id,
+                    dest_path,
+                    allowed_roots,
+                    progress,
+                    legacy_version,
+                    finders_copy,
+                )
+                .await;
+            // Past the only cancellation point, as below.
+            if let Some(guard) = downloading_guard.as_mut() {
+                guard.disarm();
+            }
+            let (served, hash) = match landed {
+                Ok(landed) => landed,
+                Err(e) => {
+                    let e = self.owned_open_failure(file_id, land_error_to_anyhow(e)).await;
+                    set_failed(); // only writes over Downloading; the recoverable item already left it.
+                    return Err(e);
+                }
+            };
+            // The hash is there for Finder's copy only.
+            if let Some(hash) = hash.as_deref()
+                && let Err(e) = self.record_landed_content(file_id, &served, hash)
+            {
+                set_failed();
+                return Err(e);
+            }
+            return self
+                .note_landed(file_id, dest_path, downloading_guard.as_ref(), transfer)
+                .await;
+        }
         let hydrated = self.do_hydrate_versioned(file_id, progress, None, legacy_version, None).await;
         // Past the only cancellation point (the download await): every path
         // below sets the final status itself.
@@ -354,56 +390,14 @@ impl EngineBridge {
                     let said = format!("write {}: {e}", dest_path.display());
                     return Err(anyhow::Error::new(e).context(said));
                 }
-                // Task 1640: the bytes just written (one atomic rename: the whole file) are the
-                // content this device agrees with the server on, at the version the download
-                // metadata named, else (a legacy download, review N1b) the row's version read
-                // before the download. Recorded before the row leaves `Downloading`, so no
-                // classification sees the new bytes against the old baseline. With no version
-                // either, the content is not known (review F1), rather than left naming other bytes.
-                if let Some(hash) = hydrated_hash.as_deref() {
-                    let recorded = match served.number {
-                        Some(version) => self.db.record_local_baseline(file_id, version, hash),
-                        None => self.db.mark_content_unknown(file_id),
-                    };
-                    if let Err(e) = recorded {
-                        set_failed();
-                        return Err(e.into());
-                    }
+                if let Some(hash) = hydrated_hash.as_deref()
+                    && let Err(e) = self.record_landed_content(file_id, &served, hash)
+                {
+                    set_failed();
+                    return Err(e);
                 }
-
-                // a Trashing row keeps its marker (viewing a file
-                // from the macOS Trash view must not un-trash it in the
-                // replica); everything else completes as `Local`.
-                // the pre-hydrate status is the
-                // row's status BEFORE the flip to `Downloading` — re-reading
-                // the DB here always saw `Downloading`, so a Trashing row
-                // completed as `Local` and reparented itself out of the trash
-                // view. `DownloadingStatusGuard::arm` captured exactly that
-                // pre-flip status when it armed above — reuse it.
-                self.seam("hydrate:before_final_status");
-                if let Some(guard) = &downloading_guard {
-                    self.db.set_status_if(
-                        file_id,
-                        FileStatus::Downloading,
-                        hydrate_final_status(guard.restore.clone()),
-                    )?;
-                }
-                let downloaded_bytes = self.transfers.get(file_id).map(|t| t.total).unwrap_or(0);
-                transfer.finish();
-                self.record_transfer_done(crate::transfer_progress::Direction::Down, file_id, downloaded_bytes);
-
-                // See [`record_hydration_cache_state`]'s
-                // doc comment for the full "why" — in short, a macOS Finder
-                // `fetchContents` hydration writes here as a HANDOFF, not a
-                // durable local cache copy, and registering it via
-                // `mark_cached` anyway left a phantom cache-usage entry in
-                // `desktop_storage_summary` / smart-cache eviction after the
-                // system (not us) took over the materialized content.
-                self.record_hydrated_destination(file_id, dest_path)?;
-                #[cfg(target_os = "linux")]
-                self.write_linux_freedesktop_thumbnails(file_id, dest_path).await;
-                let _ = self.enforce_configured_cache_limit();
-                Ok(())
+                self.note_landed(file_id, dest_path, downloading_guard.as_ref(), transfer)
+                    .await
             }
             Err(e) => {
                 let e = self.owned_open_failure(file_id, land_error_to_anyhow(e)).await;
@@ -411,6 +405,63 @@ impl EngineBridge {
                 Err(e)
             }
         }
+    }
+
+    /// Task 1640: the bytes just written (one atomic rename: the whole file) are the
+    /// content this device agrees with the server on, at the version the download
+    /// metadata named, else (a legacy download, review N1b) the row's version read
+    /// before the download. Recorded before the row leaves `Downloading`, so no
+    /// classification sees the new bytes against the old baseline. With no version
+    /// either, the content is not known (review F1), rather than left naming other bytes.
+    fn record_landed_content(&self, file_id: &str, served: &ServedVersion, hash: &str) -> anyhow::Result<()> {
+        match served.number {
+            Some(version) => self.db.record_local_baseline(file_id, version, hash)?,
+            None => self.db.mark_content_unknown(file_id)?,
+        };
+        Ok(())
+    }
+
+    /// The end of a hydrate whose bytes are at `dest_path`: the row's status, the transfer and the cache.
+    async fn note_landed(
+        &self,
+        file_id: &str,
+        dest_path: &Path,
+        guard: Option<&DownloadingStatusGuard<'_>>,
+        transfer: crate::transfer_progress::TransferGuard,
+    ) -> anyhow::Result<()> {
+        // a Trashing row keeps its marker (viewing a file
+        // from the macOS Trash view must not un-trash it in the
+        // replica); everything else completes as `Local`.
+        // the pre-hydrate status is the
+        // row's status BEFORE the flip to `Downloading` — re-reading
+        // the DB here always saw `Downloading`, so a Trashing row
+        // completed as `Local` and reparented itself out of the trash
+        // view. `DownloadingStatusGuard::arm` captured exactly that
+        // pre-flip status when it armed above — reuse it.
+        self.seam("hydrate:before_final_status");
+        if let Some(guard) = guard {
+            self.db.set_status_if(
+                file_id,
+                FileStatus::Downloading,
+                hydrate_final_status(guard.restore.clone()),
+            )?;
+        }
+        let downloaded_bytes = self.transfers.get(file_id).map(|t| t.total).unwrap_or(0);
+        transfer.finish();
+        self.record_transfer_done(crate::transfer_progress::Direction::Down, file_id, downloaded_bytes);
+
+        // See [`record_hydration_cache_state`]'s
+        // doc comment for the full "why" — in short, a macOS Finder
+        // `fetchContents` hydration writes here as a HANDOFF, not a
+        // durable local cache copy, and registering it via
+        // `mark_cached` anyway left a phantom cache-usage entry in
+        // `desktop_storage_summary` / smart-cache eviction after the
+        // system (not us) took over the materialized content.
+        self.record_hydrated_destination(file_id, dest_path)?;
+        #[cfg(target_os = "linux")]
+        self.write_linux_freedesktop_thumbnails(file_id, dest_path).await;
+        let _ = self.enforce_configured_cache_limit();
+        Ok(())
     }
 
     /// Task 1640 / 2191 / 2523: the bytes at `place` (the file's own place in the sync folder) may be the person's
@@ -1189,6 +1240,50 @@ impl EngineBridge {
         .await
     }
 
+    /// The current version of `file_id`, written to `dest_path` as it comes and put there whole. For a place that is
+    /// nobody's only copy: a file's own place in the sync folder keeps the look before and after
+    /// ([`Self::hydrate_from`]). The SHA-256 of the bytes when `is_hashed`.
+    #[cfg(unix)]
+    async fn download_to_disk(
+        &self,
+        file_id: &str,
+        dest_path: &Path,
+        allowed_roots: &[&Path],
+        progress: Option<&HydrateProgressFn>,
+        legacy_version: Option<i64>,
+        is_hashed: bool,
+    ) -> Result<(ServedVersion, Option<String>), EngineError> {
+        let _file_uuid: uuid::Uuid = file_id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid file_id (not a UUID): {e}"))?;
+        let meta = self.api.get_file(file_id).await?;
+        // Asked again: a folder on the way may have become a link since the first look.
+        crate::name_alias::refuse_conflict_under_roots(dest_path, allowed_roots)?;
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut staged = super::staged_plain::StagedPlain::create(dest_path, allowed_roots, is_hashed)?;
+        let served = {
+            // One attempt at a time holds it; the second one after a version that went away starts it empty.
+            let out = &tokio::sync::Mutex::new(&mut staged);
+            self.with_one_restart(file_id, meta, |meta| async move {
+                let pin = crate::download_pin::PinnedVersion::from_metadata(&meta)?;
+                let served = ServedVersion::from_metadata(&meta, pin.as_ref(), legacy_version);
+                let mut out = out.lock().await;
+                self.hydrate_whole_file_into(file_id, &meta, progress, None, None, &mut **out)
+                    .await?;
+                Ok(served)
+            })
+            .await?
+        };
+        self.seam("hydrate:before_write");
+        let (_, hash) = staged.publish(&mut || {
+            self.seam("hydrate:before_replace");
+            true
+        })?;
+        Ok((served, hash))
+    }
+
     /// Tasks 1643 + 2173: run one download `attempt` on `meta`, and when the version it was bound to went away
     /// ([`crate::download_pin::VersionGone`]) run it ONCE more on fresh metadata; nothing of the first attempt is kept,
     /// and versions are never mixed. The restart keeps the binding: when the first attempt was pinned and the fresh
@@ -1288,6 +1383,24 @@ impl EngineBridge {
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
         limit: Option<u64>,
     ) -> Result<(Zeroizing<Vec<u8>>, crate::direct_download::FileTransport), EngineError> {
+        let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        let transport = self
+            .hydrate_whole_file_into(file_id, meta, progress, meter, limit, &mut plaintext)
+            .await?;
+        Ok((plaintext, transport))
+    }
+
+    /// The whole file into `out`, in its order ([`Self::hydrate_whole_file_within`] says what `limit` does). `Ok`: `out`
+    /// holds exactly the version `meta` names. After an error what it holds is no file.
+    async fn hydrate_whole_file_into(
+        &self,
+        file_id: &str,
+        meta: &serde_json::Value,
+        progress: Option<&HydrateProgressFn>,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        limit: Option<u64>,
+        out: &mut dyn crate::direct_download::PlainOut,
+    ) -> Result<crate::direct_download::FileTransport, EngineError> {
         let pin = crate::download_pin::PinnedVersion::from_metadata(meta)?;
         let chunk_count = match &pin {
             Some(pin) => pin.chunk_count,
@@ -1312,11 +1425,8 @@ impl EngineBridge {
             transport
         };
 
-        // Walk chunks. Pre-allocate roughly the file size if known,
-        // but fall back to defaults — chunks are encrypted so the
-        // ciphertext is always larger than plaintext anyway.
-        // Use Zeroizing so that if we bail mid-loop (network error,
-        // decrypt error) the partial plaintext is still wiped.
+        // Roughly the file size if known: what the progress counts to, and
+        // a hint for `out`.
         let approx_size = match &pin {
             Some(pin) => usize::try_from(pin.plaintext_size_bytes).unwrap_or(0),
             None => meta.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
@@ -1329,6 +1439,7 @@ impl EngineBridge {
             progress,
             meter,
             counted: Default::default(),
+            shown: Default::default(),
         };
         // Where this attempt's progress starts: a failed attempt goes back here (lead decision
         // 2026-11-06), so a retried or restarted download never shows more than the file.
@@ -1338,7 +1449,7 @@ impl EngineBridge {
                 meter.rollback_to(mark);
             }
         };
-        let direct = crate::direct_download::download(
+        let direct = crate::direct_download::download_into(
             &self.api,
             crate::direct_download::Request {
                 file_id,
@@ -1352,6 +1463,7 @@ impl EngineBridge {
             transport,
             self.storage_override(),
             &report,
+            &mut *out,
         )
         .await
         .map_err(|e| {
@@ -1361,53 +1473,50 @@ impl EngineBridge {
                 crate::direct_download::DirectError::VersionChanged => {
                     anyhow::Error::new(crate::download_pin::VersionGone)
                 }
+                // Told as what it is: a full disk is a full disk.
+                crate::direct_download::DirectError::NotWritten(kind) => anyhow::Error::new(std::io::Error::from(kind)),
                 other => anyhow::Error::new(other),
             };
             EngineError::from(error)
         })?;
-        let (plaintext, transport) = match direct {
-            crate::direct_download::Outcome::Done { plaintext, transport } => (plaintext, transport),
-            crate::direct_download::Outcome::UseApi => (
-                {
-                    // The direct attempt's bytes are not this file's progress any more.
-                    report.discard_attempt();
-                    rollback();
-                    self.download_and_decrypt_chunk_range(
-                        file_id,
-                        &file_key,
-                        0..chunk_count,
-                        download_kbps_limit,
-                        approx_size,
-                        progress,
-                        meter,
-                        pin.as_ref(),
-                        record,
-                        chunk_count,
-                        limit,
-                    )
-                    .await
-                    .inspect_err(|_| rollback())?
-                },
-                crate::direct_download::FileTransport::Api,
-            ),
+        let transport = match direct {
+            crate::direct_download::Landed::Done(transport) => transport,
+            crate::direct_download::Landed::UseApi => {
+                // The direct attempt's bytes are not this file's progress any more.
+                report.discard_attempt();
+                rollback();
+                self.download_and_decrypt_chunk_range_into(
+                    file_id,
+                    &file_key,
+                    0..chunk_count,
+                    download_kbps_limit,
+                    approx_size,
+                    progress,
+                    meter,
+                    pin.as_ref(),
+                    record,
+                    chunk_count,
+                    limit,
+                    &mut *out,
+                )
+                .await
+                .inspect_err(|_| rollback())?;
+                crate::direct_download::FileTransport::Api
+            }
         };
         // Task 1643: the whole file is exactly the pinned version's plaintext, or nothing.
         if let Some(pin) = &pin
-            && plaintext.len() as u64 != pin.plaintext_size_bytes
+            && out.held() != pin.plaintext_size_bytes
         {
             return Err(anyhow::anyhow!(
                 "the download is {} bytes, the pinned version's manifest says {}",
-                plaintext.len(),
+                out.held(),
                 pin.plaintext_size_bytes
             )
             .into());
         }
-        tracing::info!(
-            transport = transport.as_str(),
-            bytes = plaintext.len() as u64,
-            "download finished"
-        );
-        Ok((plaintext, transport))
+        tracing::info!(transport = transport.as_str(), bytes = out.held(), "download finished");
+        Ok(transport)
     }
 
     /// The download transport: `BB_TRANSPORT`, else `desktop.toml`'s `transport`, else `auto`

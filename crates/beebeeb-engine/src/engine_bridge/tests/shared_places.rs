@@ -131,6 +131,34 @@ impl Pc {
         not_sent_here::listed_why(path)
     }
 
+    /// The file with the folders of several shares, beside the database.
+    fn beside(&self) -> PathBuf {
+        self.temp.path().join("state.db.shares-together")
+    }
+
+    /// The first share's folder is written down as one that two shares had.
+    fn noted(&self) {
+        self.bridge.db.change_shares_together(|together| {
+            together.insert(FIRST.into(), true);
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(self.beside()).unwrap(), format!("{{\"{FIRST}\":true}}"));
+    }
+
+    /// A new `state.db` in the same folder, with the account's list in and no walk yet.
+    fn new_database(&mut self) {
+        let open = |name: &str| test_bridge_with_api(&self.temp.path().join(name), self.server.base_url.clone(), [111u8; 32]);
+        // The old one is closed first: Windows removes no open file.
+        let other = open("other.db");
+        drop(std::mem::replace(&mut self.bridge, other));
+        for name in ["state.db", "state.db-wal", "state.db-shm"] {
+            let _ = std::fs::remove_file(self.temp.path().join(name));
+        }
+        assert!(!self.temp.path().join("state.db").exists());
+        let new = open("state.db");
+        self.bridge = new;
+        self.bridge.db.set_sync_cursor(1).unwrap();
+    }
+
     fn queue(&self, op_id: &str, file_id: &str) {
         let op = PendingOperation {
             op_id: op_id.into(),
@@ -533,7 +561,8 @@ async fn in_a_new_database_a_folder_with_the_name_of_two_shares_is_looked_throug
         pc.dir(BUDGET, FIRST);
         let new = pc.put(&format!("{BUDGET}/new.txt"), None);
         let folders = share_places::share_folders(&pc.bridge.db);
-        pc.bridge.note_shares_together(&folders).unwrap();
+        let known = pc.bridge.note_shares_together(&folders).unwrap();
+        assert!(!known, "neither the database nor a file beside it has the list");
         pc.folder(FIRST, BUDGET, None, FIRST);
         // Before the names are in nothing is said of it.
         assert_eq!(several(&pc), SharesIn::NotKnown);
@@ -543,13 +572,115 @@ async fn in_a_new_database_a_folder_with_the_name_of_two_shares_is_looked_throug
         if let Some(name) = other {
             names.insert(SECOND.to_string(), name.map(str::to_string));
         }
-        pc.bridge.settle_shares_together(&folders, &names).unwrap();
+        pc.bridge.settle_shares_together(&folders, &names, known).unwrap();
         if together {
             assert_eq!(pc.why(&new), Some(NotSentHere::TwoShares));
             std::fs::remove_file(&new).unwrap();
-            pc.bridge.settle_shares_together(&folders, &names).unwrap();
+            pc.bridge.settle_shares_together(&folders, &names, known).unwrap();
         }
         assert_eq!(several(&pc), SharesIn::One);
+        drop(pc.server.finish());
+    }
+}
+
+/// What the other share of the folder is by the time of the new database.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Other {
+    Ended,
+    CalledOtherwise,
+    KeysDoNotOpen,
+}
+
+/// The file beside the database says it, whatever the list of shares says by then.
+#[tokio::test]
+async fn a_new_database_knows_the_folder_two_shares_had() {
+    for (other, with_file) in [
+        (Other::Ended, true),
+        (Other::CalledOtherwise, true),
+        (Other::KeysDoNotOpen, true),
+        // Without the file a share whose name is not known may have the same one.
+        (Other::KeysDoNotOpen, false),
+    ] {
+        let mut pc = Pc::new();
+        pc.dir(BUDGET, FIRST);
+        let new = pc.put(&format!("{BUDGET}/new.txt"), None);
+        pc.noted();
+        if !with_file {
+            std::fs::remove_file(pc.beside()).unwrap();
+        }
+        pc.new_database();
+        assert!(pc.bridge.classify_local_path(&pc.root, &new).is_none(), "its share has no row yet");
+        // The keys of neither open in this list; a name this PC has a row for is known all the same.
+        pc.shared(if other == Other::Ended { &[FIRST] } else { &[FIRST, SECOND] });
+        if other == Other::CalledOtherwise {
+            pc.folder(SECOND, "Shared with me/Plan", None, SECOND);
+        }
+        pc.refresh().await;
+        assert_eq!(pc.why(&new), Some(NotSentHere::TwoShares), "{other:?}, {with_file}");
+        assert_eq!(several(&pc), SharesIn::Several);
+
+        std::fs::remove_file(&new).unwrap();
+        pc.refresh().await;
+        assert_eq!(several(&pc), SharesIn::One, "{other:?}, {with_file}");
+        assert_eq!(std::fs::read_to_string(pc.beside()).unwrap(), "{}");
+        drop(pc.server.finish());
+    }
+}
+
+#[tokio::test]
+async fn a_share_that_stands_alone_takes_new_files_after_a_new_database() {
+    let mut pc = Pc::new();
+    pc.dir(BUDGET, FIRST);
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.shared(&[FIRST]);
+    pc.refresh().await;
+    assert_eq!(std::fs::read_to_string(pc.beside()).unwrap(), "{}", "no folder has several, and that is known");
+
+    pc.new_database();
+    // One more share, without a folder here, whose keys do not open.
+    pc.shared(&[FIRST, SECOND]);
+    pc.refresh().await;
+    let new = pc.put(&format!("{BUDGET}/new.txt"), None);
+    let sent = pc.bridge.classify_local_path(&pc.root, &new).expect("a new file");
+    assert_eq!(sent.parent_id.as_deref(), Some(FIRST));
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_list_that_became_empty_does_not_come_back_from_the_file() {
+    let pc = Pc::new();
+    pc.noted();
+    let old = std::fs::read_to_string(pc.beside()).unwrap();
+    pc.bridge.db.change_shares_together(|together| together.clear()).unwrap();
+    std::fs::write(pc.beside(), old).unwrap();
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(std::fs::read_to_string(pc.beside()).unwrap(), "{}");
+    assert!(pc.bridge.db.shares_together().unwrap().is_empty());
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_sign_out_takes_the_file_beside_the_database_along() {
+    for windows in [true, false] {
+        let mut pc = Pc::new();
+        pc.noted();
+        pc.bridge.db.change_shares_together(|together| {
+            together.insert("shared with me/plan".into(), true);
+        }).unwrap();
+        let tmp = pc.temp.path().join("state.db.shares-together.tmp");
+        std::fs::write(&tmp, "{").unwrap();
+        if windows {
+            pc.bridge.db.finish_windows_signout().unwrap();
+        } else {
+            pc.bridge.db.clear_account_data(false).unwrap();
+        }
+        assert!(!pc.beside().exists() && !tmp.exists());
+
+        pc.new_database();
+        pc.shared(&[]);
+        pc.refresh().await;
+        assert!(pc.bridge.db.shares_together().unwrap().is_empty());
         drop(pc.server.finish());
     }
 }

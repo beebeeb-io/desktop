@@ -51,3 +51,36 @@ fn find_bar_replace_current_then_steps() {
     assert_eq!(e.text, "x bar foo");
     assert_eq!(e.range(), (6, 9));
 }
+
+#[test]
+fn find_bar_searches_the_same_text_and_words_once() {
+    let searches = || SEARCHES.with(Cell::get);
+    let query = |needle: &str| FindQuery {
+        needle: needle.into(),
+        ..FindQuery::default()
+    };
+    forget();
+    let before = searches();
+    let first = matches("Foo bar foo", &query("foo"));
+    assert_eq!(*first, [0..3, 8..11]);
+    assert_eq!(matches("Foo bar foo", &query("foo")), first);
+    assert_eq!(searches(), before + 1, "the second time nothing is searched");
+    assert_eq!(matches("Foo bar foo", &query("bar"))[0], 4..7);
+    assert_eq!(searches(), before + 2, "another needle");
+    assert_eq!(matches("a bar", &query("bar"))[0], 2..5);
+    assert_eq!(searches(), before + 3, "another text");
+    let exact = FindQuery {
+        match_case: true,
+        ..query("foo")
+    };
+    assert_eq!(matches("Foo bar foo", &exact)[0], 8..11);
+    let whole = FindQuery {
+        whole_word: true,
+        ..query("foo")
+    };
+    assert_eq!(matches("food foo", &whole)[0], 5..8);
+    assert_eq!(searches(), before + 5);
+    forget();
+    matches("food foo", &whole);
+    assert_eq!(searches(), before + 6, "nothing is kept of a file that was left");
+}

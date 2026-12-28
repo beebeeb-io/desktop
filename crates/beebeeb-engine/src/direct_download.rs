@@ -7,9 +7,9 @@
 //! The rules (which links may be followed, when to renew, when to fall back) live in
 //! `beebeeb_core::direct_transfer` and are shared by every client. This module is the desktop's
 //! half: it performs the HTTP, keeps the planner's bookkeeping and decrypts chunks IN ORDER into
-//! one [`Zeroizing`] buffer, which the caller publishes only after the whole file authenticated.
-//! On any fallback the buffer is dropped (and wiped) before the API path starts, so two transports
-//! never write into one result.
+//! the place the caller gives ([`PlainOut`]: a zeroizing buffer, or a file under a name of its own),
+//! which the caller publishes only after the whole file authenticated. The API path starts that place
+//! again empty after any fallback, so two transports never write into one result.
 //!
 //! What stays on the API: chunk RANGES (the Windows Cloud Files range read; the planner always
 //! starts at chunk 0), thumbnails, version history, uploads (until the server's upload grants
@@ -721,9 +721,9 @@ pub use transport::{FileTransport, Storage, Transport};
 
 mod protocol;
 use protocol::*;
-pub use protocol::{DirectError, Outcome, Progress, Request};
+pub use protocol::{DirectError, Landed, Outcome, PlainOut, Progress, Request};
 
 mod download;
-pub use download::download;
+pub use download::{download, download_into};
 #[cfg(any(test, feature = "test-support"))]
 pub use download::paced_until_ms;

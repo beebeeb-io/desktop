@@ -10,6 +10,12 @@ use crate::frames::office::edit::save::Seen;
 /// A copy was made, or the other version kept, while newer typing stayed in the editor.
 const STILL_HERE: &str = "Your text is still here: you typed after that choice";
 
+/// The save of a received file made a new file, and the window went to it.
+pub(super) const BESIDE: &str = "Saved as a new file next to the one you received. That one stays as it was.";
+
+/// The same, while newer typing stayed in the editor.
+const BESIDE_TYPED_SINCE: &str = "Saved as a new file next to this one. What you typed since is not saved yet.";
+
 /// A save met a newer version and its editor is closed: nothing is asked. With the save kept on this PC, where it is.
 const NOT_SAVED_BEHIND: &str = "Not saved: another version came first";
 const NOT_SAVED_BEHIND_KEPT: &str = "Not saved: another version came first. Your save is kept in Sync history.";
@@ -102,10 +108,19 @@ impl Ui {
     /// document stays open, unsaved, with its draft. `true`: it did, and the copy is only said.
     fn stays_after_a_copy(&mut self, id: &str) -> bool {
         let sent = self.office.save.as_ref().filter(|sent| sent.id != id).map(|sent| sent.content);
-        let Some(edit) = self.office.edit.as_mut() else { return false };
-        if sent.is_none_or(|sent| sent == edit.content) {
+        let (Some(sent), Some(edit)) = (sent, self.office.edit.as_ref()) else { return false };
+        let (same, live, cell_sent) = (sent == edit.content, !edit.stopped, edit.cell_sent.is_some());
+        // Words still in a cell's editor, or an edit the editor has not answered yet: neither the copy nor a draft has
+        // them. The source is asked only while the content is the one that was sent.
+        let more = same
+            && live
+            && (cell_sent
+                || crate::frames::office::edit::sheet::holds_typed(self)
+                || self.source.counts_unsaved(&self.file.id, true));
+        if same && !more {
             return false;
         }
+        let Some(edit) = self.office.edit.as_mut() else { return false };
         edit.saving = false;
         self.office.save = None;
         // The question that was answered goes; Back's own stays the person's to answer.
@@ -147,11 +162,16 @@ impl Ui {
                 at,
                 only_here,
             } => {
+                let beside = self.source.saved_beside();
                 if self.stays_after_a_copy(&id) {
                     let mut body = body;
                     body.wipe();
+                    if beside {
+                        self.toast = Some(BESIDE_TYPED_SINCE.to_string());
+                    }
                     return;
                 }
+                let copy = id.clone();
                 let file = OpenFile {
                     id,
                     name,
@@ -169,6 +189,10 @@ impl Ui {
                     self.show_saved(file, false);
                 } else {
                     self.outcome(SaveOutcome::Saved { file, at });
+                }
+                if beside {
+                    let moved = self.file.id == copy;
+                    self.toast = Some(if moved { BESIDE } else { BESIDE_TYPED_SINCE }.to_string());
                 }
             }
             // Stored here, not sent yet: a newer version noticed while the save waited stays offered (its banner is

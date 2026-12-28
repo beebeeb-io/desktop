@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use rune::El;
 
 use super::source::{Body, NoPreview, OpenFile, Origin};
-use super::{Intent, icons};
+use super::{Intent, Ui, icons};
 use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::button::{ButtonState, Size, Variant, button, keys};
@@ -138,6 +138,11 @@ pub fn set_note(file_id: &str, note: Option<Note>) {
 /// What the page of `file_id` says of its last press.
 pub fn note_of(file_id: &str) -> Option<Note> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner).of(file_id)
+}
+
+/// Whether the page of `file_id` says that it opens once sync has started.
+pub(super) fn says_starting(file_id: &str) -> bool {
+    matches!(note_of(file_id), Some(Note::Failed(why)) if why == super::STARTING_ELSEWHERE)
 }
 
 /// Shows `file_ref` (its id and name stay) as the unsupported page for `reason`: whatever it held is wiped first.
@@ -267,22 +272,30 @@ fn body_words(
         .join(" ")
 }
 
-/// A press of one of the page's ways out. A refusal the viewer would only say in a toast is said on the page.
+/// A press of one of the page's ways out.
 fn press(intent: Intent) -> impl Fn(&mut State) + 'static {
     move |s: &mut State| {
         let Some(ui) = super::ui(s) else { return };
-        let id = ui.file.id.clone();
-        // The last press's words go: this press says its own.
-        set_note(&id, None);
-        ui.intent(intent.clone());
-        if matches!(
-            intent,
-            Intent::OpenInAnotherApp | Intent::ChooseApp | Intent::ShowInFolder
-        ) && let Some(why) = ui.toast.take()
-        {
+        ask(ui, intent.clone());
+    }
+}
+
+/// Asks for one of the page's ways out. What the viewer would only say in a toast is said on the page. Also asked
+/// again from the viewer's poll while sync is starting ([`Ui::elsewhere_again`]).
+pub(super) fn ask(ui: &mut Ui, intent: Intent) {
+    let id = ui.file.id.clone();
+    // The last press's words go: this press says its own.
+    set_note(&id, None);
+    let way_out = matches!(
+        intent,
+        Intent::OpenInAnotherApp | Intent::ChooseApp | Intent::ShowInFolder
+    );
+    ui.intent(intent);
+    if way_out && let Some(why) = ui.toast.take() {
+        if ui.elsewhere_waits.is_none() {
             tracing::warn!("unsupported page: a way out was refused");
-            set_note(&id, Some(Note::Failed(why)));
         }
+        set_note(&id, Some(Note::Failed(why)));
     }
 }
 

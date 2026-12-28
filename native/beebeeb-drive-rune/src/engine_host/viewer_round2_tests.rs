@@ -360,6 +360,21 @@ fn a_picture_that_declares_more_than_the_viewer_decodes_is_refused_from_its_head
         );
         assert!(source.picture(id, Picture::Photo).is_none(), "{id}");
     }
+    // A JPEG that may be drawn from half its size, with no picture behind its header: the same page.
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8];
+    jpeg.extend_from_slice(&9_000u16.to_be_bytes());
+    jpeg.extend_from_slice(&12_000u16.to_be_bytes());
+    jpeg.extend_from_slice(&[1, 1, 0x11, 0]);
+    fake.put("f-half", "Invented half.jpg", &jpeg);
+    let (source, _, body) = opened(&fake, "f-half");
+    assert_eq!(
+        body,
+        Body::NotPreviewable(NoPreview::PictureTooBig {
+            width: 12_000,
+            height: 9_000
+        })
+    );
+    assert!(source.picture("f-half", Picture::Photo).is_none());
     // An extended WebP with a 1 x 1 canvas in front of a 16383 x 16383 frame: judged by the frame, so it never
     // reaches the decoder (which would decode the frame before it looked at the canvas).
     let mut inner = b"WEBPVP8X".to_vec();

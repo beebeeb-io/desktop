@@ -144,6 +144,10 @@ fn run_request<C: CredentialStores>(
     };
     let result = std::panic::catch_unwind(AssertUnwindSafe(move || engine.device_request_for(turn, tell, stop)))
         .unwrap_or(Err(DeviceRequestRefused::Failed));
+    if result.is_ok() {
+        // Not a job of the sign-in worker: the session is reported here, also when the page was left.
+        crate::engine_host::finder_setup::session_changed();
+    }
     if attempts[Wait::Device as usize].load(Ordering::SeqCst) != attempt {
         // Left while it ran: its ending is not said. An install that went ahead stays (the module's doc): the gate
         // already says signed in, and it leads the window on.

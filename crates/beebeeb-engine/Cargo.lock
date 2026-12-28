@@ -303,6 +303,7 @@ dependencies = [
  "fuser",
  "futures-util",
  "hostname",
+ "http-body",
  "image",
  "json-patch",
  "libc",

@@ -74,6 +74,8 @@ mod route_tests;
 #[cfg(test)]
 mod tests;
 
+use std::time::{Duration, Instant};
+
 use rune::{Cx, El, Key, KeyEvent, Tx};
 
 use crate::State;
@@ -156,6 +158,14 @@ pub fn not_shown(why: OpenError) -> String {
     };
     format!("Newer version not opened: {reason}")
 }
+
+/// What a press of "Open in another app" says while sync is starting.
+pub const STARTING_ELSEWHERE: &str = "Opening as soon as sync has started\u{2026}";
+
+/// How long after the press a way to another app is asked for again while sync is starting.
+const ELSEWHERE_WAIT: Duration = Duration::from_secs(20);
+/// And how long there is between two of those.
+const ELSEWHERE_AGAIN: Duration = Duration::from_millis(200);
 
 /// What "Open in another app…" says when the account's folder on this PC is not in sync now.
 pub const NEEDS_SYNC_ELSEWHERE: &str =
@@ -292,6 +302,8 @@ pub struct Ui {
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
     more_open_with: Option<Option<String>>,
+    /// The way to another app that waits for sync to start: which one, when it was pressed, and when it was last asked.
+    elsewhere_waits: Option<(Intent, Instant, Instant)>,
     intents: Vec<Intent>,
 }
 
@@ -318,6 +330,10 @@ impl Ui {
     }
 
     fn on(source: Box<dyn ViewerSource>, file: OpenFile) -> Ui {
+        // The wait went with the window that had it: nothing opens by itself any more.
+        if unsupported::says_starting(&file.id) {
+            unsupported::set_note(&file.id, None);
+        }
         Ui {
             source,
             media: media::Media::of(&file),
@@ -339,6 +355,7 @@ impl Ui {
             text_offer_read: false,
             more: None,
             more_open_with: None,
+            elsewhere_waits: None,
             intents: Vec::new(),
         }
     }
@@ -399,7 +416,50 @@ impl Ui {
         });
     }
 
+    /// Sync is starting: `intent` is kept and asked again at a poll, until [`ELSEWHERE_WAIT`] after its press. The words
+    /// for the person.
+    fn wait_for_start(&mut self, intent: Intent, pressed: Instant) -> String {
+        if pressed.elapsed() >= ELSEWHERE_WAIT {
+            return NEEDS_SYNC_ELSEWHERE.to_string();
+        }
+        self.elsewhere_waits = Some((intent, pressed, Instant::now()));
+        STARTING_ELSEWHERE.to_string()
+    }
+
+    /// Asks again for the way to another app that waits for sync, when it is time. `true`: what the window says changed.
+    fn elsewhere_again(&mut self) -> bool {
+        let Some((intent, _, asked)) = &self.elsewhere_waits else { return false };
+        if asked.elapsed() < ELSEWHERE_AGAIN {
+            return false;
+        }
+        let intent = intent.clone();
+        let said = |ui: &Ui| (ui.toast.clone(), unsupported::note_of(&ui.file.id));
+        let before = said(self);
+        // Words another action put there since the press stay, unless this answer has words of its own.
+        let others = self.toast.take_if(|toast| toast.as_str() != STARTING_ELSEWHERE);
+        // Where the press said it, this one does: a player that refused draws the page over a file of another kind.
+        if self.says_its_note() || unsupported::says_starting(&self.file.id) {
+            unsupported::ask(self, intent);
+        } else if intent == Intent::ChooseApp {
+            // Only the "…" menu asks this of an open file: what becomes of it is followed as after its press.
+            self.open_with_from_menu();
+        } else {
+            self.intent(intent);
+        }
+        if others.is_some() && self.toast.as_deref().is_none_or(|toast| toast == STARTING_ELSEWHERE) {
+            self.toast = others;
+        }
+        before != said(self)
+    }
+
     pub fn intent(&mut self, intent: Intent) {
+        // One way to another app waits at a time: another one takes its place, the same one keeps its first press.
+        let pressed = if matches!(intent, Intent::OpenInAnotherApp | Intent::ChooseApp | Intent::ShowInFolder) {
+            self.elsewhere_waits.take().filter(|(waits, ..)| *waits == intent).map(|(_, pressed, _)| pressed)
+        } else {
+            None
+        }
+        .unwrap_or_else(Instant::now);
         // "Open in another app…" is the source's when it has a way there: the system opens the file from
         // the place the engine keeps the account's files on this PC. A refusal says so.
         if intent == Intent::OpenInAnotherApp {
@@ -410,6 +470,10 @@ impl Ui {
                 }
                 Elsewhere::NeedsSync => {
                     self.toast = Some(NEEDS_SYNC_ELSEWHERE.to_string());
+                    return;
+                }
+                Elsewhere::Starting => {
+                    self.toast = Some(self.wait_for_start(intent, pressed));
                     return;
                 }
                 Elsewhere::Refused => {
@@ -429,6 +493,7 @@ impl Ui {
             self.toast = match answer {
                 Elsewhere::Opened => None,
                 Elsewhere::NeedsSync => Some(NEEDS_SYNC_ELSEWHERE.to_string()),
+                Elsewhere::Starting => Some(self.wait_for_start(intent, pressed)),
                 Elsewhere::Refused | Elsewhere::NotBound if intent == Intent::ShowInFolder => {
                     use crate::frames::files::{Toast, source::{Action, ActionError}};
                     Some(Toast::failure(Action::ShowInFileExplorer, ActionError::Failed))
@@ -1189,6 +1254,22 @@ pub fn copy_text(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// The file the route names, asked of the window's source and put in the window. `false`: there is nothing to draw of it
+/// (no source, or no session), and the shell's placeholder stands.
+fn open_for_the_route(s: &mut State, id: String) -> bool {
+    match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
+        Some(Ok(ui)) => {
+            s.viewer.ui = Some(ui);
+            true
+        }
+        Some(Err(_)) => {
+            s.viewer.unopened = Some(id);
+            false
+        }
+        None => false,
+    }
+}
+
 /// The engine's answers that arrive between presses, and the route leaving the file. `true`:
 /// the view must run again. For `shell::host::poll`.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
@@ -1204,19 +1285,36 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         s.viewer.unopened = None;
     }
     if let (None, Some(id), true) = (&s.viewer.ui, here, gate_open)
-        && s.viewer.unopened.as_deref() != Some(id.as_str()) {
-            match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
-                Some(Ok(ui)) => {
-                    s.viewer.ui = Some(ui);
-                    return true;
-                }
-                Some(Err(_)) => s.viewer.unopened = Some(id),
-                None => {}
-            }
-        }
+        && s.viewer.unopened.as_deref() != Some(id.as_str())
+        && open_for_the_route(s, id)
+    {
+        return true;
+    }
     let Some(ui) = ui(s) else { return had || new_file };
-    let changed =
-        ui.pump() | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
+    let before = ui.file.id.clone();
+    let pumped = ui.pump();
+    if gate_open && ui.file.id != before {
+        // A save became another file, and the window went to it: the route goes along, and that file is opened as any
+        // file is. Back leads to the first one, whose kept draft goes here: the copy holds all of it.
+        ui.office_settle_save();
+        let (copy, said) = (ui.file.id.clone(), ui.toast.take());
+        close_stale(s);
+        host::dispatch(s, Event::OpenItem(copy.clone()));
+        if route_item(s).as_deref() == Some(copy.as_str())
+            && open_for_the_route(s, copy)
+            && let Some(ui) = s.viewer.ui.as_mut()
+        {
+            ui.toast = said;
+        }
+        return true;
+    }
+    // Never while the gate is closed: nothing is asked for a file nobody may see now.
+    let asked_again = gate_open && ui.elsewhere_again();
+    if gate_open && ui.elsewhere_waits.is_some() {
+        tx.wake_after(ELSEWHERE_AGAIN);
+    }
+    let changed = asked_again
+        | pumped | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
     // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
     // mounted again from the top, and the caret's line is shown.
     if gate_open && ui.caret_to_show {
@@ -1237,6 +1335,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::frames::office::edit::sheet::take_focus(s, tx);
     // The office editor between presses: its answers, a save's end, the picked picture (`office_over::poll`).
     new_file |= changed | office_over::poll(s, tx);
+    // Never while the gate is closed, as above.
+    if gate_open {
+        media::fetch_ahead(s);
+    }
     new_file
 }
 
@@ -1380,7 +1482,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
     }
     match &ui.file.body {
         Body::Photo(doc) => {
-            let (tools, body, status) = (photo::tools(doc, &t), photo::body(ui, doc, &t), photo::status(ui, doc));
+            let (tools, body, status) = (photo::tools(doc, &t), photo::body(s, ui, doc, &t), photo::status(ui, doc));
             return chrome::window(s, cx, ui, head, tools, None, body, &status, &t);
         }
         Body::Audio(doc) => {

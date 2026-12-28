@@ -13,7 +13,7 @@
 //! state DB.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -826,6 +826,50 @@ impl TransferBoard {
         if let Ok(mut inner) = self.inner.lock() {
             inner.finished_bytes = 0;
         }
+    }
+}
+
+/// One upload's bar between two pieces: what the server has plus what is on its way. The last byte is never shown before
+/// the server has everything.
+pub struct OnTheWay {
+    board: Arc<TransferBoard>,
+    file_id: String,
+    total: u64,
+    landed: AtomicU64,
+    out: AtomicU64,
+}
+
+impl OnTheWay {
+    pub fn new(board: Arc<TransferBoard>, file_id: &str, total: u64) -> Arc<Self> {
+        Arc::new(Self {
+            board,
+            file_id: file_id.to_string(),
+            total,
+            landed: AtomicU64::new(0),
+            out: AtomicU64::new(0),
+        })
+    }
+
+    /// The server has `bytes` of plaintext.
+    pub fn landed(&self, bytes: u64) {
+        self.landed.store(bytes, Ordering::Relaxed);
+    }
+
+    fn show(&self) {
+        let sent = self.landed.load(Ordering::Relaxed) + self.out.load(Ordering::Relaxed);
+        self.board
+            .report(&self.file_id, sent.min(self.total.saturating_sub(1)), self.total);
+    }
+}
+
+impl crate::api_client::Sending for OnTheWay {
+    fn left(&self, bytes: u64) {
+        self.out.fetch_add(bytes, Ordering::Relaxed);
+        self.show();
+    }
+
+    fn back(&self, bytes: u64) {
+        self.out.fetch_sub(bytes, Ordering::Relaxed);
     }
 }
 

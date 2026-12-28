@@ -230,6 +230,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if let Some(view) = shown.view.as_mut() {
             view.rebind_session(turn);
         }
+        // A document made here stays one: its first save waits for its upload.
+        for (id, made_for) in &mut self.office.work.made_here {
+            if id.as_str() == file_id {
+                *made_for = turn;
+            }
+        }
         // The engine's opening of the file (the saves and the version facts) is the session's now.
         if let Some(opening) = self.open.as_mut().filter(|opening| opening.file_id == file_id) {
             let epoch = engine.begin_opening(turn, file_id);

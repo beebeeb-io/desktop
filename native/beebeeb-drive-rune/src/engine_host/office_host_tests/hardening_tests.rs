@@ -356,8 +356,8 @@ fn a_range_over_the_cap_or_outside_the_sheet_is_not_asked() {
     assert!(until_open(&mut host, &mut events), "{:?}", host.state());
     let refused = [
         ("over the cap: 65,600 cells", 0, range(0, 0, 656, 100)),
-        ("past the last row", 0, range(990, 0, 20, 10)),
-        ("past the last column", 0, range(0, 95, 10, 10)),
+        ("past the last row", 0, range(1_048_570, 0, 20, 10)),
+        ("past the last column", 0, range(0, 16_380, 10, 10)),
         ("an empty range", 0, range(0, 0, 0, 5)),
         ("no such sheet", 2, range(0, 0, 1, 1)),
         (
@@ -374,6 +374,8 @@ fn a_range_over_the_cap_or_outside_the_sheet_is_not_asked() {
         (0, range(0, 0, 655, 100)),
         // To the last row and the last column.
         (0, range(900, 90, 100, 10)),
+        // Past the filled cells: an edited sheet goes on there.
+        (0, range(990, 95, 20, 10)),
         // One of the sheets without a name here: the protocol's largest sheet bounds it.
         (1, range(0, 0, 10, 10)),
     ];
@@ -381,7 +383,7 @@ fn a_range_over_the_cap_or_outside_the_sheet_is_not_asked() {
         assert!(host.request_cells(sheet, cells), "sheet {sheet} {cells:?}");
     }
     assert!(
-        pump(&mut host, &mut events, |_, events| cells_of(events).len() == 3),
+        pump(&mut host, &mut events, |_, events| cells_of(events).len() == 4),
         "{:?}",
         host.state()
     );
@@ -390,7 +392,7 @@ fn a_range_over_the_cap_or_outside_the_sheet_is_not_asked() {
         .iter()
         .filter(|(kind, _)| *kind == office::KIND_CELLS)
         .count();
-    assert_eq!(frames, 3, "no frame for a refused range");
+    assert_eq!(frames, 4, "no frame for a refused range");
     assert_eq!(log.kills(), 0);
 }
 

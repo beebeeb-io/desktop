@@ -4,6 +4,7 @@
 
 use rune::{Key, KeyEvent, TextEdit};
 
+use super::kinds::{self, StripItem};
 use super::source::{Body, Entry, Match, OpenFile};
 use super::Ui;
 use crate::State;
@@ -23,6 +24,8 @@ pub const FIND_KEY: &str = "find-input";
 /// and never "No matches" for words nobody looked for.
 pub const FIND_SESSION_ENDED: &str =
     "Can't search this file: Beebeeb was locked or signed out, or another account signed in.";
+/// The photos drawn beside the open one, on each side.
+const STRIP_REACH: usize = 4;
 /// The keys of the table and of the archive's list, which take the arrows.
 pub const TABLE_KEY: &str = "csv-table";
 pub const LIST_KEY: &str = "rows";
@@ -56,6 +59,8 @@ pub struct Media {
     pub entry: Option<usize>,
     /// The archive list's keyboard (`ui::list_keys`): its type-ahead buffer; its focus follows `entry`.
     pub list: ListCursor,
+    /// The photo whose neighbours were asked for ahead.
+    pub ahead_for: Option<String>,
 }
 
 impl Media {
@@ -370,13 +375,15 @@ impl Ui {
 }
 
 /// Show another file in this one's place (the next photo, a track of the queue): Back still
-/// returns to the folder, not to the file before.
+/// returns to the folder, not to the file before. One that cannot be opened says why in its place, and the details
+/// panel stays as it was.
 pub fn switch_to(s: &mut State, id: &str) -> bool {
     let Some(source) = super::route_source(s) else {
         return false;
     };
-    let Ok(ui) = Ui::open(source, id) else { return false };
+    let Ok(mut ui) = Ui::open_or_say_why(source, id) else { return false };
     if let Some(mut old) = s.viewer.ui.take() {
+        ui.show_details = old.show_details;
         old.cancel();
     }
     crate::shell::host::dispatch(s, crate::shell::app::Event::Escape);
@@ -402,12 +409,104 @@ fn neighbour(file: &OpenFile, delta: isize) -> Option<String> {
     ids.get(to).map(|id| id.to_string())
 }
 
-/// Left / Right on a photo, Ctrl+Left / Ctrl+Right and the two buttons on a recording.
-pub fn step(s: &mut State, delta: isize) -> bool {
-    let Some(id) = s.viewer.ui.as_ref().and_then(|ui| neighbour(&ui.file, delta)) else {
-        return false;
+/// A photo of the folder in the window.
+fn is_photo(item: &crate::source::DriveItem) -> bool {
+    !item.is_folder && kinds::viewer_of(&item.name) == Some(kinds::Viewer::Photo)
+}
+
+/// Where the open file is in the folder on screen. `None`: it was not opened from there (a search, a link).
+fn place(s: &State) -> Option<usize> {
+    let id = &s.viewer.ui.as_ref()?.file.id;
+    s.listing.items.iter().position(|item| &item.id == id && is_photo(item))
+}
+
+/// The strip under the photo: the open one and up to [`STRIP_REACH`] photos on each side, in the folder's order.
+/// Empty: the open file is not of the folder on screen, or it is the only photo there.
+pub(super) fn strip_of(s: &State) -> Vec<StripItem> {
+    let Some(at) = place(s) else { return Vec::new() };
+    let items = &s.listing.items;
+    let mut near: Vec<_> = items[..at].iter().rev().filter(|item| is_photo(item)).take(STRIP_REACH).collect();
+    near.reverse();
+    let open = near.len();
+    near.push(&items[at]);
+    near.extend(items[at + 1..].iter().filter(|item| is_photo(item)).take(STRIP_REACH));
+    if near.len() == 1 {
+        return Vec::new();
+    }
+    near.into_iter()
+        .enumerate()
+        .map(|(i, item)| StripItem {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            current: i == open,
+        })
+        .collect()
+}
+
+/// The photo `delta` places on in the folder. `None`: there is none on that side.
+pub(super) fn beside(s: &State, delta: isize) -> Option<String> {
+    let at = place(s)?;
+    let nth = delta.unsigned_abs().checked_sub(1)?;
+    let items = &s.listing.items;
+    let found = if delta < 0 {
+        items[..at].iter().rev().filter(|item| is_photo(item)).nth(nth)
+    } else {
+        items[at + 1..].iter().filter(|item| is_photo(item)).nth(nth)
     };
-    switch_to(s, &id)
+    found.map(|item| item.id.clone())
+}
+
+/// The folder's first or last photo.
+fn edge(s: &State, last: bool) -> Option<String> {
+    place(s)?;
+    let mut items = s.listing.items.iter();
+    let found = if last { items.rfind(|item| is_photo(item)) } else { items.find(|item| is_photo(item)) };
+    found.map(|item| item.id.clone())
+}
+
+/// Whether the open file is a photo, also while it is still on its way or cannot be shown: the arrow keys walk on
+/// from it. A file that went away has no name in the window, but its row may still stand in the list.
+fn is_a_photo(s: &State) -> bool {
+    let Some(ui) = s.viewer.ui.as_ref() else { return false };
+    match &ui.file.body {
+        Body::Photo(_) => true,
+        Body::Decrypting { .. } | Body::Failed | Body::NotPreviewable(_) | Body::Stopped(_) | Body::Native(_) => {
+            kinds::viewer_of(&ui.file.name) == Some(kinds::Viewer::Photo) || place(s).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Once per open photo: its neighbours in the folder are asked for ahead ([`super::source::ViewerSource::ahead`]).
+pub(super) fn fetch_ahead(s: &mut State) {
+    let asked = s.viewer.ui.as_ref().is_none_or(|ui| {
+        !matches!(ui.file.body, Body::Photo(_)) || ui.media.ahead_for.as_deref() == Some(ui.file.id.as_str())
+    });
+    if asked {
+        return;
+    }
+    let ids: Vec<String> = [beside(s, 1), beside(s, -1)].into_iter().flatten().collect();
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        ui.media.ahead_for = Some(ui.file.id.clone());
+        if !ids.is_empty() {
+            ui.source.ahead(ids);
+        }
+    }
+}
+
+/// Left / Right on a photo, Ctrl+Left / Ctrl+Right and the two buttons on a recording. At the folder's first or last
+/// photo the key is taken and nothing moves.
+pub fn step(s: &mut State, delta: isize) -> bool {
+    if let Some(id) = s.viewer.ui.as_ref().and_then(|ui| neighbour(&ui.file, delta)) {
+        return switch_to(s, &id);
+    }
+    if !is_a_photo(s) {
+        return false;
+    }
+    match beside(s, delta) {
+        Some(id) => switch_to(s, &id),
+        None => true,
+    }
 }
 
 /// The volume in percent, on the 10 % steps (0 to 100).
@@ -436,21 +535,24 @@ pub fn toggle_mute(player: &PlayerHandle) -> &'static str {
     if muted { "Muted" } else { "Sound on" }
 }
 
-/// Home / End on a photo: the strip's first / last photo.
+/// Home / End on a photo: the first / last photo of its own strip, else of the folder.
 pub fn jump(s: &mut State, last: bool) -> bool {
-    let Some(id) = s.viewer.ui.as_ref().and_then(|ui| match &ui.file.body {
+    let own = s.viewer.ui.as_ref().and_then(|ui| match &ui.file.body {
         Body::Photo(doc) => {
             let to = if last { doc.strip.last() } else { doc.strip.first() };
             to.map(|item| (item.id.clone(), item.current))
         }
         _ => None,
-    }) else {
-        return false;
-    };
-    match id {
+    });
+    match own {
         // Already there: the key is still the strip's.
-        (_, true) => true,
-        (id, false) => switch_to(s, &id),
+        Some((_, true)) => true,
+        Some((id, false)) => switch_to(s, &id),
+        None if is_a_photo(s) => match edge(s, last) {
+            Some(id) if s.viewer.ui.as_ref().is_some_and(|ui| ui.file.id != id) => switch_to(s, &id),
+            _ => true,
+        },
+        None => false,
     }
 }
 
@@ -507,6 +609,7 @@ fn archive_key(ui: &mut Ui, ev: &KeyEvent, now: u64) -> bool {
 
 /// The keys of these viewers. `true`: the key was theirs.
 pub fn on_key(s: &mut State, ev: &KeyEvent) -> bool {
+    let photo = is_a_photo(s);
     let Some(ui) = s.viewer.ui.as_mut() else { return false };
     if ui.editor.is_some() || ui.dialog.is_some() {
         return false;
@@ -518,10 +621,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent) -> bool {
         return true;
     }
     match (&ui.file.body, &ev.key) {
-        (Body::Photo(_), Key::Left) if plain => step(s, -1),
-        (Body::Photo(_), Key::Right) if plain => step(s, 1),
-        (Body::Photo(_), Key::Home) if plain => jump(s, false),
-        (Body::Photo(_), Key::End) if plain => jump(s, true),
+        (_, Key::Left) if plain && photo => step(s, -1),
+        (_, Key::Right) if plain && photo => step(s, 1),
+        (_, Key::Home) if plain && photo => jump(s, false),
+        (_, Key::End) if plain && photo => jump(s, true),
         // Up / Down: the volume in 10 % steps; M: mute. Each change is said in the toast (a polite live region).
         (Body::Audio(_) | Body::Video(_), Key::Up | Key::Down) if plain => match ui.source.player() {
             Some(handle) => {

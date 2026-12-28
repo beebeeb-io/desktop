@@ -234,6 +234,17 @@ impl State {
         self.protects(items) || self.in_read_only_share() && items.iter().any(|item| item.parent_id.as_deref() == here)
     }
 
+    /// The one item of `items` is not shared with this account yet: that is said, and nothing is asked of the source.
+    /// Several at once go on as they are: the source answers for each. `true`: said.
+    pub(super) fn says_not_shared_yet(&mut self, action: Action, items: &[DriveItem], tx: &mut Tx) -> bool {
+        let [item] = items else { return false };
+        if !self.actions.source.not_shared_yet(&item.id) {
+            return false;
+        }
+        self.failed(action, ActionError::NotSharedYet { folder: item.is_folder }, tx);
+        true
+    }
+
     /// The same as [`State::protects`], of the selection.
     pub fn protects_selection(&self) -> bool {
         let folder = self.listing.folder.id.as_deref();

@@ -235,6 +235,9 @@ impl std::fmt::Debug for PhotosLibrary {
 pub enum ThumbCut {
     /// The middle of the picture as a square (the stored medium picture), at most `MAX_SQUARE` a side.
     Square,
+    /// [`ThumbCut::Square`] for a tile of more than `MAX_SQUARE` screen pixels: the same middle, as large as the stored
+    /// medium picture holds it (at most 576 a side for a photo of 4 by 3).
+    SquareLarge,
     /// The middle of the picture as an upright strip of 36 by 52 (from the stored medium picture: the one every
     /// client stores; a small one is not always there).
     Strip,
@@ -256,6 +259,7 @@ impl ThumbCut {
     pub fn variant(self) -> &'static str {
         match self {
             ThumbCut::Square => "medium",
+            ThumbCut::SquareLarge => "medium",
             ThumbCut::Strip => "medium",
             ThumbCut::Whole => "large",
             ThumbCut::WholeMedium => "medium",
@@ -468,7 +472,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // The part that is kept: the middle, at the proportions of the cut.
     let (keep_w, keep_h) = match cut {
         ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
-        ThumbCut::Square => (w.min(h), w.min(h)),
+        ThumbCut::Square | ThumbCut::SquareLarge => (w.min(h), w.min(h)),
         // 36 by 52: as high as the picture where it is wide enough, else as wide as it is.
         ThumbCut::Strip => {
             let wide = (u64::from(h) * 36 / 52).max(1) as u32;
@@ -483,7 +487,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // Scaled down to the cut's cap, keeping its proportions.
     let cap = match cut {
         ThumbCut::Square => MAX_SQUARE,
-        ThumbCut::Strip | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
+        ThumbCut::Strip | ThumbCut::SquareLarge | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
     };
     let out = if keep_w > cap || keep_h > cap {
         let small = image::imageops::thumbnail(
@@ -562,12 +566,25 @@ impl<C: CredentialStores> Engine<C> {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(ThumbRefused::NotSignedIn)?;
-        // The file's version and whether this PC is uploading a change of it, read once (dm-156): a picture kept for
-        // this version is the picture, whatever the network does.
-        let (version, uploading) = state
-            .with_shared(|db| match db.get_file(file_id) {
-                Ok(Some(row)) => (Some(row.remote_updated_at.max(0)), row.status == FileStatus::Uploading),
-                _ => (None, false),
+        // The file's version, the number of its content and whether this PC is uploading a change of it, read once
+        // (dm-156): a picture kept for this version or this content is the picture, whatever the network does. The
+        // number is read before the row: a change that lands between the two reads never gives its number to a
+        // picture found by the time before it.
+        let (version, content, uploading) = state
+            .with_shared(|db| {
+                let content = db
+                    .get_file_contract_state(file_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |row| row.current_version.max(0));
+                match db.get_file(file_id) {
+                    Ok(Some(row)) => (
+                        Some(row.remote_updated_at.max(0)),
+                        content,
+                        row.status == FileStatus::Uploading,
+                    ),
+                    _ => (None, 0, false),
+                }
             })
             .map_err(refused)?;
         let slot = if cut == ThumbCut::Whole {
@@ -577,11 +594,23 @@ impl<C: CredentialStores> Engine<C> {
         };
         // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
         if let (Some(version), false) = (version, uploading)
-            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version)
+            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version, content)
             && let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut)
         {
             if !self.session_is_still(session, &key) {
                 return Err(ThumbRefused::NotSignedIn);
+            }
+            // Kept without the number of its content: it is this content's (found by the row's time), so it gets the
+            // number now.
+            if kept.content_version == 0 && content > 0 {
+                let _ = self.keep_picture_for(
+                    session,
+                    file_id,
+                    StoredPicture {
+                        content_version: content,
+                        ..kept
+                    },
+                );
             }
             return Ok(ThumbPixels {
                 session,
@@ -652,6 +681,7 @@ impl<C: CredentialStores> Engine<C> {
                 file_id,
                 StoredPicture {
                     version,
+                    content_version: content,
                     slot,
                     format,
                     px: width.max(height),

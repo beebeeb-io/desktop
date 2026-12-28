@@ -238,6 +238,16 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn download_progress(&self, _session: SessionGeneration, _file_id: &str) -> Option<(u64, u64)> {
         None
     }
+    /// macOS: the bytes of a recording or a video, read as it plays ([`Engine::open_media_for`]), FOR `session`. Asks
+    /// Beebeeb once: a worker's. `None`: it does not open. Default: none.
+    #[cfg(target_os = "macos")]
+    fn stream_bytes(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+    ) -> Option<Box<dyn crate::shell::platform::macos_preview::stream::StreamBytes>> {
+        None
+    }
     fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<EditFacts> {
         None
     }
@@ -380,6 +390,10 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
+    /// [`Engine::came_through_a_request`]. A worker's. Default: no.
+    fn received(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        false
+    }
 }
 
 /// The engine handle, as the viewer asks it.
@@ -432,8 +446,10 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         place: impl FnOnce(&beebeeb_engine::state_db::StateDb, &std::path::Path) -> Option<std::path::PathBuf>,
     ) -> Result<std::path::PathBuf, Elsewhere> {
         // The view, not the engine itself: a sync that is starting holds that one, and the window would wait for it.
-        if engine.view().start != Start::Running {
-            return Err(Elsewhere::NeedsSync);
+        match engine.view().start {
+            Start::Running => {}
+            Start::Starting => return Err(Elsewhere::Starting),
+            _ => return Err(Elsewhere::NeedsSync),
         }
         let Ok(sync_root) = engine.sync_root() else {
             return Err(Elsewhere::NeedsSync);
@@ -497,7 +513,8 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             let entry = file_ops::resolve(db, file_id).ok()?;
             file_ops::item_path_for(db, sync_root, &entry).ok()
         });
-        if found.is_err() {
+        // While sync starts the viewer asks again: no refusal yet.
+        if found.as_ref().is_err_and(|why| *why != Elsewhere::Starting) {
             tracing::warn!("finder: refused, the file has no place to show");
         }
         let path = match finder_hand_over(found, file_id, |id| Self::item_is_in_finder(&self.engine, id)) {
@@ -536,7 +553,9 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         match Self::mac_open_with_checks(&self.engine, file_id) {
             Ok(_) => {}
             // Sync runs only once Beebeeb is in Finder: the press's thread waits for setup, or says why it ended.
-            Err(Elsewhere::NeedsSync) if mac::setup_of(&super::finder_setup::view()) != mac::Setup::Ready => {
+            Err(Elsewhere::NeedsSync | Elsewhere::Starting)
+                if mac::setup_of(&super::finder_setup::view()) != mac::Setup::Ready =>
+            {
                 tracing::info!("open with: Finder is not set up yet; the open goes on to wait for it");
             }
             Err(why) => return why,
@@ -577,6 +596,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         let path = Self::elsewhere_path_of(engine, file_id);
         match &path {
             Err(Elsewhere::NeedsSync) => tracing::warn!("finder: refused, sync is not running"),
+            Err(Elsewhere::Starting) => tracing::info!("finder: sync is starting"),
             Err(_) => tracing::warn!("finder: refused, the file has no place to open from"),
             Ok(_) => {}
         }
@@ -762,6 +782,17 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         matches!(there, Ok(true))
     }
 
+    #[cfg(target_os = "macos")]
+    fn stream_bytes(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+    ) -> Option<Box<dyn crate::shell::platform::macos_preview::stream::StreamBytes>> {
+        let mut reader = self.engine.open_media_for(session, file_id).ok()?;
+        reader.start_tail_fetch();
+        Some(Box::new(viewer_media::mac_preview::EngineStream(reader)))
+    }
+
     fn download_progress(&self, session: SessionGeneration, file_id: &str) -> Option<(u64, u64)> {
         let rows = self.engine.downloads_for(session).ok()?;
         rows.into_iter()
@@ -802,6 +833,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
+    }
+
+    fn received(&self, session: SessionGeneration, file_id: &str) -> bool {
+        self.engine.came_through_a_request(session, file_id)
     }
 
     fn begin_opening(&self, session: SessionGeneration, file_id: &str) -> u64 {
@@ -1128,7 +1163,8 @@ fn mac_picture_body(name: &str, bytes: &[u8], cancel: &AtomicBool) -> Content {
 
 /// The decrypted bytes as a picture, or why not. What the file declares is held to the viewer's own limits FIRST
 /// (`viewer_picture::check`, from the header): a file that is not one of the four formats by its content, or
-/// that declares more than the viewer decodes, never reaches a decoder. `cancel` is asked before the decode
+/// that declares more than the viewer decodes, never reaches a decoder; a JPEG a step over them is drawn from half
+/// its size only (`viewer_picture::only_at_half`). `cancel` is asked before the decode
 /// starts; the decode itself cannot be stopped, and is bounded by those limits.
 fn picture_body(bytes: &[u8], cancel: &AtomicBool) -> Content {
     let nothing = |why| Content {
@@ -1158,6 +1194,17 @@ fn picture_body(bytes: &[u8], cancel: &AtomicBool) -> Content {
     let declared = match viewer_picture::check(bytes) {
         Err(viewer_picture::Refused::NotAPicture) => return nothing(NoPreview::Unreadable),
         Err(viewer_picture::Refused::TooBig(declared)) => {
+            if viewer_picture::only_at_half(bytes, declared)
+                && !cancel.load(Ordering::SeqCst)
+                && let Some((width, height, rgba)) = picture_at_half(bytes, viewer_picture::HALVED_SIDE_MAX)
+                && let Some(pixels) = settled(&decoders().rgba(width, height, &rgba[..]))
+            {
+                return Content {
+                    body: Some(photo_body()),
+                    picture: Some(pixels),
+                    origin: Origin::Beebeeb,
+                };
+            }
             return nothing(NoPreview::PictureTooBig {
                 width: declared.width,
                 height: declared.height,
@@ -1817,6 +1864,24 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.begin(file_id)
     }
 
+    /// Their first pictures ([`ViewerEngine::first_picture`]), one after another on one worker, as long as this opening
+    /// and its session last. The next open finds them kept.
+    fn ahead(&mut self, ids: Vec<String>) {
+        let Some(opening) = self.open.as_ref() else { return };
+        let (engine, session, cancel) = (self.engine.clone(), opening.session, opening.cancel.clone());
+        // No worker: the next photo is fetched when it is opened, as without this.
+        let _ = std::thread::Builder::new().name("viewer-ahead".into()).spawn(move || {
+            for id in ids {
+                if cancel.load(Ordering::SeqCst) || engine.session_turn() != session {
+                    return;
+                }
+                if !engine.keeps_first_picture(session, &id) {
+                    let _ = engine.first_picture(session, &id);
+                }
+            }
+        });
+    }
+
     fn picture(&self, file_id: &str, which: Picture) -> Option<rune::Pixels> {
         match which {
             Picture::Photo => self.current(file_id)?.picture.clone(),
@@ -1989,6 +2054,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn settled(&mut self, file_id: &str) -> Option<Settled> {
         self.office_settled(file_id)
+    }
+
+    fn saved_beside(&mut self) -> bool {
+        self.changes.beside.swap(false, Ordering::SeqCst)
     }
 
     fn can_edit(&self, file_id: &str) -> bool {

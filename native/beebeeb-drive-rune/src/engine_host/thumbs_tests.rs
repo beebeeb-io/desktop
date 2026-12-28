@@ -446,6 +446,8 @@ mod local_decode {
         let square = cut_made_here(whole(), ThumbCut::Square);
         assert_eq!((square.width, square.height), (2, 2));
         assert_eq!(square.rgba.to_vec(), [1u8, 2, 1, 2].iter().flat_map(|c| [*c; 4]).collect::<Vec<u8>>());
+        let large = cut_made_here(whole(), ThumbCut::SquareLarge);
+        assert_eq!((large.width, large.height), (2, 2));
         let strip = cut_made_here(whole(), ThumbCut::Strip);
         assert_eq!((strip.width, strip.height), (1, 2));
         let same = cut_made_here(whole(), ThumbCut::Whole);

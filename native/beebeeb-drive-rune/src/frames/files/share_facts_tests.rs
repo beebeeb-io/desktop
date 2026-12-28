@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use rune::Runtime;
 
 use crate::State;
+use crate::frames::files::Toast;
 use crate::frames::files::menus::file_menu;
-use crate::frames::files::source::{Account, ActionError, Change, Counts, Details, FilesSource, NoEngine, StorageSplit};
+use crate::frames::files::source::{Account, Action, ActionError, Change, Counts, Details, FilesSource, NoEngine, StorageSplit};
 use crate::frames::files::tests::{find, info, runtime_of};
 use crate::shell::viewer_intents::why_not_edit;
 use crate::source::DriveItem;
@@ -173,4 +174,74 @@ fn edit_says_look_only_in_a_folder_to_look_at() {
     };
     assert_eq!(said(may_edit, |_| {}) == NOT_ON_A_MAC, cfg!(target_os = "macos"));
     assert_ne!(said(may_edit, |_| {}), LOOK_ONLY);
+}
+
+/// Open, Rename, Duplicate and Make available offline, each with the failure it names.
+type Press = (Action, fn(&mut State, &mut rune::Tx));
+
+const PRESSES: [Press; 4] = [
+    (Action::Open, |s, tx| {
+        s.open_selection(tx);
+    }),
+    (Action::Rename, |s, tx| {
+        s.begin_rename(tx);
+    }),
+    (Action::Duplicate, |s, tx| {
+        s.duplicate_selected(tx);
+    }),
+    (Action::KeepOffline, |s, tx| {
+        s.toggle_keep_offline(tx);
+    }),
+];
+
+#[test]
+fn a_press_on_a_file_not_shared_yet_says_so() {
+    let why = ActionError::NotSharedYet { folder: false };
+    for (action, press) in PRESSES {
+        let closed = Share {
+            in_share: true,
+            closed: Some(FILE),
+            ..Share::default()
+        };
+        let mut rt = runtime_of(window(closed, FILE));
+        rt.update(|s, tx| {
+            press(s, tx);
+            assert_eq!(s.actions.toast, Some(Toast::Failed(action, why)));
+            assert!(s.actions.rename.is_none(), "no name field");
+            assert!(!s.offers_try_again(action, why));
+            assert_eq!(
+                Toast::failure(action, why),
+                "This file isn't shared with you yet. Ask its owner to open Beebeeb and share it."
+            );
+        });
+        // Shared with this account: the press says nothing of the kind.
+        let open = Share {
+            closed: None,
+            ..closed
+        };
+        let mut rt = runtime_of(window(open, FILE));
+        rt.update(|s, tx| {
+            press(s, tx);
+            assert_ne!(s.actions.toast, Some(Toast::Failed(action, why)));
+        });
+    }
+}
+
+#[test]
+fn remove_from_this_pc_goes_on_for_a_file_not_shared_yet() {
+    let closed = Share {
+        in_share: true,
+        closed: Some(FILE),
+        ..Share::default()
+    };
+    let mut s = window(closed, FILE);
+    let row = s.selected.expect("selected");
+    s.listing.items[row].pc_status = Some("available_offline".into());
+    let mut rt = runtime_of(s);
+    rt.update(|s, tx| {
+        s.toggle_keep_offline(tx);
+        let why = ActionError::NotSharedYet { folder: false };
+        assert_ne!(s.actions.toast, Some(Toast::Failed(Action::RemoveOffline, why)));
+        assert_ne!(s.actions.toast, Some(Toast::Failed(Action::KeepOffline, why)));
+    });
 }

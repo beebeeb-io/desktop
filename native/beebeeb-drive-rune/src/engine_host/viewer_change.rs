@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use super::viewer_office::{SAVE_LAND_WAIT, wait_until_landed};
 use super::*;
 use crate::frames::viewers::source::{Conflict, Newer};
 
@@ -86,6 +87,9 @@ pub(super) struct Changes {
     /// What came back in the same drain as a change's answer, in order: reads, and any later change's answer. Taken on
     /// the next pump, against what the view holds after that answer (never dropped, never wiped unread).
     pending: Vec<Message>,
+    /// The last save made a new file next to a received one ([`ViewerSource::saved_beside`]). Set by the save's worker,
+    /// cleared when a save starts.
+    pub(super) beside: Arc<AtomicBool>,
 }
 
 impl Message {
@@ -119,6 +123,7 @@ impl Default for Changes {
             every: NEWER_EVERY,
             openings: 0,
             pending: Vec::new(),
+            beside: Arc::default(),
         }
     }
 }
@@ -324,7 +329,24 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             file_id.to_string(),
         );
         let text = Zeroizing::new(text.to_string());
+        self.changes.beside.store(false, Ordering::SeqCst);
+        let beside = self.changes.beside.clone();
         if self.spawn(file_id, stamp, move |engine| {
+            // Nothing is written over a received file: its save is a new file next to it, answered once the window can
+            // open that one.
+            if engine.received(session, &id) {
+                let saved = save_beside(engine, session, &id, &text, shows, epoch);
+                if let Settled::Saved {
+                    id: copy, only_here, ..
+                } = &saved.0
+                {
+                    if !*only_here {
+                        wait_until_landed(engine, session, copy, SAVE_LAND_WAIT);
+                    }
+                    beside.store(true, Ordering::SeqCst);
+                }
+                return saved;
+            }
             let saved = engine.save_text(session, &id, &text, i64::from(base), epoch);
             settle_save(saved, &id, &name, &text, shows)
         }) {
@@ -360,6 +382,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         );
         let text = Zeroizing::new(text.to_string());
         let refused = self.refused_of(file_id);
+        self.changes.beside.store(false, Ordering::SeqCst);
         let started = self.spawn(file_id, stamp, move |engine| match keep {
             // Mine becomes the newest version: saved from the version the file is at now.
             Keep::Mine => match engine.edit_facts(session, &id, epoch) {
@@ -410,27 +433,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     None => (Settled::Failed, None),
                 }
             }
-            // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
-            // does not move.
-            Keep::Both => {
-                let at = hhmm();
-                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at, epoch) {
-                    Ok(copy) => match body_of_text(&text, shows) {
-                        Some(body) => Settled::Saved {
-                            id: copy.id,
-                            name: copy.name,
-                            body,
-                            // A copy that is not sent has no version.
-                            version: u32::from(!copy.only_here),
-                            at,
-                            only_here: copy.only_here,
-                        },
-                        None => Settled::Failed,
-                    },
-                    Err(_) => Settled::Failed,
-                };
-                (settled, None)
-            }
+            Keep::Both => save_beside(engine, session, &id, &text, shows, epoch),
         });
         if started {
             SaveOutcome::Working
@@ -728,6 +731,35 @@ fn settle_save(
         Err(EditRefused::EarlierChangeHeld) => (Settled::Refused(EARLIER_HELD.to_string()), None),
         Err(_) => (Settled::Failed, None),
     }
+}
+
+/// The text as a new file next to `id`, under this PC's name. It is another file: what the view holds of this one does
+/// not move.
+fn save_beside<E: ViewerEngine>(
+    engine: &E,
+    session: SessionGeneration,
+    id: &str,
+    text: &str,
+    shows: Shows,
+    epoch: u64,
+) -> (Settled, Option<i64>) {
+    let at = hhmm();
+    let settled = match engine.save_copy(session, id, text, &this_pc(), &at, epoch) {
+        Ok(copy) => match body_of_text(text, shows) {
+            Some(body) => Settled::Saved {
+                id: copy.id,
+                name: copy.name,
+                body,
+                // A copy that is not sent has no version.
+                version: u32::from(!copy.only_here),
+                at,
+                only_here: copy.only_here,
+            },
+            None => Settled::Failed,
+        },
+        Err(_) => Settled::Failed,
+    };
+    (settled, None)
 }
 
 /// A change's text, overwritten: nobody takes it.

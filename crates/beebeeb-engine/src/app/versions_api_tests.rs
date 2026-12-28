@@ -229,7 +229,7 @@ fn a_list_that_outlives_its_session_is_not_handed_over() {
 }
 
 #[test]
-fn a_restore_is_made_once_and_asks_for_a_resnapshot() {
+fn a_restore_is_made_once_and_asks_for_no_list() {
     let rig = rig();
     assert_eq!(rig.state_ask(), None, "no ask yet");
     rig.engine
@@ -246,10 +246,7 @@ fn a_restore_is_made_once_and_asks_for_a_resnapshot() {
     let (current, count) = rig.account.version_state(FILE).unwrap();
     assert_eq!(count, 4, "the server minted one more version");
     assert!(current.contains("ver-a"), "made from the one chosen: {current}");
-    assert!(
-        rig.state_ask().is_some(),
-        "the sync engine was asked to read the server again"
-    );
+    assert_eq!(rig.state_ask(), None, "one file is no reason to read the whole account");
 }
 
 #[test]

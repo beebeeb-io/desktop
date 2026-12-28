@@ -18,6 +18,9 @@
 use crate::State;
 use crate::shell::app::Section;
 use crate::shell::registry::{self, FrameGroup};
+use crate::source::{Crumb, Listing};
+
+use super::reread::{Opening, ReadFor};
 
 #[cfg(test)]
 #[path = "reset_tests.rs"]
@@ -214,8 +217,31 @@ pub fn read_the_root_again(s: &mut State) {
     s.selected = None;
     s.files.back.clear();
     s.actions.forward.clear();
-    (s.listing, s.list_error) = crate::load(s.source.as_ref(), None);
     s.actions.sort = s.actions.source.sort_of(None).unwrap_or_default();
+    // A read still out was asked for the session before: its answer is dropped.
+    s.folder_reads.drop_pending();
+    let account = s.shell.app.account().map(str::to_owned);
+    if s.folder_reads
+        .ask_sorted(None, account, ReadFor::Gate, Some(s.actions.sort))
+    {
+        // The running app: the empty root until the worker answers (`host::take_folder_read`), as when the gate opens.
+        s.folder_reads.opening = Some(Opening {
+            cached: false,
+            known: None,
+        });
+        let root = Crumb {
+            id: None,
+            name: "Files".into(),
+        };
+        s.listing = Listing {
+            folder: root.clone(),
+            path: vec![root],
+            items: Vec::new(),
+        };
+        s.list_error = None;
+        return;
+    }
+    (s.listing, s.list_error) = crate::load(s.source.as_ref(), None);
     s.apply_sort();
 }
 

@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 use std::ffi::{c_void, CString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::NonNull;
 
 use beebeeb_engine::finder_setup::error::{app_code, bridge_code, FpError, BRIDGE_DOMAIN};
@@ -23,7 +25,9 @@ unsafe extern "C" {
         out_handle: *mut *mut c_void,
         out_error: *mut BeebeebFpErrorC,
     ) -> i32;
-    fn beebeeb_open_scoped_url(handle: *mut c_void, out_error: *mut BeebeebFpErrorC) -> i32;
+    fn beebeeb_open_scoped_url(handle: *mut c_void, as_download: i32, out_error: *mut BeebeebFpErrorC) -> i32;
+    /// The system's mark of a download on the file at a plain path; 1 = marked, 0 = not. No File Provider call, no gate.
+    fn beebeeb_mark_as_download(path: *const std::os::raw::c_char) -> i32;
     fn beebeeb_reveal_scoped_url(handle: *mut c_void, out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_release_url_handle(handle: *mut c_void);
     /// A NON-file URL (System Settings' pane) through `NSWorkspace`; 0 = opened. No File Provider call, no gate.
@@ -52,6 +56,15 @@ pub(crate) fn open_system_url(url: &str) -> Result<(), FpError> {
             format!("beebeeb_open_url returned {other}"),
         )),
     }
+}
+
+/// Marks the file at `path` as a download, so macOS asks before a program in it runs. A file that has a mark keeps its
+/// own. `false`: it carries none (the bridge logs the domain and code).
+pub(crate) fn mark_as_download(path: &Path) -> bool {
+    let Ok(text) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { beebeeb_mark_as_download(text.as_ptr()) == 1 }
 }
 
 /// The sentences a person is told (verbatim from the tag's `finder_open.rs` and the engine's `finder_show.rs`).
@@ -116,7 +129,8 @@ pub(crate) trait Workspace {
     type Url;
     fn resolve_location(&self) -> Result<Option<Self::Url>, FpError>;
     fn resolve_item(&self, item_id: &str) -> Result<Option<Self::Url>, FpError>;
-    fn open(&self, url: Self::Url) -> Result<(), FpError>;
+    /// `as_download`: the file is marked as a download first (an item of somebody else's share).
+    fn open(&self, url: Self::Url, as_download: bool) -> Result<(), FpError>;
     fn reveal(&self, url: Self::Url) -> Result<(), FpError>;
 }
 
@@ -178,9 +192,9 @@ impl Workspace for SystemWorkspace {
     }
 
     /// Opens in this process through `NSWorkspace` and waits for LaunchServices (5 s). Takes the handle whatever happens.
-    fn open(&self, url: ScopedUrl) -> Result<(), FpError> {
+    fn open(&self, url: ScopedUrl, as_download: bool) -> Result<(), FpError> {
         let mut out = BeebeebFpErrorC::zeroed();
-        let code = unsafe { beebeeb_open_scoped_url(url.into_raw(), &mut out) };
+        let code = unsafe { beebeeb_open_scoped_url(url.into_raw(), i32::from(as_download), &mut out) };
         done_or_error("beebeeb_open_scoped_url", code, out)
     }
 
@@ -206,16 +220,21 @@ pub(crate) fn open_location_with<W: Workspace>(workspace: &W) -> Result<(), Open
     let url = resolved(|w| w.resolve_location(), workspace)
         .map_err(OpenFailure::Bridge)?
         .ok_or(OpenFailure::NoLocation)?;
-    workspace.open(url).map_err(OpenFailure::Bridge)
+    workspace.open(url, false).map_err(OpenFailure::Bridge)
 }
 
 /// A plain file's open with the system's default app: the item's scoped URL through `NSWorkspace`, the gate let go
-/// before the open (dm-28 regression: only the location and Show in Finder were wired).
-pub(crate) fn open_item_with<W: Workspace>(workspace: &W, item_id: &str) -> Result<(), OpenFailure> {
+/// before the open (dm-28 regression: only the location and Show in Finder were wired). A file `from_a_share` is opened
+/// as a download.
+pub(crate) fn open_item_with<W: Workspace>(
+    workspace: &W,
+    item_id: &str,
+    from_a_share: bool,
+) -> Result<(), OpenFailure> {
     let url = resolved(|w| w.resolve_item(item_id), workspace)
         .map_err(OpenFailure::Bridge)?
         .ok_or(OpenFailure::NoLocation)?;
-    workspace.open(url).map_err(OpenFailure::Bridge)
+    workspace.open(url, from_a_share).map_err(OpenFailure::Bridge)
 }
 
 /// The rule before any bridge call: the File Provider is asked only about what is in Finder. `in_finder` reads whether
@@ -245,8 +264,8 @@ pub(crate) fn open_location() -> Result<(), OpenFailure> {
     open_location_with(&SystemWorkspace)
 }
 
-pub(crate) fn open_item(item_id: &str) -> Result<(), OpenFailure> {
-    open_item_with(&SystemWorkspace, item_id)
+pub(crate) fn open_item(item_id: &str, from_a_share: bool) -> Result<(), OpenFailure> {
+    open_item_with(&SystemWorkspace, item_id, from_a_share)
 }
 
 pub(crate) fn reveal_item(item_id: &str) -> Result<(), OpenFailure> {
@@ -260,7 +279,7 @@ enum Target {
     /// Shown in Finder: a folder, or a file with no app of its kind.
     Item(String),
     /// A plain file, opened with its default app.
-    OpenItem(String),
+    OpenItem { id: String, from_a_share: bool },
 }
 
 static TARGETS: std::sync::Mutex<Vec<(std::path::PathBuf, Target)>> = std::sync::Mutex::new(Vec::new());
@@ -278,8 +297,15 @@ pub(crate) fn register_location(path: &std::path::Path) {
     register(path, Target::Location);
 }
 
-pub(crate) fn register_open_item(path: &std::path::Path, item_id: &str) {
-    register(path, Target::OpenItem(item_id.to_string()));
+/// `from_a_share`: the item is of a share another account owns.
+pub(crate) fn register_open_item(path: &std::path::Path, item_id: &str, from_a_share: bool) {
+    register(
+        path,
+        Target::OpenItem {
+            id: item_id.to_string(),
+            from_a_share,
+        },
+    );
 }
 
 pub(crate) fn register_item(path: &std::path::Path, item_id: &str) {
@@ -309,12 +335,15 @@ pub(crate) fn start_registered_with<W: Workspace>(workspace: &W, path: &std::pat
             .map(|(_, target)| match target {
                 Target::Location => Target::Location,
                 Target::Item(id) => Target::Item(id.clone()),
-                Target::OpenItem(id) => Target::OpenItem(id.clone()),
+                Target::OpenItem { id, from_a_share } => Target::OpenItem {
+                    id: id.clone(),
+                    from_a_share: *from_a_share,
+                },
             })
     };
     match target {
         Some(Target::Item(id)) => reveal_item_with(workspace, &id),
-        Some(Target::OpenItem(id)) => open_item_with(workspace, &id),
+        Some(Target::OpenItem { id, from_a_share }) => open_item_with(workspace, &id, from_a_share),
         Some(Target::Location) => open_location_with(workspace),
         None => Err(OpenFailure::NoLocation),
     }

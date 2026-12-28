@@ -1326,6 +1326,7 @@ impl<C: CredentialStores> Engine<C> {
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();
+            crate::purge_macos_hydrate_cache(self.identity, "sign-out"); // Opened files on their way to Finder.
             let mut vault = self.vault();
             let token = vault
                 .session_token()

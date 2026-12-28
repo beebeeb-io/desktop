@@ -551,7 +551,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let emptying = ui.source.emptying();
-    let sub = if missing.is_some() {
+    let partial = ui.source.partial();
+    let sub = if missing.is_some() || partial {
         String::new()
     } else if is_empty {
         plural(0, "item", "items")
@@ -567,8 +568,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Empty Trash… is hidden when there is nothing to empty (DW-0117).
     let slot = if is_empty || missing.is_some() {
         Vec::new()
-    } else if emptying.is_some() {
-        // Already emptying (DW-0749b): the button waits.
+    } else if emptying.is_some() || partial {
+        // Already emptying (DW-0749b), or the rest of the list is on its way: the button waits.
         vec![button("Empty Trash\u{2026}", ButtonKind::GhostOff, None, &t)]
     } else {
         vec![
@@ -667,7 +668,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(body.grow(1.0).min_h(0.0).w_full()),
         None => body,
     };
-    let window = cx.layout_size("window");
+    // The window's size is asked only while a menu is open: a view that asks is built again when it changes.
+    let open_menu = ui.menu.as_ref().map(|open| {
+        let window = cx.layout_size("window");
+        let (name, entries, w) = menu_of(open);
+        menu(
+            name,
+            entries,
+            open,
+            w,
+            window,
+            &t,
+            pick,
+            close_menu,
+            light,
+            on_key,
+        )
+    });
     chrome::window(
         s,
         cx,
@@ -675,21 +692,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         bar,
         body,
         "Items in Trash are deleted for good after 30 days",
-        ui.menu.as_ref().map(|open| {
-            let (name, entries, w) = menu_of(open);
-            menu(
-                name,
-                entries,
-                open,
-                w,
-                window,
-                &t,
-                pick,
-                close_menu,
-                light,
-                on_key,
-            )
-        }),
+        open_menu,
     )
 }
 

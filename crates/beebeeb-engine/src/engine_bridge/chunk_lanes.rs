@@ -12,9 +12,9 @@
 //!   `RatePause`; a lane whose chunk was refused with a 429 sends it again only after that pause.
 //! - A transient failure (no answer, 502/503/504, a 429 that is not a policy refusal) is sent again by its own
 //!   lane, at most [`LANE_RETRIES`] times; once the server holds a chunk of this upload, for [`LANE_PATIENCE`]. An
-//!   upload that is given up starts over at its first byte, so a line that was gone for a while costs the wait and
-//!   not what was sent before it. Anything else is fatal: the other lanes are dropped (their requests cancelled), the
-//!   error is returned and the session stays as recorded.
+//!   upload that is given up starts over at its first byte, unless its plan is on disk (`upload_goes_on`), so a line
+//!   that was gone for a while costs the wait and not what was sent before it. Anything else is fatal: the other lanes
+//!   are dropped (their requests cancelled), the error is returned and the session stays as recorded.
 //! - A timed-out chunk says the lanes overrun the uplink: the upload drops to one lane, and the timed-out chunks are
 //!   sent again one at a time, in order, once the others in flight are done. Every chunk that then lands well within
 //!   its time ([`has_room`]) gives a lane back.
@@ -128,9 +128,12 @@ pub(super) async fn pace_upload(frame_len: usize, kbps: u64) {
     }
 }
 
-/// Whether a failed chunk PUT is sent again by its lane.
+/// Whether a failed chunk PUT is sent again by its lane. One whose line stood still is.
 pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
     use crate::api_client::DesktopApiError;
+    if crate::api_client::line_stalled(error) {
+        return true;
+    }
     let transient_status = |status: u16| matches!(status, 429 | 502..=504);
     for cause in error.chain() {
         if let Some(api) = cause.downcast_ref::<DesktopApiError>() {
@@ -156,9 +159,13 @@ pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
     false
 }
 
-/// Whether a failed chunk PUT ran out of time: the lanes overran the link, so fewer must share it.
+/// Whether a failed chunk PUT ran out of time, or its line stood still: the lanes overran the link, so fewer must
+/// share it.
 pub(super) fn lane_timed_out(error: &anyhow::Error) -> bool {
     use crate::api_client::DesktopApiError;
+    if crate::api_client::line_stalled(error) {
+        return true;
+    }
     error.chain().any(|cause| {
         cause
             .downcast_ref::<DesktopApiError>()
@@ -233,6 +240,25 @@ enum LaneEnd {
 pub(super) async fn send_in_lanes<Seal, SendFn, SendFut, Acked>(
     chunk_count: u64,
     lanes: usize,
+    seal: Seal,
+    send: SendFn,
+    acked: Acked,
+) -> Result<LanePeak, EngineError>
+where
+    Seal: FnMut(u64) -> Result<Vec<u8>, EngineError>,
+    SendFn: Fn(u64, Bytes) -> SendFut,
+    SendFut: Future<Output = anyhow::Result<Duration>>,
+    Acked: FnMut(ChunkAcked) -> Result<(), EngineError>,
+{
+    send_rest_in_lanes(chunk_count, lanes, BTreeSet::new(), seal, send, acked).await
+}
+
+/// [`send_in_lanes`] for an upload that goes on: the chunks in `held_before` are at the server already, so they are
+/// neither sealed nor sent, and count in every report. `seal` is still called in rising order, once for each other chunk.
+pub(super) async fn send_rest_in_lanes<Seal, SendFn, SendFut, Acked>(
+    chunk_count: u64,
+    lanes: usize,
+    held_before: BTreeSet<u64>,
     mut seal: Seal,
     send: SendFn,
     mut acked: Acked,
@@ -248,13 +274,20 @@ where
     // Set by a lane whose chunk timed out; read before any new send. Declared before the lanes that borrow it.
     let timed_out = AtomicBool::new(false);
     // Whether the server holds a chunk of this upload.
-    let held = AtomicBool::new(false);
+    let held = AtomicBool::new(!held_before.is_empty());
     let mut in_flight = FuturesUnordered::new();
     let mut in_flight_bytes = 0usize;
     let mut peak = LanePeak::default();
-    let mut next = 0u64;
-    let mut done_set = BTreeSet::new();
+    let mut done_set = held_before;
     let mut committed = 0u64;
+    while done_set.remove(&committed) {
+        committed += 1;
+    }
+    // The next chunk to seal: never one the server holds.
+    let mut next = committed;
+    while done_set.contains(&next) {
+        next += 1;
+    }
     // Timed-out chunks waiting for the one lane, by index, with the tries they have had.
     let mut resend: BTreeMap<u64, (Bytes, Tried)> = BTreeMap::new();
     let send = &send;
@@ -302,6 +335,9 @@ where
             } else if next < chunk_count {
                 let index = next;
                 next += 1;
+                while done_set.contains(&next) {
+                    next += 1;
+                }
                 let frame = Bytes::from(seal(index)?);
                 in_flight_bytes += frame.len();
                 (index, frame, Tried::default())

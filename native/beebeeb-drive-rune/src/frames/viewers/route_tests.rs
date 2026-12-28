@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::{Env, Runtime};
 
 use super::source::{
-    plain_lines, Body, Details, NoPreview, OpenError, OpenFile, Origin, Stopped, TextDoc, ViewerSource,
+    plain_lines, Body, Details, NoPreview, OpenError, OpenFile, Origin, Settled, Stopped, TextDoc, ViewerSource,
 };
 use super::{chrome, open_item, states, text, wire};
 use crate::shell::app::{Event, Screen};
@@ -48,6 +48,10 @@ struct Script {
     opens_here: bool,
     cannot_save: bool,
     no_copies: bool,
+    /// What the changes of the open file came to, oldest first, and whether the last one made a new file next to a
+    /// received one.
+    settled: VecDeque<Settled>,
+    beside: bool,
 }
 
 struct Scripted(Rc<RefCell<Script>>);
@@ -90,6 +94,12 @@ impl ViewerSource for Scripted {
     }
     fn saves_copies(&self) -> bool {
         !self.0.borrow().no_copies
+    }
+    fn settled(&mut self, _: &str) -> Option<Settled> {
+        self.0.borrow_mut().settled.pop_front()
+    }
+    fn saved_beside(&mut self) -> bool {
+        std::mem::take(&mut self.0.borrow_mut().beside)
     }
 }
 
@@ -740,4 +750,36 @@ fn the_toolbar_shows_the_open_file_in_its_folder_through_the_reveal_step() {
         rt.state.viewer.ui.as_ref().unwrap().toast.as_deref(),
         Some(crate::frames::show_in_folder::NOT_CONNECTED)
     );
+}
+
+/// A save that became another file takes the window and the route to it, with its words; Back leads to the first file.
+#[test]
+fn a_save_that_made_a_new_file_shows_that_file_and_says_so() {
+    const COPY: &str = "f-invented-copy";
+    for (beside, words) in [
+        (true, super::settle::BESIDE),
+        (false, "Saved \u{00B7} encrypted \u{00B7} version 1"),
+    ] {
+        let (mut rt, script) = window(Script::default());
+        route_to_file(&mut rt);
+        script.borrow_mut().beside = beside;
+        script.borrow_mut().settled.push_back(Settled::Saved {
+            id: COPY.into(),
+            name: "Invented copy.txt".into(),
+            body: text_file(COPY).body,
+            version: 1,
+            at: "09:41".into(),
+            only_here: false,
+        });
+        frames(&mut rt, 10);
+        assert_eq!(super::route_item(&rt.state).as_deref(), Some(COPY));
+        let ui = rt.state.viewer.ui.as_ref().expect("the new file is open");
+        assert_eq!((ui.file.id.as_str(), ui.toast.as_deref()), (COPY, Some(words)));
+        assert_eq!(script.borrow().asked.iter().filter(|asked| **asked == "open").count(), 2, "opened once each");
+        rt.update(|s, _| {
+            host::dispatch(s, Event::Back);
+        });
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.viewer.ui.as_ref().map(|ui| ui.file.id.as_str()), Some(FILE));
+    }
 }

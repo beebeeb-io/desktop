@@ -21,6 +21,10 @@ use crate::ui::settings_notice::{self as notices, Tone};
 use crate::ui::skin::{self, Skin};
 use crate::ui::view_state::try_again;
 use rune::{Align, El, TextStyle, col, el, row};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use super::{Dialog, SettingsUi};
 
@@ -193,15 +197,15 @@ impl KeepDraft {
     /// The folders whose choice differs from what the dialog opened on, top-most only: a
     /// folder inside one that changed the same way is part of that change. A folder above one
     /// that was unchecked is NOT a change (it goes mixed; what else is in it stays as it is).
-    pub fn changes(&self) -> Vec<(Folder, Change)> {
+    pub fn changes(&self) -> Vec<(&Folder, Change)> {
         let stored: &[Folder] = &self.base;
-        fn walk(folders: &[Folder], stored: &[Folder], out: &mut Vec<(Folder, Change)>) {
+        fn walk<'a>(folders: &'a [Folder], stored: &[Folder], out: &mut Vec<(&'a Folder, Change)>) {
             for (i, f) in folders.iter().enumerate() {
                 // The draft is a copy of what it opened on: a folder stands at the same place in both.
                 let was = stored.get(i).filter(|s| s.id == f.id).or_else(|| find(stored, &f.id));
                 match (was.is_some_and(|s| s.kept), f.kept) {
-                    (true, false) if f.check() == Check::Off => out.push((f.clone(), Change::Leaves)),
-                    (false, true) => out.push((f.clone(), Change::Downloads)),
+                    (true, false) if f.check() == Check::Off => out.push((f, Change::Leaves)),
+                    (false, true) => out.push((f, Change::Downloads)),
                     (true, true) => {}
                     _ => walk(&f.children, was.map_or(&[], |s| &s.children), out),
                 }
@@ -217,8 +221,8 @@ impl KeepDraft {
         let (mut keep, mut release) = (Vec::new(), Vec::new());
         for (folder, change) in self.changes() {
             match change {
-                Change::Downloads => keep.push(folder.id),
-                Change::Leaves => release.push(folder.id),
+                Change::Downloads => keep.push(folder.id.clone()),
+                Change::Leaves => release.push(folder.id.clone()),
             }
         }
         (keep, release)
@@ -323,6 +327,8 @@ const ROW_PAD: f32 = 16.0;
 /// The tree shows ten rows at once, what the smallest window has room for: more scroll inside its frame, so the sum and
 /// the buttons stay in sight.
 const TREE_MAX_H: f32 = 10.0 * ROW_H;
+/// From more rows than this only the rows in view are built.
+const LONG: usize = 100;
 /// The widths of the two dialogs.
 const KEEP_W: f32 = 600.0;
 const STOP_W: f32 = 440.0;
@@ -348,8 +354,16 @@ fn check_mark(key: &str, state: Check, t: &Theme) -> El {
 }
 
 /// One row of the tree: 36 high, its content 16 from the card's edge on both sides, a hairline over it (not over the
-/// first row) that starts and ends 16 in.
-fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, first: bool, t: &Theme) -> El {
+/// first row) that starts and ends 16 in. `place`: its place in the whole list and how long that is, for a list that
+/// builds only some of its rows.
+fn tree_row(
+    f: &Folder,
+    depth: usize,
+    change: Option<&Change>,
+    first: bool,
+    place: Option<(usize, usize)>,
+    t: &Theme,
+) -> El {
     let key = format!("tree-{}", f.id);
     let state = f.check();
     let (id_open, id_check) = (f.id.clone(), f.id.clone());
@@ -362,7 +376,11 @@ fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, first: bool, t: &
             .radius(rad::SM)
             .hover(t.hover)
             .focusable(true)
-            .on_press(move |s: &mut State| adopted(&mut s.settings).toggle_open(&id_open))
+            // A list that grows past `LONG`, or shrinks to it, gives its rows another parent: focus stays on this arrow.
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                adopted(&mut s.settings).toggle_open(&id_open);
+                tx.focus(format!("tree-{id_open}-disc"), tx.focus_visible());
+            })
             .child(kit::glyph(
                 format!("{key}-disc-icon"),
                 if f.open { &ic::CARET_DOWN } else { &ic::CHEV_RIGHT_TREE },
@@ -419,7 +437,7 @@ fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, first: bool, t: &
         None => {}
     }
     let hair = if first { 0.0 } else { kit::HAIR };
-    let inner = row()
+    let mut inner = row()
         .key(key.clone())
         .role("treeitem")
         .label(f.name.clone())
@@ -439,18 +457,80 @@ fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, first: bool, t: &
             )
             .align(Align::End),
         );
+    if let Some((n, of)) = place {
+        inner = inner.position_in_set(n, of);
+    }
     el().key(format!("{key}-wrap")).w_full().px(ROW_PAD).child(inner)
 }
 
-fn tree_rows(folders: &[Folder], depth: usize, changes: &[(Folder, Change)], out: &mut Vec<El>, t: &Theme) {
-    for f in folders {
-        let change = changes.iter().find(|(c, _)| c.id == f.id).map(|(_, c)| c);
-        let first = out.is_empty();
-        out.push(tree_row(f, depth, change, first, t));
-        if f.open {
-            tree_rows(&f.children, depth + 1, changes, out, t);
-        }
+/// A row that shows: the way to its folder (its place at each depth), and what its choice does.
+struct Shown {
+    way: Vec<u32>,
+    change: Option<Change>,
+}
+
+impl Shown {
+    /// How many folders it is in.
+    fn depth(&self) -> usize {
+        self.way.len().saturating_sub(1)
     }
+}
+
+/// The folder at `way`. `None`: the tree changed since.
+fn at<'a>(folders: &'a [Folder], way: &[u32]) -> Option<&'a Folder> {
+    let (first, rest) = way.split_first()?;
+    let folder = folders.get(*first as usize)?;
+    if rest.is_empty() { Some(folder) } else { at(&folder.children, rest) }
+}
+
+/// The rows that show, top to bottom: a folder, then, only when it is open, what is in it. `way` is the way to `folders`.
+fn shown_rows(folders: &[Folder], changes: &HashMap<&str, &Change>, way: &mut Vec<u32>, out: &mut Vec<Shown>) {
+    for (i, f) in folders.iter().enumerate() {
+        way.push(i as u32);
+        out.push(Shown {
+            way: way.clone(),
+            change: changes.get(f.id.as_str()).map(|c| (*c).clone()),
+        });
+        if f.open {
+            shown_rows(&f.children, changes, way, out);
+        }
+        way.pop();
+    }
+}
+
+/// The rows of a long tree, built as they come into view (`virtual_rows`), each from the draft as it is then.
+fn long_rows(folders: &[Folder], shown: Vec<Shown>, t: &Theme) -> El {
+    // The ids in the order drawn: another number whenever a folder opens, closes or comes.
+    let mut order = std::hash::DefaultHasher::new();
+    for f in shown.iter().filter_map(|r| at(folders, &r.way)) {
+        f.id.hash(&mut order);
+    }
+    let version = order.finish();
+    let (count, t) = (shown.len(), *t);
+    let shown = Arc::new(shown);
+    let keys = Arc::clone(&shown);
+    col()
+        .key("tree-rows-long")
+        .w_full()
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_H,
+            move |s: &State, i| {
+                let folder = keys.get(i).and_then(|r| at(&s.settings.more.keep.folders, &r.way));
+                Cow::Owned(folder.map_or_else(|| format!("tree-oob-{i}"), |f| format!("tree-{}-wrap", f.id)))
+            },
+            move |s: &State, i| {
+                let row = shown
+                    .get(i)
+                    .and_then(|r| Some((r, at(&s.settings.more.keep.folders, &r.way)?)));
+                match row {
+                    Some((r, f)) => tree_row(f, r.depth(), r.change.as_ref(), i == 0, Some((i + 1, count)), &t),
+                    None => el().key("empty"),
+                }
+            },
+        )
+        .virtual_rows_version(version)
 }
 
 /// The frame of the tree: a card with an inset hairline, round at 10, around `content`.
@@ -543,14 +623,22 @@ fn numbers(skin: Skin, first: usize) -> (usize, usize) {
     }
 }
 
-/// The tree of `draft` with the sum under it, and whether anything in it is changed.
-fn choices(draft: &KeepDraft, t: &Theme) -> (Vec<El>, bool) {
+/// The tree of `draft` with the sum under it, and whether anything in it is changed. `long`: `draft` is the state's own,
+/// so a long tree may build its rows from the state as they come into view.
+fn choices(draft: &KeepDraft, long: bool, t: &Theme) -> (Vec<El>, bool) {
     let changes = draft.changes();
-    let mut rows = Vec::new();
-    tree_rows(&draft.folders, 0, &changes, &mut rows, t);
+    let by_id: HashMap<&str, &Change> = changes.iter().map(|(f, c)| (f.id.as_str(), c)).collect();
+    let mut shown = Vec::new();
+    shown_rows(&draft.folders, &by_id, &mut Vec::new(), &mut shown);
     let mut list = col().key("tree-rows").role("tree").label("Folders").w_full();
-    for r in rows {
-        list = list.child(r);
+    if long && shown.len() > LONG {
+        list = list.child(long_rows(&draft.folders, shown, t));
+    } else {
+        for (i, r) in shown.iter().enumerate() {
+            if let Some(f) = at(&draft.folders, &r.way) {
+                list = list.child(tree_row(f, r.depth(), r.change.as_ref(), i == 0, None, t));
+            }
+        }
     }
     let list = el()
         .key("tree-scroll")
@@ -591,7 +679,7 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
     // the first press.
     let held = if draft.base.is_empty() { Some(ui.drive.keep()) } else { None };
     let (body, changed) = match held {
-        None => choices(draft, t),
+        None => choices(draft, true, t),
         Some(Keep::Loading) => (
             vec![framed(
                 state_card(Tone::Neutral, &ic::SYNC, "Loading your folders…", None, None, t),
@@ -643,7 +731,8 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             return single(skin, name, name, sub, vec![b], close, t)
                 .modal(false, |s: &mut State| s.settings.dialog = None);
         }
-        Some(Keep::Ready { folders, total_mb }) => choices(&KeepDraft::of(folders, total_mb), t),
+        // Its folders are not in the state's draft yet, so every row is built here.
+        Some(Keep::Ready { folders, total_mb }) => choices(&KeepDraft::of(folders, total_mb), false, t),
     };
     // Apply is dimmed until something changed.
     let mut apply_button = dialogs::button(action_n, "Apply", Weight::Primary, t);
@@ -668,7 +757,7 @@ fn dialog_sub() -> TextStyle {
 pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
     let skin = skin::current();
     let changes = ui.more.keep.changes();
-    let of = |kind: Change| -> Vec<&Folder> { changes.iter().filter(|(_, c)| *c == kind).map(|(f, _)| f).collect() };
+    let of = |kind: Change| -> Vec<&Folder> { changes.iter().filter(|(_, c)| *c == kind).map(|(f, _)| *f).collect() };
     let (leaves, downloads) = (of(Change::Leaves), of(Change::Downloads));
     let (title, mut says) = match leaves.as_slice() {
         [one] => (

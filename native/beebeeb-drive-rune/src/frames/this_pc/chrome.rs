@@ -102,17 +102,20 @@ pub fn toolbar(
     )
 }
 
-/// The status line (`.mk-foot`): the sync state at the left, the section's words at the right. The state is "Sync
-/// stopped" while an item of this PC did not sync, else the word the window's own source has for sync (the one
-/// Files' status line says); a source with none gets no dot and no word, never "Up to date" nobody read.
+/// The status line (`.mk-foot`): the sync state at the left, the section's words at the right. While an item of
+/// this PC did not sync the state is "Some items didn't sync", unless the window's own source says "Sync stopped";
+/// else it is the word that source has for sync (the one Files' status line says). A source with none gets no dot
+/// and no word, never "Up to date" nobody read.
 pub fn status_line(s: &State, ui: &Ui, right: String, t: &Theme) -> El {
-    use crate::ui::status_bar::{Dot, SYNC_STOPPED, bar, dot_for};
-    let stopped = ui.problem_count() > 0;
-    let state = if stopped {
-        Some(SYNC_STOPPED.to_string())
+    use crate::ui::status_bar::{Dot, SOME_NOT_SYNCED, SYNC_STOPPED, bar, dot_for};
+    let said = s.actions.source.sync_state();
+    let (state, dot) = if ui.problem_count() == 0 {
+        let dot = said.as_deref().map(dot_for);
+        (said, dot)
+    } else if said.as_deref() == Some(SYNC_STOPPED) {
+        (said, Some(Dot::Red))
     } else {
-        s.actions.source.sync_state()
+        (Some(SOME_NOT_SYNCED.to_string()), Some(dot_for(SOME_NOT_SYNCED)))
     };
-    let dot = state.as_deref().map(|w| if stopped { Dot::Red } else { dot_for(w) });
     bar(dot, state.as_deref(), &right, t)
 }

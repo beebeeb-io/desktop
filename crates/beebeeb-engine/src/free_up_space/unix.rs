@@ -236,6 +236,10 @@ fn last_look(
         return Err(KEPT_STOPPED);
     }
     row_still_free(db, file_id)?;
+    // Not the copy of a file the account's list does not name: it may be the last one.
+    if db.stays_without_a_list(file_id).unwrap_or(true) {
+        return Err(KEPT_CHECK_FAILED);
+    }
     upload_not_queued(db, file_id)
 }
 

@@ -275,6 +275,8 @@ impl StateDb {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
         tx.execute(&sign_out_sync_state_purge(), [])?;
+        // If the commit fails, the list is still in the database and the next refresh writes the file again.
+        share_places::forget_beside_conn(&tx);
         tx.commit()?;
         leave_no_old_pages(&conn);
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -766,6 +768,8 @@ impl StateDb {
             FINDER_DOMAIN_GONE_KEY
         };
         tx.execute("INSERT INTO sync_state (key, value) VALUES (?1, '1')", params![mark])?;
+        // If the commit fails, the list is still in the database and the next refresh writes the file again.
+        share_places::forget_beside_conn(&tx);
         tx.commit()?;
         leave_no_old_pages(&conn);
         self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

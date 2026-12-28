@@ -1150,6 +1150,13 @@ impl EngineBridge {
                                 super::refused_deletes::tell_refused(true);
                             }
                         }
+                        // Finder shows with the file why it is not sent.
+                        #[cfg(target_os = "macos")]
+                        if class == OperationFailureClass::Permission
+                            && matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+                        {
+                            outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        }
                         outcome.paused_op_ids.push(op.op_id);
                     }
                     // The park settled the row in its transaction (spec §9.2).
@@ -1240,6 +1247,8 @@ impl EngineBridge {
                             crate::state_db::NO_CONNECTION.to_string()
                         } else if other_upload_open {
                             crate::state_db::WAITS_FOR_OTHER_UPLOAD.to_string()
+                        } else if super::line_waits::is_the_line(&error) {
+                            crate::state_db::WAITS_FOR_LINE.to_string()
                         } else {
                             super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                         };
@@ -1254,6 +1263,16 @@ impl EngineBridge {
                             return Ok(Settled::Moved);
                         }
                         super::line_waits::note_failed_try(&op.op_id, &error, next_retry_at);
+                        // Finder shows with the file why it is not sent.
+                        #[cfg(target_os = "macos")]
+                        if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
+                            && matches!(
+                                why.as_str(),
+                                crate::state_db::WAITS_FOR_SPACE | crate::state_db::WAITS_FOR_ACCOUNT
+                            )
+                        {
+                            outcome.invalidated_item_ids.extend(op.file_id.clone());
+                        }
                         if uses_up_attempts && attempts >= op.max_attempts {
                             // A File Provider write parked by the queue's rule: its line, once,
                             // after the record committed. A 409 says so on its own line above.

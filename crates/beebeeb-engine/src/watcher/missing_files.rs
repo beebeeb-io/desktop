@@ -68,6 +68,8 @@ pub(super) struct Walk {
     rowless: RefCell<Vec<(PathBuf, u64)>>,
     /// The sizes of the files with a name that is never sent: one of them may be a missing file too. Not counted.
     unsent_sizes: RefCell<HashSet<u64>>,
+    /// Those files themselves, [`PER_TICK`] at most: a placeholder among them names its item, whatever its size is now.
+    unsent: RefCell<Vec<PathBuf>>,
     too_many: Cell<bool>,
 }
 
@@ -85,6 +87,10 @@ impl Walk {
         };
         if !has_row && never_sent() {
             self.unsent_sizes.borrow_mut().insert(len);
+            let mut unsent = self.unsent.borrow_mut();
+            if unsent.len() < PER_TICK {
+                unsent.push(path.to_path_buf());
+            }
         } else if !has_row {
             let mut rowless = self.rowless.borrow_mut();
             if rowless.len() < PER_TICK {
@@ -131,6 +137,7 @@ impl MissingFiles {
             seen: RefCell::default(),
             rowless: RefCell::default(),
             unsent_sizes: RefCell::default(),
+            unsent: RefCell::default(),
             too_many: Cell::new(false),
         })
     }
@@ -172,6 +179,12 @@ impl MissingFiles {
                 Ok(Some(id)) => drop(elsewhere.insert(id)),
                 Ok(None) => {}
                 Err(()) => return,
+            }
+        }
+        // One of these that cannot be read says nothing: its size still counts.
+        for path in walk.unsent.borrow().iter() {
+            if let Ok(Some(id)) = named_at(bridge, path) {
+                elsewhere.insert(id);
             }
         }
         self.root = walk.root;

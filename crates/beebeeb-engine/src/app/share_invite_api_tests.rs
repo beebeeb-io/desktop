@@ -53,6 +53,12 @@ const CUSTODY: &str = "GET /api/v1/shared-folders/a0000000-0000-4000-8000-000000
 const CUSTODY_PUT: &str = "PUT /api/v1/shared-folders/a0000000-0000-4000-8000-000000000102/key";
 const LISTING: &str = "GET /api/v1/files";
 const FLAGS_ROUTE: &str = "GET /api/v1/feature-flags/evaluate";
+/// What an invite to a folder reads before anything else, at once: sorted, since they arrive in any order.
+const FOLDER_READS: [&str; 3] = [
+    FLAGS_ROUTE,
+    "GET /api/v1/shares/folder-links",
+    "GET /api/v1/shares/invites/sent",
+];
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -73,6 +79,8 @@ fn person(seed: u8) -> Person {
 /// What the fake answers, and what it saw.
 struct Server {
     sent: Value,
+    /// The status of the sent list.
+    sent_status: u16,
     /// The key the invite's answer carries (claimed at once); `None`: the person has no account yet.
     recipient: Option<[u8; 32]>,
     /// `Some(on)`: the flag's value; `None`: the flag read fails.
@@ -138,7 +146,7 @@ fn handler(server: Arc<Mutex<Server>>, probe: Arc<StateDb>) -> crate::test_api::
             hook();
         }
         match route.as_str() {
-            "GET /api/v1/shares/invites/sent" => Reply::ok(s.sent.clone()),
+            "GET /api/v1/shares/invites/sent" => Reply::json(s.sent_status, s.sent.clone()),
             "GET /api/v1/shares/folder-links" => Reply::ok(json!({ "links": [] })),
             INVITES => match s.recipient {
                 Some(key) => Reply::json(
@@ -218,6 +226,7 @@ fn fixture(recipient: Option<[u8; 32]>) -> Fixture {
     db.set_owner(&Identity::new(Some(OWN), Some(OWN_EMAIL))).unwrap();
     let server = Arc::new(Mutex::new(Server {
         sent: json!({ "invites": [] }),
+        sent_status: 200,
         recipient,
         flags: Some(true),
         approve_status: 200,
@@ -475,7 +484,9 @@ fn share_invite_of_a_folder_remembers_its_custody_before_the_request_that_uses_i
     let at = |route: &str| seen.iter().find(|(r, _)| r == route).map(|(_, remembered)| *remembered);
     // The flag was read at send time, the key registered once while nothing was remembered yet (the probe can say
     // "not yet"), and remembered before the listing and the invite that use it.
-    assert_eq!(seen[0].0, "GET /api/v1/shares/invites/sent");
+    let mut first: Vec<&str> = seen.iter().take(3).map(|(route, _)| route.as_str()).collect();
+    first.sort_unstable();
+    assert_eq!(first, FOLDER_READS);
     assert_eq!(at(FLAGS_ROUTE), Some(false));
     assert_eq!(at(CUSTODY_PUT), Some(false));
     assert_eq!(at(LISTING), Some(true));
@@ -567,8 +578,9 @@ fn share_invite_of_a_folder_when_the_flag_cannot_be_read_asks_nothing_more() {
         f.invite(FOLDER),
         InviteAnswer::Refused(InviteRefused::SharedFoldersFlagUnknown)
     );
-    let routes = f.routes();
-    assert_eq!(routes.last().map(String::as_str), Some(FLAGS_ROUTE), "{routes:?}");
+    let mut routes = f.routes();
+    routes.sort_unstable();
+    assert_eq!(routes, FOLDER_READS);
     assert!(!routes.iter().any(|r| r == CUSTODY || r == INVITES));
     // A file needs no flag.
     let g = fixture(None);
@@ -580,6 +592,17 @@ fn share_invite_of_a_folder_when_the_flag_cannot_be_read_asks_nothing_more() {
         }
     );
     assert!(!g.routes().iter().any(|r| r == FLAGS_ROUTE));
+}
+
+#[test]
+fn share_invite_of_a_folder_whose_sent_list_says_the_session_ended_writes_nothing() {
+    let f = fixture(None);
+    f.server.lock().unwrap().sent_status = 401;
+    assert_eq!(f.invite(FOLDER), InviteAnswer::Refused(InviteRefused::SessionEnded));
+    let mut routes = f.routes();
+    routes.sort_unstable();
+    assert_eq!(routes, FOLDER_READS, "the reads, and nothing after them");
+    assert!(!f.db.has_seen_folder_custody(FOLDER).unwrap());
 }
 
 // Rule 7.

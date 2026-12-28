@@ -385,6 +385,9 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
             Intent::OpenInFileExplorer => {
                 if let Err(error) = s.actions.open_in_file_explorer() {
                     log(format!("the flyout could not open File Explorer ({error:?})"));
+                    if let Some(main) = &s.main {
+                        main.update(|state: &mut State, tx| host::place_refused(state, tx));
+                    }
                 }
             }
             Intent::PauseSync | Intent::ResumeSync => {
@@ -548,7 +551,7 @@ pub(crate) fn frame_for(shell: &TrayInputs) -> &'static str {
         "DW-1209"
     } else if shell.engine == EngineState::Offline {
         "DW-1206"
-    } else if shell.engine == EngineState::Error {
+    } else if matches!(shell.engine, EngineState::Error | EngineState::SomeNotSynced) {
         "DW-1207"
     } else if shell.conflicts > 0 {
         "DW-1205"

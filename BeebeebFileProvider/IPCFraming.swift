@@ -29,10 +29,10 @@ import Foundation
 enum IPCFraming {
     static let delimiter: UInt8 = 0x0A
 
-    /// Largest single reply the extension will buffer. A ListFileProviderItems
-    /// reply is ~350 bytes per item, so 32 MiB is ~90k items in one folder --
-    /// far beyond a usable Finder folder -- while still bounding the memory of
-    /// an extension process that has a tight limit.
+    /// Largest single reply the extension will buffer. A listing comes in
+    /// parts (`XPCBridge.enumerate`), and this limit is for one part, not for
+    /// the folder: it bounds the memory of an extension process that has a
+    /// tight limit.
     static let maxReplyBytes = 32 * 1024 * 1024
 
     /// Metadata calls (list / item / queue*) are database work in the daemon

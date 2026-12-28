@@ -32,7 +32,7 @@ Modules 69–106, sorted by path.
 | `source_pin.rs` | Test-only helper for the tests that read this crate's own source text. | — |
 | `staged_payload.rs` | Durable ownership of plaintext copies, including work cancelled before an upload session exists. | — |
 | `staged_payload/unfinished.rs` | Which staged copies nothing names can go ([`settle`]). | — |
-| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), LocalFile (6), SubtreeDelete (2), UnsentCopy (3), UnsentFile (2), UnsentKeeping (4), PutBack (3), DeleteEnd (3), RefusedDelete (4), MarkKind (3), … (+144 more) |
+| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), LocalFile (6), SubtreeDelete (2), UnsentCopy (3), UnsentFile (2), UnsentKeeping (4), PutBack (3), DeleteEnd (3), RefusedDelete (4), SendTrouble (3), … (+146 more) |
 | `state_paths.rs` | Where `state.db`, the lock and the device identity live, and the one-way move out of the legacy `.beebeeb` dir. | — |
 | `status_views.rs` | What the status surfaces list from the state database and the transfer board: the recent files, the overview's rows, the transfers a locked | — |
 | `stored_path.rs` | Task 2413, path checks: what a server row's name and stored path may be, and the one map from a stored path onto the sync folder. | — |

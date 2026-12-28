@@ -17,6 +17,12 @@
 //!   reason, and in the log. The security scope of Finder's URL lasts as long as
 //!   the port's read call does, so the worker's thread stays inside that call for as long as the file is on screen
 //!   ([`FinderCopy`]); leaving the file lets the thread go.
+//! - **While it comes** ([`Job::stream`]): a [`Shower::Player`] file whose bytes are not on this Mac (online only at
+//!   Finder's place, or with no place there, whatever its size) is played from the engine's own reads
+//!   ([`EngineStream`]), a range at a time, as AVFoundation asks for them ([`Streamed`]). Nothing of it is written to
+//!   the disk, and Finder is not asked for it. A file AVFoundation does not play so is fetched whole, as every other
+//!   kind is. A file that is on this Mac is handed over by its path, and one with a change that is not sent yet is
+//!   never streamed: Beebeeb has the older version. A stream that stops by itself ends on the file's page, with why.
 //! - **The temp copy** (dm-70) is only for a file Finder holds no place for (Beebeeb is not in Finder, or a file shared
 //!   with the account while that folder is not there): the decrypted bytes are written where Files' Open puts its own (`<temp>/beebeeb-open/`, here
 //!   `<id>.preview/<name>`, the folder 0700 and the file 0600). Those bytes pass through memory, so the limit is a
@@ -45,12 +51,15 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use beebeeb_engine::account::SessionGeneration;
+use beebeeb_engine::app::bindings::media_stream::{MediaReadError, MediaReader};
 use beebeeb_engine::app::viewer_api::{LocalCopy, OpenFileError};
+use zeroize::Zeroizing;
 
 use crate::engine_host::viewer::{body_of, log, read, shows, EngineViewerSource, Recorded, Shows, ViewerEngine};
 use crate::frames::viewers::native_preview::{NativeDoc, NativeKind, Stage, StagePort};
 use crate::frames::viewers::source::{Body, NoPreview, Stopped};
 use crate::frames::viewers::unsupported::{self, Note};
+use crate::shell::platform::macos_preview::stream::{Stream, StreamBytes, StreamStop};
 
 #[cfg(test)]
 #[path = "mac_preview_tests.rs"]
@@ -76,6 +85,12 @@ pub(crate) const NOT_DOWNLOADED: &str = concat!(
     ", so it didn\u{2019}t open. Check your connection and try again."
 );
 
+/// What the file's page says when a stream stopped while it played because Beebeeb could not be reached.
+pub(crate) const PLAY_AWAY: &str =
+    "This file stopped playing because Beebeeb couldn\u{2019}t be reached. Check your connection and try again.";
+/// What the file's page says when a stream stopped for any other reason.
+pub(crate) const PLAY_ENDED: &str = "This file stopped playing. Open it again to go on.";
+
 /// What of macOS shows a kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shower {
@@ -94,12 +109,73 @@ impl Shower {
     }
 }
 
+/// A file AVFoundation reads through us while it plays.
+pub(crate) trait Streamed: Send {
+    /// What [`Host::place`], [`Host::showing`] and [`Host::close`] know it by.
+    fn key(&self) -> &Path;
+    /// Whether AVFoundation plays it. A worker's.
+    fn playable(&self, cancel: &AtomicBool) -> bool;
+    /// Hosts it in a player view inside the window, not yet placed. The main thread's.
+    fn embed(&self) -> bool;
+    /// Why it stopped on its own, once it did.
+    fn stopped(&self) -> Option<StreamStop>;
+}
+
+impl Streamed for Stream {
+    fn key(&self) -> &Path {
+        Stream::key(self)
+    }
+
+    fn playable(&self, cancel: &AtomicBool) -> bool {
+        Stream::playable(self, cancel)
+    }
+
+    fn embed(&self) -> bool {
+        crate::shell::platform::macos_preview::embed_stream(self)
+    }
+
+    fn stopped(&self) -> Option<StreamStop> {
+        Stream::stopped(self)
+    }
+}
+
+/// The engine's reader of one file, for a stream.
+pub(crate) struct EngineStream(pub(crate) MediaReader);
+
+impl StreamBytes for EngineStream {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&mut self, offset: u64, len: u32, cancel: &AtomicBool) -> Result<Zeroizing<Vec<u8>>, StreamStop> {
+        self.0.read_at(offset, len, cancel).map_err(|why| match why {
+            MediaReadError::Cancelled => StreamStop::Cancelled,
+            MediaReadError::Unreachable => StreamStop::Unreachable,
+            MediaReadError::NotSignedIn
+            | MediaReadError::Gone
+            | MediaReadError::OverBudget
+            | MediaReadError::OutOfRange
+            | MediaReadError::Failed => StreamStop::Ended,
+        })
+    }
+}
+
 /// The hosting seam: what is asked of macOS. The app's is [`SystemHost`]; a test's remembers what it was asked.
 pub(crate) trait Host: Send {
     /// What shows this kind of file, by its name. `None`: macOS does not show it.
     fn shower_of(&self, name: &str) -> Option<Shower>;
     /// Whether AVFoundation plays this file (`AVURLAsset.isPlayable`).
     fn playable(&self, file: &Path) -> bool;
+    /// A stream of `bytes` for a file called `name`. `on_stop` is called once, on a thread of the stream's, when it
+    /// stops by itself. `None`: not a file that is streamed. Default: none.
+    fn stream(
+        &self,
+        _name: &str,
+        _bytes: Box<dyn StreamBytes>,
+        _on_stop: Box<dyn Fn() + Send>,
+    ) -> Option<Box<dyn Streamed>> {
+        None
+    }
     /// Hosts the file in a view inside the window (a player view, a Quick Look view), not yet placed. `false`: no
     /// view could be hosted.
     fn embed(&mut self, shower: Shower, file: &Path) -> bool;
@@ -137,6 +213,15 @@ impl Host for SystemHost {
 
     fn playable(&self, file: &Path) -> bool {
         crate::shell::platform::macos_preview::playable(file)
+    }
+
+    fn stream(
+        &self,
+        name: &str,
+        bytes: Box<dyn StreamBytes>,
+        on_stop: Box<dyn Fn() + Send>,
+    ) -> Option<Box<dyn Streamed>> {
+        Stream::open(name, bytes, on_stop).map(|stream| Box::new(stream) as Box<dyn Streamed>)
     }
 
     fn embed(&mut self, shower: Shower, file: &Path) -> bool {
@@ -194,9 +279,9 @@ impl Host for NoHost {
 pub(crate) use crate::shell::platform::macos::macos_fp::materialise::Finder;
 #[cfg(not(test))]
 pub(crate) use crate::shell::platform::macos::macos_fp::materialise::SystemFinder;
-use crate::shell::platform::macos::macos_fp::materialise::{self, LOOK_EVERY, STALL};
 #[cfg(test)]
-use crate::shell::platform::macos::macos_fp::materialise::{presence_on_disk, Presence};
+use crate::shell::platform::macos::macos_fp::materialise::presence_on_disk;
+use crate::shell::platform::macos::macos_fp::materialise::{self, LOOK_EVERY, Presence, STALL};
 
 /// A test's source finds nothing in Finder unless the test puts a finder of its own in.
 #[cfg(test)]
@@ -224,6 +309,8 @@ pub(crate) struct FinderCopy {
 pub(crate) enum Ready {
     Finder(FinderCopy),
     Copy(TempCopy),
+    /// Read through us while it plays: its path is a key, not a file.
+    Stream(Box<dyn Streamed>),
 }
 
 impl Ready {
@@ -231,6 +318,7 @@ impl Ready {
         match self {
             Ready::Finder(copy) => &copy.path,
             Ready::Copy(copy) => copy.path(),
+            Ready::Stream(stream) => stream.key(),
         }
     }
 }
@@ -448,6 +536,8 @@ enum Looked {
     /// The file was handed over, shown, and let go again: nothing more to say.
     Shown,
     Stopped(Stop),
+    /// Its bytes are not on this Mac, and it plays while they come.
+    Streams(Box<dyn Streamed>),
     /// Finder holds no file there: the temp copy is the way.
     NotThere,
 }
@@ -455,6 +545,8 @@ enum Looked {
 /// One open's work, on its own thread.
 struct Job<E> {
     engine: Arc<E>,
+    host: SharedHost,
+    shower: Shower,
     finder: Arc<dyn Finder>,
     file_id: String,
     name: String,
@@ -472,6 +564,32 @@ struct Job<E> {
 impl<E: ViewerEngine> Job<E> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Nobody waits for the file any more, or the session is not the one it was opened for.
+    fn left(&self) -> bool {
+        self.cancelled() || self.engine.session_turn() != self.session
+    }
+
+    /// A recording or a video that is not whole on this Mac plays while it comes. `None`: not this one (no reader, a
+    /// kind the loader does not take, a file AVFoundation does not play so): it is fetched whole, as before.
+    fn stream(&self) -> Option<Box<dyn Streamed>> {
+        // A change that is not sent yet is on this Mac only: that file plays, never Beebeeb's version.
+        if self.shower != Shower::Player || self.cancelled() || self.recorded.unsettled {
+            return None;
+        }
+        let began = std::time::Instant::now();
+        let bytes = self.engine.stream_bytes(self.session, &self.file_id)?;
+        let waker = self.engine.clone();
+        // The host is held for this statement only, never while AVFoundation is waited for.
+        let stream = held(&self.host).stream(&self.name, bytes, Box::new(move || waker.wake()))?;
+        let plays = stream.playable(&self.cancel);
+        tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
+            plays,
+            "viewer: a video is read while it plays"
+        );
+        plays.then_some(stream)
     }
 
     /// Finder's copy is on this Mac when this answers `Ok(true)`: it was, or the system was asked for it and it
@@ -492,14 +610,22 @@ impl<E: ViewerEngine> Job<E> {
     }
 
     /// Inside the port's read call, at Finder's place for the file: makes the file present, hands it over, and stays
-    /// here (the URL's scope with it) until the viewer lets the file go.
+    /// here (the URL's scope with it) until the viewer lets the file go. A file that streams needs neither: it returns.
     fn hold(&self, place: &Path, report: &dyn Fn(u64, u64)) -> Looked {
+        if self.finder.presence(place) == Presence::Cloud
+            && let Some(stream) = self.stream()
+        {
+            if self.left() {
+                return Looked::Stopped(Stop::Open(OpenFileError::Cancelled));
+            }
+            return Looked::Streams(stream);
+        }
         match self.arrive(place, report) {
             Ok(true) => {}
             Ok(false) => return Looked::NotThere,
             Err(stop) => return Looked::Stopped(stop),
         }
-        if self.cancelled() || self.engine.session_turn() != self.session {
+        if self.left() {
             return Looked::Stopped(Stop::Open(OpenFileError::Cancelled));
         }
         let (held, let_go) = mpsc::channel::<()>();
@@ -571,12 +697,20 @@ impl<E: ViewerEngine> Job<E> {
         match looked {
             Looked::Shown => return None,
             Looked::Stopped(stop) => return Some(Err(stop)),
+            Looked::Streams(stream) => return Some(Ok((self.session, Ready::Stream(stream)))),
             Looked::NotThere => {}
         }
         if self.cancelled() {
             return Some(Err(Stop::Open(OpenFileError::Cancelled)));
         }
-        // No place in Finder: a temp copy, for a file small enough to pass through memory. Nothing is downloaded
+        // No place in Finder: a recording or a video plays while it comes, whatever its size.
+        if let Some(stream) = self.stream() {
+            if self.left() {
+                return Some(Err(Stop::Open(OpenFileError::Cancelled)));
+            }
+            return Some(Ok((self.session, Ready::Stream(stream))));
+        }
+        // Else a temp copy, for a file small enough to pass through memory. Nothing is downloaded
         // for a larger one.
         if self.size > self.max {
             return Some(Err(Stop::Open(OpenFileError::TooLarge { size: self.size })));
@@ -648,6 +782,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let (answers, inbox) = mpsc::channel();
         let job = Job {
             engine: self.engine.clone(),
+            host: self.media.mac.host.clone(),
+            shower,
             finder: self.media.mac.finder.clone(),
             file_id: file_id.to_string(),
             name: name.to_string(),
@@ -726,6 +862,14 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return Some(shown.then_some(Body::NotPreviewable(NoPreview::NoViewer)));
         }
         let Some(inbox) = &on.inbox else {
+            // A stream that stopped by itself while it was shown.
+            let stopped = match &on.shown {
+                Some(Ready::Stream(stream)) => stream.stopped(),
+                _ => None,
+            };
+            if let Some(why) = stopped {
+                return Some(Some(self.mac_stream_stopped(file_id, why)));
+            }
             // Shown. It is no longer on screen (the person closed the panel, the window went): the file is let go,
             // and the page offers the other apps.
             let closed = on
@@ -763,6 +907,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         };
         let (session, shower, max) = (on.session, on.shower, self.media.mac.max);
         let body = match answer {
+            Ok((made_for, Ready::Stream(stream))) if made_for == session => {
+                self.mac_show_stream(file_id, shower, stream)
+            }
             Ok((made_for, ready)) if made_for == session => {
                 let mac = &mut self.media.mac;
                 let shared = mac.host.clone();
@@ -843,6 +990,44 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             }
         };
         Some(Some(body))
+    }
+
+    /// Puts a stream in a player view inside the window: the worker already asked AVFoundation whether it plays.
+    fn mac_show_stream(&mut self, file_id: &str, shower: Shower, stream: Box<dyn Streamed>) -> Body {
+        // It stopped between the worker's answer and now: its wake may be over, so it is said here.
+        if let Some(why) = stream.stopped() {
+            return self.mac_stream_stopped(file_id, why);
+        }
+        let mac = &mut self.media.mac;
+        if !stream.embed() {
+            log("viewer: no view could be hosted for a stream");
+            mac.on = None;
+            return Body::NotPreviewable(NoPreview::NoViewer);
+        }
+        let port: Arc<dyn StagePort> = Arc::new(Port {
+            host: mac.host.clone(),
+            file: stream.key().to_path_buf(),
+            state: Mutex::new(Placed::default()),
+        });
+        if let Some(on) = mac.on.as_mut() {
+            on.inbox = None;
+            on.shown = Some(Ready::Stream(stream));
+        }
+        Body::Native(NativeDoc {
+            kind: shower.kind(),
+            stage: Some(Stage::new(port)),
+        })
+    }
+
+    /// A stream stopped by itself: its view leaves the window, and the file's page says why.
+    fn mac_stream_stopped(&mut self, file_id: &str, why: StreamStop) -> Body {
+        self.media.mac.end();
+        let words = match why {
+            StreamStop::Unreachable => PLAY_AWAY,
+            StreamStop::Cancelled | StreamStop::Ended => PLAY_ENDED,
+        };
+        unsupported::set_note(file_id, Some(Note::Failed(words.to_string())));
+        Body::NotPreviewable(NoPreview::NoViewer)
     }
 
     /// The file is left (closed, another file opened): the view leaves the window, Finder's copy is let go and a

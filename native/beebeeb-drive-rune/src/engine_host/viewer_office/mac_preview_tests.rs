@@ -18,7 +18,7 @@ use crate::engine_host::office_host::EditKind;
 use crate::engine_host::viewer::viewer_media::playback_ready_for;
 use crate::frames::viewers::source::{Elsewhere, ViewerSource};
 
-const FILES: [(&str, &str, &[u8]); 6] = [
+const FILES: [(&str, &str, &[u8]); 7] = [
     ("p1", "invented-pricelist.pdf", b"invented pdf bytes"),
     // Dm-84: a PDF whose helper cannot start (the stand-in's marker).
     (
@@ -30,6 +30,8 @@ const FILES: [(&str, &str, &[u8]); 6] = [
     ("d1", "invented-letter.docx", b"invented document bytes"),
     ("x1", "invented-thing.xyz", b"invented unknown bytes"),
     ("t1", "invented-notes.txt", b"invented text"),
+    // The one that stops while it plays: what its page says is kept per id, for every test of the run.
+    ("vs1", "invented-concert.mov", b"invented concert bytes"),
 ];
 
 /// What Finder's copy of a file holds in these tests: not what Beebeeb would decrypt, so a test can tell them apart.
@@ -49,6 +51,24 @@ struct World {
     /// The engine keeps a copy of the files offline (dm-213): facts say so and `local` reads it.
     kept: AtomicBool,
     local_reads: AtomicUsize,
+    /// The files here have a change that is not sent yet.
+    unsettled: AtomicBool,
+    /// How often a file's bytes were asked for to play from.
+    streamed: AtomicUsize,
+}
+
+/// A file's bytes, read a range at a time.
+struct WorldBytes(&'static [u8]);
+
+impl StreamBytes for WorldBytes {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, len: u32, _cancel: &AtomicBool) -> Result<Zeroizing<Vec<u8>>, StreamStop> {
+        let at = usize::try_from(offset).unwrap();
+        Ok(Zeroizing::new(self.0[at..at + len as usize].to_vec()))
+    }
 }
 
 impl World {
@@ -62,6 +82,8 @@ impl World {
             writable: AtomicBool::new(false),
             kept: AtomicBool::new(false),
             local_reads: AtomicUsize::new(0),
+            unsettled: AtomicBool::new(false),
+            streamed: AtomicUsize::new(0),
         })
     }
 
@@ -97,7 +119,7 @@ impl ViewerEngine for World {
                 .kept
                 .load(Ordering::SeqCst)
                 .then_some(beebeeb_engine::app::viewer_api::OnThisPc::InSync),
-            unsettled_here: false,
+            unsettled_here: self.unsettled.load(Ordering::SeqCst),
         })
     }
 
@@ -154,6 +176,12 @@ impl ViewerEngine for World {
         self.in_finder.load(Ordering::SeqCst)
     }
 
+    fn stream_bytes(&self, _session: SessionGeneration, file_id: &str) -> Option<Box<dyn StreamBytes>> {
+        self.streamed.fetch_add(1, Ordering::SeqCst);
+        let (_, _, bytes) = FILES.iter().find(|(id, _, _)| *id == file_id)?;
+        Some(Box::new(WorldBytes(bytes)))
+    }
+
     fn edit_facts(
         &self,
         _session: SessionGeneration,
@@ -197,6 +225,57 @@ struct Seen {
     no_view: bool,
     /// The panel does not open either.
     no_panel: bool,
+    /// A file can be played while it comes.
+    streams: bool,
+    /// The stream stopped by itself.
+    stream_stopped: Option<StreamStop>,
+    /// The streams that were let go of.
+    streams_let_go: usize,
+}
+
+/// What [`FakeStream`] is known by.
+const STREAM_KEY: &str = "beebeeb-media:test";
+
+/// A stream as a fake: it holds what the source's bytes read as.
+struct FakeStream {
+    seen: Arc<Mutex<Seen>>,
+    bytes: Vec<u8>,
+}
+
+impl FakeStream {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Streamed for FakeStream {
+    fn key(&self) -> &Path {
+        Path::new(STREAM_KEY)
+    }
+
+    fn playable(&self, _cancel: &AtomicBool) -> bool {
+        !self.seen().not_playable
+    }
+
+    fn embed(&self) -> bool {
+        let mut seen = self.seen();
+        if seen.no_view {
+            return false;
+        }
+        seen.embedded
+            .push((Shower::Player, self.key().to_path_buf(), self.bytes.clone()));
+        true
+    }
+
+    fn stopped(&self) -> Option<StreamStop> {
+        self.seen().stream_stopped
+    }
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        self.seen().streams_let_go += 1;
+    }
 }
 
 /// The seam as a fake: a .mov is the player's, a .docx (and, to prove the app's own viewers come first, a .txt) is
@@ -222,6 +301,23 @@ impl Host for FakeHost {
         let mut seen = self.seen();
         seen.asked_playable.push(file.to_path_buf());
         !seen.not_playable
+    }
+
+    fn stream(
+        &self,
+        _name: &str,
+        mut bytes: Box<dyn StreamBytes>,
+        _on_stop: Box<dyn Fn() + Send>,
+    ) -> Option<Box<dyn Streamed>> {
+        if !self.seen().streams {
+            return None;
+        }
+        let len = u32::try_from(bytes.len()).unwrap();
+        let read = bytes.read_at(0, len, &AtomicBool::new(false)).expect("the bytes");
+        Some(Box::new(FakeStream {
+            seen: self.0.clone(),
+            bytes: read.to_vec(),
+        }))
     }
 
     fn embed(&mut self, shower: Shower, file: &Path) -> bool {
@@ -630,6 +726,126 @@ fn a_cloud_only_file_is_downloaded_by_finder_with_progress_and_then_shown_from_t
     assert!(rig.left().is_empty());
     rig.source.media_leave();
     assert!(rig.let_go());
+}
+
+#[test]
+fn a_mov_that_is_only_online_plays_without_finder_being_asked() {
+    let mut rig = rig();
+    rig.in_finder("v1", true);
+    rig.seen().streams = true;
+    rig.source.open("v1").expect("opens");
+    let body = rig.settle("v1");
+    let stage = stage_of(&body, NativeKind::Player);
+    {
+        let seen = rig.seen();
+        assert_eq!(seen.embedded.len(), 1);
+        assert_eq!(seen.embedded[0].1, Path::new(STREAM_KEY));
+        assert_eq!(seen.embedded[0].2, b"invented video bytes", "Beebeeb's bytes");
+        assert!(
+            seen.asked_playable.is_empty(),
+            "no file is asked on the window's thread"
+        );
+    }
+    assert!(rig.finder.requested().is_empty(), "nothing is downloaded to this Mac");
+    assert!(rig.world.fetched().is_empty() && rig.left().is_empty());
+    assert_eq!(rig.world.streamed.load(Ordering::SeqCst), 1);
+    assert!(rig.let_go(), "Finder's place is not held while a stream plays");
+    let rect = [240.0, 96.0, 1038.0, 670.0];
+    stage.at(rect);
+    assert_eq!(rig.seen().placed, vec![(PathBuf::from(STREAM_KEY), Some(rect))]);
+    assert!(rig.source.poll("v1").is_none(), "nothing new while it plays");
+
+    // Back: the view goes by its key, and the stream with it.
+    rig.source.media_leave();
+    assert_eq!(rig.seen().closed, vec![PathBuf::from(STREAM_KEY)]);
+    assert_eq!(rig.seen().streams_let_go, 1);
+}
+
+#[test]
+fn a_file_that_does_not_play_as_a_stream_is_downloaded_by_finder() {
+    let mut rig = rig();
+    let place = rig.in_finder("v1", true);
+    rig.seen().streams = true;
+    rig.seen().not_playable = true;
+    rig.source.open("v1").expect("opens");
+    let body = rig.settle("v1");
+    assert_eq!(
+        rig.finder.requested(),
+        ["v1"],
+        "the system was asked for the whole file"
+    );
+    // The whole file is asked of AVFoundation too, which does not play it here either.
+    assert_eq!(rig.seen().asked_playable, vec![place]);
+    assert!(
+        matches!(body, Some(Body::NotPreviewable(NoPreview::PlayerRefused))),
+        "{body:?}"
+    );
+    assert_eq!(rig.seen().streams_let_go, 1, "the stream is not kept");
+    assert!(rig.let_go());
+}
+
+#[test]
+fn a_file_over_the_limit_that_finder_does_not_hold_streams() {
+    let mut rig = rig();
+    rig.source.media.mac.max = 4;
+    rig.seen().streams = true;
+    rig.source.open("v1").expect("opens");
+    let body = rig.settle("v1");
+    stage_of(&body, NativeKind::Player);
+    assert_eq!(rig.seen().embedded[0].1, Path::new(STREAM_KEY));
+    assert!(rig.world.fetched().is_empty() && rig.left().is_empty());
+}
+
+#[test]
+fn a_document_that_is_only_online_is_still_downloaded() {
+    let mut rig = rig();
+    let place = rig.in_finder("d1", true);
+    rig.seen().streams = true;
+    rig.source.open("d1").expect("opens");
+    let body = rig.settle("d1");
+    stage_of(&body, NativeKind::QuickLook);
+    assert_eq!(rig.finder.requested(), ["d1"]);
+    assert_eq!(rig.seen().embedded[0].1, place);
+    assert_eq!(rig.world.streamed.load(Ordering::SeqCst), 0);
+    rig.source.media_leave();
+    assert!(rig.let_go());
+}
+
+#[test]
+fn a_file_with_a_change_that_is_not_sent_is_never_streamed() {
+    let mut rig = rig();
+    let place = rig.in_finder("v1", true);
+    rig.seen().streams = true;
+    rig.world.unsettled.store(true, Ordering::SeqCst);
+    rig.source.open("v1").expect("opens");
+    let body = rig.settle("v1");
+    stage_of(&body, NativeKind::Player);
+    assert_eq!(rig.seen().embedded[0].1, place, "the file at Finder's place");
+    assert_eq!(rig.world.streamed.load(Ordering::SeqCst), 0);
+    rig.source.media_leave();
+    assert!(rig.let_go());
+}
+
+#[test]
+fn a_stream_that_stops_shows_the_page_with_the_reason() {
+    let mut rig = rig();
+    rig.in_finder("vs1", true);
+    rig.seen().streams = true;
+    rig.source.open("vs1").expect("opens");
+    let body = rig.settle("vs1");
+    stage_of(&body, NativeKind::Player);
+    rig.seen().stream_stopped = Some(StreamStop::Unreachable);
+    let body = rig.source.poll("vs1");
+    assert!(
+        matches!(body, Some(Body::NotPreviewable(NoPreview::NoViewer))),
+        "{body:?}"
+    );
+    assert_eq!(
+        crate::frames::viewers::unsupported::note_of("vs1"),
+        Some(crate::frames::viewers::unsupported::Note::Failed(PLAY_AWAY.to_string()))
+    );
+    assert_eq!(rig.seen().closed, vec![PathBuf::from(STREAM_KEY)], "the view is closed");
+    assert_eq!(rig.seen().streams_let_go, 1);
 }
 
 #[test]

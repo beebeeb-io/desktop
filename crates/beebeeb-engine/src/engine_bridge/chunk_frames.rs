@@ -70,6 +70,7 @@ impl EngineBridge {
         })
     }
 
+    /// [`Self::download_and_decrypt_chunk_range_into`] memory: the plaintext in one zeroizing buffer.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn download_and_decrypt_chunk_range(
         &self,
@@ -86,12 +87,51 @@ impl EngineBridge {
         // The most plaintext the caller holds ([`Self::hydrate_whole_file_within`]). `None`: no limit.
         limit: Option<u64>,
     ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
+        let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        self.download_and_decrypt_chunk_range_into(
+            file_id,
+            file_key,
+            range,
+            download_kbps_limit,
+            approx_size_hint,
+            progress,
+            meter,
+            pin,
+            record,
+            chunk_count,
+            limit,
+            &mut plaintext,
+        )
+        .await?;
+        Ok(plaintext)
+    }
+
+    /// The chunks of `range` through the API, their plaintext into `out` in the file's order. After an error what `out`
+    /// holds is not the range.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn download_and_decrypt_chunk_range_into(
+        &self,
+        file_id: &str,
+        file_key: &beebeeb_core::kdf::FileKey,
+        range: std::ops::Range<u32>,
+        download_kbps_limit: u64,
+        approx_size_hint: usize,
+        progress: Option<&HydrateProgressFn>,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        pin: Option<&crate::download_pin::PinnedVersion>,
+        record: crate::content_record::ContentRecord,
+        chunk_count: u32,
+        // The most plaintext the caller holds ([`Self::hydrate_whole_file_within`]). `None`: no limit.
+        limit: Option<u64>,
+        out: &mut dyn crate::direct_download::PlainOut,
+    ) -> Result<(), EngineError> {
         // A limit never sizes the first allocation from what the metadata says.
         let approx_size_hint = match limit {
             Some(limit) => approx_size_hint.min(usize::try_from(limit).unwrap_or(usize::MAX)),
             None => approx_size_hint,
         };
-        let mut acc: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(approx_size_hint));
+        out.restart()?;
+        out.expect(approx_size_hint);
         // Task 1670 issue 3: tell the caller (the macOS IPC handler, which
         // forwards it to Finder's progress bar) how far along we are. `total`
         // is the size hint (server's plaintext size); the initial 0/total
@@ -137,11 +177,11 @@ impl EngineBridge {
             } else {
                 // What a chunk of the plaintext still allowed may be on the wire: a longer body is given up as it
                 // streams, and the limit is the answer.
-                let cap = limit.map(|limit| body_cap(limit, acc.len() as u64));
+                let cap = limit.map(|limit| body_cap(limit, out.held()));
                 match self.download_content_frame(file_id, i, pin, meter, cap).await {
                     Err(e) if e.is_caused_by::<crate::api_client::ChunkOverLimit>() => {
                         return Err(anyhow::Error::new(OverInMemoryLimit {
-                            held: acc.len() as u64,
+                            held: out.held(),
                             body_given_up: true,
                         })
                         .into());
@@ -150,9 +190,9 @@ impl EngineBridge {
                 }
             };
             let wire_len = chunk_bytes.len() as u64;
-            // Decrypt into a temporary buffer, copy into the accumulator,
-            // then zeroize the temporary. This limits live plaintext to
-            // the accumulator + one chunk at any moment.
+            // Decrypt into a temporary buffer, put it out, then zeroize the
+            // temporary. This limits live plaintext in memory to what `out`
+            // keeps there + one chunk at any moment.
             let frame = content_frame(&chunk_bytes)?;
             let mut decrypted = if whole {
                 reader.push_frame(&frame)?.data
@@ -160,19 +200,20 @@ impl EngineBridge {
                 record.open_chunk(file_key, file_id, i, i + 1 == chunk_count, &frame)?
             };
             // Asked BEFORE the chunk is added: what is held never passes the limit, not even for a moment.
-            if limit.is_some_and(|limit| decrypted.len() as u64 > limit.saturating_sub(acc.len() as u64)) {
+            if limit.is_some_and(|limit| decrypted.len() as u64 > limit.saturating_sub(out.held())) {
                 decrypted.zeroize();
                 return Err(anyhow::Error::new(OverInMemoryLimit {
-                    held: acc.len() as u64,
+                    held: out.held(),
                     body_given_up: false,
                 })
                 .into());
             }
-            acc.extend_from_slice(&decrypted);
+            let put = out.put(&decrypted);
             decrypted.zeroize();
-            self.transfers.report(file_id, acc.len() as u64, total);
+            put?;
+            self.transfers.report(file_id, out.held(), total);
             if let Some(report) = progress {
-                report(acc.len() as u64, total);
+                report(out.held(), total);
             }
 
             // P1 — wire-byte counter: count raw wire bytes received.
@@ -197,12 +238,12 @@ impl EngineBridge {
         tracing::info!(
             source = "api",
             parallel,
-            bytes = acc.len() as u64,
+            bytes = out.held(),
             millis = started.elapsed().as_millis() as u64,
-            rate = %rate_label(acc.len() as u64, started.elapsed()),
+            rate = %rate_label(out.held(), started.elapsed()),
             "hydrate chunks fetched"
         );
-        Ok(acc)
+        Ok(())
     }
 }
 

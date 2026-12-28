@@ -123,9 +123,9 @@ impl<C: CredentialStores> Engine<C> {
 
     /// WRITES: make the version `version_id` of the file `file_id` the current one
     /// (`POST /api/v1/files/{id}/versions/{version}/restore`), for the session a person pressed under and no other.
-    /// The request is sent at most once: each restore mints a version, so it is never repeated here. The local
-    /// state is asked to take the server's list again after it was made. See the module's doc for what each refusal
-    /// says of what the server did.
+    /// The request is sent at most once: each restore mints a version, so it is never repeated here. The running
+    /// engine is asked for its pull now, which brings the new version; without one the next pull does. See the
+    /// module's doc for what each refusal says of what the server did.
     pub fn restore_file_version_for(
         &self,
         session: SessionGeneration,
@@ -165,7 +165,11 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(local)?;
         match sent {
             Ok(_) => {
-                self.request_resnapshot();
+                // The change log says the new version of this one file: it is asked for now, not the list of the whole
+                // account.
+                if let Some(board) = self.host.transfer_board() {
+                    board.ask_pull_now();
+                }
                 Ok(())
             }
             Err((RestoreSent::No, error)) => Err(VersionsRefused::Call(kind_of_engine(&error))),

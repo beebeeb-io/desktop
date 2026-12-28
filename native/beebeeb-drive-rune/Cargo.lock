@@ -703,6 +703,7 @@ dependencies = [
  "fuser",
  "futures-util",
  "hostname",
+ "http-body",
  "image",
  "libc",
  "notify",

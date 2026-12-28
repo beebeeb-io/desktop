@@ -909,10 +909,13 @@ impl<C: CredentialStores> Engine<C> {
         };
         let found = state
             .with(|db| -> Option<Vec<MissingThumb>> {
-                let mut rows = db.list_files().ok()?;
-                rows.sort_by(|a, b| a.path.cmp(&b.path));
+                let mut rows = db
+                    .photo_rows(|path| mime_for_name(path).is_some_and(|mime| mime.starts_with("image/")))
+                    .ok()?;
+                rows.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
                 let mut missing = Vec::new();
-                for row in rows {
+                for photo in rows {
+                    let (row, version) = (photo.entry, photo.version);
                     if row.is_dir() || matches!(row.status, FileStatus::Trashing | FileStatus::Conflict) {
                         continue;
                     }
@@ -920,14 +923,6 @@ impl<C: CredentialStores> Engine<C> {
                     if !mime_for_name(&name).is_some_and(|mime| mime.starts_with("image/")) {
                         continue;
                     }
-                    let Some(version) = db
-                        .get_file_contract_state(&row.file_id)
-                        .ok()
-                        .flatten()
-                        .map(|c| c.current_version)
-                    else {
-                        continue;
-                    };
                     let flag = db.server_has_thumbnail(&row.file_id, version).ok().flatten();
                     if flag == Some(true) {
                         continue;
@@ -1252,6 +1247,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let picture = |bytes: Zeroizing<Vec<u8>>| StoredPicture {
             version,
+            content_version: 0,
             slot: PictureSlot::Preview,
             format: PictureFormat::Jpeg,
             px,

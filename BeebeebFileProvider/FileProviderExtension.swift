@@ -818,11 +818,11 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     // MARK: enumerateItems — paged, stable ordering
 
-    /// Task 1697: paged enumeration. The daemon returns the container's full
-    /// listing (root = the real top-level tree; real folders = children by the
+    /// Task 1697: paged enumeration. `XPCBridge.enumerate` gives the container's
+    /// full listing (root = the real top-level tree; real folders = children by the
     /// contract's parent); `ListedPages` sorts it once, keeps it while the
     /// system takes its pages of the SYSTEM-SUGGESTED size, and names the next
-    /// offset in a token far under Apple's 500 bytes.
+    /// offset and the last item given in a token far under Apple's 500 bytes.
     func enumerateItems(
         for observer: NSFileProviderEnumerationObserver,
         startingAt page: NSFileProviderPage
@@ -833,7 +833,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 WorkingSetStore.noteListed(containerIdentifier)
                 let token = Self.pageToken(page)
                 let given = try ipc.pages.page(
-                    of: containerIdentifier, from: token.offset, in: token.list, size: Self.pageSize(observer),
+                    of: containerIdentifier, from: token.offset, in: token.list, after: token.last,
+                    size: Self.pageSize(observer),
                     anchor: { try ipc.syncAnchor() },
                     changedSince: { try changedHere(since: $0) },
                     read: { try ipc.enumerate(containerIdentifier: containerIdentifier) }
@@ -912,23 +913,28 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         return NSFileProviderError(.syncAnchorExpired)
     }
 
-    /// Decode a resume token (`beebeeb-page:<offset>:<list>`, `ListedPages`).
+    /// Decode a resume token (`beebeeb-page:<offset>:<list>:<identifier>`, `ListedPages`;
+    /// the last part, or the last two, can be absent, and an identifier may hold a `:`).
     /// System-provided initial pages
     /// (`InitialPageSortedByName`/`...ByDate`/empty) decode to offset 0; a
     /// token we minted decodes to its offset; anything else (corrupt) also
     /// restarts at 0 — restarting can only re-deliver already-seen items,
     /// which is idempotent for the system, while failing the enumeration
     /// would leave the folder permanently blank.
-    static func pageToken(_ page: NSFileProviderPage) -> (offset: Int, list: String?) {
+    static func pageToken(_ page: NSFileProviderPage) -> (offset: Int, list: String?, last: String?) {
         let text = String(decoding: Data(page as NSData), as: UTF8.self)
         guard text.hasPrefix(ListedPages.tokenPrefix) else {
-            return (0, nil)
+            return (0, nil, nil)
         }
-        let parts = text.dropFirst(ListedPages.tokenPrefix.count).split(separator: ":", maxSplits: 1)
+        let parts = text.dropFirst(ListedPages.tokenPrefix.count).split(separator: ":", maxSplits: 2)
         guard let first = parts.first, let offset = Int(first) else {
-            return (0, nil)
+            return (0, nil, nil)
         }
-        return (max(0, offset), parts.count == 2 ? String(parts[1]) : nil)
+        return (
+            max(0, offset),
+            parts.count > 1 ? String(parts[1]) : nil,
+            parts.count > 2 ? String(parts[2]) : nil
+        )
     }
 
     static func pageOffset(_ page: NSFileProviderPage) -> Int {

@@ -59,6 +59,7 @@ impl StateDb {
     /// there), with nothing queued and no edit held (the stale rule's two clauses). Task 2523 S6: what a tick fetches.
     /// Windows: a name it allows no file with is passed over before the limit: such a file is only in the cloud, and
     /// enough of them held back every file behind them for good.
+    /// Nor one marked unreadable (`set_name_unreadable`): it is named again once the mark is cleared.
     pub fn kept_files_to_fetch(&self, limit: usize, failed_too: bool) -> Result<Vec<KeptRow>> {
         let statuses = if failed_too {
             "'cloud_only', 'error'"
@@ -69,6 +70,7 @@ impl StateDb {
         let mut stmt = conn.prepare(&format!(
             "SELECT file_id, path, size_bytes FROM files WHERE {KEPT_SQL}
                AND item_kind = 'file' AND size_bytes > 0 AND status IN ({statuses})
+               AND COALESCE(name_unreadable, 0) = 0
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
                AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
              ORDER BY rowid"
@@ -96,10 +98,11 @@ impl StateDb {
     /// the person marked themself, smallest first, then the files kept through a folder, oldest row first. So one file
     /// marked after a big folder does not wait for the whole folder. Also an empty file (Finder shows it as online only
     /// too) and one whose last download failed. Not one with something queued or an edit held, and one another
-    /// person shares only while Finder has the folder "Shared with me".
+    /// person shares only while Finder has the folder "Shared with me", and not one marked unreadable.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
-        let missing = "status IN ('cloud_only', 'error')";
+        // Not in `kept_finder_rows`: a marked file whose copy is here is still looked at (`kept_files_held_after`).
+        let missing = "status IN ('cloud_only', 'error') AND COALESCE(name_unreadable, 0) = 0";
         let mut rows = self.kept_finder_rows(Kept::Marked, missing, 0, limit)?;
         if rows.len() < limit {
             rows.extend(self.kept_finder_rows(Kept::ThroughAFolder, missing, 0, limit - rows.len())?);
@@ -328,6 +331,33 @@ mod tests {
         assert_eq!(named(100), ["small", "big", "in-1", "in-2", "in-3", "in-4", "in-5"]);
         assert_eq!(named(3), ["small", "big", "in-1"]);
         assert_eq!(named(1), ["small"]);
+    }
+
+    /// A kept file marked unreadable is not asked for, on a PC or by Finder, until the mark is cleared. One whose copy
+    /// is here is still looked at.
+    #[test]
+    fn a_marked_unreadable_file_is_not_asked_for() {
+        let (_dir, db) = db();
+        put(&db, "d", "D", 0, true, FileStatus::CloudOnly);
+        put(&db, "open", "D/open.txt", 10, false, FileStatus::CloudOnly);
+        put(&db, "shut", "D/shut.txt", 10, false, FileStatus::CloudOnly);
+        put(&db, "here", "D/here.txt", 10, false, FileStatus::Local);
+        db.set_recursive_pin("d", true, 1).unwrap();
+        for id in ["shut", "here"] {
+            assert!(db.set_name_unreadable(id, true).unwrap());
+        }
+        let named = || -> (Vec<String>, Vec<String>) {
+            let pc = db.kept_files_to_fetch(100, true).unwrap();
+            let finder = db.kept_files_for_finder(100).unwrap();
+            let ids = |rows: Vec<KeptRow>| rows.into_iter().map(|row| row.file_id).collect();
+            (ids(pc), ids(finder))
+        };
+        assert_eq!(named(), (vec!["open".to_string()], vec!["open".to_string()]));
+        let held = db.kept_files_held_after(0, 100).unwrap();
+        assert_eq!(held.into_iter().map(|(_, row)| row.file_id).collect::<Vec<_>>(), ["here"]);
+        assert!(db.set_name_unreadable("shut", false).unwrap());
+        let both = vec!["open".to_string(), "shut".to_string()];
+        assert_eq!(named(), (both.clone(), both));
     }
 
     /// A Mac: a kept file another person shares is Finder's to download only while Finder has the folder "Shared with

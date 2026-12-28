@@ -100,11 +100,12 @@ pub(super) fn wipe_opened_copies() {
 /// How often a download under way asks whether it was cancelled or its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
 
-/// The client a session's opens share: dm-125 keeps it apart from the one the Photos grid and the thumbnails use, and an
-/// open right after another one goes over the connections that are there, with the transfer's discovery already asked.
-/// Found by the account, the session's generation and the API base. Held weakly here: the strong hold is a keeper on the
-/// opens' runtime, which lets it go once the session moves on (every unlock, lock and sign-out moves it) or no file was
-/// opened for [`OPENS_CLIENT_KEPT`], so the copies of the token and the key in it (wiped as it drops) go then.
+/// The client a session's opens, and the parts of a file being played, share: dm-125 keeps it apart from the one the
+/// Photos grid and the thumbnails use, and an open or a part right after another one goes over the connections that are
+/// there, with the transfer's discovery already asked. Found by the account, the session's generation and the API base.
+/// Held weakly here: the strong hold is a keeper on the opens' runtime, which lets it go once the session moves on
+/// (every unlock, lock and sign-out moves it) or no file was opened and no part was read for [`OPENS_CLIENT_KEPT`], so
+/// the copies of the token and the key in it (wiped as it drops) go then.
 struct OpensClient {
     acct: std::sync::Weak<AccountRuntime>,
     session: SessionGeneration,
@@ -410,8 +411,9 @@ pub(crate) fn failure(error: EngineError) -> OpenFileError {
             // No longer allowed: said as that, never as a failed decryption.
             DirectError::Refused(403) => OpenFileError::NoAccess,
             DirectError::VersionChanged => OpenFileError::ChangedWhileOpening,
-            // Another refusal, a chunk that did not authenticate: the download failed, and nothing changed.
-            DirectError::Refused(_) | DirectError::Corrupt => OpenFileError::Failed,
+            // Another refusal, a chunk that did not authenticate or could not be kept: the download failed, and
+            // nothing changed.
+            DirectError::Refused(_) | DirectError::Corrupt | DirectError::NotWritten(_) => OpenFileError::Failed,
         };
     }
     if error.caused_by::<ChunkUnreachable>().is_some() {
@@ -1043,7 +1045,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The client `session`'s opens share ([`OpensClient`]): the one of an open a moment ago, else a new one made of
     /// `token` and `key`, the copies the caller took from that session.
-    fn opens_api(&self, session: SessionGeneration, token: String, key: &[u8; 32]) -> Arc<ApiClient> {
+    pub(super) fn opens_api(&self, session: SessionGeneration, token: String, key: &[u8; 32]) -> Arc<ApiClient> {
         let token = Zeroizing::new(token);
         let mut slot = OPENS_CLIENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let found = slot

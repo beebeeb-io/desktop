@@ -146,6 +146,8 @@ mod upload;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
 use upload_v2::SharedMaterial;
+// A large upload that goes on where it was: its plan and its sealed pieces on disk.
+mod upload_goes_on;
 // A new file or folder in a folder somebody else shared with this account.
 mod shared_create;
 pub(crate) use shared_create::new_item_waits_on_disk_at;
@@ -155,6 +157,8 @@ pub(crate) mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;
+#[cfg(unix)]
+mod staged_plain; // A file written beside its place as it comes, put there whole.
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
@@ -377,6 +381,8 @@ mod tests {
     mod follow_places_marks; // W22 (a): an online-only file moved here is marked in sync only when nothing of it waits.
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
+    #[cfg(unix)]
+    mod staged_plain; // A download written to disk as it comes: whole at its place, or nothing.
     mod ipc;
     // S6: a kept file this PC does not hold is fetched again (Linux, through the queue).
     mod kept_refetch_s6;
@@ -441,6 +447,8 @@ mod tests {
     mod parent_trashed;
     // Chunk lanes: a chunk that fails twice is sent again by its lane; the session completes whole.
     mod chunk_lanes;
+    // A large upload goes on with the same version, and never with another copy or session.
+    mod upload_goes_on;
 
     use basics::{
         RecordedRequest, UploadMockServer, read_http_request_or_hangup, test_bridge, test_bridge_with_api,

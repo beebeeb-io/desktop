@@ -59,7 +59,7 @@ pub(super) fn says_most(reasons: impl Iterator<Item = ActionError>) -> Option<Ac
     fn rank(why: ActionError) -> i8 {
         match why {
             ActionError::Protected => 14,
-            ActionError::SomebodyElses => 13,
+            ActionError::SomebodyElses | ActionError::NotSharedYet { .. } => 13,
             ActionError::NotSent => 12,
             ActionError::HoldsKept => 11,
             ActionError::NameShared | ActionError::NameSharedButCase | ActionError::NameNotAllowed => 10,
@@ -102,6 +102,9 @@ impl State {
         } else {
             Action::KeepOffline
         };
+        if action == Action::KeepOffline && self.says_not_shared_yet(action, &items, tx) {
+            return true;
+        }
         self.change_local(action, items, tx);
         true
     }

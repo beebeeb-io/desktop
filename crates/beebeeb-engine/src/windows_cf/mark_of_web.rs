@@ -17,7 +17,8 @@ pub fn zone_stream_path(file: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Whether the item belongs to a share another account owns (the shared-with-me namespace).
+/// Whether the item belongs to a share another account owns (the shared-with-me namespace). The app asks the same for a
+/// copy it writes itself, in `engine_host/save_copy.rs` (`is_from_a_share`): this module is compiled on Windows only.
 pub fn is_foreign_share(db: &StateDb, file_id: &str) -> bool {
     matches!(db.get_file_contract_state(file_id), Ok(Some(c)) if c.namespace == Namespace::SharedWithMe)
 }

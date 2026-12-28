@@ -255,10 +255,12 @@ async fn a_curable_refusal_lands_once_cured(
     fp_save(&bridge, dir.path(), file_id, "notes.txt", b"saved at the limit", "1");
     let mut now = now_secs();
     let outcomes = failing_passes(&bridge, &sync_root, file_id, 30, &mut now).await;
+    // On a Mac Finder is told of the item: it shows with the file why it is not sent.
+    let told: &[String] = if cfg!(target_os = "macos") { &[file_id.to_string()] } else { &[] };
     for (pass, outcome) in outcomes.iter().enumerate() {
         assert!(
-            outcome.paused_op_ids.is_empty() && outcome.invalidated_item_ids.is_empty(),
-            "{at:?} pass {}: never paused, nothing changed for the system: {outcome:?}",
+            outcome.paused_op_ids.is_empty() && outcome.invalidated_item_ids == told,
+            "{at:?} pass {}: never paused, and only this item is told: {outcome:?}",
             pass + 1
         );
     }

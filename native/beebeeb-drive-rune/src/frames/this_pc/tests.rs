@@ -170,7 +170,7 @@ fn the_keyboard_reaches_a_filter_and_space_chooses_it() {
 fn try_again_takes_the_item_off_the_list_and_the_counts_follow() {
     let mut rt = runtime(scenes::dw_0428, false);
     assert_eq!(text(&rt, "Sync history-badge"), "3");
-    assert_eq!(text(&rt, "status-text"), "Sync stopped");
+    assert_eq!(text(&rt, "status-text"), "Some items didn't sync");
     assert_eq!(info(&rt, "btn-try-again").role, "button");
     assert_eq!(info(&rt, "btn-try-again").label.as_deref(), Some("Try again"));
     click(&mut rt, "btn-try-again");
@@ -802,9 +802,9 @@ fn the_status_line_says_the_sources_sync_word_or_none() {
     assert_eq!(text(&rt, "status-text"), "Up to date");
     assert!(has(&rt, "status-dot"));
 
-    // An item that did not sync: "Sync stopped", whatever the source's word.
+    // An item that did not sync: "Some items didn't sync" over the source's "Up to date".
     let rt = runtime(scenes::dw_0428, false);
-    assert_eq!(text(&rt, "status-text"), "Sync stopped");
+    assert_eq!(text(&rt, "status-text"), "Some items didn't sync");
 }
 
 #[test]

@@ -138,6 +138,7 @@ fn an_open_never_fails_on_a_session_naming_a_backup_source() {
         assert_eq!(raw(&db, sql).unwrap(), 1, "{sql}");
     }
     drop(db);
+    StateDb::forget_brought_up(&dir.path().join("state.db"));
     let reopened = StateDb::open(dir.path().join("state.db"));
     let reopened = match reopened {
         Ok(db) => db,

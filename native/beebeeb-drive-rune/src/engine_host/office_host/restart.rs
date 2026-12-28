@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::edit::{EditAsked, EditCommand, EditEvent, EditFailure, Mode};
 use super::super::{OfficeState, Out, Purpose, RequestId, Starter, lock};
-use super::held::Held;
+use super::held::{Held, Reopen};
 use super::{Asked, Command, Doc, Phase, Worker};
 
 /// What the window says after a restart.
@@ -301,15 +301,22 @@ impl<S: Starter> Worker<S> {
             file!(),
             line!(),
         );
-        let bytes = held.restart_bytes();
+        let Reopen {
+            bytes,
+            at,
+            from_snapshot,
+            lost,
+        } = held.reopen();
+        // A document that has a file, or edits that were kept, never goes on as a blank one.
+        if bytes.is_none() && (lost || matches!(self.mode, Mode::Edit(_))) {
+            return false;
+        }
         if read_only && bytes.is_none() {
             return false;
         }
         if after_open {
             self.rs.crashes.push(now);
         }
-        let from_snapshot = held.has_snapshot();
-        let at = held.at();
         let copy = if read_only { held.snapshot_copy() } else { None };
 
         let ids = self.outstanding_edit_ids();

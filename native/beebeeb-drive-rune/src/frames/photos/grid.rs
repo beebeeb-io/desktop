@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use rune::{Color, El, ScrollSpec, col, el, row};
 
 use super::chrome::{self, Bar, Tone, rgb, style};
-use super::source::{Kind, Photo, Shape, Totals};
+use super::source::{Kind, Photo, Totals};
 use super::{Intent, Menu, Ui, icons};
 use crate::State;
 use crate::theme::file_icons::icon_for;
@@ -267,7 +267,7 @@ pub fn bulk(ui: &Ui, t: &Theme) -> El {
         .child(action(4, "Done", None, Tone::Quiet).on_press(|s: &mut State| s.photos.end_selecting()))
 }
 
-fn tile(ui: &Ui, day: usize, index: usize, photo: Photo, t: &Theme) -> El {
+fn tile(ui: &Ui, day: usize, index: usize, photo: Photo, scale: f32, t: &Theme) -> El {
     let key = format!("ph-tile-{day}-{index}");
     let white = Color::WHITE;
     let day_title = ui.days.get(day).map_or("", |d| d.title.as_str());
@@ -306,7 +306,7 @@ fn tile(ui: &Ui, day: usize, index: usize, photo: Photo, t: &Theme) -> El {
         tile = tile.checked(checked);
     }
     // A thumbnail that is not there yet: the neutral tile, never a broken picture.
-    tile = match ui.source.thumbnail(photo.id, Shape::Square) {
+    tile = match ui.source.thumbnail(photo.id, ui.tile_shape(scale)) {
         Some(pixels) => tile.pixels(&pixels),
         None => {
             let mime = if matches!(photo.kind, Kind::Video(_)) { "video/*" } else { "image/*" };
@@ -381,7 +381,7 @@ fn tile(ui: &Ui, day: usize, index: usize, photo: Photo, t: &Theme) -> El {
 }
 
 /// One row of the grid: the day's heading on its first row, then up to `across` tiles.
-fn line(ui: &Ui, i: usize, t: &Theme) -> El {
+fn line(ui: &Ui, i: usize, scale: f32, t: &Theme) -> El {
     let Some(&l) = ui.lines.get(i) else {
         return el().key("ph-line-none");
     };
@@ -390,7 +390,7 @@ fn line(ui: &Ui, i: usize, t: &Theme) -> El {
     for column in 0..ui.across {
         let index = l.start + column;
         tiles = tiles.child(match ui.photo_at(l.day, index).filter(|_| column < l.len) {
-            Some(photo) => tile(ui, l.day, index, photo, t),
+            Some(photo) => tile(ui, l.day, index, photo, scale, t),
             None => el().key(format!("ph-gap-{i}-{column}")).w(ui.tile_side()),
         });
     }
@@ -488,7 +488,7 @@ pub(crate) fn says_unshowable(decodes: bool, holds_unshowable: bool) -> bool {
     !decodes && holds_unshowable
 }
 
-pub fn body(ui: &Ui, list: ListState, t: &Theme) -> El {
+pub fn body(ui: &Ui, list: ListState, scale: f32, t: &Theme) -> El {
     let content = if ui.lines.is_empty() {
         empty(list, t)
     } else {
@@ -517,7 +517,7 @@ pub fn body(ui: &Ui, list: ListState, t: &Theme) -> El {
                         ui.lines.len(),
                         150.0,
                         |s: &State, i| Cow::Owned(s.photos.row_key(i)),
-                        move |s: &State, i| line(&s.photos, i, &t),
+                        move |s: &State, i| line(&s.photos, i, scale, &t),
                     )
                     .virtual_rows_version((ui.lines.len(), ui.cut))
                     .on_visible_rows(|s: &mut State, rows: std::ops::Range<usize>| {

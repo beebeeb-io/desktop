@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
 #import <FileProvider/FileProvider.h>
 #import <dispatch/dispatch.h>
 #include <dirent.h>
@@ -522,15 +523,51 @@ int beebeeb_fp_resolve_item(const char *identifier, void **out_handle, BeebeebFp
     }
 }
 
+// The system's mark of a download on a file: macOS asks before a program in it runs. A file that has a mark keeps its own.
+// The caller holds the URL's scope when it needs one. YES = the file carries a mark. The log line has no path.
+static BOOL BeebeebMarkAsDownload(NSURL *url) {
+    NSDictionary *existing = nil;
+    if ([url getResourceValue:&existing forKey:NSURLQuarantinePropertiesKey error:nil] && existing.count > 0) {
+        return YES;
+    }
+    NSError *problem = nil;
+    NSDictionary *mark = @{
+        (__bridge NSString *)kLSQuarantineAgentNameKey: @"Beebeeb",
+        (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeOtherDownload,
+    };
+    if ([url setResourceValue:mark forKey:NSURLQuarantinePropertiesKey error:&problem]) {
+        return YES;
+    }
+    NSLog(@"mark as download: not set, %@ %ld", problem.domain, (long)problem.code);
+    return NO;
+}
+
+// The same for a file at a plain path (a copy the app wrote itself). Returns: 1 = marked, 0 = not.
+int beebeeb_mark_as_download(const char *path) {
+    @autoreleasepool {
+        NSString *text = path == NULL ? nil : [NSString stringWithUTF8String:path];
+        if (text.length == 0) {
+            return 0;
+        }
+        return BeebeebMarkAsDownload([NSURL fileURLWithPath:text]) ? 1 : 0;
+    }
+}
+
 // Task 1885 fix round 1 (I1): the UNGATED half. Takes the handle (and always releases it), opens the URL
 // in Finder with its scope and returns when LaunchServices has answered. It makes no File Provider call.
+// `as_download`: the file is marked as a download first; it is opened also when the mark cannot be set.
 // Returns: 1 = opened, -1 = error (`out_error` set).
-int beebeeb_open_scoped_url(void *handle, BeebeebFpError *out_error) {
+int beebeeb_open_scoped_url(void *handle, int as_download, BeebeebFpError *out_error) {
     @autoreleasepool {
         NSURL *url = BeebeebTakeHandle(handle);
         if (url == nil) {
             BeebeebFillBridgeError(BeebeebBridgeInvalidURL, @"no URL handle given", out_error);
             return -1;
+        }
+        if (as_download) {
+            BeebeebScope *scope = [[BeebeebScope alloc] initWithURL:url];
+            BeebeebMarkAsDownload(url);
+            [scope stop];
         }
         if (BeebeebOpenURLAndWait(url, out_error) != 0) {
             return -1;

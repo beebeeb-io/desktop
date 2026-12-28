@@ -95,15 +95,18 @@ impl<C: CredentialStores> Engine<C> {
             .is_some_and(|(has, key)| has && self.session_is_still(session, &key))
     }
 
-    /// [`Self::stored_picture_for`], only if it was made from `version` (another version's is stale).
+    /// [`Self::stored_picture_for`], only if it is of the content `content_version`; where either number is not known (0),
+    /// only if it was made from `version`. Any other is stale.
     pub fn stored_picture_at_for(
         &self,
         session: SessionGeneration,
         file_id: &str,
         slot: PictureSlot,
         version: i64,
+        content_version: i64,
     ) -> Option<StoredPicture> {
-        let (found, key) = self.with_preview_store(session, |store| store.get_at(file_id, slot, version))?;
+        let (found, key) =
+            self.with_preview_store(session, |store| store.get_at(file_id, slot, version, content_version))?;
         self.session_is_still(session, &key).then_some(found).flatten()
     }
 

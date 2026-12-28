@@ -72,15 +72,22 @@ pub(super) fn read_now<T>(read: rusqlite::Result<Option<T>>) -> rusqlite::Result
 }
 
 pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &str) -> Vec<FileProviderItemPayload> {
-    read_container_items(db, container_id).unwrap_or_default()
+    read_container_items(db, container_id, None, None)
+        .map(|(items, _)| items)
+        .unwrap_or_default()
 }
 
 /// [`list_file_provider_items`], and whether its read worked: the system takes an empty list for an empty folder, so a
 /// read that failed is never answered as one.
+///
+/// With a `limit`: the part after the id `after`, and the id the next part goes on after (`None`: this was the last). The
+/// limit counts the rows that are read, so a part can hold fewer items, or none, and still have a next.
 pub(super) fn read_container_items(
     db: &crate::state_db::StateDb,
     container_id: &str,
-) -> rusqlite::Result<Vec<FileProviderItemPayload>> {
+    after: Option<&str>,
+    limit: Option<u32>,
+) -> rusqlite::Result<(Vec<FileProviderItemPayload>, Option<String>)> {
     // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never listed, in a folder
     // or in the trash.
     let backups = crate::backup_protect::BackupsTree::read(db);
@@ -112,9 +119,9 @@ pub(super) fn read_container_items(
         FpContainer::Root | FpContainer::Trash | FpContainer::Shared => SharedView::try_read(db)?,
     };
     if matches!(kind, FpContainer::Shared) && !view.shown() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
-    let rows = db.fp_container_rows(kind)?;
+    let (rows, next) = db.fp_container_part(kind, after, limit)?;
     let mut items: Vec<FileProviderItemPayload> = rows
         .into_iter()
         .filter(|row| match kind {
@@ -135,10 +142,11 @@ pub(super) fn read_container_items(
         .filter(|row| super::payloads::has_file_name(&row.entry.path))
         .map(|row| super::payloads::file_entry_payload_from_listed(db, &row, parent_identifier, &backups, view))
         .collect();
-    if matches!(kind, FpContainer::Root) && view.shown() {
+    // Once: with the last part.
+    if matches!(kind, FpContainer::Root) && next.is_none() && view.shown() {
         items.push(shared_items::container_payload(db));
     }
-    Ok(items)
+    Ok((items, next))
 }
 
 /// mac-258: the child of `container_id` named `filename` of `kind` ("folder" | "file"), the item

@@ -629,6 +629,8 @@ pub enum Elsewhere {
     Opened,
     /// The file opens from the account's folder on this PC, and that folder is not in sync now.
     NeedsSync,
+    /// Sync is starting: ask again in a moment.
+    Starting,
     /// It could not be opened there (the file is gone, the system refused, the kind is not opened for safety).
     Refused,
     /// This source has no way to another app: the shell is asked instead (`Intent::OpenInAnotherApp`).
@@ -698,6 +700,8 @@ pub trait ViewerSource {
     fn poll(&mut self, file_id: &str) -> Option<Body>;
     /// Stop decrypting. Nothing is kept half-decrypted.
     fn cancel(&mut self, file_id: &str);
+    /// The files the person may go to next: their picture is fetched to this computer now. Never waits.
+    fn ahead(&mut self, _ids: Vec<String>) {}
     /// The screen is locked and this source holds `file_id` across the lock: what it shows stays held, covered, and
     /// is shown again as it was when the screen opens (a lock covers an open file, it does not close it). `false`: the
     /// file is closed with the lock, as before (a closed vault, a sign-out, a file that was still being read).
@@ -815,6 +819,10 @@ pub trait ViewerSource {
     /// became. `None`: nothing new.
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {
         None
+    }
+    /// The last save made a new file next to a received one. Answers once.
+    fn saved_beside(&mut self) -> bool {
+        false
     }
     /// Whether `set_offline` answers by [`ViewerSource::settled`]: the switch moves when the engine did, not at the
     /// press.

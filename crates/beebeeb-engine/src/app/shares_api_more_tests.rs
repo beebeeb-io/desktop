@@ -18,7 +18,7 @@ use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
-use crate::state_db::FileEntry;
+use crate::state_db::{FileEntry, OperationKind, PendingOperation};
 use crate::test_api::{FakeApi, Reply, Request};
 
 const INVITE: &str = "b0000000-0000-4000-8000-000000000501";
@@ -30,6 +30,7 @@ const TRIP: &str = "a0000000-0000-4000-8000-000000000511";
 const MADE: &str = "a0000000-0000-4000-8000-000000000512";
 const LEFT: &str = "a0000000-0000-4000-8000-000000000513";
 const FOUND: &str = "a0000000-0000-4000-8000-000000000514";
+const ADDED: &str = "a0000000-0000-4000-8000-000000000515";
 
 fn engine_at(base: &str, slot: &str) -> Engine<MemoryCredentials> {
     let (host, _messages) = ChannelHost::new(|| {});
@@ -217,4 +218,50 @@ fn an_item_that_could_not_be_shared_is_asked_about_later() {
     assert_eq!(not_now(MADE), None, "it is shared");
     assert_eq!(not_now(LEFT), Some(true), "it could be shared and was left out");
     assert_eq!(not_now(FOUND), Some(false), "it was no choice");
+}
+
+#[test]
+fn the_number_of_what_was_noted_moves_with_every_note_and_answer_and_asks_beebeeb_nothing() {
+    let api = trip_api();
+    let engine = engine_at(&api.base, "an-invented-only-yours-notes-slot");
+    let (_dir, db) = trip_state(&engine);
+    let session = engine.session_turn();
+    let noted = || engine.only_yours_notes(session).expect("the local state is this session's");
+    let asked_before = api.routes().len();
+
+    let first = noted();
+    assert_eq!(noted(), first, "nothing came and nothing was answered");
+
+    db.owe_share_key(TRIP, ADDED, true, db.account_revision()).unwrap();
+    let one_more = noted();
+    assert_ne!(one_more, first, "one more item waits");
+
+    assert_eq!(db.waive_owed_share_keys(TRIP, [MADE], 1_794_000_000).unwrap(), 1);
+    let answered = noted();
+    assert_ne!(answered, one_more, "one was answered \"Not now\"");
+
+    db.enqueue_operation(&PendingOperation {
+        op_id: "op-left".into(),
+        kind: OperationKind::UploadVersion,
+        file_id: Some(LEFT.into()),
+        parent_id: None,
+        target_path: Some("x".into()),
+        metadata_json: None,
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 5,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    assert_ne!(noted(), answered, "a change of one waits in the queue");
+    assert_eq!(api.routes().len(), asked_before, "no request");
+
+    engine.lock();
+    assert_eq!(engine.only_yours_notes(session), None);
 }

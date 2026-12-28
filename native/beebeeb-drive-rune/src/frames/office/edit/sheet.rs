@@ -18,6 +18,7 @@
 // those blocks; nothing here draws a value that was not asked of the renderer.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use beebeeb_office_protocol::check::MAX_OP_TEXT_BYTES;
@@ -48,6 +49,7 @@ pub const CLEAR_MAX: usize = 256;
 pub const TOO_LONG: &str = "That is too long for one cell.";
 pub const NOT_TAKEN: &str = "The change was not taken. Try again.";
 pub const TOO_MANY: &str = "Too many cells to clear at once. Select fewer.";
+pub const STILL_LOADING: &str = "These cells are still loading. Try again in a moment.";
 
 /// The editor is at least this wide whatever the column is (a narrow column still shows what is typed).
 const EDITOR_MIN_W: f32 = 96.0;
@@ -347,11 +349,15 @@ pub fn jump(view: &SheetView, from: Cell, dr: i64, dc: i64) -> Cell {
             (i64::from(c.col) - i64::from(from.col)) * dc
         }
     };
-    let on_line = |c: &&sheets::CellText| filled(c) && if dc == 0 { c.col == from.col } else { c.row == from.row };
+    let (r0, r1, c0, c1) = if dc == 0 {
+        (0, u32::MAX, from.col, from.col)
+    } else {
+        (from.row, from.row, 0, u32::MAX)
+    };
     let mut ahead: Vec<i64> = view
         .cells
-        .iter()
-        .filter(on_line)
+        .in_rect(r0, r1, c0, c1)
+        .filter(|c| filled(c))
         .map(along)
         .filter(|d| *d >= 0)
         .collect();
@@ -574,31 +580,61 @@ pub struct Refused {
 }
 
 thread_local! {
-    /// The last words refused, on their way from the source's answers to [`give_back`] (both on the window's thread).
-    static REFUSED: RefCell<Option<Refused>> = const { RefCell::new(None) };
+    /// The words refused, oldest first, on their way from the source's answers to [`give_back`] (both on the window's
+    /// thread); with each, whether the person was told.
+    static REFUSED: RefCell<VecDeque<(Refused, bool)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// The editor refused `words`; `None`: the document is closed, nothing of it stays here.
 pub(crate) fn set_refused(words: Option<Refused>) {
-    REFUSED.with(|refused| *refused.borrow_mut() = words);
+    REFUSED.with(|refused| {
+        let mut refused = refused.borrow_mut();
+        match words {
+            Some(words) => refused.push_back((words, false)),
+            None => refused.clear(),
+        }
+    });
 }
 
-/// Words the editor refused are in the cell's editor again, with a line saying so. The line alone when there is nothing to
-/// give back: an emptied cell, another sheet open, or another cell being typed in by now. `true`: there were some.
+/// Words the editor refused are in their cell's editor again, on their own sheet, with a line saying so. The line alone
+/// when there is nothing to give back: an emptied cell, or a sheet that is gone. While another cell is being typed in they
+/// wait until that editor is closed; an editor open on words nobody changed gives way. One a call. `true`: something
+/// changed.
 pub(super) fn give_back(ui: &mut viewers::Ui, tx: &mut Tx) -> bool {
-    let Some(Refused { sheet, cell, words }) = REFUSED.with(|refused| refused.borrow_mut().take()) else {
-        return false;
+    let tabs = match &ui.file.body {
+        Body::Sheet(view) => view.tabs.len(),
+        _ => 0,
     };
-    ui.toast = Some(NOT_TAKEN.to_string());
-    // A Save pressed over them does not come: they are not in the workbook.
-    if let Some(edit) = ui.office.edit.as_mut() {
-        edit.save_typed = None;
-        edit.cell_sent = None;
+    // One line tells of all that came since the last call; what has nothing to give back goes with it.
+    let (told, first) = REFUSED.with(|refused| {
+        let mut refused = refused.borrow_mut();
+        let told = refused.iter_mut().fold(false, |told, (_, said)| !std::mem::replace(said, true) || told);
+        refused.retain(|(words, _)| !words.words.is_empty() && (words.sheet as usize) < tabs);
+        let first = refused.front().map(|(words, _)| words.sheet);
+        (told, first)
+    });
+    if told {
+        ui.toast = Some(NOT_TAKEN.to_string());
+        // A Save pressed over them does not come: they are not in the workbook.
+        if let Some(edit) = ui.office.edit.as_mut() {
+            edit.save_typed = None;
+            edit.cell_sent = None;
+        }
     }
-    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some()));
-    let Body::Sheet(view) = &mut ui.file.body else { return true };
-    if words.is_empty() || typing || view.sheet != sheet {
-        return true;
+    let Some(sheet) = first else { return told };
+    let (room, typing) = on(&ui.office.grid, |g| (g.room, g.editing.is_some() && !g.unchanged()));
+    if typing {
+        return told;
+    }
+    let Body::Sheet(view) = &mut ui.file.body else { return told };
+    let Some((Refused { cell, words, .. }, _)) = REFUSED.with(|refused| refused.borrow_mut().pop_front()) else {
+        return told;
+    };
+    if view.sheet != sheet {
+        view.active = sheet as usize;
+        view.sheet = sheet;
+        view.top_left = Cell { row: 0, col: 0 };
+        view.more.open = false;
     }
     select(view, cell, cell);
     reveal(view, cell, room);
@@ -737,26 +773,39 @@ fn go(s: &mut State, tx: &mut Tx, extend: bool, target: impl FnOnce(&SheetView, 
     true
 }
 
-/// Delete over the selection: each held filled cell is set empty, at most [`CLEAR_MAX`].
+/// Delete over the selection: each filled cell is set empty, at most [`CLEAR_MAX`]. All of it or nothing: a selection
+/// with cells still to come is refused with words. One cell that has not come is set empty all the same.
 fn clear(s: &mut State) -> bool {
     let Some((sheet, cells)) = with_sheet(s, |view| {
-        let r = range_of(view);
-        let mut cells: Vec<Cell> = view
-            .cells
-            .iter()
-            .filter(|c| c.row >= r.row && c.row < r.row + r.rows && c.col >= r.col && c.col < r.col + r.cols)
-            .filter(|c| filled(c))
-            .map(|c| Cell { row: c.row, col: c.col })
-            .collect();
-        cells.sort_by_key(|c| (c.row, c.col));
+        let cells = match sheets::waiting(view) {
+            Some(sheets::Figures::TooMany) => Err(TOO_MANY),
+            Some(_) => Err(STILL_LOADING),
+            None if view.selection.is_none() && !view.cells.holds(view.current.row, view.current.col, 1, 1) => {
+                Ok(vec![view.current])
+            }
+            None => {
+                let r = range_of(view);
+                let mut cells: Vec<Cell> = view
+                    .cells
+                    .in_rect(r.row, r.row + (r.rows - 1), r.col, r.col + (r.cols - 1))
+                    .filter(|c| filled(c))
+                    .map(|c| Cell { row: c.row, col: c.col })
+                    .collect();
+                cells.sort_by_key(|c| (c.row, c.col));
+                if cells.len() > CLEAR_MAX { Err(TOO_MANY) } else { Ok(cells) }
+            }
+        };
         (view.sheet, cells)
     }) else {
         return false;
     };
-    if cells.len() > CLEAR_MAX {
-        say(s, TOO_MANY);
-        return true;
-    }
+    let cells = match cells {
+        Ok(cells) => cells,
+        Err(words) => {
+            say(s, words);
+            return true;
+        }
+    };
     let mut sent = false;
     for cell in cells {
         let (row, col) = (cell.row, cell.col);

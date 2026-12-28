@@ -137,7 +137,7 @@ fn capital(words: &str) -> String {
 /// the part before " · " is the title, the rest the line. Never "Up to date" the engine did not say.
 fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -> Card {
     use crate::frames::global::samples::OFFLINE;
-    use crate::ui::status_bar::{SYNC_STOPPED, SYNCING};
+    use crate::ui::status_bar::{SOME_NOT_SYNCED, SYNC_STOPPED, SYNCING};
     if finder_off {
         return Card {
             icon: &ic::WARN_CIRCLE,
@@ -175,6 +175,14 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     title: "Can't reach Beebeeb".into(),
                     line: "Syncing starts again by itself when the connection is back.".into(),
                     act: Act::TryAgain,
+                }
+            } else if head == SOME_NOT_SYNCED {
+                Card {
+                    icon: &ic::WARN_CIRCLE,
+                    red: false,
+                    title: head.into(),
+                    line: "Nothing was lost. The rest keeps syncing.".into(),
+                    act: Act::Review,
                 }
             } else if head == SYNC_STOPPED {
                 // The engine says a check failed, never which file: no file is blamed. Nor that nothing changed: a

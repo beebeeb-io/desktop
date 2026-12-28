@@ -394,6 +394,8 @@ struct EngineState {
     discarded: Vec<(u64, Vec<String>)>,
     /// The opening each Keep both copy was asked under.
     copied_under: Vec<u64>,
+    /// Every file came in through a file request.
+    received: bool,
 }
 
 struct TestEngine {
@@ -428,6 +430,7 @@ impl TestEngine {
                 carried: Vec::new(),
                 discarded: Vec::new(),
                 copied_under: Vec::new(),
+                received: false,
             }),
         })
     }
@@ -626,6 +629,10 @@ impl ViewerEngine for TestEngine {
         s.stored.push((file_id.to_string(), bytes.to_vec(), base));
         s.versions.insert(file_id.to_string(), now + 1);
         Ok(SaveEnd::Saved { version: now + 1 })
+    }
+
+    fn received(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        self.s().received
     }
 
     fn save_office_copy(
@@ -1221,12 +1228,114 @@ fn a_save_that_cannot_get_its_bytes_settles_failed_and_ends_the_busy_state() {
     assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Failed));
 }
 
+/// A received document is not written over: its save makes one copy, and says once that it made a new file.
+#[test]
+fn a_save_of_a_received_document_makes_a_new_file_next_to_it() {
+    use crate::frames::viewers::source::ViewerSource;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().received = true;
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.fake.saved(b"mine", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    let crate::frames::viewers::source::Settled::Saved { id, version, .. } = settled else {
+        panic!("a new file")
+    };
+    assert_eq!((id.as_str(), version), ("copy1", 1));
+    assert_eq!(e.engine.s().copies, vec![("f1".to_string(), b"mine".to_vec())]);
+    assert!(e.engine.s().stored.is_empty(), "nothing is written over the received document");
+    assert!(e.source.saved_beside());
+    assert!(!e.source.saved_beside(), "answered once");
+}
+
 /// New document: a session from the template, its bytes to the engine, then the file is opened as any file is.
 #[test]
 fn new_document_creates_the_file_and_opens_it() {
+    // Its upload landed already, or not yet (the local state holds version 0): it opens in the editor either way.
+    for (held, shown) in [(3, 3), (0, 1)] {
+        new_document_opens(held, shown);
+    }
+}
+
+/// The first save of a new document whose upload landed only after it was opened: that landing is the version the save is
+/// made from, never another one that came first.
+#[test]
+fn the_first_save_of_a_new_document_waits_for_its_own_landing() {
+    use crate::frames::viewers::source::Settled;
+    let (mut source, engine, fake) = new_document_opens(0, 1);
+    engine.s().versions.insert("new1".into(), 1);
+    engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 1 }));
+    assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working));
+    source.poll("new1");
+    fake.saved(b"PK first words", 1);
+    let settled = until_settled(&mut source, "new1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 1, .. }), "{settled:?}");
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        source.poll("new1");
+        let said = source.settled("new1");
+        assert!(said.is_none(), "nothing is said before the save landed: {said:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine.s().versions.insert("new1".into(), 2);
+    engine.s().landed = Some(2);
+    let settled = until_settled(&mut source, "new1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 2 }), "{settled:?}");
+}
+
+/// A lock of the screen between New document and its first save, with its upload landed before the lock or only after the
+/// unlock: the save is made from the version that upload became, and lands as the next one.
+#[test]
+fn the_first_save_of_a_new_document_after_a_screen_lock_is_made_from_its_own_version() {
+    use crate::frames::viewers::source::Settled;
+    for landed_before in [true, false] {
+        let (mut source, engine, fake) = new_document_opens(0, 1);
+        if landed_before {
+            engine.s().versions.insert("new1".into(), 1);
+        }
+        engine.lock_the_screen();
+        source.poll("new1");
+        engine.open_the_screen();
+        source.poll("new1");
+        assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working), "landed before: {landed_before}");
+        engine.s().versions.insert("new1".into(), 1);
+        source.poll("new1");
+        fake.saved(b"PK first words", 1);
+        let settled = until_settled(&mut source, "new1", || {});
+        assert!(matches!(settled, Settled::Saved { version: 2, .. }), "{settled:?}");
+        assert_eq!(engine.s().stored, vec![("new1".to_string(), b"PK first words".to_vec(), 1)]);
+    }
+}
+
+/// "Save as a new version anyway" is made from the version the file is at: its upload is not asked about again.
+#[test]
+fn a_save_over_another_version_waits_for_its_own_landing() {
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 5);
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 5 }));
+    assert!(matches!(e.source.resolve_document("f1", Keep::Mine), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK mine", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 5, .. }), "{settled:?}");
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        e.source.poll("f1");
+        let said = e.source.settled("f1");
+        assert!(said.is_none(), "nothing is said before the save landed: {said:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.engine.s().versions.insert("f1".into(), 6);
+    e.engine.s().landed = Some(6);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 6 }), "{settled:?}");
+}
+
+fn new_document_opens(held: i64, shown: u32) -> (EngineViewerSource<TestEngine>, Arc<TestEngine>, Fake) {
     let fake = Fake::default();
     let template = Fake::default();
     let engine = TestEngine::new(&[]);
+    engine.s().versions.insert("new1".into(), held);
     let (opened, edits) = (Opened::default(), Edits::default());
     let mut source = editor_with(engine.clone(), &fake, opened.clone(), edits.clone(), &template);
     assert!(source.create_document(Some("folder1"), "Invented.docx", EditKind::Docx, Template::Blank));
@@ -1246,7 +1355,7 @@ fn new_document_creates_the_file_and_opens_it() {
     let crate::frames::viewers::source::Settled::Saved { id, name, version, .. } = settled else {
         panic!("created")
     };
-    assert_eq!((id.as_str(), name.as_str(), version), ("new1", "Invented.docx", 3));
+    assert_eq!((id.as_str(), name.as_str(), version), ("new1", "Invented.docx", shown));
     assert_eq!(
         engine.s().created,
         vec![(
@@ -1262,6 +1371,7 @@ fn new_document_creates_the_file_and_opens_it() {
     assert_eq!(edits.lock().unwrap().len(), 1);
     fake.set(pages(1));
     assert!(source.poll("new1").is_some() && source.can_edit("new1"));
+    (source, engine, fake)
 }
 
 /// v3 bug 2 (DW-1558): the new file's copy on this PC is not readable yet (queued, not on disk). The editor opens on
@@ -1543,10 +1653,10 @@ fn cells_of(view: &mut OfficeView) -> Vec<(u32, u32, String)> {
 fn an_edited_drops_the_cell_blocks_it_changed_and_a_re_asked_block_replaces_the_old_one_whole() {
     let fake = Fake::default();
     let mut view = sheet_view(&fake);
-    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 10))]);
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 26))]);
     fake.cells(
         0,
-        range(0, 0, 64, 10),
+        range(0, 0, 64, 26),
         vec![
             cell(0, 0, "a", None, None),
             cell(1, 1, "b", None, None),
@@ -1569,21 +1679,21 @@ fn an_edited_drops_the_cell_blocks_it_changed_and_a_re_asked_block_replaces_the_
     // The next draw asks the block again; the answer replaces it whole (A1 is empty now).
     view.wants_cells(0, 0, 0, 10, 4);
     assert_eq!(fake.log().cells.len(), 2, "asked again");
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(1, 1, "b2", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(1, 1, "b2", None, None)], Vec::new());
     view.poll();
     assert_eq!(
         cells_of(&mut view),
         vec![(1, 1, "b2".to_string()), (70, 1, "far".to_string())],
         "a cell missing from the answer is empty now"
     );
-    // A cell edited past the sheet's last row grows the sheet.
+    // A cell edited past the last filled row grows the sheet, and there is room below it again.
     let mut change = edited(4, Dirty::Rects(Vec::new()));
     change.cells = vec![(0, range(120, 0, 1, 1))];
     fake.answer(HostEdit::Edited(Box::new(change)));
     let Some(Body::Sheet(sheet)) = view.poll() else {
         panic!("a sheet")
     };
-    assert_eq!(sheet.extent.0, 121);
+    assert_eq!(sheet.extent, (221, 26));
 }
 
 #[test]
@@ -1597,15 +1707,73 @@ fn a_block_of_cells_asked_before_an_edit_is_not_drawn_after_it() {
         col: 0,
         text: "new".into(),
     }));
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(0, 0, "old", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(0, 0, "old", None, None)], Vec::new());
     view.poll();
     assert!(cells_of(&mut view).is_empty(), "older than the edit: dropped");
     // It is asked again, and that answer is drawn.
     view.wants_cells(0, 0, 0, 10, 4);
     assert_eq!(fake.log().cells.len(), 2);
-    fake.cells(0, range(0, 0, 64, 10), vec![cell(0, 0, "new", None, None)], Vec::new());
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(0, 0, "new", None, None)], Vec::new());
     view.poll();
     assert_eq!(cells_of(&mut view), vec![(0, 0, "new".to_string())]);
+}
+
+#[test]
+fn a_new_workbook_open_for_editing_has_a_grid_to_type_in() {
+    let fake = Fake::default();
+    let view = editing_view(&fake, EditKind::Xlsx, sheets(0, 0));
+    let Body::Sheet(sheet) = view.held_body() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (200, 26));
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 64, 26))], "its first block at once");
+}
+
+#[test]
+fn an_edit_past_the_last_filled_cell_is_asked_and_drawn() {
+    let fake = Fake::default();
+    let mut view = editing_view(&fake, EditKind::Xlsx, sheets(10, 4));
+    fake.cells(0, range(0, 0, 64, 26), vec![cell(9, 0, "last", None, None)], Vec::new());
+    view.poll();
+    // Row 11, right under the table.
+    let mut change = edited(1, Dirty::Rects(Vec::new()));
+    change.cells = vec![(0, range(10, 0, 1, 1))];
+    fake.answer(HostEdit::Edited(Box::new(change)));
+    view.poll();
+    view.wants_cells(0, 0, 0, 20, 4);
+    let (sheet, block) = *fake.log().cells.last().unwrap();
+    assert_eq!((sheet, block), (0, range(0, 0, 32, 8)), "the block past the filled cells");
+    fake.cells(
+        0,
+        block,
+        vec![cell(9, 0, "last", None, None), cell(10, 0, "next", None, None)],
+        Vec::new(),
+    );
+    view.poll();
+    assert_eq!(
+        cells_of(&mut view),
+        vec![(9, 0, "last".to_string()), (10, 0, "next".to_string())]
+    );
+}
+
+#[test]
+fn a_workbook_that_is_only_viewed_ends_at_its_last_filled_cell() {
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(0, 0));
+    let Some(Body::Sheet(sheet)) = view.poll() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (0, 0));
+    assert!(fake.log().cells.is_empty(), "nothing to ask of an empty sheet");
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(10, 4));
+    let Some(Body::Sheet(sheet)) = view.poll() else {
+        panic!("a sheet")
+    };
+    assert_eq!(sheet.extent, (10, 4));
+    assert_eq!(fake.log().cells, vec![(0, range(0, 0, 10, 4))]);
 }
 
 #[test]
@@ -2115,11 +2283,7 @@ fn cells_merge_into_the_sheet_by_place() {
     assert_eq!(sheet.anchors.len(), 1, "an anchor is listed once");
     assert_eq!(sheet.col_widths, vec![50.0; 3]);
     assert_eq!(sheet.row_heights, vec![16.0; 3]);
-    let read = sheet.read.as_ref().expect("a live sheet's read");
-    let held = |row: u32, col: u32| {
-        read.iter()
-            .any(|(a, b)| row >= a.row && row <= b.row && col >= a.col && col <= b.col)
-    };
+    let held = |row: u32, col: u32| sheet.cells.holds(row, col, 1, 1);
     for r in 0..=1 {
         for c in 0..=1 {
             assert!(held(r, c), "the first block's cell ({r}, {c}) is here");
@@ -2131,6 +2295,39 @@ fn cells_merge_into_the_sheet_by_place() {
         }
     }
     assert!(!held(0, 2), "a cell outside every block is not here");
+}
+
+#[test]
+fn cells_far_from_the_view_are_let_go_and_asked_again() {
+    let fake = Fake::default();
+    let mut view = fake.view(OfficeKind::Xlsx);
+    fake.set(sheets(100_000, 8));
+    view.poll();
+    // Nine asks of 256 blocks each: one more than is held.
+    for ask in 0..9 {
+        let rows = range(ask * 8_192, 0, 8_192, 8);
+        view.wants_cells(0, rows.row, 0, rows.rows, rows.cols);
+        assert_eq!(fake.log().cells.last(), Some(&(0, rows)));
+        if ask == 8 {
+            // The window tells its place through its own copy of the sheet.
+            let Body::Sheet(shown) = view.body_now() else {
+                panic!("a sheet")
+            };
+            shown.cells.look(Cell { row: 70_000, col: 0 }, None, Vec::new());
+        }
+        fake.cells(0, rows, vec![cell(rows.row, 0, "first", None, None)], Vec::new());
+        view.poll();
+    }
+    let Body::Sheet(sheet) = view.held_body() else {
+        panic!("a sheet")
+    };
+    assert!(sheet.cells.holds(8_192, 0, 8 * 8_192, 8), "what is nearer stays");
+    assert!(sheet.cells.at(0, 0).is_none() && !sheet.cells.holds(0, 0, 1, 1), "the farthest went");
+    let asked = fake.log().cells.len();
+    view.wants_cells(0, 65_536, 0, 32, 8);
+    assert_eq!(fake.log().cells.len(), asked, "what is held is not asked again");
+    view.wants_cells(0, 0, 0, 32, 8);
+    assert_eq!(fake.log().cells.last(), Some(&(0, range(0, 0, 32, 8))), "what went is");
 }
 
 #[test]

@@ -935,6 +935,7 @@ plans
 platform
 played
 player
+plays
 poison
 poisoned
 poisoning
@@ -1443,6 +1444,7 @@ verify
 version
 version_number
 via
+video
 viewer
 violation
 visited

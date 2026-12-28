@@ -268,7 +268,8 @@ fn each_kind_goes_along_and_a_click_opens_its_place() {
     let _one = click_test_lock();
     let spy = Spy::new(Auth::Allowed, true);
     install(&spy);
-    let cases: Vec<(fn() -> Notice, Kind, Route)> = vec![
+    type Case = (fn() -> Notice, Kind, Route);
+    let cases: Vec<Case> = vec![
         (|| Notice::SyncComplete, Kind::SyncFinished, Route::section(Section::Files)),
         (
             || Notice::QuotaWarning {

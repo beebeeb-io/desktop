@@ -3,6 +3,24 @@
 
 use super::*;
 
+/// An edited sheet goes on past its last filled cell, so there is always a row below and a column beside it to type in.
+const ROOM_ROWS: u32 = 100;
+const ROOM_COLS: u32 = 10;
+/// What a small or a new sheet has at least.
+const LEAST_ROWS: u32 = 200;
+const LEAST_COLS: u32 = 26;
+/// The most blocks of cells held beside those the window draws from and the selection it adds up: 524,288 places. Past it
+/// the farthest from the view go, and are asked again when they are wanted.
+const HELD_BLOCKS_MAX: usize = 2_048;
+
+/// The rows and columns the grid of an edited sheet has, for one whose filled cells take `size`.
+fn with_room(size: (u32, u32)) -> (u32, u32) {
+    (
+        size.0.saturating_add(ROOM_ROWS).clamp(LEAST_ROWS, check::MAX_SHEET_ROWS),
+        size.1.saturating_add(ROOM_COLS).clamp(LEAST_COLS, check::MAX_SHEET_COLS),
+    )
+}
+
 /// A block the host took and has not answered yet. A range too large for one frame is answered in parts, so `left`
 /// counts the cells still to come; `stale`: an edit was sent after it was asked, so its answer is older than the edit.
 pub(super) struct Inflight {
@@ -117,6 +135,11 @@ impl Model {
         }
     }
 
+    /// The rows and columns the grid has for a sheet whose filled cells take `size`.
+    pub(super) fn extent_of(&self, size: (u32, u32)) -> (u32, u32) {
+        if self.room { with_room(size) } else { size }
+    }
+
     /// The block of the active sheet to ask for the cells from (`first_row`, `first_col`), `rows` × `cols`: on the
     /// block grid, inside the sheet, cut to `office_host::MAX_ASKED_CELLS`. `None`: nothing of it is in the sheet.
     pub(super) fn block(&self, first_row: u32, first_col: u32, rows: u32, cols: u32) -> Option<CellRange> {
@@ -188,72 +211,31 @@ impl Model {
 
     /// The editor changed these ranges: the cells held in them are overwritten and dropped, their blocks are no longer
     /// asked (the next draw asks again, and the answer replaces the block whole; the cells around the changed ones stay
-    /// on screen until then), and the sheet grows to hold them.
+    /// on screen until then), and the sheet grows to hold them (an edited one with its room past them).
     pub(super) fn edited_cells(&mut self, changed: &[(u32, CellRange)]) {
-        let mut here = Vec::new();
         for (sheet, range) in changed {
             let (rows, cols) = (
                 range.row.saturating_add(range.rows),
                 range.col.saturating_add(range.cols),
             );
-            if let Some(size) = self.sheets.get_mut(*sheet as usize) {
-                size.0 = size.0.max(rows);
-                size.1 = size.1.max(cols);
-            }
+            let filled = match self.sheets.get_mut(*sheet as usize) {
+                Some(size) => {
+                    *size = (size.0.max(rows), size.1.max(cols));
+                    *size
+                }
+                None => (rows, cols),
+            };
+            let grown = self.extent_of(filled);
             let Body::Sheet(view) = &mut self.body else {
                 continue;
             };
             if view.sheet != *sheet {
                 continue;
             }
-            view.extent = (view.extent.0.max(rows), view.extent.1.max(cols));
-            if let Some(read) = view.read.as_mut()
-                && range.rows > 0
-                && range.cols > 0
-            {
-                let cut = (
-                    sheets::Cell { row: range.row, col: range.col },
-                    sheets::Cell {
-                        row: range.row.saturating_add(range.rows - 1),
-                        col: range.col.saturating_add(range.cols - 1),
-                    },
-                );
-                *read = read.drain(..).flat_map(|held| sheets::without(held, cut)).collect();
-            }
+            view.extent = (view.extent.0.max(grown.0), view.extent.1.max(grown.1));
+            view.cells.clear_range(range.row, range.col, range.rows, range.cols);
             self.asked.retain(|asked| !touches(asked, range));
-            here.push(*range);
         }
-        if !here.is_empty() {
-            self.remove_cells(|row, col| here.iter().any(|range| range.contains(row, col)));
-        }
-    }
-
-    /// The held cells for which `gone` holds are overwritten and dropped.
-    pub(super) fn remove_cells(&mut self, gone: impl Fn(u32, u32) -> bool) {
-        let Body::Sheet(view) = &mut self.body else {
-            return;
-        };
-        if !view.cells.iter().any(|cell| gone(cell.row, cell.col)) {
-            return;
-        }
-        let mut kept = Vec::with_capacity(view.cells.len());
-        for mut cell in view.cells.drain(..) {
-            if gone(cell.row, cell.col) {
-                cell.text.zeroize();
-                if let Some(formula) = cell.formula.as_mut() {
-                    formula.zeroize();
-                }
-            } else {
-                kept.push(cell);
-            }
-        }
-        view.cells = kept;
-        self.index = view
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(at, cell)| ((cell.row, cell.col), at))
-            .collect();
     }
 
     pub(super) fn remember(&mut self, range: CellRange) {
@@ -274,17 +256,11 @@ impl Model {
         let extent = self
             .sheets
             .get(sheet as usize)
-            .copied()
+            .map(|size| self.extent_of(*size))
             .unwrap_or((check::MAX_SHEET_ROWS, check::MAX_SHEET_COLS));
         let Body::Sheet(view) = &mut self.body else {
             return false;
         };
-        for cell in &mut view.cells {
-            cell.text.zeroize();
-            if let Some(formula) = cell.formula.as_mut() {
-                formula.zeroize();
-            }
-        }
         view.formula.zeroize();
         view.cells.clear();
         view.col_widths.clear();
@@ -293,7 +269,6 @@ impl Model {
         view.anchors.clear();
         view.frozen = (0, 0);
         view.selection = None;
-        view.read = Some(Vec::new());
         view.missing_content = false;
         view.current = sheets::Cell { row: 0, col: 0 };
         view.top_left = sheets::Cell { row: 0, col: 0 };
@@ -302,50 +277,17 @@ impl Model {
             view.active = sheet as usize;
         }
         view.extent = extent;
-        self.index.clear();
         self.asked.clear();
         self.dirty = true;
         true
     }
 
-    /// `data` (the cells of `range`) into the sheet, by place: a cell held at the same place is replaced (its text
-    /// overwritten first), sizes per column and row, merges, the frozen panes and the anchors once each.
+    /// `data` (the cells of `range`) into the sheet: the range is replaced whole (what it held is overwritten), sizes per
+    /// column and row, merges, the frozen panes and the anchors once each. What is held stays within [`HELD_BLOCKS_MAX`].
     pub(super) fn merge(&mut self, range: CellRange, data: CellData) {
-        // A re-asked block replaces the old one whole: a cell the answer does not have is empty now.
-        self.remove_cells(|row, col| range.contains(row, col));
         let Body::Sheet(view) = &mut self.body else {
             return;
         };
-        if let Some(read) = view.read.as_mut()
-            && range.rows > 0
-            && range.cols > 0
-        {
-            let mut block = (
-                sheets::Cell { row: range.row, col: range.col },
-                sheets::Cell {
-                    row: range.row.saturating_add(range.rows - 1),
-                    col: range.col.saturating_add(range.cols - 1),
-                },
-            );
-            *read = read.drain(..).flat_map(|held| sheets::without(held, block)).collect();
-            let join = read.iter().position(|held| {
-                held.0.col == block.0.col
-                    && held.1.col == block.1.col
-                    && (held.1.row.checked_add(1) == Some(block.0.row)
-                        || block.1.row.checked_add(1) == Some(held.0.row))
-            });
-            match join {
-                Some(at) => {
-                    let held = read[at];
-                    block = (
-                        sheets::Cell { row: held.0.row.min(block.0.row), col: block.0.col },
-                        sheets::Cell { row: held.1.row.max(block.1.row), col: block.1.col },
-                    );
-                    read[at] = block;
-                }
-                None => read.push(block),
-            }
-        }
         let CellData {
             cells,
             col_widths,
@@ -355,8 +297,10 @@ impl Model {
             anchors,
             missing_content,
         } = data;
+        // What the answer does not name is empty now.
+        view.cells.clear_range(range.row, range.col, range.rows, range.cols);
         for cell in cells {
-            let new = sheets::CellText {
+            view.cells.push(sheets::CellText {
                 row: cell.row,
                 col: cell.col,
                 text: cell.text,
@@ -364,22 +308,9 @@ impl Model {
                 bold: cell.bold,
                 value: cell.value,
                 formula: cell.formula,
-            };
-            match self.index.get(&(new.row, new.col)) {
-                Some(&at) => {
-                    let old = &mut view.cells[at];
-                    old.text.zeroize();
-                    if let Some(formula) = old.formula.as_mut() {
-                        formula.zeroize();
-                    }
-                    *old = new;
-                }
-                None => {
-                    self.index.insert((new.row, new.col), view.cells.len());
-                    view.cells.push(new);
-                }
-            }
+            });
         }
+        view.cells.held(range.row, range.col, range.rows, range.cols);
         put_sizes(&mut view.col_widths, range.col, &col_widths, DEFAULT_COL_PT);
         put_sizes(&mut view.row_heights, range.row, &row_heights, DEFAULT_ROW_PT);
         // Held once each and capped, and the frozen panes the largest reported (`sheets_bounds`).
@@ -418,6 +349,11 @@ impl Model {
             }
         }
         view.missing_content |= missing_content;
+        // The blocks the window needs least go, by the place it last told (this copy of the sheet has none of its own).
+        let (near, keep) = view.cells.place();
+        for (row, col, rows, cols) in view.cells.trim(HELD_BLOCKS_MAX, near, keep) {
+            self.forget_asked(&CellRange { row, col, rows, cols });
+        }
     }
 }
 

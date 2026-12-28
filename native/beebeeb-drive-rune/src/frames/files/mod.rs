@@ -217,6 +217,9 @@ impl Toast {
     /// The sentence of a failure: what did not happen and, where there is one, the way to fix it.
     /// Never a code (DW-0109).
     pub fn failure(action: Action, why: ActionError) -> String {
+        if let ActionError::NotSharedYet { folder } = why {
+            return details::closed_words(folder).into();
+        }
         if why == ActionError::SomebodyElses {
             return beebeeb_engine::drive_v2::status::SOMEBODY_ELSES.into();
         }
@@ -782,7 +785,12 @@ impl State {
         let account = self.shell.app.account().map(str::to_owned);
         let (stood, waited) = (self.list_place(), self.skeleton());
         let read = self.list_error.is_none() && !self.folder_reads.unseen();
-        if self.folder_reads.ask(id.clone(), account.clone(), reread::ReadFor::Open) {
+        // A Backups folder keeps the order it is read in. Every other one comes in the order it was given.
+        let protected = self.in_protected_folder()
+            || self.actions.source.protection(id.as_deref(), None).is_some()
+            || self.listing.items.iter().any(|item| item.is_protected && Some(&item.id) == id.as_ref());
+        let sort = (!protected).then(|| self.actions.source.sort_of(id.as_deref()).unwrap_or_default());
+        if self.folder_reads.ask_sorted(id.clone(), account.clone(), reread::ReadFor::Open, sort) {
             if !waited {
                 self.folder_reads.places.insert(self.listing.folder.id.clone(), stood);
             }
@@ -1000,6 +1008,9 @@ impl State {
             return false;
         }
         let items = self.selected_items();
+        if self.says_not_shared_yet(Action::Open, &items, tx) {
+            return false;
+        }
         // Opening something ends the first download's card (DW-1107: "shrinks to a strip").
         self.actions.first_load_strip |= !items.is_empty();
         // Without a connection a file that is not on this PC says so, and is not asked for (DW-1108).
@@ -1096,6 +1107,9 @@ impl State {
         let items = self.selected_items();
         if items.is_empty() {
             return false;
+        }
+        if self.says_not_shared_yet(Action::Duplicate, &items, tx) {
+            return true;
         }
         if self.keeps_unchanged(&items) {
             self.failed(Action::Duplicate, ActionError::Protected, tx);
@@ -1210,7 +1224,10 @@ impl State {
                 self.open_selection(tx);
             }
             "preview" => {
-                self.preview();
+                let items = self.selected_items();
+                if !self.says_not_shared_yet(Action::Open, &items, tx) {
+                    self.preview();
+                }
             }
             "share" => self.ask_share(tx),
             "copy-link" => {

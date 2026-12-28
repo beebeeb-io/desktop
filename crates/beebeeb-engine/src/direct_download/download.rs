@@ -1,6 +1,6 @@
-//! The direct-download loop: windowed storage fetches, in-order decryption into one zeroizing
-//! buffer, grant renewal, the pinned per-chunk API fallback, and the decision to hand the file
-//! back to the API path (`Outcome::UseApi`).
+//! The direct-download loop: windowed storage fetches, in-order decryption into the
+//! caller's `PlainOut`, grant renewal, the pinned per-chunk API fallback, and the decision to hand the file
+//! back to the API path (`Landed::UseApi`).
 //!
 //! Owns pacing (`paced_until_ms`), the event loop and the version-pin rules.
 //! Must not log or return a URL: a storage failure is a status number.
@@ -19,10 +19,7 @@ pub fn paced_until_ms(start_ms: i64, wire_bytes: u64, kbps: u64) -> i64 {
     start_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
 }
 
-/// Download `request.file_id` over the direct transport when the server offers it.
-///
-/// `Ok(UseApi)`: not used or abandoned; the caller downloads the file through the API.
-/// `Err`: a failure the API path would not fix.
+/// [`download_into`] memory: the plaintext in one zeroizing buffer.
 pub async fn download(
     api: &ApiClient,
     request: Request<'_>,
@@ -30,26 +27,48 @@ pub async fn download(
     storage_override: Option<Storage<'_>>,
     progress: &(dyn Progress + Sync),
 ) -> Result<Outcome, DirectError> {
+    let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    match download_into(api, request, transport, storage_override, progress, &mut plaintext).await? {
+        Landed::Done(transport) => Ok(Outcome::Done { plaintext, transport }),
+        Landed::UseApi => Ok(Outcome::UseApi),
+    }
+}
+
+/// Download `request.file_id` over the direct transport when the server offers it, its plaintext into `out` in the
+/// file's order.
+///
+/// `Ok(Done)`: the whole file is in `out` and every chunk authenticated.
+/// `Ok(UseApi)`: not used or abandoned; the caller downloads the file through the API, and restarts `out` for it.
+/// `Err`: a failure the API path would not fix. What `out` holds then is no file.
+pub async fn download_into(
+    api: &ApiClient,
+    request: Request<'_>,
+    transport: Transport,
+    storage_override: Option<Storage<'_>>,
+    progress: &(dyn Progress + Sync),
+    out: &mut dyn PlainOut,
+) -> Result<Landed, DirectError> {
     if transport == Transport::Api || request.chunk_count == 0 {
-        return Ok(Outcome::UseApi);
+        return Ok(Landed::UseApi);
     }
     let Some(discovery) = api.direct_download_offer().await else {
-        return Ok(Outcome::UseApi);
+        return Ok(Landed::UseApi);
     };
     let storage = match storage_override {
         Some(storage) => storage,
         None => match api.storage_client() {
             Some(client) => Storage::Client(client),
-            None => return Ok(Outcome::UseApi),
+            None => return Ok(Landed::UseApi),
         },
     };
     let file_id = request.file_id;
+    out.restart().map_err(|e| DirectError::NotWritten(e.kind()))?;
+    out.expect(request.approx_size);
     progress.decrypted(0);
     let config = dt::PlannerConfig::from_discovery(&discovery, rand::random());
     let mut planner = dt::DownloadPlanner::new(config, discovery, api.api_base(), file_id);
     let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
     let mut ready: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-    let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(request.approx_size));
     let mut reader = request.record.decryptor(
         beebeeb_core::kdf::FileKey::from_bytes(*request.file_key.as_bytes()),
         request.file_id,
@@ -92,7 +111,7 @@ pub async fn download(
                         object_version_id,
                     } => {
                         let Some(length) = planner.geometry().and_then(|g| g.chunk_length(index)) else {
-                            return Ok(Outcome::UseApi);
+                            return Ok(Landed::UseApi);
                         };
                         tracing::debug!(chunk = index, "direct download: chunk through the pinned API route");
                         tasks.push(Box::pin(async move {
@@ -114,13 +133,13 @@ pub async fn download(
                             FileTransport::Direct
                         };
                         reader.finish().map_err(|_| DirectError::Corrupt)?;
-                        return Ok(Outcome::Done { plaintext, transport });
+                        return Ok(Landed::Done(transport));
                     }
                     dt::Poll::Stop(verdict) => {
                         return match verdict {
                             dt::Verdict::ApiForFile => {
                                 tracing::debug!("direct download: falling back to the API for this file");
-                                Ok(Outcome::UseApi)
+                                Ok(Landed::UseApi)
                             }
                             dt::Verdict::Restart => Err(DirectError::VersionChanged),
                             dt::Verdict::Terminal(t) => Err(DirectError::Refused(t.status)),
@@ -142,7 +161,7 @@ pub async fn download(
                     // Nothing outstanding and nothing scheduled: the planner is stuck. Never hang a
                     // download on that; the API path is always correct.
                     tracing::debug!("direct download: planner stalled; falling back to the API");
-                    return Ok(Outcome::UseApi);
+                    return Ok(Landed::UseApi);
                 }
             }
         } else if let Some(at) = wake {
@@ -182,14 +201,14 @@ pub async fn download(
                                 tracing::debug!(
                                     "direct download: the grant's sizes differ from the version's manifest"
                                 );
-                                return Ok(Outcome::UseApi);
+                                return Ok(Landed::UseApi);
                             }
                         }
                         if planner.geometry().map(|g| g.chunk_count) != Some(request.chunk_count) {
                             // The same version (or a legacy file) whose manifest and metadata
                             // disagree: the API path, which has its own checks, serves it.
                             tracing::debug!("direct download: manifest chunk count differs from the metadata");
-                            return Ok(Outcome::UseApi);
+                            return Ok(Landed::UseApi);
                         }
                     }
                 }
@@ -209,7 +228,7 @@ pub async fn download(
                     wire_bytes += bytes.len() as u64;
                     if let Err(e) = planner.fetch_ok(index) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                     ready.insert(index, bytes);
                 }
@@ -217,7 +236,7 @@ pub async fn download(
                     tracing::debug!(chunk = index, status, "direct download: chunk from storage failed");
                     if let Err(e) = planner.fetch_failed(index, now) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                 }
             },
@@ -227,7 +246,7 @@ pub async fn download(
                     wire_bytes += bytes.len() as u64;
                     if let Err(e) = planner.fetch_ok(index) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                     api_chunks += 1;
                     ready.insert(index, bytes);
@@ -240,13 +259,13 @@ pub async fn download(
                     tracing::debug!(chunk = index, %message, "direct download: pinned API route failed");
                     if let Err(e) = planner.api_fetch_failed(index) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                 }
             },
         }
 
-        // Decrypt and append what is ready, strictly in order.
+        // Decrypt and put out what is ready, strictly in order.
         loop {
             let next = planner.consumed_count();
             let Some(frame) = ready.remove(&next) else { break };
@@ -254,12 +273,15 @@ pub async fn download(
                 .and_then(|frame| reader.push_frame(&frame).map(|opened| opened.data).map_err(Into::into))
             {
                 Ok(mut chunk) => {
-                    plaintext.extend_from_slice(&chunk);
+                    let put = out.put(&chunk);
                     chunk.zeroize();
-                    progress.decrypted(plaintext.len() as u64);
+                    if let Err(e) = put {
+                        return Err(DirectError::NotWritten(e.kind()));
+                    }
+                    progress.decrypted(out.held());
                     if let Err(e) = planner.consumed(next) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                 }
                 Err(_) => {
@@ -268,7 +290,7 @@ pub async fn download(
                     progress.discarded(frame.len() as u64);
                     if let Err(e) = planner.chunk_unauthentic(next) {
                         tracing::debug!(error = %e, "direct download: planner error");
-                        return Ok(Outcome::UseApi);
+                        return Ok(Landed::UseApi);
                     }
                     break;
                 }

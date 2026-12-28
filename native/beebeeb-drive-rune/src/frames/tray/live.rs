@@ -222,7 +222,11 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
     if matches!(facts.report, Report::Offline | Report::ServerError) {
         return Status::Offline;
     }
-    if local.gave_up > 0 || facts.report == Report::Failed {
+    // A real stop counts no file: its words never say that the rest goes on.
+    if facts.report == Report::Failed {
+        return Status::Stopped { files: 0 };
+    }
+    if local.gave_up > 0 {
         return Status::Stopped { files: local.gave_up };
     }
     if local.undecided > 0 {

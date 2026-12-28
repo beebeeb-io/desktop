@@ -645,6 +645,28 @@ fn a_thumbnail_that_is_not_there_yet_is_a_plain_tile_that_still_works() {
 }
 
 #[test]
+fn leaving_the_section_holds_the_rows_that_showed() {
+    let mut ui = Ui::new(Box::new(LargePhotos::new(20_000)));
+    ui.set_seen(40..52);
+    ui.leave_the_section();
+    assert!(ui.firsts[51].is_some());
+    assert_eq!(ui.back_to, ui.firsts[51].map(|id| (id, false)));
+
+    // At the top there is no place to hold.
+    ui.back_to = None;
+    ui.set_seen(0..9);
+    ui.leave_the_section();
+    assert_eq!(ui.back_to, None);
+
+    // With a photo open, closing it holds the place.
+    let mut ui = Ui::new(Box::new(FixturePhotos::new()));
+    ui.set_seen(1..3);
+    ui.open_tile(0, 4);
+    ui.leave_the_section();
+    assert_eq!(ui.back_to, None);
+}
+
+#[test]
 fn twenty_thousand_photos_build_only_the_rows_in_view() {
     let mut rt = runtime_of(Ui::new(Box::new(LargePhotos::new(20_000))));
     let ui = &rt.state.photos;
@@ -781,4 +803,19 @@ fn share_is_offered_for_one_selected_photo_only() {
     click(&mut rt, "ph-tile-0-3");
     assert!(!has(&rt, "ph-bulk-btn-0"), "several: there is no link to several");
     assert!(has(&rt, "ph-bulk-btn-1") && has(&rt, "ph-bulk-btn-3"));
+}
+
+#[test]
+fn a_tile_of_more_screen_pixels_asks_the_large_square() {
+    let mut ui = Ui::new(Box::new(FixturePhotos::new()));
+    ui.set_width(1058.0);
+    for (across, at_one, at_two) in [
+        (7, Shape::Square, Shape::Square),
+        (5, Shape::Square, Shape::SquareLarge),
+        (3, Shape::SquareLarge, Shape::SquareLarge),
+    ] {
+        ui.set_across(across);
+        assert_eq!(ui.tile_shape(1.0), at_one, "{across} across");
+        assert_eq!(ui.tile_shape(2.0), at_two, "{across} across");
+    }
 }

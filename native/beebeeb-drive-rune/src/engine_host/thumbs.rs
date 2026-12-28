@@ -854,7 +854,7 @@ pub(super) fn cut_made_here(whole: ThumbPixels, cut: ThumbCut) -> ThumbPixels {
     let (w, h) = (whole.width, whole.height);
     let (keep_w, keep_h) = match cut {
         ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
-        ThumbCut::Square => (w.min(h), w.min(h)),
+        ThumbCut::Square | ThumbCut::SquareLarge => (w.min(h), w.min(h)),
         ThumbCut::Strip => {
             let wide = (u64::from(h) * 36 / 52).max(1) as u32;
             if wide <= w {

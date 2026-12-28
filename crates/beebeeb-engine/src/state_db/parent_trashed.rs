@@ -131,6 +131,12 @@ impl StateDb {
         if moved != 1 {
             return Ok(false);
         }
+        // A session opened for the old folder is not continued.
+        tx.execute(
+            "UPDATE upload_resume SET acked_chunks = 0
+              WHERE op_id = ?1 AND completed_version IS NULL AND acked_chunks < chunk_count",
+            params![op.op_id],
+        )?;
         if let Some(file_id) = op.file_id.as_deref()
             && tx.execute(
                 "UPDATE files SET parent_id = ?3 WHERE file_id = ?1 AND parent_id = ?2",

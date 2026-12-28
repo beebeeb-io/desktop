@@ -198,7 +198,14 @@ impl StateDb {
     /// 0.9.4: where the item is on disk, which its row's path is not while a rename made elsewhere waits here.
     pub fn guarded_paths(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut rows = conn.prepare(&format!("SELECT path, file_id FROM files WHERE {GUARDED_SQL} ORDER BY rowid"))?;
+        // Also a file the account's list does not name (`only_here`): the copy here may be the last one.
+        let mut rows = conn.prepare(&format!(
+            "SELECT path, file_id FROM files
+              WHERE ({GUARDED_SQL})
+                 OR (item_kind = 'file' AND file_id IN (SELECT one.value FROM sync_state AS note, json_each(note.value) AS one
+                                                         WHERE note.key = 'only_here_ids'))
+              ORDER BY rowid"
+        ))?;
         let paths = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<_>>>()?;
         places_on_disk_conn(&conn, paths)
     }

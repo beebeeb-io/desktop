@@ -102,3 +102,58 @@ fn wake_hold_the_away_lock_tells_the_media_keys() {
     assert!(!cover.covers_now(), "the gap's answer lets the keys go");
     assert_eq!(live.engine.lock_state(), LockState::Open);
 }
+
+/// What is typed is kept before the look that may lock, and before no other. With a delay of thirty minutes and an
+/// answer at five minutes that said "again in twenty-five", that is a look near the thirty minutes: not one before, not
+/// one that is not due, none while one is out, and none where nothing locks.
+#[test]
+fn the_look_that_may_lock_is_known_before_it_is_asked() {
+    let mut live = live();
+    thirty_minutes(&live);
+    idle_for(&mut live, Duration::from_secs(5 * 60));
+    looked(&mut live);
+    let (early, near) = (
+        Some(Duration::from_secs(10 * 60)),
+        Some(Duration::from_millis((29 * 60 + 59) * 1_000 + 500)),
+    );
+    let lock = away(&mut live.rt);
+    assert_eq!(lock.locks_at, Some(Duration::from_secs(30 * 60)));
+    assert!(!lock.may_lock_at_this_look(true, near), "the next look is not due");
+    lock.due = None;
+    assert!(!lock.may_lock_at_this_look(true, early), "ten minutes of thirty");
+    assert!(lock.may_lock_at_this_look(true, near), "the look near thirty minutes");
+    assert!(!lock.may_lock_at_this_look(false, near), "closed: nothing is asked");
+    lock.looking = true;
+    assert!(!lock.may_lock_at_this_look(true, near), "a look is out");
+    lock.looking = false;
+
+    // Time away that is held does not wait for the due look.
+    lock.due = Some(Instant::now() + LOOK_AT_MOST_EVERY);
+    lock.away = Some(Duration::from_secs(20 * 60));
+    assert!(lock.may_lock_at_this_look(true, early), "a gap is held");
+    lock.away = None;
+
+    // App lock off: the engine says no time, and nothing locks.
+    live.engine
+        .set_app_lock_for(live.engine.session_turn(), false, Some(AppLockProof::PlatformVerified))
+        .unwrap();
+    idle_for(&mut live, Duration::from_secs(5 * 60));
+    looked(&mut live);
+    let lock = away(&mut live.rt);
+    lock.due = None;
+    assert_eq!(lock.locks_at, None);
+    assert!(!lock.may_lock_at_this_look(true, near), "app lock is off");
+}
+
+/// A gap no poll has found yet counts too: the poll that finds it may ask the look that locks.
+#[test]
+fn a_gap_not_yet_found_may_lock_at_the_next_look() {
+    let mut live = live();
+    thirty_minutes(&live);
+    idle_for(&mut live, Duration::from_secs(5 * 60));
+    looked(&mut live);
+    let pressed = Some(Duration::from_secs(1));
+    assert!(!away(&mut live.rt).may_lock_at_this_look(true, pressed));
+    slept(&mut live, Duration::from_secs(20 * 60));
+    assert!(away(&mut live.rt).may_lock_at_this_look(true, pressed));
+}

@@ -35,6 +35,7 @@ fn engine_with_a_session(account: &str) -> Engine<MemoryCredentials> {
 fn picture() -> StoredPicture {
     StoredPicture {
         version: 1,
+        content_version: 0,
         slot: PictureSlot::Medium,
         format: PictureFormat::Jpeg,
         px: 256,

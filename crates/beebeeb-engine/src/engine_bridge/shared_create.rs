@@ -336,33 +336,42 @@ impl EngineBridge {
                 Err(error) => return Err(error.into()),
             }
         }
-        let row = self.db.get_file(old)?.ok_or_else(item_key_not_here)?;
-        let into_a_share = match self.db.place_of_new(row.parent_id.as_deref())? {
-            PlaceOfNew::Share(_) => true,
-            PlaceOfNew::OwnDrive => false,
-            PlaceOfNew::Unknown => return Err(item_key_not_here()),
-        };
-        if is_foreign == into_a_share {
-            return Err(item_key_not_here());
-        }
-        let name = row
-            .path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .ok_or_else(item_key_not_here)?;
-        let new = self.new_item_id_in(row.parent_id.as_deref())?;
-        let sealed = self.new_item_init_name(&new, name, None)?;
-        let parent = row.parent_id.as_deref();
-        if !self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, parent, !into_a_share, now_secs())? {
-            return Err(item_key_not_here());
-        }
-        // The folder on disk is this item from now on, also when it is renamed before it is sent.
-        #[cfg(target_os = "windows")]
-        if let Some(path) =
-            crate::windows_cf::sync_root().and_then(|root| Self::placeholder_path_under(&root, &row.path))
-        {
-            crate::watcher::folder_made_here(self, &path, &new);
+        loop {
+            let row = self.db.get_file(old)?.ok_or_else(item_key_not_here)?;
+            let into_a_share = match self.db.place_of_new(row.parent_id.as_deref())? {
+                PlaceOfNew::Share(_) => true,
+                PlaceOfNew::OwnDrive => false,
+                PlaceOfNew::Unknown => return Err(item_key_not_here()),
+            };
+            if is_foreign == into_a_share {
+                return Err(item_key_not_here());
+            }
+            let name = row
+                .path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(item_key_not_here)?;
+            let new = self.new_item_id_in(row.parent_id.as_deref())?;
+            let sealed = self.new_item_init_name(&new, name, None)?;
+            let parent = row.parent_id.as_deref();
+            let own = !into_a_share;
+            if self.db.give_new_folder_its_id(&op.op_id, old, &new, &sealed, parent, &row.path, own, now_secs())? {
+                // The folder on disk is this item from now on, also when it is renamed before it is sent.
+                #[cfg(target_os = "windows")]
+                if let Some(path) =
+                    crate::windows_cf::sync_root().and_then(|root| Self::placeholder_path_under(&root, &row.path))
+                {
+                    crate::watcher::folder_made_here(self, &path, &new);
+                }
+                break;
+            }
+            // Renamed or moved since it was read: it is read again now. For any other reason it waits.
+            let changed =
+                self.db.get_file(old)?.is_some_and(|now| now.path != row.path || now.parent_id != row.parent_id);
+            if !changed {
+                return Err(item_key_not_here());
+            }
         }
         tracing::info!("a new folder that was moved is sent under another id");
         Err(anyhow::Error::new(QueueStateMoved).into())

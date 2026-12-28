@@ -12,6 +12,9 @@
 //! the press is still the session and nobody cancelled. Any other end removes the part file: no partial file is ever
 //! left at the destination, and a session that ended writes nothing at all.
 //!
+//! A copy of an item from somebody else's share gets the system's mark of a download (Windows and macOS), so the system
+//! asks before a program in it runs. The person's own items never get it.
+//!
 //! Must not: log a path, a name or a byte. The words of a refusal name no file.
 
 use std::fs::File;
@@ -24,6 +27,7 @@ use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::viewer_api::OpenFileError;
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
+use beebeeb_engine::state_db::{Namespace, StateDb};
 
 pub use super::viewer::IN_MEMORY_MAX;
 
@@ -118,7 +122,12 @@ pub fn save_copy<C: CredentialStores>(
     {
         return Err(SaveRefused::InSyncRoot);
     }
-    place(dest, &still, cancel, |out| {
+    // Read before the copy: the row may be gone by the time the bytes are here.
+    let from_a_share = engine
+        .local_state_for_changes()
+        .and_then(|state| state.with(|db| is_from_a_share(db, file_id)))
+        .unwrap_or(false);
+    place_copy(dest, from_a_share, &still, cancel, |out| {
         if let Some(source) = kept_path(engine, file_id) {
             return copy_stream(&source, out, &still, cancel, progress);
         }
@@ -133,6 +142,44 @@ pub fn save_copy<C: CredentialStores>(
         progress(total, total);
         Ok(())
     })
+}
+
+/// Whether the item is of a share another account owns. A row that is not there or cannot be read counts as not.
+pub(super) fn is_from_a_share(db: &StateDb, file_id: &str) -> bool {
+    matches!(db.get_file_contract_state(file_id), Ok(Some(contract)) if contract.namespace == Namespace::SharedWithMe)
+}
+
+/// [`place`], and the mark of a download on the copy when the item is `from_a_share`. A mark that cannot be set (a
+/// volume without room for one) is a line in the log: the copy is whole and counts as saved.
+fn place_copy(
+    dest: &Path,
+    from_a_share: bool,
+    still: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
+    fill: impl FnOnce(&mut File) -> Result<(), SaveRefused>,
+) -> Result<(), SaveRefused> {
+    place(dest, still, cancel, fill)?;
+    if from_a_share && !mark_as_download(dest) {
+        tracing::warn!("files: the saved copy could not be marked as a download");
+    }
+    Ok(())
+}
+
+/// The system's own mark of a download on `file`; `false` when it could not be set.
+#[cfg(target_os = "windows")]
+fn mark_as_download(file: &Path) -> bool {
+    beebeeb_engine::windows_cf::mark_of_web::mark(file).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn mark_as_download(file: &Path) -> bool {
+    crate::shell::platform::macos::macos_fp::open::mark_as_download(file)
+}
+
+/// Linux has no such mark, so there is nothing to set and nothing that failed.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn mark_as_download(_file: &Path) -> bool {
+    true
 }
 
 /// Whether `dest` is at or below `root`. The destination itself may not exist yet, so its folder is resolved; a
@@ -332,219 +379,5 @@ fn place(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::*;
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
-    }
-
-    #[test]
-    fn save_copy_writes_the_whole_file_in_chunks_and_leaves_no_part_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("a.bin");
-        let data: Vec<u8> = (0..(CHUNK * 2 + 17)).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&src, &data).unwrap();
-        let dest = dir.path().join("copy.bin");
-        let seen = std::sync::Mutex::new(0u64);
-        let progress = |done: u64, _| *seen.lock().unwrap() = done;
-        place(&dest, &|| true, &AtomicBool::new(false), |out| {
-            copy_stream(&src, out, &|| true, &AtomicBool::new(false), &progress)
-        })
-        .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), data);
-        assert_eq!(*seen.lock().unwrap(), data.len() as u64);
-        assert_eq!(names(dir.path()), ["a.bin", "copy.bin"]);
-    }
-
-    #[test]
-    fn save_copy_a_failed_copy_leaves_no_partial_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("copy.bin");
-        let end = place(&dest, &|| true, &AtomicBool::new(false), |out| {
-            out.write_all(b"half").unwrap();
-            Err(SaveRefused::Failed)
-        });
-        assert_eq!(end, Err(SaveRefused::Failed));
-        assert!(names(dir.path()).is_empty());
-        // A source that is not there fails the same way.
-        let end = place(&dest, &|| true, &AtomicBool::new(false), |out| {
-            copy_stream(
-                &dir.path().join("gone"),
-                out,
-                &|| true,
-                &AtomicBool::new(false),
-                &|_, _| {},
-            )
-        });
-        assert_eq!(end, Err(SaveRefused::Failed));
-        assert!(names(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn save_copy_a_failed_replace_keeps_the_file_that_was_there() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("copy.bin");
-        std::fs::write(&dest, b"old").unwrap();
-        let end = place(&dest, &|| true, &AtomicBool::new(false), |_| Err(SaveRefused::Offline));
-        assert_eq!(end, Err(SaveRefused::Offline));
-        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
-        assert_eq!(names(dir.path()), ["copy.bin"]);
-    }
-
-    #[test]
-    fn save_copy_after_sign_out_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("copy.bin");
-        let ran = Cell::new(false);
-        let end = place(&dest, &|| false, &AtomicBool::new(false), |_| {
-            ran.set(true);
-            Ok(())
-        });
-        assert_eq!(end, Err(SaveRefused::NotSignedIn));
-        assert!(!ran.get(), "nothing was started");
-        assert!(names(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn save_copy_a_sign_out_while_copying_removes_what_was_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("a.bin");
-        std::fs::write(&src, vec![7u8; CHUNK * 3]).unwrap();
-        let dest = dir.path().join("copy.bin");
-        let asked = Cell::new(0);
-        // The session holds for the start and the first chunk, then ends.
-        let still = || {
-            asked.set(asked.get() + 1);
-            asked.get() <= 3
-        };
-        let cancel = AtomicBool::new(false);
-        let end = place(&dest, &still, &cancel, |out| {
-            copy_stream(&src, out, &still, &cancel, &|_, _| {})
-        });
-        assert_eq!(end, Err(SaveRefused::NotSignedIn));
-        assert_eq!(names(dir.path()), ["a.bin"]);
-    }
-
-    #[test]
-    fn save_copy_a_cancel_removes_the_part_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("a.bin");
-        std::fs::write(&src, vec![7u8; CHUNK * 2]).unwrap();
-        let dest = dir.path().join("copy.bin");
-        let cancel = AtomicBool::new(false);
-        let progress = |_, _| cancel.store(true, Ordering::SeqCst);
-        let end = place(&dest, &|| true, &cancel, |out| {
-            copy_stream(&src, out, &|| true, &cancel, &progress)
-        });
-        assert_eq!(end, Err(SaveRefused::Cancelled));
-        assert_eq!(names(dir.path()), ["a.bin"]);
-    }
-
-    #[test]
-    fn save_copy_refuses_a_destination_inside_the_sync_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Beebeeb");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        assert!(inside_root(&root.join("copy.bin"), &root));
-        assert!(inside_root(&root.join("sub").join("copy.bin"), &root));
-        assert!(!inside_root(&dir.path().join("copy.bin"), &root));
-        // A sibling that only shares the prefix is outside.
-        assert!(!inside_root(&dir.path().join("Beebeeb2").join("c.bin"), &root));
-        assert!(SaveRefused::InSyncRoot.words().contains("outside the Beebeeb folder"));
-    }
-
-    #[test]
-    fn save_copy_words_name_no_file_and_the_cap_in_megabytes() {
-        assert!(SaveRefused::TooLarge { limit: IN_MEMORY_MAX }.words().contains("64 MB"));
-        assert!(SaveRefused::Failed.words().starts_with("Not saved"));
-    }
-
-    /// Inner half of the sandbox proof: runs only in the child that `sandbox-exec` starts.
-    #[test]
-    fn sandbox_child_save() {
-        let Some(dest) = std::env::var_os("BB_SANDBOX_DEST") else {
-            return;
-        };
-        let dest = PathBuf::from(dest);
-        let end = place(&dest, &|| true, &AtomicBool::new(false), |out| {
-            write_all(out, b"whole", &|| true, &AtomicBool::new(false))
-        });
-        assert_eq!(end, Ok(()), "the save was refused inside the sandbox");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"whole");
-    }
-
-    /// The real save function, in a macOS sandbox that allows writing exactly the chosen file and the temp folder.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn save_copy_works_when_only_the_chosen_path_and_temp_may_be_written() {
-        let base = tempfile::tempdir().unwrap();
-        let base_path = base.path().canonicalize().unwrap();
-        let (out, tmp) = (base_path.join("out"), base_path.join("tmp"));
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::create_dir_all(&tmp).unwrap();
-        let dest = out.join("saved.txt");
-        let profile = format!(
-            "(version 1)(allow default)(deny file-write* (subpath \"{o}\"))(allow file-write* (literal \"{d}\"))(allow file-write* (subpath \"{t}\"))",
-            o = out.display(),
-            d = dest.display(),
-            t = tmp.display()
-        );
-        let exe = std::env::current_exe().unwrap();
-        let run = std::process::Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", &profile])
-            .arg(exe)
-            .args([
-                "--exact",
-                "engine_host::save_copy::tests::sandbox_child_save",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("BB_SANDBOX_DEST", &dest)
-            .env("TMPDIR", &tmp)
-            .output();
-        let Ok(run) = run else { return };
-        let err = String::from_utf8_lossy(&run.stderr);
-        if err.contains("sandbox_apply") {
-            return; // the sandbox cannot be applied here (already sandboxed)
-        }
-        assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), err);
-        assert_eq!(names(&out), ["saved.txt"]);
-        assert!(names(&tmp).is_empty(), "the part file was left in temp");
-    }
-
-    #[test]
-    fn a_copy_into_the_chosen_path_that_fails_gives_the_old_bytes_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let part = dir.path().join("part");
-        std::fs::write(&part, b"the whole new copy").unwrap();
-        let half_then_fail = |part: &Path, out: &mut File| {
-            let bytes = std::fs::read(part)?;
-            out.write_all(&bytes[..bytes.len() / 2])?;
-            Err(std::io::Error::other("the disk is full"))
-        };
-        // Replace: the person chose a file that was there.
-        let dest = dir.path().join("copy.bin");
-        std::fs::write(&dest, b"the earlier copy").unwrap();
-        assert_eq!(replace_by_copy(&part, &dest, half_then_fail), Err(SaveRefused::Failed));
-        assert_eq!(std::fs::read(&dest).unwrap(), b"the earlier copy", "never a truncated file");
-        // A new name: gone again.
-        let fresh = dir.path().join("fresh.bin");
-        assert_eq!(replace_by_copy(&part, &fresh, half_then_fail), Err(SaveRefused::Failed));
-        assert!(!fresh.exists());
-        // A whole copy lands.
-        let whole = |part: &Path, out: &mut File| {
-            let mut input = File::open(part)?;
-            std::io::copy(&mut input, out).map(|_| ())
-        };
-        replace_by_copy(&part, &dest, whole).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"the whole new copy");
-    }
-}
+#[path = "save_copy_tests.rs"]
+mod tests;

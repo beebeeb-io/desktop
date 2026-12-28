@@ -462,6 +462,88 @@ async fn test_1909_cursor_ahead_of_head_recovers_snapshot() {
     assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(3));
 }
 
+const NAMED: &str = "a0000000-0000-4000-8000-000000000001";
+const UNNAMED: &str = "a0000000-0000-4000-8000-000000000002";
+
+/// A bridge at `cursor` with two own files, against a server that gives `responses`.
+fn two_files_here(dir: &Path, cursor: i64, responses: Vec<serde_json::Value>) -> (SyncMockServer, EngineBridge) {
+    let server = SyncMockServer::start(responses.into_iter().map(|body| ("200 OK".into(), body)).collect());
+    let bridge = test_bridge_with_api(&dir.join("state.db"), server.base_url.clone(), [3u8; 32]);
+    seed_bridge_entry(&bridge, NAMED, "named.txt", None, FileStatus::CloudOnly, false, 10);
+    seed_bridge_entry(&bridge, UNNAMED, "unnamed.txt", None, FileStatus::CloudOnly, false, 10);
+    bridge.db().set_sync_cursor(cursor).unwrap();
+    (server, bridge)
+}
+
+fn both_are_here(bridge: &EngineBridge) -> bool {
+    [NAMED, UNNAMED]
+        .iter()
+        .all(|id| bridge.db().get_file(id).unwrap().is_some())
+}
+
+#[tokio::test]
+async fn what_an_older_list_does_not_name_stays_after_later_lists_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = snap_node(&[3u8; 32], NAMED, "named.txt", None, false, 10);
+    let (server, bridge) = two_files_here(
+        dir.path(),
+        50,
+        vec![
+            serde_json::json!({"since": 50, "head_seq": 3, "ops": []}),
+            serde_json::json!({"seq_id": 3, "nodes": [node.clone()]}),
+            serde_json::json!({"seq_id": 4, "nodes": [node]}),
+        ],
+    );
+
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    assert!(both_are_here(&bridge));
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(3));
+
+    bridge.db().request_resnapshot().unwrap();
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    server.finish();
+    assert!(both_are_here(&bridge));
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(4));
+}
+
+#[tokio::test]
+async fn what_a_newer_list_does_not_name_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = snap_node(&[3u8; 32], NAMED, "named.txt", None, false, 10);
+    let (server, bridge) = two_files_here(dir.path(), 2, vec![serde_json::json!({"seq_id": 3, "nodes": [node]})]);
+
+    bridge.db().request_resnapshot().unwrap();
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    server.finish();
+    assert!(bridge.db().get_file(NAMED).unwrap().is_some());
+    assert!(bridge.db().get_file(UNNAMED).unwrap().is_none());
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(3));
+}
+
+#[tokio::test]
+async fn an_older_list_without_rows_takes_nothing_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge) = two_files_here(
+        dir.path(),
+        50,
+        vec![
+            serde_json::json!({"since": 50, "head_seq": 3, "ops": []}),
+            serde_json::json!({"seq_id": 3, "nodes": []}),
+            serde_json::json!({"seq_id": 4, "nodes": []}),
+        ],
+    );
+
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    assert!(both_are_here(&bridge));
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(3));
+
+    bridge.db().request_resnapshot().unwrap();
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    server.finish();
+    assert!(both_are_here(&bridge));
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(4));
+}
+
 pub(super) fn enc_name(master_key: &[u8; 32], file_id: &str, name: &str) -> String {
     let mk = beebeeb_core::kdf::MasterKey::from_bytes(*master_key);
     beebeeb_core::encrypt::encrypt_name(&mk, file_id, name, None).unwrap()

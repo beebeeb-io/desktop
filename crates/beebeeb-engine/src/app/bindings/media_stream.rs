@@ -12,7 +12,8 @@
 //! first asks whether that session is still the one in memory; a lock, a sign-out or an account change wipes what the
 //! reader holds, and that read and every later one answer [`MediaReadError::NotSignedIn`]. The token and the vault key
 //! are never held by the reader: each fetch copies them under the session-write lock (as `open_file_in_memory` does),
-//! and a fetched chunk is handed over only while the session is still the one they were copied from.
+//! and a fetched chunk is handed over only while the session is still the one they were copied from. The client they
+//! go in is the one the session's opens share (`opens_api`).
 //!
 //! What a reader holds: the plan (its file key wipes itself on drop) and a cache of decrypted chunks, each in a
 //! `Zeroizing` buffer, least recently used first out. The cache holds three chunks of the file's stride (the one
@@ -514,8 +515,9 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The token and the vault key of `session`, copied the way every other hand-over copies them
     /// (`AccountRuntime::while_session_is`: under the session-write lock, never while a session change is half
-    /// done, only while the generation is still `session`), in a client of their own that wipes them when dropped;
-    /// the key also in a `Zeroizing`, for the hand-over question. `None`: not that session.
+    /// done, only while the generation is still `session`), in the client the session's opens share (`opens_api`): it
+    /// goes once the session moves on, or 45 s after the last open or part, and wipes its copies as it drops. The key
+    /// also in a `Zeroizing`, for the hand-over question. `None`: not that session.
     fn media_client(&self, session: SessionGeneration) -> Option<(Arc<ApiClient>, Zeroizing<[u8; 32]>)> {
         if self.acct.session.is_poisoned() {
             return None;
@@ -523,14 +525,14 @@ impl<C: CredentialStores> Engine<C> {
         let (token, key) = self.acct.while_session_is(&self.writes, session, |current| {
             (current.token.clone(), Zeroizing::new(current.master_key))
         })?;
-        let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
+        let api = self.opens_api(session, token, &key);
         Some((api, key))
     }
 
-    /// `work` on the handle's runtime until it ends, or until `stop` says so (asked every [`ASK_EVERY`]): `None`.
-    /// What `work` held when it was stopped is dropped with it.
+    /// `work` on the opens' runtime (`open_runtime`) until it ends, or until `stop` says so (asked every
+    /// [`ASK_EVERY`]): `None`. What `work` held when it was stopped is dropped with it.
     fn media_until_stopped<T>(&self, work: impl std::future::Future<Output = T>, stop: &dyn Fn() -> bool) -> Option<T> {
-        self.runtime.block_on(async {
+        self.open_runtime().block_on(async {
             let mut work = std::pin::pin!(work);
             loop {
                 match tokio::time::timeout(ASK_EVERY, work.as_mut()).await {

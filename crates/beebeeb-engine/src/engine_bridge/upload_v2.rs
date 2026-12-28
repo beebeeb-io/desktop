@@ -27,7 +27,8 @@ pub(super) enum ResumeStep {
     CompleteOnly,
     /// Anything else: abandon the session on the server and upload from chunk 0 in a fresh one.
     /// A new writer has a new version id, so its frames never join the frames of an old stream,
-    /// whether those are v1 (a session an older build opened) or v2.
+    /// whether those are v1 (a session an older build opened) or v2. A large upload whose plan is on disk
+    /// goes on with the same writer's version instead (`upload_goes_on`).
     Restart,
 }
 

@@ -32,10 +32,12 @@
 //! was pressed in (`Engine::session_turn`, read on the window's thread at the press): a session that moved on
 //! before the worker ran changes nothing, and says so.
 //!
-//! Thread rule: nothing here waits on the window's thread but the handle's `view()` (never waits). Two workers per
-//! source, each in the order asked: one does every change and the reads of this PC, the other the account's figures (the
-//! use, the insights, the Trash), which wait for Beebeeb or walk the file list, so no change waits behind them. Each answer
-//! goes down one channel, which [`DriveSettings::pump`] drains every frame.
+//! Thread rule: nothing here waits on the window's thread but the handle's `view()` (never waits). Three workers per
+//! source, each in the order asked: one does every change and the reads of this PC, the second the account's figures (the
+//! use, the insights, the Trash), which wait for Beebeeb or walk the file list, the third reads the folder tree for Choose
+//! folders alone, so no change waits behind them. A worker starts at its first job. The tree is asked for once the last
+//! Apply is through (`keep_out`), so it says what that Apply stored. Each answer goes down one channel, which
+//! [`DriveSettings::pump`] drains every frame.
 //!
 //! A switch or a limit shows the person's choice at the press ([`Pressed`]); the answer that follows every change says
 //! what was stored, so a change that did not happen goes back, with its words.
@@ -244,6 +246,8 @@ fn read_rate<E: DriveEngine>(engine: &E) -> Option<(u64, u64)> {
 }
 
 pub const INSIGHTS_FRESH_FOR: Duration = Duration::from_secs(30);
+/// How long the Trash's listed size is said again while its count and this engine's moves are the same.
+const TRASH_SAID_FOR: Duration = Duration::from_secs(10 * 60);
 /// The largest files the page lists by name; the rest of the top 50 is "And N more, down to …".
 const LARGEST_SHOWN: usize = 7;
 const LARGEST_TOP: usize = 50;
@@ -312,6 +316,10 @@ pub trait DriveEngine: Send + Sync + 'static {
     /// said; Storage keeps the item count then. BLOCKS.
     fn trash_bytes(&self, _session: SessionGeneration) -> Option<u64> {
         None
+    }
+    /// How many moves to or from Trash this engine made (never waits).
+    fn trash_moves(&self) -> u64 {
+        0
     }
     fn set_paused(&self, paused: bool) -> Result<(), String>;
     /// Sync anyway: lift the metered hold until the connection changes, and tick now. Never waits.
@@ -403,6 +411,9 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
     fn trash_bytes(&self, session: SessionGeneration) -> Option<u64> {
         let listing = self.trash_listing().ok().filter(|l| l.session == session)?;
         Some(listing.items.iter().map(|i| i.size_bytes.max(0) as u64).sum())
+    }
+    fn trash_moves(&self) -> u64 {
+        Engine::trash_moves(self)
     }
     fn storage_info(&self) -> Result<(i64, i64), String> {
         Engine::storage_info(self).map_err(|e| e.words().to_string())
@@ -623,6 +634,24 @@ struct Pressed {
     limits: u64,
     previews: u64,
     keep: u64,
+    downloaded: u64,
+}
+
+/// What the figures' worker holds between its jobs, each for the generation it was read in: a figure asked twice for one
+/// page is read once. Figures alone: no name and no id.
+#[derive(Default)]
+struct Held {
+    usage: Option<(u64, Instant, (i64, i64))>,
+    trash: Option<TrashHeld>,
+}
+
+/// The Trash's size as last listed, with what must be the same for it to be said again.
+struct TrashHeld {
+    generation: u64,
+    moves: u64,
+    count: u64,
+    bytes: u64,
+    at: Instant,
 }
 
 enum Answer {
@@ -668,8 +697,9 @@ struct Tagged {
 pub struct EngineDriveSettings<E: DriveEngine> {
     engine: Arc<E>,
     platform: Arc<dyn Platform>,
-    /// The two workers' queues: the changes and the reads of this PC, and the account's figures.
-    jobs: [Option<mpsc::Sender<Job>>; 2],
+    /// The three workers' queues: the changes and the reads of this PC, the account's figures, and the folder tree for
+    /// Choose folders alone.
+    jobs: [Option<mpsc::Sender<Job>>; 3],
     /// How many jobs were sent: the number of the last one.
     sent: u64,
     pressed: Pressed,
@@ -749,6 +779,10 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     tree_out: Option<u64>,
     tree_old: bool,
     tree_landed: bool,
+    /// The job of the Apply that is not through yet.
+    keep_out: Option<u64>,
+    /// The dialog opened while an Apply was not through: read the tree when it is.
+    tree_wanted: bool,
     /// The preview store's figures as last read (`None`: not read, or the store does not answer).
     previews_fig: Option<PreviewFigures>,
     /// Thumbnails and previews (`drive_previews`): off until the app's start hands it the engine.
@@ -844,7 +878,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         let source = Self {
             engine,
             platform,
-            jobs: [None, None],
+            jobs: [None, None, None],
             sent: 0,
             pressed: Pressed::default(),
             pausing: None,
@@ -892,6 +926,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             tree_out: None,
             tree_old: false,
             tree_landed: false,
+            keep_out: None,
+            tree_wanted: false,
             previews_fig: None,
             previews: super::drive_previews::PreviewsHost::off(),
             thumb_repair: None,
@@ -935,7 +971,12 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         }
     }
 
+    /// An Apply that is not through stands in another queue: the tree is read after it (`job_over`), never beside it.
     fn read_tree_again(&mut self) {
+        if self.keep_out.is_some() {
+            self.tree_wanted = true;
+            return;
+        }
         if self.tree_out.is_none() && self.send(Ask::Tree) {
             self.tree_out = Some(self.sent);
             self.tree_old = false;
@@ -953,9 +994,12 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             Ask::Trash => self.trash_unreached = false,
             _ => {}
         }
-        // What waits for Beebeeb or walks the file list has a worker of its own.
-        let figures = matches!(ask, Ask::Usage | Ask::Insights | Ask::Trash);
-        let worker = usize::from(figures);
+        // What waits for Beebeeb or walks the file list has a worker of its own, and so has the folder tree.
+        let (worker, name) = match &ask {
+            Ask::Usage | Ask::Insights | Ask::Trash => (1, "drive-settings-figures"),
+            Ask::Tree => (2, "drive-settings-tree"),
+            _ => (0, "drive-settings"),
+        };
         if self.jobs[worker].is_none() {
             let (tx, rx) = mpsc::channel::<Job>();
             let (engine, platform, answers, pending, os) = (
@@ -965,15 +1009,15 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
                 self.pending.clone(),
                 self.os,
             );
-            let name = if figures { "drive-settings-figures" } else { "drive-settings" };
             let started = std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
+                    let mut held = Held::default();
                     // Ends when the source is dropped (its sender with it).
                     for job in rx {
                         let (generation, number) = (job.generation, job.number);
                         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run(&*engine, &*platform, os, &answers, job)
+                            run(&*engine, &*platform, os, &answers, job, &mut held)
                         }));
                         if done.is_err() {
                             log("drive settings: a read or a change ended early");
@@ -1259,8 +1303,15 @@ fn still_for<E: DriveEngine>(engine: &E, account: &str) -> bool {
 
 /// One job, on the worker. A change runs only while the account that asked is still signed in with the vault open,
 /// and is followed by the read it changes. Every answer says the generation it was asked in and, checked after the
-/// work, whose it is.
-fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mpsc::Sender<Tagged>, job: Job) {
+/// work, whose it is. `held` is what this worker keeps between its jobs.
+fn run<E: DriveEngine>(
+    engine: &E,
+    platform: &dyn Platform,
+    os: Os,
+    answers: &mpsc::Sender<Tagged>,
+    job: Job,
+    held: &mut Held,
+) {
     let Job {
         ask,
         account,
@@ -1303,21 +1354,60 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         Ask::Usage => {
             let started = Instant::now();
             let usage = if still_for(engine, &account) { engine.storage_info() } else { Err(String::new()) };
+            // Held for the insights that follow, and only while it is surely this account's.
+            held.usage = match &usage {
+                Ok(usage) if still_for(engine, &account) => Some((generation, Instant::now(), *usage)),
+                _ => None,
+            };
             send(Answer::Usage(usage));
             took("the use", waited, started);
         }
         Ask::Insights => {
             let started = Instant::now();
-            let (insights, usage) = insights(engine, &account);
+            // Taken once: a Try again asks anew.
+            let usage = held
+                .usage
+                .take()
+                .filter(|(of, at, _)| *of == generation && at.elapsed() < INSIGHTS_FRESH_FOR)
+                .map(|(_, _, usage)| usage);
+            let (insights, usage) = insights(engine, &account, usage);
             send(Answer::Insights(insights, usage));
             took("the insights", waited, started);
         }
         Ask::Trash => {
+            // Read ahead of the count: a move made meanwhile has the next opening list again.
+            let moves = engine.trash_moves();
             let count = engine.trash_count(session);
-            // An empty Trash holds 0 bytes (it is not listed); otherwise the server's listed size, if it gave one.
+            // An empty Trash holds 0 bytes (it is not listed); otherwise the server's listed size, if it gave one. The
+            // listing reads the whole Trash: the size it gave is said again while nothing says the Trash changed.
             let bytes = match count {
                 Ok(0) => Some(0),
-                Ok(_) => engine.trash_bytes(session),
+                Ok(count) => {
+                    let said = held.trash.as_ref().filter(|t| {
+                        t.generation == generation
+                            && t.moves == moves
+                            && t.count == count
+                            && t.at.elapsed() < TRASH_SAID_FOR
+                    });
+                    match said {
+                        Some(said) => Some(said.bytes),
+                        None => {
+                            // The count shows while the Trash is listed.
+                            send(Answer::Trash(Ok(count), None));
+                            let bytes = engine.trash_bytes(session);
+                            if let Some(bytes) = bytes {
+                                held.trash = Some(TrashHeld {
+                                    generation,
+                                    moves,
+                                    count,
+                                    bytes,
+                                    at: Instant::now(),
+                                });
+                            }
+                            bytes
+                        }
+                    }
+                }
                 Err(_) => None,
             };
             send(Answer::Trash(count, bytes));
@@ -1555,6 +1645,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.tree_out = None;
             self.tree_old = false;
             self.tree_landed = false;
+            self.keep_out = None;
+            self.tree_wanted = false;
             self.pressed = Pressed::default();
             self.pausing = None;
             self.repair = Repair::Idle;
@@ -1645,8 +1737,12 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Freed(bytes) => self.said = Some(freed_words(bytes)),
                 Answer::Trash(count, bytes) => {
                     self.trash_unreached = no_way(&count);
-                    self.trash = count.ok();
-                    self.trash_bytes = bytes;
+                    let count = count.ok();
+                    // The count comes ahead of its size: a size that is held stays while the same count is listed again.
+                    if bytes.is_some() || count != self.trash {
+                        self.trash_bytes = bytes;
+                    }
+                    self.trash = count;
                 }
                 // Read ahead of the insights: Storage draws its bar on this. The insights' own answer follows.
                 Answer::Usage(usage) => {
@@ -1655,7 +1751,15 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                         self.usage = Some(usage);
                     }
                 }
-                Answer::OnThisPc(on_pc) => self.on_pc = on_pc,
+                Answer::OnThisPc(mut on_pc) => {
+                    // Read before the last press on the limit: the sizes count, its limit is the one from before.
+                    if number < self.pressed.downloaded
+                        && let (Some(new), Some(held)) = (&mut on_pc, &self.on_pc)
+                    {
+                        new.limit_bytes = held.limit_bytes;
+                    }
+                    self.on_pc = on_pc;
+                }
                 Answer::Bandwidth(read) if number >= self.pressed.limits => self.bandwidth = read,
                 Answer::Metered(read) if number >= self.pressed.metered => self.metered_pause = read,
                 Answer::Previews(fig) if number >= self.pressed.previews => self.previews_fig = fig,
@@ -1798,10 +1902,16 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     fn set_limit(&mut self, which: Kept, gb: u32) {
         match which {
             Kept::Downloaded => {
-                self.change(Ask::Limits(TransferLimitsChange {
-                    downloaded_copies_bytes: Some(i64::from(gb) * 1_000_000_000),
+                let bytes = i64::from(gb) * 1_000_000_000;
+                if self.change(Ask::Limits(TransferLimitsChange {
+                    downloaded_copies_bytes: Some(bytes),
                     ..TransferLimitsChange::default()
-                }));
+                })) {
+                    self.pressed.downloaded = self.sent;
+                    if let Some(on_pc) = &mut self.on_pc {
+                        on_pc.limit_bytes = bytes;
+                    }
+                }
             }
             Kept::Previews => {
                 let cap = u64::from(gb) * PREVIEW_GB;
@@ -2057,7 +2167,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         match &self.keep {
             _ if !self.mine() => Keep::Failed,
             held @ Keep::Ready { .. } => held.clone(),
-            _ if self.tree_out.is_some() => Keep::Loading,
+            _ if self.tree_out.is_some() || self.tree_wanted => Keep::Loading,
             held => held.clone(),
         }
     }
@@ -2089,6 +2199,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }
         if self.change(Ask::Keep(keep.to_vec(), release.to_vec())) {
             self.pressed.keep = self.sent;
+            self.keep_out = Some(self.sent);
             self.keep = Keep::Failed;
             self.tree_out = None;
         }
@@ -2178,6 +2289,13 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         let tree = self.tree_out == Some(number);
         if tree {
             self.tree_out = None;
+        }
+        // The Apply is through: the dialog that opened meanwhile gets the tree as it is stored now.
+        if self.keep_out == Some(number) {
+            self.keep_out = None;
+            if std::mem::take(&mut self.tree_wanted) {
+                self.read_tree_again();
+            }
         }
         paused || tree
     }

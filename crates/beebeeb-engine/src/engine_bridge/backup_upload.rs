@@ -474,7 +474,11 @@ impl EngineBridge {
         let progress = self
             .transfers
             .begin_named(&op.file_id, &label, crate::transfer_progress::Direction::Up, total);
-        progress.update(crate::transfer_progress::uploaded_bytes(first_chunk, chunk_size, total));
+        let already = crate::transfer_progress::uploaded_bytes(first_chunk, chunk_size, total);
+        progress.update(already);
+        let on_the_way = crate::transfer_progress::OnTheWay::new(self.transfers.clone(), &op.file_id, total);
+        on_the_way.landed(already);
+        let way = &on_the_way;
         let upload_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.upload_kbps_limit)
             .unwrap_or(0);
@@ -519,13 +523,21 @@ impl EngineBridge {
             |chunk_index, frame| async move {
                 // One count for every upload together; the chunks before this one are acknowledged and on disk.
                 super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
-                api.upload_session_chunk_shared(upload_session_id, chunk_index as u32, frame)
-                    .await?;
+                api.upload_session_chunk_told(
+                    upload_session_id,
+                    chunk_index as u32,
+                    frame,
+                    crate::api_client::SealedFor::ThisAccount,
+                    Some(way.clone()),
+                )
+                .await?;
                 Ok(Duration::ZERO)
             },
             |acked| {
                 self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;
-                progress.update(crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total));
+                let bytes = crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total);
+                on_the_way.landed(bytes);
+                progress.update(bytes);
                 self.wire
                     .upload_bytes
                     .fetch_add(acked.frame_len.saturating_sub(28) as u64, Ordering::Relaxed);

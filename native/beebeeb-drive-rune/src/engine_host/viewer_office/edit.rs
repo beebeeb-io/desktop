@@ -11,6 +11,7 @@
 //!   as a text's: another session, an earlier opening, a lock between. Until it does the source is busy, so the file is
 //!   not opened again meanwhile. A failure at any step (the session refused, the helper stopped, the session moved)
 //!   settles as not done and ends the busy state. The engine reads the package again before it stores anything.
+//!   - A file that came in through a file request is never written over: its save is a copy next to it, as Keep both.
 //!   - Keep mine: saved from the version the file is at now (`edit_facts` on the worker). Keep both: a copy next to it,
 //!     under this PC's name. Keep theirs: the file is opened again as Beebeeb has it (`begin`), which ends the session
 //!     and its edits.
@@ -174,12 +175,10 @@ impl Default for Work {
     }
 }
 
-/// How long a New document waits for its upload to land before the window opens it. Short: the document opens in
-/// the editor either way (`Work::made_here`); a landing within it only spares the first save its wait.
-const CREATE_LAND_WAIT: Duration = Duration::from_secs(2);
-/// How long the save of a document made here waits for that document's upload to land.
-const SAVE_LAND_WAIT: Duration = Duration::from_secs(20);
-const CREATE_LAND_POLL: Duration = Duration::from_millis(100);
+/// How long the save of a document made here waits for that document's upload to land; also how long the save of a
+/// received file waits for the upload of the new file it made.
+pub(in crate::engine_host::viewer) const SAVE_LAND_WAIT: Duration = Duration::from_secs(20);
+const LAND_POLL: Duration = Duration::from_millis(100);
 
 /// The save of a document made here whose own upload has not landed yet: nothing is stored, the edit stays open.
 pub(super) const NEW_NOT_SENT: &str = "Not saved yet: your new document is still being sent to Beebeeb. \
@@ -188,11 +187,16 @@ pub(super) const NEW_NOT_SENT: &str = "Not saved yet: your new document is still
 /// A new file is only queued when `create_office` answers: the local state holds no version for it (0) until its
 /// upload lands (w24, the Windows test machine). A worker's: bounded by `wait`, and it ends at once when the version cannot be read
 /// or the file is one that is not sent.
-fn wait_until_landed<E: ViewerEngine>(engine: &E, session: SessionGeneration, file_id: &str, wait: Duration) {
+pub(in crate::engine_host::viewer) fn wait_until_landed<E: ViewerEngine>(
+    engine: &E,
+    session: SessionGeneration,
+    file_id: &str,
+    wait: Duration,
+) {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         match engine.edit_facts(session, file_id, 0) {
-            Some(facts) if facts.version == 0 && !facts.only_here => std::thread::sleep(CREATE_LAND_POLL),
+            Some(facts) if facts.version == 0 && !facts.only_here => std::thread::sleep(LAND_POLL),
             _ => return,
         }
     }
@@ -452,7 +456,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return SaveOutcome::Failed;
         };
         let base = match (how, self.office.shown.as_ref()) {
-            (How::Save, Some(shown)) if shown.file_id == file_id => shown.restored_base.unwrap_or(base),
+            // Never from before the version it was opened from: the window knows none yet of a document made here.
+            (How::Save, Some(shown)) if shown.file_id == file_id => {
+                shown.restored_base.unwrap_or(base.max(shown.base))
+            }
             _ => base,
         };
         let work = &self.office.work;
@@ -649,8 +656,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         } = pending;
         let serialize_ms = pressed.elapsed().as_millis() as u64;
         let unconfirmed = self.office.work.unconfirmed.clone();
+        self.changes.beside.store(false, Ordering::SeqCst);
+        let beside = self.changes.beside.clone();
         let (session, epoch, name, id) = (stamp.session, stamp.epoch, stamp.name.clone(), file_id.clone());
         let started = self.spawn(&file_id, stamp, move |engine| {
+            // Nothing is written over a received file: its save is a new file next to it.
+            let received = how == How::Save && engine.received(session, &id);
+            let how = if received { How::Both } else { how };
             // The save answers once it is durable on this PC (`SaveEnd::Uploading`): its line is printed then, the
             // landing's (`office save: landed`) comes later from the engine. Numbers only.
             let settle = |saved: Result<SaveEnd, EditRefused>, id: &str, name: &str| {
@@ -664,6 +676,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 settle(saved, id, name)
             };
+            // The version this save is made from: what its landing is told apart by ([`Unconfirmed::base`]).
+            let mut from = base;
             let end = match how {
                 // A document made here, opened before its upload landed: saved from the version that upload became (a
                 // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
@@ -672,10 +686,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     match engine.edit_facts(session, &id, epoch) {
                         // Not sent by this version: there is no landing to wait for, and the save is stored with it.
                         Some(now) if now.only_here => {
-                            settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name)
+                            from = now.version;
+                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
                         }
                         Some(now) if now.version > 0 => {
-                            settle(engine.save_office(session, &id, &bytes, base.max(1), epoch), &id, &name)
+                            from = base.max(1);
+                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
                         }
                         Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
                         None => (Settled::Failed, None),
@@ -684,7 +700,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 How::Save => settle(engine.save_office(session, &id, &bytes, base, epoch), &id, &name),
                 // Mine becomes the newest version: saved from the version the file is at now.
                 How::Mine => match engine.edit_facts(session, &id, epoch) {
-                    Some(now) => settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name),
+                    Some(now) => {
+                        from = now.version;
+                        settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
+                    }
                     None => (Settled::Failed, None),
                 },
                 // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
@@ -692,18 +711,27 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 How::Both => {
                     let at = hhmm();
                     match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at, epoch) {
-                        Ok(copy) => (
-                            Settled::Saved {
-                                id: copy.id,
-                                name: copy.name,
-                                body: placeholder(),
-                                // A copy that is not sent has no version.
-                                version: u32::from(!copy.only_here),
-                                at,
-                                only_here: copy.only_here,
-                            },
-                            None,
-                        ),
+                        Ok(copy) => {
+                            if received {
+                                // Answered once the window can open the new file.
+                                if !copy.only_here {
+                                    wait_until_landed(engine, session, &copy.id, SAVE_LAND_WAIT);
+                                }
+                                beside.store(true, Ordering::SeqCst);
+                            }
+                            (
+                                Settled::Saved {
+                                    id: copy.id,
+                                    name: copy.name,
+                                    body: placeholder(),
+                                    // A copy that is not sent has no version.
+                                    version: u32::from(!copy.only_here),
+                                    at,
+                                    only_here: copy.only_here,
+                                },
+                                None,
+                            )
+                        }
                         Err(_) => (Settled::Failed, None),
                     }
                 }
@@ -726,7 +754,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
-                            base,
+                            base: from,
                             session,
                             epoch,
                             pressed_at,
@@ -833,14 +861,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     .name("viewer-office-create".into())
                     .spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let id = engine.create_office(
+                            engine.create_office(
                                 creating.session,
                                 creating.folder.as_deref(),
                                 &creating.name,
                                 &bytes,
-                            )?;
-                            wait_until_landed(&*engine, creating.session, &id, CREATE_LAND_WAIT);
-                            Ok(id)
+                            )
                         }))
                         .unwrap_or(Err(EditRefused::Failed));
                         let _ = tx.send(Made {

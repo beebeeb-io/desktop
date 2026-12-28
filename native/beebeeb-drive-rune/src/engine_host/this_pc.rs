@@ -837,11 +837,22 @@ fn kept(db: &StateDb, backups: &BackupsTree) -> Result<(Vec<Kept>, KeptFiles), S
         .filter(|(e, _, _)| e.is_dir())
         .map(|(e, _, _)| (format!("{}/", e.path.trim_matches('/')), true))
         .collect();
+    // In the same pass the files of each folder that is listed: one whose parent is not kept, as `offline_entries` has it
+    // (every row here is kept).
+    let mut inside: std::collections::HashMap<String, Vec<(String, FileStatus)>> = rows
+        .iter()
+        .filter(|(e, _, _)| e.is_dir() && !e.parent_id.as_deref().is_some_and(|parent| by_id.contains_key(parent)))
+        .map(|(e, _, _)| (format!("{}/", e.path.trim_matches('/')), Vec::new()))
+        .collect();
     for (e, _, _) in rows.iter().filter(|(e, _, _)| !e.is_dir()) {
         let path = e.path.trim_start_matches('/');
+        let state = finder_status(&e.file_id, &e.status);
         for (at, _) in path.match_indices('/') {
             if let Some(ok) = all_local.get_mut(&path[..=at]) {
-                *ok &= finder_status(&e.file_id, &e.status) == FileStatus::Local;
+                *ok &= state == FileStatus::Local;
+            }
+            if let Some(held) = inside.get_mut(&path[..=at]) {
+                held.push((e.file_id.clone(), state.clone()));
             }
         }
     }
@@ -854,10 +865,7 @@ fn kept(db: &StateDb, backups: &BackupsTree) -> Result<(Vec<Kept>, KeptFiles), S
                 row.file_id.clone(),
                 if row.is_dir() {
                     let prefix = format!("{}/", row.path.trim_matches('/'));
-                    rows.iter()
-                        .filter(|(e, _, _)| !e.is_dir() && e.path.trim_start_matches('/').starts_with(&prefix))
-                        .map(|(e, _, _)| (e.file_id.clone(), finder_status(&e.file_id, &e.status)))
-                        .collect()
+                    inside.get(&prefix).cloned().unwrap_or_default()
                 } else {
                     vec![(row.file_id.clone(), finder_status(&row.file_id, &row.status))]
                 },
