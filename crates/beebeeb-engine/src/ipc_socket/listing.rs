@@ -205,6 +205,10 @@ pub fn find_file_provider_child(
             return Ok(Some(item));
         }
     }
+    if matches!(container, FpContainer::Root) {
+        // While what others share is shown, the loop above has found it already.
+        return shared_items::by_its_marked_name(db, filename, kind);
+    }
     Ok(None)
 }
 

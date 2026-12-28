@@ -561,7 +561,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             Err(why) => return why,
         }
         let (engine, waker, turn) = (self.engine.clone(), self.engine.clone(), self.engine.session_turn());
-        let (board, checked) = (self.engine.clone(), self.engine.clone());
+        let (board, checked, sharing) = (self.engine.clone(), self.engine.clone(), self.engine.clone());
         let started = mac::start(
             file_id,
             pick,
@@ -574,6 +574,13 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             },
             // The same checks once Finder is ready, on the press's own thread.
             move |id| Self::mac_open_with_checks(&checked, id).is_ok(),
+            // Somebody else's file gets the system's mark of a download, as "Open" and "Save a copy" give it.
+            move |id| {
+                sharing
+                    .local_state_for_changes()
+                    .and_then(|state| state.with(|db| super::save_copy::is_from_a_share(db, id)))
+                    .unwrap_or(false)
+            },
         );
         if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
     }

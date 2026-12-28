@@ -133,6 +133,45 @@ fn without_the_mark_nothing_shared_is_there() {
 }
 
 #[test]
+fn an_own_folder_is_found_by_the_name_finder_had_for_it() {
+    for shown in [false, true] {
+        let (_dir, db) = state(shown);
+        let find = |name: &str, kind: &str| find_file_provider_child(&db, FP_ROOT_APPLE, name, kind).unwrap();
+        let tip = db.fp_change_tip().unwrap();
+        let found = find("shared with me (3f2a)", "folder").unwrap();
+        assert_eq!((found.identifier.as_str(), found.filename.as_str()), ("id-3f2a", "shared with me (3f2a)"));
+        assert!(found.metadata_version.as_deref().unwrap().ends_with(":beside"), "shown: {shown}");
+        let anchor = tip.to_string();
+        let page = db.list_file_changes(Some(anchor.as_bytes())).unwrap().unwrap();
+        let lines: Vec<_> = page.0.iter().map(|line| (line.file_id.as_str(), line.kind)).collect();
+        if shown {
+            assert!(lines.is_empty(), "it has that name in Finder now");
+        } else {
+            assert_eq!(lines, [("id-3f2a", FpChangeKind::Modified)]);
+            assert!(find("shared with me (ffff)", "folder").is_none());
+            assert!(find("shared with me (3f2a)", "file").is_none());
+        }
+    }
+}
+
+#[test]
+fn only_the_mark_of_an_item_makes_it_the_folders_name() {
+    use crate::ipc_socket::shared_items::is_marked_container;
+    for name in ["Shared with me (c0d2)", "shared with me (3f2a)"] {
+        assert!(is_marked_container(name), "{name}");
+    }
+    for name in [
+        "Shared with me",
+        "Shared with me (2)",
+        "Shared with me c0d2",
+        "Team (c0d2)",
+        "Shared with mé (c0d2)",
+    ] {
+        assert!(!is_marked_container(name), "{name}");
+    }
+}
+
+#[test]
 fn with_the_mark_the_folder_is_in_the_root_once_and_holds_what_is_shared() {
     let (_dir, db) = state(true);
     let root = list_file_provider_items(&db, FP_ROOT_APPLE);

@@ -119,6 +119,54 @@ pub(super) fn shown_name(view: SharedView, entry: &FileEntry, contract: &FileCon
     }
 }
 
+/// Whether `name` is the folder's name with an item's mark after it, as Finder shows an own item of that name.
+pub(super) fn is_marked_container(name: &str) -> bool {
+    let container = crate::shared_container::NAME;
+    name.get(..container.len()).is_some_and(|start| start.eq_ignore_ascii_case(container))
+        && name[container.len()..]
+            .strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|mark| mark.len() == 4 && mark.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+/// An own item at the top that is called like the folder, asked for by the name Finder had for it while that folder was
+/// there ("Shared with me (3f2a)"): the system names it so again after a sign-in. The answer has the name that was
+/// asked for, as the extension takes no other; a line in the change log brings the name it has now.
+pub(super) fn by_its_marked_name(
+    db: &StateDb,
+    filename: &str,
+    kind: &str,
+) -> rusqlite::Result<Option<FileProviderItemPayload>> {
+    if !IN_FINDER || !is_marked_container(filename) {
+        return Ok(None);
+    }
+    for (entry, _pinned) in db.children_of(None)? {
+        if entry.status == FileStatus::Trashing || !crate::shared_container::is_container(&entry.path) {
+            continue;
+        }
+        let own = contract_of(db, &entry.file_id)?
+            .is_some_and(|contract| contract.namespace == Namespace::MyFiles && contract.parent_id.is_none());
+        let name = super::payloads::filename_from_path(&entry.path);
+        if !own || crate::shared_container::beside_as(&name, &entry.file_id, entry.is_dir()) != filename {
+            continue;
+        }
+        let mut payload = file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE);
+        if payload.kind != kind {
+            continue;
+        }
+        if payload.filename != filename {
+            payload.filename = filename.to_string();
+            if let Some(version) = payload.metadata_version.as_mut() {
+                version.push_str(":beside");
+            }
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+            db.record_file_change(&entry.file_id, FpChangeKind::Modified, None)?;
+        }
+        return Ok(Some(payload));
+    }
+    Ok(None)
+}
+
 fn refuse_all(payload: &mut FileProviderItemPayload, words: &str) {
     payload.protected = true;
     payload.protected_reason = Some(words.to_string());
@@ -305,27 +353,33 @@ pub(super) fn refuses_template(db: &StateDb, template: Option<&str>) -> rusqlite
     }
 }
 
-/// A replayed create that found no item: nothing is made in a share, and what was the folder "Shared with me" does not
-/// become a folder of the person's own with somebody else's files in it.
+/// A replayed create that found no item: nothing is made in a share, what was the folder "Shared with me" does not
+/// become a folder of the person's own with somebody else's files in it, and before the first list is in nobody knows
+/// what is not there: the system asks again.
 pub(super) fn refuses_replay(
     db: &StateDb,
     container_id: &str,
     filename: &str,
     kind: &str,
 ) -> rusqlite::Result<Option<&'static str>> {
-    if is_file_provider_root(container_id) {
-        if !(IN_FINDER && kind == "folder" && crate::shared_container::is_container(filename)) {
-            return Ok(None);
-        }
-        return Ok(match db.fp_shared()? {
-            FpShared::Gone => Some(WAS_SHARED),
-            // A state made anew does not know yet whether Finder had the folder: the shares are read in the tick of the
-            // first list. Until then the system asks again.
-            FpShared::Never if db.get_sync_cursor()?.is_none() => Some(super::server::ENGINE_BUSY),
-            FpShared::Never | FpShared::Shown => None,
-        });
+    let refused = if !is_file_provider_root(container_id) {
+        refuses_new(db, Some(container_id))?
+    } else if IN_FINDER
+        && kind == "folder"
+        && crate::shared_container::is_container(filename)
+        && db.fp_shared()? == FpShared::Gone
+    {
+        Some(WAS_SHARED)
+    } else {
+        None
+    };
+    if refused.is_some() {
+        return Ok(refused);
     }
-    refuses_new(db, Some(container_id))
+    if IN_FINDER && db.get_sync_cursor()?.is_none() {
+        return Ok(Some(super::server::ENGINE_BUSY));
+    }
+    Ok(None)
 }
 
 pub(super) fn refuses_delete(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<&'static str>> {
