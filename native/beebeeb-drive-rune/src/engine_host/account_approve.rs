@@ -624,7 +624,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             shown = shown.without_password();
         }
         if facts.same_network == Some(false) {
-            shown = shown.from_another_network();
+            shown = shown.on_another_network();
         }
         let unix_now = Utc::now().timestamp();
         let left = found.seconds_left(unix_now);

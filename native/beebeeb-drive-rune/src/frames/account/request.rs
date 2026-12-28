@@ -268,7 +268,7 @@ impl SignInRequest {
     }
 
     /// The same request, from a device that is not on this one's network.
-    pub fn from_another_network(mut self) -> Self {
+    pub fn on_another_network(mut self) -> Self {
         self.other_network = true;
         self
     }

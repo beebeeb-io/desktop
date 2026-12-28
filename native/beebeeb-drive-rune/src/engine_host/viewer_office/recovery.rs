@@ -89,6 +89,9 @@ impl<E: ViewerEngine> Blobs for EngineBlobs<E> {
     }
 }
 
+/// Writes the bytes as the draft; `true`: they are on the disk ([`Tap::aside`]).
+pub(crate) type Aside = Box<dyn FnOnce(&Zeroizing<Vec<u8>>) -> bool + Send>;
+
 /// What a draft is stamped with now. `stamped`: content id 0 is the document as it was opened, so a draft that names an
 /// id can be compared with it. Not after a save, a restore or a restart of the helper.
 #[derive(Clone, Copy)]
@@ -270,7 +273,7 @@ impl Tap {
 
     /// The whole document or text as the draft, before the other version takes its place. For a worker. `true`: on the
     /// disk, and from then on not this session's to drop: neither its close nor an undo to the saved content deletes it.
-    pub(crate) fn aside(&self) -> Box<dyn FnOnce(&Zeroizing<Vec<u8>>) -> bool + Send> {
+    pub(crate) fn aside(&self) -> Aside {
         let (recovery, file_id) = (self.recovery.shared(), self.file_id.clone());
         let (mark, gate) = (self.mark.clone(), self.gate.clone());
         Box::new(move |bytes: &Zeroizing<Vec<u8>>| {
