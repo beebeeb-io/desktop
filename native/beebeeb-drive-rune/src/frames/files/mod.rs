@@ -234,6 +234,7 @@ impl Toast {
                 " This file already has a link that can't be copied here yet. To get a new link, stop sharing the \
                  file in the web app first."
             }
+            ActionError::Protected if action == Action::RestoreVersion => " This file is in a backup.",
             ActionError::NotSent => " It has changes that are not uploaded yet.",
             ActionError::OwnersTrash => " It's in the owner's Trash, and only the owner can restore it.",
             ActionError::PinLimit => " Unpin a folder first.",

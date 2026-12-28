@@ -429,6 +429,53 @@ fn local_activity_prunes_to_cap() {
     assert_eq!(events.last().unwrap().occurred_at, 5);
 }
 
+/// The line of an item that came back: once per delete, with the delete's name and place, never before it, and the table
+/// keeps its limit.
+#[test]
+fn an_item_that_was_put_back_has_one_line_after_its_delete() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let deleted = |id: &str, at: i64| {
+        db.record_local_activity(LocalActivityEventInput {
+            event_type: LocalActivityKind::MovedToTrash,
+            file_id: Some(id.into()),
+            file_name: format!("{id}.txt"),
+            rel_path: Some(format!("docs/{id}.txt")),
+            occurred_at: at,
+        })
+        .unwrap();
+    };
+    deleted("file-1", 1_000);
+
+    assert!(!db.record_put_back("file-2", 1_010).unwrap(), "no line of it here");
+    assert_eq!(db.list_recent_local_activity(10).unwrap().len(), 1);
+
+    assert!(db.record_put_back("file-1", 900).unwrap());
+    let events = db.list_recent_local_activity(10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, LocalActivityKind::Restored, "the newest");
+    assert_eq!(events[0].file_id.as_deref(), Some("file-1"));
+    assert_eq!(events[0].file_name, "file-1.txt");
+    assert_eq!(events[0].rel_path.as_deref(), Some("docs/file-1.txt"));
+    assert_eq!(events[0].occurred_at, 1_000, "never before the delete");
+
+    assert!(!db.record_put_back("file-1", 1_020).unwrap(), "the same restore again");
+    assert_eq!(db.list_recent_local_activity(10).unwrap().len(), 2);
+
+    deleted("file-1", 1_030);
+    assert!(db.record_put_back("file-1", 1_040).unwrap(), "after a new delete");
+    assert_eq!(db.list_recent_local_activity(10).unwrap()[0].occurred_at, 1_040);
+
+    for i in 0..LOCAL_ACTIVITY_MAX_ROWS {
+        deleted(&format!("other-{i}"), 2_000 + i as i64);
+    }
+    assert!(db.record_put_back("other-7", 9_000).unwrap());
+    let events = db.list_recent_local_activity(LOCAL_ACTIVITY_MAX_ROWS + 10).unwrap();
+    assert_eq!(events.len(), LOCAL_ACTIVITY_MAX_ROWS);
+    assert_eq!(events[0].event_type, LocalActivityKind::Restored);
+    assert_eq!(events.last().unwrap().occurred_at, 2_001, "the oldest one went");
+}
+
 #[test]
 fn transfer_activity_round_trips_newest_first_with_its_direction() {
     let dir = tempdir().unwrap();

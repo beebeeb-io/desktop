@@ -122,6 +122,8 @@ pub enum RowKind {
     Uploaded,
     Downloaded,
     MovedToTrash,
+    /// It came back out of the Trash: here, on the web or on another device.
+    PutBack,
 }
 
 /// Everything the flyout of the running app is drawn from.
@@ -412,6 +414,13 @@ fn change(row: &Row, now: DateTime<LocalTime>) -> Change {
                 text: concat!("Moved to Trash on ", beebeeb_engine::device_word!()).into(),
             },
             Tile::Trashed,
+        ),
+        RowKind::PutBack => (
+            What::Done {
+                origin: Origin::ThisPc,
+                text: "Put back from Trash".into(),
+            },
+            tile_for(&name),
         ),
     };
     Change {

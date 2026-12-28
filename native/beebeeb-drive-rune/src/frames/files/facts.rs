@@ -69,12 +69,17 @@ impl State {
     }
 
     /// Restore: the version with this id becomes the current one. The dialog stays and shows
-    /// the list as the source has it now; a failure says so (DW-0109) and changes nothing.
+    /// the list as the source has it now; a failure says so (DW-0109) and changes nothing. A file of a
+    /// backup is changed by the backup alone: said, and the source is not asked.
     pub fn restore_version(&mut self, version: &str, tx: &mut Tx) {
         let Some(Dialog::Versions(item)) = self.actions.dialog.clone() else {
             return;
         };
         if self.needs_session(tx) {
+            return;
+        }
+        if self.protects(std::slice::from_ref(&*item)) {
+            self.failed(Action::RestoreVersion, ActionError::Protected, tx);
             return;
         }
         self.forget_undo();
@@ -169,8 +174,9 @@ pub fn details(s: &State, item: &DriveItem, t: &Theme) -> El {
     dialogs::shell("Details", 420.0, "Details", None, body, done(0, t), t)
 }
 
-/// One version (`.kit-item` with a 28 pt tile): when, how large, and Restore, or "Current".
-fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, t: &Theme) -> El {
+/// One version (`.kit-item` with a 28 pt tile): when, how large, and Restore, or "Current". `fixed`: the file
+/// is in a backup, so no version has Restore.
+fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, fixed: bool, t: &Theme) -> El {
     let key = format!("item-0-{index}");
     let sub = if v.current {
         format!("{} \u{00B7} Current version", v.size)
@@ -220,6 +226,8 @@ fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, t: &T
             false,
             t,
         ))
+    } else if fixed {
+        r
     } else {
         let id = v.id.clone();
         r.child(banner::pressable(
@@ -234,6 +242,7 @@ fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, t: &T
 
 pub fn versions(s: &State, item: &DriveItem, t: &Theme) -> El {
     let all = s.actions.source.versions(item);
+    let fixed = s.protects(std::slice::from_ref(item));
     let sub = if all.is_empty() {
         item.name.clone()
     } else {
@@ -255,8 +264,8 @@ pub fn versions(s: &State, item: &DriveItem, t: &Theme) -> El {
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                let row = version_row(i, buttons, item, v, t);
-                if !v.current {
+                let row = version_row(i, buttons, item, v, fixed, t);
+                if !v.current && !fixed {
                     buttons += 1;
                 }
                 row
@@ -272,6 +281,17 @@ pub fn versions(s: &State, item: &DriveItem, t: &Theme) -> El {
             )
             .wrap(),
         );
+        if fixed {
+            body.push(
+                kit::label(
+                    "dlg-text-1",
+                    "This file is in a backup, so an earlier version can't be restored here.",
+                    type_::CAPTION,
+                    t.text_tertiary,
+                )
+                .wrap(),
+            );
+        }
     }
     dialogs::shell_scrolling(
         "Version history",

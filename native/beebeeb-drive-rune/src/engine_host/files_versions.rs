@@ -285,6 +285,7 @@ impl<C: CredentialStores> VersionCalls<C> {
                     }
                     Err(VersionsRefused::NotSignedIn | VersionsRefused::NoLocalState) => Some(ActionError::Unavailable),
                     Err(VersionsRefused::Call(AccountCallError::Offline)) => Some(ActionError::Offline),
+                    Err(VersionsRefused::Protected) => Some(ActionError::Protected),
                     Err(_) => Some(ActionError::Failed),
                 };
                 if let Some(why) = why {

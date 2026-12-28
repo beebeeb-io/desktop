@@ -365,6 +365,7 @@ fn rows_say_what_happened_in_the_boards_words() {
             row("/Plans/notes.txt", ago(MIN), RowKind::Failed),
             row("/Plans/2027/photo.heic", ago(2 * MIN), RowKind::Uploaded),
             row("/song.m4a", ago(3 * HOUR), RowKind::Downloaded),
+            row("/Plans/back.txt", ago(4 * HOUR), RowKind::PutBack),
             Row {
                 id: None,
                 path: "/Plans/old.md".into(),
@@ -376,7 +377,7 @@ fn rows_say_what_happened_in_the_boards_words() {
     };
     let rows = match snap(&with_local(ready(), local)).changes {
         Changes::Rows { rows, complete } => {
-            assert!(!complete, "six rows are not the last 50");
+            assert!(!complete, "seven rows are not the last 50");
             rows
         }
         other => panic!("rows, not {other:?}"),
@@ -444,6 +445,14 @@ fn rows_say_what_happened_in_the_boards_words() {
                 Tile::Audio,
                 done(os(&format!("Downloaded to this PC {dot} Files"))),
                 "3 h",
+                false
+            ),
+            change(
+                "id-/Plans/back.txt",
+                "back.txt",
+                Tile::Document,
+                done("Put back from Trash".into()),
+                "4 h",
                 false
             ),
             change(

@@ -13,6 +13,20 @@ fn not_in_the_trash(op_id: &str) -> String {
     }
 }
 
+/// Keep the newest `LOCAL_ACTIVITY_MAX_ROWS` events.
+fn prune_local_activity_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM local_activity
+         WHERE id NOT IN (
+           SELECT id FROM local_activity
+           ORDER BY occurred_at DESC, id DESC
+           LIMIT ?1
+         )",
+        params![LOCAL_ACTIVITY_MAX_ROWS as i64],
+    )?;
+    Ok(())
+}
+
 impl StateDb {
     pub fn record_local_activity(&self, input: LocalActivityEventInput) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -28,17 +42,36 @@ impl StateDb {
                 input.occurred_at
             ],
         )?;
-        tx.execute(
-            "DELETE FROM local_activity
-             WHERE id NOT IN (
-               SELECT id FROM local_activity
-               ORDER BY occurred_at DESC, id DESC
-               LIMIT ?1
-             )",
-            params![LOCAL_ACTIVITY_MAX_ROWS as i64],
-        )?;
+        prune_local_activity_conn(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The history line of an item that came back out of the Trash, with the name and place of its "moved to trash" line.
+    /// Only when that line is the last one of the item: the history never tells of a restore it did not tell the start of,
+    /// and a restore whose word comes in twice is one line. `true`: a line was written.
+    pub fn record_put_back(&self, file_id: &str, now: i64) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction()?;
+        let written = tx.execute(
+            "INSERT INTO local_activity (event_type, file_id, file_name, rel_path, occurred_at)
+             SELECT ?3, file_id, file_name, rel_path, MAX(occurred_at, ?2)
+               FROM local_activity
+              WHERE event_type = ?4
+                AND id = (SELECT id FROM local_activity WHERE file_id = ?1
+                           ORDER BY occurred_at DESC, id DESC LIMIT 1)",
+            params![
+                file_id,
+                now,
+                LocalActivityKind::Restored.as_str(),
+                LocalActivityKind::MovedToTrash.as_str()
+            ],
+        )? > 0;
+        if written {
+            prune_local_activity_conn(&tx)?;
+        }
+        tx.commit()?;
+        Ok(written)
     }
 
     /// Whether a queued trash of `file_id` was accepted by the server at `since` (unix seconds) or later.

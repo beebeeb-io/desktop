@@ -2260,10 +2260,12 @@ pub(super) fn apply_sync_op(
             // re-downloads on open), and the flip is reported so the replica
             // reparents the item out of the trash container.
             // 0.9.5: not when it was deleted here again and that delete is still to be sent: this restore is older.
-            if let Some(row) = bridge.db().get_file(id)?
-                && row.status == crate::state_db::FileStatus::Trashing
-                && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?
-            {
+            let held = bridge.db().get_file(id)?;
+            let in_trash = held
+                .as_ref()
+                .is_some_and(|row| row.status == crate::state_db::FileStatus::Trashing);
+            let comes_back = in_trash && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?;
+            if comes_back {
                 // the restore must take the ENTIRE
                 // held subtree out of the trash view, not just the root row —
                 // the authoritative re-snapshot preserves `Trashing` rows by
@@ -2277,11 +2279,14 @@ pub(super) fn apply_sync_op(
                 put_back_unsent(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
+            let is_live = held.is_some() && (!in_trash || comes_back);
+            // The history names an item that came back, also one whose row comes with the next list. It never fails the op.
+            if (is_live || held.is_none())
+                && let Err(error) = bridge.db().record_put_back(id, now_secs)
+            {
+                tracing::warn!(error = %error, "an item that was put back has no line in the history");
+            }
             // 0.9.6: the file itself came with the op (`restored_file`): it says all a list would say of it.
-            let is_live = bridge
-                .db()
-                .get_file(id)?
-                .is_some_and(|row| row.status != crate::state_db::FileStatus::Trashing);
             if is_live && payload["name_encrypted"].is_string() {
                 if let ParentPath::At(parent_rel) = parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?
                     && process_metadata_row(bridge, payload, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()

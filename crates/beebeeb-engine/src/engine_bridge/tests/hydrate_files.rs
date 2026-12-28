@@ -237,6 +237,43 @@ fn test_1698_file_restore_echo_un_trashes_the_row() {
     );
 }
 
+/// A restore of an item whose delete is in the history is one line there, also when the same op is applied again.
+#[test]
+fn a_file_restore_op_writes_one_line_in_the_history() {
+    use crate::state_db::{LocalActivityEventInput, LocalActivityKind};
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let file = "rest0000-0000-4000-8000-000000000002";
+    seed_bridge_entry(&bridge, file, "docs/restored.txt", None, FileStatus::Trashing, false, 10);
+    bridge
+        .db()
+        .record_local_activity(LocalActivityEventInput {
+            event_type: LocalActivityKind::MovedToTrash,
+            file_id: Some(file.into()),
+            file_name: "restored.txt".into(),
+            rel_path: Some("docs/restored.txt".into()),
+            occurred_at: 100,
+        })
+        .unwrap();
+
+    let op = crate::api_client::SyncOp {
+        seq_id: 6,
+        op_type: "file_restore".into(),
+        payload: serde_json::json!({ "id": file }),
+    };
+    let mut conflicts = Vec::new();
+    for now in [200, 210] {
+        apply_sync_op(&bridge, dir.path(), &op, now, &mut conflicts).unwrap();
+    }
+    let events = bridge.db().list_recent_local_activity(10).unwrap();
+    let lines: Vec<_> = events.iter().map(|event| (event.event_type.clone(), event.occurred_at)).collect();
+    assert_eq!(
+        lines,
+        [(LocalActivityKind::Restored, 200), (LocalActivityKind::MovedToTrash, 100)]
+    );
+    assert_eq!(events[0].rel_path.as_deref(), Some("docs/restored.txt"));
+}
+
 #[test]
 fn test_1698_review_hydrate_keeps_a_trashed_row_trashed_after_a_successful_open() {
     // the pre-hydrate

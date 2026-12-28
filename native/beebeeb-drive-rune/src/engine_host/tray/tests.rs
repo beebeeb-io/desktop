@@ -486,6 +486,30 @@ fn the_database_on_this_pc_gives_the_flyout_its_counts_and_its_history() {
     assert_eq!(local_of(&read_only, now, true), local);
 }
 
+/// A file that came back out of the Trash is a row of its own, above its delete, and a click shows the file.
+#[test]
+fn a_file_put_back_from_trash_is_a_row_of_the_flyout() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_794_000_000;
+    let db = synced_database(&dir.path().join("state.db"), now);
+    assert!(db.record_put_back("f-old", now - 25 * 3_600).unwrap());
+
+    let local = local_of(&db, now, true);
+    let of_it: Vec<_> = local
+        .rows
+        .iter()
+        .filter(|row| row.path == "Plans/old-a3.md")
+        .map(|row| (row.id.as_deref(), row.kind))
+        .collect();
+    assert_eq!(
+        of_it,
+        [
+            (Some("f-old"), RowKind::PutBack),
+            (Some("f-old"), RowKind::MovedToTrash)
+        ]
+    );
+}
+
 /// A real account on the fake API, from signed out to locked: each state the engine is in, the storage
 /// read from Beebeeb (once, on a thread of its own), the database not even read while locked, and none of
 /// the board's sample data in any of them. (What the database says is the test above's, on a database of
