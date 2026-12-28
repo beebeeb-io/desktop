@@ -1582,9 +1582,18 @@ impl EngineBridge {
         };
         let mut removed_shared_file_ids = Vec::new();
         let mut removed_cache_paths = Vec::new();
+        let sync_folder = share_places::sync_folder();
         for cache in removed {
             removed_shared_file_ids.push(cache.file_id);
             if let Some(path) = cache.cache_path {
+                // A place in the sync folder is the entry's own: it went above with its checks, or it stays for what is in it.
+                if sync_folder.as_ref().is_some_and(|folder| Path::new(&path).starts_with(folder)) {
+                    continue;
+                }
+                // Only the app's own copies: not a place in a sync folder that is not known now, and not an empty path.
+                if !crate::is_disposable_cache_path(self.identity, Path::new(&path)) {
+                    continue;
+                }
                 if let Err(e) = std::fs::remove_file(&path)
                     && e.kind() != std::io::ErrorKind::NotFound {
                         tracing::warn!(reason = ?e.kind(), "failed to remove revoked shared cache file");

@@ -960,3 +960,42 @@ fn an_ordinary_folder_in_the_folder_of_an_ended_share_is_not_moved() {
     crate::follow_places::follow(&pc.bridge.db, &OneFolder, 1_000, &|| false).unwrap();
     drop(pc.server.finish());
 }
+
+/// A share ends while a change of a file in its folder waits: the file stays, also when its row names it as the copy.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_file_of_an_ended_share_with_a_change_stays_on_the_pc() {
+    let pc = Pc::new();
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.dir(BUDGET, FIRST);
+    let place = pc.put(&format!("{BUDGET}/1.txt"), Some("file-1"));
+    pc.bridge.db.mark_cached("file-1", &place.to_string_lossy(), 5, 1).unwrap();
+    pc.queue("edit", "file-1");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.bridge.db.get_file("file-1").unwrap().is_none());
+    assert_eq!(std::fs::read(&place).unwrap(), b"hello");
+    drop(pc.server.finish());
+}
+
+/// The app's own copy outside the sync folder goes with the row.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_copy_of_an_ended_share_outside_the_folder_goes() {
+    let pc = Pc::new();
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.dir(BUDGET, FIRST);
+    pc.put(&format!("{BUDGET}/1.txt"), Some("file-1"));
+    let copy = pc.temp.path().join("copy");
+    std::fs::write(&copy, b"hello").unwrap();
+    pc.bridge.db.mark_cached("file-1", &copy.to_string_lossy(), 5, 1).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.bridge.db.get_file("file-1").unwrap().is_none());
+    assert!(!copy.exists());
+    drop(pc.server.finish());
+}
