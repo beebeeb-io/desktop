@@ -179,6 +179,14 @@ fn eight_characters_that_can_be_part_of_twelve_are_looked_up_at_a_second_press()
     let mut rt = review_of("Q2WR-3EXT");
     assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::MaybeLonger));
     click(&mut rt, "btn-0");
+    assert_eq!(
+        rt.state.account.approve.problem,
+        Some(approve::Problem::MaybeLonger),
+        "the second half of a double click looks nothing up"
+    );
+    // The words stood there long enough.
+    rt.state.account.approve.longer_at = std::time::Instant::now().checked_sub(crate::frames::SECOND_PRESS_AFTER);
+    click(&mut rt, "btn-0");
     assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::NotFound));
 }
 

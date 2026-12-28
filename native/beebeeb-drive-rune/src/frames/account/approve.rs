@@ -101,6 +101,8 @@ pub struct Approve {
     /// is Enter Approve: a review that opens with the code already typed takes no Enter.
     pub typed_here: bool,
     pub problem: Option<Problem>,
+    /// Since when [`Problem::MaybeLonger`] asks for a second press.
+    pub longer_at: Option<std::time::Instant>,
     /// Windows Hello is up and its answer has not come.
     pub waiting: bool,
     /// The typed code is being looked up: Continue waits. An edit of the code drops the wait.
@@ -124,6 +126,7 @@ impl Default for Approve {
             matches: false,
             typed_here: false,
             problem: None,
+            longer_at: None,
             waiting: false,
             looking: false,
             denying: false,
@@ -229,13 +232,17 @@ fn look_up(ui: &mut AccountUi) -> Option<&'static str> {
         return None;
     }
     // The second group of a code of 12 always has one of these letters, and only its first group is sent: eight
-    // characters that can be the first part of one are looked up at a second press.
-    if ui.approve.code.text.len() == 9
-        && ui.approve.code.text[5..].contains(['A', 'E', 'U', 'Y'])
-        && ui.approve.problem != Some(Problem::MaybeLonger)
-    {
-        ui.approve.problem = Some(Problem::MaybeLonger);
-        return None;
+    // characters that can be the first part of one are looked up at a second press. The second half of a double click
+    // is no answer: the words were not read yet.
+    if ui.approve.code.text.len() == 9 && ui.approve.code.text[5..].contains(['A', 'E', 'U', 'Y']) {
+        if ui.approve.problem != Some(Problem::MaybeLonger) {
+            ui.approve.problem = Some(Problem::MaybeLonger);
+            ui.approve.longer_at = Some(std::time::Instant::now());
+            return None;
+        }
+        if ui.approve.longer_at.is_none_or(|at| at.elapsed() < crate::frames::SECOND_PRESS_AFTER) {
+            return None;
+        }
     }
     let source = ui.source.as_mut()?;
     match source.look_up_sign_in(&ui.approve.code.text) {

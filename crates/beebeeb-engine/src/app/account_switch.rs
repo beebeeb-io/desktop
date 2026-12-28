@@ -1868,14 +1868,15 @@ fn park<S: AuthSecretStore, P: AuthSecretStore>(
     }
 }
 
-/// Every item of a parked slot; every removal is tried.
+/// Every item of a parked slot; every removal is tried. The session token goes first: as long as it is there the account
+/// waits in the list, and then it keeps its lock settings too.
 pub(super) fn clear_parked<P: AuthSecretStore>(parked: &P) -> crate::keychain::AuthResult<()> {
+    let token = parked.delete_session_token();
     #[allow(clippy::manual_try_fold)] // every removal must be tried, so the first error must not stop the loop
     let flags = LockFlag::ALL
         .into_iter()
         .fold(Ok(()), |done, flag| done.and(parked.delete_lock_flag(flag)));
-    parked
-        .delete_session_token()
+    token
         .and(parked.delete_session_owner())
         .and(parked.delete_account_email())
         .and(flags)
