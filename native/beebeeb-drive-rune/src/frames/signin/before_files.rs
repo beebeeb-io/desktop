@@ -353,15 +353,21 @@ fn drawn(s: &State, cx: &mut Cx<State>, is_locked: bool) -> El {
         .as_ref()
         .and_then(super::Ui::lock_said)
         .filter(|_| current_gate == GateState::Locked);
+    // The key store kept something at a sign-out: the same screen, with what is true then.
+    let unfinished = s.signin.as_ref().is_some_and(super::Ui::sign_out_unfinished);
     let (standing, closed, block, words, dot) = if current_gate == GateState::KeyStoreUnavailable {
         (
             Standing::Locked,
             Closed {
                 title: "Files",
-                sub: Some("Can't read your keys"),
+                sub: Some(if unfinished { "Signing out isn't finished" } else { "Can't read your keys" }),
             },
-            keystore::block(&t),
-            "Not syncing \u{00B7} can't read your keys",
+            keystore::block(unfinished, &t),
+            if unfinished {
+                "Not syncing \u{00B7} signing out isn't finished"
+            } else {
+                "Not syncing \u{00B7} can't read your keys"
+            },
             Dot::Idle,
         )
     } else if is_locked {

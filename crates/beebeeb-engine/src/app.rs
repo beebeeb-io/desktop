@@ -551,6 +551,9 @@ impl<C: CredentialStores> Engine<C> {
             let turn = self.acct.session_generation();
             let refused_again = self.finish_refused_clear();
             let vault = self.vault_at_start(); // A clear cut short is finished first (`unfinished_sign_out`).
+            if !refused_again {
+                self.finish_forgotten_accounts();
+            }
             let present = matches!(vault.session_token(), Ok(Some(_)));
             self.set_auth_present(present);
             if refused_again {
@@ -602,6 +605,12 @@ impl<C: CredentialStores> Engine<C> {
         };
         let no_plan = unlocked && self.plan_known_none();
         gate::decide_gate(present || unlocked, unlocked, stored, no_plan)
+    }
+
+    /// The credential store kept something at the sign-out of the account in use, and [`Engine::recheck_gate`]
+    /// finishes it. Read without waiting.
+    pub fn sign_out_is_unfinished(&self) -> bool {
+        self.sign_out_unfinished.load(Ordering::SeqCst)
     }
 
     /// The window's gate buttons (Try again on the credential-store screen, Check again on the no-plan screen):
@@ -834,6 +843,7 @@ impl<C: CredentialStores> Engine<C> {
             .install_session(token)
             .map_err(|e| store::keychain_error("store session", e))?;
         self.forget_refused_clear_note();
+        self.drop_account_to_forget(&profile.user_id);
         if let Err(error) = vault.store_account_email(email) {
             tracing::warn!(%error, "could not store the account email (the session stays unnamed until the next start)");
             // An address already there can be another account's: it never stands beside this session. This account's own stays:

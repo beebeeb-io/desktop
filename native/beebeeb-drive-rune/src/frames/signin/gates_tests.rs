@@ -1,7 +1,7 @@
 //! w16-gates: the No plan buttons and the credential-store-unavailable card do what they say. The window runs on
 //! the shell's fixture engine with a sign-in source whose calls the test holds; the gate is forced.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use rune::{Env, Runtime};
 #[derive(Clone, Default)]
 struct Script {
     calls: Rc<RefCell<Vec<&'static str>>>,
+    unfinished: Rc<Cell<bool>>,
 }
 
 impl SignInSource for Script {
@@ -48,15 +49,21 @@ impl SignInSource for Script {
     fn recheck_gate(&mut self) {
         self.calls.borrow_mut().push("recheck_gate");
     }
+    fn sign_out_unfinished(&self) -> bool {
+        self.unfinished.get()
+    }
     fn sign_out_from_gate(&mut self) {
         self.calls.borrow_mut().push("sign_out");
     }
 }
 
 fn window(gate: GateState) -> (Arc<FixtureEngine>, Script, Runtime<State>) {
+    window_with(gate, Script::default())
+}
+
+fn window_with(gate: GateState, script: Script) -> (Arc<FixtureEngine>, Script, Runtime<State>) {
     let engine = Arc::new(FixtureEngine::ready());
     engine.set_gate(gate);
-    let script = Script::default();
     let mut state = state::init_with(Shell::fixture_on(engine.clone(), Arc::new(FakePlatform::default())));
     state.signin = Some(Ui::new(Box::new(script.clone())));
     let env = Env {
@@ -195,6 +202,27 @@ fn the_keystore_card_says_what_is_wrong_and_has_no_sign_out() {
     assert_eq!(says(&rt, "gate-btn-1-label"), "Get help");
     assert_eq!(says(&rt, "gate-btn-2-label"), "Quit");
     assert!(find(&rt, "gate-btn-3").is_none());
+}
+
+#[test]
+fn the_keystore_card_says_when_a_sign_out_is_not_finished() {
+    let script = Script::default();
+    script.unfinished.set(true);
+    let (_, script, mut rt) = window_with(GateState::KeyStoreUnavailable, script);
+    assert_eq!(says(&rt, "gate-title"), "Signing out isn't finished");
+    assert_eq!(
+        says(&rt, "gate-text"),
+        if cfg!(target_os = "macos") {
+            "macOS didn't remove your keys from the Keychain. Press Try again."
+        } else {
+            "Windows didn't remove your keys from Credential Manager. Press Try again."
+        }
+    );
+    assert_eq!(says(&rt, "gate-btn-0-label"), "Try again");
+    assert_eq!(says(&rt, "gate-btn-1-label"), "Get help");
+    assert_eq!(says(&rt, "gate-btn-2-label"), "Quit");
+    click(&mut rt, "gate-btn-0");
+    assert_eq!(*script.calls.borrow(), vec!["recheck_gate"]);
 }
 
 #[test]

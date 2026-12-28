@@ -1631,6 +1631,9 @@ impl<C: CredentialStores> Engine<C> {
     /// Sign out of `user_id` while it is parked: its server session ends (best effort, owed until it does), and its
     /// parked session and its key slot are forgotten. The current account and every other one stay as they are.
     /// The current account signs out through the plain sign-out.
+    ///
+    /// Once its session token is gone the account is signed out, also when the store kept something else of it: that
+    /// is noted, and the next start removes it (`unfinished_sign_out`).
     pub fn sign_out_parked_account(&self, user_id: &str) -> Result<(), SwitchRefused> {
         let store = self.parked_store(user_id).ok_or(SwitchRefused::NotOnThisPc)?;
         let token = store.load_session_token().map_err(|_| SwitchRefused::Store)?;
@@ -1649,13 +1652,22 @@ impl<C: CredentialStores> Engine<C> {
                 );
             });
         }
-        if cleared.is_err() || forgotten.is_err() {
+        let kept_something = cleared.is_err() || forgotten.is_err();
+        if kept_something
+            && !(matches!(store.load_session_token(), Ok(None)) && self.note_account_to_forget(user_id.trim()))
+        {
             return Err(SwitchRefused::Store);
         }
         self.unlist_parked(user_id.trim());
         self.forget_kept_marks_of(user_id);
         self.wipe_office_recovery_aside(user_id);
-        tracing::info!("account switch: an account signed in on this PC was signed out");
+        if kept_something {
+            tracing::warn!(
+                "account switch: the credential store kept something of a signed-out account; the next start removes it"
+            );
+        } else {
+            tracing::info!("account switch: an account signed in on this PC was signed out");
+        }
         self.publish();
         Ok(())
     }
@@ -1767,7 +1779,7 @@ impl<C: CredentialStores> Engine<C> {
         Ok(())
     }
 
-    fn parked_store(&self, user_id: &str) -> Option<C::Store> {
+    pub(super) fn parked_store(&self, user_id: &str) -> Option<C::Store> {
         Some(self.stores.for_account(self.identity, &parked_slot_name(user_id)?))
     }
 
@@ -1855,7 +1867,7 @@ fn park<S: AuthSecretStore, P: AuthSecretStore>(
 }
 
 /// Every item of a parked slot; every removal is tried.
-fn clear_parked<P: AuthSecretStore>(parked: &P) -> crate::keychain::AuthResult<()> {
+pub(super) fn clear_parked<P: AuthSecretStore>(parked: &P) -> crate::keychain::AuthResult<()> {
     #[allow(clippy::manual_try_fold)] // every removal must be tried, so the first error must not stop the loop
     let flags = LockFlag::ALL
         .into_iter()

@@ -576,6 +576,10 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
         }
     }
 
+    fn sign_out_unfinished(&self) -> bool {
+        self.engine.sign_out_is_unfinished()
+    }
+
     /// w16-gates: the no-plan screen's sign-out: the session as it is now, signed out by the engine's own call.
     fn sign_out_from_gate(&mut self) {
         self.sign_out_gate_as(false);
