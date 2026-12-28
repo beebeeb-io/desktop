@@ -17,8 +17,7 @@
 - **In a very large account** the app is quiet: when nothing changes, it reads much less of its own list.
 - **Less memory, and a later start is ready sooner (Windows).**
 - **"Discard my changes" keeps your words** until you close the file, with Restore beside them.
-- **After an unlock,** Files shows the folder you were in.
-- **What you put in a folder you shared** is asked about as soon as it is sent.
+- **After a lock,** a save you made just before it is known as yours: the next Save goes on without a question. Files shows the folder you were in.
 - **A folder shared with you** stands under Shared when you open it.
 - **Sync history** says "Put back from Trash" for what came back.
 
@@ -35,7 +34,10 @@
 
 <!-- lead: counts of the one test -->
 
-- Read and compiled, not tried by hand: the points under What's New and Bug Fixes / Hardening. The effect on memory and speed is not measured yet.
+- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.8, whole on the other side; a sheet saved, locked at once and saved again, also when it was closed and opened in between; words in an open cell and in a text over a lock; another device's version taken and the own words back with Restore; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; sharing from the app; a share that ended with a change not sent yet; signing out and in. Every step was right but the one below.
+- Seen by hand and not repaired yet, on Windows: a file deleted without a connection and put back from the Recycle Bin more than a minute later goes up as a new file, and its earlier versions stay in Trash.
+- Not measured yet: how much the app reads and how much memory it holds in a very large account.
+- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
 - Not verified: Linux on real hardware.
 
 ### Install / Update
@@ -123,7 +125,6 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 - Windows: less memory, and a later start is ready sooner.
 - "Discard my changes" keeps your words until you close the file.
 - After an unlock, Files shows the folder you were in.
-- What you put in a shared folder is asked about at once.
 - A shared folder stands under Shared, and Sync history says "Put back from Trash".
 - Messages at the bottom go by themselves.
 - A name typed at once in a new document is whole.
