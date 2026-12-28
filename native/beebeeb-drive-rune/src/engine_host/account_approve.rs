@@ -2,27 +2,32 @@
 //! [`EngineAccountSource`] (`account.rs`). The rules and the crypto are core's, run by the engine
 //! (`beebeeb_engine::app::bindings::approve_sign_in`); this file binds them to the window.
 //!
+//! Two ways, by the code the other device shows. A code of 8 takes the account's password too, and its request is asked
+//! of Beebeeb again for a second try. A code of 12 takes no password (core proves the account's key), and it is asked
+//! once: a request found with it is used again, and a lookup that is out is joined by a second press of the same code.
+//!
 //! In order:
 //! - The code page and the review (DW-A12, DW-A13): `find_sign_in_request` asks the engine for the request a code names
 //!   ([`Engine::find_sign_in_request_for`]); the page's press does it on a worker (`account_approve_look_up`) and the
-//!   window's poll takes the answer in, bounded by the engine client's 30 s. A code this PC already holds is answered
-//!   from that request with no network, and the review never asks Beebeeb whether a typed code is its own
-//!   (`account_approve_is_code_of`): Beebeeb counts every miss as a guess. Each request found gets an id of this PC's
-//!   own (`req-<n>`), never derived from the code.
+//!   window's poll takes the answer in: within the engine client's 30 s, or about a minute for a code of 12, which
+//!   waits for the other device. A code this PC already holds is answered from that request with no network, and the
+//!   review never asks Beebeeb whether a typed code is its own (`account_approve_is_code_of`): Beebeeb counts every
+//!   miss as a guess. Each request found gets an id of this PC's own (`req-<n>`), never derived from the code.
 //! - Approve (DW-A14): the press stamps the session and the account. Nothing is asked while a person's call may not
-//!   run (a locked screen, a closed vault, another session: [`Engine::sign_in_approval_allowed_for`]) or for an empty
-//!   password. Windows Hello is asked FIRST, with its own line ([`APPROVE_REASON`]); the password and the code wait in
-//!   wiped buffers while the prompt is up, and nothing leaves this PC before Windows says "verified". Then a worker
+//!   run (a locked screen, a closed vault, another session: [`Engine::sign_in_approval_allowed_for`]) or, with a code
+//!   of 8, for an empty password. Windows Hello is asked FIRST, with its own line ([`APPROVE_REASON`]); the password
+//!   and the code wait in wiped buffers while the prompt is up, and nothing leaves this PC before Windows says "verified". Then a worker
 //!   runs the engine's approval ([`Engine::approve_sign_in_for`]: core's step-up, the claim, and the relay that core
-//!   seals to the other device's key). Windows Hello not set up on this PC: no approval (it says so).
+//!   seals to the other device's key; with a code of 12 the proof of the key and the sealed keys). Windows
+//!   Hello not set up on this PC: no approval (it says so).
 //! - `approval_answer` hands each ending out once, with its request's id; an ending, or a Windows Hello answer, that
 //!   comes under another session or account is dropped, and a prompt still up for one is taken away. One exception:
 //!   an approval whose keys left (approved, or not known) and that ended under another turn of the SAME account (a
 //!   lock while it ran) is kept, and said as a toast once the window is open again on an account page: the review it
 //!   was for ended with the lock, and the other device is signed in all the same. A sign-out, a closed vault or
 //!   another account wipes it unsaid (as `account_twofactor.rs` does with backup codes).
-//! - A retry after an approval that did not get as far as the claim asks Beebeeb for the code's request again, and
-//!   goes on only when that request is the one the review shows (Beebeeb's facts, the expiry included, are the same);
+//! - A retry with a code of 8 after an approval that did not get as far as the claim asks Beebeeb for the code's
+//!   request again, and goes on only when that request is the one the review shows (Beebeeb's facts, the expiry included, are the same);
 //!   another one ends the review as expired, with no prompt and nothing sent.
 //!   `cancel_approval` while Windows Hello is up takes the prompt away, wipes the password and claims nothing; once
 //!   Windows said "verified" the approval is on its way and cannot be recalled.
@@ -36,7 +41,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use beebeeb_engine::app::bindings::approve_sign_in::{ApproveError, DenyHandle, FoundRequest, RequestFacts};
+use beebeeb_engine::app::bindings::approve_sign_in::{
+    ApproveError, DenyHandle, FoundRequest, RequestFacts, same_long_code,
+};
 use beebeeb_engine::signin::gate::GateState;
 use zeroize::Zeroizing;
 
@@ -65,7 +72,7 @@ struct Held {
     id: String,
     made_for: Stamp,
     shown: SignInRequest,
-    /// Core's request: taken by the approval when Windows Hello verified.
+    /// Core's request: taken by the approval when Windows Hello verified. One with a code of 12 stays here beside it.
     found: Option<FoundRequest>,
     /// The code, for a Deny (a worker borrows it) and for answering the same code again without asking Beebeeb.
     deny: Arc<DenyHandle>,
@@ -158,8 +165,12 @@ pub(super) struct ApproveCalls {
     /// as a toast once the window is open again (`account_approve_tell_late`). Wiped unsaid for another account, a
     /// sign-out or a closed vault.
     late: Option<(Stamp, Approval)>,
-    /// The number of the lookup that was started last, and its answer until the page takes it.
+    /// The number of the lookup that was started last.
     lookups: u64,
+    /// The look-ups that are out: the number, the stamp and the typed code of each.
+    asking: Vec<(u64, Stamp, Zeroizing<String>)>,
+    /// The look-up whose answer the page waits for, and that answer until the page takes it.
+    awaited: u64,
     looked: Option<Lookup>,
     /// The denial that is out, and how the last one ended until the page takes it.
     denying: Option<Denying>,
@@ -181,6 +192,8 @@ impl Default for ApproveCalls {
             approved_here: Vec::new(),
             late: None,
             lookups: 0,
+            asking: Vec::new(),
+            awaited: 0,
             looked: None,
             denying: None,
             denied: None,
@@ -200,6 +213,7 @@ impl ApproveCalls {
         if self.begun.as_ref().is_some_and(|begun| begun.made_for != *now) {
             self.begun = None;
         }
+        self.asking.retain(|(_, made_for, _)| made_for == now);
         self.ready.retain(|(made_for, _, _)| made_for == now);
         self.approved_here.retain(|(made_for, _)| made_for == now);
     }
@@ -246,22 +260,31 @@ fn approval_of(result: Result<(), ApproveError>) -> Approval {
         // This PC refused before the keys left (a lock, a sign-out, another sign-in; before the claim or, after it,
         // before the relay): nothing was approved. Back to the review.
         Err(ApproveError::NotSignedIn | ApproveError::Locked) => Approval::Cancelled,
-        Err(ApproveError::SessionEnded | ApproveError::RateLimited(_) | ApproveError::Refused) => Approval::Refused,
+        Err(
+            ApproveError::SessionEnded | ApproveError::RateLimited(_) | ApproveError::Refused | ApproveError::WrongCode,
+        ) => Approval::Refused,
     }
 }
 
+/// The product `client` names: the client itself ("drive"), or its first word ("Drive for Mac").
 fn product_of(client: Option<&str>) -> Option<&'static str> {
-    let client = client?.trim();
+    let first = client?.trim().split(' ').next()?;
     PRODUCTS
         .into_iter()
-        .find(|product| product.eq_ignore_ascii_case(client))
+        .find(|product| product.eq_ignore_ascii_case(first))
 }
 
 /// The request as the screen may show it: every string bounded by `SignInRequest::bounded`. The country is the
-/// two-letter code Beebeeb measured (as Devices and sessions shows it), never more; the time is this PC's.
-fn shown_of(id: &str, facts: &RequestFacts) -> SignInRequest {
-    let product: Option<&str> = product_of(facts.client.as_deref());
-    let app_name = product.or(facts.client.as_deref()).unwrap_or_default();
+/// two-letter code Beebeeb measured (as Devices and sessions shows it), never more; the time is this PC's. `long`: found
+/// with a code of 12, which any app of Beebeeb can show; without a known product the request is for Beebeeb itself.
+fn shown_of(id: &str, facts: &RequestFacts, long: bool) -> SignInRequest {
+    let client = facts.client.as_deref().map(str::trim).unwrap_or_default();
+    let known: Option<&str> = product_of(Some(client));
+    // The product's own name when the client is just that, else all it says ("Drive for Mac").
+    let app_name = known
+        .filter(|product| product.eq_ignore_ascii_case(client))
+        .unwrap_or(client);
+    let product = known.or(long.then_some("Beebeeb"));
     let app = match facts.client_version.as_deref() {
         Some(version) if !app_name.is_empty() => format!("{app_name} {version}"),
         _ => app_name.to_owned(),
@@ -335,7 +358,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                 } => {
                     // Held whichever press asked for it: the same code is not asked of Beebeeb again.
                     let lookup = self.account_approve_found(made_for, result);
-                    if serial == self.account_approve.lookups {
+                    self.account_approve.asking.retain(|(asked, _, _)| *asked != serial);
+                    if serial == self.account_approve.awaited {
                         self.account_approve.looked = Some(lookup);
                     }
                 }
@@ -441,7 +465,12 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     .held
                     .iter_mut()
                     .find(|held| held.id == id && held.made_for == made_for)
-                    .and_then(|held| held.found.take());
+                    .and_then(|held| {
+                        let found = held.found.take();
+                        // A request with a code of 12 stays for a second press: the code is not asked again.
+                        held.found = found.as_ref().and_then(FoundRequest::again);
+                        found
+                    });
                 let Some(found) = found else {
                     calls.begun = None;
                     calls.say(made_for, &id, Approval::Expired);
@@ -485,16 +514,29 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
     }
 
     /// The code a press on the code page looks up. `None`: Beebeeb is asked on a worker, and the answer comes through
-    /// [`Self::account_approve_lookup_answer`].
+    /// [`Self::account_approve_lookup_answer`]. A code of 12 that is being looked up is not asked again: the page waits
+    /// for the look-up that is out.
     pub(super) fn account_approve_look_up(&mut self, code: &str) -> Option<Lookup> {
         if let Some(known) = self.account_approve_known(code) {
             return Some(known);
         }
         let made_for = stamp(&self.engine);
         let calls = &mut self.account_approve;
-        calls.lookups += 1;
         calls.looked = None;
+        if let Some((serial, _, _)) = calls
+            .asking
+            .iter()
+            .find(|(_, asked_for, asked)| *asked_for == made_for && same_long_code(asked, code))
+        {
+            calls.awaited = *serial;
+            return None;
+        }
+        calls.lookups += 1;
         let serial = calls.lookups;
+        calls.awaited = serial;
+        calls
+            .asking
+            .push((serial, made_for.clone(), Zeroizing::new(code.to_owned())));
         let (engine, tx) = (self.engine.clone(), calls.tx.clone());
         // A copy that is wiped with the worker.
         let code = Zeroizing::new(code.to_owned());
@@ -514,12 +556,13 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             });
         if started.is_err() {
             log("account: could not start a thread for a lookup");
+            self.account_approve.asking.retain(|(asked, _, _)| *asked != serial);
             return Some(Lookup::Offline);
         }
         None
     }
 
-    /// The answer of the lookup that was started last, once.
+    /// The answer of the lookup the page waits for, once.
     pub(super) fn account_approve_lookup_answer(&mut self) -> Option<Lookup> {
         self.account_approve_take_in();
         self.account_approve.looked.take()
@@ -561,7 +604,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
     fn account_approve_found(&mut self, now: Stamp, result: Result<FoundRequest, ApproveError>) -> Lookup {
         let found = match result {
             Ok(found) => found,
-            Err(ApproveError::NotFound) => return Lookup::NotFound,
+            Err(ApproveError::NotFound | ApproveError::AlreadyHandled | ApproveError::Expired) => {
+                return Lookup::NotFound;
+            }
+            Err(ApproveError::WrongCode) => return Lookup::WrongCode,
             Err(ApproveError::Offline) => return Lookup::Offline,
             Err(_) => return Lookup::Refused,
         };
@@ -573,7 +619,13 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         calls.next_id += 1;
         let id = format!("req-{}", calls.next_id);
         let facts = found.facts();
-        let shown = shown_of(&id, &facts);
+        let mut shown = shown_of(&id, &facts, !found.wants_password());
+        if !found.wants_password() {
+            shown = shown.without_password();
+        }
+        if facts.same_network == Some(false) {
+            shown = shown.from_another_network();
+        }
         let unix_now = Utc::now().timestamp();
         let left = found.seconds_left(unix_now);
         calls.held.push(Held {
@@ -642,7 +694,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             Ok(()) => match self.account_approve.held(request, &now) {
                 None => Some(Approval::Expired),
                 Some(held) if !held.deny.code_matches(code) => Some(Approval::Expired),
-                Some(_) if password.is_empty() => Some(Approval::WrongPassword),
+                Some(held) if held.shown.wants_password() && password.is_empty() => Some(Approval::WrongPassword),
                 Some(_) => None,
             },
         };
@@ -651,8 +703,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             self.engine.wake_host();
             return;
         }
-        // A request whose last approval did not get as far as the claim was consumed by it: Beebeeb is asked for it
-        // again, on a worker (a code that is live is no guess). That answer is approved only when it is the request the
+        // A request with a code of 8 whose last approval did not get as far as the claim was consumed by it: Beebeeb is
+        // asked for it again, on a worker (a code that is live is no guess). That answer is approved only when it is the request the
         // review shows: what Beebeeb says about it now (the device, the place, the expiry) must be what it said then.
         let consumed = self
             .account_approve

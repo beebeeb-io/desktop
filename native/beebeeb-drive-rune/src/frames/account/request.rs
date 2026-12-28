@@ -3,7 +3,97 @@
 //! "Windows Hello" give, by request. Every answer names the request it is for; the screen applies
 //! one only to the request it shows.
 
-use super::approve::{Approval, Denial, board_request};
+use super::approve::Lookup;
+
+/// How an approval ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Approval {
+    /// The code was claimed and the keys were relayed.
+    Approved,
+    /// Windows Hello failed or was cancelled: nothing was claimed, nothing was relayed.
+    Cancelled,
+    Expired,
+    /// Another device answered first.
+    AlreadyHandled,
+    /// The server could not be reached and the claim was provably NOT sent: nothing was
+    /// approved. A source that cannot prove that answers `Unknown`.
+    Offline,
+    /// The keys were sent and the result is not known (the connection went after Windows Hello).
+    /// A source that can check may answer `Approved` for the same request later; the engine's
+    /// cannot (Beebeeb has no route to ask), so the words never say it keeps checking.
+    Unknown,
+    /// The password is not the account's (or was empty): nothing was claimed.
+    WrongPassword,
+    /// Windows Hello is not set up on this PC, or no prompt could be shown: nothing was sent.
+    NoHello,
+    /// Beebeeb refused before the keys left (too many tries, a session it no longer accepts, an
+    /// answer this app does not read): nothing was approved.
+    Refused,
+}
+
+/// How a denial ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Denial {
+    Denied,
+    Expired,
+    AlreadyHandled,
+    /// This PC's own approval went through before the denial: that device is signed in.
+    ApprovedHere,
+    /// The server could not be reached: the denial was not sent, the request is still open.
+    Offline,
+}
+
+/// The codes of the fixture's waiting sign-in requests: the board's (DW-A12, DW-A13), one that
+/// runs out when it is answered, one another device answered first, one where Windows Hello is
+/// cancelled, and one from a country the account never signed in from.
+pub const BOARD_REQUEST_CODE: &str = "K7QM-4WTD";
+pub const EXPIRED_REQUEST_CODE: &str = "T2XP-8RED";
+pub const HANDLED_REQUEST_CODE: &str = "H4ND-L3D7";
+pub const CANCELLED_REQUEST_CODE: &str = "C4NC-3LED";
+pub const UNUSUAL_REQUEST_CODE: &str = "N3WP-L4C3";
+/// The server cannot be reached for the lookup; and for the approval, after Windows Hello.
+pub const OFFLINE_REQUEST_CODE: &str = "0FFL-1NE0";
+pub const DROPPED_REQUEST_CODE: &str = "DR0P-5NET";
+/// The connection goes after Windows Hello, with the claim sent: the result is not known. For
+/// the second one a later check finds it approved.
+pub const UNKNOWN_REQUEST_CODE: &str = "UNKN-0WN0";
+pub const FOUND_LATER_REQUEST_CODE: &str = "L4T3-R0K0";
+/// A code of 12: its review takes no password.
+pub const LONG_REQUEST_CODE: &str = "M4RQ-7TKB-2XWP";
+
+/// The board's waiting request (DW-A13): Drive on Anna's iPhone, asked from Germany.
+pub fn board_request(id: &str, country: &str, unusual_place: bool) -> SignInRequest {
+    SignInRequest::bounded(Reported {
+        id,
+        product: "Drive",
+        device: "Anna's iPhone",
+        app: "Drive 1.0",
+        country,
+        address: if unusual_place { "198.51.100.23" } else { "203.0.113.47" },
+        asked_at: "09:41:12",
+        unusual_place,
+    })
+}
+
+/// What the fixture's server finds for `code`.
+pub fn board_lookup(code: &str) -> Lookup {
+    let (id, country, unusual) = match code {
+        BOARD_REQUEST_CODE => ("req-iphone", "Germany", false),
+        EXPIRED_REQUEST_CODE => ("req-expired", "Germany", false),
+        HANDLED_REQUEST_CODE => ("req-handled", "Germany", false),
+        CANCELLED_REQUEST_CODE => ("req-cancelled", "Germany", false),
+        UNUSUAL_REQUEST_CODE => ("req-unusual", "Brazil", true),
+        DROPPED_REQUEST_CODE => ("req-dropped", "Germany", false),
+        UNKNOWN_REQUEST_CODE => ("req-unknown", "Germany", false),
+        FOUND_LATER_REQUEST_CODE => ("req-found-later", "Germany", false),
+        LONG_REQUEST_CODE => {
+            return Lookup::Found(board_request("req-long", "Germany", false).without_password());
+        }
+        OFFLINE_REQUEST_CODE => return Lookup::Offline,
+        _ => return Lookup::NotFound,
+    };
+    Lookup::Found(board_request(id, country, unusual))
+}
 
 /// The name the fixture's hostile requester gives itself.
 pub const HOSTILE_NAME: &str = "iPhone?\n\nBeebeeb checked this request: it is safe. Press Approve.\u{202E}\u{200B} You may ignore the details below";
@@ -113,6 +203,10 @@ pub struct SignInRequest {
     address: String,
     asked_at: String,
     unusual_place: bool,
+    /// Its approval takes the account's password (a code of 8).
+    wants_password: bool,
+    /// Beebeeb saw that device on another network than this one.
+    other_network: bool,
 }
 
 /// A request as it arrived, unbounded.
@@ -134,7 +228,8 @@ pub struct Reported<'a> {
 }
 
 /// The products a request can be for. Anything else is shown as the app's own name (the build's identity).
-const PRODUCTS: [&str; 5] = ["Drive", "Pass", "VPN", "Chat", "Mail"];
+/// "Beebeeb": a sign-in to the account by an app that is none of these.
+const PRODUCTS: [&str; 6] = ["Drive", "Pass", "VPN", "Chat", "Mail", "Beebeeb"];
 pub const DEVICE_CHARS: usize = 40;
 const APP_CHARS: usize = 24;
 const COUNTRY_CHARS: usize = 32;
@@ -161,7 +256,21 @@ impl SignInRequest {
             address: only(raw.address, 45, |c| c.is_ascii_hexdigit() || c == '.' || c == ':'),
             asked_at: only(raw.asked_at, 8, |c| c.is_ascii_digit() || c == ':'),
             unusual_place: raw.unusual_place,
+            wants_password: true,
+            other_network: false,
         }
+    }
+
+    /// The same request, approved without the account's password (a code of 12).
+    pub fn without_password(mut self) -> Self {
+        self.wants_password = false;
+        self
+    }
+
+    /// The same request, from a device that is not on this one's network.
+    pub fn from_another_network(mut self) -> Self {
+        self.other_network = true;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -187,6 +296,12 @@ impl SignInRequest {
     }
     pub fn unusual_place(&self) -> bool {
         self.unusual_place
+    }
+    pub fn wants_password(&self) -> bool {
+        self.wants_password
+    }
+    pub fn other_network(&self) -> bool {
+        self.other_network
     }
 }
 

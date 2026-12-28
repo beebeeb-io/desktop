@@ -13,10 +13,11 @@
 //! Windows Hello. `begin_approval` asks the source to ask Windows; the answer comes back through
 //! [`poll`], and only while the wait it answers is still open.
 //!
-//! The password (D-P40-10: core requires the account's password step-up for an approval, after Windows Hello). Typed
-//! on the review in its own secure field (`Approve::password`, the passkey pane's widget), handed to the source once
-//! at Approve as a borrowed `Password` and wiped from the field at once; the source keeps one wiped copy while
-//! Windows Hello is up and uses it only after Windows said "verified". It is wiped with the flow, like the code.
+//! The password, for a code of 8 only (D-P40-10: core requires the account's password step-up for that approval, after
+//! Windows Hello); a code of 12 opens a review without it. Typed on the review in its own secure field
+//! (`Approve::password`, the passkey pane's widget), handed to the source once at Approve as a borrowed `Password` and
+//! wiped from the field at once; the source keeps one wiped copy while Windows Hello is up and uses it only after
+//! Windows said "verified". It is wiped with the flow, like the code.
 
 use crate::State;
 use crate::theme::tokens::Theme;
@@ -37,11 +38,18 @@ use super::{AccountUi, Dialog, Pane, icons};
 pub const CODE_KEY: &str = "acct-approve-code";
 /// The password field's own key on the review (focus, tests).
 pub const PASSWORD_KEY: &str = "acct-approve-password";
-/// A code is eight characters, shown as XXXX-XXXX.
+/// A code is 12 characters, shown as XXXX-XXXX-XXXX, or on some devices 8, shown as XXXX-XXXX.
 const CODE_CHARS: usize = 8;
+const LONG_CODE_CHARS: usize = 12;
+/// Room for the longest code with its hyphens (14), so tidying the text in place never moves it.
+const CODE_ROOM: usize = 16;
 const DIALOG_W: f32 = 440.0;
 
-pub use super::request::{Reported, SignInRequest};
+pub use super::request::{
+    Approval, BOARD_REQUEST_CODE, CANCELLED_REQUEST_CODE, DROPPED_REQUEST_CODE, Denial, EXPIRED_REQUEST_CODE,
+    FOUND_LATER_REQUEST_CODE, HANDLED_REQUEST_CODE, LONG_REQUEST_CODE, OFFLINE_REQUEST_CODE, Reported, SignInRequest,
+    UNKNOWN_REQUEST_CODE, UNUSUAL_REQUEST_CODE, board_lookup, board_request,
+};
 
 /// What looking up a code found.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -49,101 +57,19 @@ pub enum Lookup {
     Found(SignInRequest),
     /// Wrong, expired or already used: the server does not say which, and neither does the screen.
     NotFound,
+    /// The typed code is not the other device's: that device shows a new one.
+    WrongCode,
     Offline,
     /// Beebeeb did not look the code up (too many tries, a session it no longer accepts, an answer this app does
     /// not read): nothing was approved.
     Refused,
 }
 
-/// How an approval ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Approval {
-    /// The code was claimed and the keys were relayed.
-    Approved,
-    /// Windows Hello failed or was cancelled: nothing was claimed, nothing was relayed.
-    Cancelled,
-    Expired,
-    /// Another device answered first.
-    AlreadyHandled,
-    /// The server could not be reached and the claim was provably NOT sent: nothing was
-    /// approved. A source that cannot prove that answers `Unknown`.
-    Offline,
-    /// The keys were sent and the result is not known (the connection went after Windows Hello).
-    /// A source that can check may answer `Approved` for the same request later; the engine's
-    /// cannot (Beebeeb has no route to ask), so the words never say it keeps checking.
-    Unknown,
-    /// The password is not the account's (or was empty): nothing was claimed.
-    WrongPassword,
-    /// Windows Hello is not set up on this PC, or no prompt could be shown: nothing was sent.
-    NoHello,
-    /// Beebeeb refused before the keys left (too many tries, a session it no longer accepts, an
-    /// answer this app does not read): nothing was approved.
-    Refused,
-}
-
-/// How a denial ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Denial {
-    Denied,
-    Expired,
-    AlreadyHandled,
-    /// This PC's own approval went through before the denial: that device is signed in.
-    ApprovedHere,
-    /// The server could not be reached: the denial was not sent, the request is still open.
-    Offline,
-}
-
-/// The codes of the fixture's waiting sign-in requests: the board's (DW-A12, DW-A13), one that
-/// runs out when it is answered, one another device answered first, one where Windows Hello is
-/// cancelled, and one from a country the account never signed in from.
-pub const BOARD_REQUEST_CODE: &str = "K7QM-4WTD";
-pub const EXPIRED_REQUEST_CODE: &str = "T2XP-8RED";
-pub const HANDLED_REQUEST_CODE: &str = "H4ND-L3D7";
-pub const CANCELLED_REQUEST_CODE: &str = "C4NC-3LED";
-pub const UNUSUAL_REQUEST_CODE: &str = "N3WP-L4C3";
-/// The server cannot be reached for the lookup; and for the approval, after Windows Hello.
-pub const OFFLINE_REQUEST_CODE: &str = "0FFL-1NE0";
-pub const DROPPED_REQUEST_CODE: &str = "DR0P-5NET";
-/// The connection goes after Windows Hello, with the claim sent: the result is not known. For
-/// the second one a later check finds it approved.
-pub const UNKNOWN_REQUEST_CODE: &str = "UNKN-0WN0";
-pub const FOUND_LATER_REQUEST_CODE: &str = "L4T3-R0K0";
-
-/// The board's waiting request (DW-A13): Drive on Anna's iPhone, asked from Germany.
-pub fn board_request(id: &str, country: &str, unusual_place: bool) -> SignInRequest {
-    SignInRequest::bounded(Reported {
-        id,
-        product: "Drive",
-        device: "Anna's iPhone",
-        app: "Drive 1.0",
-        country,
-        address: if unusual_place { "198.51.100.23" } else { "203.0.113.47" },
-        asked_at: "09:41:12",
-        unusual_place,
-    })
-}
-
-/// What the fixture's server finds for `code`.
-pub fn board_lookup(code: &str) -> Lookup {
-    let (id, country, unusual) = match code {
-        BOARD_REQUEST_CODE => ("req-iphone", "Germany", false),
-        EXPIRED_REQUEST_CODE => ("req-expired", "Germany", false),
-        HANDLED_REQUEST_CODE => ("req-handled", "Germany", false),
-        CANCELLED_REQUEST_CODE => ("req-cancelled", "Germany", false),
-        UNUSUAL_REQUEST_CODE => ("req-unusual", "Brazil", true),
-        DROPPED_REQUEST_CODE => ("req-dropped", "Germany", false),
-        UNKNOWN_REQUEST_CODE => ("req-unknown", "Germany", false),
-        FOUND_LATER_REQUEST_CODE => ("req-found-later", "Germany", false),
-        OFFLINE_REQUEST_CODE => return Lookup::Offline,
-        _ => return Lookup::NotFound,
-    };
-    Lookup::Found(board_request(id, country, unusual))
-}
-
 /// What went wrong with the last press. Nothing was approved in any of these.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Problem {
     NotFound,
+    WrongCode,
     Offline,
     WrongPassword,
     NoHello,
@@ -151,6 +77,7 @@ pub enum Problem {
 }
 
 const NOT_FOUND: &str = "We could not find a waiting request with that code. Check it on the other device.";
+const WRONG_CODE: &str = "That code did not match. The other device shows a new one now. Type that one.";
 const OFFLINE: &str = "Beebeeb can't be reached. Nothing was approved.";
 const WRONG_PASSWORD: &str = "That is not your account's password. Nothing was approved.";
 const NO_HELLO: &str = concat!("Approving needs ", beebeeb_engine::unlock_name!(), ", which is not set up on ", beebeeb_engine::device_word!(), ". Nothing was approved.");
@@ -185,8 +112,7 @@ pub struct Approve {
 impl Default for Approve {
     fn default() -> Self {
         let mut code = TextEdit::new("").secure().revealed(true);
-        // Room for XXXX-XXXX, so tidying the text in place never moves it.
-        code.text.reserve(16);
+        code.text.reserve(CODE_ROOM);
         Self {
             code,
             password: super::form::secure(),
@@ -237,8 +163,9 @@ pub fn leave(ui: &mut AccountUi) {
     ui.approve = Approve::default();
 }
 
-/// Put the typed characters in the code's shape, in place: capitals and digits, eight of them, a
-/// hyphen after the fourth. A Backspace that removed the hyphen removes the character before it.
+/// Put the typed characters in the code's shape, in place: capitals and digits, 12 at most, a hyphen after the
+/// fourth, and one after the eighth once a ninth is there (a code of 8 ends without one). A Backspace that removed the
+/// hyphen at the end removes the character before it.
 fn tidy(a: &mut Approve) {
     let text = &mut a.code.text;
     let lost_hyphen = a.len_before == 5 && text.len() == 4 && !text.contains('-');
@@ -247,7 +174,10 @@ fn tidy(a: &mut Approve) {
     if lost_hyphen {
         text.pop();
     }
-    text.truncate(CODE_CHARS);
+    text.truncate(LONG_CODE_CHARS);
+    if text.len() > CODE_CHARS {
+        text.insert(CODE_CHARS, '-');
+    }
     if text.len() >= 4 {
         text.insert(4, '-');
     }
@@ -256,9 +186,9 @@ fn tidy(a: &mut Approve) {
     a.code.focus = text.len();
 }
 
-/// Whether the field holds a whole code.
+/// Whether the field holds a whole code, of 8 or of 12 characters, with its hyphens.
 fn whole(a: &Approve) -> bool {
-    a.code.text.len() == CODE_CHARS + 1
+    matches!(a.code.text.len(), 9 | 14)
 }
 
 /// The field changed: its shape, and whether it is now the code of the request under review.
@@ -317,6 +247,16 @@ fn looked_up(ui: &mut AccountUi, lookup: Lookup) -> Option<&'static str> {
         }
         Lookup::NotFound => {
             ui.approve.problem = Some(Problem::NotFound);
+            None
+        }
+        Lookup::WrongCode => {
+            let a = &mut ui.approve;
+            a.problem = Some(Problem::WrongCode);
+            // The code is used up: the field is empty for the new one, and has the keyboard.
+            a.code.clear();
+            a.code.text.reserve(CODE_ROOM);
+            a.len_before = 0;
+            a.code.focused = true;
             None
         }
         Lookup::Offline => {
@@ -644,6 +584,7 @@ fn code_well(a: &Approve, label: &'static str, index: usize, input_key: &'static
 fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
     problem.map(|p| match p {
         Problem::NotFound => NOT_FOUND,
+        Problem::WrongCode => WRONG_CODE,
         Problem::Offline => OFFLINE,
         Problem::WrongPassword => WRONG_PASSWORD,
         Problem::NoHello => NO_HELLO,
@@ -652,6 +593,9 @@ fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
 }
 
 const CODE_TITLE: &str = "Code on the other device";
+const CODE_SHAPE: &str = "12 characters, or 8 on some devices";
+/// Under the review of a request that takes no password.
+const SHARES: &str = "Approving shares the keys that unlock your data with that device, encrypted for it alone. Beebeeb can't read them.";
 
 /// The code's row: the scan symbol, its words and the field at the end (index 0 of its view).
 fn code_row(a: &Approve, key: &str, title: &'static str, desc: Option<&str>, error: bool, t: &Theme) -> El {
@@ -685,10 +629,10 @@ fn code_page(a: &Approve, inert: bool, t: &Theme) -> El {
             CODE_TITLE,
             grid::End::Field(code_well(a, CODE_TITLE, 9, "acct-approve-code-behind", false, true, t)),
         )
-        .description("Eight characters, shown as XXXX-XXXX.");
+        .description(CODE_SHAPE);
         grid::row("row-code", r, t)
     } else {
-        code_row(a, "row-code", CODE_TITLE, Some("Eight characters, shown as XXXX-XXXX."), error.is_some(), t)
+        code_row(a, "row-code", CODE_TITLE, Some(CODE_SHAPE), error.is_some(), t)
     };
     let note = if error.is_some() { None } else { Some("Or scan its QR code with your iPhone instead.") };
     let mut card = col().key("approve-card").w_full().gap(8.0).child(grid::group("group-code", None, vec![r], note, t));
@@ -738,7 +682,7 @@ fn password_group(a: &Approve, t: &Theme) -> El {
     let words = concat!(
         "Used only after ",
         beebeeb_engine::unlock_name!(),
-        " confirms it. Approving shares the keys that unlock your Drive and Pass data with that device, encrypted for it alone. Beebeeb can't read them."
+        " confirms it. Approving shares the keys that unlock your data with that device, encrypted for it alone. Beebeeb can't read them."
     );
     if wrong {
         col().key("approve-password-group")
@@ -861,6 +805,17 @@ fn review(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
             t,
         ));
     }
+    if request.other_network() {
+        body.push(grid::notice(
+            "notice-network",
+            grid::Notice {
+                tone: grid::NoticeTone::Error,
+                text: "That device is not on your network. If someone sent you its code, or asked you to approve it, choose Deny.".to_owned(),
+                action: None,
+            },
+            t,
+        ));
+    }
     if let Some(words) = match a.problem {
         Some(problem @ (Problem::Offline | Problem::NoHello | Problem::Refused)) => problem_words(Some(problem)),
         _ => None,
@@ -900,10 +855,12 @@ fn review(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
             fact(2, 1, &icons::FOLDER, "App", request.app().to_owned()),
             code_row(a, "row-dlg-code", "Code shown on that screen", None, false, t),
         ],
-        None,
+        (!request.wants_password()).then_some(SHARES),
         t,
     ));
-    body.push(password_group(a, t));
+    if request.wants_password() {
+        body.push(password_group(a, t));
+    }
     let (deny_b, approve_b) = review_foot(a, false, t);
     shell(
         ShellSpec {
@@ -926,7 +883,7 @@ fn hello(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
         "group-hello",
         None,
         vec![code_row(a, "row-dlg-code", "Code shown on that screen", None, false, t)],
-        Some("Approving shares your keys with that device. It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them."),
+        Some("Approving shares your keys with that device. It receives the keys that unlock your data, encrypted for it alone. Beebeeb can't read them."),
         t,
     )];
     let (deny_b, approve_b) = review_foot(a, true, t);
@@ -1035,7 +992,7 @@ fn expired(handled: bool, t: &Theme) -> El {
     } else {
         (
             "This request expired",
-            "Requests last 5 minutes. Nothing was approved. If it was you, ask for a new code on the other device.",
+            "Requests last only a few minutes. Nothing was approved. If it was you, ask for a new code on the other device.",
         )
     };
     result(title, words, Vec::new(), None, ("Done", to_account), t)
@@ -1047,7 +1004,7 @@ fn unsure(denying: bool, request: &SignInRequest, out: bool, t: &Theme) -> El {
     if denying {
         return result_out(
             "Not denied",
-            "Beebeeb can't be reached, so the request is still open. It closes by itself 5 minutes after it was asked.",
+            "Beebeeb can't be reached, so the request is still open. It closes by itself a few minutes after it was asked.",
             Vec::new(),
             Some(("Close", to_account)),
             ("Try again", |s: &mut State| deny(s)),
