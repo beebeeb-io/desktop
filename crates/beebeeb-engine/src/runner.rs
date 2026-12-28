@@ -1335,9 +1335,9 @@ async fn run(
                                         let (narrow, rows) = (outcome.narrow, outcome.rows);
                                         // One over everything, or a slow one, says why it ran. Counts only.
                                         if !narrow || took > Duration::from_secs(1) {
-                                            tracing::info!(why = ?why, narrow, rows, elapsed_ms, "placeholder passes ran");
+                                            tracing::info!(why = why as u8, narrow, rows, elapsed_ms, "placeholder passes ran");
                                         } else {
-                                            tracing::debug!(why = ?why, narrow, rows, elapsed_ms, "placeholder passes ran");
+                                            tracing::debug!(why = why as u8, narrow, rows, elapsed_ms, "placeholder passes ran");
                                         }
                                     }
                                 }

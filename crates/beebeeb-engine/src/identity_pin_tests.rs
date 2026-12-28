@@ -117,6 +117,16 @@ const LITERALS_ALLOWED: &[(&str, &[&str], &str)] = &[
         "the native shell's one identity file",
     ),
     (
+        "native/beebeeb-drive-rune/src/engine_host/account_approve.rs",
+        &["Beebeeb"],
+        "the product a sign-in request is for when the app that asks is none of the named ones: words on the review",
+    ),
+    (
+        "native/beebeeb-drive-rune/src/frames/account/request.rs",
+        &["Beebeeb"],
+        "the same name in the list of products a request may be shown for",
+    ),
+    (
         "native/beebeeb-drive-rune/src/frames/backups/source.rs",
         &["Beebeeb"],
         "the FIXTURE source's stand-in for 'the sync folder is not a backup folder' (no disk, no engine); the \

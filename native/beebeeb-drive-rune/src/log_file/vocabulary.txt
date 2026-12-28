@@ -107,7 +107,6 @@ back-off
 backed-up
 backend
 backing
-backstop
 backup
 backup_unknown_kept
 backups
@@ -323,7 +322,6 @@ delete
 delete_count
 deleted
 deletes
-deletion
 delivered
 depth
 descendant
@@ -438,8 +436,6 @@ failures
 fallback
 falling
 feed
-feednamed
-feedunknown
 fetch
 fetch_data_callback
 fetch_ms
@@ -1239,7 +1235,6 @@ skipped_gone
 skipping
 skips
 sleep
-slept
 slides
 slow
 small
@@ -1352,7 +1347,6 @@ thumbnailprovider
 thumbnails
 tick
 ticks
-tickwork
 tiles
 time
 timed

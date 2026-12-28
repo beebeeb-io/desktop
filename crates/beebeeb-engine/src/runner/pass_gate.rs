@@ -91,7 +91,10 @@ pub struct PassOutcome {
 }
 
 /// Why the passes run this tick; `None` from [`PassGate::due`] when they do not.
+///
+/// The log says it as a number (`why=`), as they stand here from 0: a word of it would not be in the log's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum RunWhy {
     /// First tick of this run, the follow-up of a change, or the last run left work and its wait is over.
     Owed,

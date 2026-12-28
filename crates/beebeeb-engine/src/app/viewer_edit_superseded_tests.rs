@@ -175,6 +175,14 @@ fn landed(rig: &Rig, op_id: &str, version: i64) {
              SELECT write_id, file_id, {version}, 9999999999 FROM operation_queue WHERE op_id = '{op_id}'"
         ))
         .unwrap();
+    // As a landing does: what was queued after it for the file goes on from its version.
+    rig.db
+        .test_execute(&format!(
+            "UPDATE operation_queue SET base_version = {version}
+             WHERE file_id = (SELECT file_id FROM operation_queue WHERE op_id = '{op_id}')
+               AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = '{op_id}')"
+        ))
+        .unwrap();
     rig.db
         .test_execute(&format!("DELETE FROM operation_queue WHERE op_id = '{op_id}'"))
         .unwrap();

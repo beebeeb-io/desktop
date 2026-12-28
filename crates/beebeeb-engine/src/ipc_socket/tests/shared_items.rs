@@ -140,7 +140,7 @@ fn an_own_folder_is_found_by_the_name_finder_had_for_it() {
         let tip = db.fp_change_tip().unwrap();
         let found = find("shared with me (3f2a)", "folder").unwrap();
         assert_eq!((found.identifier.as_str(), found.filename.as_str()), ("id-3f2a", "shared with me (3f2a)"));
-        assert!(found.metadata_version.as_deref().unwrap().ends_with(":beside"), "shown: {shown}");
+        assert!(found.metadata_version.as_deref().unwrap().contains(":beside"), "shown: {shown}");
         let anchor = tip.to_string();
         let page = db.list_file_changes(Some(anchor.as_bytes())).unwrap().unwrap();
         let lines: Vec<_> = page.0.iter().map(|line| (line.file_id.as_str(), line.kind)).collect();

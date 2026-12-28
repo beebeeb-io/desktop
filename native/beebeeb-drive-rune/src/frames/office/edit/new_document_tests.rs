@@ -104,6 +104,7 @@ fn has(rt: &Runtime<crate::State>, key: &str) -> bool {
 
 fn open(rt: &mut Runtime<crate::State>, kind: Option<Kind>) {
     assert!(begin(&mut rt.state, kind, Some("folder1".into())), "opens over Files");
+    rt.invalidate();
     rt.frame(0.0);
 }
 

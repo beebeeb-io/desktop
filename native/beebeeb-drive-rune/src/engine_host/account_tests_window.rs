@@ -56,7 +56,8 @@ fn toast_says(rt: &Runtime<State>, words: &str) -> bool {
 
 /// The Account page has read the account: the email row says whose it is.
 fn account_loaded(rt: &Runtime<State>) -> bool {
-    text(rt, "row-account-email-value") == FIRST
+    // The address stands there while the page is still read: the plan's line comes with the answer.
+    text(rt, "row-account-email-value") == FIRST && has(rt, "summary-account-plan-title")
 }
 
 /// A device row (`dev-<n>`, its `-title`) is drawn for this device name.
