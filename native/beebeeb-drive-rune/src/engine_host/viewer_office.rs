@@ -1166,11 +1166,8 @@ impl OfficeView {
         // The offer is answered with this session.
         self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
-            tap.not_clean();
             // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
-            if let Some(host) = self.host.get_mut() {
-                host.set_flush_sink(tap.sink(false));
-            }
+            tap.not_clean();
         }
     }
 
@@ -1188,7 +1185,7 @@ impl OfficeView {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
         let tap = recovery::Tap::new(recovery, file_id, base);
         if let Some(host) = self.host.get_mut() {
-            host.set_flush_sink(tap.sink(true));
+            host.set_flush_sink(tap.sink());
         }
         self.tap = Some(tap);
     }
@@ -1712,6 +1709,33 @@ impl OfficeView {
         }
     }
 
+    /// What is typed goes on from version `base` ([`recovery::Tap::based_on`]). Typed past the last save: a fresh snapshot
+    /// is asked, so the draft on this PC names that version too.
+    pub(crate) fn went_on_from(&mut self, base: i64) {
+        let Some(tap) = &mut self.tap else {
+            return;
+        };
+        if !(tap.based_on(base) && tap.typed_on()) || self.offer_waits() || !self.can_edit() {
+            return;
+        }
+        if let Some(host) = self.host.get_mut() {
+            let _ = host.save_bytes(Purpose::Snapshot);
+        }
+    }
+
+    /// A save that was stored here became no version: what it holds is unsaved again. Not while an earlier draft is
+    /// offered: that is the one draft this PC keeps of the file.
+    pub(crate) fn save_undone(&mut self) {
+        if self.offer_waits() {
+            return;
+        }
+        if let Some(tap) = &mut self.tap {
+            tap.not_clean();
+        }
+        // No content is the saved one any more: the id says nothing here.
+        self.save_answered(0, SaveAnswer::NotLanded);
+    }
+
     /// The editor's next answer, if any arrived (and none is being kept for the pixels of its key: [`OfficeView::held_for`]).
     pub(crate) fn next_answer(&mut self) -> Option<EditAnswer> {
         self.pump_edit();
@@ -1796,11 +1820,8 @@ impl OfficeView {
                 HostEdit::Restored { at } => {
                     let content = self.held.replace(0);
                     if let Some(tap) = &mut self.tap {
-                        tap.helper_restarted();
                         // The flush stamps nothing from here: the restarted ids mean nothing against a saved version.
-                        if let Some(host) = self.host.get_mut() {
-                            host.set_flush_sink(tap.sink(false));
-                        }
+                        tap.helper_restarted();
                     }
                     self.edit_out.push_back(EditAnswer::Restored { at, content });
                 }

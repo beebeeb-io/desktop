@@ -2695,6 +2695,89 @@ fn a_restore_saves_from_the_blobs_version_so_a_newer_one_conflicts() {
     assert!(e.engine.s().stored.is_empty());
 }
 
+/// "Save as a new version anyway" answers the question about a restored draft's version once: the save after it goes on
+/// from the version it became.
+#[test]
+fn after_save_as_a_new_version_the_next_save_goes_on_from_it() {
+    use crate::frames::viewers::source::Settled;
+    let engine = TestEngine::new(&[("f1", "Invented.docx", 64)]);
+    engine
+        .s()
+        .blobs
+        .insert("f1".into(), (86_400 * 100, 2, b"KEPT".to_vec()));
+    let mut e = editor_over(engine, "Invented.docx");
+    assert!(e.source.office_restore("f1"));
+    e.fake.set(open_state(OfficeKind::Docx));
+    e.source.poll("f1");
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK restored", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Conflict(_)), "{settled:?}");
+
+    assert!(matches!(e.source.resolve_document("f1", Keep::Mine), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK mine", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { version: 4, .. }), "{settled:?}");
+
+    assert!(matches!(e.source.save_document("f1", 4), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK next", 5);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { version: 5, .. }), "{settled:?}");
+    assert_eq!(
+        e.engine.s().stored,
+        vec![
+            ("f1".to_string(), b"PK mine".to_vec(), 3),
+            ("f1".to_string(), b"PK next".to_vec(), 4),
+        ]
+    );
+}
+
+/// Typed on while a save was on its way: once it landed, a fresh snapshot is asked and the draft names the new version, so
+/// a Restore of it is saved without a question.
+#[test]
+fn what_is_typed_after_a_landing_is_kept_with_the_new_version() {
+    use beebeeb_engine::app::office_recovery::split_content_id;
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 3 }));
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK first", 2);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 3, .. }), "{settled:?}");
+
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    {
+        let mut s = e.engine.s();
+        s.versions.insert("f1".into(), 4);
+        s.own = true;
+        s.landed = Some(4);
+    }
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 4 }), "{settled:?}");
+    assert_eq!(e.fake.asked_count("save"), 2, "a fresh snapshot is asked");
+    e.fake.answer(HostEdit::Saved {
+        id: e.fake.id_of("save"),
+        purpose: Purpose::Snapshot,
+        revision: 3,
+        content: 3,
+        bytes: Zeroizing::new(b"TYPED-SINCE".to_vec()),
+    });
+    let _ = e.source.poll_edit("f1");
+    let kept = e.engine.s().blobs.get("f1").cloned().expect("the draft is kept");
+    assert_eq!(kept.1, 4, "from the version the save became");
+    let plain = Zeroizing::new(kept.2);
+    assert_eq!(split_content_id(&plain), (None, &b"TYPED-SINCE"[..]));
+}
+
 #[test]
 fn a_landed_save_deletes_the_blob() {
     let mut e = editor("Invented.docx", false);
@@ -3007,6 +3090,45 @@ fn a_lock_of_the_screen_holds_the_open_editor_and_the_same_lock_opening_takes_it
     let settled = until_settled(&mut e.source, "f1", || {});
     assert!(matches!(settled, Settled::Saved { .. }), "{settled:?}");
     assert_eq!(e.engine.s().stored.len(), 1, "one version stored");
+}
+
+/// A save on its way when the screen locks lands during the lock: after the unlock the landing is said, the file's copy is
+/// not read for it, and the next save is made from the landed version.
+#[test]
+fn a_save_that_landed_during_a_lock_of_the_screen_is_said_and_the_next_one_does_not_ask() {
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 3 }));
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK first", 2);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 3, .. }), "{settled:?}");
+    let fetches = e.engine.s().fetches;
+
+    e.engine.lock_the_screen();
+    assert_eq!(e.source.poll("f1"), None);
+    {
+        let mut s = e.engine.s();
+        s.versions.insert("f1".into(), 4);
+        s.own = true;
+        s.landed = Some(4);
+    }
+    e.engine.open_the_screen();
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 4 }), "{settled:?}");
+    assert_eq!(e.engine.s().fetches, fetches, "the document was not read again");
+
+    e.engine.s().save_says = None;
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK second", 3);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { version: 5, .. }), "{settled:?}");
+    assert_eq!(e.engine.s().stored, vec![("f1".to_string(), b"PK second".to_vec(), 4)]);
 }
 
 /// What a lock of the screen does not hold: a closed vault (the key is gone) ends the document as it always did, also
