@@ -1319,6 +1319,10 @@ async fn run(
                                         outcome
                                     },
                                 );
+                                // One over everything held every row; they are dropped by now.
+                                if ran.as_ref().is_some_and(|(_, outcome)| !outcome.narrow) {
+                                    crate::give_back::after("passes");
+                                }
                                 (gate, feed, ran, changed, took)
                             })
                             .await

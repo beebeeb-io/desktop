@@ -906,6 +906,7 @@ async fn sync_tick_pull(
                 bridge.db().mark_envelope_heal_done()?;
             }
             applied_item_ids.extend(applied);
+            give_back_after_list().await;
             return Ok(SyncTickOutcome {
                 conflicts,
                 applied_item_ids: dedupe(applied_item_ids),
@@ -944,6 +945,7 @@ async fn sync_tick_pull(
                         bridge.db().mark_envelope_heal_done()?;
                     }
                     applied_item_ids.extend(applied);
+                    give_back_after_list().await;
                     return Ok(SyncTickOutcome {
                         conflicts,
                         applied_item_ids: dedupe(applied_item_ids),
@@ -1630,6 +1632,13 @@ pub(super) async fn bootstrap_from_snapshot(
     }
     applied.extend(ingested?);
     Ok(applied)
+}
+
+/// The server's list and what was made of it are dropped: the memory they took goes back. Off the async workers.
+async fn give_back_after_list() {
+    if let Err(error) = tokio::task::spawn_blocking(|| crate::give_back::after("list")).await {
+        tracing::debug!(%error, "memory not given back");
+    }
 }
 
 /// RE-a: `bootstrap_from_snapshot` after its fetch: the prepare (decrypt) pass, then the ingest, reporting to

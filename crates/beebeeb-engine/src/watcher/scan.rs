@@ -749,6 +749,8 @@ pub fn scan_tick(
                 opened_count = memo.classified + memo.folders_opened,
                 "enumeration scan: full walk ended"
             );
+            // What the walk held is dropped; `scan_loop` runs this off the async workers.
+            crate::give_back::after("walk");
         }
         return;
     }
