@@ -1256,7 +1256,58 @@ fn new_document_creates_the_file_and_opens_it() {
     }
 }
 
-fn new_document_opens(held: i64, shown: u32) {
+/// The first save of a new document whose upload landed only after it was opened: that landing is the version the save is
+/// made from, never another one that came first.
+#[test]
+fn the_first_save_of_a_new_document_waits_for_its_own_landing() {
+    use crate::frames::viewers::source::Settled;
+    let (mut source, engine, fake) = new_document_opens(0, 1);
+    engine.s().versions.insert("new1".into(), 1);
+    engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 1 }));
+    assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working));
+    source.poll("new1");
+    fake.saved(b"PK first words", 1);
+    let settled = until_settled(&mut source, "new1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 1, .. }), "{settled:?}");
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        source.poll("new1");
+        let said = source.settled("new1");
+        assert!(said.is_none(), "nothing is said before the save landed: {said:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine.s().versions.insert("new1".into(), 2);
+    engine.s().landed = Some(2);
+    let settled = until_settled(&mut source, "new1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 2 }), "{settled:?}");
+}
+
+/// "Save as a new version anyway" is made from the version the file is at: its upload is not asked about again.
+#[test]
+fn a_save_over_another_version_waits_for_its_own_landing() {
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 5);
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 5 }));
+    assert!(matches!(e.source.resolve_document("f1", Keep::Mine), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK mine", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 5, .. }), "{settled:?}");
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        e.source.poll("f1");
+        let said = e.source.settled("f1");
+        assert!(said.is_none(), "nothing is said before the save landed: {said:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.engine.s().versions.insert("f1".into(), 6);
+    e.engine.s().landed = Some(6);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 6 }), "{settled:?}");
+}
+
+fn new_document_opens(held: i64, shown: u32) -> (EngineViewerSource<TestEngine>, Arc<TestEngine>, Fake) {
     let fake = Fake::default();
     let template = Fake::default();
     let engine = TestEngine::new(&[]);
@@ -1296,6 +1347,7 @@ fn new_document_opens(held: i64, shown: u32) {
     assert_eq!(edits.lock().unwrap().len(), 1);
     fake.set(pages(1));
     assert!(source.poll("new1").is_some() && source.can_edit("new1"));
+    (source, engine, fake)
 }
 
 /// v3 bug 2 (DW-1558): the new file's copy on this PC is not readable yet (queued, not on disk). The editor opens on

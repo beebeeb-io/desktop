@@ -673,6 +673,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 settle(saved, id, name)
             };
+            // The version this save is made from: what its landing is told apart by ([`Unconfirmed::base`]).
+            let mut from = base;
             let end = match how {
                 // A document made here, opened before its upload landed: saved from the version that upload became (a
                 // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
@@ -681,10 +683,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     match engine.edit_facts(session, &id, epoch) {
                         // Not sent by this version: there is no landing to wait for, and the save is stored with it.
                         Some(now) if now.only_here => {
-                            settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name)
+                            from = now.version;
+                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
                         }
                         Some(now) if now.version > 0 => {
-                            settle(engine.save_office(session, &id, &bytes, base.max(1), epoch), &id, &name)
+                            from = base.max(1);
+                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
                         }
                         Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
                         None => (Settled::Failed, None),
@@ -693,7 +697,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 How::Save => settle(engine.save_office(session, &id, &bytes, base, epoch), &id, &name),
                 // Mine becomes the newest version: saved from the version the file is at now.
                 How::Mine => match engine.edit_facts(session, &id, epoch) {
-                    Some(now) => settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name),
+                    Some(now) => {
+                        from = now.version;
+                        settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
+                    }
                     None => (Settled::Failed, None),
                 },
                 // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
@@ -744,7 +751,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
-                            base,
+                            base: from,
                             session,
                             epoch,
                             pressed_at,
