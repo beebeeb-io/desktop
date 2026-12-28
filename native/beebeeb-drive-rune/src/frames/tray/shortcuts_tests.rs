@@ -382,10 +382,12 @@ fn hide_quit_and_new_slide_say_what_works_on_a_mac() {
     assert_eq!(said("Quit Beebeeb"), "\u{2318}Q");
     assert_eq!(said("New slide"), "ribbon: Home");
     for (name, home) in rows() {
-        assert!(
-            *name == "Minimize" || !shortcuts::os_text(home).contains("\u{2318}M"),
-            "{name}: {home}"
-        );
+        // The key itself, not a name that begins with its letter (Zoom out's "Minus").
+        let keys = shortcuts::os_text(home);
+        let takes_m = keys
+            .split(|c: char| !(c.is_alphanumeric() || c == '\u{2318}'))
+            .any(|key| key == "\u{2318}M");
+        assert!(*name == "Minimize" || !takes_m, "{name}: {home}");
     }
 }
 

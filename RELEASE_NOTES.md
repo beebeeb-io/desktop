@@ -65,7 +65,11 @@
 
 ### Verification
 
-<!-- lead: counts of the one test -->
+- Tests on macOS, on the final code: the sync engine's library 4285 pass / 0 fail (`test result: ok. 4285 passed`), with its other tests 4419 pass / 0 fail, app 4584 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4469 pass / 0 fail, app 4341 pass / 0 fail. On Windows: sync engine 4321 pass / 0 fail, two of them at the second try.
+- By hand on a Mac, with two test accounts: a new document typed in and saved, also with a lock of the app before the first save, and the rest of the list for a Mac. Every step was right.
+- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.7 and over a quit, whole on the other side both times; a sheet and a received text changed and saved; text typed while the app locked, back after a quit and an unlock; files and folders deleted, moved and put back from the Recycle Bin; sharing from the app; a start with a damaged list on the PC; signing out and in.
+- Seen by hand and not repaired yet, on Windows: a folder you empty and delete at once can come back empty, one of nine downloaded files that came back from the Recycle Bin had no green mark, and Beebeeb can ask a few minutes later than before whether to share a folder you moved into a shared one.
+- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes.
 
 - Not verified: Linux on real hardware.
 
