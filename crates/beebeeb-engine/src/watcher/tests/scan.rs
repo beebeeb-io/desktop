@@ -384,3 +384,119 @@ fn win32_a_file_written_over_a_path_deleted_here_is_sent_once_the_trash_lands() 
 
     assert_uploading_row(&db, "Edit me.docx", 17);
 }
+
+/// A row of an online-only file in My files that no fetch wrote into.
+fn online_only_row(db: &StateDb, id: &str, path: &str, size: i64) {
+    db.upsert_file_with_contract(
+        &crate::state_db::FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: size,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: crate::state_db::ItemKind::File,
+        },
+        |contract| contract.item_kind = crate::state_db::ItemKind::File,
+    )
+    .unwrap();
+    db.test_execute(&format!(
+        "UPDATE files SET local_hash = NULL, fetched_min_version = 0, fetched_hash = NULL WHERE file_id = '{id}'"
+    ))
+    .unwrap();
+}
+
+/// What a walk decides for a file at `rel` that its listing shows as online only and `len` long.
+fn settled_by_listing(db: &StateDb, rel: &str, len: u64, whole: bool) -> bool {
+    let row = row_seen_at(db, rel).expect("a row at the place");
+    ByListing::before_walk(db, whole).settles(db, rel, true, len, row.online_only)
+}
+
+/// A whole walk settles an online-only file from its listing and its row, and only when the two say the same for certain.
+#[test]
+fn a_walk_settles_an_online_only_file_from_its_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (db, _bridge) = test_bridge(&temp.path().join("state.db"));
+    online_only_row(&db, "id-a", "docs/a.txt", 7);
+
+    assert!(!settled_by_listing(&db, "docs/a.txt", 7, true), "no place is known yet");
+    db.full_walk_ended(true).unwrap();
+    assert!(settled_by_listing(&db, "docs/a.txt", 7, true));
+    assert!(!settled_by_listing(&db, "docs/a.txt", 8, true), "another length");
+    assert!(!settled_by_listing(&db, "docs/a.txt", 7, false), "a pass over named paths");
+    let row = row_seen_at(&db, "docs/a.txt").unwrap();
+    assert_eq!(db.file_row_stamp_by_path("docs/a.txt").unwrap(), Some(row.stamp));
+    assert!(
+        !ByListing::before_walk(&db, true).settles(&db, "docs/a.txt", false, 7, row.online_only),
+        "its bytes are here"
+    );
+
+    online_only_row(&db, "id-tmp", "docs/a.tmp", 7);
+    assert_eq!(
+        settled_by_listing(&db, "docs/a.tmp", 7, true),
+        !crate::engine_bridge::is_ignored_finder_name("a.tmp"),
+        "a name that is left out"
+    );
+    online_only_row(&db, "id-lock", "docs/~$a.docx", 7);
+    assert!(!settled_by_listing(&db, "docs/~$a.docx", 7, true), "a name that is left out");
+
+    for held in ["fetched_min_version = 1", "fetched_min_version = -1", "status = 'local'", "status = 'trashing'"] {
+        online_only_row(&db, "id-b", "docs/b.txt", 7);
+        assert!(settled_by_listing(&db, "docs/b.txt", 7, true));
+        db.test_execute(&format!("UPDATE files SET {held} WHERE file_id = 'id-b'")).unwrap();
+        assert!(!settled_by_listing(&db, "docs/b.txt", 7, true), "a row with {held}");
+        db.delete_file("id-b").unwrap();
+    }
+
+    online_only_row(&db, "id-a2", "docs/a.txt", 7);
+    assert!(!settled_by_listing(&db, "docs/a.txt", 7, true), "two rows at the path");
+}
+
+/// While a rename waits, only the place it left is looked at.
+#[test]
+fn a_walk_looks_at_the_place_a_pending_rename_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let (db, _bridge) = test_bridge(&temp.path().join("state.db"));
+    db.full_walk_ended(true).unwrap();
+    online_only_row(&db, "id-a", "a.txt", 7);
+    online_only_row(&db, "id-b", "b.txt", 7);
+    assert!(!db.any_place_waits().unwrap());
+    db.enqueue_operation(&crate::state_db::PendingOperation {
+        op_id: "rename-op".into(),
+        kind: OperationKind::RenameFile,
+        file_id: Some("id-c".into()),
+        parent_id: None,
+        target_path: Some("c.txt".into()),
+        metadata_json: Some(r#"{"local_rename":true,"vacated_path":"a.txt"}"#.into()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 8,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    assert!(db.any_place_waits().unwrap());
+    assert!(!settled_by_listing(&db, "a.txt", 7, true));
+    assert!(settled_by_listing(&db, "b.txt", 7, true));
+}
+
+/// The listing says "online only" with both bits: a placeholder, and not all of its bytes here.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_listing_says_online_only_with_both_bits() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("a.txt");
+    fs::write(&file, b"seven b").unwrap();
+    let mut stamp = DiskStamp::of(&fs::metadata(&file).unwrap());
+    for (attributes, online_only) in [(0x0040_0400, true), (0x0040_0000, false), (0x400, false), (0x20, false)] {
+        stamp.attributes = attributes;
+        assert_eq!(stamp.is_online_only(), online_only, "{attributes:#x}");
+    }
+}

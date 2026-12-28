@@ -60,6 +60,21 @@ impl DiskStamp {
         Some(self.inode_and_change.0)
     }
 
+    /// The entry is a placeholder and not all of its bytes are on this PC, as its folder's listing says. Asked only of a
+    /// stamp from a listing. Always `false` off Windows.
+    pub fn is_online_only(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+            const REPARSE_POINT: u32 = 0x400;
+            self.attributes & RECALL_ON_DATA_ACCESS != 0 && self.attributes & REPARSE_POINT != 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// The file is as `seen` recorded it. On Windows a stamp without its identity is never unchanged.
     pub fn unchanged_since(&self, seen: &DiskStamp) -> bool {
         self.unchanged_on(seen, cfg!(target_os = "windows"))
@@ -325,7 +340,7 @@ impl Entries {
     pub(super) fn saw(&mut self, file: &std::path::Path, disk: &DiskStamp, row: u64) {
         use crate::unknown_check::{EntryIdentity, entry_identity_at};
         let Some(id) = disk.entry_id() else { return };
-        if self.0.get(&id).is_some_and(|(seen, item)| *seen == row && item.is_some()) {
+        if self.knows(disk, row) {
             return;
         }
         match entry_identity_at(file) {
@@ -333,6 +348,13 @@ impl Entries {
             EntryIdentity::NotPlaceholder => self.0.insert(id, (row, None)),
             EntryIdentity::Nameless | EntryIdentity::Unreadable => self.0.remove(&id),
         };
+    }
+
+    /// Whether the entry listed as `disk` was asked while the row stamp at its place was `row`, and named an item.
+    pub(super) fn knows(&self, disk: &DiskStamp, row: u64) -> bool {
+        disk.entry_id()
+            .and_then(|id| self.0.get(&id))
+            .is_some_and(|(seen, item)| *seen == row && item.is_some())
     }
 
     /// The item the entry of the file `id` named while the row stamp at its place was `row`; `Some(None)`: it was an
@@ -351,6 +373,54 @@ impl Entries {
     }
 }
 
+/// Which files a walk settles from their listing and their row alone, without a look at the file itself: online-only files
+/// whose row says the same. It is what `classify_local_path_verdict` finds for them, without its opens.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ByListing {
+    /// The walk goes over the whole tree, and an earlier one learned the place of every item.
+    plain_walk: bool,
+    /// Some place waits for a rename or for the removal of an original: each path is asked.
+    waits: bool,
+}
+
+impl ByListing {
+    /// Asked once, before the walk. `whole`: it goes over the whole tree.
+    pub(super) fn before_walk(db: &crate::state_db::StateDb, whole: bool) -> Self {
+        Self {
+            plain_walk: whole && db.places_known().unwrap_or(false),
+            waits: db.any_place_waits().unwrap_or(true),
+        }
+    }
+
+    /// The same once this walk found a rename itself.
+    pub(super) fn or_waits(self, waits: bool) -> Self {
+        Self {
+            waits: self.waits || waits,
+            ..self
+        }
+    }
+
+    /// Whether the file at `rel`, `len` long in its listing, is settled. `listed_online_only`:
+    /// [`DiskStamp::is_online_only`]; `row_online_only`: [`crate::state_db::RowSeen::online_only`]. Every doubt is a no.
+    pub(super) fn settles(
+        &self,
+        db: &crate::state_db::StateDb,
+        rel: &str,
+        listed_online_only: bool,
+        len: u64,
+        row_online_only: Option<i64>,
+    ) -> bool {
+        self.plain_walk
+            && listed_online_only
+            && row_online_only.is_some_and(|size| i64::try_from(len) == Ok(size))
+            && !crate::engine_bridge::is_ignored_finder_name(rel.rsplit('/').next().unwrap_or(rel))
+            && (!self.waits
+                || (matches!(db.is_kept_original_pending(rel), Ok(false))
+                    && matches!(db.is_vacated_by_pending_rename(rel), Ok(None))
+                    && matches!(db.is_old_place_vacated_by_pending_rename(rel), Ok(None))))
+    }
+}
+
 /// Task 2229: the files a pass found settled or held ([`ScanDispatch::Settled`]), with the disk stamp
 /// and the row stamp seen before classifying them. A later pass skips a file whose two stamps
 /// are both unchanged. The scan used to classify every file on every pass (about five handle
@@ -361,6 +431,9 @@ pub struct ScanMemo {
     pub(super) settled: HashMap<PathBuf, (DiskStamp, u64)>,
     /// 0.9.5: the item each of their entries names.
     pub(super) entries: Entries,
+    /// The folders with files that were settled from their listing, whose entries are still to be asked which item they
+    /// name ([`ask_entries`]).
+    pub(super) to_ask: std::collections::BTreeSet<PathBuf>,
     /// R3: untracked placeholders recorded once for the mark retry, with the listing seen then; a later
     /// pass with the same listing does not classify them again.
     pub(super) untracked: HashMap<PathBuf, DiskStamp>,
@@ -557,7 +630,8 @@ pub(super) async fn scan_loop(
 /// dc-166: one tick of [`scan_loop`]. A full walk when the backstop is due ([`FULL_RECHECK_INTERVAL`]),
 /// when the last pass owes one, when the enabled backup folders changed, or when `feed` cannot say what
 /// changed; otherwise only what `feed` named plus the files left to ask again, and, when that is nothing,
-/// no pass at all: an idle tick opens no file under the sync root.
+/// no pass at all: an idle tick opens no file under the sync root, except the entries still to be asked after a walk
+/// ([`ask_entries`]).
 pub fn scan_tick(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -634,10 +708,37 @@ pub fn scan_tick(
         memo.classified = 0;
         memo.skipped = 0;
         memo.visited = 0;
-        return memo.folders.settle(bridge, sync_root, false);
+        memo.folders.settle(bridge, sync_root, false);
+        return ask_entries(memo);
     }
     run_scan(bridge, sync_root, memo, Some(&paths));
     memo.folders.settle(bridge, sync_root, false);
+    ask_entries(memo);
+}
+
+/// How many entries one tick asks which item they name; the folder it is in then is finished.
+const ENTRIES_ASKED_PER_TICK: usize = 1_000;
+
+/// Asks some of the online-only files that a walk settled from their listing which item their entry names, so that a
+/// delete nobody told of can be tied to its item ([`handle_deleted`]). A folder that cannot be listed is left out: a later
+/// walk that settles files in it names it again.
+fn ask_entries(memo: &mut ScanMemo) {
+    let mut asked = 0usize;
+    while asked < ENTRIES_ASKED_PER_TICK {
+        let Some(folder) = memo.to_ask.pop_first() else { return };
+        let Ok(listed) = list_dir(&folder) else { continue };
+        for entry in listed {
+            if entry.kind != ListedKind::File || !entry.stamp.is_online_only() {
+                continue;
+            }
+            let path = folder.join(&entry.name);
+            let Some((seen, row)) = memo.settled.get(&path) else { continue };
+            if entry.stamp.unchanged_since(seen) && !memo.entries.knows(&entry.stamp, *row) {
+                memo.entries.saw(&path, &entry.stamp, *row);
+                asked += 1;
+            }
+        }
+    }
 }
 
 /// 0.9.5: where the last passes saw the files `gone` (file ids of the listing). More than one place for a hard link, or a

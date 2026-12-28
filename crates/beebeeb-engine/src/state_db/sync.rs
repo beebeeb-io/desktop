@@ -59,11 +59,8 @@ impl StateDb {
     pub fn get_sync_cursor(&self) -> Result<Option<i64>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM sync_state WHERE key = ?1",
-                params![Self::SYNC_CURSOR_KEY],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+            .query_row(params![Self::SYNC_CURSOR_KEY], |row| row.get(0))
             .optional()?;
         Ok(raw.and_then(|s| s.parse::<i64>().ok()))
     }

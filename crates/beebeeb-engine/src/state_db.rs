@@ -625,6 +625,7 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
+pub use files::RowSeen;
 pub(crate) use files::held_name_in;
 // The number that moves with every change of the rows the sums and the sidebar's figures come from.
 mod files_mark;

@@ -27,6 +27,15 @@ fn rename_holds_folder_conn(conn: &Connection, file_id: &str, server_parent: Opt
     })
 }
 
+/// The rows at one place, as [`StateDb::file_row_seen_by_path`] read them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSeen {
+    /// Another one after any write to any of them. Valid within this process only.
+    pub stamp: u64,
+    /// The size, when the one row here is a live, online-only file that no fetch wrote into.
+    pub online_only: Option<i64>,
+}
+
 /// [`StateDb::shared_item_waits`] of the item `?1`.
 const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
     OR EXISTS (
@@ -605,7 +614,8 @@ impl StateDb {
     pub fn has_unknown_orphan(&self, path: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(conn
-            .query_row("SELECT 1 FROM unknown_orphans WHERE path = ?1", params![path], |_| Ok(()))
+            .prepare_cached("SELECT 1 FROM unknown_orphans WHERE path = ?1")?
+            .query_row(params![path], |_| Ok(()))
             .optional()?
             .is_some())
     }
@@ -688,20 +698,39 @@ impl StateDb {
     /// 0.9.3: of both slash shapes, as [`Self::file_rows_at_path`] reads them: a live row in one hides nothing in it, and
     /// with trashed rows only, every one counts.
     pub fn file_row_stamp_by_path(&self, path: &str) -> Result<Option<u64>> {
+        Ok(self.file_row_seen_by_path(path)?.map(|seen| seen.stamp))
+    }
+    /// [`Self::file_row_stamp_by_path`], and from the same rows whether an online-only file alone is there ([`RowSeen`]).
+    pub fn file_row_seen_by_path(&self, path: &str) -> Result<Option<RowSeen>> {
         use rusqlite::types::ValueRef;
         use std::hash::{Hash, Hasher};
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(FILE_ROW_BY_PATH_SQL)?;
         let status_at = stmt.column_index("status")?;
+        let kind_at = stmt.column_index("item_kind")?;
+        let fetched_at = stmt.column_index("fetched_min_version")?;
+        let size_at = stmt.column_index("size_bytes")?;
         let mut trashed = std::collections::hash_map::DefaultHasher::new();
         let mut found_trashed = false;
         for candidate in [path.to_string(), toggled_slash(path)] {
             let mut rows = stmt.query(params![candidate])?;
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             let (mut found, mut live) = (false, false);
+            let mut online_only = None;
             while let Some(row) = rows.next()? {
+                let status = row.get_ref(status_at)?.as_str().ok();
+                let alone = !found && !found_trashed;
+                online_only = if alone
+                    && status == Some(FileStatus::CloudOnly.as_str())
+                    && row.get_ref(kind_at)?.as_str().ok() == Some(ItemKind::File.as_str())
+                    && row.get_ref(fetched_at)?.as_i64().ok() == Some(0)
+                {
+                    row.get_ref(size_at)?.as_i64().ok()
+                } else {
+                    None
+                };
                 found = true;
-                live |= row.get_ref(status_at)?.as_str().ok() != Some(FileStatus::Trashing.as_str());
+                live |= status != Some(FileStatus::Trashing.as_str());
                 for column in 0..row.as_ref().column_count() {
                     match row.get_ref(column)? {
                         ValueRef::Null => 0u8.hash(&mut hasher),
@@ -713,14 +742,20 @@ impl StateDb {
                 }
             }
             if live {
-                return Ok(Some(hasher.finish()));
+                return Ok(Some(RowSeen {
+                    stamp: hasher.finish(),
+                    online_only,
+                }));
             }
             if found {
                 found_trashed = true;
                 hasher.finish().hash(&mut trashed);
             }
         }
-        Ok(found_trashed.then(|| trashed.finish()))
+        Ok(found_trashed.then(|| RowSeen {
+            stamp: trashed.finish(),
+            online_only: None,
+        }))
     }
     /// The places (path without its outer slashes, and whether it is a folder) that more than one live row holds, in one
     /// read: a row at any other place cannot share its exact path (`case_place::shares_its_exact_path`), so a listing

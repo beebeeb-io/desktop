@@ -1066,14 +1066,22 @@ impl StateDb {
     pub fn is_vacated_by_pending_rename(&self, path: &str) -> Result<Option<bool>> {
         let alt = toggled_slash(path);
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "SELECT MAX(last_error IS '{WAITS_FOR_ITEM_KEY}') FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
-                   AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2)"
-            ),
-            params![path, alt],
-            |r| r.get(0),
-        )
+        conn.prepare_cached(&format!(
+            "SELECT MAX(last_error IS '{WAITS_FOR_ITEM_KEY}') FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2)"
+        ))?
+        .query_row(params![path, alt], |r| r.get(0))
+    }
+    /// Whether any place in the sync folder waits: the original of a kept copy that is not removed yet, or the place a
+    /// pending rename left. `false`: [`Self::is_kept_original_pending`], [`Self::is_vacated_by_pending_rename`] and
+    /// [`Self::is_old_place_vacated_by_pending_rename`] say no for every path.
+    pub fn any_place_waits(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM kept_copies WHERE original_removed = 0 AND dismissed = 0)
+                 OR EXISTS(SELECT 1 FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL})"
+        ))?
+        .query_row([], |r| r.get(0))
     }
     /// [`Self::is_vacated_by_pending_rename`] for a rename of an item whose entry was not at its row's place: whether its
     /// entry was at `disk` in the sync folder (`vacated_line` in the op).
