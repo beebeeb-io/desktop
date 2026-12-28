@@ -44,21 +44,82 @@ pub struct PopulateStats {
     pub elapsed_ms: u64,
 }
 
-/// w36: the rows an earlier pass placed (created, or found already there), by file id with the path they were placed
-/// at. A row in it whose name is still in its folder's listing gets no per-row work at all: before, every tick did
+/// Which rows have their entry at which place: per row two hashes and no text. Two rows whose ids gave one hash would push
+/// each other out, and the one pushed out is only asked again.
+#[derive(Debug, Default)]
+struct Placed {
+    /// Hash of the file id: hash of the place.
+    rows: std::collections::HashMap<u64, u64>,
+    /// Hash of the file id: the name the folder lists, only where it is not the last part of the place.
+    other_names: std::collections::HashMap<u64, std::ffi::OsString>,
+}
+
+impl Placed {
+    fn with_capacity(rows: usize) -> Self {
+        Self {
+            rows: std::collections::HashMap::with_capacity(rows),
+            other_names: Default::default(),
+        }
+    }
+
+    fn hash(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn is_at(&self, file_id: &str, place: &str) -> bool {
+        self.rows
+            .get(&Self::hash(file_id))
+            .is_some_and(|at| *at == Self::hash(place))
+    }
+
+    /// `None`: not placed there. `name` is the last part of `place`.
+    fn listed_name(&self, file_id: &str, place: &str, name: &str) -> Option<std::ffi::OsString> {
+        self.is_at(file_id, place).then(|| {
+            self.other_names
+                .get(&Self::hash(file_id))
+                .cloned()
+                .unwrap_or_else(|| std::ffi::OsString::from(name))
+        })
+    }
+
+    /// The entry of `file_id` is at `place`, and its folder lists it as `listed`. `name` is the last part of `place`.
+    fn put(&mut self, file_id: &str, place: &str, name: &str, listed: &std::ffi::OsStr) {
+        let id = Self::hash(file_id);
+        self.other_names.remove(&id);
+        if listed != name {
+            self.other_names.insert(id, listed.to_os_string());
+        }
+        self.rows.insert(id, Self::hash(place));
+    }
+
+    /// The next pass asks for this row again.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn forget(&mut self, file_id: &str) {
+        let id = Self::hash(file_id);
+        self.rows.remove(&id);
+        self.other_names.remove(&id);
+    }
+}
+
+/// w36: the rows an earlier pass placed (created, or found already there), with the place they were placed
+/// at ([`Placed`]).
+/// A row in it whose name is still in its folder's listing gets no per-row work at all: before, every tick did
 /// the path check, the parent check and a `CfCreatePlaceholders` call for every cloud-only row (8 to 19 metadata
 /// operations per row), and that call keeps one Process handle (access 0x1410, on this process) each time it answers
 /// "already exists" (the Windows test machine: 500 calls, +500 handles; a 41k-row root reaches the 16.7 M per-process limit about
 /// 4 hours after start). A row missing from the listing (deleted, restored after the fact), moved, or new is done
 /// in full. One memo belongs to one sync root; [`PlacedMemo::default`] is a full pass.
 ///
-/// w37: with the path, the name the folder LISTS for the row's entry. It is the row's own name, or, for a row whose
+/// w37: with the place, the name the folder LISTS for the row's entry. It is the row's own name, or, for a row whose
 /// name reaches its entry in another case or through an 8.3 short name, that entry's long name: such a row is
 /// skipped like any other while that name is listed (before, it was called for, and kept a handle, every tick).
 #[derive(Debug, Default)]
 pub struct PlacedMemo {
     root: std::path::PathBuf,
-    placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
+    placed: Placed,
     /// Rows Windows refused by name, by file id with the path it refused.
     refused: std::collections::HashMap<String, String>,
     /// Rows whose folder is not at its place, by file id with the mark of the journal reading they wait for
@@ -204,7 +265,7 @@ pub(super) fn populate_placeholders_in(
             walk_owed: only.is_some(),
             earlier: &memo.placed,
             // Rebuilt every pass, so a row that left the cloud-only set leaves the memo.
-            placed: std::collections::HashMap::with_capacity(memo.placed.len()),
+            placed: Placed::with_capacity(memo.placed.rows.len()),
             earlier_refused: &memo.refused,
             refused: Default::default(),
             earlier_missed: &memo.missed,
@@ -350,8 +411,8 @@ struct Pass<'a> {
     mode: Mode,
     /// The first walk of this run is still owed, and these rows came in since it began.
     walk_owed: bool,
-    earlier: &'a std::collections::HashMap<String, (String, std::ffi::OsString)>,
-    placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
+    earlier: &'a Placed,
+    placed: Placed,
     earlier_refused: &'a std::collections::HashMap<String, String>,
     refused: std::collections::HashMap<String, String>,
     earlier_missed: &'a std::collections::HashMap<String, u64>,
@@ -463,8 +524,7 @@ impl Pass<'_> {
         };
         // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
         // folder name fails for every row below it. A row placed at this path before had its name checked then.
-        let has_place = self.earlier.get(&entry.file_id).is_some_and(|(at, _)| *at == place)
-            || case_place::has_place_on_windows(&place);
+        let has_place = self.earlier.is_at(&entry.file_id, &place) || case_place::has_place_on_windows(&place);
         if self.earlier_refused.get(&entry.file_id).is_some_and(|at| *at == place) || !has_place {
             self.refuse(entry, &place);
             return None;
@@ -489,15 +549,13 @@ impl Pass<'_> {
         }
 
         // w36: placed at this path by an earlier pass and still in its folder's listing: nothing to do.
-        let earlier = self.earlier;
-        if let Some((_, listed)) = earlier.get(&entry.file_id).filter(|(at, _)| *at == place) {
-            let listed = listed.clone();
+        if let Some(listed) = self.earlier.listed_name(&entry.file_id, &place, &name) {
             if self
                 .listing(&parent_dir)
                 .as_ref()
                 .is_some_and(|names| names.contains(&listed))
             {
-                self.placed.insert(entry.file_id.clone(), (place, listed));
+                self.placed.put(&entry.file_id, &place, &name, &listed);
                 return None;
             }
             // 0.9.4: a folder (or a file with its folder) that is not at its place is made again only after the journal was
@@ -511,7 +569,7 @@ impl Pass<'_> {
                         self.missed.insert(entry.file_id.clone(), mark);
                     }
                     self.gone_now.insert(if entry.is_dir() { local_path } else { parent_dir });
-                    self.placed.insert(entry.file_id.clone(), (place, listed));
+                    self.placed.put(&entry.file_id, &place, &name, &listed);
                     self.stats.deferred += 1;
                     return None;
                 }
@@ -698,7 +756,7 @@ impl Pass<'_> {
                     names.insert(std::ffi::OsString::from(name));
                 }
                 self.stats.created += 1;
-                self.placed.insert(entry.file_id.clone(), (place.clone(), listed));
+                self.placed.put(&entry.file_id, place, name, &listed);
                 // Created under exactly its name: rows below it need no lookup of it this pass.
                 if entry.is_dir() {
                     self.dirs.mark_own(parent_dir.join(name));
@@ -716,7 +774,7 @@ impl Pass<'_> {
                 self.stats.already_existed += 1;
                 // w36: a row still waiting for its version record is asked again next pass, as before.
                 if entry.is_dir() || !self.needs_identity.contains(&entry.file_id) {
-                    self.placed.insert(entry.file_id.clone(), (place.clone(), listed));
+                    self.placed.put(&entry.file_id, place, name, &listed);
                 }
                 // Review P2 (task 2180): a placeholder minted before identities were recorded (0.8.21), or
                 // kept across a version change, takes the listing's version when it holds nothing: as at a

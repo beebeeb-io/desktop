@@ -216,3 +216,79 @@ fn a_folder_that_went_is_made_again_only_after_the_journal_was_read() {
     assert_eq!(s.created, 2, "{s:?}");
     assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
 }
+
+/// The row `file_id` at `path` from now on, with no line that says where its entry is.
+fn rename_row(db: &StateDb, file_id: &str, path: &str) {
+    let mut row = db.get_file(file_id).unwrap().unwrap();
+    row.path = path.into();
+    db.upsert_file(&row).unwrap();
+    db.forget_moved_place(file_id).unwrap();
+}
+
+#[test]
+fn an_entry_listed_in_another_case_is_skipped_on_the_second_pass() {
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let s = populate_placeholders(&r.db, &r.root, &mut PlacedMemo::default());
+    assert_eq!(s.created, 2, "{s:?}");
+    rename_row(&r.db, "a.txt", "A.TXT");
+
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.already_existed, s.create_calls), (2, 2, 0), "{s:?}");
+    // Only the name that differs from the row's own is kept as text.
+    assert_eq!((memo.placed.rows.len(), memo.placed.other_names.len()), (2, 1));
+    let listed = memo.placed.listed_name("a.txt", "A.TXT", "A.TXT");
+    assert_eq!(listed.as_deref(), Some(std::ffi::OsStr::new("a.txt")));
+
+    // The name is carried from pass to pass.
+    for look in 0..2 {
+        let s = populate_placeholders(&r.db, &r.root, &mut memo);
+        assert_eq!((s.visited, s.create_calls, s.created), (0, 0, 0), "look {look}: {s:?}");
+    }
+    // The listing decides, not the memory: an entry that is gone is made again.
+    std::fs::remove_file(r.root.join("a.txt")).unwrap();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.created), (1, 1), "{s:?}");
+}
+
+#[test]
+fn a_row_whose_path_changed_is_not_taken_for_placed() {
+    let mut placed = Placed::default();
+    placed.put("id", "dir/a.txt", "a.txt", std::ffi::OsStr::new("A.txt"));
+    assert!(placed.is_at("id", "dir/a.txt"));
+    assert!(!placed.is_at("id", "dir/b.txt") && !placed.is_at("other", "dir/a.txt"));
+    assert_eq!(placed.listed_name("id", "dir/b.txt", "b.txt"), None);
+    // Placed at its new path under its own name: the other name is gone.
+    placed.put("id", "dir/b.txt", "b.txt", std::ffi::OsStr::new("b.txt"));
+    assert_eq!(placed.listed_name("id", "dir/a.txt", "a.txt"), None);
+    let listed = placed.listed_name("id", "dir/b.txt", "b.txt");
+    assert_eq!(listed.as_deref(), Some(std::ffi::OsStr::new("b.txt")));
+    assert!(placed.other_names.is_empty());
+
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    populate_placeholders(&r.db, &r.root, &mut memo);
+    rename_row(&r.db, "a.txt", "c.txt");
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.visited, 1, "only the row with the new path is asked: {s:?}");
+}
+
+#[test]
+fn a_forgotten_row_is_asked_again() {
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    populate_placeholders(&r.db, &r.root, &mut memo);
+    memo.placed.forget("a.txt");
+    assert!(!memo.placed.is_at("a.txt", "a.txt") && memo.placed.is_at("b.txt", "b.txt"));
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.already_existed, s.create_calls), (1, 1, 0), "{s:?}");
+    // Found, so placed again.
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.visited, 0, "{s:?}");
+}
