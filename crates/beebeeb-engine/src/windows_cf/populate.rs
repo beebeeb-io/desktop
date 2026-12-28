@@ -263,7 +263,7 @@ fn pass_around(
             // Their lines stay, so they are looked at once more.
             Err(e) => {
                 tracing::debug!(error = %e, "placeholder passes: the written rows are looked at once more");
-                memo.is_whole = true;
+                memo.is_whole = placed.waiting == 0;
             }
         }
     }

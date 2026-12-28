@@ -206,23 +206,26 @@ impl StateDb {
             return Ok(false);
         }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(i64, Option<String>)> = tx
+        let row: Option<(i64, Option<String>, bool)> = tx
             .query_row(
-                "SELECT current_version, current_object_version_id FROM files WHERE file_id = ?1",
+                "SELECT current_version, current_object_version_id,
+                        local_hash IS NOT NULL AND local_base_version != current_version
+                 FROM files WHERE file_id = ?1",
                 params![file_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
         let mut noted = noted_conn(&tx)?;
         let mut passed = passed_conn(&tx)?;
-        if let Some((here, id_here)) = &row {
+        if let Some((here, id_here, copy_is_behind)) = &row {
             if *here > named {
                 return Ok(false);
             }
             // One number can name two versions after the account's data was put back from a copy: only the id says which
             // one this is. The id of a change that was applied before is in the row by now, and is still not the version
-            // that was kept.
-            let the_one_here = version_id.is_some()
+            // that was kept. Nor does the row's id say anything of a copy that is behind its row.
+            let the_one_here = !copy_is_behind
+                && version_id.is_some()
                 && version_id == id_here.as_deref()
                 && version_id != passed.get(file_id).map(String::as_str);
             if !the_one_here {
@@ -463,6 +466,27 @@ mod tests {
         assert!(db.the_account_has(FILE, 9, Some("ov-9")).unwrap());
         assert!(!noted(&db));
         assert_eq!(passed_conn(&db.0.lock().unwrap()).unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn a_copy_behind_its_row_stays_noted_when_the_account_names_the_rows_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+        let mut contract = db.get_file_contract_state(FILE).unwrap().unwrap();
+        contract.local_base_version = 8;
+        contract.local_hash = Some("eight".into());
+        db.set_file_contract_state(&contract).unwrap();
+        listed(&db, 5, true);
+        assert!(!db.the_account_has(FILE, 9, Some("ov-9")).unwrap());
+
+        // A save made from version 9 landed as version 10, and the place still holds version 8.
+        holds(&db, 10, "ov-10");
+        assert!(!db.the_account_has(FILE, 10, Some("ov-10")).unwrap());
+        assert!(noted(&db));
+
+        // A whole fetch brought the place to version 10.
+        db.fetched_from_the_account(FILE, 10).unwrap();
+        assert!(!noted(&db));
     }
 
     #[test]

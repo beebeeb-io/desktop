@@ -627,6 +627,9 @@ impl StateDb {
         if (!later_save && !keep_place) || learns_its_folder {
             contract.parent_id = input.parent_id.map(str::to_string);
         }
+        // A pull raised the row past the copy at the place: a save that did not write the place leaves that copy there.
+        let place_was_behind =
+            contract.local_hash.is_some() && contract.local_base_version != contract.current_version;
         contract.current_version = input.produced_version;
         // Task 2523 (F2): a save that did not write the file's place (the viewer on Windows and Linux) leaves the
         // place's agreed content as it was, at its own version: those bytes ARE that version, so they read as behind
@@ -650,8 +653,11 @@ impl StateDb {
         contract.current_object_version_id = Some(produced_version_id.as_str().to_string());
         contract.last_sync_at = input.now;
         set_file_contract_state_conn(&tx, &contract)?;
-        // The account has what was sent: a copy that was kept as the only one is an ordinary file.
-        super::only_here::is_the_accounts_conn(&tx, server.as_str(), input.produced_version)?;
+        // The account has what was sent: a copy that was kept as the only one is an ordinary file. Not when the place
+        // still holds another copy than the one this save was made from.
+        if place_written || !place_was_behind {
+            super::only_here::is_the_accounts_conn(&tx, server.as_str(), input.produced_version)?;
+        }
         // Task 1640 (review F1): what it sent is the whole file, so nothing fetched is left on disk.
         if landed_hash.is_some() {
             tx.execute(
