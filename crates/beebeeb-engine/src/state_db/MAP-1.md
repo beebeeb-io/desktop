@@ -23,6 +23,8 @@ Modules 1–40, sorted by path.
 | `ended_shares.rs` | 0.9.4: what stays of a share that ended (its owner took the access away, it ran out, it is not in the list of shares any more). | — |
 | `error.rs` | The state database's own error type, for the seams that are no longer strings. | — |
 | `files.rs` | File rows: upsert, lookup, status, content versions and contract state (split out of `state_db.rs`). | — |
+| `files_mark.rs` | One number that moves with every change of `files` that the heartbeat's sums or the sidebar's figures come from, whichever connection makes | — |
+| `files_touched.rs` | The rows of `files` written since the placeholder passes last looked, by whichever connection: one line per row that came or that has anothe | — |
 | `fill.rs` | Which version the bytes in a Windows placeholder are of, as the row records it, for the whole-file fetch (`windows_cf::fill_guard`): a place | — |
 | `flags.rs` | The two-state flags the facade used to take as `bool`s, named. | — |
 | `folder_digests.rs` | Folder digests the sync drift check trusts (folder digests, task 13): `remote_folder_digests`, one row per folder of the person's own files | — |
@@ -43,6 +45,4 @@ Modules 1–40, sorted by path.
 | `name_unreadable.rs` | dc-136b: a row whose newest server name could not be decrypted (an old client, a wrong key, a damaged blob). | — |
 | `new_folder_id.rs` | A new folder that was not sent and was moved into a folder somebody else shared, or out of one, gets another id: an item has another kind of | — |
 | `new_in_share.rs` | New files and folders in a folder somebody else shared with this account: where one is, by the rows of the folders above it, and the change | — |
-| `only_here.rs` | What the account's list stopped naming because the server went back in time, and not because somebody deleted it. | — |
-| `ops.rs` | The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`). | — |
-| `over_placeholder.rs` | W4: the version a plain file is based on that was put over an online-only file never opened on this PC. | — |
+| `only_here.rs` | What the account's list does not name, or names in an older version, after the account's data was put back from a copy: nobody deleted it. | — |

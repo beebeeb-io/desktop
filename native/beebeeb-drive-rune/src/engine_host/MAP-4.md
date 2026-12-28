@@ -26,6 +26,7 @@ Modules 103–137, sorted by path.
 | `preview_upgrade.rs` | The upgrade of a lower photo preview (dm-160 declares it, dm-162 fills it): the original (a local copy, or downloaded into memory) decoded a | — |
 | `preview_upgrade_tests.rs` | The upgrade job with a fake engine and a fake decoder. | — |
 | `save_copy.rs` | A copy of one file at a place the person chose: the viewer's "Save a copy…" and "Download to…", and Photos' Save to PC (`shell::viewer_save` | IN_MEMORY_MAX |
+| `save_copy_tests.rs` | Tests of `save_copy`: a file of their own, since one of them makes a state database. | — |
 | `search.rs` | Search on the real engine: [`EngineSearchSource`], in the running app (`shell::state::SEARCH_ON_ENGINE`, task 2488). | — |
 | `settings.rs` | Settings on the real engine (task 2473): [`EngineSettingsSource`], the `SettingsSource` of the running app. | — |
 | `setup.rs` | The first run on the real engine: [`EngineSetupSource`], the `SetupSource` of the running app. | choose_another_after_loss, make_new_after_loss, note_started_in, refused_folder, reopen_after_sign_in_without_folder, start_now, SetupPasskeyEngine (3) |
@@ -40,4 +41,3 @@ Modules 103–137, sorted by path.
 | `setup_previews.rs` | First-run step 4 (DW-0204, and its compare view DW-0209) on the real engine: photo previews. | — |
 | `setup_previews_tests.rs` | First-run step 4 on the real engine (`setup_previews.rs`), against the setup double: the step follows the read of the account's setting (loa | — |
 | `setup_tests.rs` | The first run on the real engine (`EngineSetupSource`): against a double of the engine handle (what each step reads and sends, every refusal | — |
-| `shared.rs` | Shared on the real engine: [`EngineSharedSource`], the `SharedSource` of the running app. | — |

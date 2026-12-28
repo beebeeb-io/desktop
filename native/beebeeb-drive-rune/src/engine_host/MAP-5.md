@@ -6,6 +6,7 @@ Modules 138–175, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `shared.rs` | Shared on the real engine: [`EngineSharedSource`], the `SharedSource` of the running app. | — |
 | `shared_leave.rs` | Leave a share someone made with the person, and where a row of Shared points (w17-shared-items). | — |
 | `shared_links.rs` | Shared's link calls on the real engine (w17-shared-links): Copy link on a link row or a request row, Change expiry and Password on a link, C | — |
 | `shared_links_tests.rs` | Shared's link calls (w17-shared-links), against the fake accounts of `shared_tests.rs` (a child of it). | — |
@@ -43,4 +44,3 @@ Modules 138–175, sorted by path.
 | `trash.rs` | Trash on the real engine: [`EngineTrashSource`], the `TrashSource` of the running app. | RETRY_AFTER |
 | `tray.rs` | The flyout of the running app on the real engine (`frames::tray::on_engine` puts it in place of the board's fixture). | — |
 | `viewer.rs` | An open file on the real engine: [`EngineViewerSource`], the `ViewerSource` of the running app. | — |
-| `viewer_change.rs` | The viewer's changes that leave the window's thread: Available offline and saving a text. | — |

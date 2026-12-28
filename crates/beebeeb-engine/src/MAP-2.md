@@ -19,6 +19,7 @@ Modules 32–68, sorted by path.
 | `found_while_paused.rs` | Task 2267: what the person decides about the changes Beebeeb found while sync was paused. | — |
 | `found_while_paused/tests.rs` | `found_while_paused` unit tests, split out of `found_while_paused.rs`. | — |
 | `free_up_space.rs` | Free up space: make unpinned local files online-only again. | free_up_space_unix |
+| `give_back.rs` | Hands freed memory back to Windows after work that held a lot of it for a moment. | — |
 | `held_queue.rs` | Tasks 1888 + 2226 (spec `docs/superpowers/specs/2026-10-28-1888-2226-reconcile-then-resume-design.md`, workspace): the reconcile pass over t | Counts (21), NEEDS_REVIEW, Op (8), Options (2), Row (7), Unit (3), is_parent_404, same_leaf, PresendBlock (2), plan, presend_block |
 | `hexfmt.rs` | Lower-case hex for digests and 32-byte public keys: the one encoder and the one strict decoder the v2 modules share (`office_v2` checks a pi | — |
 | `host.rs` | The seam between the engine and the shell that shows it: what the engine tells the UI ([`EngineEvent`]) and what it asks of the program arou | — |
@@ -42,4 +43,3 @@ Modules 32–68, sorted by path.
 | `lockfile.rs` | `.beebeeb-sync.lock` — mutual exclusion between sync agents. | — |
 | `moved_aside.rs` | The state databases that were moved aside: a corrupt one (`crate::local_state`) and the one of a lost sync folder (`crate::app::setup_api`), | — |
 | `name_alias.rs` | Task 2407, the desktop half of core's task 2404. | — |
-| `no_fetch_scope.rs` | Task 2284 A1.2: the no-fetch scope. | — |

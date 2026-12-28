@@ -13,6 +13,7 @@ Modules 41–82, sorted by path.
 | `macos_menu.rs` | The macOS menu bar (`docs/macos/menu-bar-and-windows.md` §1, F1-F15): ONE table of the app's own items, each with its words, its key and the | — |
 | `macos_menu_tests.rs` | The menu table of `docs/macos/menu-bar-and-windows.md` §1, read as data (tests ported from §9.2). | — |
 | `macos_quit.rs` | A quit the Mac asks for (⌘Q, the app menu, the Dock's Quit, another app's quit event, a log-out, restart or shut-down) comes to AppKit's `ap | — |
+| `message_clock.rs` | How long a message at the bottom of the window stays: the open file's, Settings' and Photos'. | — |
 | `mod.rs` | The app shell: lifetime, windows, the b in the notification area, single instance, start at login, deep links and routing. | — |
 | `placeholder.rs` | The "not built yet" frame: what a route shows until its frame lane registers a view. | — |
 | `redraw.rs` | When the engine makes the main window draw (dc-165). | — |
@@ -47,4 +48,3 @@ Modules 41–82, sorted by path.
 | `window_message_tests.rs` | The message over a window that draws none of its own: where it shows, what it says, and that the frame behind stays as it was. | — |
 | `window_state.rs` | Where a window was, and where to put it back: pure geometry plus one small JSON file. | — |
 | `window_state_tests.rs` | Tests of the saved window state (`shell::window_state`): what a saved size and place give back on each monitor, and what nothing saved leave | — |
-| `work_area.rs` | Where the main window may be, as the part of each display the taskbar leaves free: the first-run and the restored size are kept inside it, a | — |

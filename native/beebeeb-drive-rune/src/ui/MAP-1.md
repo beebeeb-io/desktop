@@ -44,7 +44,7 @@ Modules 1–44, sorted by path.
 | `mod.rs` | UI components for the Beebeeb Drive window: the design system every frame builds on. | — |
 | `pill.rs` | The one status pill: words on a wash, with or without a dot, read as a status. | — |
 | `pill_tests.rs` | The pill: one tone table, with or without a dot, role status. | — |
-| `region.rs` | The Windows user's regional format (Settings > Time & language > Region > Regional format), read once at start: the decimal separator, the o | — |
+| `region.rs` | The user's regional format (Windows: Settings > Time & language > Region > Regional format; a Mac: System Settings > General > Language & Re | — |
 | `settings_card.rs` | A card on a settings pane (`.kit-card`): a raised panel for one thing that is not a list. | — |
 | `settings_controls.rs` | Controls the settings panes share beyond rows: buttons, the inline notice, the drop-down menu. | — |
 | `settings_dialog.rs` | A dialog over a settings pane (`.mk-scrim` + `.wn-dlg`), and the dialog-size button. | — |
