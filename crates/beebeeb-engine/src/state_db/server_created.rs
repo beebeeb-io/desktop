@@ -230,26 +230,32 @@ mod tests {
         assert_eq!((rows[0].0.file_id.as_str(), rows[0].2), ("a", None));
     }
 
+    /// The database at `path` as an older build left it, without `columns`.
+    fn without(path: &std::path::Path, columns: &[&str]) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        for column in columns {
+            conn.execute(&format!("ALTER TABLE files DROP COLUMN {column}"), [])
+                .unwrap();
+        }
+    }
+
     #[test]
-    fn an_older_database_gets_the_column_and_one_fresh_list_is_asked_for() {
+    fn an_older_database_without_the_servers_date_asks_for_one_fresh_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         {
             let db = StateDb::open(&path).unwrap();
             db.upsert_file(&row("a", "Camera/a.jpg", 100)).unwrap();
         }
-        // The database as an older build left it, without one of the two columns: each time one list is asked for.
-        for column in ["server_created_at", "photo_taken_at"] {
-            {
-                let conn = rusqlite::Connection::open(&path).unwrap();
-                conn.execute(&format!("ALTER TABLE files DROP COLUMN {column}"), [])
-                    .unwrap();
-            }
+        // Without the server's date, with and without the day of the record: each time one list is asked for.
+        for columns in [&["server_created_at"][..], &["server_created_at", "photo_taken_at"][..]] {
+            without(&path, columns);
             let db = StateDb::open(&path).unwrap();
             let asked = db.peek_resnapshot_request().unwrap();
-            let asked = asked.unwrap_or_else(|| panic!("a database with rows and no {column} asks for one fresh list"));
+            let asked = asked.unwrap_or_else(|| panic!("with rows and no {columns:?} one fresh list is asked for"));
             assert_eq!(db.server_created_at("a").unwrap(), None);
             assert_eq!(db.photo_taken_at("a").unwrap(), None);
+            assert_eq!(db.photo_days_after().unwrap(), None, "the list brings the days too");
             // The list came; opened again with the column there, nothing more is asked.
             assert!(db.clear_resnapshot_request(asked).unwrap());
             drop(db);
@@ -259,5 +265,33 @@ mod tests {
         // A brand-new database has no rows to fill: it asks for nothing.
         let fresh = StateDb::open(dir.path().join("fresh.db")).unwrap();
         assert!(fresh.peek_resnapshot_request().unwrap().is_none());
+        assert_eq!(fresh.photo_days_after().unwrap(), None);
+    }
+
+    #[test]
+    fn an_older_database_with_the_servers_date_fills_the_days_from_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let db = StateDb::open(&path).unwrap();
+            db.upsert_file(&row("a", "Camera/a.jpg", 100)).unwrap();
+            db.set_server_created_at("a", 42).unwrap();
+        }
+        without(&path, &["photo_taken_at"]);
+        let db = StateDb::open(&path).unwrap();
+        assert!(db.peek_resnapshot_request().unwrap().is_none(), "no list is asked for");
+        assert_eq!(db.photo_days_after().unwrap(), Some(0));
+        assert_eq!(db.server_created_at("a").unwrap(), Some(42));
+        let rows = db.rows_for_photo_days(0, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].1.as_str(), rows[0].3), ("a", true));
+        // How far it is stays over the next opening; once removed it does not come back.
+        db.set_photo_days_after(Some(rows[0].0)).unwrap();
+        drop(db);
+        let again = StateDb::open(&path).unwrap();
+        assert_eq!(again.photo_days_after().unwrap(), Some(rows[0].0));
+        again.set_photo_days_after(None).unwrap();
+        again.set_photo_days_after(Some(1)).unwrap();
+        assert_eq!(again.photo_days_after().unwrap(), None);
     }
 }

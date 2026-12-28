@@ -381,17 +381,21 @@ impl StateDb {
         // device gave for it. NULL: no list read since this column exists carried it (an older database, a row an op
         // made).
         // `photo_taken_at`: the day a photo was taken, in Unix seconds, from the encrypted record of the file
-        // (`set_photo_taken_at`). NULL: the record has none, or no list was read since this column exists. Photos
-        // groups and sorts by it, else by `server_created_at`, so a thumbnail replaced or any other server op never
-        // moves a photo; the row's `modified_at` is only the fallback.
+        // (`set_photo_taken_at`). NULL: the record has none, or the row was here before this column and its day is not
+        // filled in yet (`photo_days`). Photos groups and sorts by it, else by `server_created_at`, so a thumbnail
+        // replaced or any other server op never moves a photo; the row's `modified_at` is only the fallback.
         let had_created_at = has_column(conn, "files", "server_created_at")?;
         ensure_column(conn, "files", "server_created_at", "INTEGER")?;
         let had_taken_at = has_column(conn, "files", "photo_taken_at")?;
         ensure_column(conn, "files", "photo_taken_at", "INTEGER")?;
         if !had_created_at || !had_taken_at {
-            // A database that already holds rows has none of these dates for them: one fresh list fills them.
+            // A database that already holds rows has none of these dates for them. Only the server knows its own: one
+            // fresh list fills both. The day of a photo alone is in the records on this computer, a lot at every tick.
             let rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?;
-            if rows {
+            if rows && had_created_at {
+                tracing::info!("state db: the days of the photos are filled in from this computer");
+                Self::set_sync_state_i64(conn, photo_days::PHOTO_DAYS_AFTER_KEY, 0)?;
+            } else if rows {
                 tracing::info!(
                     "state db: a date column was added to a database with rows; asking for one fresh list for it"
                 );

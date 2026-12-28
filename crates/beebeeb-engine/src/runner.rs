@@ -1271,7 +1271,6 @@ async fn run(
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
-                        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                         let mut tick_changed = !tick.applied_item_ids.is_empty()
                             || completed_sync_work > 0
                             || !tick.conflicts.is_empty()
@@ -1368,6 +1367,22 @@ async fn run(
                             .await
                             {
                                 tracing::warn!(error = %e, "stamp pass panicked; continuing");
+                            }
+                        }
+
+                        // The days of photos that were here before their column was, a lot a tick, after what Explorer
+                        // and Finder wait for. Off the async workers: it opens a record per photo. Photos reads its
+                        // days when the last lot is in.
+                        if tick.reached_server {
+                            let days_bridge = bridge.clone();
+                            match tokio::task::spawn_blocking(move || days_bridge.fill_photo_days()).await {
+                                Ok(Ok(all_filled)) => tick_changed |= all_filled,
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, "photo days: a lot was not filled in; the next tick tries again")
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "photo days: a lot was not filled in; the next tick tries again")
+                                }
                             }
                         }
 
