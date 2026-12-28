@@ -233,6 +233,27 @@ impl TextDraft {
         typed.unsaved = false;
     }
 
+    /// The whole text as the draft, before the other version takes its place ([`Tap::aside`]). For a worker. `true`: on
+    /// the disk.
+    pub(crate) fn aside(&self) -> Box<dyn FnOnce(&str) -> bool + Send> {
+        let shared = self.shared.clone();
+        Box::new(move |text: &str| {
+            let mut tap = lock(&shared.tap);
+            {
+                let mut typed = lock(&shared.typed);
+                if typed.ended {
+                    return false;
+                }
+                // Typed after a discard: the person's own to keep again, as in [`Shared::seal`].
+                if std::mem::take(&mut typed.again) {
+                    tap.edit_sent();
+                }
+            }
+            let aside = tap.aside();
+            aside(&mark_text(text))
+        })
+    }
+
     /// Nothing typed here would be lost now ([`Shared::safe`]).
     pub(crate) fn safe(&self) -> bool {
         self.shared.safe()
@@ -367,6 +388,14 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             draft.rebind(turn, &self.engine.account());
         }
         draft.note(text, unsaved);
+    }
+
+    /// The editor closes for the other version, its text set aside ([`TextDraft::aside`]): the draft stays. The time of
+    /// day.
+    pub(in crate::engine_host::viewer) fn text_draft_set_aside(&mut self) -> String {
+        // An unsaved draft stays when its editor goes ([`TextDraft`]'s `Drop`).
+        self.draft = None;
+        super::clock_words(std::time::SystemTime::now())
     }
 
     /// The draft this PC keeps of `file_id`, a text that opened as `opened`. A draft that says the same is dropped.

@@ -896,6 +896,8 @@ pub(crate) struct OfficeView {
     failed: Vec<u64>,
     /// The copies asked and not answered yet, oldest first: a refusal of one is said ("Too much to copy at once").
     copies: Vec<u64>,
+    /// How many edits and images went to the editor: what is typed after a look at the document is told by it.
+    edits: u64,
     /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
     typed: VecDeque<(u64, cell_editor::Refused)>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
@@ -1127,6 +1129,7 @@ impl OfficeView {
             saved: Vec::new(),
             failed: Vec::new(),
             copies: Vec::new(),
+            edits: 0,
             typed: VecDeque::new(),
             tap: None,
             drafts_soon: false,
@@ -1589,9 +1592,15 @@ impl OfficeView {
     /// An edit or an image went to the editor: what it changes is the person's own to keep, so a session whose draft
     /// was discarded writes drafts again ([`recovery::Tap::edit_sent`]).
     fn edit_sent(&mut self) {
+        self.edits += 1;
         if let Some(tap) = &mut self.tap {
             tap.edit_sent();
         }
+    }
+
+    /// How many edits and images went to the editor.
+    pub(crate) fn edits(&self) -> u64 {
+        self.edits
     }
 
     /// A key was typed within [`STATS_PAUSE`]: the page held under the tiles waits for the pause to be redrawn.

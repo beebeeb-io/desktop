@@ -2189,6 +2189,14 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_resolve_document(file_id, keep)
     }
 
+    fn open_theirs(&mut self, file_id: &str) -> Result<OpenFile, crate::frames::viewers::source::StillOpen> {
+        self.office_open_theirs(file_id)
+    }
+
+    fn draft_set_aside(&mut self) -> String {
+        self.text_draft_set_aside()
+    }
+
     fn answers_later(&self) -> bool {
         true
     }

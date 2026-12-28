@@ -32,7 +32,7 @@ use crate::frames::office::states::{OfficeState as ViewState, Reason, StateBody}
 use crate::frames::viewers::kinds::{
     self, office_route_with, OfficeKind, OfficePicture, OfficeRoute, OfficeShips, OFFICE_SHIPS, OFFICE_VIEWER_ON,
 };
-use crate::frames::viewers::source::{Keep, SaveOutcome};
+use crate::frames::viewers::source::{Keep, SaveOutcome, StillOpen};
 use crate::frames::viewers::Ui;
 
 const A4: PageSize = PageSize {
@@ -377,6 +377,8 @@ struct EngineState {
     save_says: Option<Result<SaveEnd, EditRefused>>,
     /// The recovery blobs this PC keeps: file id -> (time, base, bytes). Survives a source (a restart of the app).
     blobs: std::collections::BTreeMap<String, (i64, i64, Vec<u8>)>,
+    /// The store takes no blob.
+    blobs_refuse: bool,
     /// The version the file is at is one this opening's saves became (`EditFacts::own`): a queued save that landed, or an
     /// earlier save of the opening that did.
     own: bool,
@@ -422,6 +424,7 @@ impl TestEngine {
                 new_unreadable: false,
                 save_says: None,
                 blobs: Default::default(),
+                blobs_refuse: false,
                 own: false,
                 locked: false,
                 vault_closed: false,
@@ -661,6 +664,9 @@ impl ViewerEngine for TestEngine {
         base: i64,
         bytes: &Zeroizing<Vec<u8>>,
     ) -> Result<(), RecoveryRefused> {
+        if self.s().blobs_refuse {
+            return Err(RecoveryRefused::Failed);
+        }
         let at = 86_400 * 100 + 14 * 3600 + 32 * 60;
         self.s().blobs.insert(file_id.to_string(), (at, base, bytes.to_vec()));
         Ok(())
@@ -1072,6 +1078,38 @@ fn an_edited_docx_saves_as_the_next_version() {
     assert!(e.fake.log().closes.is_empty());
 }
 
+/// "Discard my changes" is pressed, and the document, `bytes` at `content`, is on this PC as its draft.
+fn set_aside(e: &mut Editor, bytes: &[u8], content: u64) {
+    use crate::frames::viewers::source::Settled;
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Theirs),
+        SaveOutcome::Working
+    ));
+    e.fake.saved(bytes, content);
+    let settled = loop {
+        match until_settled(&mut e.source, "f1", || {}) {
+            Settled::Newer(_) => continue,
+            settled => break settled,
+        }
+    };
+    assert!(matches!(settled, Settled::SetAside), "{settled:?}");
+    assert!(!e.source.saving());
+}
+
+/// Frames until the file that was opened again has its new session, after the `before` ones, with its pages known.
+fn until_open_again(e: &mut Editor, before: usize) {
+    // (The fake host is shared by both sessions: the old one's close is seen by the new one, so it is opened again.)
+    let end = Instant::now() + Duration::from_secs(20);
+    while e.edits.lock().unwrap().len() == before {
+        e.source.poll("f1");
+        assert!(Instant::now() < end, "no new session started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    e.fake.set(pages(2));
+    assert!(matches!(e.source.poll("f1"), Some(Body::Doc(_))));
+    assert!(e.source.can_edit("f1"), "a new session on the file's bytes");
+}
+
 /// A save from a base older than the file's answers Conflict and writes nothing; the edit stays open, and the three
 /// answers each do what they say.
 #[test]
@@ -1116,22 +1154,15 @@ fn a_save_from_a_stale_base_answers_conflict_and_the_three_answers_work() {
     assert_eq!(e.engine.s().copies, vec![("f1".to_string(), b"mine v3".to_vec())]);
     assert_eq!(e.engine.s().stored.len(), 1, "the file itself was not saved again");
 
-    // Keep theirs: the file is opened again as Beebeeb has it, and the session with its edits ends.
+    // Keep theirs: the document is kept as the draft, then the file is opened again as Beebeeb has it, and the session
+    // with its edits ends.
     let before = e.edits.lock().unwrap().len();
-    let SaveOutcome::Opened(file) = e.source.resolve_document("f1", Keep::Theirs) else {
-        panic!("opened")
-    };
+    set_aside(&mut e, b"mine v4", 4);
+    let kept = e.engine.s().blobs.get("f1").cloned().expect("the whole document is kept");
+    assert_eq!((kept.1, kept.2), (6, b"mine v4".to_vec()));
+    let file = e.source.open_theirs("f1").expect("opened");
     assert_eq!(file.id, "f1");
-    // (The fake host is shared by both sessions: the old one's close is seen by the new one, so it is opened again.)
-    let end = Instant::now() + Duration::from_secs(20);
-    while e.edits.lock().unwrap().len() == before {
-        e.source.poll("f1");
-        assert!(Instant::now() < end, "no new session started");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    e.fake.set(pages(2));
-    assert!(matches!(e.source.poll("f1"), Some(Body::Doc(_))));
-    assert!(e.source.can_edit("f1"), "a new session on the file's bytes");
+    until_open_again(&mut e, before);
 }
 
 /// S5: the answers name the opening whose refused save they replace or drop. Keep both asks under the opening that
@@ -1155,19 +1186,18 @@ fn the_conflict_answers_name_the_opening_whose_save_they_replace() {
     wait_for_dropped_saves();
     assert!(e.engine.s().discarded.is_empty());
 
-    // A file that cannot be opened again keeps the edit, and its save.
+    // A file that cannot be opened again keeps the edit, its save and its draft.
     e.source.note_refused("f1", "op-refused");
+    set_aside(&mut e, b"mine", 2);
     let files = std::mem::take(&mut e.engine.s().files);
-    assert!(matches!(
-        e.source.resolve_document("f1", Keep::Theirs),
-        SaveOutcome::Failed
-    ));
+    assert_eq!(e.source.open_theirs("f1").err(), Some(StillOpen::NotNow));
+    wait_for_dropped_saves();
     assert!(e.engine.s().discarded.is_empty());
+    assert!(e.engine.s().blobs.contains_key("f1"));
+    assert!(e.source.can_edit("f1"), "the edit stays open");
     e.engine.s().files = files;
-    assert!(matches!(
-        e.source.resolve_document("f1", Keep::Theirs),
-        SaveOutcome::Opened(_)
-    ));
+    set_aside(&mut e, b"mine", 3);
+    assert!(e.source.open_theirs("f1").is_ok());
     wait_for_dropped_saves();
     assert_eq!(e.engine.s().discarded, vec![(first, vec!["op-refused".to_string()])]);
     assert!(e.engine.s().openings > first);
@@ -3226,10 +3256,10 @@ fn an_edit_sent_after_a_discard_is_kept_as_a_draft_again() {
     );
 }
 
-/// "Discard my changes and reopen version N": what the person dropped is not offered back as a banner on the reopened
-/// document.
+/// "Discard my changes and reopen version N": the whole document is the draft before the other version opens, and it is
+/// offered over that one. The kept draft was older than the screen.
 #[test]
-fn keep_theirs_drops_the_kept_draft_with_the_edit() {
+fn the_other_version_opens_over_a_draft_of_the_whole_document() {
     let mut e = editor("Invented.docx", false);
     assert!(e.source.edit("f1", typed()));
     e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
@@ -3237,13 +3267,49 @@ fn keep_theirs_drops_the_kept_draft_with_the_edit() {
     let _ = e.source.poll_edit("f1");
     assert!(e.engine.s().blobs.contains_key("f1"));
     let _ = crate::office_log::take_said();
+    let before = e.edits.lock().unwrap().len();
+    set_aside(&mut e, b"THE WHOLE DOCUMENT", 3);
+    assert!(e.source.open_theirs("f1").is_ok());
+    until_open_again(&mut e, before);
+    let kept = e.engine.s().blobs.get("f1").cloned().expect("still kept");
+    assert_eq!((kept.1, kept.2), (3, b"THE WHOLE DOCUMENT".to_vec()));
+    let said = crate::office_log::take_said();
+    assert!(!said.iter().any(|line| line.contains("draft discarded")), "{said:?}");
+    assert!(e.source.office_recovery("f1").is_some(), "offered over the other version");
+}
+
+/// Something typed after the draft was made is in no draft yet: the document stays open.
+#[test]
+fn an_edit_after_the_draft_was_made_keeps_the_document_open() {
+    let mut e = editor("Invented.docx", false);
+    e.source.note_refused("f1", "op-refused");
+    let openings = e.engine.s().openings;
+    set_aside(&mut e, b"mine", 2);
+    assert!(e.source.edit("f1", typed()));
+    assert_eq!(e.source.open_theirs("f1").err(), Some(StillOpen::TypedSince));
+    wait_for_dropped_saves();
+    assert_eq!(e.engine.s().openings, openings);
+    assert!(e.engine.s().discarded.is_empty());
+    assert!(e.source.can_edit("f1"));
+}
+
+/// The draft cannot be written: nothing is opened and nothing is dropped, and the person is told.
+#[test]
+fn a_document_that_cannot_be_kept_first_is_not_replaced() {
+    use crate::frames::viewers::source::{NOT_SET_ASIDE, Settled};
+    let mut e = editor("Invented.docx", false);
+    e.source.note_refused("f1", "op-refused");
+    let openings = e.engine.s().openings;
+    e.engine.s().blobs_refuse = true;
     assert!(matches!(
         e.source.resolve_document("f1", Keep::Theirs),
-        SaveOutcome::Opened(_)
+        SaveOutcome::Working
     ));
-    assert!(e.engine.s().blobs.is_empty(), "the discarded edit leaves no draft");
-    assert_eq!(
-        crate::office_log::take_said(),
-        ["office draft: draft discarded (reopen) before=1 after=0"]
-    );
+    e.fake.saved(b"mine", 2);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(&settled, Settled::Refused(words) if words == NOT_SET_ASIDE), "{settled:?}");
+    wait_for_dropped_saves();
+    assert_eq!(e.engine.s().openings, openings);
+    assert!(e.engine.s().discarded.is_empty());
+    assert!(e.source.can_edit("f1"), "the edit stays open");
 }

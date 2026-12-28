@@ -8,7 +8,7 @@ use super::{Dialog, Ui};
 use crate::frames::office::edit::save::Seen;
 
 /// A copy was made, or the other version kept, while newer typing stayed in the editor.
-const STILL_HERE: &str = "Your text is still here: you typed after that choice";
+pub(super) const STILL_HERE: &str = "Your text is still here: you typed after that choice";
 
 /// The save of a received file made a new file, and the window went to it.
 pub(super) const BESIDE: &str = "Saved as a new file next to the one you received. That one stays as it was.";
@@ -50,7 +50,7 @@ impl Ui {
                 }
             }
             // Keep theirs.
-            SaveOutcome::Opened(file) => self.show_saved(file, false),
+            SaveOutcome::Opened(file) => self.show_theirs(file),
             SaveOutcome::Conflict(other) => self.ask(Dialog::Conflict(other)),
             // Not saved: the edit stays as it is, and so does what the status line says.
             SaveOutcome::Failed => self.dialog = None,
@@ -69,7 +69,7 @@ impl Ui {
     /// Else the editor stays as typed, caret and all, and unsaved. `landed`: `file` is this file as it was sent, so the
     /// edit is based on it now; if not (Keep theirs, Keep both), the file under the editor stays and the next Save asks
     /// the two-versions question again.
-    fn show_saved(&mut self, file: OpenFile, landed: bool) {
+    pub(super) fn show_saved(&mut self, file: OpenFile, landed: bool) {
         let typed = self
             .editor
             .as_mut()
@@ -243,6 +243,8 @@ impl Ui {
                 };
                 self.outcome(SaveOutcome::Opened(file));
             }
+            // An Office document's words are kept on this PC: the other version opens now.
+            Settled::SetAside => self.office_set_aside(),
             // A live office editor asked: its question is DW-1554's, over the document, not the text editor's dialog.
             Settled::Conflict(other) if self.office.edit.is_some() => {
                 self.dialog = None;
@@ -320,9 +322,9 @@ impl Ui {
                 self.toast = Some("Not saved".to_string());
             }
             // Not saved, and why: the edit stays as it is. The words go in the editor's banner, which offers Save a
-            // copy (task 2530, item 1); said once, never also as a toast.
+            // copy (task 2530, item 1); said once, never also as a toast. An Office document says them in the toast.
             Settled::Refused(words) => {
-                self.office_answer(Seen::Failed);
+                self.office_answer(Seen::Refused);
                 self.dialog = None;
                 match self.editor.as_mut() {
                     Some(editor) => {
@@ -356,6 +358,8 @@ mod tests {
         settled: Answers,
         /// The refused saves the window said the person was asked about.
         asked: Rc<RefCell<Vec<String>>>,
+        /// The drafts the window dropped: how.
+        dropped: Rc<RefCell<Vec<String>>>,
     }
 
     impl ViewerSource for Later {
@@ -378,6 +382,12 @@ mod tests {
         fn note_refused(&mut self, _: &str, save: &str) {
             self.asked.borrow_mut().push(save.to_string());
         }
+        fn draft_set_aside(&mut self) -> String {
+            "14:32".into()
+        }
+        fn discard_unsaved(&mut self, _: &str, how: &str) {
+            self.dropped.borrow_mut().push(how.to_string());
+        }
     }
 
     /// A live Word editor at revision 1, saved up to 0.
@@ -392,6 +402,7 @@ mod tests {
             inner: FixtureViewerSource::new(),
             settled: settled.clone(),
             asked: Rc::clone(&asked),
+            dropped: Rc::default(),
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -403,18 +414,65 @@ mod tests {
 
     /// A note open in the editor, with a save of 2,048 bytes on its way.
     fn text_on_its_way() -> (Ui, Answers) {
-        let settled = Answers::default();
+        let (ui, settled, _) = text_and_drops();
+        (ui, settled)
+    }
+
+    fn text_and_drops() -> (Ui, Answers, Rc<RefCell<Vec<String>>>) {
+        let (settled, dropped) = (Answers::default(), Rc::default());
         let source = Later {
             inner: FixtureViewerSource::new(),
             settled: settled.clone(),
             asked: Rc::default(),
+            dropped: Rc::clone(&dropped),
         };
         let mut ui = Ui::open(Box::new(source), board::NOTES).expect("the fixture opens it");
         let text = "a".repeat(2048);
         let mut editor = crate::frames::viewers::Editor::new(text.clone(), String::new());
         editor.sent = Some(zeroize::Zeroizing::new(text));
         ui.editor = Some(editor);
-        (ui, settled)
+        (ui, settled, dropped)
+    }
+
+    /// The other version of the text answers, as the file has it now.
+    fn theirs(ui: &Ui) -> Settled {
+        Settled::Opened {
+            body: ui.file.body.clone(),
+            version: ui.file.version + 1,
+        }
+    }
+
+    #[test]
+    fn the_other_version_of_a_text_offers_the_words_once() {
+        let (mut ui, settled, dropped) = text_and_drops();
+        let base = ui.file.version;
+        let answer = theirs(&ui);
+        settled.borrow_mut().push_back(answer);
+        assert!(ui.pump());
+        assert!(ui.editor.is_none() && ui.has_text_offer() && ui.set_aside);
+        assert_eq!(ui.file.version, base + 1);
+        assert!(!ui.draft_poll(true), "offered already");
+        assert!(ui.restore_text());
+        let editor = ui.editor.as_ref().expect("the editor");
+        assert_eq!(editor.edit.text, "a".repeat(2048));
+        assert_eq!(editor.from, Some(base), "a save of it asks again");
+        assert!(!ui.has_text_offer() && !ui.set_aside);
+        assert!(dropped.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_other_version_that_says_the_same_offers_nothing() {
+        let (mut ui, settled, dropped) = text_and_drops();
+        let Body::Markdown(doc) = &ui.file.body else { panic!("the note is Markdown") };
+        let text = doc.source.clone();
+        let mut editor = crate::frames::viewers::Editor::new(text.clone(), String::new());
+        editor.sent = Some(zeroize::Zeroizing::new(text));
+        ui.editor = Some(editor);
+        let answer = theirs(&ui);
+        settled.borrow_mut().push_back(answer);
+        assert!(ui.pump());
+        assert!(ui.editor.is_none() && !ui.has_text_offer() && !ui.set_aside);
+        assert_eq!(*dropped.borrow(), ["reopen"]);
     }
 
     /// The head and the details both say 2,048 bytes.

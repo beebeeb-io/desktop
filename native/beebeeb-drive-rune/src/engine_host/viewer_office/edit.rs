@@ -13,8 +13,8 @@
 //!   settles as not done and ends the busy state. The engine reads the package again before it stores anything.
 //!   - A file that came in through a file request is never written over: its save is a copy next to it, as Keep both.
 //!   - Keep mine: saved from the version the file is at now (`edit_facts` on the worker). Keep both: a copy next to it,
-//!     under this PC's name. Keep theirs: the file is opened again as Beebeeb has it (`begin`), which ends the session
-//!     and its edits.
+//!     under this PC's name. Keep theirs: the document is kept as the draft first, then the file is opened again as
+//!     Beebeeb has it (`office_open_theirs`), and the window offers the draft.
 //!   - The answer's body is the document as it is on screen (`OfficeView::body_now`), filled in when the window takes
 //!     it. The session goes on: a saved document's helper keeps running on the new version.
 //! - **New document** (`create_document`): a session from the template (`new_doc`), its bytes, `create_office_for` on
@@ -34,7 +34,9 @@ use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
 
 use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
 use super::*;
-use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, SavedAt, Settled, UnsentSave};
+use crate::frames::viewers::source::{
+    Conflict, Keep, NOT_SET_ASIDE, SaveOutcome, SavedAt, Settled, StillOpen, UnsentSave,
+};
 
 /// What a save is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +47,8 @@ enum How {
     Mine,
     /// Keep both: a copy next to the file.
     Both,
+    /// Keep theirs: the document as the draft on this PC, before the other version is opened.
+    Theirs,
 }
 
 /// A save whose bytes have been asked of the session.
@@ -97,6 +101,9 @@ struct Made {
 /// What the editor has on its way.
 pub(super) struct Work {
     saving: Option<Pending>,
+    /// The view's count of edits when the document was asked to be set aside for the other version
+    /// ([`OfficeView::edits`]).
+    aside: Option<u64>,
     creating: Option<Creating>,
     /// The revision of the document the save on its way was made from (the helper's, with its bytes): said to the
     /// window as `Settled::SavedRevision` just before the save's own answer.
@@ -169,6 +176,7 @@ impl Default for Work {
         let (made_tx, made_rx) = mpsc::channel();
         Work {
             saving: None,
+            aside: None,
             creating: None,
             revision: None,
             after_revision: None,
@@ -455,30 +463,49 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     pub(in crate::engine_host::viewer) fn office_resolve_document(&mut self, file_id: &str, keep: Keep) -> SaveOutcome {
         match keep {
-            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
-            // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
+            // The document is kept as the draft first; the other version opens once it is
+            // ([`Self::office_open_theirs`]).
             Keep::Theirs => {
-                // Named before the new opening takes its place: the saves the person was asked about are this one's.
-                let dropped = self
-                    .open
-                    .as_ref()
-                    .filter(|opening| opening.file_id == file_id)
-                    .map(|opening| (opening.epoch, opening.refused.clone()));
-                match self.begin(file_id) {
-                    Ok(file) => {
-                        // Only once the file is open again. A drop that fails leaves the save listed in Sync history.
-                        if let Some((epoch, refused)) = dropped {
-                            self.drop_refused(file_id, epoch, refused);
-                        }
-                        self.office_discard_unsaved(file_id, "reopen");
-                        SaveOutcome::Opened(file)
-                    }
-                    Err(_) => SaveOutcome::Failed,
+                let Some(view) = self.office_view(file_id) else {
+                    return SaveOutcome::Failed;
+                };
+                // Never written over an older draft that still waits for its answer.
+                if view.offer_waits() {
+                    return SaveOutcome::Failed;
                 }
+                let edits = view.edits();
+                let outcome = self.office_ask_save(file_id, 0, How::Theirs);
+                if matches!(outcome, SaveOutcome::Working) {
+                    self.office.work.aside = Some(edits);
+                }
+                outcome
             }
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),
             Keep::Both => self.office_ask_save(file_id, 0, How::Both),
         }
+    }
+
+    /// The document is on this PC as its draft ([`Settled::SetAside`]): the file as Beebeeb has it is opened again, which
+    /// ends the editing session, and the refused saves the person was asked about go. The draft stays.
+    pub(in crate::engine_host::viewer) fn office_open_theirs(&mut self, file_id: &str) -> Result<OpenFile, StillOpen> {
+        let asked = self.office.work.aside.take();
+        let now = self.office_view(file_id).map(OfficeView::edits);
+        if asked.is_none() || asked != now {
+            return Err(StillOpen::TypedSince);
+        }
+        // Named before the new opening takes its place: the saves the person was asked about are this one's.
+        let dropped = self
+            .open
+            .as_ref()
+            .filter(|opening| opening.file_id == file_id)
+            .map(|opening| (opening.epoch, opening.refused.clone()));
+        // A refusal comes before anything that is open ends.
+        let file = self.begin(file_id).map_err(|_| StillOpen::NotNow)?;
+        // Only once the file is open again. A drop that fails leaves the save listed in Sync history.
+        if let Some((epoch, refused)) = dropped {
+            self.drop_refused(file_id, epoch, refused);
+        }
+        Ok(file)
     }
 
     /// The press: the stamp and the base now, the session asked for the document's bytes. `Working`: they come on a
@@ -490,7 +517,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             facts.version == 0 && (facts.only_here || self.office_made_here(file_id, session))
         });
         let writable = facts.is_some_and(|(_, facts)| facts.can_write && (facts.version > 0 || unlanded));
-        let Some(stamp) = self.stamp_of(file_id).filter(|_| writable) else {
+        // A draft on this PC is no write to the file.
+        let Some(stamp) = self.stamp_of(file_id).filter(|_| writable || how == How::Theirs) else {
             return SaveOutcome::Failed;
         };
         let base = match (how, self.office.shown.as_ref()) {
@@ -681,7 +709,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let Some(pending) = self.office.work.saving.take() else {
             return;
         };
-        if !self.spawn(&pending.file_id, pending.stamp, |_| (Settled::Failed, None)) {
+        let theirs = pending.how == How::Theirs;
+        let failed = move |_: &E| {
+            let settled = if theirs {
+                Settled::Refused(NOT_SET_ASIDE.to_string())
+            } else {
+                Settled::Failed
+            };
+            (settled, None)
+        };
+        if !self.spawn(&pending.file_id, pending.stamp, failed) {
             self.changes.busy = false;
         }
     }
@@ -700,6 +737,27 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             pressed,
             ..
         } = pending;
+        // Set aside for the other version: the draft on this PC, and nothing of the engine's saves.
+        if how == How::Theirs {
+            let aside = self
+                .office_view_mut(&file_id)
+                .and_then(|view| view.tap.as_ref())
+                .map(|tap| tap.aside());
+            let started = self.spawn(&file_id, stamp, move |_| {
+                let kept = aside.is_some_and(|aside| aside(&bytes));
+                let settled = if kept {
+                    Settled::SetAside
+                } else {
+                    Settled::Refused(NOT_SET_ASIDE.to_string())
+                };
+                (settled, None)
+            });
+            if !started {
+                self.changes.busy = false;
+                self.refuse(&file_id, Settled::Refused(NOT_SET_ASIDE.to_string()));
+            }
+            return;
+        }
         let serialize_ms = pressed.elapsed().as_millis() as u64;
         let unconfirmed = self.office.work.unconfirmed.clone();
         let shared = self.engine.clone();
@@ -753,6 +811,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                     None => (Settled::Failed, None),
                 },
+                // Never here: it went to the draft above.
+                How::Theirs => (Settled::Failed, None),
                 // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
                 // does not move.
                 How::Both => {

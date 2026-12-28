@@ -268,6 +268,31 @@ impl Tap {
         })
     }
 
+    /// The whole document or text as the draft, before the other version takes its place. For a worker. `true`: on the
+    /// disk, and from then on not this session's to drop: neither its close nor an undo to the saved content deletes it.
+    pub(crate) fn aside(&self) -> Box<dyn FnOnce(&Zeroizing<Vec<u8>>) -> bool + Send> {
+        let (recovery, file_id) = (self.recovery.shared(), self.file_id.clone());
+        let (mark, gate) = (self.mark.clone(), self.gate.clone());
+        Box::new(move |bytes: &Zeroizing<Vec<u8>>| {
+            let mut door = gate.lock();
+            if door.ended {
+                return false;
+            }
+            // The person threw exactly this away before.
+            if door.muted {
+                return true;
+            }
+            let mark = *mark_of(&mark);
+            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, None, bytes));
+            if kept {
+                door.kept = false;
+                // What the window handed over before is not newer than this.
+                gate.forget_next();
+            }
+            kept
+        })
+    }
+
     /// The view was held across a lock of the screen and the same lock opened: the blob calls, and the door a lock seals
     /// through, are for the session now. The gate (a Discard's mute) is the session's own and stays as it is.
     pub(crate) fn rebind(&self, session: SessionGeneration) {
@@ -512,7 +537,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// The person chose to drop what they typed in `file_id` and to leave (the leave question's Discard changes, the
-    /// quit question's Discard and quit, Discard my changes and reopen): its draft goes with it, durably
+    /// quit question's Discard and quit), or closed the file under the band of what was set aside for the other version
+    /// (opening that version drops no draft): its draft goes with it, durably
     /// ([`Self::office_discard_recovery`]), and the log says so once, with whether a draft was there and that none is
     /// left. `how` is a fixed word, never a name.
     pub(in crate::engine_host::viewer) fn office_discard_unsaved(&mut self, file_id: &str, how: &str) {

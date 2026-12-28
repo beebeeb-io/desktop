@@ -298,6 +298,9 @@ pub struct Ui {
     text_offer: Option<source::KeptText>,
     /// Whether that was asked of the source for this open.
     text_offer_read: bool,
+    /// What the band offers was set aside for the other version: it goes when the person closes the file. Counts only
+    /// while something is offered.
+    pub(crate) set_aside: bool,
     /// The toolbar's "…" menu, while it is open (`more_menu.rs`).
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
@@ -353,6 +356,7 @@ impl Ui {
             consent: None,
             text_offer: None,
             text_offer_read: false,
+            set_aside: false,
             more: None,
             more_open_with: None,
             elsewhere_waits: None,
@@ -717,7 +721,11 @@ impl Ui {
         let Some(editor) = &self.editor else { return };
         let outcome = self.source.resolve(&self.file.id, &editor.edit.text, keep);
         self.note_sent(&outcome);
+        let opening = keep == Keep::Theirs && matches!(outcome, source::SaveOutcome::Working);
         self.outcome(outcome);
+        if opening {
+            self.toast = Some(office_over::OPENING_THEIRS.to_string());
+        }
     }
 
     /// DW-1519's Show it: the newer version replaces the one on screen, at the person's press.
@@ -777,6 +785,26 @@ impl Ui {
             self.ask(Dialog::Unsaved);
         }
         true
+    }
+
+    /// The person closes the file under the band that says their changes are kept until then: they go for good.
+    fn drop_set_aside(&mut self) {
+        use crate::frames::office::edit::recovery::{Banner, banner_of};
+        let shown = match &self.file.body {
+            Body::Text(_) | Body::Markdown(_) => self.text_offer.is_some(),
+            Body::Doc(_) | Body::Sheet(_) | Body::Deck(_) => {
+                matches!(banner_of(self), Some(Banner::SetAside { .. }))
+            }
+            _ => false,
+        };
+        if !(self.set_aside && shown) {
+            return;
+        }
+        let id = self.file.id.clone();
+        self.source.discard_unsaved(&id, "closed");
+        self.office.recovery = None;
+        self.text_offer = None;
+        self.set_aside = false;
     }
 
     /// Put a question over the edit: the keyboard is the dialog's until it is answered. The question a refused save
@@ -997,10 +1025,15 @@ pub fn open_from(s: &mut State, source: Box<dyn ViewerSource>, file_id: &str) ->
 
 /// Back to the folder the file was opened from; the decrypted content is dropped.
 pub fn close(s: &mut State) {
+    let open = crate::shell::session_gate::open(s);
     if let Some(ui) = s.viewer.ui.as_mut() {
         // Find, or a folder inside an archive, closes before the file does.
         if ui.hold_for_changes() || ui.close_inner() {
             return;
+        }
+        // Not when a lock or a sign-out closes it: the draft stays then.
+        if open {
+            ui.drop_set_aside();
         }
         ui.cancel();
     }
@@ -1240,7 +1273,11 @@ fn editor_tab(edit: &mut rune::TextEdit, outdent: bool) {
 }
 
 fn close_stale(s: &mut State) {
+    let open = crate::shell::session_gate::open(s);
     if let Some(mut ui) = s.viewer.ui.take() {
+        if open {
+            ui.drop_set_aside();
+        }
         ui.cancel();
     }
 }

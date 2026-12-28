@@ -225,6 +225,26 @@ fn tap_type_undo_to_saved_drops_the_draft() {
     assert!(fake.blobs.lock().unwrap().is_empty());
 }
 
+/// What was set aside for the other version is not the session's to drop any more; the person's own Discard still is.
+#[test]
+fn tap_what_was_set_aside_goes_only_with_a_discard() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 4);
+    tap.edited(5);
+    tap.keep(&bytes("an older snapshot"));
+    let aside = tap.aside();
+    assert!(aside(&bytes("the whole document")));
+    tap.edited(0);
+    tap.closing();
+    {
+        let blobs = fake.blobs.lock().unwrap();
+        let (_, base, kept) = blobs.get(FILE).expect("still kept");
+        assert_eq!((*base, kept.as_slice()), (4, b"the whole document".as_slice()));
+    }
+    tap.discarded();
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
 #[test]
 fn tap_close_clean_drops_and_close_unsaved_keeps() {
     let (fake, recovery) = store();

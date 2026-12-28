@@ -138,6 +138,31 @@ fn a_restored_draft_keeps_its_version_and_goes_with_an_undo_to_the_saved_text() 
 }
 
 #[test]
+fn a_text_that_was_set_aside_stays_when_its_editor_goes() {
+    let store = Arc::new(Store::default());
+    let draft = editor(&store);
+    draft.note("typed", true);
+    let aside = draft.aside();
+    assert!(aside("typed"));
+    drop(draft);
+    assert_eq!(store.text(), Some((3, "typed".into())));
+
+    // Typed again after a discard: the person's own to keep.
+    let draft = editor(&store);
+    draft.note("dropped", true);
+    draft.discard();
+    draft.note("typed again", true);
+    let aside = draft.aside();
+    assert!(aside("typed again"));
+    assert_eq!(store.text(), Some((3, "typed again".into())));
+
+    store.refuses.store(true, Ordering::SeqCst);
+    let aside = draft.aside();
+    assert!(!aside("more"));
+    assert_eq!(store.text(), Some((3, "typed again".into())));
+}
+
+#[test]
 fn a_sign_out_ends_every_write() {
     let store = Arc::new(Store::default());
     let draft = editor(&store);
