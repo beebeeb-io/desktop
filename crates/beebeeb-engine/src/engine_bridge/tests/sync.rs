@@ -507,6 +507,31 @@ async fn what_an_older_list_does_not_name_stays_after_later_lists_too() {
 }
 
 #[tokio::test]
+async fn what_an_older_list_does_not_name_is_told_until_a_list_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = snap_node(&[3u8; 32], NAMED, "named.txt", None, false, 10);
+    let unnamed = snap_node(&[3u8; 32], UNNAMED, "unnamed.txt", None, false, 10);
+    let (server, bridge) = two_files_here(
+        dir.path(),
+        50,
+        vec![
+            serde_json::json!({"since": 50, "head_seq": 3, "ops": []}),
+            serde_json::json!({"seq_id": 3, "nodes": [named.clone()]}),
+            serde_json::json!({"seq_id": 4, "nodes": [named, unnamed]}),
+        ],
+    );
+
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    assert!(bridge.db().stays_without_a_list(UNNAMED).unwrap());
+
+    bridge.db().request_resnapshot().unwrap();
+    sync_tick(&bridge, dir.path()).await.unwrap();
+    server.finish();
+    assert!(!bridge.db().stays_without_a_list(UNNAMED).unwrap());
+    assert!(both_are_here(&bridge));
+}
+
+#[tokio::test]
 async fn what_a_newer_list_does_not_name_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let node = snap_node(&[3u8; 32], NAMED, "named.txt", None, false, 10);

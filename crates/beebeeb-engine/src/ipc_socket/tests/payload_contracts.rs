@@ -155,6 +155,35 @@ fn an_item_the_person_may_write_may_be_moved_and_no_other() {
     assert_eq!(listed[0].metadata_version, unreadable.metadata_version);
 }
 
+/// The copy here may be the only one: the system hears that it is not sent, by both ways, and only while the bytes are here.
+#[test]
+fn a_file_the_account_does_not_have_is_told_as_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let entry = live_file_entry(FileStatus::Local);
+    db.upsert_file(&entry).unwrap();
+    db.set_file_contract_state(&live_contract()).unwrap();
+    let before = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+    assert_eq!(before.send_trouble, None);
+
+    db.stay_without_the_list(&std::collections::HashSet::new(), &[], true).unwrap();
+    let noted = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+    assert_eq!(noted.send_trouble.as_deref(), Some("only_here"));
+    assert_eq!(
+        noted.metadata_version,
+        Some(format!("only_here:{}", before.metadata_version.unwrap()))
+    );
+    assert_eq!(noted.content_version, before.content_version, "nothing is fetched again");
+    let listed = list_file_provider_items(&db, FP_ROOT_APPLE);
+    assert_eq!(listed[0].send_trouble, noted.send_trouble, "a listing says the same");
+    assert_eq!(listed[0].metadata_version, noted.metadata_version);
+
+    let online = live_file_entry(FileStatus::CloudOnly);
+    db.upsert_file(&online).unwrap();
+    assert_eq!(file_entry_payload_for_db(&db, &online, FP_ROOT_APPLE).send_trouble, None);
+    assert_eq!(list_file_provider_items(&db, FP_ROOT_APPLE)[0].send_trouble, None);
+}
+
 /// What the person did not change is taken from the row: another device's rename or move is not undone by a tag.
 #[test]
 fn a_modify_keeps_the_place_the_person_did_not_change() {

@@ -316,6 +316,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
             return Self.notSent("Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost.")
         case "stopped":
             return Self.notSent("Not sent. Open Beebeeb to see why. Nothing was lost.")
+        case "only_here":
+            return Self.notSent("Your account doesn’t have this file as it is on this Mac. This may be the only copy, so keep it here.")
         default:
             return nil
         }

@@ -1,80 +1,209 @@
-//! What the account's list stopped naming because the server went back in time, and not because somebody deleted it.
+//! What the account's list stopped naming, or names in an older version, because the server went back in time, and not because somebody deleted it.
 //!
-//! Owns: the ids that stay here although no list names them. Must not: decide that the server went back
+//! Owns: the ids that stay here although no list names them as they are here. Must not: decide that the server went back
 //! (`engine_bridge/syncflow.rs`), or send anything.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// The ids, as a JSON list under one key of `sync_state`; the line is not there while there are none.
 const ONLY_HERE_KEY: &str = "only_here_ids";
 
+/// Of the noted files a change of the account gave another version: the file id to the version id the last such change named
+/// (`""`: it named none), as a JSON object. A list names only a number, and the same change can be applied twice: neither
+/// may take such a file out of the note. The line is not there while there are none.
+const PASSED_KEY: &str = "only_here_passed";
+
+/// The version a node of the list names; `None`: it names none.
+fn named_version(node: &serde_json::Value) -> Option<i64> {
+    ["current_version", "version", "version_number"].iter().find_map(|key| node[*key].as_i64())
+}
+
+fn read_line_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+        .query_row(params![key], |row| row.get(0))
+        .optional()
+}
+
+/// Writes the line `key`; `None` takes it away.
+fn write_line_conn(conn: &Connection, key: &str, value: Option<String>) -> Result<()> {
+    match value {
+        None => conn.execute("DELETE FROM sync_state WHERE key = ?1", params![key])?,
+        Some(value) => conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?,
+    };
+    Ok(())
+}
+
+/// Writes both lines: the note, and what passed the files in it. An id that is not in the note is in neither.
+fn write_note_conn(conn: &Connection, noted: &HashSet<String>, passed: &mut BTreeMap<String, String>) -> Result<()> {
+    passed.retain(|id, _| noted.contains(id));
+    let ids: Vec<&String> = noted.iter().collect();
+    write_line_conn(
+        conn,
+        ONLY_HERE_KEY,
+        (!ids.is_empty()).then(|| serde_json::json!(ids).to_string()),
+    )?;
+    write_line_conn(
+        conn,
+        PASSED_KEY,
+        (!passed.is_empty()).then(|| serde_json::json!(passed).to_string()),
+    )
+}
+
+/// The whole note; empty when there is none.
+pub(super) fn noted_conn(conn: &Connection) -> Result<HashSet<String>> {
+    Ok(read_line_conn(conn, ONLY_HERE_KEY)?
+        .map(|text| serde_json::from_str(&text).unwrap_or_default())
+        .unwrap_or_default())
+}
+
+fn passed_conn(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    Ok(read_line_conn(conn, PASSED_KEY)?
+        .map(|text| serde_json::from_str(&text).unwrap_or_default())
+        .unwrap_or_default())
+}
+
+/// Whether `file_id` is in the note.
+pub(super) fn noted_here_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sync_state AS note, json_each(note.value) AS one
+                       WHERE note.key = ?1 AND one.value = ?2)",
+    )?
+    .query_row(params![ONLY_HERE_KEY, file_id], |row| row.get(0))
+}
+
+/// The item came into the note or left it: Finder reads it again. Only where there is a Finder.
+fn record_note_change_conn<C: std::ops::Deref<Target = Connection>>(conn: &C, file_id: &str) -> Result<()> {
+    if cfg!(any(target_os = "macos", test)) {
+        record_file_change_conn(conn, file_id, FpChangeKind::Modified, None)?;
+    }
+    Ok(())
+}
+
 impl StateDb {
-    /// The own items that stay although the list `seen` does not name them. An id the list names again leaves the note.
+    /// The own items that stay although the list `seen` does not name them, or names them in an older version than the copy
+    /// here, and the ids that came into the note or left it now (Finder reads those again). `nodes`: the list itself.
     /// `went_back`: the list is older than what this computer knew, so every own item it does not name is noted now.
-    pub fn stay_without_the_list(&self, seen: &HashSet<String>, went_back: bool) -> Result<HashSet<String>> {
+    pub fn stay_without_the_list(
+        &self,
+        seen: &HashSet<String>,
+        nodes: &[serde_json::Value],
+        went_back: bool,
+    ) -> Result<(HashSet<String>, Vec<String>)> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let note: Option<String> = tx
-            .query_row(
-                "SELECT value FROM sync_state WHERE key = ?1",
-                params![ONLY_HERE_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if note.is_none() && !went_back {
-            return Ok(HashSet::new());
+        if !went_back && read_line_conn(&tx, ONLY_HERE_KEY)?.is_none() {
+            return Ok((HashSet::new(), Vec::new()));
         }
-        let mut stays: HashSet<String> = note
-            .map(|text| serde_json::from_str::<Vec<String>>(&text).unwrap_or_default())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| !seen.contains(id))
-            .collect();
-        if went_back {
-            let mut own =
-                tx.prepare("SELECT file_id FROM files WHERE namespace = 'my_files' AND status != 'trashing'")?;
-            let mut rows = own.query([])?;
-            while let Some(row) = rows.next()? {
-                let file_id = row.get_ref(0)?.as_str()?;
-                if !seen.contains(file_id) {
-                    stays.insert(file_id.to_string());
-                }
-            }
-        } else {
-            let mut still_here = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1)")?;
-            let mut gone: Vec<String> = Vec::new();
-            for id in &stays {
-                if !still_here.query_row(params![id], |row| row.get::<_, bool>(0))? {
-                    gone.push(id.clone());
-                }
-            }
-            for id in &gone {
-                stays.remove(id);
-            }
-        }
-        if stays.is_empty() {
-            tx.execute("DELETE FROM sync_state WHERE key = ?1", params![ONLY_HERE_KEY])?;
-        } else {
-            let ids: Vec<&String> = stays.iter().collect();
-            tx.execute(
-                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![ONLY_HERE_KEY, serde_json::json!(ids).to_string()],
+        let before = noted_conn(&tx)?;
+        let mut passed = passed_conn(&tx)?;
+        let mut stays: HashSet<String> = before.iter().filter(|id| !seen.contains(*id)).cloned().collect();
+        {
+            // `?3`: a change of the account gave this file another version, so the number the list names says nothing.
+            let mut newer_here = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM files
+                               WHERE file_id = ?1 AND namespace = 'my_files' AND item_kind = 'file'
+                                 AND status NOT IN ('trashing', 'cloud_only') AND (?3 OR current_version > ?2))",
             )?;
+            for node in nodes {
+                let (Some(id), Some(named)) = (node["id"].as_str(), named_version(node)) else {
+                    continue;
+                };
+                if (went_back || before.contains(id))
+                    && newer_here.query_row(params![id, named, passed.contains_key(id)], |row| row.get::<_, bool>(0))?
+                {
+                    stays.insert(id.to_string());
+                }
+            }
+        }
+        let mut changed: Vec<String> = Vec::new();
+        {
+            let mut still_here = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1)")?;
+            if went_back {
+                let mut own =
+                    tx.prepare("SELECT file_id FROM files WHERE namespace = 'my_files' AND status != 'trashing'")?;
+                let mut rows = own.query([])?;
+                while let Some(row) = rows.next()? {
+                    let file_id = row.get_ref(0)?.as_str()?;
+                    if !seen.contains(file_id) {
+                        stays.insert(file_id.to_string());
+                    }
+                }
+            } else {
+                let mut gone: Vec<String> = Vec::new();
+                for id in &stays {
+                    if !still_here.query_row(params![id], |row| row.get::<_, bool>(0))? {
+                        gone.push(id.clone());
+                    }
+                }
+                for id in &gone {
+                    stays.remove(id);
+                }
+            }
+            for id in before.symmetric_difference(&stays) {
+                if still_here.query_row(params![id], |row| row.get::<_, bool>(0))? {
+                    changed.push(id.clone());
+                }
+            }
+        }
+        write_note_conn(&tx, &stays, &mut passed)?;
+        for id in &changed {
+            record_note_change_conn(&tx, id)?;
         }
         tx.commit()?;
-        Ok(stays)
+        Ok((stays, changed))
     }
 
-    /// Whether `file_id` is noted: the account's list does not name it, so the copy here may be the last one.
+    /// Whether `file_id` is noted: the account's list does not name it as it is here, so the copy here may be the last one.
     pub fn stays_without_a_list(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sync_state AS note, json_each(note.value) AS one
-                           WHERE note.key = ?1 AND one.value = ?2)",
-        )?
-        .query_row(params![ONLY_HERE_KEY, file_id], |row| row.get(0))
+        noted_here_conn(&conn, file_id)
+    }
+
+    /// A change of the account names a version of `file_id`, by its number and its id. Asked BEFORE the change is written
+    /// in the row: only when it is the very version here the account has it, and it leaves the note. `true`: it left just now.
+    pub fn the_account_has(&self, file_id: &str, named: i64, version_id: Option<&str>) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        if !noted_here_conn(&conn, file_id)? {
+            return Ok(false);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT current_version, current_object_version_id FROM files WHERE file_id = ?1",
+                params![file_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let mut noted = noted_conn(&tx)?;
+        let mut passed = passed_conn(&tx)?;
+        if let Some((here, id_here)) = &row {
+            if *here > named {
+                return Ok(false);
+            }
+            // A server that went back gives the numbers it lost to other versions: only the id says which one this is. The
+            // id of a change that was applied before is in the row by now, and is still not the version that was kept.
+            let the_one_here = version_id.is_some()
+                && version_id == id_here.as_deref()
+                && version_id != passed.get(file_id).map(String::as_str);
+            if !the_one_here {
+                passed.insert(file_id.to_string(), version_id.unwrap_or_default().to_string());
+                write_note_conn(&tx, &noted, &mut passed)?;
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        noted.remove(file_id);
+        write_note_conn(&tx, &noted, &mut passed)?;
+        if row.is_some() {
+            record_note_change_conn(&tx, file_id)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }
 
@@ -134,7 +263,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = four(&dir);
 
-        assert!(db.stay_without_the_list(&ids(&["named"]), false).unwrap().is_empty());
+        let (stays, changed) = db.stay_without_the_list(&ids(&["named"]), &[], false).unwrap();
+        assert!(stays.is_empty() && changed.is_empty());
         assert_eq!(line(&db), None);
     }
 
@@ -144,7 +274,7 @@ mod tests {
         let db = four(&dir);
 
         assert_eq!(
-            db.stay_without_the_list(&ids(&["named"]), true).unwrap(),
+            db.stay_without_the_list(&ids(&["named"]), &[], true).unwrap().0,
             ids(&["unnamed"])
         );
         assert!(line(&db).is_some());
@@ -154,14 +284,18 @@ mod tests {
     fn the_note_holds_until_a_list_names_the_item() {
         let dir = tempfile::tempdir().unwrap();
         let db = four(&dir);
-        db.stay_without_the_list(&ids(&["named"]), true).unwrap();
+        db.stay_without_the_list(&ids(&["named"]), &[], true).unwrap();
 
         // Ordinary again: what was noted stays, and an item this list leaves out is not added.
-        assert_eq!(db.stay_without_the_list(&ids(&[]), false).unwrap(), ids(&["unnamed"]));
+        assert_eq!(
+            db.stay_without_the_list(&ids(&[]), &[], false).unwrap().0,
+            ids(&["unnamed"])
+        );
 
         assert!(
-            db.stay_without_the_list(&ids(&["named", "unnamed"]), false)
+            db.stay_without_the_list(&ids(&["named", "unnamed"]), &[], false)
                 .unwrap()
+                .0
                 .is_empty()
         );
         assert_eq!(line(&db), None);
@@ -171,10 +305,128 @@ mod tests {
     fn an_item_that_left_this_computer_leaves_the_note() {
         let dir = tempfile::tempdir().unwrap();
         let db = four(&dir);
-        db.stay_without_the_list(&ids(&["named"]), true).unwrap();
+        db.stay_without_the_list(&ids(&["named"]), &[], true).unwrap();
         db.delete_file_subtree("unnamed").unwrap();
 
-        assert!(db.stay_without_the_list(&ids(&["named"]), false).unwrap().is_empty());
+        assert!(
+            db.stay_without_the_list(&ids(&["named"]), &[], false)
+                .unwrap()
+                .0
+                .is_empty()
+        );
         assert_eq!(line(&db), None);
+    }
+
+    const FILE: &str = "versioned";
+
+    /// The row of [`FILE`] holds `version`, with the version id `version_id`.
+    fn holds(db: &StateDb, version: i64, version_id: &str) {
+        let mut contract = db.get_file_contract_state(FILE).unwrap().unwrap();
+        contract.current_version = version;
+        contract.current_object_version_id = Some(version_id.into());
+        db.set_file_contract_state(&contract).unwrap();
+    }
+
+    /// One own file at version 8.
+    fn at_eight(dir: &tempfile::TempDir, status: FileStatus) -> StateDb {
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        seed(&db, FILE, status, Namespace::MyFiles);
+        holds(&db, 8, "ov-8");
+        db
+    }
+
+    /// A list that names [`FILE`] in `version`: what stays, and what came or left.
+    fn listed(db: &StateDb, version: i64, went_back: bool) -> (HashSet<String>, Vec<String>) {
+        let nodes = [serde_json::json!({"id": FILE, "version_number": version})];
+        db.stay_without_the_list(&ids(&[FILE]), &nodes, went_back).unwrap()
+    }
+
+    fn noted(db: &StateDb) -> bool {
+        db.stays_without_a_list(FILE).unwrap()
+    }
+
+    /// The lines `act` adds to the change log: the item and what happened.
+    fn lines(db: &StateDb, act: impl FnOnce()) -> Vec<(String, &'static str)> {
+        let tip = db.fp_change_tip().unwrap();
+        act();
+        let (changes, _) = db.list_file_changes(None).unwrap().unwrap();
+        changes
+            .into_iter()
+            .filter(|change| change.seq > tip)
+            .map(|change| (change.file_id, change.kind.as_str()))
+            .collect()
+    }
+
+    fn modified() -> Vec<(String, &'static str)> {
+        vec![(FILE.to_string(), FpChangeKind::Modified.as_str())]
+    }
+
+    #[test]
+    fn an_older_version_in_the_list_is_noted_until_the_account_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+
+        assert_eq!(listed(&db, 5, true), (ids(&[FILE]), vec![FILE.to_string()]));
+        assert_eq!(listed(&db, 5, false), (ids(&[FILE]), Vec::new()));
+        assert!(noted(&db));
+        assert_eq!(listed(&db, 8, false), (HashSet::new(), vec![FILE.to_string()]));
+        assert_eq!(line(&db), None);
+    }
+
+    #[test]
+    fn a_file_without_its_bytes_is_not_noted_for_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::CloudOnly);
+
+        assert_eq!(listed(&db, 5, true), (HashSet::new(), Vec::new()));
+        assert_eq!(line(&db), None);
+    }
+
+    #[test]
+    fn what_comes_into_the_note_or_leaves_it_is_in_the_change_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+
+        assert_eq!(lines(&db, || drop(listed(&db, 5, true))), modified());
+        assert!(lines(&db, || drop(listed(&db, 5, true))).is_empty());
+        assert_eq!(lines(&db, || drop(listed(&db, 8, false))), modified());
+    }
+
+    #[test]
+    fn a_change_that_names_the_version_here_takes_the_file_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+        listed(&db, 5, true);
+
+        assert!(!db.the_account_has(FILE, 7, Some("ov-7")).unwrap());
+        assert!(noted(&db));
+        let left = lines(&db, || assert!(db.the_account_has(FILE, 8, Some("ov-8")).unwrap()));
+        assert_eq!(left, modified());
+        assert!(!noted(&db));
+        assert!(!db.the_account_has(FILE, 8, Some("ov-8")).unwrap());
+    }
+
+    #[test]
+    fn the_same_number_of_another_version_leaves_it_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+        listed(&db, 5, true);
+
+        assert!(!db.the_account_has(FILE, 8, None).unwrap());
+        assert!(noted(&db));
+        assert!(!db.the_account_has(FILE, 8, Some("other")).unwrap());
+        assert!(noted(&db));
+
+        // The change is in the row now, and the same change comes once more.
+        holds(&db, 8, "other");
+        assert!(!db.the_account_has(FILE, 8, Some("other")).unwrap());
+        assert!(noted(&db));
+        assert_eq!(listed(&db, 8, false), (ids(&[FILE]), Vec::new()));
+
+        // An own save landed: its version is the one here.
+        holds(&db, 9, "ov-9");
+        assert!(db.the_account_has(FILE, 9, Some("ov-9")).unwrap());
+        assert!(!noted(&db));
+        assert_eq!(passed_conn(&db.0.lock().unwrap()).unwrap(), BTreeMap::new());
     }
 }

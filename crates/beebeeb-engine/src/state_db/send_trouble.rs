@@ -11,6 +11,8 @@ pub enum SendTrouble {
     Account,
     /// It was given up, or this account may not send it.
     Stopped,
+    /// The account does not have it as it is here: the copy on this computer may be the only one.
+    OnlyHere,
 }
 
 impl SendTrouble {
@@ -20,6 +22,7 @@ impl SendTrouble {
             SendTrouble::NoRoom => "no_room",
             SendTrouble::Account => "account",
             SendTrouble::Stopped => "stopped",
+            SendTrouble::OnlyHere => "only_here",
         }
     }
 
@@ -40,6 +43,7 @@ pub(super) const TROUBLE_LEVEL_SQL: &str = "MAX(CASE WHEN last_error = 'quota_ex
               WHEN attempts >= max_attempts OR paused_reason = 'permission' THEN 1
               ELSE 0 END)";
 
+/// What the queue says goes first; then whether the account has the file as it is here.
 pub(super) fn send_trouble_conn(conn: &Connection, file_id: &str) -> Result<Option<SendTrouble>> {
     let level: Option<i64> = conn
         .prepare_cached(&format!(
@@ -47,7 +51,10 @@ pub(super) fn send_trouble_conn(conn: &Connection, file_id: &str) -> Result<Opti
              WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')"
         ))?
         .query_row(params![file_id], |row| row.get(0))?;
-    Ok(level.and_then(SendTrouble::from_level))
+    if let Some(trouble) = level.and_then(SendTrouble::from_level) {
+        return Ok(Some(trouble));
+    }
+    Ok(super::only_here::noted_here_conn(conn, file_id)?.then_some(SendTrouble::OnlyHere))
 }
 
 /// The file the upload `op_id` is of, with its trouble now: read before the queue row changes, for
@@ -177,6 +184,18 @@ mod tests {
             queue(&db, "u1", OperationKind::UploadVersion, 1, Some(why));
             assert_eq!(db.send_trouble(FILE).unwrap(), Some(trouble));
         }
+    }
+
+    #[test]
+    fn a_file_the_account_does_not_have_has_its_own_trouble_after_that_of_its_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_file(&dir);
+        db.stay_without_the_list(&std::collections::HashSet::new(), &[], true).unwrap();
+        assert_eq!(db.send_trouble(FILE).unwrap(), Some(SendTrouble::OnlyHere));
+        let listed = db.fp_container_rows(fp_listing::FpContainer::Root).unwrap();
+        assert_eq!(listed[0].send_trouble, Some(SendTrouble::OnlyHere), "a listing says the same");
+        queue(&db, "u1", OperationKind::UploadVersion, 1, Some(WAITS_FOR_SPACE));
+        assert_eq!(db.send_trouble(FILE).unwrap(), Some(SendTrouble::NoRoom));
     }
 
     #[test]

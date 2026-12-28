@@ -203,10 +203,13 @@ fn file_entry_payload_from_read(
         let view = known_shared.unwrap_or_else(|| super::shared_items::SharedView::read(db));
         super::shared_items::present(db, view, entry, contract, &mut payload);
     }
-    // A file in the Trash is not on its way, whatever its queue says.
+    // A file in the Trash is not on its way, whatever its queue says. Only a file whose bytes are here can be the only copy.
     let trouble = known_trouble
         .unwrap_or_else(|| db.send_trouble(&entry.file_id).unwrap_or(None))
-        .filter(|_| !entry.is_dir() && entry.status != crate::state_db::FileStatus::Trashing);
+        .filter(|_| !entry.is_dir() && entry.status != crate::state_db::FileStatus::Trashing)
+        .filter(|trouble| {
+            *trouble != crate::state_db::SendTrouble::OnlyHere || entry.status == crate::state_db::FileStatus::Local
+        });
     if let Some(trouble) = trouble {
         payload.send_trouble = Some(trouble.word().to_string());
         // In front: the extension reads the status at the end.

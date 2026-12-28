@@ -1851,10 +1851,12 @@ fn apply_snapshot_rows(
     // The server's change log never gets shorter: a list older than what is known here means its data was put back from a
     // copy. What that list does not name was not deleted by anyone, and the copy here may be the last one: it stays.
     let went_back = bridge.db().get_sync_cursor()?.is_some_and(|cursor| cursor > snapshot.seq_id);
-    let stays = bridge.db().stay_without_the_list(&seen, went_back)?;
+    let (stays, changed) = bridge.db().stay_without_the_list(&seen, &snapshot.nodes, went_back)?;
     if went_back {
         tracing::warn!(count = stays.len(), "sync_tick: the server went back; what its list does not name stays here");
     }
+    // What came into the note or left it: Finder reads it again.
+    applied.extend(changed);
     // An empty list stays empty: `prune_absent` takes nothing away on one.
     if !seen.is_empty() {
         seen.extend(stays);
@@ -2363,6 +2365,15 @@ pub(super) fn apply_sync_op(
             let versionless = content && payload["version_number"].as_i64().is_none();
             #[cfg(target_os = "macos")]
             let touches_existing_row = content && held.is_some();
+            // Asked before the change is written in the row: after it the row names the change's version, not the one here.
+            let has_it_again = match payload["version_number"].as_i64() {
+                Some(version) => {
+                    bridge
+                        .db()
+                        .the_account_has(id, version, payload["current_object_version_id"].as_str())?
+                }
+                None => false,
+            };
             let row = synthesize_op_row(bridge, id, op, payload["name_encrypted"].as_str());
             // For a CREATE there is no existing local row, so the parent path must
             // come from the op's `parent_id` resolved against the local mirror —
@@ -2394,6 +2405,10 @@ pub(super) fn apply_sync_op(
             // dc-168: after the row's version is written, so the flag is stored at the version it speaks of. A
             // thumbnail-flag op (`{id, has_thumbnail}`) changes no row field and is stored all the same.
             store_has_thumbnail(bridge.db(), id, payload)?;
+            // The account has this version again: what was kept as the only copy is an ordinary file.
+            if has_it_again {
+                applied.push(id.to_string());
+            }
             #[cfg(target_os = "macos")]
             {
                 if touches_existing_row {
