@@ -456,7 +456,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return SaveOutcome::Failed;
         };
         let base = match (how, self.office.shown.as_ref()) {
-            (How::Save, Some(shown)) if shown.file_id == file_id => shown.restored_base.unwrap_or(base),
+            // Never from before the version it was opened from: the window knows none yet of a document made here.
+            (How::Save, Some(shown)) if shown.file_id == file_id => {
+                shown.restored_base.unwrap_or(base.max(shown.base))
+            }
             _ => base,
         };
         let work = &self.office.work;

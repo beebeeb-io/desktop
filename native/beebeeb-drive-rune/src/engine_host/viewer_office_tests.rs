@@ -1282,6 +1282,30 @@ fn the_first_save_of_a_new_document_waits_for_its_own_landing() {
     assert!(matches!(settled, Settled::Landed { version: 2 }), "{settled:?}");
 }
 
+/// A lock of the screen between New document and its first save, with its upload landed before the lock or only after the
+/// unlock: the save is made from the version that upload became, and lands as the next one.
+#[test]
+fn the_first_save_of_a_new_document_after_a_screen_lock_is_made_from_its_own_version() {
+    use crate::frames::viewers::source::Settled;
+    for landed_before in [true, false] {
+        let (mut source, engine, fake) = new_document_opens(0, 1);
+        if landed_before {
+            engine.s().versions.insert("new1".into(), 1);
+        }
+        engine.lock_the_screen();
+        source.poll("new1");
+        engine.open_the_screen();
+        source.poll("new1");
+        assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working), "landed before: {landed_before}");
+        engine.s().versions.insert("new1".into(), 1);
+        source.poll("new1");
+        fake.saved(b"PK first words", 1);
+        let settled = until_settled(&mut source, "new1", || {});
+        assert!(matches!(settled, Settled::Saved { version: 2, .. }), "{settled:?}");
+        assert_eq!(engine.s().stored, vec![("new1".to_string(), b"PK first words".to_vec(), 1)]);
+    }
+}
+
 /// "Save as a new version anyway" is made from the version the file is at: its upload is not asked about again.
 #[test]
 fn a_save_over_another_version_waits_for_its_own_landing() {
