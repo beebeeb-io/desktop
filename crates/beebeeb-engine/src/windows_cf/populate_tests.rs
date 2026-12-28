@@ -184,3 +184,35 @@ async fn populate_early_placeholders_for_a_folder_exist_before_the_pull_ends() {
     assert_eq!(s.create_errors + s.ensure_dir_errors + s.name_check_errors, 0, "{s:?}");
     assert_eq!(s.created + s.already_existed, total, "{s:?}");
 }
+
+#[test]
+fn a_folder_that_went_is_made_again_only_after_the_journal_was_read() {
+    let r = Root::new();
+    track(&r.db, "gone", ItemKind::Folder);
+    track(&r.db, "gone/a.txt", ItemKind::File);
+    let (folder, file) = (r.root.join("gone"), r.root.join("gone\\a.txt"));
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+
+    let journal = crate::watcher::follow_the_journal_for_test(&r.root);
+    std::fs::remove_dir_all(&folder).unwrap();
+    // Nobody read the journal since: the folder may have been deleted, so it waits, however often the pass looks.
+    for look in 0..2 {
+        let s = populate_placeholders(&r.db, &r.root, &mut memo);
+        assert_eq!((s.created, s.deferred), (0, 2), "look {look}: {s:?}");
+        assert!(!folder.exists(), "look {look}: nothing is made");
+    }
+    // The journal was read, and named no folder: both come back.
+    journal.taken(journal.begins());
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+
+    // No loop reads the journal: there is nothing to wait for.
+    drop(journal);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+}

@@ -61,6 +61,9 @@ pub struct PlacedMemo {
     placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
     /// Rows Windows refused by name, by file id with the path it refused.
     refused: std::collections::HashMap<String, String>,
+    /// Rows whose folder is not at its place, by file id with the mark of the journal reading they wait for
+    /// (`watcher::wait_for_the_journal`).
+    missed: std::collections::HashMap<String, u64>,
 }
 
 /// RC2-6b: the tick's two per-row passes, [`super::refresh_placeholders`] then [`super::reconcile_placeholder_state`], run only
@@ -131,6 +134,7 @@ pub(super) fn populate_placeholders_in(
             root: sync_root.to_path_buf(),
             placed: Default::default(),
             refused: Default::default(),
+            missed: Default::default(),
         };
     }
     let started = std::time::Instant::now();
@@ -192,7 +196,7 @@ pub(super) fn populate_placeholders_in(
             rel.rsplit_once('/').map_or("", |(parent, _)| parent).to_string(),
         )
     });
-    let (placed, refused) = {
+    let (placed, refused, missed) = {
         let mut pass = Pass {
             db,
             sync_root,
@@ -203,6 +207,9 @@ pub(super) fn populate_placeholders_in(
             placed: std::collections::HashMap::with_capacity(memo.placed.len()),
             earlier_refused: &memo.refused,
             refused: Default::default(),
+            earlier_missed: &memo.missed,
+            // Rebuilt every pass, so a mark is gone once its row was found, made or left the list.
+            missed: Default::default(),
             listings: Default::default(),
             needs_identity: db.files_needing_identity().unwrap_or_default(),
             // LD-0113: the Backups tree, read once for the pass.
@@ -224,7 +231,7 @@ pub(super) fn populate_placeholders_in(
         for folder in entries.chunk_by(|a, b| folder_of(a) == folder_of(b)) {
             pass.folder(folder);
         }
-        (pass.placed, pass.refused)
+        (pass.placed, pass.refused, pass.missed)
     };
     if refused.len() != memo.refused.len() {
         // A count only: the names are the user's.
@@ -235,6 +242,7 @@ pub(super) fn populate_placeholders_in(
     }
     memo.placed = placed;
     memo.refused = refused;
+    memo.missed = missed;
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     stats
 }
@@ -346,13 +354,15 @@ struct Pass<'a> {
     placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
     earlier_refused: &'a std::collections::HashMap<String, String>,
     refused: std::collections::HashMap<String, String>,
+    earlier_missed: &'a std::collections::HashMap<String, u64>,
+    missed: std::collections::HashMap<String, u64>,
     listings: std::collections::HashMap<std::path::PathBuf, Option<std::collections::HashSet<std::ffi::OsString>>>,
     needs_identity: std::collections::HashSet<String>,
     backups: crate::backup_protect::BackupsTree,
     dirs: crate::name_alias::CheckedDirs<'a>,
     moved: Option<&'a Moved>,
     renamed_here: RenamedHere,
-    /// 0.9.4: folders placed before and gone now, while the scan runs: nothing is made in them this pass.
+    /// 0.9.4: folders placed before and gone now, while the journal was not read since: nothing is made in them this pass.
     gone_now: std::collections::HashSet<std::path::PathBuf>,
     stats: &'a mut PopulateStats,
 }
@@ -490,13 +500,21 @@ impl Pass<'_> {
                 self.placed.insert(entry.file_id.clone(), (place, listed));
                 return None;
             }
-            // 0.9.4: a folder (or a file with its folder) that went while the scan runs: the journal says after it whether
-            // it was deleted. It stays placed, so the next pass finds it the same way.
-            if crate::watcher::scan_runs() && (entry.is_dir() || self.listing(&parent_dir).is_none()) {
-                self.gone_now.insert(if entry.is_dir() { local_path } else { parent_dir });
-                self.placed.insert(entry.file_id.clone(), (place, listed));
-                self.stats.deferred += 1;
-                return None;
+            // 0.9.4: a folder (or a file with its folder) that is not at its place is made again only after the journal was
+            // read, because it may have been deleted a moment ago: by a reading that began after this pass missed it, and
+            // not while the scan runs. It stays placed, so the next pass finds it the same way.
+            if entry.is_dir() || self.listing(&parent_dir).is_none() {
+                let missed = self.earlier_missed.get(&entry.file_id).copied();
+                let waits = crate::watcher::wait_for_the_journal(self.sync_root, missed);
+                if crate::watcher::scan_runs() || waits.is_some() {
+                    if let Some(mark) = waits.or(missed) {
+                        self.missed.insert(entry.file_id.clone(), mark);
+                    }
+                    self.gone_now.insert(if entry.is_dir() { local_path } else { parent_dir });
+                    self.placed.insert(entry.file_id.clone(), (place, listed));
+                    self.stats.deferred += 1;
+                    return None;
+                }
             }
         }
         // 0.9.7: nor in an ordinary folder in the folder of several shares: it can be a new one that only has the item's name,

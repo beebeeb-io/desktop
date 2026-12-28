@@ -446,7 +446,8 @@ pub(super) async fn scan_loop(
     let mut feed: Option<Gathered> = None;
     let mut last_tick = std::time::SystemTime::now();
     set_changes_pending(false);
-    local_folders::start();
+    // Lives as long as this loop: the placeholder pass waits only for a journal that somebody reads.
+    let journal = local_folders::start(&sync_root);
     loop {
         // Wait one interval OR a shutdown signal. We sleep FIRST so the very
         // first scan happens one interval after startup — by then the initial
@@ -473,6 +474,7 @@ pub(super) async fn scan_loop(
             }
             let Some(mut gathering) = feed.take() else { continue };
             let noting = std::mem::take(&mut memo);
+            let reading = journal.begins();
             match tokio::task::spawn_blocking(move || {
                 gathering.gather();
                 // 0.9.5: from now until the scan handles it, the placeholder pass does not make a deleted file again.
@@ -490,6 +492,8 @@ pub(super) async fn scan_loop(
                     }
                     // What went while the scan ran is known now.
                     local_folders::set_scan_runs(false);
+                    // After `note`: the folders this reading named are held before the placeholder pass goes on.
+                    journal.taken(reading);
                     feed = Some(gathered);
                 }
                 // As for a scan: the memo and the feed are lost, with the changes and the deletes it held. The next pass

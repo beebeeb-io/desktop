@@ -1722,25 +1722,6 @@ pub fn retry_kept_originals(sync_root: &std::path::Path) {
     crate::engine_bridge::retry_kept_originals(bridge.db(), sync_root, &placeholders::placeholder_local_entry_trusting);
 }
 
-/// Task 1640 (review P2-5): a file's size and modification time, and where it is: Windows clears the in-sync state of a
-/// file that is renamed or moved, and leaves the other two as they were.
-#[cfg(target_os = "windows")]
-type SeenFile = (std::path::PathBuf, u64, std::time::SystemTime);
-
-#[cfg(target_os = "windows")]
-fn file_fingerprint(path: &std::path::Path) -> Option<SeenFile> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((path.to_path_buf(), meta.len(), meta.modified().ok()?))
-}
-
-/// Task 1640 (review P2-5): the files the stamp pass found or marked in sync, by their
-/// fingerprint then: unchanged since, they are not opened again.
-#[cfg(target_os = "windows")]
-fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, SeenFile>> {
-    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, SeenFile>>> = OnceLock::new();
-    SEEN.get_or_init(Default::default)
-}
-
 /// Mark in sync, in Explorer's terms, the `Local` files whose bytes are the content this device
 /// agreed with the server on, so Explorer shows the synced overlay.
 ///
@@ -1761,9 +1742,10 @@ fn in_sync_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// ## Bounded
 ///
 /// Candidates come from `list_stamp_candidates` (agreed content recorded, no upload queued),
-/// filtered before the cap. A file found in sync whose place, size and modification time have not
-/// changed is skipped without opening it; at most [`MAX_IN_SYNC_STAMPS_PER_PASS`] files that need
-/// work are handled per pass.
+/// filtered before the cap. A file found in sync is skipped while its place, size, times and file
+/// index are what they were and it was a candidate at each pass since ([`in_sync_seen`]: one open
+/// for its attributes); at most [`MAX_IN_SYNC_STAMPS_PER_PASS`] files that need work are handled
+/// per pass.
 ///
 /// ## Zero-knowledge
 ///
@@ -1791,6 +1773,8 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
             return;
         }
     };
+    // A file that was deleted, changed or freed since is looked at again when it is a candidate again.
+    in_sync_seen::seen().keep_only(&candidates);
 
     let mut stamped: usize = 0;
     let mut errors: usize = 0;
@@ -1814,12 +1798,12 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         // Skip placeholders that don't exist on disk yet. They will be
         // minted by `refresh_placeholders` (which runs before this pass) and
         // will be stamped on the next tick once they appear.
-        let Some(fingerprint) = file_fingerprint(&local_path) else {
+        let Some(look) = in_sync_seen::FileLook::of(&local_path) else {
             continue;
         };
-        // A file found in sync whose place, size and modification time have not changed since is
-        // skipped without opening it: only files that need work count toward the cap.
-        if in_sync_seen().lock().unwrap_or_else(|p| p.into_inner()).get(file_id) == Some(&fingerprint) {
+        // A file found in sync that looks as it did then is skipped: only files that need work
+        // count toward the cap.
+        if in_sync_seen::seen().has(file_id, &look) {
             continue;
         }
         let in_sync = placeholders::placeholder_in_sync(&local_path);
@@ -1843,10 +1827,7 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
                 .flatten()
                 .is_some_and(|contract| contract.local_hash.is_some());
             if has_baseline {
-                in_sync_seen()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(file_id.clone(), fingerprint);
+                in_sync_seen::seen().note(file_id, look);
                 continue;
             }
             checked += 1;
@@ -1856,10 +1837,7 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
             }
             match placeholders::promote_fetched_content(bridge.db(), file_id, &local_path) {
                 Ok(true) => {
-                    in_sync_seen()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(file_id.clone(), fingerprint);
+                    in_sync_seen::seen().note(file_id, look);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -1882,11 +1860,8 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
                 if let Err(e) = bridge.db().try_moved_place_now(file_id) {
                     tracing::debug!(error = %e, "stamp_local_files_in_sync: a waiting entry could not be made due");
                 }
-                if let Some(after) = file_fingerprint(&local_path) {
-                    in_sync_seen()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(file_id.clone(), after);
+                if let Some(after) = in_sync_seen::FileLook::of(&local_path) {
+                    in_sync_seen::seen().note(file_id, after);
                 }
             }
             Ok(false) => {}
@@ -1910,6 +1885,8 @@ mod follow_places;
 pub use follow_places::follow_moved_places;
 // The placeholder pass (task 2240, LD-0113), in its own file under the size ratchet.
 mod populate;
+// The files the stamp pass found in sync, and how they looked then.
+mod in_sync_seen;
 use populate::populate_placeholders;
 pub use populate::{EarlyPasses, PopulateStats, placeholder_passes, restore_placeholders};
 
