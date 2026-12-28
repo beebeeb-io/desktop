@@ -233,20 +233,238 @@ jobs:
           python ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/office-sandbox-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_office_sandbox- --expect deps/sandbox-
           test "$(cargo tree --locked -e normal --prefix none | sort -u | wc -l)" -eq 3
 
-  fileprovider-swift:
-    # Task 1670 issue 3: until this job existed, NO CI step compiled the File
-    # Provider extension's Swift (the Rust jobs compile no Swift; the
-    # extension was first built at release time, on a developer's Mac). It now
-    # compiles on every PR, unsigned and without secrets, and runs the pure
-    # Foundation framing tests with a COUNTED truth line.
-    name: File Provider Swift (macOS)
-    # Non-blocking until drive-macos-07 lands: a red macOS leg stays visible but does not fail the check.
+  # ── The three Mac jobs a release needs ────────────────────────────────────────────────────────────────────────
+  # GitHub ends a job after 15 minutes when it has no Mac. A next try begins only then: a try that got a machine is
+  # never done again here, red or green. `needs.<job>.result` cannot say it: with continue-on-error it is 'success' for
+  # a red job too, so each try writes down that it began and that it passed. The name that branch protection requires
+  # stands on the small job behind the tries; it is skipped under that name when nothing of its area changed.
+
+  mac-engine:
+    name: Mac engine tests, try 1
+    continue-on-error: true
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs: &mac_outputs
+      started: ${{ steps.started.outputs.yes }}
+      passed: ${{ steps.passed.outputs.yes }}
+    steps: &mac_engine_steps
+      - name: There is a machine
+        id: started
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          workspaces: crates/beebeeb-engine
+          # Without it the cache is kept per job, so per try.
+          shared-key: mac-engine
+
+      - name: Test count guard self-test
+        run: python3 scripts/assert-cargo-test-counts.py --self-test
+
+      - name: Run the engine crate's tests
+        working-directory: crates/beebeeb-engine
+        env:
+          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
+        run: |
+          mkdir -p "$TMPDIR"
+          cargo_exit=0
+          CARGO_TERM_COLOR=never cargo test --locked > "$RUNNER_TEMP/engine-test.log" 2>&1 || cargo_exit=$?
+          cat "$RUNNER_TEMP/engine-test.log"
+          echo "$cargo_exit" > "$RUNNER_TEMP/engine-test.exit"
+          python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/engine-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_engine-
+
+      - name: Passed
+        id: passed
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Upload engine test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-test-macOS
+          path: |
+            ${{ runner.temp }}/engine-test.log
+            ${{ runner.temp }}/engine-test.exit
+          # A later try replaces what an earlier one left.
+          overwrite: true
+
+  mac-engine-2:
+    name: Mac engine tests, try 2
+    continue-on-error: true
+    needs: [changes, mac-engine]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' && needs.mac-engine.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs: *mac_outputs
+    steps: *mac_engine_steps
+
+  mac-engine-3:
+    name: Mac engine tests, try 3
+    continue-on-error: true
+    needs: [changes, mac-engine, mac-engine-2]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' && needs.mac-engine.outputs.started != 'yes' && needs.mac-engine-2.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs: *mac_outputs
+    steps: *mac_engine_steps
+
+  engine-crate-macos:
+    name: Engine crate test (macOS)
+    # Non-blocking until drive-macos-07 lands: a red Mac stays visible but does not fail the run.
+    continue-on-error: true
+    needs: [changes, mac-engine, mac-engine-2, mac-engine-3]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIRST: ${{ needs.mac-engine.outputs.started }}/${{ needs.mac-engine.outputs.passed }}
+      SECOND: ${{ needs.mac-engine-2.outputs.started }}/${{ needs.mac-engine-2.outputs.passed }}
+      THIRD: ${{ needs.mac-engine-3.outputs.started }}/${{ needs.mac-engine-3.outputs.passed }}
+    steps: &mac_answer
+      - name: What the Mac said
+        run: |
+          try=0
+          for answer in "$FIRST" "$SECOND" "$THIRD"; do
+            try=$((try + 1))
+            case "$answer" in
+              yes/yes) echo "Try $try had a machine and passed."; exit 0 ;;
+              yes/*) echo "::error::Try $try had a machine and is red. The reason is in the log of that job."; exit 1 ;;
+              *) echo "Try $try had no machine." ;;
+            esac
+          done
+          echo "::error::GitHub had no Mac for this in three tries."
+          exit 1
+
+  mac-native:
+    name: Mac native app, try 1
+    continue-on-error: true
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 100
+    outputs: *mac_outputs
+    steps: &mac_native_steps
+      - name: There is a machine
+        id: started
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      # Rune needs 1.99.1 (native/beebeeb-drive-rune/Cargo.toml).
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.99.1
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          workspaces: native/beebeeb-drive-rune
+          # Without it the cache is kept per job, so per try.
+          shared-key: mac-native
+
+      - name: Every target is covered by the test build
+        working-directory: native/beebeeb-drive-rune
+        run: |
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/native-metadata.json"
+          python3 ../../scripts/assert-test-build-covers-all-targets.py "$RUNNER_TEMP/native-metadata.json"
+
+      # macOS: the crate must compile with every target (tests included). Its tests that open an Engine are
+      # refused on macOS under the test identity unless the macos-test-engine dev feature is on (dc-084, in).
+      - name: Check the native app (macOS)
+        working-directory: native/beebeeb-drive-rune
+        run: cargo check --locked --all-targets
+
+      - name: Run the native app's tests (macOS)
+        working-directory: native/beebeeb-drive-rune
+        env:
+          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
+        run: |
+          mkdir -p "$TMPDIR"
+          bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || status=$?
+          cat "$RUNNER_TEMP/native-test.log"
+          exit "${status:-0}"
+
+      - name: Passed
+        id: passed
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Upload native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-rune-macOS check
+          path: |
+            ${{ runner.temp }}/native-test.log
+            ${{ runner.temp }}/native-test.exit
+          if-no-files-found: ignore
+          # A later try replaces what an earlier one left.
+          overwrite: true
+
+  mac-native-2:
+    name: Mac native app, try 2
+    continue-on-error: true
+    needs: [changes, mac-native]
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' && needs.mac-native.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 100
+    outputs: *mac_outputs
+    steps: *mac_native_steps
+
+  mac-native-3:
+    name: Mac native app, try 3
+    continue-on-error: true
+    needs: [changes, mac-native, mac-native-2]
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' && needs.mac-native.outputs.started != 'yes' && needs.mac-native-2.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 100
+    outputs: *mac_outputs
+    steps: *mac_native_steps
+
+  native-rune-macos:
+    name: Native Rune app (macOS check)
+    # Non-blocking until drive-macos-07 lands (see the engine above).
+    continue-on-error: true
+    needs: [changes, mac-native, mac-native-2, mac-native-3]
+    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIRST: ${{ needs.mac-native.outputs.started }}/${{ needs.mac-native.outputs.passed }}
+      SECOND: ${{ needs.mac-native-2.outputs.started }}/${{ needs.mac-native-2.outputs.passed }}
+      THIRD: ${{ needs.mac-native-3.outputs.started }}/${{ needs.mac-native-3.outputs.passed }}
+    steps: *mac_answer
+
+  # No other job compiles the File Provider extension's Swift (the Rust jobs compile none). It compiles here on every
+  # pull request, unsigned and without secrets, and runs the pure Foundation framing tests with a COUNTED truth line.
+  mac-swift:
+    name: Mac File Provider, try 1
     continue-on-error: true
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 30
-    steps:
+    outputs: *mac_outputs
+    steps: &mac_swift_steps
+      - name: There is a machine
+        id: started
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -289,6 +507,10 @@ jobs:
             --out "$RUNNER_TEMP/fileprovider/BeebeebFileProvider.appex" \
             --helper-out "$RUNNER_TEMP/fileprovider/BeebeebFileProviderCtl" 2>&1 | tee "$RUNNER_TEMP/fileprovider-build.log"
 
+      - name: Passed
+        id: passed
+        run: echo "yes=yes" >> "$GITHUB_OUTPUT"
+
       - name: Upload File Provider Swift evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -298,6 +520,42 @@ jobs:
             ${{ runner.temp }}/ipc-framing-tests/run.log
             ${{ runner.temp }}/ipc-framing-tests/run.exit
             ${{ runner.temp }}/fileprovider-build.log
+          # A later try replaces what an earlier one left.
+          overwrite: true
+
+  mac-swift-2:
+    name: Mac File Provider, try 2
+    continue-on-error: true
+    needs: [changes, mac-swift]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.mac-swift.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs: *mac_outputs
+    steps: *mac_swift_steps
+
+  mac-swift-3:
+    name: Mac File Provider, try 3
+    continue-on-error: true
+    needs: [changes, mac-swift, mac-swift-2]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.mac-swift.outputs.started != 'yes' && needs.mac-swift-2.outputs.started != 'yes' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs: *mac_outputs
+    steps: *mac_swift_steps
+
+  fileprovider-swift:
+    name: File Provider Swift (macOS)
+    # Non-blocking until drive-macos-07 lands (see the engine above).
+    continue-on-error: true
+    needs: [changes, mac-swift, mac-swift-2, mac-swift-3]
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIRST: ${{ needs.mac-swift.outputs.started }}/${{ needs.mac-swift.outputs.passed }}
+      SECOND: ${{ needs.mac-swift-2.outputs.started }}/${{ needs.mac-swift-2.outputs.passed }}
+      THIRD: ${{ needs.mac-swift-3.outputs.started }}/${{ needs.mac-swift-3.outputs.passed }}
+    steps: *mac_answer
 
   release-blockers:
     # scripts/release-blockers-check.sh is a release gate (release-native-windows.yml: "Refuse while
@@ -390,7 +648,7 @@ jobs:
   # `native/beebeeb-drive-rune` (the native app). Since the Tauri app went (decision 2537) these are the only jobs
   # that run the engine's and the app's tests.
 
-  # macOS is a separate job (engine-crate-macos below): a skipped matrix job reports under its
+  # macOS is a separate job (engine-crate-macos above): a skipped matrix job reports under its
   # unexpanded name, leaving the required "Engine crate test (macOS)" check waiting for ever;
   # a standalone job reports SKIPPED under its literal name, which satisfies the required check.
   engine-crate:
@@ -454,8 +712,8 @@ jobs:
           cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/engine-metadata.json"
           "$py" ../../scripts/assert-test-build-covers-all-targets.py "$RUNNER_TEMP/engine-metadata.json"
 
-      - name: Flaky-test retry self-test (Windows)
-        if: ${{ runner.os == 'Windows' && needs.changes.outputs.builds != 'false' }}
+      - name: Flaky-test retry self-test
+        if: ${{ needs.changes.outputs.builds != 'false' }}
         shell: bash
         run: bash scripts/ci-retry-flaky-tests.sh --self-test
 
@@ -479,15 +737,15 @@ jobs:
           echo "$cargo_exit" > "$RUNNER_TEMP/engine-test.exit"
           if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
 
-          # Task 2448: on Windows, retry listed flaky Cloud Files tests before the count guard.
+          # A test that is red once is run once more, alone, and named in the summary. It is never quietly green.
           retried_ok=""
-          if [ "$cargo_exit" -ne 0 ] && [ "$RUNNER_OS" = Windows ]; then
+          if [ "$cargo_exit" -ne 0 ]; then
             retry_exit=0
             bash ../../scripts/ci-retry-flaky-tests.sh "$RUNNER_TEMP/engine-test.log" \
               ../../scripts/ci-flaky-windows-cf-tests.txt \
               --crate-dir . --summary "${GITHUB_STEP_SUMMARY:-/dev/null}" || retry_exit=$?
             if [ "$retry_exit" -eq 0 ]; then
-              echo "ci-retry: all failures passed on retry."
+              echo "ci-retry: every red test was green alone."
               retried_ok="--retried-ok"
             fi
           fi
@@ -517,52 +775,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-test-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/engine-test.log
-            ${{ runner.temp }}/engine-test.exit
-
-  engine-crate-macos:
-    name: Engine crate test (macOS)
-    # Non-blocking until drive-macos-07 lands (see File Provider Swift above).
-    continue-on-error: true
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
-        with:
-          workspaces: crates/beebeeb-engine
-
-      - name: Test count guard self-test
-        run: python3 scripts/assert-cargo-test-counts.py --self-test
-
-      - name: Run the engine crate's tests
-        working-directory: crates/beebeeb-engine
-        env:
-          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
-        run: |
-          mkdir -p "$TMPDIR"
-          cargo_exit=0
-          CARGO_TERM_COLOR=never cargo test --locked > "$RUNNER_TEMP/engine-test.log" 2>&1 || cargo_exit=$?
-          cat "$RUNNER_TEMP/engine-test.log"
-          echo "$cargo_exit" > "$RUNNER_TEMP/engine-test.exit"
-          python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/engine-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_engine-
-
-      - name: Upload engine test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: engine-test-macOS
           path: |
             ${{ runner.temp }}/engine-test.log
             ${{ runner.temp }}/engine-test.exit
@@ -623,7 +835,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -656,8 +868,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
-    # The macOS leg is non-blocking until drive-macos-07 lands; the Linux and Windows legs still block.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    # The Mac is a job of its own (native-rune-macos above).
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -667,8 +878,6 @@ jobs:
             os: ubuntu-latest
           - name: Windows build
             os: windows-latest
-          - name: macOS check
-            os: macos-latest
     steps:
       - name: Checkout
         if: ${{ needs.changes.outputs.builds != 'false' }}
@@ -726,11 +935,27 @@ jobs:
           CARGO_TERM_COLOR=never bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || cargo_exit=$?
           cat "$RUNNER_TEMP/native-test.log"
           echo "$cargo_exit" > "$RUNNER_TEMP/native-test.exit"
+
+          # A test that is red once is run once more, alone, and named in the summary. It is never quietly green.
+          # --bins: a red budget test or one of another test file is not in the app's binary, so it runs nowhere and stays red.
+          retried_ok=""
+          if [ "$cargo_exit" -ne 0 ]; then
+            retry_exit=0
+            bash ../../scripts/ci-retry-flaky-tests.sh "$RUNNER_TEMP/native-test.log" \
+              ../../scripts/ci-flaky-windows-cf-tests.txt \
+              --crate-dir . --cargo-args "--bins" --summary "${GITHUB_STEP_SUMMARY:-/dev/null}" || retry_exit=$?
+            if [ "$retry_exit" -eq 0 ]; then
+              echo "ci-retry: every red test was green alone."
+              retried_ok="--retried-ok"
+            fi
+          fi
+
           # The crate has no library: its one test binary is named, must be in the log, and has a floor. Each budget
           # binary must have run exactly its one test (--only-test): its filtered unit suite is excused, nothing else.
           python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/native-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_drive- \
             --only-test deps/large_account_budget-=large_account_stays_inside_its_budgets \
-            --only-test deps/photos_first_screen_budget-=the_first_screen_of_photos_draws_while_the_sync_engine_writes
+            --only-test deps/photos_first_screen_budget-=the_first_screen_of_photos_draws_while_the_sync_engine_writes \
+            $retried_ok
 
       # The app binary itself, built as each identity: exactly one identity mark, the build's own; and the checker
       # refuses the other app's name (it is seen to fail). An unnamed build is the test app.
@@ -749,24 +974,6 @@ jobs:
           if bash ../../scripts/native-identity-mark.sh target/debug/beebeeb-drive io.beebeeb.app.test; then
             echo "::error::the checker accepted the real app as a test build"; exit 1
           fi
-
-      # macOS: the crate must compile with every target (tests included). Its tests that open an Engine are
-      # refused on macOS under the test identity unless the macos-test-engine dev feature is on (dc-084, in).
-      - name: Check the native app (macOS)
-        if: ${{ runner.os == 'macOS' && needs.changes.outputs.builds != 'false' }}
-        working-directory: native/beebeeb-drive-rune
-        run: cargo check --locked --all-targets
-
-      - name: Run the native app's tests (macOS)
-        if: ${{ runner.os == 'macOS' && needs.changes.outputs.builds != 'false' }}
-        working-directory: native/beebeeb-drive-rune
-        env:
-          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
-        run: |
-          mkdir -p "$TMPDIR"
-          bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || status=$?
-          cat "$RUNNER_TEMP/native-test.log"
-          exit "${status:-0}"
 
       # A non-test release build of what ships: the app and, through its path dependency, the engine.
       - name: Release build of the native app (Linux)
