@@ -618,7 +618,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 version: u32::try_from(version).unwrap_or(0),
             });
             forget_unsent(&mut self.office.shown, file_id);
-            self.office_goes_on_from(file_id, version);
+            // A draft of another version that was restored while this save was on its way keeps its own version: its next
+            // Save asks.
+            if self.office.shown.as_ref().is_some_and(|shown| shown.restored_base.is_none()) {
+                self.office_goes_on_from(file_id, version);
+            }
         } else if !facts.own && facts.version > base {
             // The head moved past the base and is not this opening's own: the upload landed as a conflict.
             *slot = None;

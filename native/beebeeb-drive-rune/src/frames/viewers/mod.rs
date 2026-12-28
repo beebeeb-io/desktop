@@ -1274,7 +1274,8 @@ fn editor_tab(edit: &mut rune::TextEdit, outdent: bool) {
 }
 
 fn close_stale(s: &mut State) {
-    let open = crate::shell::session_gate::open(s);
+    // Settings in front closes nothing: the route still names the file and it opens again after it, so the draft stays.
+    let open = crate::shell::session_gate::open(s) && matches!(s.shell.app.screen(), Screen::Drive(_));
     if let Some(mut ui) = s.viewer.ui.take() {
         if open {
             ui.drop_set_aside();

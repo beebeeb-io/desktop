@@ -384,7 +384,11 @@ fn settle_carried(
     let looked: Vec<_> = carried
         .into_iter()
         .map(|save| {
-            let fate = look(db, file_id, &save, save.base);
+            // A landing between the two reads of one look gives Gone: asked once more.
+            let fate = match look(db, file_id, &save, save.base) {
+                Ok(Fate::Gone) => look(db, file_id, &save, save.base),
+                fate => fate,
+            };
             (save, fate)
         })
         .collect();

@@ -452,7 +452,7 @@ pub enum Settled {
     /// Stored on this PC alone: the file is a new one in a folder somebody else shared, which this version does not send.
     /// Otherwise as `Queued`.
     OnlyHere { body: Body, version: u32 },
-    /// Keep theirs: the edit is dropped and the file as Beebeeb has it is shown.
+    /// Keep theirs: the edit is kept as its draft and the file as Beebeeb has it is shown.
     Opened { body: Body, version: u32 },
     /// The other version was asked for, and what the editor holds is kept on this PC as its draft: it may open now
     /// ([`ViewerSource::open_theirs`]).

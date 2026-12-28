@@ -1683,7 +1683,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 }
 
-/// The file as the view draws it. The path starts at "Files", as the window's own crumbs do.
+/// The file as the view draws it. Its path starts at "Files".
 fn file_of(file_id: &str, facts: OpenFileFacts, body: Body, edit: Option<EditFacts>) -> OpenFile {
     // The size as the Files window writes it.
     let size = crate::source::format_size(i64::try_from(facts.size).unwrap_or(i64::MAX));

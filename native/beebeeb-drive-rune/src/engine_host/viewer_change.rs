@@ -779,6 +779,9 @@ fn wipe(settled: Settled) {
     }
 }
 
+/// Discard my changes, with a lock before it was done.
+const NOT_DISCARDED_AT_LOCK: &str = "Nothing was discarded: Beebeeb was locked first. Your changes are still here.";
+
 /// A change begun before a lock of the screen: as [`earlier`], except a failure, which the engine answers when the lock
 /// landed while the save ran (it may have been stored just before): said as not confirmed, never as not saved.
 fn earlier_than_the_lock(settled: Settled, file_id: &str) -> Option<Settled> {
@@ -790,7 +793,7 @@ fn earlier_than_the_lock(settled: Settled, file_id: &str) -> Option<Settled> {
 
 /// A change begun under an earlier opening of `file_id`, for the opening on screen now: what it came to, said, and
 /// nothing else (its text is overwritten). The switch (Available offline) is the file's, not the opening's: as it is.
-/// Keep theirs, under an earlier opening: nothing to say (the edit was dropped, as asked).
+/// Keep theirs, under an earlier opening: the edit is still in the editor, and that is said.
 fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
     let said = match &settled {
         Settled::Offline { .. } => return Some(settled),
@@ -814,12 +817,10 @@ fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
             concat!("Your earlier edit was saved on ", beebeeb_engine::device_word!(), " only").to_string()
         }
         Settled::Conflict(_) => "Your earlier edit was not saved: the file changed since you opened it".to_string(),
+        Settled::Refused(words) if *words == NOT_SET_ASIDE => NOT_DISCARDED_AT_LOCK.to_string(),
+        Settled::SetAside | Settled::Opened { .. } => NOT_DISCARDED_AT_LOCK.to_string(),
         Settled::Failed | Settled::Refused(_) => "Your earlier edit was not saved".to_string(),
-        Settled::SetAside => {
-            "Nothing was discarded: Beebeeb was locked first. Your changes are still here.".to_string()
-        }
-        Settled::Opened { .. }
-        | Settled::SavedRevision(_)
+        Settled::SavedRevision(_)
         | Settled::Newer(_)
         | Settled::Said(_)
         | Settled::Landed { .. } => String::new(),
