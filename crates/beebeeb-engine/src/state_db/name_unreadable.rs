@@ -20,6 +20,13 @@ pub(super) const NEWER_NOT_OPENED_SQL: &str = "COALESCE(f.name_unreadable, 0) <>
      AND EXISTS (SELECT 1 FROM sync_state AS newer WHERE newer.key = 'newer_not_opened:' || f.file_id
                     AND CAST(newer.value AS INTEGER) > f.current_version)";
 
+/// [`StateDb::unreadable_name_ids`]. As the count below it reads `idx_files_name_unreadable`: the marked rows only.
+pub(super) const UNREADABLE_NAME_IDS_SQL: &str = "SELECT file_id FROM files WHERE name_unreadable <> 0";
+
+/// [`StateDb::unreadable_name_count`].
+pub(super) const UNREADABLE_NAME_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM files WHERE name_unreadable <> 0 AND namespace <> 'shared_with_me'";
+
 impl StateDb {
     /// The server named `version` of the shared file `file_id`, and no key here opens it.
     pub(crate) fn note_newer_not_opened(&self, file_id: &str, version: i64) -> Result<()> {
@@ -92,7 +99,7 @@ impl StateDb {
     /// The ids of the rows with the mark, in one read (a folder's listing asks once, not once per row).
     pub fn unreadable_name_ids(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached("SELECT file_id FROM files WHERE name_unreadable <> 0")?;
+        let mut stmt = conn.prepare_cached(UNREADABLE_NAME_IDS_SQL)?;
         stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
     }
 
@@ -104,11 +111,7 @@ impl StateDb {
     }
 
     fn unreadable_name_count_conn(conn: &Connection) -> Result<usize> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE name_unreadable <> 0 AND namespace <> 'shared_with_me'",
-            [],
-            |r| r.get(0),
-        )?;
+        let count: i64 = conn.query_row(UNREADABLE_NAME_COUNT_SQL, [], |r| r.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 

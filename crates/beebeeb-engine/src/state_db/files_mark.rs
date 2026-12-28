@@ -27,10 +27,13 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     ))
 }
 
+/// The number, for [`read_conn`].
+pub(super) const FILES_MARK_SQL: &str = "SELECT n FROM files_mark WHERE one = 1";
+
 /// `None`: no number (a database without the table, or one just emptied): the caller reads.
 pub(super) fn read_conn(conn: &Connection) -> Result<Option<i64>> {
     let mark = conn
-        .prepare_cached("SELECT n FROM files_mark WHERE one = 1")
+        .prepare_cached(FILES_MARK_SQL)
         .and_then(|mut mark| mark.query_row([], |row| row.get(0)).optional());
     match mark {
         // One opened for reading only, that no version with the table has opened yet.

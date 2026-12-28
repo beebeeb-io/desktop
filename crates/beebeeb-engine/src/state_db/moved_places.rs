@@ -393,6 +393,20 @@ pub(super) fn disk_path_conn(conn: &Connection, file_id: &str, path: &str) -> Re
     disk_rel_conn(conn, path.trim_matches('/'), Some(file_id), 0)
 }
 
+/// [`StateDb::has_an_entry_outside`]: the lines of live items in a folder. As the two below it goes from the lines to
+/// their rows (`CROSS JOIN` keeps that order).
+pub(super) const LIVE_MOVED_PLACES_SQL: &str = "SELECT m.file_id, TRIM(f.path, '/'), f.parent_id
+     FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id
+     WHERE f.status != 'trashing' AND f.parent_id IS NOT NULL";
+
+/// [`StateDb::moved_row_paths`].
+pub(super) const MOVED_ROW_PATHS_SQL: &str =
+    "SELECT TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id";
+
+/// [`StateDb::moved_entries`].
+pub(super) const MOVED_ENTRIES_SQL: &str =
+    "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id";
+
 impl StateDb {
     /// Whether any entry is not at its row's place. The one lookup an idle tick makes.
     pub fn any_moved_place(&self) -> Result<bool> {
@@ -582,10 +596,7 @@ impl StateDb {
             return Ok(false);
         };
         let own = disk_rel_conn(&conn, path.trim_matches('/'), Some(file_id), 0)?.to_lowercase() + "/";
-        let mut lines = conn.prepare_cached(
-            "SELECT m.file_id, TRIM(f.path, '/'), f.parent_id FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id
-             WHERE f.status != 'trashing' AND f.parent_id IS NOT NULL",
-        )?;
+        let mut lines = conn.prepare_cached(LIVE_MOVED_PLACES_SQL)?;
         let mut lines = lines.query([])?;
         while let Some(line) = lines.next()? {
             let (id, path, parent): (String, String, String) = (line.get(0)?, line.get(1)?, line.get(2)?);
@@ -600,7 +611,7 @@ impl StateDb {
     pub fn moved_row_paths(&self) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let paths = conn
-            .prepare_cached("SELECT TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id")
+            .prepare_cached(MOVED_ROW_PATHS_SQL)
             .and_then(|mut paths| paths.query_map([], |r| r.get(0))?.collect());
         or_empty(&conn, paths, HashSet::new())
     }
@@ -608,9 +619,7 @@ impl StateDb {
     pub fn moved_entries(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let rows: Vec<(String, String)> = conn
-            .prepare_cached(
-                "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id",
-            )?
+            .prepare_cached(MOVED_ENTRIES_SQL)?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         rows.into_iter()

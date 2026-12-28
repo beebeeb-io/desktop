@@ -1265,14 +1265,10 @@ impl StateDb {
     }
     /// The newest `limit` files (folders left out), newest first and ties by path, in the row shape of
     /// [`StateDb::file_overview_rows`]: the tray's recent list (task 2243). `compute_file_overview` sorts by the same
-    /// keys, so its newest `limit` files are among these. Read through `idx_files_modified_at`, not by loading every row:
-    /// the plus keeps SQLite from `idx_files_totals`, which holds every file.
+    /// keys, so its newest `limit` files are among these. Read through `idx_files_modified_at`, not by loading every row.
     pub fn newest_file_rows(&self, limit: usize) -> Result<Vec<(FileEntry, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE +item_kind != 'folder'
-             ORDER BY modified_at DESC, path ASC LIMIT ?1"
-        ))?;
+        let mut stmt = conn.prepare_cached(&newest_file_rows_sql())?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], file_overview_row)?;
         rows.collect()
     }
@@ -1610,6 +1606,19 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
     Ok(())
 }
 
+/// [`StateDb::newest_file_rows`]. The plus keeps SQLite from `idx_files_totals`, which holds every file.
+pub(super) fn newest_file_rows_sql() -> String {
+    format!(
+        "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE +item_kind != 'folder'
+         ORDER BY modified_at DESC, path ASC LIMIT ?1"
+    )
+}
+
+/// The sums of [`StateDb::file_totals_since`], per status.
+/// TOTAL, not SUM: absurd sizes saturate at the integer's maximum instead of failing the query.
+pub(super) const FILE_TOTALS_SQL: &str = "SELECT status, COUNT(*), CAST(TOTAL(MAX(size_bytes, 0)) AS INTEGER)
+     FROM files WHERE item_kind <> 'folder' GROUP BY status";
+
 impl super::StateDb {
     /// The heartbeat's numbers, folders left out: `[synced, total, in flight, bytes synced, bytes total]`, summed in
     /// SQL from `idx_files_totals` alone (no row leaves SQLite). `None`: nothing that moves them changed since the call
@@ -1626,11 +1635,7 @@ impl super::StateDb {
             return Ok(None);
         }
         let [mut synced, mut total, mut in_flight, mut bytes_synced, mut bytes_total] = [0i64; 5];
-        // TOTAL, not SUM: absurd sizes saturate at the integer's maximum instead of failing the query.
-        let mut stmt = conn.prepare_cached(
-            "SELECT status, COUNT(*), CAST(TOTAL(MAX(size_bytes, 0)) AS INTEGER)
-             FROM files WHERE item_kind <> 'folder' GROUP BY status",
-        )?;
+        let mut stmt = conn.prepare_cached(FILE_TOTALS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let status: String = row.get(0)?;

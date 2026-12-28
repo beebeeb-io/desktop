@@ -28,6 +28,26 @@ const STALE_RANGES_SQL: &str = "item_kind = 'file' AND status IN ('local', 'clou
      AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
      AND NOT EXISTS (SELECT 1 FROM cf_poison p WHERE p.file_id = files.file_id)";
 
+/// [`StateDb::list_stale_ranges`].
+pub(super) fn stale_ranges_sql() -> String {
+    stale_ranges_where_sql(
+        "files INDEXED BY idx_files_behind",
+        &format!("minted_object_version_id IS NOT current_object_version_id AND {STALE_RANGES_SQL}"),
+    )
+}
+
+/// [`StateDb::list_marked_stale_ranges`].
+pub(super) fn marked_stale_ranges_sql() -> String {
+    stale_ranges_where_sql("files", &format!("minted_object_version_id = 'stale' AND {STALE_RANGES_SQL}"))
+}
+
+fn stale_ranges_where_sql(from: &str, rule: &str) -> String {
+    format!(
+        "SELECT file_id, path, minted_object_version_id, size_bytes, modified_at
+         FROM {from} WHERE {rule} ORDER BY rowid LIMIT ?1"
+    )
+}
+
 /// One placeholder the rule names, as it read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleRanges {
@@ -46,29 +66,18 @@ impl StateDb {
     /// which holds only the rows whose two versions differ. Its own term stands in front, as SQLite asks for it, and
     /// takes no row away: the rule names only such rows (`'stale'` is no version of a listing).
     pub fn list_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
-        self.stale_ranges_where(
-            "files INDEXED BY idx_files_behind",
-            &format!("minted_object_version_id IS NOT current_object_version_id AND {STALE_RANGES_SQL}"),
-            limit,
-        )
+        self.stale_ranges_of(&stale_ranges_sql(), limit)
     }
 
     /// Of those rows, the ones a fetch marked ([`super::STALE_RANGES`]): asked on every tick, so read through their own
     /// index (`idx_files_marked_stale`), which holds only them.
     pub fn list_marked_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
-        self.stale_ranges_where(
-            "files",
-            &format!("minted_object_version_id = 'stale' AND {STALE_RANGES_SQL}"),
-            limit,
-        )
+        self.stale_ranges_of(&marked_stale_ranges_sql(), limit)
     }
 
-    fn stale_ranges_where(&self, from: &str, rule: &str, limit: usize) -> Result<Vec<StaleRanges>> {
+    fn stale_ranges_of(&self, sql: &str, limit: usize) -> Result<Vec<StaleRanges>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT file_id, path, minted_object_version_id, size_bytes, modified_at
-             FROM {from} WHERE {rule} ORDER BY rowid LIMIT ?1"
-        ))?;
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(StaleRanges {
                 file_id: row.get(0)?,

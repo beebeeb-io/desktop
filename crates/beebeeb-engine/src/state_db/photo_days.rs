@@ -10,6 +10,11 @@ use super::*;
 /// `sync_state`: the rowid of `files` up to which the days were looked for. Absent: nothing is left to do.
 pub(super) const PHOTO_DAYS_AFTER_KEY: &str = "photo_days_after";
 
+/// [`StateDb::rows_for_photo_days`].
+pub(super) const PHOTO_DAYS_LOT_SQL: &str =
+    "SELECT rowid, file_id, path, item_kind <> 'folder' AND status <> 'trashing' AND photo_taken_at IS NULL
+     FROM files WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
+
 impl StateDb {
     /// The rowid after which the days are still to be filled in. `None`: there is nothing to fill in.
     pub fn photo_days_after(&self) -> Result<Option<i64>> {
@@ -35,10 +40,7 @@ impl StateDb {
     /// on its way to the Trash, without one). The others are in it too, so that the last rowid says how far the lot went.
     pub fn rows_for_photo_days(&self, after: i64, limit: usize) -> Result<Vec<(i64, String, String, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut rows = conn.prepare_cached(
-            "SELECT rowid, file_id, path, item_kind <> 'folder' AND status <> 'trashing' AND photo_taken_at IS NULL
-             FROM files WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-        )?;
+        let mut rows = conn.prepare_cached(PHOTO_DAYS_LOT_SQL)?;
         rows.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?

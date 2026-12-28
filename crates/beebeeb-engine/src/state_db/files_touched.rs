@@ -41,15 +41,32 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     ))
 }
 
+/// [`StateDb::files_touched`]: whether no line can be missing, and the number of the last one.
+pub(super) fn touched_span_sql() -> String {
+    format!("SELECT {SPAN_SQL} < {TOUCHED_CAP}, COALESCE((SELECT MAX(n) FROM files_touched), 0)")
+}
+
+/// The rows of the lines up to a number.
+pub(super) const TOUCHED_IDS_SQL: &str = "SELECT DISTINCT file_id FROM files_touched WHERE n <= ?1";
+
+/// [`StateDb::overview_rows_of`], for one lot of `count` ids.
+pub(super) fn overview_rows_of_sql(count: usize) -> String {
+    let marks = vec!["?"; count].join(",");
+    format!("SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE file_id IN ({marks})")
+}
+
+/// [`StateDb::overview_rows_in`].
+pub(super) fn overview_rows_in_sql() -> String {
+    format!("SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE parent_id IS ?1 AND status != 'trashing'")
+}
+
 impl StateDb {
     /// The rows written since the lines were last forgotten. `None`: lines can be missing (there were too many, or this
     /// database has no such table): look at everything.
     pub fn files_touched(&self) -> Result<Option<Touched>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let read = conn
-            .prepare_cached(&format!(
-                "SELECT {SPAN_SQL} < {TOUCHED_CAP}, COALESCE((SELECT MAX(n) FROM files_touched), 0)"
-            ))
+            .prepare_cached(&touched_span_sql())
             .and_then(|mut lines| lines.query_row([], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?))));
         let (complete, upto) = match read {
             // One opened for reading only, that no version with the table has opened yet.
@@ -60,7 +77,7 @@ impl StateDb {
             return Ok(None);
         }
         let ids = conn
-            .prepare_cached("SELECT DISTINCT file_id FROM files_touched WHERE n <= ?1")?
+            .prepare_cached(TOUCHED_IDS_SQL)?
             .query_map(params![upto], |row| row.get(0))?
             .collect::<Result<_>>()?;
         Ok(Some(Touched { upto, ids }))
@@ -99,10 +116,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut found = Vec::with_capacity(ids.len());
         for lot in ids.chunks(500) {
-            let marks = vec!["?"; lot.len()].join(",");
-            let mut rows = conn.prepare(&format!(
-                "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE file_id IN ({marks})"
-            ))?;
+            let mut rows = conn.prepare(&overview_rows_of_sql(lot.len()))?;
             for row in rows.query_map(rusqlite::params_from_iter(lot), file_overview_row)? {
                 found.push(row?);
             }
@@ -113,9 +127,7 @@ impl StateDb {
     /// The rows directly in `folder` (`None`: at the top), without those on their way to the Trash.
     pub fn overview_rows_in(&self, folder: Option<&str>) -> Result<Vec<(FileEntry, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut rows = conn.prepare_cached(&format!(
-            "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE parent_id IS ?1 AND status != 'trashing'"
-        ))?;
+        let mut rows = conn.prepare_cached(&overview_rows_in_sql())?;
         rows.query_map(params![folder], file_overview_row)?.collect()
     }
 }

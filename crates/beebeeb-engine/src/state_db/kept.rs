@@ -53,6 +53,24 @@ impl Kept {
     }
 }
 
+/// [`StateDb::kept_files_to_fetch`]; `failed_too` with the ones whose last fetch failed.
+pub(super) fn kept_to_fetch_sql(failed_too: bool) -> String {
+    let statuses = if failed_too {
+        "'cloud_only', 'error'"
+    } else {
+        "'cloud_only'"
+    };
+    // The plus keeps SQLite from `idx_status` (every online-only row): it reads the two indexes of the kept rows.
+    format!(
+        "SELECT file_id, path, size_bytes FROM files WHERE {KEPT_SQL}
+           AND item_kind = 'file' AND size_bytes > 0 AND +status IN ({statuses})
+           AND COALESCE(name_unreadable, 0) = 0
+           AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+           AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
+         ORDER BY rowid"
+    )
+}
+
 impl StateDb {
     /// The kept files this PC does not hold, oldest row first, at most `limit`: kept by [`KEPT_SQL`] (its own pin or
     /// an inherited one), a file with bytes, `cloud_only` (and `error` when `failed_too`: a failed Windows fetch ends
@@ -61,21 +79,8 @@ impl StateDb {
     /// enough of them held back every file behind them for good.
     /// Nor one marked unreadable (`set_name_unreadable`): it is named again once the mark is cleared.
     pub fn kept_files_to_fetch(&self, limit: usize, failed_too: bool) -> Result<Vec<KeptRow>> {
-        let statuses = if failed_too {
-            "'cloud_only', 'error'"
-        } else {
-            "'cloud_only'"
-        };
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        // The plus keeps SQLite from `idx_status` (every online-only row): it reads the two indexes of the kept rows.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT file_id, path, size_bytes FROM files WHERE {KEPT_SQL}
-               AND item_kind = 'file' AND size_bytes > 0 AND +status IN ({statuses})
-               AND COALESCE(name_unreadable, 0) = 0
-               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
-               AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
-             ORDER BY rowid"
-        ))?;
+        let mut stmt = conn.prepare(&kept_to_fetch_sql(failed_too))?;
         // Read one by one and stopped at the limit, so no more rows are looked at than it takes.
         let rows = stmt.query_map([], |row| {
             Ok(KeptRow {
