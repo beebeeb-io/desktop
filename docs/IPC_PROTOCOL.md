@@ -588,7 +588,8 @@ which has no content to modify, so a second server folder appears.
   account's item.
 - On a Mac a create or modify under an unfinished name (`….crdownload`, `….part`, `….tmp`,
   `….temp`, `….swp`, `….swo`, `…~`) is an ordinary write that waits in the queue
-  until a minute passed without a newer one, half an hour at most. A newer one
+  until a minute passed without a newer one, at most half an hour for a file the
+  account does not have yet and four hours for one it has. A newer one
   takes its place, also when the earlier one was refused for space or found no
   connection; a rename or a move of the file, or a trash of it or of a folder
   above it, ends the wait (`state_db/settling.rs`).

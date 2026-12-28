@@ -324,7 +324,7 @@ jobs:
     # Non-blocking until drive-macos-07 lands: a red Mac stays visible but does not fail the run.
     continue-on-error: true
     needs: [changes, mac-engine, mac-engine-2, mac-engine-3]
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
+    if: ${{ always() && needs.changes.outputs.macos != 'false' && needs.changes.outputs.builds != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -441,7 +441,7 @@ jobs:
     # Non-blocking until drive-macos-07 lands (see the engine above).
     continue-on-error: true
     needs: [changes, mac-native, mac-native-2, mac-native-3]
-    if: ${{ !cancelled() && needs.changes.outputs.builds != 'false' }}
+    if: ${{ always() && needs.changes.outputs.builds != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -548,7 +548,7 @@ jobs:
     # Non-blocking until drive-macos-07 lands (see the engine above).
     continue-on-error: true
     needs: [changes, mac-swift, mac-swift-2, mac-swift-3]
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    if: ${{ always() && needs.changes.outputs.macos != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
