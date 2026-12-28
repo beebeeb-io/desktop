@@ -629,6 +629,9 @@ pub use files::RowSeen;
 pub(crate) use files::held_name_in;
 // The number that moves with every change of the rows the sums and the sidebar's figures come from.
 mod files_mark;
+// The rows written since the placeholder passes last looked.
+mod files_touched;
+pub use files_touched::{TOUCHED_CAP, Touched};
 pub mod fp_listing;
 pub mod fp_shared;
 // Items an earlier version listed without the right to be moved, told to Finder again.

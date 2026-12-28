@@ -53,7 +53,7 @@ fn tick(
 ) -> (usize, usize, Option<RunWhy>) {
     let refresh_listed = Cell::new(0usize);
     let reconcile = Cell::new(ReconcileCounts::default());
-    let ran = gate.step(feed, work, now, wall, || {
+    let ran = gate.step(feed, work, now, wall, |_| {
         refresh_listed.set(3);
         let plan = plan_reconcile(rows(), 0, |_| Ok(HashMap::new()), |_| None);
         reconcile.set(plan.counts);
@@ -122,10 +122,12 @@ fn dirs_listed_when_the_tick_applied_items_or_finished_operations() {
         TickWork {
             applied_items: 1,
             finished_ops: 0,
+            ..Default::default()
         },
         TickWork {
             applied_items: 0,
             finished_ops: 2,
+            ..Default::default()
         },
     ] {
         let mut gate = PassGate::default();
@@ -192,9 +194,10 @@ fn dirs_listed_on_the_next_tick_when_a_pass_left_work_to_retry() {
     let s = |n: u64| Duration::from_secs(30 * n);
     let mut gate = PassGate::default();
     let mut feed = told([]);
-    let ran = gate.step(&mut feed, TickWork::default(), t0, w0, || PassOutcome {
+    let ran = gate.step(&mut feed, TickWork::default(), t0, w0, |_| PassOutcome {
         retry: true,
         left: 1,
+        ..Default::default()
     });
     assert_eq!(ran.map(|(why, _)| why), Some(RunWhy::Owed));
     assert_eq!(
@@ -219,9 +222,10 @@ fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
     for i in 0..480u64 {
         let at = Duration::from_secs(30 * i);
         if gate
-            .step(&mut feed, TickWork::default(), t0 + at, w0 + at, || PassOutcome {
+            .step(&mut feed, TickWork::default(), t0 + at, w0 + at, |_| PassOutcome {
                 retry: true,
                 left: 1,
+                ..Default::default()
             })
             .is_some()
         {
@@ -235,8 +239,9 @@ fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
     let work = TickWork {
         applied_items: 1,
         finished_ops: 0,
+        ..Default::default()
     };
-    let why = gate.step(&mut feed, work, t0 + at, w0 + at, PassOutcome::default);
+    let why = gate.step(&mut feed, work, t0 + at, w0 + at, |_| PassOutcome::default());
     assert_eq!(why.map(|(why, _)| why), Some(RunWhy::TickWork));
 }
 
@@ -247,8 +252,8 @@ fn one_more_failure_starts_the_wait_over() {
     let s = |n: u64| Duration::from_secs(30 * n);
     let mut gate = PassGate::default();
     let mut feed = told([]);
-    let one = || PassOutcome { retry: true, left: 1 };
-    let two = || PassOutcome { retry: true, left: 2 };
+    let one = |_: &Scope| PassOutcome { retry: true, left: 1, ..Default::default() };
+    let two = |_: &Scope| PassOutcome { retry: true, left: 2, ..Default::default() };
 
     // Three hours of 30 s ticks with one row left: the last run was at minute 124, the next is an hour later.
     let mut last = 0;
@@ -266,6 +271,7 @@ fn one_more_failure_starts_the_wait_over() {
     let work = TickWork {
         applied_items: 1,
         finished_ops: 0,
+        ..Default::default()
     };
     let why = gate.step(&mut feed, work, t0 + s(360), w0 + s(360), two);
     assert_eq!(why.map(|(why, _)| why), Some(RunWhy::TickWork));
@@ -279,4 +285,132 @@ fn one_more_failure_starts_the_wait_over() {
         }
     }
     assert_eq!(ran, [361, 362, 363, 365, 369], "the ticks it ran at");
+}
+
+/// One tick, 30 s after the one before: why and what the passes were asked for. They answer as asked, with `left` rows left.
+fn asked(gate: &mut PassGate, feed: &mut Told, work: TickWork, at: Duration, left: usize) -> Option<(RunWhy, Scope)> {
+    static BEGAN: std::sync::OnceLock<(Instant, SystemTime)> = std::sync::OnceLock::new();
+    let (t0, w0) = *BEGAN.get_or_init(|| (Instant::now(), SystemTime::now()));
+    let mut scope = None;
+    let (why, _) = gate.step(feed, work, t0 + at, w0 + at, |asked| {
+        scope = Some(asked.clone());
+        PassOutcome {
+            retry: left > 0,
+            left,
+            narrow: *asked != Scope::All,
+            rows: 1,
+        }
+    })?;
+    Some((why, scope.unwrap()))
+}
+
+fn paths(names: &[&str]) -> BTreeSet<PathBuf> {
+    names.iter().map(PathBuf::from).collect()
+}
+
+fn s(tick: u64) -> Duration {
+    Duration::from_secs(30 * tick)
+}
+
+#[test]
+fn a_named_path_is_looked_at_twice_and_nothing_else_is() {
+    let mut gate = PassGate::default();
+    let mut feed = told([
+        Changes::Nothing,
+        Changes::Paths(paths(&["d/x"])),
+        Changes::Paths(paths(&["y"])),
+    ]);
+    let none = TickWork::default();
+    assert_eq!(asked(&mut gate, &mut feed, none, s(0), 0), Some((RunWhy::Owed, Scope::All)));
+    assert_eq!(
+        asked(&mut gate, &mut feed, none, s(1), 0),
+        Some((RunWhy::FeedNamed, Scope::Around(paths(&["d/x"]))))
+    );
+    // The second look takes along what was named since.
+    assert_eq!(
+        asked(&mut gate, &mut feed, none, s(2), 0),
+        Some((RunWhy::Owed, Scope::Around(paths(&["d/x", "y"]))))
+    );
+    assert_eq!(asked(&mut gate, &mut feed, none, s(3), 0), None);
+
+    let applied = TickWork {
+        applied_items: 1,
+        ..none
+    };
+    assert_eq!(
+        asked(&mut gate, &mut feed, applied, s(4), 0),
+        Some((RunWhy::TickWork, Scope::Around(paths(&[]))))
+    );
+}
+
+#[test]
+fn a_pass_over_a_few_places_does_not_put_off_the_hour() {
+    let mut gate = PassGate::default();
+    let mut feed = told((0..=119).map(|tick| match tick {
+        116 => Changes::Paths(paths(&["x"])),
+        _ => Changes::Nothing,
+    }));
+    let none = TickWork::default();
+    let ran: Vec<_> = (0..=121)
+        .filter_map(|tick| asked(&mut gate, &mut feed, none, s(tick), 0).map(|(why, scope)| (tick, why, scope)))
+        .collect();
+    let around = || Scope::Around(paths(&["x"]));
+    assert_eq!(
+        ran,
+        [
+            (0, RunWhy::Owed, Scope::All),
+            (116, RunWhy::FeedNamed, around()),
+            (117, RunWhy::Owed, around()),
+            (120, RunWhy::Backstop, Scope::All),
+        ]
+    );
+}
+
+#[test]
+fn a_row_that_waits_for_its_next_try_is_not_forgotten_by_a_pass_over_a_few_places() {
+    let mut gate = PassGate::default();
+    let mut feed = told([]);
+    let none = TickWork::default();
+    // One row is left four times: the next try is a minute after the last.
+    for tick in 0..=3 {
+        assert_eq!(asked(&mut gate, &mut feed, none, s(tick), 1), Some((RunWhy::Owed, Scope::All)));
+    }
+    feed.0.push_back(Changes::Paths(paths(&["x"])));
+    assert_eq!(
+        asked(&mut gate, &mut feed, none, s(4), 0),
+        Some((RunWhy::FeedNamed, Scope::Around(paths(&["x"]))))
+    );
+    assert_eq!(asked(&mut gate, &mut feed, none, s(5), 0), Some((RunWhy::Owed, Scope::All)));
+    assert_eq!(asked(&mut gate, &mut feed, none, s(6), 0), None);
+
+    // One that left work itself: everything at the next tick.
+    feed.0.push_back(Changes::Paths(paths(&["x"])));
+    assert_eq!(asked(&mut gate, &mut feed, none, s(7), 1).map(|(why, _)| why), Some(RunWhy::FeedNamed));
+    assert_eq!(asked(&mut gate, &mut feed, none, s(8), 0), Some((RunWhy::Owed, Scope::All)));
+}
+
+#[test]
+fn freed_places_an_unknown_change_and_too_many_paths_ask_for_everything() {
+    let none = TickWork::default();
+    let mut gate = PassGate::default();
+    let mut feed = told([]);
+    asked(&mut gate, &mut feed, none, s(0), 0);
+    let freed = TickWork {
+        places_freed: 1,
+        ..none
+    };
+    assert_eq!(asked(&mut gate, &mut feed, freed, s(1), 0), Some((RunWhy::TickWork, Scope::All)));
+
+    // During a second look.
+    let mut gate = PassGate::default();
+    let mut feed = told([Changes::Nothing, Changes::Paths(paths(&["x"])), Changes::Unknown]);
+    asked(&mut gate, &mut feed, none, s(0), 0);
+    asked(&mut gate, &mut feed, none, s(1), 0);
+    assert_eq!(asked(&mut gate, &mut feed, none, s(2), 0), Some((RunWhy::FeedUnknown, Scope::All)));
+
+    let many = (0..=PATHS_CAP).map(|n| PathBuf::from(n.to_string())).collect();
+    let mut gate = PassGate::default();
+    let mut feed = told([Changes::Nothing, Changes::Paths(many)]);
+    asked(&mut gate, &mut feed, none, s(0), 0);
+    assert_eq!(asked(&mut gate, &mut feed, none, s(1), 0), Some((RunWhy::FeedNamed, Scope::All)));
 }

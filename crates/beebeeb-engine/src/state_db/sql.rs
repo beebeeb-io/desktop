@@ -97,7 +97,7 @@ pub(super) fn guarded_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardedRo
 }
 
 /// Per-device tables: not counted as account data, emptied by a reset anyway.
-pub(super) const DEVICE_TABLES: [&str; 6] = [
+pub(super) const DEVICE_TABLES: [&str; 7] = [
     // The search index's work: which `files` rows it has still to read (ids, last deletes included), a number per
     // bucket and which ids it leaves out. They follow `files` and `search_names`, which are counted; alone they are no
     // account's data.
@@ -109,6 +109,8 @@ pub(super) const DEVICE_TABLES: [&str; 6] = [
     "backup_source_questions",
     // One number that moves with the rows of `files` (`files_mark.rs`): no item in it.
     "files_mark",
+    // Which `files` rows the placeholder passes have still to look at (`files_touched.rs`): ids alone, as `search_dirty`.
+    "files_touched",
 ];
 
 pub(super) const OWNER_USER_ID_KEY: &str = "owner_user_id";

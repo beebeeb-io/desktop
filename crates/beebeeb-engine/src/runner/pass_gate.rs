@@ -8,14 +8,20 @@
 //! hydration). So the tick reads its own journal feed (a second reader beside the scan's, with its own position) and
 //! skips both passes when the feed names nothing, the tick applied no item and no queued operation finished.
 //!
-//! They still run in full: on the first tick of a run, when the feed cannot say ([`Changes::Unknown`], or no feed
+//! They still run: on the first tick of a run, when the feed cannot say ([`Changes::Unknown`], or no feed
 //! at all off Windows / without a journal), after the machine slept, once an hour as the backstop, on the tick after
 //! one that ran because something happened (a listing that showed an attribute change late is read again before the
 //! journal record that named it is forgotten), and on the tick after a pass that left work to retry. A pass that
 //! keeps leaving work waits longer each time ([`retry_after`]): one row that can never be placed must not keep the
 //! whole drive being read. When more is left than the last time, that wait starts over: a new row that failed once
 //! does not wait for the old one.
+//!
+//! What they look at is a [`Scope`]: after a change, and on the tick after that, only the folders around the paths the feed
+//! named and the rows written since the last passes; everything in all the other cases. A pass that was asked for a few places and could not be sure
+//! of them looks at everything, and says so ([`PassOutcome::narrow`]).
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::watcher::{ChangeFeed, Changes};
@@ -37,6 +43,27 @@ fn retry_after(failed: u32) -> Duration {
     }
 }
 
+/// More paths than this in one set: everything is looked at.
+const PATHS_CAP: usize = 2_000;
+
+/// What the passes look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    /// The folders around these paths, and the rows written since the last passes.
+    Around(BTreeSet<PathBuf>),
+}
+
+impl Scope {
+    fn around(paths: BTreeSet<PathBuf>) -> Self {
+        if paths.len() > PATHS_CAP {
+            Scope::All
+        } else {
+            Scope::Around(paths)
+        }
+    }
+}
+
 /// What this tick did besides the passes, as far as the gate cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickWork {
@@ -44,6 +71,9 @@ pub struct TickWork {
     pub applied_items: usize,
     /// Queued operations that finished (the queue step's count).
     pub finished_ops: usize,
+    /// Items that were moved to their rows' places, or places that became free: rows anywhere may get their place now, and
+    /// no path and no written row names them.
+    pub places_freed: usize,
 }
 
 /// What one gated run of the passes reported back: whether something is left to retry, and how much.
@@ -54,6 +84,10 @@ pub struct PassOutcome {
     pub retry: bool,
     /// How many were left for the next pass.
     pub left: usize,
+    /// Only a few places were looked at; `false`: everything was.
+    pub narrow: bool,
+    /// How many rows were looked at.
+    pub rows: usize,
 }
 
 /// Why the passes run this tick; `None` from [`PassGate::due`] when they do not.
@@ -65,7 +99,7 @@ pub enum RunWhy {
     FeedUnknown,
     /// The feed named a path under the sync root.
     FeedNamed,
-    /// The pull applied items, or queued operations finished.
+    /// The pull applied items, queued operations finished, or places became free.
     TickWork,
     /// The machine slept since the last tick.
     Slept,
@@ -83,9 +117,11 @@ impl RunWhy {
 /// The gate's memory across ticks. One per engine run: a fresh gate runs the passes on its first tick.
 #[derive(Debug)]
 pub struct PassGate {
+    /// The last pass over everything.
     last_full: Option<Instant>,
     last_tick: Option<SystemTime>,
-    owed: bool,
+    /// What the next tick looks at, whatever happens until then.
+    owed: Option<Scope>,
     /// Runs in a row that left work to retry, counted from the last one that left more than the run before it.
     failed: u32,
     /// How many the last run left.
@@ -99,7 +135,7 @@ impl Default for PassGate {
         Self {
             last_full: None,
             last_tick: None,
-            owed: true,
+            owed: Some(Scope::All),
             failed: 0,
             last_left: 0,
             retry_at: None,
@@ -108,37 +144,57 @@ impl Default for PassGate {
 }
 
 impl PassGate {
-    /// Whether the passes run this tick, from what `feed` says and what the tick did. Takes the feed every call, so
-    /// a change made while the passes run is named next tick.
-    pub fn due(&mut self, feed: &mut dyn ChangeFeed, work: TickWork, now: Instant, wall: SystemTime) -> Option<RunWhy> {
+    /// Whether the passes run this tick and what they look at, from what `feed` says and what the tick did. Takes the
+    /// feed every call, so a change made while the passes run is named next tick.
+    pub fn due(
+        &mut self,
+        feed: &mut dyn ChangeFeed,
+        work: TickWork,
+        now: Instant,
+        wall: SystemTime,
+    ) -> Option<(RunWhy, Scope)> {
         // Always taken: the feed's position moves on whether or not the passes run.
         let changes = feed.take();
         let slept = self
             .last_tick
             .is_some_and(|last| wall.duration_since(last).is_ok_and(|gap| gap >= SLEPT_GAP));
         self.last_tick = Some(wall);
-        if self.owed || self.retry_at.is_some_and(|at| now >= at) {
-            Some(RunWhy::Owed)
-        } else if changes == Changes::Unknown {
-            Some(RunWhy::FeedUnknown)
-        } else if slept {
-            Some(RunWhy::Slept)
+        if self.owed == Some(Scope::All) || self.retry_at.is_some_and(|at| now >= at) {
+            return Some((RunWhy::Owed, Scope::All));
+        }
+        let (named, any_named) = match changes {
+            Changes::Unknown => return Some((RunWhy::FeedUnknown, Scope::All)),
+            Changes::Paths(paths) => (paths, true),
+            Changes::Nothing => (BTreeSet::new(), false),
+        };
+        if slept {
+            Some((RunWhy::Slept, Scope::All))
         } else if self.last_full.is_none_or(|at| now.duration_since(at) >= PASS_BACKSTOP) {
-            Some(RunWhy::Backstop)
+            Some((RunWhy::Backstop, Scope::All))
+        } else if work.places_freed > 0 {
+            Some((RunWhy::TickWork, Scope::All))
+        } else if let Some(Scope::Around(before)) = &self.owed {
+            Some((RunWhy::Owed, Scope::around(before.union(&named).cloned().collect())))
         } else if work.applied_items > 0 || work.finished_ops > 0 {
-            Some(RunWhy::TickWork)
-        } else if matches!(changes, Changes::Paths(_)) {
-            Some(RunWhy::FeedNamed)
+            Some((RunWhy::TickWork, Scope::around(named)))
+        } else if any_named {
+            Some((RunWhy::FeedNamed, Scope::around(named)))
         } else {
             None
         }
     }
 
-    /// The passes ran (for `why`) and reported `outcome`. A run that did not finish (it panicked) passes
-    /// `PassOutcome { retry: true, left: 1 }`.
-    pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
+    /// The passes ran (for `why`, asked for `scope`) and reported `outcome`. A run that did not finish (it panicked)
+    /// passes `PassOutcome { retry: true, left: 1, .. }`.
+    pub fn ran(&mut self, why: RunWhy, scope: Scope, outcome: PassOutcome, now: Instant) {
+        let look_again = why.was_a_change().then_some(scope);
+        if outcome.narrow {
+            // It says nothing of a row somewhere else that waits for its next try, and does not put off the hour.
+            self.owed = if outcome.retry { Some(Scope::All) } else { look_again };
+            return;
+        }
         self.last_full = Some(now);
-        self.owed = why.was_a_change();
+        self.owed = look_again;
         self.failed = if !outcome.retry {
             0
         } else if outcome.left > self.last_left {
@@ -158,11 +214,11 @@ impl PassGate {
         work: TickWork,
         now: Instant,
         wall: SystemTime,
-        passes: impl FnOnce() -> PassOutcome,
+        passes: impl FnOnce(&Scope) -> PassOutcome,
     ) -> Option<(RunWhy, PassOutcome)> {
-        let why = self.due(feed, work, now, wall)?;
-        let outcome = passes();
-        self.ran(why, outcome, now);
+        let (why, scope) = self.due(feed, work, now, wall)?;
+        let outcome = passes(&scope);
+        self.ran(why, scope, outcome, now);
         Some((why, outcome))
     }
 }

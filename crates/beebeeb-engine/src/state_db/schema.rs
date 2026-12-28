@@ -791,6 +791,7 @@ impl StateDb {
         super::trash_fold::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
         super::files_mark::create_table(conn)?;
+        super::files_touched::create_table(conn)?;
         super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;

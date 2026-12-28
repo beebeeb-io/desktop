@@ -1371,7 +1371,11 @@ pub fn seed_placeholders(bridge: Arc<EngineBridge>, sync_root: &std::path::Path)
     // The files listed as not sent are of an earlier run, which may have been another account's.
     bridge.forget_files_not_sent();
     crate::backup_protect::reconcile_backups_tree_soon(bridge.db_arc(), sync_root); // LD-0113 review #4
-    let created = populate_placeholders(bridge.db(), sync_root, &mut placed_memo()).created;
+    let created = {
+        let mut memo = placed_memo();
+        memo.run_starts();
+        populate_placeholders(bridge.db(), sync_root, &mut memo).created
+    };
     // Zero-knowledge: a count, never the sync root's path.
     tracing::info!(placeholders = created, "Cloud Files placeholders seeded");
 }
@@ -1393,17 +1397,19 @@ pub fn seed_placeholders(bridge: Arc<EngineBridge>, sync_root: &std::path::Path)
 /// `ERROR_ALREADY_EXISTS` to `Ok(false)`, so re-creating an existing placeholder
 /// is a no-op rather than an error — calling this every tick is safe.
 ///
-/// No-op (logs at debug) until [`seed_placeholders`] has stashed the bridge;
-/// the runner only calls this on ticks that run after the bridge is built, so
-/// in practice the bridge is always present here.
-pub fn refresh_placeholders(sync_root: &std::path::Path) -> populate::PopulateStats {
-    let Some(bridge) = bridge() else {
-        tracing::debug!("refresh_placeholders called before bridge was set; skipping");
-        return populate::PopulateStats::default();
-    };
+/// `around`: only these rows are looked at ([`populate::placeholder_passes`]); `None`: every online-only one.
+fn refresh_placeholders(
+    db: &crate::state_db::StateDb,
+    sync_root: &std::path::Path,
+    memo: &mut populate::PlacedMemo,
+    around: Option<&populate::RowsAround>,
+) -> populate::PopulateStats {
     // Task 2240 slice 2: what the refresh costs, measured every tick before anyone optimises it.
     // Counts and milliseconds only, never a path.
-    let s = populate_placeholders(bridge.db(), sync_root, &mut placed_memo());
+    let s = match around {
+        None => populate_placeholders(db, sync_root, memo),
+        Some(around) => populate::populate_around(db, sync_root, memo, around),
+    };
     tracing::debug!(
         rows = s.rows,
         visited = s.visited,
@@ -1468,29 +1474,25 @@ fn placed_memo() -> std::sync::MutexGuard<'static, populate::PlacedMemo> {
 ///
 /// Never logs a path or filename — only counts and milliseconds.
 #[cfg(target_os = "windows")]
-pub fn reconcile_placeholder_state(sync_root: &std::path::Path) -> crate::os_state_reconcile::ReconcilePlan {
-    let Some(bridge) = bridge() else {
-        tracing::debug!("reconcile_placeholder_state called before bridge was set; skipping");
-        return crate::os_state_reconcile::ReconcilePlan {
-            deltas: Vec::new(),
-            counts: Default::default(),
-            next_cursor: 0,
-        };
-    };
-    reconcile_placeholder_state_with(bridge.db(), sync_root, &RECONCILE_CURSOR)
+fn reconcile_placeholder_state(
+    db: &crate::state_db::StateDb,
+    sync_root: &std::path::Path,
+) -> crate::os_state_reconcile::ReconcilePlan {
+    reconcile_placeholder_state_with(db, sync_root, &RECONCILE_CURSOR, None)
 }
 
-/// Where the next tick's sentinel window starts. Only the sync tick touches it.
+/// Where the sentinel window of the next pass over every row starts.
 #[cfg(target_os = "windows")]
 static RECONCILE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// [`reconcile_placeholder_state`] against `db` instead of the bridge's, so the native tests run it on
-/// a scratch root. Writes the deltas, logs one counts line, and returns what it decided.
+/// [`reconcile_placeholder_state`] with a cursor of the caller's, over `rows` as `file_overview_rows` gives them
+/// (`None`: all of them). Writes the deltas, logs one counts line, and returns what it decided.
 #[cfg(target_os = "windows")]
 pub fn reconcile_placeholder_state_with(
     db: &crate::state_db::StateDb,
     sync_root: &std::path::Path,
     cursor: &std::sync::atomic::AtomicUsize,
+    rows: Option<Vec<(crate::state_db::FileEntry, bool)>>,
 ) -> crate::os_state_reconcile::ReconcilePlan {
     use std::sync::atomic::Ordering;
     let started = std::time::Instant::now();
@@ -1499,14 +1501,20 @@ pub fn reconcile_placeholder_state_with(
     // with the same predicate the in-app "Files" tab uses — exactly the current
     // pin truth we must diff the OS-reported pin against.
     // Listed where each entry is on disk (`state_db::moved_places`).
-    let rows = db.file_overview_rows().and_then(|rows| crate::engine_bridge::rows_where_they_are(db, rows));
+    let rows = rows
+        .map_or_else(|| db.file_overview_rows(), Ok)
+        .and_then(|rows| crate::engine_bridge::rows_where_they_are(db, rows));
     let rows = match rows {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "reconcile_placeholder_state: could not list files");
             return crate::os_state_reconcile::ReconcilePlan {
                 deltas: Vec::new(),
-                counts: Default::default(),
+                // Asked again by the next pass. An error with no row at all is this one only (`rows_were_read`).
+                counts: crate::os_state_reconcile::ReconcileCounts {
+                    list_errors: 1,
+                    ..Default::default()
+                },
                 next_cursor: cursor.load(Ordering::Relaxed),
             };
         }
