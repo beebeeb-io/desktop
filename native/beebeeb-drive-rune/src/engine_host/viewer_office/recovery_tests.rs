@@ -225,6 +225,26 @@ fn tap_type_undo_to_saved_drops_the_draft() {
     assert!(fake.blobs.lock().unwrap().is_empty());
 }
 
+/// What was set aside for the other version is not the session's to drop any more; the person's own Discard still is.
+#[test]
+fn tap_what_was_set_aside_goes_only_with_a_discard() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 4);
+    tap.edited(5);
+    tap.keep(&bytes("an older snapshot"));
+    let aside = tap.aside();
+    assert!(aside(&bytes("the whole document")));
+    tap.edited(0);
+    tap.closing();
+    {
+        let blobs = fake.blobs.lock().unwrap();
+        let (_, base, kept) = blobs.get(FILE).expect("still kept");
+        assert_eq!((*base, kept.as_slice()), (4, b"the whole document".as_slice()));
+    }
+    tap.discarded();
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
 #[test]
 fn tap_close_clean_drops_and_close_unsaved_keeps() {
     let (fake, recovery) = store();
@@ -257,6 +277,28 @@ fn tap_a_save_not_confirmed_keeps_the_draft_and_a_queued_one_leaves_it_to_the_la
     tap.closing();
     tap.edited(5);
     assert!(fake.blobs.lock().unwrap().contains_key(FILE), "queued: the landing check drops it");
+}
+
+/// The door a lock and a quit seal through is made once, as the editor starts: after a save the drafts it writes name the
+/// new version, and no content id (content 0 is the document as it was opened, which the new version is not).
+#[test]
+fn after_a_save_a_draft_names_the_new_version_and_no_content_id() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    let sink = tap.sink();
+    let kept = || {
+        let (_, base, plain) = fake.blobs.lock().unwrap().get(FILE).cloned().expect("a draft");
+        let plain = Zeroizing::new(plain);
+        let (content, package) = split_content_id(&plain);
+        (base, content, package.to_vec())
+    };
+    assert!(sink(&bytes("typed"), Some(3)));
+    assert_eq!(kept(), (1, Some(3), b"typed".to_vec()));
+    tap.saved(3);
+    assert!(tap.based_on(2), "another version than before");
+    assert!(!tap.based_on(2), "the same one");
+    assert!(sink(&bytes("all undone"), Some(0)));
+    assert_eq!(kept(), (2, None, b"all undone".to_vec()));
 }
 
 /// An older draft (a crash's) is the person's to Restore or Discard: the first caret move (content 0 again), closing
@@ -324,7 +366,7 @@ fn tap_a_write_in_progress_when_discard_comes_is_deleted_by_it() {
         go: Mutex::new(go_at),
     });
     let tap = Tap::new(Recovery::new(slow.clone(), SessionGeneration::for_test(0)), FILE, 1);
-    let sink = tap.sink(true);
+    let sink = tap.sink();
     let flush = std::thread::spawn(move || sink(&bytes("typed"), Some(3)));
     entered_at.recv().expect("the write is inside the store");
 
@@ -345,7 +387,7 @@ fn tap_a_write_in_progress_when_discard_comes_is_deleted_by_it() {
     );
     // And one that starts after it finds the door shut.
     tap.keep(&bytes("a snapshot that was already on its way"));
-    tap.sink(true)(&bytes("a flush that begins after"), Some(4));
+    tap.sink()(&bytes("a flush that begins after"), Some(4));
     assert!(
         slow.inner.blobs.lock().unwrap().is_empty(),
         "nothing is written after a Discard"
@@ -379,7 +421,7 @@ fn tap_a_late_snapshot_after_discard_writes_nothing() {
         fake.blobs.lock().unwrap().is_empty(),
         "the answer of an edit sent before the Discard is the same text: still nothing"
     );
-    tap.sink(true)(&bytes("the quit's flush"), Some(6));
+    tap.sink()(&bytes("the quit's flush"), Some(6));
     assert!(fake.blobs.lock().unwrap().is_empty(), "the flush writes nothing either");
 }
 

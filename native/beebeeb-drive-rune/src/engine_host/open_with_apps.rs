@@ -447,6 +447,15 @@ pub(crate) mod mac {
         fn finder_copy(&self, item_id: &str, with: &mut dyn FnMut(&Path)) -> bool;
         /// The app the Mac opens `file` with. `None`: none, or only Beebeeb itself.
         fn default_app(&self, file: &Path) -> Option<PathBuf>;
+        /// The item is of a share another account owns: its file is marked as a download before an app gets it.
+        /// Default: not.
+        fn is_from_a_share(&self, _item_id: &str) -> bool {
+            false
+        }
+        /// Sets the system's mark of a download on `file`. `false`: it could not be set. Default: set.
+        fn mark_as_download(&self, _file: &Path) -> bool {
+            true
+        }
         /// `NSWorkspace openURLs:withApplicationAtURL:` and its answer.
         fn open_with(&self, app: &Path, file: &Path) -> Result<(), SystemError>;
         /// How long the download may go without a byte more ([`STALL`]).
@@ -644,10 +653,16 @@ pub(crate) mod mac {
                 match picked.clone().or_else(|| platform.default_app(file)) {
                     // The last look at the session, right before the app gets the file.
                     Some(_) if !still() => Err(Failure::Moved),
-                    Some(app) => platform.open_with(&app, file).map_err(Failure::Open).map(|()| {
-                        // Dm-83: the page says which app has it ([`start_on`]).
-                        OPENED_WITH.with(|opened| *opened.borrow_mut() = Some(app));
-                    }),
+                    Some(app) => {
+                        // A mark that cannot be set is a line in the log: the open goes on, as the Files list's does.
+                        if platform.is_from_a_share(item_id) && !platform.mark_as_download(file) {
+                            tracing::warn!("open with: the file could not be marked as a download");
+                        }
+                        platform.open_with(&app, file).map_err(Failure::Open).map(|()| {
+                            // Dm-83: the page says which app has it ([`start_on`]).
+                            OPENED_WITH.with(|opened| *opened.borrow_mut() = Some(app));
+                        })
+                    }
                     None => Err(Failure::NoApp),
                 }
             })();
@@ -724,6 +739,7 @@ pub(crate) mod mac {
     /// the press is still the one. `wake`: the window draws again (the page reads its note). `Err`: nothing started;
     /// the page says so (its note is set here too). `progress`: how far the item's download is, from the transfer board.
     /// `may_open`: the hand-over's own checks, asked once Finder is ready ([`Platform::may_open`]).
+    /// `from_a_share`: whether the item is somebody else's, asked before an app gets it ([`Platform::is_from_a_share`]).
     pub(crate) fn start(
         item_id: &str,
         pick: Pick,
@@ -731,9 +747,10 @@ pub(crate) mod mac {
         wake: impl Fn() + Send + 'static,
         progress: impl Fn(&str) -> Option<(u64, u64)> + Send + Sync + 'static,
         may_open: impl Fn(&str) -> bool + Send + Sync + 'static,
+        from_a_share: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Result<(), ()> {
         start_on(
-            system(Box::new(progress), Box::new(may_open)),
+            system(Box::new(progress), Box::new(may_open), Box::new(from_a_share)),
             item_id,
             pick,
             still,
@@ -818,15 +835,22 @@ pub(crate) mod mac {
     /// The hand-over's own checks for an item, asked of the engine.
     pub(crate) type MayOpen = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
+    /// Whether an item is of a share another account owns, asked of the engine.
+    pub(crate) type FromAShare = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
     /// The Mac's own platform. A test never reaches the File Provider, the chooser or `NSWorkspace`: none.
-    fn system(progress: Progress, may_open: MayOpen) -> Option<std::sync::Arc<dyn Platform>> {
+    fn system(progress: Progress, may_open: MayOpen, from_a_share: FromAShare) -> Option<std::sync::Arc<dyn Platform>> {
         #[cfg(not(test))]
         {
-            Some(std::sync::Arc::new(real::System { progress, may_open }))
+            Some(std::sync::Arc::new(real::System {
+                progress,
+                may_open,
+                from_a_share,
+            }))
         }
         #[cfg(test)]
         {
-            let _ = (progress, may_open);
+            let _ = (progress, may_open, from_a_share);
             None
         }
     }
@@ -855,6 +879,7 @@ pub(crate) mod mac {
         pub(super) struct System {
             pub(super) progress: super::Progress,
             pub(super) may_open: super::MayOpen,
+            pub(super) from_a_share: super::FromAShare,
         }
 
         impl super::Platform for System {
@@ -864,6 +889,14 @@ pub(crate) mod mac {
 
             fn may_open(&self, item_id: &str) -> bool {
                 (self.may_open)(item_id)
+            }
+
+            fn is_from_a_share(&self, item_id: &str) -> bool {
+                (self.from_a_share)(item_id)
+            }
+
+            fn mark_as_download(&self, file: &Path) -> bool {
+                crate::shell::platform::macos::macos_fp::open::mark_as_download(file)
             }
 
             fn presence(&self, file: &Path) -> Presence {

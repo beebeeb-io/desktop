@@ -17,6 +17,7 @@ use super::control::Request;
 use super::flyout::{self, Toggle};
 use super::flyout_window::FlyoutState;
 use super::instance::{self, Forwarded};
+use super::platform::windows_hello::{self, HelloWindow};
 use super::platform::{self, Platform, PlatformError, TrayEvent, TrayHandler, TrayIcon};
 use super::surfaces::WindowKind;
 use super::tray::{EngineState, LeftClick, MenuAction, NotShared, ReadAgain, TrayInputs, TrayModel, tray_model};
@@ -132,6 +133,8 @@ pub struct Shell {
     first_list_awaited: bool,
     /// This PC's date at the last poll: "Today" on a row is yesterday's once it moves ([`a_new_day`]).
     day: Option<chrono::NaiveDate>,
+    /// How long the messages of the open file, Settings and Photos still stay (`message_clock`).
+    pub(super) messages: super::message_clock::MessageClock,
     /// A finished check whose read of the folder shown waits for what is open over the rows to close
     /// (`State::reread_waits`).
     files_reread_due: bool,
@@ -217,6 +220,7 @@ impl Shell {
             asked_again: None,
             first_list_awaited: false,
             day: None,
+            messages: Default::default(),
             files_reread_due: false,
             away: super::away::AwayLock::default(),
             flyout_covered: None,
@@ -716,6 +720,10 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let mut changed = poll_screen(s, _seconds, tx);
     changed |= poll_capture(s, tx);
     changed |= a_new_day(s, chrono::Local::now().date_naive());
+    // Only the running app has the reader: a scene keeps its message for its picture.
+    if s.folder_reads.reader.is_some() {
+        changed |= super::message_clock::poll(s, tx, Instant::now());
+    }
     // Last, so a clear that `media::stop_all` posted above (a lock, a sign-out) reaches Windows in this same poll.
     // The poll also runs for a hidden window whenever it is woken (rune's `poll_hidden`), so the tray case is covered.
     (s.shell.media_pump)();
@@ -741,6 +749,35 @@ thread_local! {
     /// closed vault that may follow it ends them. Set at the edge, read by the polls of the lock (the window's loop runs
     /// on one thread).
     static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last poll saw the lock show ([`lock_face`]).
+    static LOCK_FACE: std::cell::Cell<LockFace> = const { std::cell::Cell::new(LockFace::None) };
+}
+
+/// What the lock shows over the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockFace {
+    None,
+    Screen,
+    Password,
+}
+
+fn lock_face(s: &State) -> LockFace {
+    if s.shell.app.gate() != super::app::GateState::Locked && !s.shell.covered() {
+        LockFace::None
+    } else if s.signin.as_ref().is_some_and(|ui| ui.lock_shows_password()) {
+        LockFace::Password
+    } else {
+        LockFace::Screen
+    }
+}
+
+/// The main window takes clicks and keys again when a question of Windows left it without them
+/// ([`windows_hello::give_presses_back`]).
+pub(super) fn give_presses_back(s: &State) {
+    let window = unpoisoned(&s.shell.wiring.window).as_ref().and_then(HelloWindow::of);
+    if let Some(window) = window {
+        windows_hello::give_presses_back(window);
+    }
 }
 
 /// macOS: the places clicked notifications ask for (`macos_notify::click`), on the window's own turn: [`request_as`] brings
@@ -971,6 +1008,10 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             crate::frames::files::reset::read_the_root_again(s);
             changed = true;
         }
+        // Another account starts at the top of Files: the folder shown was the earlier account's.
+        if other_account {
+            s.folder_reads.back_to = None;
+        }
     }
     // A closed vault under a lock of the screen that was covering open documents (the lock screen's "Lock and pause
     // sync", or a session the server ended): the gate stays "locked", so no edge says it, and the key has left memory:
@@ -1003,7 +1044,9 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // (`away.rs`), whatever the window shows: the first-run steps and the no-plan screen too (a review
     // finding: no exception).
     let (open, idle) = (s.shell.actions.screen_open(), s.shell.platform.idle_for());
-    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep).
+    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep). The answers
+    // that wait come first: the judgement and the look go by the same facts.
+    s.shell.away.take_answers();
     if s.shell.away.may_lock_at_this_look(open, idle) {
         note_last_letters(s);
     }
@@ -1061,6 +1104,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         // box of Photos and the viewer too). A result opened from Search keeps it, so Back shows the results again.
         crate::frames::files::reset::end_search(s);
         changed |= outcome == Outcome::Changed;
+    }
+    // The lock came, went or turned to its password: a question it asked is over.
+    let face = lock_face(s);
+    if LOCK_FACE.replace(face) != face {
+        give_presses_back(s);
     }
     changed |= open_the_routes_folder(s);
     // A message that went takes what its Try again held with it.
@@ -1250,6 +1298,7 @@ pub fn drain_signin_intents(s: &mut State) -> bool {
 /// nothing. A gate that opened also starts sync (refused, and
 /// logged, while another agent holds the profile).
 fn on_gate_change(s: &mut State) {
+    crate::frames::files::reset::keep_the_place(s);
     // A gate that closed reads nothing: the window holds the empty root until it opens again.
     // A read still out was asked under the old gate: its answer is dropped.
     s.folder_reads.drop_pending();
@@ -1474,6 +1523,15 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
             s.selected = None;
             // In the sort that is set now: another one can be picked while the root is read.
             s.apply_sort();
+            // The folder shown when the screen locked, over the top of Files just read.
+            let back = s.folder_reads.back_to.take();
+            let back = back.filter(|b| s.list_error.is_none() && b.account.as_deref() == s.shell.app.account());
+            if let Some(back) = back {
+                s.return_after_a_lock(back);
+                if files_shown(s) {
+                    s.place_list(tx);
+                }
+            }
         }
     }
     true
@@ -1810,9 +1868,11 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     if let Some(ui) = s.signin.as_mut() {
         ui.end_print();
     }
-    super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
+    windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
     // mac-256: an edited document's draft (a text's, an office document's) is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
+    // A shutdown asks nobody: the words being typed in a cell go into the draft that is sealed now.
+    crate::frames::office::edit::sheet::keep_typed(s);
     seal_drafts(s);
     // An edit the person just dropped is not offered again at the next start.
     crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();

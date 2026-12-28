@@ -62,6 +62,7 @@ pub(crate) mod secret_save;
 pub mod placeholder;
 pub mod platform;
 mod frame_stats;
+mod message_clock;
 pub(crate) mod redraw;
 pub mod registry;
 pub mod session_gate;
@@ -719,6 +720,9 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
             on_focus_activates(focused, crate::engine_host::finder_setup::on_app_activated);
             // What changed on another device is asked for now, not at the sync's next look.
             on_focus_activates(focused, beebeeb_engine::runner::window_in_front);
+            if focused {
+                host::give_presses_back(s);
+            }
         })
         .on_ime(on_ime)
 }

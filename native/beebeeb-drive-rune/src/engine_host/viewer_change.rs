@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use super::viewer_office::text_draft::TextDraft;
 use super::viewer_office::{SAVE_LAND_WAIT, wait_until_landed};
 use super::*;
-use crate::frames::viewers::source::{Conflict, Newer};
+use crate::frames::viewers::source::{Conflict, NOT_SET_ASIDE, Newer};
 
 /// How often the open file's version is read from the local state.
 pub(super) const NEWER_EVERY: Duration = Duration::from_millis(1500);
@@ -41,8 +42,8 @@ pub(super) const EARLIER_HELD: &str = concat!(
 
 /// What the window says of a save that was on its way when the screen locked and that the engine could not confirm
 /// (the lock landed while it ran: it may have been stored just before). Never "not saved": that is not known. Saving
-/// again tells: an earlier change still unsent refuses the save and says so; one that landed is the two-versions
-/// question.
+/// again tells: an earlier change still unsent refuses the save and says so; one that landed is known as the window's
+/// own.
 pub(super) const NOT_CONFIRMED_AT_LOCK: &str =
     "The save on its way when Beebeeb locked was not confirmed. Your edit stays open: save it again.";
 
@@ -226,7 +227,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// Say at once, through the same road as an answer, that nothing was done.
-    fn refuse(&mut self, file_id: &str, settled: Settled) {
+    pub(super) fn refuse(&mut self, file_id: &str, settled: Settled) {
         let Some(stamp) = self.stamp_of(file_id) else {
             return;
         };
@@ -382,6 +383,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         );
         let text = Zeroizing::new(text.to_string());
         let refused = self.refused_of(file_id);
+        // `None`: no draft is kept of this text, and the window holds it itself.
+        let aside = self.draft.as_ref().map(TextDraft::aside);
         self.changes.beside.store(false, Ordering::SeqCst);
         let started = self.spawn(file_id, stamp, move |engine| match keep {
             // Mine becomes the newest version: saved from the version the file is at now.
@@ -395,9 +398,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 ),
                 None => (Settled::Failed, None),
             },
-            // My edit is dropped; the file as Beebeeb has it is read again. The version is read BEFORE the content
-            // (as an open reads it): a version that lands during the download makes the label older than the
-            // bytes, never newer (a save from there is then a conflict, never an overwrite).
+            // My edit is kept as the draft and leaves the editor; the file as Beebeeb has it is read again. The version
+            // is read BEFORE the content (as an open reads it): a version that lands during the download makes the label
+            // older than the bytes, never newer (a save from there is then a conflict, never an overwrite).
             Keep::Theirs => {
                 let Some(now) = engine.edit_facts(session, &id, epoch) else {
                     return (Settled::Failed, None);
@@ -419,6 +422,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             body,
                             version: u32::try_from(now.version).unwrap_or(0),
                         };
+                        // The text is on this PC before anything of it goes.
+                        if aside.is_some_and(|aside| !aside(&text)) {
+                            wipe(opened);
+                            return (Settled::Refused(NOT_SET_ASIDE.to_string()), None);
+                        }
                         // Only once the other version is here: with the refused save gone the file is no longer
                         // unsettled, and a read could take the copy in the sync folder. Not dropped: the edit stays
                         // open, and the question can be answered again.
@@ -771,6 +779,9 @@ fn wipe(settled: Settled) {
     }
 }
 
+/// Discard my changes, with a lock before it was done.
+const NOT_DISCARDED_AT_LOCK: &str = "Nothing was discarded: Beebeeb was locked first. Your changes are still here.";
+
 /// A change begun before a lock of the screen: as [`earlier`], except a failure, which the engine answers when the lock
 /// landed while the save ran (it may have been stored just before): said as not confirmed, never as not saved.
 fn earlier_than_the_lock(settled: Settled, file_id: &str) -> Option<Settled> {
@@ -782,7 +793,7 @@ fn earlier_than_the_lock(settled: Settled, file_id: &str) -> Option<Settled> {
 
 /// A change begun under an earlier opening of `file_id`, for the opening on screen now: what it came to, said, and
 /// nothing else (its text is overwritten). The switch (Available offline) is the file's, not the opening's: as it is.
-/// Keep theirs, under an earlier opening: nothing to say (the edit was dropped, as asked).
+/// Keep theirs, under an earlier opening: the edit is still in the editor, and that is said.
 fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
     let said = match &settled {
         Settled::Offline { .. } => return Some(settled),
@@ -806,9 +817,10 @@ fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
             concat!("Your earlier edit was saved on ", beebeeb_engine::device_word!(), " only").to_string()
         }
         Settled::Conflict(_) => "Your earlier edit was not saved: the file changed since you opened it".to_string(),
+        Settled::Refused(words) if *words == NOT_SET_ASIDE => NOT_DISCARDED_AT_LOCK.to_string(),
+        Settled::SetAside | Settled::Opened { .. } => NOT_DISCARDED_AT_LOCK.to_string(),
         Settled::Failed | Settled::Refused(_) => "Your earlier edit was not saved".to_string(),
-        Settled::Opened { .. }
-        | Settled::SavedRevision(_)
+        Settled::SavedRevision(_)
         | Settled::Newer(_)
         | Settled::Said(_)
         | Settled::Landed { .. } => String::new(),

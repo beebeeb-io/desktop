@@ -6,7 +6,8 @@
 
 use rune::El;
 
-use super::{EDITOR_KEY, Editor, Intent, Ui, source::Body};
+use super::source::{Body, KeptText, OpenFile};
+use super::{EDITOR_KEY, Editor, Intent, Ui};
 use crate::frames::office::edit::recovery::{self, Banner};
 use crate::theme::tokens::Theme;
 
@@ -16,7 +17,9 @@ pub const ANSWER_FIRST: &str = "Restore or discard your unsaved changes first";
 /// The band over the reader. `None`: nothing was kept.
 pub(super) fn band(ui: &Ui, t: &Theme) -> Option<El> {
     let kept = ui.text_offer.as_ref()?;
-    Some(recovery::view(&Banner::Offer { at: kept.at.clone() }, &ui.file.name, t))
+    let at = kept.at.clone();
+    let banner = if ui.set_aside { Banner::SetAside { at } } else { Banner::Offer { at } };
+    Some(recovery::view(&banner, &ui.file.name, t))
 }
 
 impl Ui {
@@ -62,6 +65,39 @@ impl Ui {
         self.text_offer = None;
     }
 
+    /// The other version takes the editor's place, and what the editor held is offered over it once. Typed since that
+    /// answer: the editor stays, as before.
+    pub(super) fn show_theirs(&mut self, file: OpenFile) {
+        let held = self.editor.as_ref().filter(|editor| {
+            let sent = editor.sent.as_ref();
+            sent.is_none_or(|sent| **sent == editor.edit.text)
+        });
+        let Some(editor) = held else {
+            self.show_saved(file, false);
+            return;
+        };
+        let text = zeroize::Zeroizing::new(editor.edit.text.clone());
+        let base = editor.from.unwrap_or(self.file.version);
+        let at = self.source.draft_set_aside();
+        self.show(file);
+        self.toast = None;
+        match self.editable_text() {
+            // Nothing in it that the other version does not say.
+            Some(theirs) if theirs == *text => {
+                let id = self.file.id.clone();
+                self.source.discard_unsaved(&id, "reopen");
+            }
+            // The base is kept: a save of the restored text asks again.
+            Some(_) => {
+                self.text_offer = Some(KeptText { text, base, at });
+                self.text_offer_read = true;
+                self.set_aside = true;
+            }
+            // Not a text the editor takes any more, so Restore could not open it: the draft stays on this PC.
+            None => {}
+        }
+    }
+
     /// Restore: the editor opens on the draft. It keeps the version it was typed on, so a save of it over a newer one
     /// asks. `false`: not now; the band stays.
     pub(crate) fn restore_text(&mut self) -> bool {
@@ -77,6 +113,7 @@ impl Ui {
             return false;
         }
         let Some(kept) = self.text_offer.take() else { return false };
+        self.set_aside = false;
         self.source.draft_begin(&self.file.id, &opened, &kept.text, kept.base, true);
         let mut editor = Editor::new(kept.text.to_string(), opened);
         editor.from = (kept.base != self.file.version).then_some(kept.base);

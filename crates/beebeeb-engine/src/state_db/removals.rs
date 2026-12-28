@@ -704,7 +704,7 @@ impl StateDb {
     ///
     /// 1. **Shared rows** (`namespace != 'my_files'`). The snapshot only returns
     ///    the user's OWN tree; shared-with-me content has its own purge path
-    ///    ([`Self::purge_revoked_shared_content`]). Pruning here would wrongly
+    ///    ([`Self::purge_ended_shares`]). Pruning here would wrongly
     ///    nuke every shared file on the first snapshot.
     /// 2. **Rows with a pending operation** (`file_id` present in
     ///    `operation_queue`). A locally-created-but-not-yet-uploaded file lives

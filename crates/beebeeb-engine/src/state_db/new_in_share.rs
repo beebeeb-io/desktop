@@ -120,7 +120,8 @@ pub(super) fn new_item_follows_its_row_conn(conn: &Connection, file_id: &str, no
         PlaceOfNew::OwnDrive => false,
     };
     let into_a_share = matches!(place_of_new_conn(conn, parent_id.as_deref())?, PlaceOfNew::Share(_));
-    if !waits && !from_a_share && !(untried && into_a_share) {
+    let due_again = waits || from_a_share || (untried && into_a_share);
+    if !due_again {
         return Ok(false);
     }
     const OF_THE_SHARE: [&str; 3] = ["shared_root_id", "share_id", "permission_bits"];

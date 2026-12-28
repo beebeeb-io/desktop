@@ -741,6 +741,10 @@ pub trait AccountSource {
     fn clear_notice(&mut self) {}
     /// Engine: the signed-in account (`session.account`).
     fn identity(&self) -> Identity;
+    /// The address this computer knows without asking Beebeeb: shown while the page is being read.
+    fn known_email(&self) -> Option<String> {
+        None
+    }
     /// Engine: which Beebeeb products hold a session on this PC (the shared credential store).
     fn products(&self) -> Vec<(ProductKind, ProductState)>;
     /// Engine: the plan summary (`GET /api/v1/billing/plan`); `None` hides the card.

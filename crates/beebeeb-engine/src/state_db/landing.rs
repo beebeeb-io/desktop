@@ -627,6 +627,9 @@ impl StateDb {
         if (!later_save && !keep_place) || learns_its_folder {
             contract.parent_id = input.parent_id.map(str::to_string);
         }
+        // A pull raised the row past the copy at the place: a save that did not write the place leaves that copy there.
+        let place_was_behind =
+            contract.local_hash.is_some() && contract.local_base_version != contract.current_version;
         contract.current_version = input.produced_version;
         // Task 2523 (F2): a save that did not write the file's place (the viewer on Windows and Linux) leaves the
         // place's agreed content as it was, at its own version: those bytes ARE that version, so they read as behind
@@ -650,6 +653,11 @@ impl StateDb {
         contract.current_object_version_id = Some(produced_version_id.as_str().to_string());
         contract.last_sync_at = input.now;
         set_file_contract_state_conn(&tx, &contract)?;
+        // The account has what was sent: a copy that was kept as the only one is an ordinary file. Not when the place
+        // still holds another copy than the one this save was made from.
+        if place_written || !place_was_behind {
+            super::only_here::is_the_accounts_conn(&tx, server.as_str(), input.produced_version)?;
+        }
         // Task 1640 (review F1): what it sent is the whole file, so nothing fetched is left on disk.
         if landed_hash.is_some() {
             tx.execute(
@@ -1066,14 +1074,22 @@ impl StateDb {
     pub fn is_vacated_by_pending_rename(&self, path: &str) -> Result<Option<bool>> {
         let alt = toggled_slash(path);
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "SELECT MAX(last_error IS '{WAITS_FOR_ITEM_KEY}') FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
-                   AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2)"
-            ),
-            params![path, alt],
-            |r| r.get(0),
-        )
+        conn.prepare_cached(&format!(
+            "SELECT MAX(last_error IS '{WAITS_FOR_ITEM_KEY}') FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2)"
+        ))?
+        .query_row(params![path, alt], |r| r.get(0))
+    }
+    /// Whether any place in the sync folder waits: the original of a kept copy that is not removed yet, or the place a
+    /// pending rename left. `false`: [`Self::is_kept_original_pending`], [`Self::is_vacated_by_pending_rename`] and
+    /// [`Self::is_old_place_vacated_by_pending_rename`] say no for every path.
+    pub fn any_place_waits(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM kept_copies WHERE original_removed = 0 AND dismissed = 0)
+                 OR EXISTS(SELECT 1 FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL})"
+        ))?
+        .query_row([], |r| r.get(0))
     }
     /// [`Self::is_vacated_by_pending_rename`] for a rename of an item whose entry was not at its row's place: whether its
     /// entry was at `disk` in the sync folder (`vacated_line` in the op).

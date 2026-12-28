@@ -33,11 +33,18 @@ for package in json.load(sys.stdin)["packages"]:
 # whole app too: another ~4,000-test run). Plain `cargo test` only builds them; the clippy and check steps cover them.
 args=(--bins)
 for t in $others; do args+=(--test "$t"); done
+# A sign-in in a test has 30 seconds and stretches a password in a build that is not optimised. A Mac with many cores runs
+# too many of them side by side.
+if [ "$(uname)" = Darwin ]; then
+  cores=$(sysctl -n hw.ncpu)
+  export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$(( cores < 3 ? cores : 3 ))}"
+fi
+
 : > "$log"
 status=0
-cargo test --locked "${args[@]}" >> "$log" 2>&1 || status=$?
+cargo test --locked --no-fail-fast "${args[@]}" >> "$log" 2>&1 || status=$?
 
 budget_args=(); names=()
 for b in "${budgets[@]}"; do budget_args+=(--test "${b%%=*}"); names+=("${b#*=}"); done
-cargo test --locked "${budget_args[@]}" -- --exact "${names[@]}" >> "$log" 2>&1 || status=$?
+cargo test --locked --no-fail-fast "${budget_args[@]}" -- --exact "${names[@]}" >> "$log" 2>&1 || status=$?
 exit "$status"

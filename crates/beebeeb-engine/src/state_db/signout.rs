@@ -91,11 +91,10 @@ impl StateDb {
     /// removed yet: the upload driver never sends it.
     pub fn is_kept_original_pending(&self, rel_path: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM kept_copies WHERE original_path = ?1 AND original_removed = 0 AND dismissed = 0)",
-            params![rel_path],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![rel_path], |row| row.get(0))
     }
     /// Task 1640 (review-151d P2-1): `rel_path` is a file kept from a deletion elsewhere whose
     /// original was never removed: one that waits, or one whose entry the person dismissed.
@@ -922,7 +921,7 @@ impl StateDb {
     ///
     /// Unlike the other `operation_queue`/cache purges in this file —
     /// `purge_backup_source_ops` (scoped to one backup tag),
-    /// `purge_revoked_shared_content` (scoped to revoked share roots),
+    /// `purge_ended_shares` (scoped to ended shares),
     /// `evict_unpinned_cache_until_under` / `disposable_unpinned_cache_paths`
     /// (both explicitly skip pinned and non-`local`-status files) — this
     /// clears EVERY row regardless of tag, pause state, pin state, or

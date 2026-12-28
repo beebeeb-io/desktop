@@ -281,9 +281,16 @@ pub fn sidebar(s: &State, t: &Theme) -> El {
     sidebar_in(s, t, Standing::Open)
 }
 
-/// The sidebar in `standing`. [`sidebar`] is `Standing::Open`.
+/// The sidebar in `standing`. [`sidebar`] is `Standing::Open`. A folder somebody else shares is shown in the Files
+/// list and lights Shared, where its path begins; the window's section stays Files.
 pub fn sidebar_in(s: &State, t: &Theme, standing: Standing) -> El {
-    super::drive_sidebar::drive_sidebar(s, Lit::Section(s.sidebar_section), standing, t)
+    let under_shared = s.listing.path.first().is_some_and(|crumb| crumb.is_shared());
+    let lit = if s.sidebar_section == SidebarSection::Files && under_shared {
+        SidebarSection::Shared
+    } else {
+        s.sidebar_section
+    };
+    super::drive_sidebar::drive_sidebar(s, Lit::Section(lit), standing, t)
 }
 
 /// "240 GB", "1 TB": the storage figure every page writes ([`crate::frames::global::source::size_words`]).

@@ -52,6 +52,8 @@ pub enum Seen {
     /// Kept on this PC, and nothing sends it.
     OnlyHere,
     Failed,
+    /// Not saved, and the words why are in the toast already.
+    Refused,
 }
 
 /// A save may begin: there is something to save, and none is on its way.

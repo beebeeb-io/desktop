@@ -381,17 +381,21 @@ impl StateDb {
         // device gave for it. NULL: no list read since this column exists carried it (an older database, a row an op
         // made).
         // `photo_taken_at`: the day a photo was taken, in Unix seconds, from the encrypted record of the file
-        // (`set_photo_taken_at`). NULL: the record has none, or no list was read since this column exists. Photos
-        // groups and sorts by it, else by `server_created_at`, so a thumbnail replaced or any other server op never
-        // moves a photo; the row's `modified_at` is only the fallback.
+        // (`set_photo_taken_at`). NULL: the record has none, or the row was here before this column and its day is not
+        // filled in yet (`photo_days`). Photos groups and sorts by it, else by `server_created_at`, so a thumbnail
+        // replaced or any other server op never moves a photo; the row's `modified_at` is only the fallback.
         let had_created_at = has_column(conn, "files", "server_created_at")?;
         ensure_column(conn, "files", "server_created_at", "INTEGER")?;
         let had_taken_at = has_column(conn, "files", "photo_taken_at")?;
         ensure_column(conn, "files", "photo_taken_at", "INTEGER")?;
         if !had_created_at || !had_taken_at {
-            // A database that already holds rows has none of these dates for them: one fresh list fills them.
+            // A database that already holds rows has none of these dates for them. Only the server knows its own: one
+            // fresh list fills both. The day of a photo alone is in the records on this computer, a lot at every tick.
             let rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?;
-            if rows {
+            if rows && had_created_at {
+                tracing::info!("state db: the days of the photos are filled in from this computer");
+                Self::set_sync_state_i64(conn, photo_days::PHOTO_DAYS_AFTER_KEY, 0)?;
+            } else if rows {
                 tracing::info!(
                     "state db: a date column was added to a database with rows; asking for one fresh list for it"
                 );
@@ -405,6 +409,8 @@ impl StateDb {
             CREATE INDEX IF NOT EXISTS idx_files_system_role ON files(system_role) WHERE system_role IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_files_namespace ON files(namespace);
             CREATE INDEX IF NOT EXISTS idx_files_shared_root ON files(shared_root_id);
+            -- The rows whose newest name could not be read (`unreadable_name_ids`, `unreadable_name_count`): only those.
+            CREATE INDEX IF NOT EXISTS idx_files_name_unreadable ON files(namespace) WHERE name_unreadable <> 0;
             -- Task 2229: `FILE_BY_PATH_SQL`, once per file and folder on every enumeration pass.
             CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
             -- mac-253: `doubled_live_places_in_folder` asks for the twins of a folder's places (same expression).
@@ -743,7 +749,17 @@ impl StateDb {
         // The placeholders marked to be emptied, asked for on every tick (`list_marked_stale_ranges`): only those rows.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
-                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
+                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';
+             -- The heartbeat's sums (`file_totals_since`) are read from this alone, never from the rows.
+             CREATE INDEX IF NOT EXISTS idx_files_totals ON files(status, item_kind, size_bytes)
+                 WHERE item_kind <> 'folder';",
+        )?;
+        // The rows whose placeholder is not of the version the listing shows (`list_stale_ranges` on every tick,
+        // `files_needing_identity` at every placeholder pass). Only Windows records what a placeholder was made from.
+        #[cfg(any(target_os = "windows", test))]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_behind ON files(file_id)
+                 WHERE minted_object_version_id IS NOT current_object_version_id;",
         )?;
         // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
         let first = !has_column(conn, "files", "minted_version_number")?;
@@ -781,6 +797,8 @@ impl StateDb {
         super::moved_places::create_table(conn)?;
         super::trash_fold::create_table(conn)?;
         super::kept_marks::create_table(conn)?;
+        super::files_mark::create_table(conn)?;
+        super::files_touched::create_table(conn)?;
         super::release_refused::note_an_older_version_conn(conn)?;
         super::new_in_share::create_trigger(conn)?;
         super::folder_digests::create_table(conn)?;

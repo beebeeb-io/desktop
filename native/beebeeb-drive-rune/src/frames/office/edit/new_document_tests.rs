@@ -104,6 +104,7 @@ fn has(rt: &Runtime<crate::State>, key: &str) -> bool {
 
 fn open(rt: &mut Runtime<crate::State>, kind: Option<Kind>) {
     assert!(begin(&mut rt.state, kind, Some("folder1".into())), "opens over Files");
+    rt.invalidate();
     rt.frame(0.0);
 }
 
@@ -123,6 +124,22 @@ fn press_create(rt: &mut Runtime<crate::State>) {
     rt.pointer_up(x + w / 2.0, y + h / 2.0);
     rt.frame(0.0);
     rt.frame(0.0);
+}
+
+#[test]
+fn letters_typed_right_after_new_document_are_the_name() {
+    let (mut rt, _) = runtime(true, None);
+    crate::shell::intents::poll_drains_for_this_test();
+    let asked = crate::frames::files::Intent::Frame("DW-1558");
+    rt.state.actions.intents.push(asked);
+    rt.frame(0.0);
+    assert_eq!(step(&rt), Some(Step::Document));
+    rt.key(KeyEvent {
+        key: Key::Text("mac098b".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(name(&rt), "mac098b.docx", "only \"Untitled document\" was selected");
 }
 
 #[test]

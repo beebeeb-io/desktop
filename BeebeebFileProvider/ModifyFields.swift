@@ -2,7 +2,7 @@ import FileProvider
 import Foundation
 
 // The pure rules of `modifyItem`: its pending fields and its answer after a move into the Trash, kept out of
-// FileProviderExtension.swift (LD-0113: that file is at its size ratchet, file-size-baseline.txt). Compiled into the
+// FileProviderExtension.swift, which is long already (LD-0113). Compiled into the
 // extension (scripts/build-fileprovider-extension.sh takes BeebeebFileProvider/*.swift) and the framing tests
 // (scripts/test-ipc-framing.sh lists it).
 extension FileProviderExtension {

@@ -289,6 +289,44 @@ fn a_check_that_begins_reads_nothing_and_its_end_reads_once() {
     ended.recv_timeout(WAIT).expect("the read answers");
 }
 
+/// The sync word goes to checking and back; the ask that its end starts is answered and taken. What the last poll said.
+fn word_turns(world: &World, source: &mut Source) -> bool {
+    let ended = watch_next_read(source);
+    let _ = source.counts();
+    reports(&world.engine, Reported::Running);
+    source.facts.pump(false);
+    reports(&world.engine, Reported::Idle);
+    source.facts.pump(false);
+    assert!(source.facts.busy(), "the end of the check asks");
+    ended.recv_timeout(WAIT).expect("the ask is answered");
+    source.facts.pump(false)
+}
+
+#[test]
+fn a_turn_of_the_word_reads_the_rows_only_after_a_change() {
+    let (world, mut source) = signed_in("facts-turns");
+    reports(&world.engine, Reported::Idle);
+    drawn_and_read(&mut source);
+    let files = |source: &Source| source.storage_split().map(|split| split.files_bytes);
+    assert_eq!(files(&source), Some(1_500));
+
+    // A row that is another while the number is as it was: had the turn read the rows, it would show.
+    let mark = world.db.files_mark().unwrap().expect("a number");
+    row(&world.db, "f-plan", "Invented plan.pdf", 700, false);
+    world
+        .db
+        .test_execute(&format!("UPDATE files_mark SET n = {mark}"))
+        .unwrap();
+    assert!(!word_turns(&world, &mut source), "nothing new to draw");
+    assert_eq!(files(&source), Some(1_500), "no row was read");
+    assert_eq!(kept(&source), Some(2), "what was held stays");
+
+    // A row that changes size moves the number: the next turn reads.
+    row(&world.db, "f-plan", "Invented plan.pdf", 900, false);
+    assert!(word_turns(&world, &mut source), "the new figures are to be drawn");
+    assert_eq!(files(&source), Some(1_900));
+}
+
 #[test]
 fn just_now_ends_with_one_arrival_and_nothing_else_does() {
     let (_world, mut source) = signed_in("facts-just-now");
@@ -363,6 +401,7 @@ fn another_account_never_sees_the_first_ones_figures_or_sorts() {
         source.facts.held.is_none(),
         "the first one's figures are not kept in memory"
     );
+    assert_eq!(source.facts.mark, None, "nor the number they were read at");
 
     sign_in(&world, &world.second, &world.second_phrase);
     assert_eq!(source.counts(), None, "the second account, before any poll");

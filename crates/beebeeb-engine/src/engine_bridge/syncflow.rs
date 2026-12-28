@@ -906,6 +906,7 @@ async fn sync_tick_pull(
                 bridge.db().mark_envelope_heal_done()?;
             }
             applied_item_ids.extend(applied);
+            give_back_after_list().await;
             return Ok(SyncTickOutcome {
                 conflicts,
                 applied_item_ids: dedupe(applied_item_ids),
@@ -944,6 +945,7 @@ async fn sync_tick_pull(
                         bridge.db().mark_envelope_heal_done()?;
                     }
                     applied_item_ids.extend(applied);
+                    give_back_after_list().await;
                     return Ok(SyncTickOutcome {
                         conflicts,
                         applied_item_ids: dedupe(applied_item_ids),
@@ -1632,6 +1634,13 @@ pub(super) async fn bootstrap_from_snapshot(
     Ok(applied)
 }
 
+/// The server's list and what was made of it are dropped: the memory they took goes back. Off the async workers.
+async fn give_back_after_list() {
+    if let Err(error) = tokio::task::spawn_blocking(|| crate::give_back::after("list")).await {
+        tracing::debug!(%error, "memory not given back");
+    }
+}
+
 /// RE-a: `bootstrap_from_snapshot` after its fetch: the prepare (decrypt) pass, then the ingest, reporting to
 /// `progress` all along. Split out so the speed test runs it without HTTP.
 pub(crate) async fn ingest_snapshot(
@@ -1851,10 +1860,12 @@ fn apply_snapshot_rows(
     // The server's change log never gets shorter: a list older than what is known here means its data was put back from a
     // copy. What that list does not name was not deleted by anyone, and the copy here may be the last one: it stays.
     let went_back = bridge.db().get_sync_cursor()?.is_some_and(|cursor| cursor > snapshot.seq_id);
-    let stays = bridge.db().stay_without_the_list(&seen, went_back)?;
+    let (stays, changed) = bridge.db().stay_without_the_list(&seen, &snapshot.nodes, went_back)?;
     if went_back {
         tracing::warn!(count = stays.len(), "sync_tick: the server went back; what its list does not name stays here");
     }
+    // What came into the note or left it: Finder reads it again.
+    applied.extend(changed);
     // An empty list stays empty: `prune_absent` takes nothing away on one.
     if !seen.is_empty() {
         seen.extend(stays);
@@ -2258,10 +2269,12 @@ pub(super) fn apply_sync_op(
             // re-downloads on open), and the flip is reported so the replica
             // reparents the item out of the trash container.
             // 0.9.5: not when it was deleted here again and that delete is still to be sent: this restore is older.
-            if let Some(row) = bridge.db().get_file(id)?
-                && row.status == crate::state_db::FileStatus::Trashing
-                && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?
-            {
+            let held = bridge.db().get_file(id)?;
+            let in_trash = held
+                .as_ref()
+                .is_some_and(|row| row.status == crate::state_db::FileStatus::Trashing);
+            let comes_back = in_trash && !bridge.db().is_still_asked(id, OperationKind::TrashFile)?;
+            if comes_back {
                 // the restore must take the ENTIRE
                 // held subtree out of the trash view, not just the root row —
                 // the authoritative re-snapshot preserves `Trashing` rows by
@@ -2275,11 +2288,15 @@ pub(super) fn apply_sync_op(
                 put_back_unsent(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
+            let is_live = held.is_some() && (!in_trash || comes_back);
+            // The history names an item that came back, also one whose row comes with the next list. It never
+            // fails the op.
+            if (is_live || held.is_none())
+                && let Err(error) = bridge.db().record_put_back(id, now_secs)
+            {
+                tracing::warn!(error = %error, "an item that was put back has no line in the history");
+            }
             // 0.9.6: the file itself came with the op (`restored_file`): it says all a list would say of it.
-            let is_live = bridge
-                .db()
-                .get_file(id)?
-                .is_some_and(|row| row.status != crate::state_db::FileStatus::Trashing);
             if is_live && payload["name_encrypted"].is_string() {
                 if let ParentPath::At(parent_rel) = parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?
                     && process_metadata_row(bridge, payload, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()
@@ -2363,6 +2380,15 @@ pub(super) fn apply_sync_op(
             let versionless = content && payload["version_number"].as_i64().is_none();
             #[cfg(target_os = "macos")]
             let touches_existing_row = content && held.is_some();
+            // Asked before the change is written in the row: after it the row names the change's version, not the one here.
+            let has_it_again = match payload["version_number"].as_i64() {
+                Some(version) => {
+                    bridge
+                        .db()
+                        .the_account_has(id, version, payload["current_object_version_id"].as_str())?
+                }
+                None => false,
+            };
             let row = synthesize_op_row(bridge, id, op, payload["name_encrypted"].as_str());
             // For a CREATE there is no existing local row, so the parent path must
             // come from the op's `parent_id` resolved against the local mirror —
@@ -2394,6 +2420,10 @@ pub(super) fn apply_sync_op(
             // dc-168: after the row's version is written, so the flag is stored at the version it speaks of. A
             // thumbnail-flag op (`{id, has_thumbnail}`) changes no row field and is stored all the same.
             store_has_thumbnail(bridge.db(), id, payload)?;
+            // The account has this version again: what was kept as the only copy is an ordinary file.
+            if has_it_again {
+                applied.push(id.to_string());
+            }
             #[cfg(target_os = "macos")]
             {
                 if touches_existing_row {

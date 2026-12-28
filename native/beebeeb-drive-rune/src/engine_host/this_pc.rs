@@ -3,8 +3,9 @@
 //!
 //! What it answers, and from where (all of it this PC's own local state, nothing asked of Beebeeb):
 //! - The history: the finished uploads and downloads (`StateDb::list_recent_transfer_activity`), the files moved
-//!   to Trash (`status_views::file_overview_activity`), and the changes that did not sync, at the time they were
-//!   queued; the last 30 days, newest first. A device folder's manifest in Backups never shows (LD-0113).
+//!   to Trash and put back from it (`StateDb::list_recent_local_activity`), and the changes that did not sync, at the
+//!   time they were queued; the last 30 days, newest first. A device folder's manifest in Backups never shows
+//!   (LD-0113).
 //! - The items that did not sync: the queue's problems (`drive_v2::status::sync_problems`), each with the engine's
 //!   own plain words for why. Try again: the queue's `StateDb::retry_unsent_change`, the 0.8 app's rule; a parked
 //!   change whose way out is Try again (task 2530): `StateDb::try_parked_again`. Every other way out the engine lists
@@ -51,8 +52,7 @@ use beebeeb_engine::backup_protect::BackupsTree;
 use beebeeb_engine::drive_v2::model;
 use beebeeb_engine::drive_v2::status::{self, SyncProblem};
 use beebeeb_engine::signin::gate::GateState;
-use beebeeb_engine::state_db::{FileEntry, FileStatus, StateDb};
-use beebeeb_engine::status_views;
+use beebeeb_engine::state_db::{FileEntry, FileStatus, LocalActivityKind, StateDb};
 use chrono::{NaiveDate, TimeZone};
 
 use super::log;
@@ -680,19 +680,22 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
             change(t.file_id, &t.file_name, what, t.occurred_at, history.len()),
         ));
     }
-    for event in status_views::file_overview_activity(db, EVENTS)? {
-        // Restored and kept-a-copy events have no line in the board's history yet (PR body): left out, never
-        // drawn as something else.
-        if event.event_type != "moved_to_trash" || event.occurred_at < since {
+    for event in db.list_recent_local_activity(EVENTS).map_err(|_| "events")? {
+        if event.occurred_at < since || !listable(event.rel_path.as_deref()) {
             continue;
         }
-        let what = What::MovedToTrash {
-            place: place_of(event.rel_path.as_deref()),
+        let place = place_of(event.rel_path.as_deref());
+        let (id, what) = match event.event_type {
+            // Without its id: Show in Beebeeb goes to Trash by it.
+            LocalActivityKind::MovedToTrash => (None, What::MovedToTrash { place }),
+            LocalActivityKind::Restored => (event.file_id, What::PutBack { place }),
+            // No line in the board's history yet: left out, never drawn as something else.
+            LocalActivityKind::KeptLocalCopy => continue,
         };
         let n = history.len();
         history.push((
             event.occurred_at,
-            change(None, &event.file_name, what, event.occurred_at, n),
+            change(id, &event.file_name, what, event.occurred_at, n),
         ));
     }
     // A change that did not sync is in the history too, at the time it was queued: Try again reaches it from both.

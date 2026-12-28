@@ -19,11 +19,12 @@ use super::*;
 use crate::engine_host::hello::HelloDone;
 use crate::frames::account::approve::{
     BOARD_REQUEST_CODE, CANCELLED_REQUEST_CODE, DROPPED_REQUEST_CODE, EXPIRED_REQUEST_CODE, FOUND_LATER_REQUEST_CODE,
-    HANDLED_REQUEST_CODE, OFFLINE_REQUEST_CODE, UNKNOWN_REQUEST_CODE, UNUSUAL_REQUEST_CODE,
+    HANDLED_REQUEST_CODE, LONG_REQUEST_CODE, OFFLINE_REQUEST_CODE, UNKNOWN_REQUEST_CODE, UNUSUAL_REQUEST_CODE,
 };
 
 const PASSWORD: &str = "an invented password for the approval";
 const CODE: &str = "K7QM-4WTD";
+const LONG_LOOKUP: &str = "POST /api/v1/auth/signin-requests/lookup";
 /// The P-256 generator point, SEC1 uncompressed (65 bytes), in base64: a valid public key (its private key is 1), so
 /// core can seal to it. The real requester's key, and opening the relay with it, are the engine's test
 /// (`approve_sends_the_master_key_only_sealed`).
@@ -54,6 +55,8 @@ struct Server {
     lock_at_relay: Arc<Mutex<Option<TestEngine>>>,
     /// The relay is taken and its answer never comes (the connection closes): the keys left, the ending is not known.
     relay_lost: Arc<AtomicBool>,
+    /// The look-up of a code of 12 is not answered while this is set (at most 10 s).
+    hold_long_lookup: Arc<AtomicBool>,
 }
 
 fn server() -> Server {
@@ -65,9 +68,13 @@ fn server() -> Server {
     let relay_lock = lock_at_relay.clone();
     let relay_lost: Arc<AtomicBool> = Arc::default();
     let lost = relay_lost.clone();
+    let hold_long_lookup: Arc<AtomicBool> = Arc::default();
+    let hold = hold_long_lookup.clone();
     let fake = FakeApi::start(Arc::new(move |request: &Request| {
         let route = request.route();
-        let approval = route.starts_with("POST /api/v1/auth/confirm-opaque-") || route.contains("/api/v1/auth/cli-");
+        let approval = route.starts_with("POST /api/v1/auth/confirm-opaque-")
+            || route.contains("/api/v1/auth/cli-")
+            || route.contains("/api/v1/auth/signin-requests");
         if !approval {
             return rest(request);
         }
@@ -112,6 +119,13 @@ fn server() -> Server {
                 Reply::ok(json!({ "ok": true }))
             }
             "POST /api/v1/auth/cli-deny" if body["user_code"] == CODE => Reply::ok(json!({ "denied": true })),
+            LONG_LOOKUP => {
+                let began = Instant::now();
+                while hold.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Reply::error(404, "not_found")
+            }
             _ => Reply::error(404, "not_found"),
         }
     }));
@@ -122,6 +136,7 @@ fn server() -> Server {
         expires_at,
         lock_at_relay,
         relay_lost,
+        hold_long_lookup,
     }
 }
 
@@ -538,6 +553,7 @@ fn code_never_logged() {
         DROPPED_REQUEST_CODE,
         UNKNOWN_REQUEST_CODE,
         FOUND_LATER_REQUEST_CODE,
+        LONG_REQUEST_CODE,
     ] {
         let lower = code.to_ascii_lowercase();
         assert!(!vocabulary.contains(&lower), "{code} would be written as it is");
@@ -698,4 +714,37 @@ fn a_late_approval_not_known_is_told_as_not_confirmed() {
     let said = source.said().expect("said after the unlock");
     assert_eq!(said.words, UNKNOWN_LATE);
     assert!(said.failed, "never drawn as a thing that worked");
+}
+
+/// The page forgets its look-up when the field is edited, so the same code of 12 can be pressed again while the first
+/// look-up is out: that one is waited for, and Beebeeb is not asked a second time.
+#[test]
+fn the_same_long_code_pressed_twice_is_asked_once() {
+    let server = server();
+    let (_engine, mut source, _prompts) = with_prompts(&server);
+    server.hold_long_lookup.store(true, Ordering::SeqCst);
+    assert_eq!(source.look_up_sign_in("K7QM-4WTD-9XRB"), None, "asked on a worker");
+    let began = Instant::now();
+    while asked(&server, LONG_LOOKUP) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(10), "the look-up never left");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(source.lookup_answer(), None, "not answered yet");
+    assert_eq!(source.look_up_sign_in("K7QM-4WTD-9XRB"), None);
+    assert_eq!(source.account_approve.asking.len(), 1, "the one that is out is joined");
+    assert_eq!(source.account_approve.lookups, 1, "no second look-up was started");
+
+    server.hold_long_lookup.store(false, Ordering::SeqCst);
+    let began = Instant::now();
+    let answer = loop {
+        if let Some(answer) = source.lookup_answer() {
+            break answer;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "no answer came");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(answer, Lookup::NotFound);
+    assert_eq!(source.lookup_answer(), None, "handed out once");
+    assert!(source.account_approve.asking.is_empty());
+    assert_eq!(asked(&server, LONG_LOOKUP), 1, "one look-up reached Beebeeb");
 }

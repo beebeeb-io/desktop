@@ -161,6 +161,17 @@ fn restore_removal_owed(config: Option<&beebeeb_engine::config::DesktopConfig>) 
     }
 }
 
+/// Launch: nobody is signed in and the app's own data in `state` is new, so a Beebeeb folder that Finder still has is of a
+/// sign-in this data knows nothing of. It is taken out before the next account starts: a new start asks Finder to offer all
+/// it has again, and that belongs to nobody here. What never reached the server stays on the Mac, as at a sign-out. With no
+/// folder in Finder, a first install, the driver's first look releases it.
+#[cfg(any(test, target_os = "macos"))]
+fn owe_for_new_data(config: Option<&Path>, state: Option<&Path>, facts: SessionFacts) {
+    if !facts.auth && state.is_some_and(|dir| !dir.join(REIMPORT_MARKER).exists()) {
+        set_removal_owed(config, true);
+    }
+}
+
 struct Running {
     handle: beebeeb_engine::finder_setup::driver::FinderSetupHandle,
     facts: Arc<dyn Fn() -> SessionFacts + Send + Sync>,
@@ -465,6 +476,9 @@ pub(crate) use macos::{FinderHost, spawn_with, spawn_with_policy};
 /// changes (the replica must then be listed again); an app version bump alone must not reimport.
 #[cfg(any(test, target_os = "macos"))]
 const REIMPORT_GENERATION: &str = "1";
+/// Where the last one stands, in the state folder.
+#[cfg(any(test, target_os = "macos"))]
+const REIMPORT_MARKER: &str = "fp-reimport-generation";
 
 /// dm-41 / dm-215: the system's replica may date from another format generation or from a state.db made fresh (the
 /// marker lives in the state folder, so a wiped state takes it along). When the marker differs from
@@ -473,7 +487,7 @@ const REIMPORT_GENERATION: &str = "1";
 /// reimported on every launch. Returns whether a reimport was requested.
 #[cfg(any(test, target_os = "macos"))]
 fn reimport_if_generation_changed<E: std::fmt::Debug>(dir: &Path, request: impl FnOnce() -> Result<(), E>) -> bool {
-    let marker = dir.join("fp-reimport-generation");
+    let marker = dir.join(REIMPORT_MARKER);
     if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == REIMPORT_GENERATION) {
         return false;
     }
@@ -591,7 +605,7 @@ mod macos {
 
     /// The app's start: the lifecycle log, the launch line, the persisted failure, the driver on its own thread and
     /// runtime, the `Launch` trigger.
-    pub(super) fn start_real<S: Session>(session: Arc<S>) {
+    pub(super) fn start_real<S: Session>(session: Arc<S>, identity: &'static beebeeb_engine::identity::EngineIdentity) {
         if CURRENT.get().is_some() {
             return;
         }
@@ -611,6 +625,8 @@ mod macos {
         // Before the driver exists: its `Launch` check must already see a debt a previous run saved (dm-90).
         restore_untold(config.as_ref());
         restore_removal_owed(config.as_ref());
+        let state = beebeeb_engine::state_paths::beebeeb_state_dir_for(identity).ok();
+        owe_for_new_data(config_path.as_deref(), state.as_deref(), session.facts());
         TURNED_OFF.store(config.as_ref().is_some_and(|cfg| cfg.finder_turned_off), Ordering::SeqCst);
         let persisted = config.and_then(|cfg| cfg.finder_last_failure);
         *LAST_FACTS.lock().unwrap_or_else(PoisonError::into_inner) = session.facts();
@@ -680,7 +696,7 @@ pub fn start<C>(
     C: beebeeb_engine::app::CredentialStores + 'static,
 {
     #[cfg(all(target_os = "macos", not(test)))]
-    macos::start_real(Arc::new(LiveSession { engine, identity }));
+    macos::start_real(Arc::new(LiveSession { engine, identity }), identity);
 }
 
 /// The real session, over the engine.

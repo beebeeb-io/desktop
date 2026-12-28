@@ -1332,7 +1332,6 @@ fn one_with_a_change_not_sent_stays() {
     assert!(db.get_file("file").unwrap().is_some());
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn an_ended_share_names_its_entries() {
     let dir = tempdir().unwrap();
@@ -1349,7 +1348,6 @@ fn an_ended_share_names_its_entries() {
     assert!(db.get_file("share").unwrap().is_none());
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn an_ended_share_leaves_out_a_file_with_a_change() {
     let dir = tempdir().unwrap();

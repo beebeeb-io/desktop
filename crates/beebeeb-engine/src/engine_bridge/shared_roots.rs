@@ -1559,9 +1559,6 @@ impl EngineBridge {
             tracing::warn!(%error, "could not ask to read the unreadable names again after a share was accepted");
         }
 
-        #[cfg(target_os = "macos")]
-        let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
-        #[cfg(not(target_os = "macos"))]
         let removed = {
             let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
             only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
@@ -1582,9 +1579,18 @@ impl EngineBridge {
         };
         let mut removed_shared_file_ids = Vec::new();
         let mut removed_cache_paths = Vec::new();
+        let sync_folder = share_places::sync_folder();
         for cache in removed {
             removed_shared_file_ids.push(cache.file_id);
             if let Some(path) = cache.cache_path {
+                // A place in the sync folder is the entry's own: it went above with its checks, or it stays for what is in it.
+                if sync_folder.as_ref().is_some_and(|folder| Path::new(&path).starts_with(folder)) {
+                    continue;
+                }
+                // Only the app's own copies: not a place in a sync folder that is not known now, and not an empty path.
+                if !crate::is_disposable_cache_path(self.identity, Path::new(&path)) {
+                    continue;
+                }
                 if let Err(e) = std::fs::remove_file(&path)
                     && e.kind() != std::io::ErrorKind::NotFound {
                         tracing::warn!(reason = ?e.kind(), "failed to remove revoked shared cache file");
@@ -1698,10 +1704,10 @@ fn change_is_not_in_the_folder(db: &StateDb, file_id: &str, path: &str) -> bool 
     })
 }
 
-/// The other systems have no placeholders: the row says it.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// Linux has no placeholders: the row says it. A Mac has no sync folder this app reads: the staged copy is all there is.
+#[cfg(not(target_os = "windows"))]
 fn change_is_not_in_the_folder(_db: &StateDb, _file_id: &str, _path: &str) -> bool {
-    false
+    cfg!(target_os = "macos")
 }
 
 /// Whether nothing is at `row`'s place in the sync folder now.

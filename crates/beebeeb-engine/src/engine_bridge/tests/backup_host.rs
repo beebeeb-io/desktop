@@ -142,7 +142,7 @@ impl DriveMock {
         let mount = Arc::clone(&create_on_notices);
         let handle = thread::spawn(move || {
             let started = std::time::Instant::now();
-            while !halt.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            while !halt.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(300) {
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

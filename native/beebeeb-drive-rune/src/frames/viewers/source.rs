@@ -412,6 +412,22 @@ pub struct SavedAt {
     pub content: u64,
 }
 
+/// The other version was asked for and the edit could not be kept as a draft first.
+pub const NOT_SET_ASIDE: &str = concat!(
+    "Nothing was discarded: your changes couldn't be kept on ",
+    beebeeb_engine::device_word!(),
+    " first. They are still open here."
+);
+
+/// Why the other version is not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StillOpen {
+    /// Something was typed after the draft was made.
+    TypedSince,
+    /// The file cannot be opened now.
+    NotNow,
+}
+
 /// What a change that left the window's thread became, read by [`ViewerSource::settled`].
 pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
@@ -436,8 +452,11 @@ pub enum Settled {
     /// Stored on this PC alone: the file is a new one in a folder somebody else shared, which this version does not send.
     /// Otherwise as `Queued`.
     OnlyHere { body: Body, version: u32 },
-    /// Keep theirs: the edit is dropped and the file as Beebeeb has it is shown.
+    /// Keep theirs: the edit is kept as its draft and the file as Beebeeb has it is shown.
     Opened { body: Body, version: u32 },
+    /// The other version was asked for, and what the editor holds is kept on this PC as its draft: it may open now
+    /// ([`ViewerSource::open_theirs`]).
+    SetAside,
     /// The file is at a version past the one the edit began from (saved on another device, or by an earlier opening
     /// on this PC: who is not known); nothing was written.
     Conflict(Conflict),
@@ -471,6 +490,7 @@ impl fmt::Debug for Settled {
             Settled::Uploading { body, version } => write!(f, "Uploading(version {version}, {body:?})"),
             Settled::OnlyHere { body, version } => write!(f, "OnlyHere(version {version}, {body:?})"),
             Settled::Opened { body, version } => write!(f, "Opened(version {version}, {body:?})"),
+            Settled::SetAside => f.write_str("SetAside"),
             Settled::Conflict(theirs) => write!(f, "Conflict(version {})", theirs.version),
             Settled::Newer(_) => f.write_str("Newer"),
             Settled::Failed => f.write_str("Failed"),
@@ -728,6 +748,16 @@ pub trait ViewerSource {
     /// Settle a conflict the last [`ViewerSource::save_document`] reported (DW-1554).
     fn resolve_document(&mut self, _file_id: &str, _keep: Keep) -> SaveOutcome {
         SaveOutcome::Failed
+    }
+    /// The document was set aside ([`Settled::SetAside`]): the other version takes its place, and the refused saves the
+    /// person was asked about go. `Err`: the document stays open as it is, and nothing is dropped.
+    fn open_theirs(&mut self, _file_id: &str) -> Result<OpenFile, StillOpen> {
+        Err(StillOpen::NotNow)
+    }
+    /// The text editor closes for the other version: its draft stays on the disk and is let go. The time of day of the
+    /// draft.
+    fn draft_set_aside(&mut self) -> String {
+        String::new()
     }
     /// What the open document's command search finds for `query` (styles, commands, files), from
     /// what is held in memory: it is asked at every draw. Nothing until an editor answers.

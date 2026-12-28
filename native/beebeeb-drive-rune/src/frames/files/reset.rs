@@ -16,11 +16,11 @@
 //! happen here: the edit is cleared, then replaced, so the old one is dropped.
 
 use crate::State;
-use crate::shell::app::Section;
+use crate::shell::app::{GateState, Section};
 use crate::shell::registry::{self, FrameGroup};
 use crate::source::{Crumb, Listing};
 
-use super::reread::{Opening, ReadFor};
+use super::reread::{BackTo, Opening, ReadFor};
 
 #[cfg(test)]
 #[path = "reset_tests.rs"]
@@ -209,10 +209,39 @@ fn forget_session_ended_rows(s: &mut State) {
     s.actions.session = super::session::Ui::default();
 }
 
+/// The gate moved: the folder shown at a lock is remembered, to be opened again after the unlock
+/// (`State::return_after_a_lock`). An id and a scroll, in memory only, of the account that locked. Called before the
+/// window's rows go. Every other end of the session forgets it.
+pub(crate) fn keep_the_place(s: &mut State) {
+    let account = s.shell.app.account().map(str::to_owned);
+    match s.shell.app.gate() {
+        GateState::Locked => {
+            // The top of Files, a folder that could not be read and a Backups folder are not returned to. What is kept
+            // stays then: a second call of the same lock finds the empty top of Files.
+            if s.list_error.is_none()
+                && !s.in_protected_folder()
+                && let Some(folder) = s.listing.folder.id.clone()
+            {
+                s.folder_reads.back_to = Some(BackTo {
+                    account: account.clone(),
+                    folder,
+                    place: s.list_place(),
+                });
+            }
+        }
+        GateState::Ready => {}
+        _ => s.folder_reads.back_to = None,
+    }
+    if s.folder_reads.back_to.as_ref().is_some_and(|back| back.account != account) {
+        s.folder_reads.back_to = None;
+    }
+}
+
 /// The rows of a session that ended under a gate that did not move (another account while it
 /// stayed Ready, or a change the poll did not see happen): dropped first, then the root is read
 /// from the source as it is now.
 pub fn read_the_root_again(s: &mut State) {
+    keep_the_place(s);
     s.listing.items.clear();
     s.selected = None;
     s.files.back.clear();

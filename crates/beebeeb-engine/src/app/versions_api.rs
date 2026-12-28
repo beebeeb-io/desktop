@@ -4,6 +4,8 @@
 //!
 //! - The id asked about must be a FILE of the signed-in account's local state, read through the account-bound
 //!   handle first: an id of another account, a folder or an id nothing here holds sends nothing.
+//!   A file in the Backups folder is changed by its backup alone: its versions are listed, a restore is
+//!   [`VersionsRefused::Protected`] and sends nothing.
 //! - The list is sorted here, current version first, then the newest; its dates and sizes are the server's.
 //! - A restore makes one more version on the server, so it is sent at most once per call and never repeated: what
 //!   is known of it is said exactly. An answer that came back and refused it is [`VersionsRefused::Call`] (it was
@@ -17,6 +19,7 @@
 
 use std::sync::Arc;
 
+use beebeeb_core::backup::Mutation;
 use zeroize::Zeroizing;
 
 use super::settings_api::{AccountCallError, kind_of};
@@ -58,6 +61,8 @@ pub enum VersionsRefused {
     NotSignedIn,
     /// No such FILE in this account's local state (another account's id, a folder): nothing was sent.
     NotFound,
+    /// The file is in the Backups folder: only the backup changes it. Nothing was sent.
+    Protected,
     /// The account's local state is not handed out.
     NoLocalState,
     /// The call failed, by its kind. For a restore: the server answered, and it was NOT made.
@@ -148,11 +153,21 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(VersionsRefused::NotSignedIn);
         }
-        let is_file = state
-            .with(|db| matches!(db.get_file(file_id), Ok(Some(entry)) if !entry.is_dir()))
+        // `None`: no such file here. `Some(true)`: a file of a backup.
+        let protected = state
+            .with(|db| match db.get_file(file_id) {
+                Ok(Some(entry)) if !entry.is_dir() => {
+                    let own = crate::backup_protect::own_backups();
+                    let rel = entry.path.trim_matches('/');
+                    Some(crate::backup_protect::protected_reason(db, &own, rel, Mutation::Write).is_some())
+                }
+                _ => None,
+            })
             .map_err(local)?;
-        if !is_file {
-            return Err(VersionsRefused::NotFound);
+        match protected {
+            None => return Err(VersionsRefused::NotFound),
+            Some(true) => return Err(VersionsRefused::Protected),
+            Some(false) => {}
         }
         let sent = state
             .with_shared(|db| {

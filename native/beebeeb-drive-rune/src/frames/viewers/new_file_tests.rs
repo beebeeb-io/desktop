@@ -474,3 +474,23 @@ fn dialog_continue_by_mouse_puts_the_keyboard_in_the_name_field() {
     let nf = rt.state.viewer.new_file.as_ref().expect("the dialog is open");
     assert_eq!(nf.name.range(), (0, UNTITLED.len()));
 }
+
+#[test]
+fn letters_typed_right_after_continue_are_the_name() {
+    let (mut rt, _calls) = runtime();
+    open_dialog(&mut rt);
+    press(&mut rt, Key::Right);
+    rt.frame(1.0);
+    let [x, y, w, h] = info(&rt, "btn-0").rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    // No frame between the press and the letters.
+    rt.key(KeyEvent {
+        key: Key::Text("mac098b".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    let nf = rt.state.viewer.new_file.as_ref().expect("the dialog is open");
+    assert_eq!(nf.name.text, "mac098b");
+    assert_eq!(focused(&rt).as_deref(), Some(super::new_file::NAME_INPUT));
+}

@@ -28,7 +28,7 @@
 //! answered, and once after the first finished check of a session, so that the section opens on lists that are there.
 //! After a later check: while the section shows, and behind it when the lists are used and older than [`BEHIND_FOR`].
 //! The files only the person can open are asked for after a check only when something was noted here since the last good
-//! read, or when that is older than [`CHECK_ANYWAY`].
+//! read, or a noted item was sent, moved or got its key record, or when that is older than [`CHECK_ANYWAY`].
 //! Never from a draw call: every accessor only reads what is here.
 //!
 //! What the server can do: Change expiry, a link's Password and Leave need server routes that not every server has.
@@ -690,7 +690,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         self.only_yours_mark += 1;
                         self.dirty = true;
                     }
-                    Err(kind) => log(format!("shared: sharing did not end well ({kind:?})")),
+                    Err(kind) => log(format!("shared: sharing did not end well ({kind})")),
                 }
                 self.shared_answer = Some((root, done, self.only_yours_rev));
                 // A send whose answer is not "ok" may have changed nothing: the list of what
@@ -702,7 +702,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     return true;
                 }
                 if let Err(kind) = done {
-                    log(format!("shared: not now was not recorded ({kind:?})"));
+                    log(format!("shared: not now was not recorded ({kind})"));
                 }
                 self.only_yours_read();
             }
@@ -1028,8 +1028,8 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         true
     }
 
-    /// Beebeeb is asked only when something was noted here since the last good read, or that is older than
-    /// [`CHECK_ANYWAY`].
+    /// Beebeeb is asked only when something was noted here since the last good read, or a noted item was sent, moved or
+    /// got its key record, or when that is older than [`CHECK_ANYWAY`].
     fn only_yours_check(&mut self) {
         if !self.engine.has_session() {
             return;

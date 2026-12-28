@@ -902,12 +902,16 @@ pub struct ChangeStamp {
 
 /// [`ChangeStamp`] of the file at `path`, read through [`open_for_state`], so nothing is fetched.
 pub fn change_stamp(path: &std::path::Path) -> std::io::Result<ChangeStamp> {
+    change_stamp_of(&open_for_state(path)?)
+}
+
+/// [`ChangeStamp`] of an open file; a handle for its attributes is enough.
+pub fn change_stamp_of(file: &std::fs::File) -> std::io::Result<ChangeStamp> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
-    let file = open_for_state(path)?;
     let handle = HANDLE(file.as_raw_handle());
     let mut basic = FILE_BASIC_INFO::default();
     let mut by_handle = BY_HANDLE_FILE_INFORMATION::default();

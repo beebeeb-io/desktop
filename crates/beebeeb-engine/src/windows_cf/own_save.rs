@@ -275,11 +275,16 @@ pub enum Bound {
 /// The place at `path` takes `write` (the save queued as `op_id`): see the module doc, step 1.
 pub fn bind(db: &StateDb, write: &PlaceWrite, op_id: &str, path: &Path) -> Bound {
     // What the place may hold and lose: the agreed content (the server holds it), and the bytes of this PC's
-    // previous save in this place (its own staged copy holds them until it lands, the server after).
+    // previous save in this place (its own staged copy holds them until it lands, the server after). The agreed content
+    // of a copy that is behind its row and noted as the only one (`only_here`) is not the server's: it stays.
     let agreed = db
         .get_file_contract_state(&write.file_id)
         .ok()
         .flatten()
+        .filter(|contract| {
+            contract.local_base_version == contract.current_version
+                || !db.stays_without_a_list(&write.file_id).unwrap_or(true)
+        })
         .and_then(|contract| contract.local_hash);
     let previous = db.place_write(&write.file_id).ok().flatten().map(|place| place.hash);
     let gives_up: Vec<&str> = agreed.iter().chain(previous.iter()).map(String::as_str).collect();

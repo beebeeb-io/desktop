@@ -250,7 +250,7 @@ fn t14_no_unpin_is_written_while_a_handle_hides_the_pin() {
     // The in-app pin: the DB row and the placeholder together, while another process holds a handle.
     r.track("a/file.txt", FileStatus::Local, PinState::Pinned);
     placeholders::set_pin_state(&path, true, false).unwrap();
-    let plan = reconcile_placeholder_state_with(&r.db, &r.root, &AtomicUsize::new(0));
+    let plan = reconcile_placeholder_state_with(&r.db, &r.root, &AtomicUsize::new(0), None);
     assert!(
         plan.deltas
             .iter()
@@ -326,7 +326,7 @@ fn t15_end_to_end_deltas_equal_the_per_file_reference() {
         4,
         "the fixture must give the reference something to write: {reference:?}"
     );
-    let plan = reconcile_placeholder_state_with(&r.db, &r.root, &AtomicUsize::new(0));
+    let plan = reconcile_placeholder_state_with(&r.db, &r.root, &AtomicUsize::new(0), None);
     assert_eq!(plan.deltas, reference);
     assert_eq!(
         plan.counts.fallbacks, 2,

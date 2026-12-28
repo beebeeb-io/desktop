@@ -556,6 +556,38 @@ fn a_pane_without_an_answer_is_loading_empty_or_failed_with_a_retry() {
     assert!(failed.contains("Beebeeb didn't answer."), "the reason is said");
 }
 
+/// While Account is being read, the address this computer knows stands at once; without one the page is its grey
+/// shape alone.
+#[test]
+fn account_shows_the_known_address_while_it_loads() {
+    let drawn = |email: Option<&'static str>| {
+        let mut rt = rune::Runtime::new(
+            email,
+            |email: &Option<&'static str>, _: &mut rune::Cx<Option<&'static str>>| {
+                let t = crate::theme::tokens::theme(false);
+                super::overview::loading(*email, &t)
+            },
+            (600.0, 400.0),
+            rune::Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .map(|e| format!("{} {}", e.key.unwrap_or_default(), e.text.unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let known = drawn(Some("anna@example.eu"));
+    assert!(known.contains("anna@example.eu") && known.contains("Sign-in email"));
+    assert!(known.contains("skeleton"), "the plan is still being read");
+    let unknown = drawn(None);
+    assert!(unknown.contains("skeleton"));
+    assert!(!unknown.contains("Sign-in email"));
+}
+
 /// Fix-all 2, item 15a (run-2 row "12-session | sign out"): the confirm said "This signs out Drive on this Mac only.
 /// Drive, VPN, Chat and Mail stay signed in. ... signing in again opens it." The Mac app is Drive alone, and a
 /// sign-in after a sign-out asks for the master key again (the sign-out removes the key this computer kept). It now

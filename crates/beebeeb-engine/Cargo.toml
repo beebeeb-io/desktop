@@ -80,6 +80,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     # Which Beebeeb programs run, for a lock file that does not parse (lockfile.rs).
     "Win32_System_Diagnostics_ToolHelp",
+    # Freed memory back to Windows, and how much this process holds (give_back.rs).
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_ProcessStatus",
     # `OVERLAPPED` lives in `Win32::System::IO`. In windows 0.58 the
     # `CfConvertToPlaceholder` and `CfDehydratePlaceholder` bindings are
     # themselves `#[cfg(feature = "Win32_System_IO")]`-gated because their

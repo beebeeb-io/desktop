@@ -960,3 +960,76 @@ fn an_ordinary_folder_in_the_folder_of_an_ended_share_is_not_moved() {
     crate::follow_places::follow(&pc.bridge.db, &OneFolder, 1_000, &|| false).unwrap();
     drop(pc.server.finish());
 }
+
+/// A share ends while a change of a file in its folder waits: the file stays, also when its row names it as the copy.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_file_of_an_ended_share_with_a_change_stays_on_the_pc() {
+    let pc = Pc::new();
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.dir(BUDGET, FIRST);
+    let place = pc.put(&format!("{BUDGET}/1.txt"), Some("file-1"));
+    pc.bridge.db.mark_cached("file-1", &place.to_string_lossy(), 5, 1).unwrap();
+    pc.queue("edit", "file-1");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.bridge.db.get_file("file-1").unwrap().is_none());
+    assert_eq!(std::fs::read(&place).unwrap(), b"hello");
+    drop(pc.server.finish());
+}
+
+/// A share ends while a change of a file in it, made in the app, waits: its bytes are in the staged copy only. It rests
+/// with a way out that keeps them, also after the next refresh and the next start.
+#[tokio::test]
+async fn a_change_made_in_the_app_outlives_the_end_of_its_share() {
+    let pc = Pc::new();
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.file("file-2", &format!("{BUDGET}/2.txt"), FIRST, FIRST, FileStatus::Local);
+    let copy = pc.temp.path().join("staged");
+    std::fs::write(&copy, b"my words").unwrap();
+    let staged = copy.to_string_lossy().into_owned();
+    pc.bridge.db.track_staged_payload(&staged, Some("viewer-edit"), false).unwrap();
+    pc.queue("save", "file-1");
+    let save = "UPDATE operation_queue SET write_id = 'w-save', write_origin = 'minted', base_version = 1";
+    pc.bridge.db.test_execute(&format!("{save}, payload_path = '{staged}'")).unwrap();
+
+    pc.shared(&[]);
+    // Each round "Available offline" and a download come after the save: also once it rests.
+    for round in 0..2 {
+        for kind in ["pin_tree", "hydrate_file"] {
+            let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}-{round}', '{kind}', 'file-1')");
+            pc.bridge.db.test_execute(&later).unwrap();
+        }
+        pc.refresh().await;
+        assert!(pc.bridge.db.get_file("file-1").unwrap().is_some(), "the changed file keeps its row");
+        assert!(pc.bridge.db.get_file("file-2").unwrap().is_none(), "the other one goes");
+        let exits = pc.bridge.db.park_exits("save").unwrap();
+        assert!(exits.contains(&crate::state_db::ParkExit::KeepOther), "{exits:?}");
+    }
+    assert!(pc.bridge.db.engine_start_repair().unwrap().released_payloads.is_empty());
+    assert_eq!(std::fs::read(&copy).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+/// The app's own copy outside the sync folder goes with the row.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_copy_of_an_ended_share_outside_the_folder_goes() {
+    let pc = Pc::new();
+    pc.folder(FIRST, BUDGET, None, FIRST);
+    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
+    pc.dir(BUDGET, FIRST);
+    pc.put(&format!("{BUDGET}/1.txt"), Some("file-1"));
+    let copy = pc.temp.path().join("copy");
+    std::fs::write(&copy, b"hello").unwrap();
+    pc.bridge.db.mark_cached("file-1", &copy.to_string_lossy(), 5, 1).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.bridge.db.get_file("file-1").unwrap().is_none());
+    assert!(!copy.exists());
+    drop(pc.server.finish());
+}

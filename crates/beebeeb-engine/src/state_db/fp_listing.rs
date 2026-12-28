@@ -101,6 +101,8 @@ impl StateDb {
                 }
             }
         }
+        // The files the account does not have as they are here: read once for the whole listing.
+        let noted = super::only_here::noted_conn(&tx)?;
 
         let (filter, bind): (&str, Option<(&str, bool)>) = match container {
             FpContainer::Root => ("f.parent_id IS NULL AND f.status != 'trashing'", None),
@@ -179,7 +181,10 @@ impl StateDb {
                 .is_some_and(|status| FileStatus::from_str(&status) == FileStatus::Trashing);
             let (unparked_finder_upload, parked_finder_upload) =
                 uploads.get(&entry.file_id).copied().unwrap_or_default();
-            let send_trouble = troubles.get(&entry.file_id).copied();
+            let send_trouble = troubles
+                .get(&entry.file_id)
+                .copied()
+                .or_else(|| noted.contains(&entry.file_id).then_some(SendTrouble::OnlyHere));
             #[cfg(not(any(test, feature = "test-support")))]
             let _ = version_filled;
             Ok(FpListedRow {

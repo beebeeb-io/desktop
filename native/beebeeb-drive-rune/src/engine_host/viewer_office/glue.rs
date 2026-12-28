@@ -135,9 +135,10 @@ pub(super) struct Shown {
     pub(super) epoch: u64,
     /// Set when the bytes came: they are the staged copy of a save that waits for its upload (`viewer_staged`).
     pub(super) staged: Option<StagedSave>,
-    /// The version the editor's file was opened from (the recovery blob's base).
+    /// The version what is typed goes on from (the recovery blob's base): the one the editor's file was opened from, then
+    /// the one its latest save was stored from or became.
     pub(super) base: i64,
-    /// Set by a restore of a blob edited from another version: the next Save is sent from it.
+    /// Set by a restore of a blob edited from another version: the next Save is sent from it. Gone once a save was stored.
     pub(super) restored_base: Option<i64>,
     /// The read's answer, while it is on its way.
     pub(super) inbox: Option<mpsc::Receiver<Read>>,
@@ -665,8 +666,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
     }
 
-    /// The Office file is left: its renderer ends, its pictures and text go.
+    /// The Office file is left: its renderer ends, its pictures and text go. A save that waits for its landing is not
+    /// asked about any more: the next opening has a number of its own.
     pub(in crate::engine_host::viewer) fn office_left(&mut self) {
+        self.office.work.forget_unconfirmed();
         if let Some(mut shown) = self.office.shown.take() {
             shown.end(CloseWhy::Closed);
         }

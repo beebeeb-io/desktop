@@ -945,12 +945,11 @@ impl StateDb {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn resolve_alias(&self, id: &str) -> Result<Option<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT server_id FROM id_aliases
              WHERE provisional_id = ?1 AND NOT EXISTS (SELECT 1 FROM files WHERE file_id = ?1)",
-            params![id],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![id], |row| row.get(0))
         .optional()
     }
     /// §7.1: drop the aliases older than `max_age_secs`. Returns how many went.

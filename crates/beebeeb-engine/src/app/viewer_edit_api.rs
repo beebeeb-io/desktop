@@ -115,6 +115,14 @@ struct QueuedSave {
     token: Option<String>,
 }
 
+/// A save as it outlives a lock: ids and the version it was made from. No key, no byte.
+#[derive(Clone)]
+struct OwnSave {
+    op_id: String,
+    base: i64,
+    token: Option<String>,
+}
+
 /// What one opening of a file in the viewer saved of it: every save answered [`SaveEnd::Queued`] or
 /// [`SaveEnd::Uploading`] whose end is not known yet, and every version its saves became, with the base each was
 /// saved from. Each version is one write's own landing (the landing records it for that write, `landed_writes`), so
@@ -138,6 +146,8 @@ pub(crate) struct ViewerSaves {
     /// it has landed: told by that save's own write, never by the version the file is at (which may be an earlier
     /// save's of this opening: `became` holds those too).
     latest: Option<LatestSave>,
+    /// The saves of the opening before a lock, oldest first, until the local state was asked what became of them.
+    carried: Vec<QueuedSave>,
 }
 
 /// The latest queued save of an opening, by its op: what the window asks to say "saved as version N".
@@ -154,10 +164,11 @@ struct LatestSave {
 pub(crate) struct ViewerSavesStore(
     Mutex<HashMap<String, ViewerSaves>>,
     Mutex<Vec<tokio::task::AbortHandle>>,
-    /// By opening epoch: the file and the queued ops of the opening's saves, oldest first. Op ids only, no byte and no
-    /// key, so it outlives [`Self::clear`] and every `forget_save`: an answer given after a lock still names the save
-    /// it replaces. An epoch is never handed out twice, so another account's ids are never asked for.
-    Mutex<HashMap<u64, (String, Vec<String>)>>,
+    /// By opening epoch: the file and the opening's queued saves, oldest first ([`OwnSave`]: ids and the version each was
+    /// made from, no byte and no key), so it outlives [`Self::clear`] and every `forget_save`: an answer given after a
+    /// lock still names the save it replaces, and what became of a save is looked up after it ([`settle_carried`]). An
+    /// epoch is never handed out twice, so another account's ids are never asked for.
+    Mutex<HashMap<u64, (String, Vec<OwnSave>)>>,
 );
 
 impl ViewerSavesStore {
@@ -175,29 +186,38 @@ impl ViewerSavesStore {
         clear_saved_copy();
     }
 
-    /// The opening `epoch` of `file_id` queued `op_id` (or carries it on).
-    fn note_op(&self, file_id: &str, epoch: u64, op_id: &str) {
+    /// The opening `epoch` of `file_id` queued `save` (or carries it on).
+    fn note_op(&self, file_id: &str, epoch: u64, save: &QueuedSave) {
         if let Ok(mut all) = self.2.lock() {
-            let (file, ops) = all.entry(epoch).or_insert_with(|| (file_id.to_string(), Vec::new()));
-            if file == file_id && !ops.iter().any(|op| op == op_id) {
-                ops.push(op_id.to_string());
+            let (file, saves) = all.entry(epoch).or_insert_with(|| (file_id.to_string(), Vec::new()));
+            if file == file_id && !saves.iter().any(|own| own.op_id == save.op_id) {
+                saves.push(OwnSave {
+                    op_id: save.op_id.clone(),
+                    base: save.base,
+                    token: save.token.clone(),
+                });
             }
         }
     }
 
-    /// The ops the opening `epoch` of `file_id` queued, oldest first.
-    fn ops_of(&self, file_id: &str, epoch: u64) -> Vec<String> {
+    /// The saves the opening `epoch` of `file_id` queued, oldest first.
+    fn saves_of(&self, file_id: &str, epoch: u64) -> Vec<OwnSave> {
         self.2
             .lock()
             .ok()
-            .and_then(|all| all.get(&epoch).filter(|(file, _)| file == file_id).map(|(_, ops)| ops.clone()))
+            .and_then(|all| all.get(&epoch).filter(|(file, _)| file == file_id).map(|(_, saves)| saves.clone()))
             .unwrap_or_default()
+    }
+
+    /// The ops the opening `epoch` of `file_id` queued, oldest first.
+    fn ops_of(&self, file_id: &str, epoch: u64) -> Vec<String> {
+        self.saves_of(file_id, epoch).into_iter().map(|save| save.op_id).collect()
     }
 
     /// Every save this app queued, of any opening.
     fn all_ops(&self) -> std::collections::HashSet<String> {
         let all = self.2.lock();
-        all.map(|all| all.values().flat_map(|(_, ops)| ops.iter().cloned()).collect()).unwrap_or_default()
+        all.map(|all| all.values().flat_map(|(_, saves)| saves.iter().map(|save| save.op_id.clone())).collect()).unwrap_or_default()
     }
 
     /// The ops of the opening `epoch` queued before `op_id`.
@@ -208,15 +228,20 @@ impl ViewerSavesStore {
         ops
     }
 
-    /// The opening `to` continues `from` with what was typed still in the window: `from`'s ops are its own too.
+    /// The opening `to` continues `from` with what was typed still in the window: `from`'s saves are its own too, the
+    /// earlier ones first and none twice.
     fn carry_ops(&self, file_id: &str, from: u64, to: u64) {
-        let mut ops = self.ops_of(file_id, from);
-        if ops.is_empty() {
+        let mut saves = self.saves_of(file_id, from);
+        if saves.is_empty() {
             return;
         }
-        ops.extend(self.ops_of(file_id, to));
+        for save in self.saves_of(file_id, to) {
+            if !saves.iter().any(|own| own.op_id == save.op_id) {
+                saves.push(save);
+            }
+        }
         if let Ok(mut all) = self.2.lock() {
-            all.insert(to, (file_id.to_string(), ops));
+            all.insert(to, (file_id.to_string(), saves));
         }
     }
 
@@ -255,6 +280,7 @@ fn open_saves(store: &ViewerSavesStore, file_id: &str, session: SessionGeneratio
                 queued: Vec::new(),
                 became: BTreeMap::new(),
                 latest: None,
+                carried: Vec::new(),
             },
         );
     }
@@ -290,7 +316,7 @@ fn with_saves(
 fn remember_queued(store: &ViewerSavesStore, file_id: &str, record: QueuedSave) -> bool {
     let (session, epoch) = (record.session, record.epoch);
     // Kept apart from the record below, which a lock or a later opening drops.
-    store.note_op(file_id, epoch, &record.op_id);
+    store.note_op(file_id, epoch, &record);
     with_saves(store, file_id, session, epoch, |saves| {
         // This save is the opening's latest from now on: an earlier one's landing is not what the window waits for.
         saves.latest = Some(LatestSave {
@@ -337,6 +363,67 @@ fn record_of<T>(
     let all = store.0.lock().ok()?;
     let saves = all.get(file_id)?;
     (saves.session == session && saves.epoch == epoch).then(|| what(saves))
+}
+
+/// What became of the saves an opening took over from the one before a lock: a landed one makes its version this
+/// opening's own, a waiting one is queued again before the opening's own saves. Asked inside a read that is made
+/// anyway; nothing carried: one look in memory.
+fn settle_carried(
+    store: &ViewerSavesStore,
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    session: SessionGeneration,
+    epoch: u64,
+) {
+    use viewer_edit_landing::{look, Fate};
+    let carried = record_of(store, file_id, session, epoch, |saves| saves.carried.clone()).unwrap_or_default();
+    let Some(last) = carried.last().map(|save| save.op_id.clone()) else {
+        return;
+    };
+    // The local state is read with no lock of the store held.
+    let looked: Vec<_> = carried
+        .into_iter()
+        .map(|save| {
+            // A landing between the two reads of one look gives Gone: asked once more.
+            let fate = match look(db, file_id, &save, save.base) {
+                Ok(Fate::Gone) => look(db, file_id, &save, save.base),
+                fate => fate,
+            };
+            (save, fate)
+        })
+        .collect();
+    with_saves(store, file_id, session, epoch, |saves| {
+        let mut waiting = Vec::new();
+        for (save, fate) in looked {
+            // A look that failed leaves the save for the next read; one another read settled meanwhile is done.
+            let Ok(fate) = fate else { continue };
+            let Some(at) = saves.carried.iter().position(|carried| carried.op_id == save.op_id) else {
+                continue;
+            };
+            saves.carried.remove(at);
+            let landed = match fate {
+                Fate::Landed(version) => {
+                    saves.became.insert(version, save.base);
+                    Some(version)
+                }
+                Fate::Waiting => None,
+                // Refused, or gone without a landing: no claim on the file. Its id stays in the store, so the next save
+                // replaces it.
+                _ => continue,
+            };
+            // The window waits for the last save made before the lock, unless this opening has made one since.
+            if save.op_id == last && saves.latest.is_none() {
+                saves.latest = Some(LatestSave {
+                    op_id: save.op_id.clone(),
+                    landed,
+                });
+            }
+            if landed.is_none() && !saves.queued.iter().any(|queued| queued.op_id == save.op_id) {
+                waiting.push(save);
+            }
+        }
+        saves.queued.splice(0..0, waiting);
+    });
 }
 
 /// The versions the saves of the opening `epoch` made of `file_id` became, each with its base. Each of its queued
@@ -508,6 +595,7 @@ impl<C: CredentialStores> Engine<C> {
         // makes the version older than the landing, never another device's.
         let read = state
             .with(|db| {
+                settle_carried(&self.acct.viewer_saves, db, file_id, session, opening);
                 let contract = db.get_file_contract_state(file_id)?;
                 let own = contract.as_ref().is_some_and(|contract| {
                     own_versions(&self.acct.viewer_saves, file_id, session, opening, |queued| {
@@ -564,6 +652,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         state
             .with(|db| {
+                settle_carried(&self.acct.viewer_saves, db, file_id, session, opening);
                 latest_landing(&self.acct.viewer_saves, file_id, session, opening, |queued| {
                     landed_version(db, file_id, queued)
                 })
@@ -646,10 +735,31 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The opening `opening` of `file_id` goes on from `earlier` with the person's edit still in the window (the same
-    /// open document after a lock of the screen): the saves `earlier` queued are its own to replace. Never for a fresh
-    /// open, Try again or Show theirs, whose window holds nothing of those saves.
+    /// open document after a lock of the screen): the saves `earlier` queued are its own to replace, and the versions they
+    /// became are its own ([`settle_carried`], at the next read). Memory only. Never for a fresh open, Try again or Show
+    /// theirs, whose window holds nothing of those saves.
     pub fn viewer_opening_continues(&self, file_id: &str, earlier: u64, opening: u64) {
-        self.acct.viewer_saves.carry_ops(file_id, earlier, opening);
+        let store = &self.acct.viewer_saves;
+        let before = store.saves_of(file_id, earlier);
+        store.carry_ops(file_id, earlier, opening);
+        let Ok(mut all) = store.0.lock() else {
+            return;
+        };
+        let Some(saves) = all.get_mut(file_id).filter(|saves| saves.epoch == opening) else {
+            return;
+        };
+        let session = saves.session;
+        saves.carried = before
+            .into_iter()
+            .filter(|own| !saves.queued.iter().any(|queued| queued.op_id == own.op_id))
+            .map(|own| QueuedSave {
+                session,
+                epoch: opening,
+                base: own.base,
+                op_id: own.op_id,
+                token: own.token,
+            })
+            .collect();
     }
 
     /// The queue ids of the saves made in this app's own editors since it started: they are queued as a save from Finder
@@ -709,6 +819,7 @@ impl<C: CredentialStores> Engine<C> {
         saves.forget_ops(file_id, opening);
         with_saves(saves, file_id, session, opening, |saves| {
             saves.queued.clear();
+            saves.carried.clear();
             saves.latest = None;
         });
     }
@@ -811,6 +922,8 @@ impl<C: CredentialStores> Engine<C> {
         // The viewer's own earlier save, once landed, moved the version to the one it became: that is not another
         // device. A version past it is.
         let saves = &self.acct.viewer_saves;
+        // A refused look is no answer here: the reads below ask the same handle and answer for it.
+        let _ = state.with_shared(|db| settle_carried(saves, &db, file_id, session, opening));
         let base = base_after_own_landed_save(
             saves,
             file_id,

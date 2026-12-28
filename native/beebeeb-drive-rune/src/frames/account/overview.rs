@@ -141,10 +141,15 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
 
 fn details(source: &dyn AccountSource, t: &Theme) -> El {
     let who = source.identity();
-    // A page nothing answers for leaves its row as the value alone: never a row that leads to a page that is not there.
+    your_details(who.name, who.email, &|pane| answered(source, pane), t)
+}
+
+/// "Your details": Name, Sign-in email and Master key. A page nothing answers for leaves its row as the value alone:
+/// never a row that leads to a page that is not there.
+fn your_details(name: String, email: String, answers: &dyn Fn(Pane) -> bool, t: &Theme) -> El {
     let who_row =
         |key: &str, icon: &'static rune::Icon, title: &str, value: String, pane: Pane, frame: &'static str| {
-            if answered(source, pane) {
+            if answers(pane) {
                 row(key, Row::new(icon, title, End::Arrow(Some(value))), t)
                     .on_press(move |s: &mut State| super::go(s, frame))
             } else {
@@ -155,12 +160,12 @@ fn details(source: &dyn AccountSource, t: &Theme) -> El {
         "group-account-details",
         Some("Your details"),
         vec![
-            who_row("row-account-name", &ic::PEOPLE, "Name", who.name, Pane::Name, "DW-A64"),
+            who_row("row-account-name", &ic::PEOPLE, "Name", name, Pane::Name, "DW-A64"),
             who_row(
                 "row-account-email",
                 &ic::MAIL,
                 "Sign-in email",
-                who.email,
+                email,
                 Pane::Email,
                 "DW-A65",
             ),
@@ -417,12 +422,25 @@ const SHAPE: [SkelGroup; 3] = [
     SkelGroup { title: false, rows: 5 },
 ];
 
-/// The page in a state that is not its content: asked and not answered (its own shape in grey), the read failed (with
-/// Try again; signing out and deleting stay), the session ended (Sign in), or nobody is signed in. Nothing of an
-/// account is drawn in any of them.
+/// The page while it is being read. With the sign-in address this computer knows, "Your details" stands at once
+/// (nothing in it can be pressed yet) and only the plan is grey; without one the whole page is its grey shape.
+pub(super) fn loading(email: Option<&str>, t: &Theme) -> El {
+    let body = match email.filter(|email| !email.is_empty()) {
+        None => vec![skeleton(&SHAPE, t)],
+        Some(email) => vec![
+            skeleton(&SHAPE[..1], t),
+            your_details("\u{2026}".into(), email.into(), &|_| false, t),
+        ],
+    };
+    grid_page(header(), body, t)
+}
+
+/// The page in a state that is not its content: asked and not answered ([`loading`]), the read failed (with Try
+/// again; signing out and deleting stay), the session ended (Sign in), or nobody is signed in. Only while it loads is
+/// anything of an account drawn: its sign-in address.
 pub fn state(source: &dyn AccountSource, state: PaneState, t: &Theme) -> El {
     if state == PaneState::Loading {
-        return grid_page(header(), vec![skeleton(&SHAPE, t)], t);
+        return loading(source.known_email().as_deref(), t);
     }
     let (symbol, title, line, button): (&'static rune::Icon, &str, &str, Option<El>) = match state {
         PaneState::SignedOut => (

@@ -167,6 +167,43 @@ fn refused(rig: &Rig) {
     set_version(&rig.db, 5);
 }
 
+/// The upload of the save `op_id` landed as `version`, and this PC knows it.
+fn landed(rig: &Rig, op_id: &str, version: i64) {
+    rig.db
+        .test_execute(&format!(
+            "INSERT INTO landed_writes (write_id, file_id, version, landed_at)
+             SELECT write_id, file_id, {version}, 9999999999 FROM operation_queue WHERE op_id = '{op_id}'"
+        ))
+        .unwrap();
+    // As a landing does: what was queued after it for the file goes on from its version.
+    rig.db
+        .test_execute(&format!(
+            "UPDATE operation_queue SET base_version = {version}
+             WHERE file_id = (SELECT file_id FROM operation_queue WHERE op_id = '{op_id}')
+               AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = '{op_id}')"
+        ))
+        .unwrap();
+    rig.db
+        .test_execute(&format!("DELETE FROM operation_queue WHERE op_id = '{op_id}'"))
+        .unwrap();
+    set_version(&rig.db, version);
+}
+
+/// The session's turn moves on, as at a lock: every record of the openings is dropped. The same window goes on after it,
+/// under a new opening.
+fn lock_and_unlock(rig: &mut Rig) {
+    {
+        let _writes = rig.engine.writes.write().unwrap();
+        rig.engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+    }
+    let earlier = rig.opening;
+    rig.session = rig.engine.session_turn();
+    rig.opening = rig.engine.viewer_opening(rig.session, DOC);
+    rig.engine.viewer_opening_continues(DOC, earlier, rig.opening);
+}
+
 fn staged(rig: &Rig, op_id: &str) -> String {
     rig.db.get_operation(op_id).unwrap().unwrap().payload_path.unwrap()
 }
@@ -290,18 +327,64 @@ fn only_an_opening_that_goes_on_replaces_the_earlier_ones_save() {
     rig.db
         .test_execute(&format!("DELETE FROM operation_queue WHERE op_id = '{second}'"))
         .unwrap();
-    // The session's turn moves on, as at a lock: every record of the openings is dropped.
-    {
-        let _writes = rig.engine.writes.write().unwrap();
-        rig.engine
-            .acct
-            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
-    }
-    rig.session = rig.engine.session_turn();
-    rig.opening = rig.engine.viewer_opening(rig.session, DOC);
-    rig.engine.viewer_opening_continues(DOC, earlier, rig.opening);
+    rig.opening = earlier;
+    lock_and_unlock(&mut rig);
     let new = save(&rig, "typed", 5);
     assert_eq!(op_ids(&rig), vec![new]);
+}
+
+/// A save whose upload lands while the screen is locked: after the unlock its version is the window's own, the landing is
+/// told, and the next save goes on from it.
+#[test]
+fn a_save_that_landed_under_a_lock_is_the_openings_own() {
+    let mut rig = rig();
+    let first = save(&rig, "mine", 4);
+    landed(&rig, &first, 5);
+    lock_and_unlock(&mut rig);
+    let facts = rig.engine.edit_facts_for(rig.session, DOC, rig.opening).unwrap();
+    assert_eq!((facts.version, facts.own), (5, true));
+    assert_eq!(rig.engine.viewer_save_landed(rig.session, DOC, rig.opening), Ok(Some(5)));
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("typed"), 4, rig.opening);
+    assert_eq!(end, Ok(SaveEnd::Queued { base: 5 }));
+}
+
+/// Two saves on their way at a lock, the first of them landed: its version is the window's own, the second is still
+/// waited for, and a third goes after it.
+#[test]
+fn of_two_saves_the_first_landed_and_the_second_still_waits_after_a_lock() {
+    let mut rig = rig();
+    let first = save(&rig, "one", 4);
+    let second = save(&rig, "two", 4);
+    landed(&rig, &first, 5);
+    lock_and_unlock(&mut rig);
+    let facts = rig.engine.edit_facts_for(rig.session, DOC, rig.opening).unwrap();
+    assert_eq!((facts.version, facts.own), (5, true));
+    assert_eq!(rig.engine.viewer_save_landed(rig.session, DOC, rig.opening), Ok(None));
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("three"), 4, rig.opening);
+    assert_eq!(end, Ok(SaveEnd::Queued { base: 5 }));
+    let queued = op_ids(&rig);
+    assert_eq!(queued.len(), 2, "the second and the third");
+    assert_eq!(queued[0], second);
+}
+
+/// A save the server refused became no version: another device's version stays another's after a lock.
+#[test]
+fn a_refused_save_is_not_taken_for_a_landing_after_a_lock() {
+    let mut rig = rig();
+    save(&rig, "mine", 4);
+    refused(&rig);
+    lock_and_unlock(&mut rig);
+    let facts = rig.engine.edit_facts_for(rig.session, DOC, rig.opening).unwrap();
+    assert_eq!((facts.version, facts.own), (5, false));
+    assert_eq!(rig.engine.viewer_save_landed(rig.session, DOC, rig.opening), Ok(None));
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("typed"), 4, rig.opening);
+    assert!(matches!(end, Ok(SaveEnd::Conflict { theirs: 5, .. })), "{end:?}");
 }
 
 #[test]

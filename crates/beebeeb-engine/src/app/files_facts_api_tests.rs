@@ -102,6 +102,69 @@ fn the_facts_count_the_kept_files_and_split_the_bytes_outside_backups() {
     );
 }
 
+fn read_since(engine: &TestEngine, held: Option<i64>) -> (FilesFacts, Option<i64>) {
+    match engine.files_facts_since(held).expect("the facts") {
+        FactsRead::Read { facts, mark } => (facts, mark),
+        FactsRead::Same => panic!("the figures are read"),
+    }
+}
+
+#[test]
+fn the_facts_are_read_again_only_after_a_change() {
+    let engine = engine();
+    signed_in(&engine, "facts-since@example.eu");
+    let dir = local_state(&engine, "facts-since@example.eu");
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let (first, mark) = read_since(&engine, None);
+    let number = mark.expect("a number");
+    assert_eq!(engine.files_facts_since(mark), Ok(FactsRead::Same));
+    assert_eq!(engine.files_facts(), Ok(first), "asked without a number it always reads");
+
+    // A row that is another behind the number's back is not seen: the number alone is read.
+    row(&db, "f-plan", "Invented plan.pdf", 700, false);
+    let moved = db.files_mark().unwrap();
+    assert_ne!(moved, mark, "a row that changes size moves the number");
+    db.test_execute(&format!("UPDATE files_mark SET n = {number}")).unwrap();
+    assert_eq!(engine.files_facts_since(mark), Ok(FactsRead::Same), "no row is read");
+
+    db.test_execute(&format!("UPDATE files_mark SET n = {}", moved.unwrap()))
+        .unwrap();
+    let (next, now) = read_since(&engine, mark);
+    assert_eq!(next.files_bytes, 1_700, "the new size is in the next figures");
+    assert_eq!(now, moved);
+
+    // Without a number every ask reads.
+    db.test_execute("DELETE FROM files_mark").unwrap();
+    assert_eq!(read_since(&engine, None), (next, None));
+    assert_eq!(read_since(&engine, now), (next, None));
+}
+
+#[test]
+fn rows_the_server_never_confirmed_count_once_at_a_path_and_not_beside_a_confirmed_one() {
+    let engine = engine();
+    signed_in(&engine, "facts-twins@example.eu");
+    let dir = local_state(&engine, "facts-twins@example.eu");
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    // Two at the path of the confirmed plan, one of them in another case.
+    row(&db, "u-plan-1", "Invented plan.pdf", 10_000, false);
+    row(&db, "u-plan-2", "/INVENTED plan.pdf", 20_000, false);
+    // Two at a path of their own: the smaller id counts.
+    row(&db, "u-new-2", "Invented new.txt", 7_000, false);
+    row(&db, "u-new-1", "Invented new.txt", 3_000, false);
+    // One at the path of a confirmed folder: another kind, so it counts.
+    row(&db, "u-trip", "Trip", 40, false);
+    db.test_execute("UPDATE files SET remote_updated_at = 0 WHERE file_id LIKE 'u-%'")
+        .unwrap();
+    // Kept and in the Trash: still one of the kept files, its bytes are in no part.
+    db.test_execute("UPDATE files SET status = 'trashing' WHERE file_id = 'f-shot'")
+        .unwrap();
+    let facts = engine.files_facts().expect("the facts");
+    assert_eq!(facts.files_bytes, 1_500 + 3_000 + 40);
+    assert_eq!(facts.photos_bytes, 200_000);
+    assert_eq!(facts.backups_bytes, 9_000_000);
+    assert_eq!(facts.available_offline, 2);
+}
+
 #[test]
 fn the_facts_answer_nothing_signed_out_or_for_another_accounts_state() {
     let engine = engine();

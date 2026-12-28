@@ -239,6 +239,8 @@ mod keep_both_edit;
 // Task 2523: another device's version reaches the copy on this PC.
 mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};
+// The days of the photos that were here before their column was, from the records on this computer.
+mod photo_days;
 // LD-0105 W2: a Windows range session's preparation and its "whole" record.
 mod range_fetch;
 // A file that is only partly on this PC (Windows): the version of its bytes, and a change made in it.

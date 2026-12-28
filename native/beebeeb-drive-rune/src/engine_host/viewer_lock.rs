@@ -101,7 +101,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return Across::Not;
         }
         let session = engine.session_turn();
-        // A new opening of the engine's: none of the viewer's earlier saves is its own. The facts are read again for
+        // A new opening of the engine's; the saves of the opening before the lock are carried over below. The facts are read again for
         // the session (the version the view holds stays what it was: a newer one raises the banner as usual).
         let epoch = engine.begin_opening(session, file_id);
         opening.session = session;

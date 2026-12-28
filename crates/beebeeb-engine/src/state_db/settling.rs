@@ -3,7 +3,8 @@
 //! still waits, so the file is sent once it rests and not once for every piece.
 //!
 //! - It waits [`SETTLE_SECS`] after the last save, and never longer than [`SETTLE_AT_MOST_SECS`] after the first: a
-//!   file that never rests is still sent.
+//!   file that never rests is still sent. That is the limit of a new file; once the account has a save of it, the next
+//!   ones wait [`SETTLE_AGAIN_AT_MOST_SECS`] at most.
 //! - A save that was tried and waits for space or the connection is replaced too, and the new one keeps its next try. Not
 //!   one that is due, is being sent or has an upload session: those go first.
 //! - Any other change of the file (a rename to its final name, a move, a trash) ends the wait, so the changes of one
@@ -20,6 +21,8 @@ use super::*;
 
 pub const SETTLE_SECS: i64 = 60;
 pub const SETTLE_AT_MOST_SECS: i64 = 30 * 60;
+/// The account has an earlier save of this file: how long the next ones wait at most.
+pub const SETTLE_AGAIN_AT_MOST_SECS: i64 = 4 * 60 * 60;
 
 /// In the op's metadata: when the first of the saves it stands for was queued.
 const SINCE_KEY: &str = "settling_since";
@@ -90,10 +93,15 @@ pub(super) fn settle_conn(
         }
     }
     *metadata_json = metadata.to_string();
+    let at_most = if before["operation"] == "create_file" {
+        SETTLE_AT_MOST_SECS
+    } else {
+        SETTLE_AGAIN_AT_MOST_SECS
+    };
     Ok(Settled {
         due_at: match own_since {
             _ if unsent.attempts > 0 => unsent.next_retry_at,
-            Some(_) => (accept.now + SETTLE_SECS).min(since + SETTLE_AT_MOST_SECS),
+            Some(_) => (accept.now + SETTLE_SECS).min(since + at_most),
             None => accept.now,
         },
         replaces,
@@ -364,6 +372,32 @@ mod tests {
         save(&db, "op-next", NAME, Some(&token), now, true);
         assert_eq!(due(&db, now), first);
         assert_eq!(ops(&db).len(), 2);
+    }
+
+    #[test]
+    fn once_the_file_is_sent_its_later_saves_wait_longer() {
+        let (_dir, db) = db();
+        let (mut token, _) = save(&db, "op-0", NAME, None, 1_000, true);
+        let start = 1_000 + SETTLE_SECS;
+        assert_eq!(due(&db, start), vec!["op-0"], "the create is due");
+        token = save(&db, "op-1", NAME, Some(&token), start, true).0;
+        let ends = start + SETTLE_AGAIN_AT_MOST_SECS;
+        let (mut now, mut n) = (start, 1);
+        while now + 50 < ends {
+            now += 50;
+            n += 1;
+            let (next, replaced) = save(&db, &format!("op-{n}"), NAME, Some(&token), now, true);
+            assert_eq!(replaced, vec![format!("/staged/op-{}", n - 1)], "one save waits, the last");
+            assert_eq!(due(&db, now), vec!["op-0"]);
+            token = next;
+        }
+        assert_eq!(ops(&db).len(), 2);
+        assert_eq!(due(&db, ends - 1), vec!["op-0"]);
+        let mut both = due(&db, ends);
+        both.sort();
+        let mut expected = vec!["op-0".to_string(), format!("op-{n}")];
+        expected.sort();
+        assert_eq!(both, expected, "the last save is due too");
     }
 
     #[test]

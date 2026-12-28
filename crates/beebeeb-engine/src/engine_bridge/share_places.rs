@@ -83,6 +83,22 @@ impl ShareFolders {
     }
 }
 
+/// The sync folder, on a system where the app keeps entries in it. `None`: there is none, or it is not known now.
+pub(super) fn sync_folder() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(sync_root) = folder_for_tests::get() {
+        return Some(sync_root);
+    }
+    #[cfg(all(target_os = "windows", not(any(test, feature = "test-support"))))]
+    {
+        crate::windows_cf::sync_root()
+    }
+    #[cfg(not(all(target_os = "windows", not(any(test, feature = "test-support")))))]
+    {
+        None
+    }
+}
+
 /// The folders directly in the container now.
 pub(crate) fn share_folders(db: &StateDb) -> ShareFolders {
     #[cfg(test)]

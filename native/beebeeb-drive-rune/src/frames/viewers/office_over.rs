@@ -26,7 +26,8 @@ use super::dialogs::{self, Look};
 use super::office::{self, WordDoc};
 use super::office_icons as oi;
 use super::source::Body;
-use super::source::{Conflict, Keep, SaveOutcome};
+use super::settle::STILL_HERE;
+use super::source::{Conflict, Keep, NOT_SET_ASIDE, SaveOutcome, StillOpen};
 use super::{Intent, Ui, icons, style};
 use crate::State;
 use crate::theme::scale;
@@ -50,6 +51,13 @@ const CELL_HEAD: TextStyle = scale::text::CAPTION_SEMI;
 
 pub const SAVED_FIRST: &str = "Someone else saved first";
 pub const NOT_SAVED: &str = "Not saved. Nothing changed; your edit is still here.";
+
+/// The other version was chosen and is on its way.
+pub(super) const OPENING_THEIRS: &str = "Opening the other version\u{2026}";
+
+/// The other version was chosen and could not be opened.
+const NOT_OPENED: &str = "The other version couldn't be opened now. Your changes are still here.";
+
 pub const NO_EDITOR_TITLE: &str = "We couldn't prepare the editor on this device.";
 pub const NO_EDITOR_WORDS: &str = "Nothing was changed. The file still opens in Preview.";
 
@@ -155,6 +163,16 @@ impl Ui {
             return;
         }
         if self.office.edit.is_some() {
+            use crate::frames::office::edit::{recovery, sheet};
+            // An older copy of unsaved work waits for its answer: no way to keep this edit may take its place.
+            if recovery::answer_first(self) {
+                return;
+            }
+            self.note_refusal_seen();
+            // Words still in a cell's editor go into the document first, so its draft holds them.
+            if keep == Keep::Theirs && sheet::holds_typed(self) && !sheet::keep_typed_in(self) {
+                return;
+            }
             self.office_ask(Some(keep));
             return;
         }
@@ -218,8 +236,53 @@ impl Ui {
             None => source.save_document(&id, version),
             Some(keep) => source.resolve_document(&id, keep),
         };
+        let (working, failed) = (
+            matches!(outcome, SaveOutcome::Working),
+            matches!(outcome, SaveOutcome::Failed),
+        );
+        let saves = self.office.saves;
         self.office.save = Some(sent);
         self.office_outcome(outcome);
+        // Setting the edit aside is no save.
+        if keep == Some(Keep::Theirs) {
+            if working {
+                self.office.saves = saves;
+                self.toast = Some(OPENING_THEIRS.to_string());
+            } else if failed {
+                self.toast = Some(NOT_SET_ASIDE.to_string());
+            }
+        }
+    }
+
+    /// The person's words are on the disk: the other version takes the place of the document, and they are offered over it
+    /// ([`Self::office_offer_set_aside`]). Nothing opens when the question was closed meanwhile or something was typed since.
+    pub(super) fn office_set_aside(&mut self) {
+        let again = self.office.save.take().is_some_and(|sent| sent.again);
+        if let Some(edit) = self.office.edit.as_mut() {
+            edit.saving = false;
+        }
+        self.toast = None;
+        if !matches!(self.office.over, Some(Over::Conflict(_))) {
+            // Save was pressed after the question was closed: it is asked now.
+            if again {
+                self.office_ask(None);
+            }
+            return;
+        }
+        if crate::frames::office::edit::sheet::holds_typed(self) {
+            self.toast = Some(STILL_HERE.to_string());
+            return;
+        }
+        let id = self.file.id.clone();
+        match self.source.open_theirs(&id) {
+            Ok(file) => {
+                self.office_outcome(SaveOutcome::Opened(file));
+                self.office.recovery = None;
+                self.office.reopened = true;
+            }
+            Err(StillOpen::TypedSince) => self.toast = Some(STILL_HERE.to_string()),
+            Err(StillOpen::NotNow) => self.toast = Some(NOT_OPENED.to_string()),
+        }
     }
 
     /// The save's answer, from the press (`Saved`, `Opened`, `Conflict`, `Failed`) or later ([`Ui::office_settle_save`]).
@@ -351,6 +414,14 @@ impl Ui {
                 self.toast = Some(NOT_SAVED.to_string());
                 true
             }
+            // As a failure, and its own words stay in the toast.
+            Seen::Refused => {
+                self.office.save = None;
+                if let Some(edit) = self.office.edit.as_mut() {
+                    edit.saving = false;
+                }
+                true
+            }
         }
     }
 
@@ -361,7 +432,7 @@ impl Ui {
         use super::source::Body;
         use beebeeb_office_protocol::office::EditKind;
         if self.office.edit.is_some() {
-            return false;
+            return self.office_offer_set_aside();
         }
         // What the session edits is what it shows (an older format has no editing session: its source says no).
         let kind = match self.file.body {
@@ -386,6 +457,21 @@ impl Ui {
         if kind == EditKind::Docx {
             crate::frames::office::edit::word::arm_open_focus();
         }
+        true
+    }
+
+    /// The other version was opened over a draft that was kept first, and its document is here: the draft is offered over
+    /// it, before a key can reach it. `true`: it was looked for, the view must run again.
+    fn office_offer_set_aside(&mut self) -> bool {
+        let ready = self.office.reopened
+            && matches!(self.file.body, Body::Doc(_) | Body::Sheet(_) | Body::Deck(_))
+            && self.source.can_edit(&self.file.id);
+        if !ready {
+            return false;
+        }
+        self.office.reopened = false;
+        self.office.recovery = self.source.recovery(&self.file.id);
+        self.set_aside = self.office.recovery.is_some();
         true
     }
 
@@ -1464,6 +1550,8 @@ mod tests {
         discards: Rc<RefCell<Vec<String>>>,
         /// An edit is with the editor and not answered yet.
         owes: Rc<Cell<bool>>,
+        /// Why the other version does not open. `None`: it does, as version 8.
+        still_open: Option<StillOpen>,
     }
 
     impl ViewerSource for Later {
@@ -1490,6 +1578,25 @@ mod tests {
         fn counts_unsaved(&mut self, _: &str, _: bool) -> bool {
             self.owes.get()
         }
+        fn resolve_document(&mut self, _: &str, _: Keep) -> SaveOutcome {
+            SaveOutcome::Working
+        }
+        fn open_theirs(&mut self, id: &str) -> Result<OpenFile, StillOpen> {
+            match self.still_open {
+                Some(why) => Err(why),
+                None => Ok(OpenFile {
+                    id: id.to_string(),
+                    version: 8,
+                    ..crate::frames::office::docs::docs_fixture::file(false)
+                }),
+            }
+        }
+        fn recovery(&self, _: &str) -> Option<super::super::source::RecoveryOffer> {
+            Some(super::super::source::RecoveryOffer { at: "14:32".into() })
+        }
+        fn can_edit(&self, _: &str) -> bool {
+            true
+        }
     }
 
     type Saves = Rc<RefCell<u32>>;
@@ -1509,6 +1616,7 @@ mod tests {
             settled: settled.clone(),
             discards: Default::default(),
             owes,
+            still_open: None,
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -1528,6 +1636,7 @@ mod tests {
             settled: Answers::default(),
             discards: discards.clone(),
             owes: Rc::default(),
+            still_open: None,
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -1656,6 +1765,99 @@ mod tests {
         assert!(ui.pump() && ui.office_settle_save());
         assert_eq!(ui.toast.as_deref(), Some(NOT_SAVED));
         assert!(unsaved(&ui) && !ui.office.edit.as_ref().is_some_and(|e| e.saving));
+    }
+
+    #[test]
+    fn a_refused_save_shows_its_reason() {
+        let (mut ui, _, settled) = live();
+        ui.office_save();
+        settled.borrow_mut().push_back(Settled::Refused("Not saved: an invented reason".into()));
+        assert!(ui.pump() && ui.office_settle_save());
+        assert_eq!(ui.toast.as_deref(), Some("Not saved: an invented reason"));
+        assert!(unsaved(&ui) && !ui.office.edit.as_ref().is_some_and(|e| e.saving));
+        assert!(ui.office.save.is_none());
+    }
+
+    type Discards = Rc<RefCell<Vec<String>>>;
+
+    /// One change typed, the question about version 8 up, and "Discard my changes" pressed.
+    fn theirs_asked(still_open: Option<StillOpen>) -> (Ui, Answers, Discards) {
+        let (settled, discards) = (Answers::default(), Discards::default());
+        let source = Later {
+            inner: FixtureViewerSource::new(),
+            saves: Saves::default(),
+            settled: settled.clone(),
+            discards: discards.clone(),
+            owes: Rc::default(),
+            still_open,
+        };
+        let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.revision = 1;
+        edit.content = 1;
+        ui.office.edit = Some(edit);
+        ui.office.over = Some(Over::Conflict(Conflict {
+            from: String::new(),
+            at: "09:14".into(),
+            version: 8,
+            refused: None,
+        }));
+        ui.office_resolve(Keep::Theirs);
+        assert_eq!(ui.toast.as_deref(), Some(OPENING_THEIRS));
+        assert_eq!(ui.office.saves, 0, "it is no save");
+        assert!(ui.office.edit.as_ref().is_some_and(|e| e.saving));
+        (ui, settled, discards)
+    }
+
+    #[test]
+    fn the_other_version_does_not_open_once_the_question_is_closed() {
+        let (mut ui, settled, discards) = theirs_asked(None);
+        let version = ui.file.version;
+        ui.office_close_over();
+        settled.borrow_mut().push_back(Settled::SetAside);
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, version);
+        assert!(unsaved(&ui) && !ui.office.reopened);
+        assert!(!ui.office.edit.as_ref().is_some_and(|e| e.saving));
+        assert_eq!(ui.toast, None);
+        assert!(discards.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_other_version_opens_with_the_words_offered_until_the_file_is_closed() {
+        use crate::frames::office::edit::recovery;
+        let (mut ui, settled, discards) = theirs_asked(None);
+        settled.borrow_mut().push_back(Settled::SetAside);
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, 8);
+        assert!(ui.office.over.is_none() && !unsaved(&ui));
+        assert!(ui.office_begin_edit());
+        let banner = recovery::banner_of(&ui).expect("the band");
+        assert_eq!(
+            recovery::words(&banner, &ui.file.name),
+            "Your changes from 14:32 are kept until you close this file."
+        );
+        assert!(recovery::answer_first(&mut ui), "the band is answered before typing goes on");
+        assert!(!ui.office_begin_edit(), "looked for once");
+        assert!(discards.borrow().is_empty());
+        let mut s = crate::init();
+        s.viewer.ui = Some(ui);
+        super::super::close(&mut s);
+        assert!(s.viewer.ui.is_none());
+        assert_eq!(*discards.borrow(), [format!("{} closed", board::DOCX)]);
+    }
+
+    #[test]
+    fn a_version_that_does_not_open_leaves_the_question_and_the_document() {
+        let (mut ui, settled, discards) = theirs_asked(Some(StillOpen::NotNow));
+        let version = ui.file.version;
+        settled.borrow_mut().push_back(Settled::SetAside);
+        assert!(ui.pump());
+        assert_eq!(ui.toast.as_deref(), Some(NOT_OPENED));
+        assert!(matches!(ui.office.over, Some(Over::Conflict(_))));
+        assert_eq!(ui.file.version, version);
+        assert!(unsaved(&ui) && !ui.office.reopened);
+        assert!(discards.borrow().is_empty());
     }
 
     #[test]

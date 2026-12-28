@@ -2,14 +2,16 @@
 //! the WINDOW refuses to move, rename or delete there in every path, also over a source that
 //! would accept it. Helpers are `tests.rs`'s.
 
+use super::actions_data::Version;
 use super::protected::Protection;
 use super::protected_fixture::{LAPTOP_ID, MAIL_ID};
-use super::source::{Action, ActionError, BoardDrive, FilesFixture, BACKUPS_ID};
+use super::source::{Action, ActionError, BoardDrive, Call, FilesFixture, BACKUPS_ID};
 use super::tests::*;
 use super::{Intent, Toast};
 use crate::init;
 use crate::shell::app::{Screen, Section, SettingsPane};
 use crate::shell::host;
+use crate::source::DriveItem;
 use crate::ui::sidebar::SidebarSection;
 use crate::State;
 use rune::{Env, Key, Mods, Runtime};
@@ -21,9 +23,14 @@ const OF_THE_FOLDER: &str = "Mail Backup keeps its files here, so it can't be mo
 /// The app as it runs: the shell's view, keys and poll over the board's window. `lenient`: the
 /// source accepts every change, so only the window can refuse.
 fn app(lenient: bool) -> (Runtime<State>, Calls) {
-    let mut state = init();
     let mut fixture = FilesFixture::default();
     fixture.lenient = lenient;
+    app_on(fixture)
+}
+
+/// The same, on this fixture.
+fn app_on(fixture: FilesFixture) -> (Runtime<State>, Calls) {
+    let mut state = init();
     let calls = fixture.calls.clone();
     state.source = Box::new(BoardDrive::sharing(&fixture.edits));
     state.actions.source = Box::new(fixture);
@@ -233,6 +240,67 @@ fn a_device_opens_what_it_backed_up_read_only() {
     assert!(find(&rt, "dlg").is_none(), "no dialog that is not drawn takes the keys");
     assert!(rt.state.actions.intents.contains(&Intent::Frame("DW-0742")));
     assert!(asked(&calls).is_empty(), "{:?}", asked(&calls));
+}
+
+/// Version history of a backed-up file: the versions are listed, none has Restore, the dialog says why, and a restore
+/// that is asked all the same ends in the message.
+#[test]
+fn version_history_of_a_backed_up_file_has_no_restore_and_says_why() {
+    let row = super::protected_fixture::rows(LAPTOP_ID).unwrap().remove(3);
+    let file = DriveItem {
+        name: "Contacts.vcf".into(),
+        is_folder: false,
+        child_count: None,
+        ..row
+    };
+    let version = |id: &str, current: bool| Version {
+        id: id.into(),
+        when: format!("When {id}"),
+        size: "1 KB".into(),
+        current,
+        changed_on: None,
+    };
+    let mut fixture = FilesFixture::default();
+    fixture.lenient = true;
+    assert!(
+        fixture
+            .more
+            .restore(&file, vec![version("v-2", true), version("v-1", false)], "v-1")
+    );
+    let (mut rt, calls) = app_on(fixture);
+    click(&mut rt, "Backups-row");
+    settle(&mut rt);
+    click(&mut rt, "row-2-date");
+    press(&mut rt, Key::Enter, NONE);
+    settle(&mut rt);
+    assert_eq!(rt.state.listing.folder.id.as_deref(), Some(LAPTOP_ID));
+
+    rt.update(|s, _| assert!(s.begin_versions_for(file.clone())));
+    settle(&mut rt);
+    assert_eq!(text(&rt, "item-0-2-title"), "When v-1", "the versions are listed");
+    assert!(
+        !rt.elements().iter().any(|e| e.label.as_deref() == Some("Restore")),
+        "no version has Restore"
+    );
+    assert_eq!(info(&rt, "btn-0").label.as_deref(), Some("Done"));
+    assert_eq!(
+        text(&rt, "dlg-text-1"),
+        "This file is in a backup, so an earlier version can't be restored here."
+    );
+
+    rt.update(|s, tx| s.restore_version("v-1", tx));
+    assert_eq!(
+        rt.state.actions.toast,
+        Some(Toast::Failed(Action::RestoreVersion, ActionError::Protected))
+    );
+    assert_eq!(
+        Toast::failure(Action::RestoreVersion, ActionError::Protected),
+        "Couldn't go back to that version. This file is in a backup."
+    );
+    assert!(
+        !asked(&calls).iter().any(|call| matches!(call, Call::RestoreVersion(..))),
+        "the source is not asked"
+    );
 }
 
 #[test]

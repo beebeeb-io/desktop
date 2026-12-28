@@ -299,6 +299,11 @@ impl Ui {
         self.can_print
     }
 
+    /// The key-store screen stands for a sign-out that is not finished (`SignInSource::sign_out_unfinished`).
+    pub fn sign_out_unfinished(&self) -> bool {
+        self.source.sign_out_unfinished()
+    }
+
     /// The account of the password just proven is deleted (DW-A63).
     pub fn deleted(&self) -> bool {
         self.deleted

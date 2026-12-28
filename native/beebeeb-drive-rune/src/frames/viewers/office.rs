@@ -208,6 +208,8 @@ pub struct OfficeUi {
     pub saves: u32,
     /// The file on screen is the copy a Keep both made in a folder somebody else shared: nothing sends it.
     pub copy_only_here: bool,
+    /// The other version was opened over a draft that was kept first: it is offered once this one can be edited.
+    pub reopened: bool,
 }
 
 impl Default for OfficeUi {
@@ -224,6 +226,7 @@ impl Default for OfficeUi {
             grid: Default::default(),
             saves: 0,
             copy_only_here: false,
+            reopened: false,
         }
     }
 }

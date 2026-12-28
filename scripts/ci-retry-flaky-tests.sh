@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# ci-retry-flaky-tests.sh — retry listed flaky tests in CI (task 2448).
+# ci-retry-flaky-tests.sh: one second look, alone, at a few red tests in CI (task 2448).
 #
 # Usage:
-#   ci-retry-flaky-tests.sh <cargo-test-log> <allow-list> [--crate-dir <dir>] [--summary <file>] [--self-test]
+#   ci-retry-flaky-tests.sh <cargo-test-log> <allow-list> [--crate-dir <dir>] [--cargo-args "<words>"]
+#                           [--summary <file>] [--self-test]
 #
-# After the first `cargo test` run, call this script with its log and the allow-list.
-# If the log shows only failures that are on the allow-list, the failing tests are rerun
-# up to 2 more times (--exact, one by one). If ANY failure is NOT on the list, the script
-# exits 1 immediately. If every retried test passes, the script exits 0 and prints a
-# summary line. If a listed test fails 3 times total (the original + 2 retries), exit 1.
+# Call it only after a red `cargo test`, with the log of that run and the allow-list. The rules:
+#   - A red test on the list has two more tries, a red test that is not on it has ONE, each alone (--exact).
+#   - More than 3 red tests that are not on the list: exit 1 at once, nothing is run again, each is named.
+#   - A log that names no red test: exit 1 (the build failed, or a test binary died).
+#   - A second look is good only when cargo ended with 0 and at least one test passed in it: a name that no binary has
+#     runs nothing and stays red.
+#   - The first red is printed before the second look. A test that is green alone is named in a warning and in the
+#     summary; one that is red again is named in both too. No test turns green without its name.
+# Exit 0: every red test was green alone. Exit 1: red. Exit 2: called wrongly.
+#
+# --cargo-args: words for `cargo test`, split on spaces, put before the `--` (for example "--bins").
 #
 # The allow-list (scripts/ci-flaky-windows-cf-tests.txt) is one test path per line; lines
 # starting with # and blank lines are ignored. The test path is everything before the first
@@ -22,12 +29,17 @@ log=""
 allowlist=""
 crate_dir="."
 summary=""
+cargo_args=()
 self_test=false
+
+# More red tests than this that are not on the list are no chance: they get no second look.
+readonly MOST_UNLISTED=3
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --crate-dir) crate_dir="$2"; shift 2 ;;
     --summary)   summary="$2";   shift 2 ;;
+    --cargo-args) read -ra cargo_args <<< "$2"; shift 2 ;;
     --self-test) self_test=true;  shift ;;
     *)
       if [[ -z "$log" ]]; then
@@ -58,14 +70,18 @@ load_allowlist() {
   done < "$file"
 }
 
+# A cargo test log without its colours.
+plain_log() {
+  sed 's/\x1b\[[0-9;]*m//g' "$1"
+}
+
 # Extract failed test names from a cargo test log.
 extract_failures() {
   local logfile="$1"
   local in_summary=false
   local saw_first_failures=false
   while IFS= read -r raw; do
-    local line
-    line="$(echo "$raw" | sed 's/\x1b\[[0-9;]*m//g')"   # strip ANSI
+    local line="$raw"
     line="${line#"${line%%[![:space:]]*}"}"                # ltrim
     line="${line%"${line##*[![:space:]]}"}"                # rtrim
     if [[ "$line" == "failures:" ]]; then
@@ -86,31 +102,60 @@ extract_failures() {
       [[ -z "$line" ]] && continue
       echo "$line"
     fi
-  done < "$logfile"
+  done < <(plain_log "$logfile")
+}
+
+# Print what the full run said about one red test: the last 40 lines of its part, where the panic stands.
+print_first_red() {
+  local logfile="$1" name="$2"
+  echo "== first red: $name"
+  plain_log "$logfile" | awk -v head="---- $name stdout ----" '
+    { sub(/\r$/, "") }
+    $0 == head { inside = 1; next }
+    /^---- .* ----$/ || $0 == "failures:" { inside = 0 }
+    inside { print }
+  ' | tail -n 40
 }
 
 # ── The retry runner (replaceable by a stub in self-test) ────────────────────────────
 
-# Run one test retry. Override RETRY_RUNNER in tests to stub cargo.
+# Whether a second look counts as green: cargo ended with 0 and at least one test passed.
+# Arguments: <exit code of cargo> <its output>
+ran_and_passed() {
+  local code="$1" output="$2" line sum=0
+  [[ "$code" -eq 0 ]] || return 1
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^test\ result:.*\ ([0-9]+)\ passed ]]; then
+      sum=$((sum + BASH_REMATCH[1]))
+    fi
+  done <<< "$output"
+  [[ $sum -ge 1 ]]
+}
+
+# Run one test alone. The self-test puts a stub in its place.
 # Arguments: <crate_dir> <test_name>
-# Returns: 0 if the test passed, 1 otherwise.
+# Returns: 0 if the test ran and passed, 1 otherwise.
 retry_one_test() {
-  local dir="$1" name="$2"
-  (cd "$dir" && cargo test --locked -- --exact "$name") 2>&1
+  local dir="$1" name="$2" output code=0
+  output="$(cd "$dir" && CARGO_TERM_COLOR=never cargo test --locked ${cargo_args[@]+"${cargo_args[@]}"} -- --exact "$name" 2>&1)" || code=$?
+  printf '%s\n' "$output"
+  ran_and_passed "$code" "$output"
 }
 
 # ── Classify failures ────────────────────────────────────────────────────────────────
 
-# Check whether every failure is on the allow-list.
+# Tell the failures on the allow-list from the others. A name that is red in two binaries counts once.
 # Sets: unlisted (array), to_retry (assoc array).
 declare -A to_retry
 unlisted=()
 classify_failures() {
   local failures_text="$1"
+  local -A seen=()
   unlisted=()
   to_retry=()
   while IFS= read -r name; do
-    [[ -z "$name" ]] && continue
+    [[ -z "$name" || -n "${seen[$name]+x}" ]] && continue
+    seen["$name"]=1
     if [[ -z "${allowed[$name]+x}" ]]; then
       unlisted+=("$name")
     else
@@ -129,14 +174,17 @@ summary_line=""
 
 run_retry_loop() {
   local dir="$1"
-  local retried_count=${#to_retry[@]}
+  local retried_count=$((${#to_retry[@]} + ${#unlisted[@]}))
+  local test_name tries attempt ok
   passed_on_retry=()
   still_failing=()
 
-  for test_name in "${!to_retry[@]}"; do
-    local ok=false
-    for attempt in 1 2; do
-      echo "ci-retry-flaky-tests: retry $attempt/2 of $test_name"
+  for test_name in "${!to_retry[@]}" "${unlisted[@]}"; do
+    tries=1
+    [[ -n "${to_retry[$test_name]+x}" ]] && tries=2
+    ok=false
+    for ((attempt = 1; attempt <= tries; attempt++)); do
+      echo "ci-retry-flaky-tests: retry $attempt/$tries of $test_name"
       if retry_one_test "$dir" "$test_name"; then
         ok=true
         passed_on_retry+=("$test_name")
@@ -152,6 +200,58 @@ run_retry_loop() {
   echo "$summary_line"
 
   [[ ${#still_failing[@]} -eq 0 ]]
+}
+
+# ── The decision ─────────────────────────────────────────────────────────────────────
+
+# Arguments: <log> <allow-list> <crate_dir> <summary file, or empty>
+# Returns: 0 if every red test was green alone, 1 otherwise.
+decide() {
+  local log_file="$1" list_file="$2" dir="$3" summary_file="$4"
+  local red name listed answer=0
+  [[ -n "$summary_file" ]] || summary_file=/dev/null
+
+  load_allowlist "$list_file"
+  red="$(extract_failures "$log_file")"
+  if [[ -z "$red" ]]; then
+    echo "ci-retry-flaky-tests: the run was red and its log names no test" >&2
+    return 1
+  fi
+  classify_failures "$red"
+
+  if [[ ${#unlisted[@]} -gt $MOST_UNLISTED ]]; then
+    echo "ci-retry-flaky-tests: ${#unlisted[@]} failure(s) NOT on the allow-list, more than $MOST_UNLISTED failures that are not on the list: no second look, failing now:" >&2
+    for name in "${unlisted[@]}"; do
+      echo "  $name" >&2
+    done
+    return 1
+  fi
+
+  echo "ci-retry-flaky-tests: ${#to_retry[@]} listed test(s) failed: up to 2 more tries each; ${#unlisted[@]} not on the list: 1 more try each."
+  for name in "${!to_retry[@]}" "${unlisted[@]}"; do
+    print_first_red "$log_file" "$name"
+  done
+
+  run_retry_loop "$dir" || answer=1
+  echo "$summary_line" >> "$summary_file"
+  # A blank line, so that the names below are a list in the summary.
+  echo >> "$summary_file"
+
+  for name in "${passed_on_retry[@]}"; do
+    listed=""
+    [[ -n "${to_retry[$name]+x}" ]] && listed=" (on the list)"
+    # %2C is the comma: a bare one ends the title in a workflow command.
+    echo "::warning title=Red in the full run%2C green alone::$name$listed"
+    echo "- \`$name\`: red in the full run, green alone$listed" >> "$summary_file"
+  done
+  if [[ $answer -ne 0 ]]; then
+    echo "ci-retry-flaky-tests: ${#still_failing[@]} test(s) still failing:" >&2
+    for name in "${still_failing[@]}"; do
+      echo "  $name: red again alone" >&2
+      echo "- \`$name\`: red in the full run, red again alone" >> "$summary_file"
+    done
+  fi
+  return "$answer"
 }
 
 # ── Self-test ────────────────────────────────────────────────────────────────────────
@@ -202,7 +302,7 @@ LOGEOF
     fail=$((fail + 1))
   fi
 
-  # ── Case (b): an unlisted failure fails immediately ────────────────────────
+  # ── Case (b): an unlisted failure is told apart from the listed ones ───────
   cat > "$tmp/log-unlisted.txt" <<'LOGEOF'
 Running unittests src/lib.rs (target/debug/deps/beebeeb_engine-abc.exe)
 running 1810 tests
@@ -224,14 +324,14 @@ LOGEOF
   classify_failures "$failures"
 
   if [[ ${#unlisted[@]} -eq 1 && ${#to_retry[@]} -eq 0 ]]; then
-    echo "PASS case (b): an unlisted failure fails immediately (no retry)"
+    echo "PASS case (b): an unlisted failure is counted as not on the list"
     pass=$((pass + 1))
   else
     echo "FAIL case (b): expected 0 retryable / 1 unlisted, got ${#to_retry[@]} / ${#unlisted[@]}"
     fail=$((fail + 1))
   fi
 
-  # ── Case (c): a mix of listed + unlisted fails immediately ─────────────────
+  # ── Case (c): a mix of listed + unlisted is split into the two kinds ───────
   cat > "$tmp/log-mix.txt" <<'LOGEOF'
 Running unittests src/lib.rs (target/debug/deps/beebeeb_engine-abc.exe)
 running 1810 tests
@@ -255,7 +355,7 @@ LOGEOF
   classify_failures "$failures"
 
   if [[ ${#unlisted[@]} -eq 1 && ${#to_retry[@]} -eq 1 ]]; then
-    echo "PASS case (c): a mix of listed + unlisted fails immediately"
+    echo "PASS case (c): a mix of listed + unlisted is split into the two kinds"
     pass=$((pass + 1))
   else
     echo "FAIL case (c): expected 1 retryable / 1 unlisted, got ${#to_retry[@]} / ${#unlisted[@]}"
@@ -391,7 +491,7 @@ LOGEOF
   failures="$(extract_failures "$tmp/log-two-bin-real.txt")"
   classify_failures "$failures"
   if [[ ${#unlisted[@]} -eq 1 && ${#to_retry[@]} -eq 1 ]]; then
-    echo "PASS case (h): two binaries — binary 2's unlisted failure is not hidden"
+    echo "PASS case (h): two binaries: each failure is found and lands with its own kind"
     pass=$((pass + 1))
   else
     echo "FAIL case (h): expected 1 retryable / 1 unlisted, got ${#to_retry[@]} / ${#unlisted[@]}"
@@ -442,11 +542,97 @@ LOGEOF
     fail=$((fail + 1))
   fi
 
-  # Restore real retry_one_test for production use.
-  retry_one_test() {
-    local dir="$1" name="$2"
-    (cd "$dir" && cargo test --locked -- --exact "$name") 2>&1
-  }
+  # The cases below go through `decide`. Its output goes to a file: the runner would read its warnings as real ones.
+  local code
+
+  # ── Case (j): one unlisted, green alone → green, and named ─────────────────
+  stub_call_count=0
+  retry_one_test() { stub_call_count=$((stub_call_count + 1)); return 0; }
+  : > "$tmp/summary-j.txt"
+  code=0
+  decide "$tmp/log-unlisted.txt" "$tmp/allow.txt" "$tmp" "$tmp/summary-j.txt" > "$tmp/out-j.txt" 2>&1 || code=$?
+  if [[ $code -eq 0 && $stub_call_count -eq 1 ]] \
+    && grep -qF -- '- `some_other::test`: red in the full run, green alone' "$tmp/summary-j.txt" \
+    && grep -q '^::warning .*::some_other::test$' "$tmp/out-j.txt" \
+    && grep -qxF '== first red: some_other::test' "$tmp/out-j.txt" \
+    && grep -qF "thread 'some_other::test' panicked" "$tmp/out-j.txt"; then
+    echo "PASS case (j): one unlisted, green alone: exit 0, its first red printed and its name in the summary"
+    pass=$((pass + 1))
+  else
+    echo "FAIL case (j): expected exit 0, 1 try and the name in the summary, got exit $code, $stub_call_count tries"
+    fail=$((fail + 1))
+  fi
+
+  # ── Case (k): one unlisted, red alone → red after exactly one try ──────────
+  stub_call_count=0
+  retry_one_test() { stub_call_count=$((stub_call_count + 1)); return 1; }
+  : > "$tmp/summary-k.txt"
+  code=0
+  decide "$tmp/log-unlisted.txt" "$tmp/allow.txt" "$tmp" "$tmp/summary-k.txt" > "$tmp/out-k.txt" 2>&1 || code=$?
+  if [[ $code -eq 1 && $stub_call_count -eq 1 ]] && grep -qF 'red again alone' "$tmp/summary-k.txt"; then
+    echo "PASS case (k): one unlisted, red alone: exit 1 after exactly one try"
+    pass=$((pass + 1))
+  else
+    echo "FAIL case (k): expected exit 1 after 1 try, got exit $code after $stub_call_count tries"
+    fail=$((fail + 1))
+  fi
+
+  # ── Case (l): four unlisted → red, no try ──────────────────────────────────
+  cat > "$tmp/log-four.txt" <<'LOGEOF'
+Running unittests src/lib.rs (target/debug/deps/beebeeb_engine-abc.exe)
+running 1810 tests
+
+failures:
+
+---- some_other::one stdout ----
+---- some_other::two stdout ----
+---- some_other::three stdout ----
+---- some_other::four stdout ----
+
+failures:
+    some_other::one
+    some_other::two
+    some_other::three
+    some_other::four
+
+test result: FAILED. 1806 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 100.00s
+LOGEOF
+
+  stub_call_count=0
+  retry_one_test() { stub_call_count=$((stub_call_count + 1)); return 0; }
+  code=0
+  decide "$tmp/log-four.txt" "$tmp/allow.txt" "$tmp" "" > "$tmp/out-l.txt" 2>&1 || code=$?
+  if [[ $code -eq 1 && $stub_call_count -eq 0 ]] && grep -qF 'some_other::four' "$tmp/out-l.txt"; then
+    echo "PASS case (l): four unlisted: exit 1, no try, each named"
+    pass=$((pass + 1))
+  else
+    echo "FAIL case (l): expected exit 1 without a try, got exit $code after $stub_call_count tries"
+    fail=$((fail + 1))
+  fi
+
+  # ── Case (m): a second look that ran no test is not green ──────────────────
+  local none='test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1810 filtered out; finished in 0.01s'
+  local one='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1809 filtered out; finished in 0.01s'
+  if ! ran_and_passed 0 "$none" && ran_and_passed 0 "$none"$'\n'"$one" && ! ran_and_passed 101 "$one"; then
+    echo "PASS case (m): 0 passed is not good, 1 passed is, a red cargo never is"
+    pass=$((pass + 1))
+  else
+    echo "FAIL case (m): ran_and_passed judged one of its three texts wrongly"
+    fail=$((fail + 1))
+  fi
+
+  # ── Case (n): a red log that names no test → red ───────────────────────────
+  printf '%s\n' 'error: could not compile `beebeeb-engine` (lib test) due to 1 previous error' > "$tmp/log-nameless.txt"
+  stub_call_count=0
+  code=0
+  decide "$tmp/log-nameless.txt" "$tmp/allow.txt" "$tmp" "" > "$tmp/out-n.txt" 2>&1 || code=$?
+  if [[ $code -eq 1 && $stub_call_count -eq 0 ]] && grep -qF 'its log names no test' "$tmp/out-n.txt"; then
+    echo "PASS case (n): a red log without a name: exit 1"
+    pass=$((pass + 1))
+  else
+    echo "FAIL case (n): expected exit 1 without a try, got exit $code after $stub_call_count tries"
+    fail=$((fail + 1))
+  fi
 
   echo "ci-retry-flaky-tests self-test: $pass passed; $fail failed"
   rm -rf "$tmp"
@@ -458,10 +644,10 @@ if $self_test; then
   exit 0
 fi
 
-# ── Main: retry logic ───────────────────────────────────────────────────────────────
+# ── Main ───────────────────────────────────────────────────────────────
 
 if [[ -z "$log" || -z "$allowlist" ]]; then
-  echo "Usage: ci-retry-flaky-tests.sh <cargo-test-log> <allow-list> [--crate-dir <dir>] [--summary <file>]" >&2
+  echo "Usage: ci-retry-flaky-tests.sh <cargo-test-log> <allow-list> [--crate-dir <dir>] [--cargo-args \"<words>\"] [--summary <file>]" >&2
   exit 2
 fi
 
@@ -474,39 +660,6 @@ if [[ ! -f "$allowlist" ]]; then
   exit 2
 fi
 
-load_allowlist "$allowlist"
-
-failures="$(extract_failures "$log")"
-
-if [[ -z "$failures" ]]; then
-  # No failures — nothing to retry.
-  exit 0
-fi
-
-classify_failures "$failures"
-
-if [[ ${#unlisted[@]} -gt 0 ]]; then
-  echo "ci-retry-flaky-tests: ${#unlisted[@]} failure(s) NOT on the allow-list — no retry, failing now:" >&2
-  for name in "${unlisted[@]}"; do
-    echo "  $name" >&2
-  done
-  exit 1
-fi
-
-echo "ci-retry-flaky-tests: ${#to_retry[@]} listed test(s) failed; retrying each up to 2 more times."
-
-if run_retry_loop "$crate_dir"; then
-  if [[ -n "$summary" ]]; then
-    echo "$summary_line" >> "$summary"
-  fi
-  exit 0
-else
-  echo "ci-retry-flaky-tests: ${#still_failing[@]} test(s) still failing after retries:" >&2
-  for name in "${still_failing[@]}"; do
-    echo "  $name" >&2
-  done
-  if [[ -n "$summary" ]]; then
-    echo "$summary_line" >> "$summary"
-  fi
-  exit 1
-fi
+answer=0
+decide "$log" "$allowlist" "$crate_dir" "$summary" || answer=$?
+exit "$answer"

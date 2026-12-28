@@ -1633,18 +1633,23 @@ impl EngineBridge {
 }
 
 /// The thumbnails of one file, side by side: each is one small request, and the file's lane waits for the last of them.
+/// One that is refused leaves the others alone; the error names each that failed.
 pub(super) async fn send_thumbnails(
     api: &ApiClient,
     server_file_id: &str,
     uploads: &[PreparedThumbnailUpload],
 ) -> Result<(), EngineError> {
-    futures_util::future::try_join_all(uploads.iter().map(|upload| async move {
+    let answers = futures_util::future::join_all(uploads.iter().map(|upload| async move {
         api.upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
             .await
-            .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))
+            .map_err(|e| format!("upload {} thumbnail: {e}", upload.variant.label()))
     }))
-    .await?;
-    Ok(())
+    .await;
+    let failed: Vec<String> = answers.into_iter().filter_map(Result::err).collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!("{}", failed.join("; ")).into())
 }
 
 /// The leaf of the save-as-new item a request row's edit becomes: the row's

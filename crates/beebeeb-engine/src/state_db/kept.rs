@@ -53,6 +53,24 @@ impl Kept {
     }
 }
 
+/// [`StateDb::kept_files_to_fetch`]; `failed_too` with the ones whose last fetch failed.
+pub(super) fn kept_to_fetch_sql(failed_too: bool) -> String {
+    let statuses = if failed_too {
+        "'cloud_only', 'error'"
+    } else {
+        "'cloud_only'"
+    };
+    // The plus keeps SQLite from `idx_status` (every online-only row): it reads the two indexes of the kept rows.
+    format!(
+        "SELECT file_id, path, size_bytes FROM files WHERE {KEPT_SQL}
+           AND item_kind = 'file' AND size_bytes > 0 AND +status IN ({statuses})
+           AND COALESCE(name_unreadable, 0) = 0
+           AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
+           AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
+         ORDER BY rowid"
+    )
+}
+
 impl StateDb {
     /// The kept files this PC does not hold, oldest row first, at most `limit`: kept by [`KEPT_SQL`] (its own pin or
     /// an inherited one), a file with bytes, `cloud_only` (and `error` when `failed_too`: a failed Windows fetch ends
@@ -61,20 +79,8 @@ impl StateDb {
     /// enough of them held back every file behind them for good.
     /// Nor one marked unreadable (`set_name_unreadable`): it is named again once the mark is cleared.
     pub fn kept_files_to_fetch(&self, limit: usize, failed_too: bool) -> Result<Vec<KeptRow>> {
-        let statuses = if failed_too {
-            "'cloud_only', 'error'"
-        } else {
-            "'cloud_only'"
-        };
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT file_id, path, size_bytes FROM files WHERE {KEPT_SQL}
-               AND item_kind = 'file' AND size_bytes > 0 AND status IN ({statuses})
-               AND COALESCE(name_unreadable, 0) = 0
-               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
-               AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
-             ORDER BY rowid"
-        ))?;
+        let mut stmt = conn.prepare(&kept_to_fetch_sql(failed_too))?;
         // Read one by one and stopped at the limit, so no more rows are looked at than it takes.
         let rows = stmt.query_map([], |row| {
             Ok(KeptRow {
@@ -307,6 +313,24 @@ mod tests {
                 size_bytes: 10
             }
         );
+    }
+
+    /// A file whose own pin says nothing is found through the folder that is kept.
+    #[test]
+    fn a_file_kept_through_its_folder_is_fetched() {
+        let (_dir, db) = db();
+        put(&db, "d", "D", 0, true, FileStatus::CloudOnly);
+        put(&db, "in", "D/in.txt", 10, false, FileStatus::CloudOnly);
+        put(&db, "out", "out.txt", 10, false, FileStatus::CloudOnly);
+        assert!(db.kept_files_to_fetch(100, true).unwrap().is_empty());
+        db.set_recursive_pin("d", true, 1).unwrap();
+        let ids: Vec<String> = db
+            .kept_files_to_fetch(100, false)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.file_id)
+            .collect();
+        assert_eq!(ids, ["in"]);
     }
 
     /// A Mac: the files a person marked themself go first, the smallest of them in front, then the files of a kept

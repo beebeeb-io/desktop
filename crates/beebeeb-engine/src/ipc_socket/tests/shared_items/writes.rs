@@ -115,6 +115,7 @@ fn nothing_new_is_made_where_others_share() {
 #[test]
 fn a_replayed_create_finds_the_item_or_is_refused() {
     let daemon = Daemon::start();
+    daemon.db.set_sync_cursor(1).unwrap();
     let found = daemon.find("team", "plan.txt", "file");
     assert_eq!(found["FileProviderChild"]["item"]["identifier"], "plan", "{found}");
     assert_refused(&daemon.find("team", "other.txt", "file"), LOOK_ONLY);
@@ -128,7 +129,7 @@ fn a_replayed_create_finds_the_item_or_is_refused() {
     assert_refused(&daemon.find("team", "other.txt", "file"), WAS_SHARED);
 }
 
-/// Before the first list nobody knows whose the folder of that name is, so nothing is made and the system asks again.
+/// Before the first list nobody knows what is not there, whatever its name: nothing is made and the system asks again.
 #[test]
 fn a_replayed_folder_of_that_name_waits_for_the_first_list() {
     let daemon = Daemon::start();
@@ -137,11 +138,20 @@ fn a_replayed_folder_of_that_name_waits_for_the_first_list() {
     }
     daemon.db.test_execute("DELETE FROM sync_state WHERE key = 'fp_shared'").unwrap();
     assert!(daemon.db.get_sync_cursor().unwrap().is_none());
-    let find = || daemon.find(FP_ROOT_APPLE, "Shared with me", "folder");
-    assert_refused(&find(), "the engine could not answer; try again");
+    let asked = [
+        ("Shared with me", "folder"),
+        ("Shared with me (3f2a)", "folder"),
+        ("Documents", "folder"),
+        ("other.txt", "file"),
+    ];
+    for (name, kind) in asked {
+        assert_refused(&daemon.find(FP_ROOT_APPLE, name, kind), "the engine could not answer; try again");
+    }
     daemon.db.set_sync_cursor(0).unwrap();
-    let own = find();
-    assert!(own["FileProviderChild"]["item"].is_null() && own.get("Error").is_none(), "{own}");
+    for (name, kind) in asked {
+        let own = daemon.find(FP_ROOT_APPLE, name, kind);
+        assert!(own["FileProviderChild"]["item"].is_null() && own.get("Error").is_none(), "{name}: {own}");
+    }
 }
 
 /// The rename in the same change is done.

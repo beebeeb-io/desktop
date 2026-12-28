@@ -39,6 +39,7 @@ address
 adopted
 adoption
 after
+after_mb
 after_seconds
 again
 against
@@ -125,6 +126,7 @@ because
 beebeeb
 beebeeb-sync
 before
+before_mb
 began
 begun_ms
 being
@@ -298,6 +300,7 @@ database
 date
 dated
 dates
+days
 db
 db_ms
 debt
@@ -412,6 +415,7 @@ event
 event_to_hook_ms
 every
 every_backup
+everything
 evicted
 exceeded
 exclude
@@ -446,6 +450,7 @@ file_twin
 fileidentity
 filename
 files
+filled
 final
 finalization
 find
@@ -683,6 +688,7 @@ lookup
 loop
 loop_end_ms
 lost
+lot
 mac
 machine
 macos
@@ -709,6 +715,7 @@ mb
 meanwhile
 media
 member
+memory
 menu
 merged
 message
@@ -750,6 +757,7 @@ name_check_errors
 name_conflicts
 name_unreadable
 names
+narrow
 needs
 nested
 neutral

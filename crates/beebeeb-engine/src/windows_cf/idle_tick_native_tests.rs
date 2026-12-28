@@ -123,7 +123,7 @@ fn tick(
 ) -> (populate::PopulateStats, i64, u64) {
     let (h, io) = (handles(), other_io());
     let stats = populate_placeholders(&r.db, &r.root, memo);
-    reconcile_placeholder_state_with(&r.db, &r.root, cursor);
+    reconcile_placeholder_state_with(&r.db, &r.root, cursor, None);
     (stats, handles() - h, other_io() - io)
 }
 
@@ -237,7 +237,7 @@ fn rows_with_a_name_windows_refuses_get_no_call_and_no_retry() {
 
     // The other pass asks for no retry either: the refused folder holds a file and cannot be listed.
     let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let reconciled = reconcile_placeholder_state_with(&r.db, &r.root, &cursor);
+    let reconciled = reconcile_placeholder_state_with(&r.db, &r.root, &cursor, None);
     assert_eq!((reconciled.counts.list_errors, reconciled.deltas.len()), (0, 0), "{:?}", reconciled.counts);
 
     // Renamed to a name Windows takes: placed, once the mover (`follow_places`) found no entry at the refused name.

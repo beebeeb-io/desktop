@@ -96,6 +96,7 @@ fn the_lines_off_the_scenes_say_mac_words() {
     use beebeeb_media_protocol::Codec;
     let mut lines: Vec<String> = vec![
         crate::frames::signin::before_files::keystore::NO_ANSWER.into(),
+        crate::frames::signin::before_files::keystore::KEYS_STAYED.into(),
         crate::frames::show_in_folder::NOT_HERE.into(),
         crate::windows_floor::NEEDS_WINDOWS_UPDATE.into(),
     ];

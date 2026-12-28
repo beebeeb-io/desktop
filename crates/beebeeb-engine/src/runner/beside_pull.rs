@@ -244,7 +244,10 @@ impl Places {
         }
         self.owed = false;
         let root = sync_root.to_path_buf();
-        if let Err(error) = tokio::task::spawn_blocking(move || crate::windows_cf::placeholder_passes(&root)).await {
+        // The rows the pull wrote are known (`state_db/files_touched.rs`); no path is named.
+        let scope = super::Scope::Around(Default::default());
+        let pass = tokio::task::spawn_blocking(move || crate::windows_cf::placeholder_passes(&root, &scope));
+        if let Err(error) = pass.await {
             tracing::warn!(%error, "placeholder pass panicked; next tick retries");
         }
         self.not_before = Some(next_places_at(std::time::Instant::now(), began.elapsed()));

@@ -1,13 +1,13 @@
-//! The Windows user's regional format (Settings > Time & language > Region > Regional format), read once at
-//! start: the decimal separator, the order of a short date and whether times are 12- or 24-hour. Sizes and dates
+//! The user's regional format (Windows: Settings > Time & language > Region > Regional format; a Mac: System
+//! Settings > General > Language & Region), read once at start: the decimal separator, the order of a short date and whether times are 12- or 24-hour. Sizes and dates
 //! follow it (`source::format_size`, `ui::file_list::format_date`); the words stay English.
 //!
 //! Tests and board frames see en-GB, the board's own format, unless a test pins another region on its thread
 //! ([`pin`]), so no board frame moves with the PC the tests run on.
 
 /// The order of day, month and year in the region's short date.
-// Only Windows reads a region (`from_values`); elsewhere the app itself only ever has the board's `Dmy`.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+// Only Windows and a Mac read a region (`from_values`); elsewhere the app itself only ever has the board's `Dmy`.
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DateOrder {
     /// 28 Oct 2026 (en-GB, nl-NL, de-DE).
@@ -50,7 +50,7 @@ impl Region {
     /// From the region's own values: the decimal separator (`sDecimal`), the short date's pattern (`sShortDate`,
     /// "d-M-yyyy") and the short time's (`sShortTime`, "HH:mm" or "h:mm tt"). What is missing or unreadable keeps
     /// the board's.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     pub fn from_values(decimal: Option<&str>, short_date: Option<&str>, short_time: Option<&str>) -> Region {
         let mut region = Region::EN_GB;
         if let Some(sep) = decimal.and_then(|d| d.trim().chars().next()) {
@@ -75,6 +75,8 @@ impl Region {
             }
         }
         if let Some(pattern) = short_time {
+            // Quoted text is no pattern letter ("HH 'h' mm").
+            let pattern: String = pattern.split('\'').step_by(2).collect();
             if pattern.contains('h') {
                 region.hour12 = true;
             } else if pattern.contains('H') {
@@ -126,7 +128,21 @@ fn read() -> Region {
     Region::from_values(decimal.as_deref(), date.as_deref(), time.as_deref())
 }
 
-#[cfg(all(not(windows), not(test)))]
+#[cfg(all(target_os = "macos", not(test)))]
+fn read() -> Region {
+    use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+    let locale = NSLocale::currentLocale();
+    let decimal = locale.decimalSeparator().to_string();
+    let pattern = |template: &str| {
+        NSDateFormatter::dateFormatFromTemplate_options_locale(&NSString::from_str(template), 0, Some(&locale))
+            .map(|p| p.to_string())
+    };
+    let date = pattern("yMd");
+    let time = pattern("jm");
+    Region::from_values(Some(&decimal), date.as_deref(), time.as_deref())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos"), not(test)))]
 fn read() -> Region {
     Region::EN_GB
 }

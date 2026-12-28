@@ -1,14 +1,17 @@
 //! Approving another device's sign-in at the engine, against the local fake API: a real sign-in and unlock (the
 //! engine's fake account), then core's lookup, its password step-up of purpose `cli_device_approval` (the real OPAQUE
 //! client and server sides), the claim and the relay, and what leaves this PC. The "other device" is a real P-256 key
-//! (core's `CliEphemeralKey`): the test opens what was relayed. Every name, address, code and password is invented;
-//! the fake is on loopback.
+//! (core's `CliEphemeralKey`): the test opens what was relayed. For a code of 12 it is core's own
+//! `SignIn`. Every name, address, code and password is invented; the fake is on loopback.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
+use beebeeb_core::auth_flow::account_signin::{ClientInfo, SignIn, SignInStep};
 use beebeeb_core::cli_auth::CliEphemeralKey;
+use beebeeb_core::key_proof::{KeyProofBinding, KeyProofResponse, KeyProofVerifier, create_challenge};
+use beebeeb_core::opaque::{derive_x25519_private, derive_x25519_public};
 use serde_json::{Value, json};
 
 use super::*;
@@ -24,6 +27,10 @@ type TestEngine = Engine<MemoryCredentials>;
 const PASSWORD: &str = "an invented approval password";
 const NEW_DEVICE_TOKEN: &str = "session-for-the-other-device";
 const CODE: &str = "K7QM-4WTD";
+const LONG_ROUTES: &str = "/api/v1/auth/signin-requests";
+const LONG_LOOKUP: &str = "POST /api/v1/auth/signin-requests/lookup";
+/// Beebeeb's id of the request a code of 12 names.
+const LONG_ID: &str = "an-invented-request";
 
 const ANSWERS: u8 = 0;
 /// The claim is taken and its answer never comes (the connection closes).
@@ -84,7 +91,9 @@ fn server() -> Fake {
     let (ours, rest) = (account.clone(), account_handler(account.clone()));
     let api = FakeApi::start(Arc::new(move |request: &Request| {
         let route = request.route();
-        let approval = route.starts_with("POST /api/v1/auth/confirm-opaque-") || route.contains("/api/v1/auth/cli-");
+        let approval = route.starts_with("POST /api/v1/auth/confirm-opaque-")
+            || route.contains("/api/v1/auth/cli-")
+            || route.contains(LONG_ROUTES);
         if !approval {
             // The sign-in, the unlock and everything else: the account's own fake.
             return rest(request);
@@ -140,13 +149,26 @@ fn server() -> Fake {
 
 /// A handle of its own on the fake, signed in and unlocked: the session in memory holds the account's master key.
 fn signed_in(fake: &Fake) -> (Arc<TestEngine>, SessionGeneration) {
+    signed_in_at(fake, "an-invented-approval-slot", None)
+}
+
+/// [`signed_in`] in a slot of its own; `local_state`: with a state database of its own (another account than the
+/// shared one).
+fn signed_in_at(
+    fake: &Fake,
+    slot: &str,
+    local_state: Option<std::path::PathBuf>,
+) -> (Arc<TestEngine>, SessionGeneration) {
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-approval-slot".into(),
+        account_id: slot.into(),
         state_dir: crate::state_paths::init_for_test(),
         api_base: fake.api.base.clone(),
     };
     let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens");
+    if let Some(local_state) = local_state {
+        engine.use_local_state_for_test(local_state);
+    }
     engine.restore();
     engine
         .sign_in_password(&fake.account.email, Zeroizing::new(PASSWORD.into()))
@@ -464,4 +486,273 @@ fn a_denial_sends_the_code_alone() {
         "denying grants nothing: no step-up"
     );
     assert_eq!(asked(&fake, "POST /api/v1/auth/confirm-opaque-start"), 0);
+}
+
+/// The device that signs in with a code of 12, and what Beebeeb keeps of its request.
+struct NewDevice {
+    flow: SignIn,
+    /// What its start told Beebeeb.
+    started: Value,
+    /// Its answer to the approver's message, as its next poll carried it.
+    answer: Option<String>,
+    verifier: Option<KeyProofVerifier>,
+    /// What the approval carried.
+    approved: Option<Value>,
+}
+
+/// A device that has started and shows its code: `(the device, the 12 characters it shows)`.
+fn new_device() -> (NewDevice, String) {
+    let (mut flow, start) = SignIn::start(ClientInfo {
+        client_id: "drive-desktop".into(),
+        device_name: "An invented laptop".into(),
+        device_kind: "desktop".into(),
+        version: "1.0.1".into(),
+        redirect_uri: None,
+        account_origin: Some("http://localhost:5176".into()),
+    })
+    .expect("the other device starts");
+    let shown = flow
+        .on_started(HttpResponse::new(
+            200,
+            json!({
+                "device_code": "an-invented-device-code",
+                "user_code": "K7QM",
+                "verification_uri": "http://localhost:5176/device",
+                "expires_in": 600,
+                "interval": 1
+            }),
+        ))
+        .expect("the other device shows its code");
+    let device = NewDevice {
+        flow,
+        started: start.body.clone().expect("the start has a body"),
+        answer: None,
+        verifier: None,
+        approved: None,
+    };
+    (device, shown.typed_code.as_str().to_owned())
+}
+
+impl NewDevice {
+    /// Beebeeb's answers to the approver, as core's test relay gives them.
+    fn relay(&mut self, request: &Request, account: &FakeAccount) -> Reply {
+        let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let route = request.route();
+        let body = request.json();
+        if route == LONG_LOOKUP {
+            if body["user_code"] != "K7QM" {
+                return Reply::error(404, "not_found");
+            }
+            return Reply::ok(json!({
+                "request_id": LONG_ID,
+                "client": { "id": "drive-desktop", "label": "Beebeeb Drive for Mac" },
+                "handoff": "key",
+                "handoff_id": self.started["handoff_id"],
+                "handoff_key": self.started["handoff_key"],
+                "device_name": self.started["device_name"],
+                "device_kind": "desktop",
+                "version": "1.0.1",
+                "measured": {
+                    "at": "2026-12-28T09:41:12Z",
+                    "country": "DE",
+                    "address": "203.0.113.0",
+                    "same_network": false
+                },
+                "expires_in": 540
+            }));
+        }
+        let Some((method, action)) = route.split_once(&format!(" {LONG_ROUTES}/{LONG_ID}/")) else {
+            return Reply::error(404, "not_found");
+        };
+        match (method, action) {
+            ("POST", "pake") => {
+                let step = self.flow.on_token(HttpResponse::new(
+                    400,
+                    json!({ "error": "authorization_pending", "pake_message": body["message"] }),
+                ));
+                assert!(
+                    matches!(step, SignInStep::Waiting { .. }),
+                    "the device goes on: {step:?}"
+                );
+                let poll = self.flow.poll().expect("the device polls again");
+                self.answer = poll
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["pake_message"].as_str())
+                    .map(str::to_owned);
+                Reply::ok(json!({ "ok": true }))
+            }
+            ("GET", "pake") => Reply::ok(json!({ "message": self.answer })),
+            ("POST", "proof/start") => {
+                let (challenge, verifier) = create_challenge().expect("a challenge");
+                self.verifier = Some(verifier);
+                Reply::ok(json!({
+                    "nonce": url_b64.encode(challenge.nonce()),
+                    "server_public_key": url_b64.encode(challenge.server_public())
+                }))
+            }
+            ("POST", "approve") => {
+                let public = derive_x25519_public(&derive_x25519_private(&MasterKey::from_bytes(account.master_key)));
+                let proof: Option<[u8; 32]> = body["proof"]
+                    .as_str()
+                    .and_then(|proof| url_b64.decode(proof).ok())
+                    .and_then(|proof| proof.try_into().ok());
+                let binding = KeyProofBinding::Approval {
+                    request_id: LONG_ID.as_bytes(),
+                    account_id: account.user_id.as_bytes(),
+                };
+                let proven = match (self.verifier.take(), proof) {
+                    (Some(verifier), Some(proof)) => verifier
+                        .verify(&public, binding, &KeyProofResponse::from_bytes(proof))
+                        .is_ok(),
+                    _ => false,
+                };
+                if !proven {
+                    return Reply::error(403, "key_proof_failed");
+                }
+                self.approved = Some(body);
+                Reply::ok(json!({}))
+            }
+            _ => Reply::error(404, "not_found"),
+        }
+    }
+}
+
+fn sent(fake: &Fake, route: &str) -> Vec<Request> {
+    fake.api
+        .requests()
+        .into_iter()
+        .filter(|request| request.route() == route)
+        .collect()
+}
+
+#[test]
+fn a_code_of_twelve_sends_only_its_first_four_characters() {
+    let _one = serial();
+    let fake = server();
+    let (engine, turn) = signed_in(&fake);
+    assert!(matches!(
+        engine.find_sign_in_request_for(turn, "k7qm 4wtd 9xrb"),
+        Err(ApproveError::NotFound)
+    ));
+    let lookups = sent(&fake, LONG_LOOKUP);
+    assert_eq!(lookups.len(), 1, "one lookup");
+    assert_eq!(lookups[0].json(), json!({ "user_code": "K7QM" }));
+    for rest in ["4WTD", "9XRB"] {
+        assert!(!contains(&lookups[0].body, rest.as_bytes()), "{rest} stays here");
+    }
+    assert_eq!(
+        asked(&fake, "GET /api/v1/auth/cli-pubkey"),
+        0,
+        "the other way is not tried"
+    );
+
+    // Neither 8 nor 12: nothing is sent.
+    assert!(matches!(
+        engine.find_sign_in_request_for(turn, "K7QM-4WTD-9X"),
+        Err(ApproveError::NotFound)
+    ));
+    assert_eq!(sent(&fake, LONG_LOOKUP).len(), 1);
+    assert_eq!(asked(&fake, "GET /api/v1/auth/cli-pubkey"), 0);
+}
+
+/// The whole way of a code of 12: the check with the other device, the proof of the account's key, and the sealed
+/// keys, which only the other device opens. No password, and no part of the code after the fourth character leaves.
+#[test]
+fn a_code_of_twelve_is_approved_once_and_the_new_device_opens_the_keys() {
+    let _one = serial();
+    let (mut account, phrase) = FakeAccount::register("approve-with-twelve@example.eu", PASSWORD, TEST_PHRASE);
+    // The proof binds the account's id, a plain UUID as the server's is.
+    account.user_id = uuid::Uuid::new_v4().to_string();
+    let account = Arc::new(account);
+    let (device, code) = new_device();
+    let device = Arc::new(Mutex::new(device));
+    let (ours, other, rest) = (account.clone(), device.clone(), account_handler(account.clone()));
+    let api = FakeApi::start(Arc::new(move |request: &Request| {
+        if !request.route().contains(LONG_ROUTES) {
+            return rest(request);
+        }
+        if request.bearer() != Some(ours.session_token.as_str()) {
+            return Reply::error(401, "unauthorized");
+        }
+        other.lock().unwrap().relay(request, &ours)
+    }));
+    let fake = Fake {
+        api,
+        account: account.clone(),
+        phrase,
+        requester: Arc::new(CliEphemeralKey::generate()),
+    };
+    let dir = tempfile::tempdir().expect("a state directory");
+    let (engine, turn) = signed_in_at(&fake, "an-invented-slot-for-twelve", Some(dir.path().join("state.db")));
+
+    let found = engine
+        .find_sign_in_request_for(turn, &code.to_lowercase().replace('-', " "))
+        .expect("the code's request is found");
+    assert!(found.code_matches(&code));
+    assert!(!found.code_matches(CODE));
+    assert!(!found.wants_password());
+    let facts = found.facts();
+    assert_eq!(facts.client.as_deref(), Some("Drive for Mac"));
+    assert_eq!(facts.device_name.as_deref(), Some("An invented laptop"));
+    assert_eq!(facts.address, "203.0.113.0");
+    assert_eq!(facts.same_network, Some(false));
+    assert!(
+        found
+            .seconds_left(chrono::Utc::now().timestamp())
+            .is_some_and(|left| (1..=540).contains(&left))
+    );
+    assert!(found.again().is_some_and(|again| again.code_matches(&code)));
+    assert!(found.deny_handle().code_matches(&code));
+
+    assert_eq!(engine.approve_sign_in_for(turn, found, &code, password("")), Ok(()));
+
+    // The other device collects what Beebeeb kept, and opens the keys.
+    let mut device = device.lock().unwrap();
+    let approved = device.approved.take().expect("the approval arrived");
+    assert_eq!(approved["via"], "typed");
+    let collected = device.flow.on_token(HttpResponse::new(
+        200,
+        json!({
+            "access_token": NEW_DEVICE_TOKEN,
+            "session_id": "an-invented-session",
+            "account": { "sub": account.user_id, "email": account.email },
+            "handoff": { "mode": "typed", "nonce": approved["nonce"], "ciphertext": approved["ciphertext"] }
+        }),
+    ));
+    let arrived = match collected {
+        SignInStep::Done(arrived) => arrived,
+        other => panic!("the other device is signed in: {other:?}"),
+    };
+    assert!(
+        arrived.master_key.is_same_key(&Zeroizing::new(account.master_key)),
+        "the account's own key"
+    );
+
+    let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let groups: Vec<&str> = code.split('-').collect();
+    let secrets = [
+        account.master_key.to_vec(),
+        b64().encode(account.master_key).into_bytes(),
+        url_b64.encode(account.master_key).into_bytes(),
+        format!("{}{}", groups[1], groups[2]).into_bytes(),
+        format!("{}-{}", groups[1], groups[2]).into_bytes(),
+    ];
+    for request in fake.api.requests() {
+        for secret in &secrets {
+            assert!(
+                !contains(&request.body, secret) && !contains(request.path.as_bytes(), secret),
+                "a secret left in {}",
+                request.route()
+            );
+        }
+    }
+    assert_eq!(sent(&fake, LONG_LOOKUP).len(), 1, "one lookup");
+    assert_eq!(
+        sent(&fake, &format!("POST {LONG_ROUTES}/{LONG_ID}/pake")).len(),
+        1,
+        "one message to the other device"
+    );
+    assert_eq!(sent(&fake, &format!("POST {LONG_ROUTES}/{LONG_ID}/approve")).len(), 1);
+    assert!(routes(&fake).is_empty(), "nothing of the other way, and no password step");
 }

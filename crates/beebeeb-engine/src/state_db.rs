@@ -519,6 +519,7 @@ mod tests {
     // ── Rule 5: the item's status follows the queue (spec §9.1–§9.2) ──────────
 
     mod backup;
+    mod clock_plans;
     mod poll_cost;
     mod shell_ports;
     mod startup_and_accepts;
@@ -625,7 +626,13 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
+pub use files::RowSeen;
 pub(crate) use files::held_name_in;
+// The number that moves with every change of the rows the sums and the sidebar's figures come from.
+mod files_mark;
+// The rows written since the placeholder passes last looked.
+mod files_touched;
+pub use files_touched::{TOUCHED_CAP, Touched};
 pub mod fp_listing;
 pub mod fp_shared;
 // Items an earlier version listed without the right to be moved, told to Finder again.
@@ -711,6 +718,8 @@ mod system_role;
 mod thumbnail_flag;
 // fa2-photos: the server's `created_at` of a row, the one date of a photo no later server operation touches.
 mod server_created;
+// The days of the photos that were here before their column was: how far they are filled in.
+mod photo_days;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
 // mac-253: the same marks asked for one folder.
@@ -739,9 +748,7 @@ mod parked_exit;
 pub use parked_exit::{ParkExit, ParkedSettle, RemoveParked};
 use parked_exit::{park_exits_conn, settleable_at_conn};
 // 0.9.4: a share that ended, and a change of it that was not sent.
-#[cfg(not(target_os = "macos"))]
 mod ended_shares;
-#[cfg(not(target_os = "macos"))]
 pub use ended_shares::EndedShares;
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;

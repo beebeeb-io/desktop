@@ -133,7 +133,9 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 
 mod local_folders;
 #[cfg(target_os = "windows")]
-pub(crate) use local_folders::{folder_gone_here, pending_delete_here, scan_runs};
+pub(crate) use local_folders::{folder_gone_here, pending_delete_here, scan_runs, wait_for_the_journal};
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use local_folders::follow as follow_the_journal_for_test;
 pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, in_a_folder_in_doubt, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 /// What the driver does with a delete or a move into the Recycle Bin that Windows tells of.
@@ -258,6 +260,9 @@ pub(crate) fn run_scan(
 
     // S14: no file is queued either while the account's first list is owed; the full pass after it sends them.
     let list_owed = first_list_owed(bridge);
+
+    // Which files need no look at the file itself.
+    let by_listing = ByListing::before_walk(bridge.db(), only.is_none());
 
     // 0.9.4: what this walk sees, to find the synced files that are gone (`missing_files`).
     let seen_now = memo.missing.walk_begins(bridge, sync_root, only.is_none());
@@ -386,18 +391,43 @@ pub(crate) fn run_scan(
         // ChangeTime and file id included). The row stamp is read before classifying, so a
         // write to the row during the pass makes the next pass ask again.
         let disk = *disk;
-        let row = crate::engine_bridge::relative_db_path(sync_root, file_path)
-            .and_then(|rel| row_stamp_at(bridge.db(), &rel));
+        let rel = crate::engine_bridge::relative_db_path(sync_root, file_path);
+        let row_seen = rel.as_deref().and_then(|rel| row_seen_at(bridge.db(), rel));
+        let row = row_seen.map(|seen| seen.stamp);
         if let Some(walk) = &seen_now {
             walk.saw_file(sync_root, file_path, disk.len, row.is_some());
         }
         let seen = match row {
             None => memo.untracked.get(file_path).copied(),
-            Some(row) => memo.settled.get(file_path).filter(|(_, r)| *r == row).map(|(d, _)| *d),
+            Some(row) => memo.settled.get(&path_key(file_path)).filter(|(_, r)| *r == row).map(|(d, _)| *d),
         };
         if seen.is_some_and(|seen| disk.unchanged_since(&seen)) {
             memo.skipped += 1;
             memo.retry.remove(file_path);
+            return;
+        }
+
+        // An online-only file whose row says the same is settled from the listing: none of its bytes can be sent. Which
+        // item its entry names is asked after the walk, some at a time (`ask_entries`).
+        if let (Some(rel), Some(seen)) = (rel.as_deref(), row_seen)
+            && by_listing.or_waits(renames_sent.get() > 0).settles(
+                bridge.db(),
+                rel,
+                disk.is_online_only(),
+                disk.len,
+                seen.online_only,
+            )
+        {
+            memo.settled.insert(path_key(file_path), (disk, seen.stamp));
+            memo.retry.remove(file_path);
+            memo.skipped += 1;
+            bridge.nothing_holds_back(sync_root, file_path);
+            if !memo.entries.knows(&disk, seen.stamp)
+                && let Some(folder) = file_path.parent()
+                && !memo.to_ask.contains(folder)
+            {
+                memo.to_ask.insert(folder.to_path_buf());
+            }
             return;
         }
 
@@ -424,16 +454,16 @@ pub(crate) fn run_scan(
             // so the path is asked again every pass until then: a new file written there is sent once the row is
             // gone, not at the hourly walk.
             (ScanDispatch::Settled, Some(_)) if trashing_at(bridge, sync_root, file_path) => {
-                memo.settled.remove(file_path);
+                memo.settled.remove(&path_key(file_path));
                 memo.retry.insert(file_path.to_path_buf());
             }
             (ScanDispatch::Settled, Some(row)) => {
                 memo.retry.remove(file_path);
-                memo.settled.insert(file_path.to_path_buf(), (disk, row));
+                memo.settled.insert(path_key(file_path), (disk, row));
                 memo.entries.saw(file_path, &disk, row);
             }
             (verdict, _) => {
-                memo.settled.remove(file_path);
+                memo.settled.remove(&path_key(file_path));
                 // R3: an untracked placeholder is recorded (once, by the classifier); remember its listing.
                 if row.is_none()
                     && verdict == ScanDispatch::NotQueued
@@ -641,11 +671,20 @@ pub enum ScanDispatch {
 
 /// Task 2229's stamp of the rows whose entry is at `rel` on disk; `None` without one.
 fn row_stamp_at(db: &crate::state_db::StateDb, rel: &str) -> Option<u64> {
+    row_seen_at(db, rel).map(|seen| seen.stamp)
+}
+
+/// [`row_stamp_at`], and whether an online-only file alone is there. Never said while any entry is not at its row's place.
+fn row_seen_at(db: &crate::state_db::StateDb, rel: &str) -> Option<crate::state_db::RowSeen> {
     if !db.any_moved_place().ok()? {
-        return db.file_row_stamp_by_path(rel).ok().flatten();
+        return db.file_row_seen_by_path(rel).ok().flatten();
     }
     let row = db.get_file_by_disk_path(rel).ok().flatten()?;
-    db.file_row_stamp_by_path(&row.path).ok().flatten()
+    let stamp = db.file_row_stamp_by_path(&row.path).ok().flatten()?;
+    Some(crate::state_db::RowSeen {
+        stamp,
+        online_only: None,
+    })
 }
 
 /// Win-32: whether only rows of trashed items are at `file_path`.

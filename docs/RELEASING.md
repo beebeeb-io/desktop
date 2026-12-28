@@ -338,11 +338,15 @@ needed per release. The trust boundary has four parts, and each one is checked:
   - **"release branches (PR + checks)", with no bypass for anyone, admins included:**
     - every update to an existing release branch goes through a pull request (merge
       method "merge", review threads resolved);
-    - the six CI jobs every release branch runs must pass: Frontend, Rust check
-      (Windows), Rust check (macOS), Rust test (Linux), File Provider Swift (macOS), and
-      the macOS release script check (on `v2-native` five of the six are gone: the Tauri suites,
-      Frontend and the macOS release script check; the ruleset needs updating before `v2-native`
-      merges into `main`, or a `release/*` pull request waits on checks that never report);
+    - the checks named in the ruleset must pass (`gh api repos/{owner}/{repo}/rulesets`
+      gives the id, `gh api repos/{owner}/{repo}/rulesets/<id>` the names): the
+      engine's tests on Linux, Windows and macOS, the native app (Linux test, Windows build, macOS check),
+      File Provider Swift (macOS), the updater crate, the native helpers, the engine boundary, Changed areas,
+      the release blockers checker and the release branch point;
+    - a Mac job without a machine is tried again by itself, up to three times in the same run; look at the
+      check with the fixed name, a red "try" beside a green one needs nothing. One red job alone is started again
+      with `gh run rerun --job <job id>`, when the run is over; for a red Mac that is the id of the red "try" (the
+      first one when no try had a machine), not of the check with the fixed name, which repeats what the tries said;
     - force-pushes are refused.
   - A release-branch merge is a plain `gh pr merge --merge` once those checks are
     green. `--admin` is neither needed nor used. A direct push, even with an admin

@@ -23,7 +23,7 @@ use super::*;
 use crate::state_db::{FileEntry, FileStatus};
 use crate::unknown_check::EntryIdentity;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Folders asked what they are per tick (one attribute-only open each, once a run and after a change of it).
 /// High enough that a first walk's folders are known within minutes: a delete is recognised only then.
@@ -55,6 +55,72 @@ static ANY_GONE_HERE: AtomicBool = AtomicBool::new(false);
 
 /// A scan runs, or ran and the journal was not read since: a folder can be gone without anybody knowing yet.
 static SCAN_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// How far one scan loop has read the change journal of its sync folder.
+struct Reads {
+    root: PathBuf,
+    /// Which loop it is: its own number.
+    of: u64,
+    /// The newest reading whose folders are held.
+    taken: u64,
+}
+
+/// One per scan loop that runs: two sync folders in one process do not take each other's place.
+static READS: Mutex<Vec<Reads>> = Mutex::new(Vec::new());
+/// The number of the last reading that began, or of the last loop that started. It only goes up.
+static READ_NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn next_read_number() -> u64 {
+    READ_NUMBER.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// One scan loop's place in [`READS`], for as long as the loop lives.
+pub(crate) struct Reading(u64);
+
+/// A loop reads the journal of `sync_root` from now on.
+pub(crate) fn follow(sync_root: &Path) -> Reading {
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let of = next_read_number();
+    reads.push(Reads {
+        root: suppression::key(sync_root),
+        of,
+        taken: 0,
+    });
+    Reading(of)
+}
+
+impl Reading {
+    /// A reading of the journal begins: its number.
+    pub(crate) fn begins(&self) -> u64 {
+        next_read_number()
+    }
+
+    /// The reading `number` is done, and the folders it named are held.
+    pub(crate) fn taken(&self, number: u64) {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(own) = reads.iter_mut().find(|reads| reads.of == self.0) {
+            own.taken = own.taken.max(number);
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READS.lock().unwrap_or_else(|e| e.into_inner()).retain(|reads| reads.of != self.0);
+    }
+}
+
+/// Whether the placeholder pass waits for the journal before it makes a folder again that is not at its place. `Some(mark)`:
+/// it waits, and asks again with this mark (`missed`); `None`: a reading that began after the folder was missed is done, or
+/// no loop reads the journal of this sync folder. A reading that already ran when the folder was missed does not count.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn wait_for_the_journal(sync_root: &Path, missed: Option<u64>) -> Option<u64> {
+    let root = suppression::key(sync_root);
+    let reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = reads.iter().filter(|reads| reads.root == root).max_by_key(|reads| reads.of)?.taken;
+    let mark = missed.unwrap_or_else(|| READ_NUMBER.load(Ordering::SeqCst));
+    (taken <= mark).then_some(mark)
+}
 
 /// The engine is about to remove the folder `path`: its delete is nobody's wish.
 pub fn note_engine_removed_folder(path: &Path) {
@@ -140,11 +206,12 @@ pub(super) fn set_scan_runs(runs: bool) {
     SCAN_RUNS.store(runs, Ordering::Relaxed);
 }
 
-/// A scan loop starts: nothing an earlier one held counts.
-pub(super) fn start() {
+/// A scan loop starts: nothing an earlier one held counts. What it gives back lives as long as the loop.
+pub(super) fn start(sync_root: &Path) -> Reading {
     hold_back(HashSet::new());
     hold_deletes(HashSet::new());
     set_scan_runs(false);
+    follow(sync_root)
 }
 
 // ── Which item a plain folder is ───────────────────────────────────────────────
@@ -1224,4 +1291,51 @@ fn tell_back(path: PathBuf, item: String) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (path, item);
+}
+
+#[cfg(test)]
+mod journal_reads {
+    use super::*;
+
+    #[test]
+    fn only_a_reading_that_began_after_the_question_answers_it() {
+        let root = Path::new("/journal-reads/after");
+        let journal = follow(root);
+        let before = journal.begins();
+        let mark = wait_for_the_journal(root, None).expect("nothing was read yet");
+        journal.taken(before);
+        assert_eq!(wait_for_the_journal(root, Some(mark)), Some(mark), "that reading already ran");
+        let after = journal.begins();
+        assert_eq!(wait_for_the_journal(root, Some(mark)), Some(mark), "it is not done yet");
+        journal.taken(after);
+        assert_eq!(wait_for_the_journal(root, Some(mark)), None);
+        // A reading that ends late takes nothing back.
+        journal.taken(before);
+        assert_eq!(wait_for_the_journal(root, Some(mark)), None);
+    }
+
+    #[test]
+    fn a_folder_nobody_reads_the_journal_of_waits_for_nothing() {
+        let root = Path::new("/journal-reads/one");
+        let journal = follow(root);
+        assert_eq!(wait_for_the_journal(Path::new("/journal-reads/another"), None), None);
+        let mark = wait_for_the_journal(root, None);
+        assert!(mark.is_some());
+        drop(journal);
+        assert_eq!(wait_for_the_journal(root, None), None);
+        assert_eq!(wait_for_the_journal(root, mark), None);
+    }
+
+    #[test]
+    fn a_new_loop_answers_an_old_mark() {
+        let root = Path::new("/journal-reads/again");
+        let first = follow(root);
+        let mark = wait_for_the_journal(root, None);
+        assert!(mark.is_some());
+        drop(first);
+        let second = follow(root);
+        assert_eq!(wait_for_the_journal(root, mark), mark, "the new loop read nothing yet");
+        second.taken(second.begins());
+        assert_eq!(wait_for_the_journal(root, mark), None);
+    }
 }

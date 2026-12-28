@@ -554,6 +554,38 @@ fn drive_v2_shared_lists_with_me_and_by_me() {
     assert_eq!(by_me[0].people[0].role, ShareRole::Editor);
 }
 
+/// The path of a folder begins with the list it stands in: Shared for one somebody else shares, else Files.
+#[test]
+fn a_shared_folder_stands_under_shared() {
+    let f = fixture();
+    drive(&f);
+    row_in(
+        &f.db,
+        "s2",
+        "Shared/Plans/Drafts",
+        Some("s1"),
+        true,
+        0,
+        60,
+        FileStatus::CloudOnly,
+        Namespace::SharedWithMe,
+        Some("ana.lima@example.eu"),
+        state_db::PERMISSION_READ,
+    );
+    let path = |id: Option<&str>| {
+        let folder = id.map(|id| f.db.get_file(id).unwrap().expect("a row"));
+        let crumbs = model::crumbs(&f.db, folder.as_ref()).unwrap();
+        let names: Vec<String> = crumbs.iter().map(|crumb| crumb.name.clone()).collect();
+        (crumbs[0].id.clone(), names)
+    };
+    let shared = Some(state_db::fp_shared::FP_SHARED_WITH_ME.to_string());
+    let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    assert_eq!(path(Some("s1")), (shared.clone(), named(&["Shared", "Plans"])));
+    assert_eq!(path(Some("s2")), (shared, named(&["Shared", "Plans", "Drafts"])));
+    assert_eq!(path(Some("d0c5")), (None, named(&["Files", "Docs"])));
+    assert_eq!(path(None), (None, named(&["Files"])));
+}
+
 #[test]
 fn drive_v2_sync_summary_phase() {
     let counts = |moving, conflicts| model::SyncCounts {

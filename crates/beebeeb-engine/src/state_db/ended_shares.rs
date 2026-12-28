@@ -1,5 +1,5 @@
 //! 0.9.4: what stays of a share that ended (its owner took the access away, it ran out, it is not in the list of shares
-//! any more). Not on a Mac: there the system keeps its own copy of a change (`StateDb::purge_revoked_shared_content`).
+//! any more).
 //!
 //! Everything of the share goes, but for a change made in the app that was not sent yet: its only bytes are in its staged
 //! copy, which nobody finds without it. It rests as a change this account may not make (`permission_denied`), so it is
@@ -230,10 +230,12 @@ fn keep_its_saves_conn(
             return Ok(None);
         }
     }
-    // A rename or move of an item that is not shared any more is never sent, and would hold the way out.
+    // A rename or move of an item that is not shared any more is never sent, and nothing of it is fetched any more (a
+    // download, "Available offline" switched after the save): each would hold the way out.
     for id in &of_the_share {
         tx.execute(
-            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file', 'trash_file')",
+            "DELETE FROM operation_queue WHERE file_id = ?1
+               AND kind IN ('rename_file', 'move_file', 'trash_file', 'pin_tree', 'hydrate_file')",
             params![id],
         )?;
     }

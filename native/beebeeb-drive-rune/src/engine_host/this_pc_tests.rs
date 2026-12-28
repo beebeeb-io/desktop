@@ -348,6 +348,36 @@ fn history_lists_transfers_trash_and_problems_newest_first() {
     assert!(history.iter().all(|c| c.time.len() == 5), "a recorded time is HH:MM");
 }
 
+/// A file that came back out of the Trash: its line stands above the one of its delete and carries its id, so Show in
+/// Beebeeb goes to the file.
+#[test]
+fn a_file_put_back_from_trash_stands_above_its_delete() {
+    let fake = Fake::new();
+    let db = fake.db();
+    let t = now();
+    db.record_local_activity(LocalActivityEventInput {
+        event_type: LocalActivityKind::MovedToTrash,
+        file_id: Some("f-back".into()),
+        file_name: "Back again.txt".into(),
+        rel_path: Some("Invented/Back again.txt".into()),
+        occurred_at: t - 30,
+    })
+    .unwrap();
+    assert!(db.record_put_back("f-back", t - 30).unwrap());
+    let mut source = EngineThisPcSource::new(fake.clone());
+    settle(&mut source);
+    let history = source.history();
+    let place = || "Invented".to_string();
+    let whats: Vec<What> = history.iter().map(|c| c.what.clone()).collect();
+    assert_eq!(
+        whats,
+        [What::PutBack { place: place() }, What::MovedToTrash { place: place() }]
+    );
+    assert_eq!(history[0].id, "f-back");
+    assert_ne!(history[1].id, "f-back", "the delete's line leads to Trash");
+    assert_eq!(history[0].what.line(), "Put back from Trash \u{00B7} Invented");
+}
+
 /// The problems: the queue's, with the engine's own words; Try again makes the change due (the queue's rule) and the
 /// row leaves the list on the read after it. A row the list does not hold is never sent to the queue.
 #[test]

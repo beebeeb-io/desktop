@@ -55,6 +55,7 @@ pub mod first_list_retry;
 #[cfg(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))]
 pub mod found_while_paused;
 pub mod free_up_space;
+pub mod give_back;
 pub mod held_queue;
 pub mod hexfmt;
 pub mod host;

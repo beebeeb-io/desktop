@@ -493,6 +493,7 @@ impl Connection {
         on_blocking_response(move || {
             match find_file_provider_child(&db, container_id.as_str(), &filename, &kind) {
                 Ok(None) => match shared_items::refuses_replay(&db, container_id.as_str(), &filename, &kind) {
+                    Ok(Some(words)) if words == ENGINE_BUSY => engine_busy(),
                     Ok(Some(words)) => shared_items::refused("create", words),
                     Ok(None) => IpcResponse::FileProviderChild { item: None },
                     Err(_) => engine_busy(),

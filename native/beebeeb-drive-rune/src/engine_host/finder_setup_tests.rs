@@ -217,6 +217,26 @@ fn a_failed_removal_survives_a_restart_and_a_sign_in() {
     assert!(!removal_owed_now(), "released for good once confirmed");
 }
 
+/// The app's data is new and nobody is signed in: a folder Finder still has goes before the next account's engine starts.
+/// Never with a session, and never on data that Finder's folder was listed with before.
+#[test]
+fn new_data_without_a_session_owes_the_removal() {
+    let _turn = debt_turn();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, state) = (dir.path().join("desktop.toml"), dir.path());
+    let nobody = SessionFacts::default();
+    set_removal_owed(Some(&path), false);
+    owe_for_new_data(Some(&path), Some(state), SessionFacts { keys: false, auth: true });
+    owe_for_new_data(Some(&path), None, nobody);
+    assert!(!removal_owed_now(), "a session on this Mac, or no state folder to ask");
+    owe_for_new_data(Some(&path), Some(state), nobody);
+    assert!(removal_owed_now() && owed_on_disk(&path), "also after a quit between the sign-in and the removal");
+    set_removal_owed(Some(&path), false);
+    std::fs::write(state.join(REIMPORT_MARKER), REIMPORT_GENERATION).unwrap();
+    owe_for_new_data(Some(&path), Some(state), nobody);
+    assert!(!removal_owed_now() && !owed_on_disk(&path));
+}
+
 /// The folder macOS kept is saved the moment the removal says so and told once, also when the app was closed before the
 /// window could: the settings file says that nobody was told yet.
 #[test]

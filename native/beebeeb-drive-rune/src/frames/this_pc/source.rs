@@ -122,6 +122,10 @@ pub enum What {
     MovedToTrash {
         place: String,
     },
+    /// It came back out of the Trash: here, on the web or on another device.
+    PutBack {
+        place: String,
+    },
     /// Someone added files to a shared folder.
     SharedAdded {
         who: String,
@@ -144,6 +148,7 @@ impl What {
             What::Changed { place } => format!("Changed \u{00B7} {place}"),
             What::Downloaded { place } => format!("Downloaded \u{00B7} {place}"),
             What::MovedToTrash { place } => format!("Moved to Trash \u{00B7} {place}"),
+            What::PutBack { place } => format!("Put back from Trash \u{00B7} {place}"),
             What::SharedAdded { who, files } => format!("{who} added {files} files"),
             What::Failed { reason, .. } => reason.line(),
         }
@@ -156,7 +161,8 @@ impl What {
             | What::Added { place }
             | What::Changed { place }
             | What::Downloaded { place }
-            | What::MovedToTrash { place } => Some(place),
+            | What::MovedToTrash { place }
+            | What::PutBack { place } => Some(place),
             What::Failed {
                 reason: Reason::NameInUse { place },
                 ..

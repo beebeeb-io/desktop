@@ -43,6 +43,8 @@ pub enum Banner {
     ReadOnly { at: Option<String> },
     /// A kept editing of this file from `at`.
     Offer { at: String },
+    /// What was typed when the other version was chosen, from `at` (empty: not known): kept until the file is closed.
+    SetAside { at: String },
 }
 
 /// After a restart.
@@ -63,6 +65,15 @@ pub fn read_only_words() -> &'static str {
 /// Opening a file that has a blob.
 pub fn offer_words(name: &str, at: &str) -> String {
     format!("Unsaved changes to {name} from {at}.")
+}
+
+/// Over the other version, which the person chose.
+pub fn set_aside_words(at: &str) -> String {
+    if at.is_empty() {
+        "Your changes are kept until you close this file.".to_string()
+    } else {
+        format!("Your changes from {at} are kept until you close this file.")
+    }
 }
 
 /// After unlock: how many files have a kept editing, and the one's name when it is one (`None`: it is not known).
@@ -98,6 +109,14 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
     offer.map(|offer| Banner::Offer { at: offer.at.clone() })
 }
 
+/// [`banner`] of the open document: an offer of what was set aside for the other version says so.
+pub fn banner_of(ui: &viewers::Ui) -> Option<Banner> {
+    match banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref())? {
+        Banner::Offer { at } if ui.set_aside => Some(Banner::SetAside { at }),
+        banner => Some(banner),
+    }
+}
+
 /// The banner's sentence. `name` is the open file's.
 pub fn words(banner: &Banner, name: &str) -> String {
     match banner {
@@ -107,16 +126,14 @@ pub fn words(banner: &Banner, name: &str) -> String {
         Banner::ReadOnly { at: Some(at) } => format!("{} Your changes up to {at} can be kept as a copy.", read_only_words()),
         Banner::ReadOnly { at: None } => read_only_words().to_string(),
         Banner::Offer { at } => offer_words(name, at),
+        Banner::SetAside { at } => set_aside_words(at),
     }
 }
 
 /// A change the editor did not take, or one about to be typed: while a kept editing of the file waits for its answer the
 /// document takes none, because its draft would take the kept one's place. `true`: that is why, and the person was told.
 pub fn answer_first(ui: &mut viewers::Ui) -> bool {
-    let waits = matches!(
-        banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref()),
-        Some(Banner::Offer { .. })
-    );
+    let waits = matches!(banner_of(ui), Some(Banner::Offer { .. } | Banner::SetAside { .. }));
     if waits {
         ui.toast = Some(viewers::text_draft::ANSWER_FIRST.to_string());
     }
@@ -131,7 +148,7 @@ const BANNER_TOP: f32 = 10.0;
 /// banner and without it, and Restore or Discard never moves it (a document that opened at 84 % was 77 % under the
 /// banner, and came back to 84 % when it went).
 pub fn room(ui: &viewers::Ui) -> f32 {
-    banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref()).map_or(0.0, |_| ui.office.banner_room)
+    banner_of(ui).map_or(0.0, |_| ui.office.banner_room)
 }
 
 /// The banner's row. Keys: `recovery`, `recovery-text`, and the buttons `recovery-keep` / `recovery-restore` /
@@ -172,7 +189,7 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
         Banner::Restored { .. } | Banner::RestoredSaved | Banner::Brought { .. } => {}
         Banner::ReadOnly { at: Some(_) } => b = b.child(button("recovery-keep", KEEP_BOTH, keep_both)),
         Banner::ReadOnly { at: None } => {}
-        Banner::Offer { .. } => {
+        Banner::Offer { .. } | Banner::SetAside { .. } => {
             b = b
                 .child(button("recovery-restore", RESTORE, restore_press))
                 .child(button("recovery-discard", DISCARD, discard_press));
@@ -183,8 +200,8 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
 
 /// The banner of the open live document, for its ribbon (`viewers::office::ribbon_of`). `None`: nothing to say.
 pub fn row_of(ui: &viewers::Ui, t: &Theme) -> Option<El> {
-    let edit = ui.office.edit.as_ref()?;
-    let banner = banner(Some(edit), ui.office.recovery.as_ref())?;
+    ui.office.edit.as_ref()?;
+    let banner = banner_of(ui)?;
     Some(view(&banner, &ui.file.name, t))
 }
 
@@ -209,6 +226,7 @@ fn restore_now(s: &mut State) -> bool {
         }
         // The offer is answered: what shows next is what the editor says of the restored document.
         ui.office.recovery = None;
+        ui.set_aside = false;
     } else {
         ui.toast = Some(NOT_RESTORED.to_string());
     }
@@ -222,6 +240,7 @@ fn discard_press(s: &mut State) {
         source.discard_unsaved(&id, "banner");
         ui.office.recovery = None;
         ui.end_text_offer();
+        ui.set_aside = false;
     }
 }
 

@@ -17,8 +17,8 @@ cargo run -p beebeeb-drive-rune
 # Headless snapshot
 cargo run -- --snap DW-0401.png --scene DW-0401 --size 1278x798 --scale 2 --theme light
 
-# Tests
-cargo test -p beebeeb-drive-rune
+# Tests (each once; `cargo test` runs the whole suite three times)
+bash ../../scripts/native-rune-test.sh /tmp/native-test.log
 ```
 
 ## The frame gate

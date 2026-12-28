@@ -159,11 +159,8 @@ impl StateDb {
     /// Whether the placeholder of an online-only file may hold bytes: a fetch recorded some, or nobody can say.
     pub fn may_hold_fetched_bytes(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND fetched_min_version != 0)",
-            params![file_id],
-            |row| row.get(0),
-        )
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND fetched_min_version != 0)")?
+            .query_row(params![file_id], |row| row.get(0))
     }
 
     /// A streamed download ended whole: its candidate, recorded under `placeholder_hash` before its first byte, gets

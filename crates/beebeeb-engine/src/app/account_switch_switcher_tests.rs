@@ -256,3 +256,123 @@ fn account_switch_an_edit_made_while_it_runs_refuses_it() {
     assert_eq!(pc.listed(), vec![(A.to_string(), true)]);
     assert!(pc.engine.has_session(), "still signed in");
 }
+
+/// A waits in the list and B is in use; A signs out while the credential store removes no key.
+fn a_signed_out_with_its_key_kept() -> Pc {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    pc.engine.stores.refuse_key_deletes(true);
+    assert_eq!(pc.engine.sign_out_parked_account(A), Ok(()));
+    assert_eq!(pc.listed(), vec![(B.to_string(), true)], "A left the list");
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()), "the store kept A's key");
+    assert!(pc.note().exists());
+    pc
+}
+
+impl Pc {
+    fn note(&self) -> std::path::PathBuf {
+        self.engine.config.state_dir.join("accounts-to-forget")
+    }
+}
+
+/// The next start removes the key the store kept; the account in use is untouched.
+#[test]
+fn account_switch_the_next_start_removes_what_the_store_kept() {
+    let pc = a_signed_out_with_its_key_kept();
+
+    pc.engine.restore();
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()), "refused again");
+    assert!(pc.note().exists(), "the note waits for the next start");
+
+    pc.engine.stores.refuse_key_deletes(false);
+    pc.engine.restore();
+    assert_eq!(pc.kept_key(A), None);
+    assert!(!pc.note().exists());
+    assert_eq!(pc.token(), Some(format!("token-of-{B}")));
+    assert_eq!(pc.working_key(), Some(B_KEY.to_vec()));
+    assert_eq!(pc.kept_key(B), Some(B_KEY.to_vec()));
+}
+
+/// A signs in again before the next start: its key stays.
+#[test]
+fn account_switch_an_account_that_signed_in_again_keeps_its_key() {
+    let pc = a_signed_out_with_its_key_kept();
+    pc.engine.stores.refuse_key_deletes(false);
+    pc.engine.add_another_account().unwrap();
+    pc.engine.drop_account_to_forget(A);
+    assert!(!pc.note().exists());
+    pc.first_sign_in(A, &A_KEY);
+
+    pc.engine.restore();
+
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()));
+    assert_eq!(pc.working_key(), Some(A_KEY.to_vec()));
+}
+
+/// A note that names the account in use only goes.
+#[test]
+fn account_switch_a_note_never_takes_the_key_of_the_account_in_use() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    assert!(pc.engine.note_account_to_forget(A));
+
+    pc.engine.restore();
+
+    assert_eq!(pc.token(), Some(format!("token-of-{A}")));
+    assert_eq!(pc.working_key(), Some(A_KEY.to_vec()));
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()));
+    assert!(!pc.note().exists());
+}
+
+/// A note that names an account waiting with its session only goes: it still switches in.
+#[test]
+fn account_switch_a_note_never_takes_the_key_of_an_account_that_waits() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    assert!(pc.engine.note_account_to_forget(A));
+
+    pc.engine.restore();
+
+    assert!(!pc.note().exists());
+    let gate = pc.engine.switch_account(A).unwrap();
+    pc.is_current_without_the_twelve_words(A, &A_KEY, gate);
+}
+
+/// Without a note a start removes nothing.
+#[test]
+fn account_switch_a_start_without_a_note_changes_nothing() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    let items = pc.engine.stores.len();
+
+    pc.engine.restore();
+
+    assert_eq!(pc.engine.stores.len(), items);
+    assert_eq!(pc.listed(), vec![(B.to_string(), true), (A.to_string(), false)]);
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()));
+    assert_eq!(pc.kept_key(B), Some(B_KEY.to_vec()));
+    assert!(!pc.note().exists());
+}
+
+/// The sign-out of the account in use that the store broke off says so, and Try again finishes it.
+#[test]
+fn account_switch_a_sign_out_that_broke_off_is_finished_by_try_again() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.stores.refuse_key_deletes(true);
+    assert!(pc.engine.sign_out_keeping_local_data().is_err());
+    assert_eq!(pc.engine.gate(), GateState::KeyStoreUnavailable);
+    assert!(pc.engine.sign_out_is_unfinished());
+
+    pc.engine.stores.refuse_key_deletes(false);
+    assert_eq!(pc.engine.recheck_gate(), GateState::SignedOut);
+    assert!(!pc.engine.sign_out_is_unfinished());
+    assert_eq!(pc.working_key(), None);
+    assert_eq!(pc.kept_key(A), None);
+}

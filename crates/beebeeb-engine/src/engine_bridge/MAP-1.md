@@ -46,8 +46,8 @@ Modules 1–45, sorted by path.
 | `parent_trashed.rs` | 0.9.3: queued changes whose folder is in the Trash. | — |
 | `partly_edited.rs` | A file that is only partly on this PC (Windows): which version its bytes are of, what may still be put into it, and what becomes of a change | — |
 | `photo_dates_tests.rs` | fa2-photos: the dates of a photo's row. | — |
+| `photo_days.rs` | The day each photo was taken, for rows that were here before `files.photo_taken_at` was: read from the encrypted record of the file that thi | — |
 | `put_back.rs` | 0.9.5: a move out of the system's Trash. | — |
 | `range_fetch.rs` | LD-0105 W2: what a Windows range session needs from the engine before it starts, and what the engine records once it ended whole. | — |
 | `refused_deletes.rs` | 0.9.4: a delete that ends without being sent: the item is here again, it is listed (`state_db/refused_deletes.rs`), and the person is told. | — |
 | `release_refused.rs` | 0.9.4, at the engine's start, once each time an older version ran (`state_db/release_refused.rs`): the uploads and new folders it stopped fo | — |
-| `restore_elsewhere_tests.rs` | Task 2538 (engine part): a version restored on another device reaches this PC with its version number, and a versionless update never stamps | — |

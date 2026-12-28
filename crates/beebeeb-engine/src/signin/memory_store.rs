@@ -59,6 +59,11 @@ impl MemoryCredentials {
         self.1.lose_key_writes.store(lose, Ordering::SeqCst);
     }
 
+    /// From now on no vault key can be removed (reads and writes still work), or can again.
+    pub fn refuse_key_deletes(&self, refuse: bool) {
+        self.1.refuse_key_deletes.store(refuse, Ordering::SeqCst);
+    }
+
     /// From now on a session token write is refused with `words` as the error's text (a platform error can name what
     /// it touched), or (`None`) is kept again.
     pub fn refuse_token_writes(&self, words: Option<&str>) {
@@ -75,6 +80,8 @@ struct Probes {
     key_reads: AtomicUsize,
     /// A vault key write answers `Ok` and keeps nothing.
     lose_key_writes: AtomicBool,
+    /// Reads and writes work, a vault key's removal is refused.
+    refuse_key_deletes: AtomicBool,
     /// A session token write is refused with these words.
     refuse_token_writes: Mutex<Option<String>>,
 }
@@ -137,6 +144,9 @@ impl AuthSecretStore for MemoryStore {
         self.load("vault-key").map(SecretBytes::new).transpose()
     }
     fn delete_wrapped_master_key(&self) -> AuthResult<()> {
+        if self.all.1.refuse_key_deletes.load(Ordering::SeqCst) {
+            return Err(AuthStoreError::Backend("the test store refuses key deletes".to_string()));
+        }
         self.delete("vault-key")
     }
     fn save_account_email(&self, email: &str) -> AuthResult<()> {

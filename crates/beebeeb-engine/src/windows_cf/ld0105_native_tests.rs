@@ -31,7 +31,7 @@ impl QaRoot {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("qa-root");
         std::fs::create_dir(&root).unwrap();
-        crate::windows_cf::register_sync_root_with(&root, &crate::windows_cf::QA_PROVIDER, hydration).unwrap();
+        crate::windows_cf::register_test_sync_root_with(&root, hydration).unwrap();
         QaRoot {
             _dir: Some(dir),
             root,

@@ -27,6 +27,15 @@ fn rename_holds_folder_conn(conn: &Connection, file_id: &str, server_parent: Opt
     })
 }
 
+/// The rows at one place, as [`StateDb::file_row_seen_by_path`] read them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSeen {
+    /// Another one after any write to any of them. Valid within this process only.
+    pub stamp: u64,
+    /// The size, when the one row here is a live, online-only file that no fetch wrote into.
+    pub online_only: Option<i64>,
+}
+
 /// [`StateDb::shared_item_waits`] of the item `?1`.
 const SHARED_ITEM_WAITS_SQL: &str = "(EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
     OR EXISTS (
@@ -605,7 +614,8 @@ impl StateDb {
     pub fn has_unknown_orphan(&self, path: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(conn
-            .query_row("SELECT 1 FROM unknown_orphans WHERE path = ?1", params![path], |_| Ok(()))
+            .prepare_cached("SELECT 1 FROM unknown_orphans WHERE path = ?1")?
+            .query_row(params![path], |_| Ok(()))
             .optional()?
             .is_some())
     }
@@ -688,20 +698,39 @@ impl StateDb {
     /// 0.9.3: of both slash shapes, as [`Self::file_rows_at_path`] reads them: a live row in one hides nothing in it, and
     /// with trashed rows only, every one counts.
     pub fn file_row_stamp_by_path(&self, path: &str) -> Result<Option<u64>> {
+        Ok(self.file_row_seen_by_path(path)?.map(|seen| seen.stamp))
+    }
+    /// [`Self::file_row_stamp_by_path`], and from the same rows whether an online-only file alone is there ([`RowSeen`]).
+    pub fn file_row_seen_by_path(&self, path: &str) -> Result<Option<RowSeen>> {
         use rusqlite::types::ValueRef;
         use std::hash::{Hash, Hasher};
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(FILE_ROW_BY_PATH_SQL)?;
         let status_at = stmt.column_index("status")?;
+        let kind_at = stmt.column_index("item_kind")?;
+        let fetched_at = stmt.column_index("fetched_min_version")?;
+        let size_at = stmt.column_index("size_bytes")?;
         let mut trashed = std::collections::hash_map::DefaultHasher::new();
         let mut found_trashed = false;
         for candidate in [path.to_string(), toggled_slash(path)] {
             let mut rows = stmt.query(params![candidate])?;
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             let (mut found, mut live) = (false, false);
+            let mut online_only = None;
             while let Some(row) = rows.next()? {
+                let status = row.get_ref(status_at)?.as_str().ok();
+                let alone = !found && !found_trashed;
+                online_only = if alone
+                    && status == Some(FileStatus::CloudOnly.as_str())
+                    && row.get_ref(kind_at)?.as_str().ok() == Some(ItemKind::File.as_str())
+                    && row.get_ref(fetched_at)?.as_i64().ok() == Some(0)
+                {
+                    row.get_ref(size_at)?.as_i64().ok()
+                } else {
+                    None
+                };
                 found = true;
-                live |= row.get_ref(status_at)?.as_str().ok() != Some(FileStatus::Trashing.as_str());
+                live |= status != Some(FileStatus::Trashing.as_str());
                 for column in 0..row.as_ref().column_count() {
                     match row.get_ref(column)? {
                         ValueRef::Null => 0u8.hash(&mut hasher),
@@ -713,14 +742,20 @@ impl StateDb {
                 }
             }
             if live {
-                return Ok(Some(hasher.finish()));
+                return Ok(Some(RowSeen {
+                    stamp: hasher.finish(),
+                    online_only,
+                }));
             }
             if found {
                 found_trashed = true;
                 hasher.finish().hash(&mut trashed);
             }
         }
-        Ok(found_trashed.then(|| trashed.finish()))
+        Ok(found_trashed.then(|| RowSeen {
+            stamp: trashed.finish(),
+            online_only: None,
+        }))
     }
     /// The places (path without its outer slashes, and whether it is a folder) that more than one live row holds, in one
     /// read: a row at any other place cannot share its exact path (`case_place::shares_its_exact_path`), so a listing
@@ -1233,10 +1268,7 @@ impl StateDb {
     /// keys, so its newest `limit` files are among these. Read through `idx_files_modified_at`, not by loading every row.
     pub fn newest_file_rows(&self, limit: usize) -> Result<Vec<(FileEntry, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE item_kind != 'folder'
-             ORDER BY modified_at DESC, path ASC LIMIT ?1"
-        ))?;
+        let mut stmt = conn.prepare_cached(&newest_file_rows_sql())?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], file_overview_row)?;
         rows.collect()
     }
@@ -1484,8 +1516,9 @@ impl StateDb {
         })?;
         rows.collect()
     }
-    /// Remove everything that is here of the shares that are not in `active_shared_root_ids`, the changes that were not
-    /// sent too: on a Mac the system has its own copy of those. Elsewhere the refresh calls `purge_ended_shares`.
+    /// For tests: everything that is here of the shares that are not in `active_shared_root_ids` goes, the changes that were
+    /// not sent too. The refresh calls `purge_ended_shares`, which keeps those.
+    #[cfg(test)]
     pub fn purge_revoked_shared_content(&self, active_shared_root_ids: &[String]) -> Result<Vec<RevokedSharedCache>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1574,30 +1607,28 @@ pub(super) fn purge_shared_rows_conn(conn: &Connection, rows: &[RevokedSharedCac
     Ok(())
 }
 
-/// This connection's note of its own changes to the columns the heartbeat's numbers come from: a TEMP counter and TEMP
-/// triggers, gone with the connection and never written to the database file.
-const FILES_MARK_SQL: &str = "
-    CREATE TEMP TABLE IF NOT EXISTS files_mark (n INTEGER NOT NULL);
-    INSERT INTO temp.files_mark SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.files_mark);
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_insert AFTER INSERT ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_delete AFTER DELETE ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_update AFTER UPDATE OF status, size_bytes, item_kind ON main.files
-        BEGIN UPDATE files_mark SET n = n + 1; END;";
+/// [`StateDb::newest_file_rows`]. The plus keeps SQLite from `idx_files_totals`, which holds every file.
+pub(super) fn newest_file_rows_sql() -> String {
+    format!(
+        "SELECT {FILE_OVERVIEW_COLUMNS} FROM files WHERE +item_kind != 'folder'
+         ORDER BY modified_at DESC, path ASC LIMIT ?1"
+    )
+}
+
+/// The sums of [`StateDb::file_totals_since`], per status.
+/// TOTAL, not SUM: absurd sizes saturate at the integer's maximum instead of failing the query.
+pub(super) const FILE_TOTALS_SQL: &str = "SELECT status, COUNT(*), CAST(TOTAL(MAX(size_bytes, 0)) AS INTEGER)
+     FROM files WHERE item_kind <> 'folder' GROUP BY status";
 
 impl super::StateDb {
     /// The heartbeat's numbers, folders left out: `[synced, total, in flight, bytes synced, bytes total]`, summed in
-    /// SQL (no row leaves SQLite). `None`: nothing that moves them changed since the call that wrote `seen`. This
-    /// connection's changes bump the TEMP counter; another connection's commit moves `data_version`.
-    pub(crate) fn file_totals_since(&self, seen: &mut Option<(i64, i64)>) -> super::Result<Option<[i64; 5]>> {
+    /// SQL from `idx_files_totals` alone (no row leaves SQLite). `None`: nothing that moves them changed since the call
+    /// that wrote `seen` (`files_mark.rs`).
+    pub(crate) fn file_totals_since(&self, seen: &mut Option<i64>) -> super::Result<Option<[i64; 5]>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        // Inside an open write batch a rollback would take the counter back: answer, but remember nothing.
+        // Inside an open write batch a rollback would take the number back: answer, but remember nothing.
         let mark = if conn.is_autocommit() {
-            conn.execute_batch(FILES_MARK_SQL)?;
-            let others = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            let own = conn.query_row("SELECT n FROM temp.files_mark", [], |row| row.get(0))?;
-            Some((others, own))
+            super::files_mark::read_conn(&conn)?
         } else {
             None
         };
@@ -1605,11 +1636,7 @@ impl super::StateDb {
             return Ok(None);
         }
         let [mut synced, mut total, mut in_flight, mut bytes_synced, mut bytes_total] = [0i64; 5];
-        // TOTAL, not SUM: absurd sizes saturate at the integer's maximum instead of failing the query.
-        let mut stmt = conn.prepare_cached(
-            "SELECT status, COUNT(*), CAST(TOTAL(MAX(size_bytes, 0)) AS INTEGER)
-             FROM files WHERE item_kind <> 'folder' GROUP BY status",
-        )?;
+        let mut stmt = conn.prepare_cached(FILE_TOTALS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let status: String = row.get(0)?;

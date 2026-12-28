@@ -742,6 +742,15 @@ impl Ui {
         self.relayout();
     }
 
+    /// The message's time is over (`shell::message_clock`): it goes, and with it the bar of the photo just moved to
+    /// Trash, which shows only while Undo is offered. Ctrl+Z keeps what it can bring back.
+    pub(crate) fn message_over(&mut self) {
+        self.toast = None;
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.gone = None;
+        }
+    }
+
     /// What the top bar and the strip show: the open photo, or the one just trashed while
     /// Undo is offered.
     pub fn viewing(&self) -> Option<Viewing> {

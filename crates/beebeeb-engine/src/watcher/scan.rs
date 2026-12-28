@@ -60,6 +60,21 @@ impl DiskStamp {
         Some(self.inode_and_change.0)
     }
 
+    /// The entry is a placeholder and not all of its bytes are on this PC, as its folder's listing says. Asked only of a
+    /// stamp from a listing. Always `false` off Windows.
+    pub fn is_online_only(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+            const REPARSE_POINT: u32 = 0x400;
+            self.attributes & RECALL_ON_DATA_ACCESS != 0 && self.attributes & REPARSE_POINT != 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// The file is as `seen` recorded it. On Windows a stamp without its identity is never unchanged.
     pub fn unchanged_since(&self, seen: &DiskStamp) -> bool {
         self.unchanged_on(seen, cfg!(target_os = "windows"))
@@ -313,11 +328,50 @@ fn filetime(ticks: i64) -> Option<std::time::SystemTime> {
     }
 }
 
-/// 0.9.5: which item the entry of each settled file names, by the file id of the listing. Once the entry is deleted nothing
-/// on this PC says it any more, and the row at its place can be another item's: a copy that was left behind, or two items
-/// of one name.
+/// The key of a settled file: a number for its path, which no path can be read back from. Two paths may share one:
+/// what is kept under it carries the file id and the change time, so one never passes for the other.
+pub(super) fn path_key(path: &std::path::Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What the entry of a settled file is.
+enum Item {
+    /// An id of the usual form, 16 bytes; only when it prints back to exactly the same text.
+    Uuid([u8; 16]),
+    Other(Box<str>),
+    /// An ordinary file, and where it was seen.
+    Ordinary(Box<std::path::Path>),
+    /// An ordinary file seen at two places at once (a hard link): never handled as deleted.
+    TwoPlaces,
+}
+
+impl Item {
+    /// The item `id`, in the least space that gives the same text back.
+    fn named(id: &str) -> Self {
+        match uuid::Uuid::parse_str(id) {
+            Ok(uuid) if uuid.hyphenated().to_string() == id => Self::Uuid(uuid.into_bytes()),
+            _ => Self::Other(id.into()),
+        }
+    }
+
+    /// The id as the entry names it; `None` for an ordinary file.
+    fn id(&self) -> Option<String> {
+        match self {
+            Self::Uuid(bytes) => Some(uuid::Uuid::from_bytes(*bytes).hyphenated().to_string()),
+            Self::Other(id) => Some(id.to_string()),
+            Self::Ordinary(_) | Self::TwoPlaces => None,
+        }
+    }
+}
+
+/// 0.9.5: which item the entry of each settled file names, by the file id of the listing, with the row stamp at its place
+/// then. Once the entry is deleted nothing on this PC says it any more, and the row at its place can be another item's: a
+/// copy that was left behind, or two items of one name.
 #[derive(Default)]
-pub(super) struct Entries(HashMap<u64, (u64, Option<String>)>);
+pub(super) struct Entries(HashMap<u64, (u64, Item)>);
 
 impl Entries {
     /// `file` was found settled with the listing `disk` and the row stamp `row`. An entry is asked once a run, and again
@@ -325,29 +379,90 @@ impl Entries {
     pub(super) fn saw(&mut self, file: &std::path::Path, disk: &DiskStamp, row: u64) {
         use crate::unknown_check::{EntryIdentity, entry_identity_at};
         let Some(id) = disk.entry_id() else { return };
-        if self.0.get(&id).is_some_and(|(seen, item)| *seen == row && item.is_some()) {
+        if self.knows(disk, row) || matches!(self.0.get(&id), Some((_, Item::TwoPlaces))) {
             return;
         }
-        match entry_identity_at(file) {
-            EntryIdentity::Names(item) => self.0.insert(id, (row, Some(item))),
-            EntryIdentity::NotPlaceholder => self.0.insert(id, (row, None)),
-            EntryIdentity::Nameless | EntryIdentity::Unreadable => self.0.remove(&id),
+        let item = match entry_identity_at(file) {
+            EntryIdentity::Names(item) => Item::named(&item),
+            EntryIdentity::NotPlaceholder => match self.0.get(&id) {
+                Some((_, Item::Ordinary(before))) if **before != *file && !is_gone(before) => Item::TwoPlaces,
+                _ => Item::Ordinary(file.into()),
+            },
+            EntryIdentity::Nameless | EntryIdentity::Unreadable => {
+                self.0.remove(&id);
+                return;
+            }
         };
+        self.0.insert(id, (row, item));
     }
 
-    /// The item the entry of the file `id` named while the row stamp at its place was `row`; `Some(None)`: it was an
-    /// ordinary file. `None`: not known.
-    fn item(&self, id: u64, row: u64) -> Option<Option<&str>> {
-        self.0.get(&id).filter(|(seen, _)| *seen == row).map(|(_, item)| item.as_deref())
+    /// Whether the entry listed as `disk` was asked while the row stamp at its place was `row`, and named an item.
+    pub(super) fn knows(&self, disk: &DiskStamp, row: u64) -> bool {
+        disk.entry_id()
+            .and_then(|id| self.0.get(&id))
+            .is_some_and(|(seen, item)| *seen == row && matches!(item, Item::Uuid(_) | Item::Other(_)))
+    }
+
+    /// The id the entry of the file `file` named; `None`: it was an ordinary file, or it is not known.
+    pub(super) fn id_of(&self, file: u64) -> Option<String> {
+        self.0.get(&file)?.1.id()
     }
 
     /// The files that are gone from `settled` are forgotten, once they are many.
-    fn sweep(&mut self, settled: &HashMap<PathBuf, (DiskStamp, u64)>) {
+    fn sweep(&mut self, settled: &HashMap<u64, (DiskStamp, u64)>) {
         if self.0.len() > 2 * settled.len() + 10_000 {
             let known: std::collections::HashSet<u64> =
                 settled.values().filter_map(|(disk, _)| disk.entry_id()).collect();
             self.0.retain(|id, _| known.contains(id));
         }
+    }
+}
+
+/// Which files a walk settles from their listing and their row alone, without a look at the file itself: online-only files
+/// whose row says the same. It is what `classify_local_path_verdict` finds for them, without its opens.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ByListing {
+    /// The walk goes over the whole tree, and an earlier one learned the place of every item.
+    plain_walk: bool,
+    /// Some place waits for a rename or for the removal of an original: each path is asked.
+    waits: bool,
+}
+
+impl ByListing {
+    /// Asked once, before the walk. `whole`: it goes over the whole tree.
+    pub(super) fn before_walk(db: &crate::state_db::StateDb, whole: bool) -> Self {
+        Self {
+            plain_walk: whole && db.places_known().unwrap_or(false),
+            waits: db.any_place_waits().unwrap_or(true),
+        }
+    }
+
+    /// The same once this walk found a rename itself.
+    pub(super) fn or_waits(self, waits: bool) -> Self {
+        Self {
+            waits: self.waits || waits,
+            ..self
+        }
+    }
+
+    /// Whether the file at `rel`, `len` long in its listing, is settled. `listed_online_only`:
+    /// [`DiskStamp::is_online_only`]; `row_online_only`: [`crate::state_db::RowSeen::online_only`]. Every doubt is a no.
+    pub(super) fn settles(
+        &self,
+        db: &crate::state_db::StateDb,
+        rel: &str,
+        listed_online_only: bool,
+        len: u64,
+        row_online_only: Option<i64>,
+    ) -> bool {
+        self.plain_walk
+            && listed_online_only
+            && row_online_only.is_some_and(|size| i64::try_from(len) == Ok(size))
+            && !crate::engine_bridge::is_ignored_finder_name(rel.rsplit('/').next().unwrap_or(rel))
+            && (!self.waits
+                || (matches!(db.is_kept_original_pending(rel), Ok(false))
+                    && matches!(db.is_vacated_by_pending_rename(rel), Ok(None))
+                    && matches!(db.is_old_place_vacated_by_pending_rename(rel), Ok(None))))
     }
 }
 
@@ -358,9 +473,15 @@ impl Entries {
 /// [`FULL_RECHECK_INTERVAL`].
 #[derive(Default)]
 pub struct ScanMemo {
-    pub(super) settled: HashMap<PathBuf, (DiskStamp, u64)>,
+    /// Under the [`path_key`] of each place: the whole paths of a large library take far more memory.
+    pub(super) settled: HashMap<u64, (DiskStamp, u64)>,
     /// 0.9.5: the item each of their entries names.
     pub(super) entries: Entries,
+    /// The folders with files that were settled from their listing, whose entries are still to be asked which item they
+    /// name ([`ask_entries`]).
+    pub(super) to_ask: std::collections::BTreeSet<PathBuf>,
+    /// The folder [`ask_entries`] is in, and the last name it asked there.
+    asking: Option<(PathBuf, std::ffi::OsString)>,
     /// R3: untracked placeholders recorded once for the mark retry, with the listing seen then; a later
     /// pass with the same listing does not classify them again.
     pub(super) untracked: HashMap<PathBuf, DiskStamp>,
@@ -446,7 +567,8 @@ pub(super) async fn scan_loop(
     let mut feed: Option<Gathered> = None;
     let mut last_tick = std::time::SystemTime::now();
     set_changes_pending(false);
-    local_folders::start();
+    // Lives as long as this loop: the placeholder pass waits only for a journal that somebody reads.
+    let journal = local_folders::start(&sync_root);
     loop {
         // Wait one interval OR a shutdown signal. We sleep FIRST so the very
         // first scan happens one interval after startup — by then the initial
@@ -473,10 +595,18 @@ pub(super) async fn scan_loop(
             }
             let Some(mut gathering) = feed.take() else { continue };
             let noting = std::mem::take(&mut memo);
+            let reading = journal.begins();
+            let bridge_for_places = bridge.clone();
+            let root_for_places = sync_root.clone();
             match tokio::task::spawn_blocking(move || {
                 gathering.gather();
                 // 0.9.5: from now until the scan handles it, the placeholder pass does not make a deleted file again.
-                hold_deleted(&last_places(&noting, gathering.deleted()));
+                hold_deleted(&last_places(
+                    &bridge_for_places,
+                    &root_for_places,
+                    &noting,
+                    gathering.deleted(),
+                ));
                 (noting, gathering)
             })
             .await
@@ -490,6 +620,8 @@ pub(super) async fn scan_loop(
                     }
                     // What went while the scan ran is known now.
                     local_folders::set_scan_runs(false);
+                    // After `note`: the folders this reading named are held before the placeholder pass goes on.
+                    journal.taken(reading);
                     feed = Some(gathered);
                 }
                 // As for a scan: the memo and the feed are lost, with the changes and the deletes it held. The next pass
@@ -553,7 +685,8 @@ pub(super) async fn scan_loop(
 /// dc-166: one tick of [`scan_loop`]. A full walk when the backstop is due ([`FULL_RECHECK_INTERVAL`]),
 /// when the last pass owes one, when the enabled backup folders changed, or when `feed` cannot say what
 /// changed; otherwise only what `feed` named plus the files left to ask again, and, when that is nothing,
-/// no pass at all: an idle tick opens no file under the sync root.
+/// no pass at all: an idle tick opens no file under the sync root, except the entries still to be asked after a walk
+/// ([`ask_entries`]).
 pub fn scan_tick(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -618,6 +751,8 @@ pub fn scan_tick(
                 opened_count = memo.classified + memo.folders_opened,
                 "enumeration scan: full walk ended"
             );
+            // What the walk held is dropped; `scan_loop` runs this off the async workers.
+            crate::give_back::after("walk");
         }
         return;
     }
@@ -630,39 +765,97 @@ pub fn scan_tick(
         memo.classified = 0;
         memo.skipped = 0;
         memo.visited = 0;
-        return memo.folders.settle(bridge, sync_root, false);
+        memo.folders.settle(bridge, sync_root, false);
+        return ask_entries(memo);
     }
     run_scan(bridge, sync_root, memo, Some(&paths));
     memo.folders.settle(bridge, sync_root, false);
+    ask_entries(memo);
 }
 
-/// 0.9.5: where the last passes saw the files `gone` (file ids of the listing). More than one place for a hard link, or a
-/// file renamed since.
-fn last_places(memo: &ScanMemo, gone: &std::collections::BTreeSet<u64>) -> HashMap<u64, Vec<PathBuf>> {
-    let mut places: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    if gone.is_empty() {
-        return places;
-    }
-    for (path, (disk, _)) in &memo.settled {
-        if let Some(file) = disk.entry_id().filter(|file| gone.contains(file)) {
-            places.entry(file).or_default().push(path.clone());
+/// How many entries one tick asks which item they name; the next tick goes on after the last one.
+const ENTRIES_ASKED_PER_TICK: usize = 1_000;
+
+/// Asks some of the online-only files that a walk settled from their listing which item their entry names, so that a
+/// delete nobody told of can be tied to its item ([`handle_deleted`]). A folder that cannot be listed is left out: a later
+/// walk that settles files in it names it again.
+fn ask_entries(memo: &mut ScanMemo) {
+    let mut asked = 0usize;
+    while asked < ENTRIES_ASKED_PER_TICK {
+        let (folder, mut last) = match memo.asking.take() {
+            Some((folder, last)) => (folder, Some(last)),
+            None => match memo.to_ask.pop_first() {
+                Some(folder) => (folder, None),
+                None => return,
+            },
+        };
+        let Ok(mut listed) = list_dir(&folder) else { continue };
+        // By name, so a folder of any size goes on after the last one asked, also when that one named no item.
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let from = last.as_ref().map_or(0, |last| listed.partition_point(|entry| entry.name <= *last));
+        for entry in listed.drain(from..) {
+            if entry.kind != ListedKind::File || !entry.stamp.is_online_only() {
+                continue;
+            }
+            let path = folder.join(&entry.name);
+            let Some((seen, row)) = memo.settled.get(&path_key(&path)) else { continue };
+            if !entry.stamp.unchanged_since(seen) || memo.entries.knows(&entry.stamp, *row) {
+                continue;
+            }
+            if asked == ENTRIES_ASKED_PER_TICK {
+                memo.asking = last.map(|last| (folder, last));
+                return;
+            }
+            memo.entries.saw(&path, &entry.stamp, *row);
+            asked += 1;
+            last = Some(entry.name);
         }
     }
-    places
+}
+
+/// 0.9.5: where the last passes saw the files `gone` (file ids of the listing), one place each. A file whose place is not
+/// certain is left out.
+pub(super) fn last_places(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    memo: &ScanMemo,
+    gone: &std::collections::BTreeSet<u64>,
+) -> HashMap<u64, PathBuf> {
+    gone.iter()
+        .filter_map(|file| Some((*file, last_place(bridge, sync_root, memo, *file)?)))
+        .collect()
+}
+
+/// The place of an item's entry comes from its row (a placeholder has no hard link, so there is one), an ordinary file's
+/// is where it was seen. It counts only when this very file was settled there, with the row its entry was asked with.
+fn last_place(bridge: &EngineBridge, sync_root: &std::path::Path, memo: &ScanMemo, file: u64) -> Option<PathBuf> {
+    use crate::engine_bridge::{entry_place, item_id_of};
+    let (row, item) = memo.entries.0.get(&file)?;
+    let place = match item {
+        Item::Uuid(_) | Item::Other(_) => {
+            let db = bridge.db();
+            let entry = db.get_file(&item_id_of(db, &item.id()?).ok()?).ok()??;
+            entry_place(db, sync_root, &entry.file_id, &entry.path)?
+        }
+        Item::Ordinary(path) => path.to_path_buf(),
+        Item::TwoPlaces => return None,
+    };
+    let (disk, seen) = memo.settled.get(&path_key(&place))?;
+    (disk.entry_id() == Some(file) && seen == row).then_some(place)
 }
 
 /// The placeholder pass makes nothing at `places` until the scan handled them. Not where the delete was told already: the
 /// scan drops that one, and what comes back there need not wait.
-fn hold_deleted(places: &HashMap<u64, Vec<PathBuf>>) {
-    let waiting = places.values().flatten().filter(|path| !delete_was_told(path));
+fn hold_deleted(places: &HashMap<u64, PathBuf>) {
+    let waiting = places.values().filter(|path| !delete_was_told(path));
     local_folders::hold_deletes(waiting.map(|path| suppression::key(path)).collect());
 }
 
 /// 0.9.5: the change journal says that the files `gone` were deleted, or went to the Recycle Bin. One whose event never
 /// came is handled as if it had, but only when it is certain which item that was and that it is gone:
 ///
-/// - the row at its place is as the last pass saw it with this very file there, and at no other place it had (a hard
-///   link);
+/// - the row at its place is as the last pass saw it with this very file there, and it was not seen at two places
+///   at once (a hard link);
 /// - nothing is at that place now, and the folder it was in is there;
 /// - its entry named the item, or it was an ordinary file and one item alone, with its content here, has that place;
 /// - no event told of a delete there, and the engine removed nothing there.
@@ -674,21 +867,16 @@ fn handle_deleted(
     memo: &ScanMemo,
     gone: &std::collections::BTreeSet<u64>,
 ) {
-    let places = last_places(memo, gone);
+    let places = last_places(bridge, sync_root, memo, gone);
     hold_deleted(&places);
-    for (file, paths) in &places {
-        let mut as_seen = paths.iter().filter_map(|path| {
-            let seen = memo.settled.get(path)?.1;
-            let rel = crate::engine_bridge::relative_db_path(sync_root, path)?;
-            (row_stamp_at(bridge.db(), &rel) == Some(seen)).then_some((path, rel, seen))
-        });
-        let (Some((path, rel, row)), None) = (as_seen.next(), as_seen.next()) else {
-            continue;
-        };
-        if !left_its_folder(sync_root, path) {
+    for (file, path) in &places {
+        // The place counted, so this is the row stamp its entry was asked with too.
+        let Some((_, seen)) = memo.settled.get(&path_key(path)) else { continue };
+        let Some(rel) = crate::engine_bridge::relative_db_path(sync_root, path) else { continue };
+        if row_stamp_at(bridge.db(), &rel) != Some(*seen) || !left_its_folder(sync_root, path) {
             continue;
         }
-        let Some(item) = memo.entries.item(*file, row) else { continue };
+        let item = memo.entries.id_of(*file);
         if item.is_none() && !one_item_with_content_at(bridge, &rel) {
             continue;
         }
@@ -698,16 +886,19 @@ fn handle_deleted(
             continue;
         }
         bridge.trash_hold.delete_arrived();
-        handle_delete_with(bridge, sync_root, path, item, ProtectionCheck::Check);
+        handle_delete_with(bridge, sync_root, path, item.as_deref(), ProtectionCheck::Check);
     }
     local_folders::hold_deletes(Default::default());
 }
 
+/// Whether nothing is at `path` for certain.
+fn is_gone(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Whether nothing is at `path` for certain, while the folder it was in and the sync folder are there.
 fn left_its_folder(sync_root: &std::path::Path, path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && path.parent().is_some_and(|folder| folder.is_dir())
-        && sync_root.is_dir()
+    is_gone(path) && path.parent().is_some_and(|folder| folder.is_dir()) && sync_root.is_dir()
 }
 
 /// Whether one item alone, a file whose content is on this PC, has its place at `rel`.

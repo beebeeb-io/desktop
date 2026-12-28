@@ -184,3 +184,237 @@ async fn populate_early_placeholders_for_a_folder_exist_before_the_pull_ends() {
     assert_eq!(s.create_errors + s.ensure_dir_errors + s.name_check_errors, 0, "{s:?}");
     assert_eq!(s.created + s.already_existed, total, "{s:?}");
 }
+
+#[test]
+fn a_folder_that_went_is_made_again_only_after_the_journal_was_read() {
+    let r = Root::new();
+    track(&r.db, "gone", ItemKind::Folder);
+    track(&r.db, "gone/a.txt", ItemKind::File);
+    let (folder, file) = (r.root.join("gone"), r.root.join("gone\\a.txt"));
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+
+    let journal = crate::watcher::follow_the_journal_for_test(&r.root);
+    std::fs::remove_dir_all(&folder).unwrap();
+    // Nobody read the journal since: the folder may have been deleted, so it waits, however often the pass looks.
+    for look in 0..2 {
+        let s = populate_placeholders(&r.db, &r.root, &mut memo);
+        assert_eq!((s.created, s.deferred), (0, 2), "look {look}: {s:?}");
+        assert!(!folder.exists(), "look {look}: nothing is made");
+    }
+    // The journal was read, and named no folder: both come back.
+    journal.taken(journal.begins());
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+
+    // No loop reads the journal: there is nothing to wait for.
+    drop(journal);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+}
+
+/// The row `file_id` at `path` from now on, with no line that says where its entry is.
+fn rename_row(db: &StateDb, file_id: &str, path: &str) {
+    let mut row = db.get_file(file_id).unwrap().unwrap();
+    row.path = path.into();
+    db.upsert_file(&row).unwrap();
+    db.forget_moved_place(file_id).unwrap();
+}
+
+#[test]
+fn an_entry_listed_in_another_case_is_skipped_on_the_second_pass() {
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let s = populate_placeholders(&r.db, &r.root, &mut PlacedMemo::default());
+    assert_eq!(s.created, 2, "{s:?}");
+    rename_row(&r.db, "a.txt", "A.TXT");
+
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.already_existed, s.create_calls), (2, 2, 0), "{s:?}");
+    // Only the name that differs from the row's own is kept as text.
+    assert_eq!((memo.placed.rows.len(), memo.placed.other_names.len()), (2, 1));
+    let listed = memo.placed.listed_name("a.txt", "A.TXT", "A.TXT");
+    assert_eq!(listed.as_deref(), Some(std::ffi::OsStr::new("a.txt")));
+
+    // The name is carried from pass to pass.
+    for look in 0..2 {
+        let s = populate_placeholders(&r.db, &r.root, &mut memo);
+        assert_eq!((s.visited, s.create_calls, s.created), (0, 0, 0), "look {look}: {s:?}");
+    }
+    // The listing decides, not the memory: an entry that is gone is made again.
+    std::fs::remove_file(r.root.join("a.txt")).unwrap();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.created), (1, 1), "{s:?}");
+}
+
+#[test]
+fn a_row_whose_path_changed_is_not_taken_for_placed() {
+    let mut placed = Placed::default();
+    placed.put("id", "dir/a.txt", "a.txt", std::ffi::OsStr::new("A.txt"));
+    assert!(placed.is_at("id", "dir/a.txt"));
+    assert!(!placed.is_at("id", "dir/b.txt") && !placed.is_at("other", "dir/a.txt"));
+    assert_eq!(placed.listed_name("id", "dir/b.txt", "b.txt"), None);
+    // Placed at its new path under its own name: the other name is gone.
+    placed.put("id", "dir/b.txt", "b.txt", std::ffi::OsStr::new("b.txt"));
+    assert_eq!(placed.listed_name("id", "dir/a.txt", "a.txt"), None);
+    let listed = placed.listed_name("id", "dir/b.txt", "b.txt");
+    assert_eq!(listed.as_deref(), Some(std::ffi::OsStr::new("b.txt")));
+    assert!(placed.other_names.is_empty());
+
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    populate_placeholders(&r.db, &r.root, &mut memo);
+    rename_row(&r.db, "a.txt", "c.txt");
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.visited, 1, "only the row with the new path is asked: {s:?}");
+}
+
+#[test]
+fn a_forgotten_row_is_asked_again() {
+    let r = Root::new();
+    track(&r.db, "a.txt", ItemKind::File);
+    track(&r.db, "b.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    populate_placeholders(&r.db, &r.root, &mut memo);
+    memo.placed.forget("a.txt");
+    assert!(!memo.placed.is_at("a.txt", "a.txt") && memo.placed.is_at("b.txt", "b.txt"));
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!((s.visited, s.already_existed, s.create_calls), (1, 1, 0), "{s:?}");
+    // Found, so placed again.
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.visited, 0, "{s:?}");
+}
+
+/// A cloud-only file in the folder row `parent`.
+fn track_in(db: &StateDb, parent: &str, rel: &str) {
+    let entry = FileEntry {
+        file_id: rel.into(),
+        path: rel.into(),
+        status: FileStatus::CloudOnly,
+        size_bytes: 1234,
+        modified_at: 1_700_000_000,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: Some(parent.into()),
+        item_kind: ItemKind::File,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.parent_id = Some(parent.into());
+        contract.item_kind = ItemKind::File;
+    })
+    .unwrap();
+}
+
+fn around(paths: &[&std::path::Path]) -> Scope {
+    Scope::Around(paths.iter().map(|path| path.to_path_buf()).collect())
+}
+
+/// A root with the folder `d`, the file `d/a.txt` and the file `top.txt`, all placed by a pass over everything.
+fn placed_root() -> (Root, PlacedMemo) {
+    let r = Root::new();
+    track(&r.db, "d", ItemKind::Folder);
+    track_in(&r.db, "d", "d/a.txt");
+    track(&r.db, "top.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    // Nothing was looked at yet: the few places asked for become everything.
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(!ran.narrow && !ran.retry && memo.is_whole, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("d\\a.txt")));
+    (r, memo)
+}
+
+#[test]
+fn a_path_no_row_can_answer_for_asks_for_everything() {
+    let (r, memo) = placed_root();
+    let rows = |path: &std::path::Path| rows_around(&r.db, &r.root, &memo, &[path.to_path_buf()].into());
+    let ids = |found: Option<RowsAround>| -> Vec<String> {
+        let mut ids: Vec<_> = found.expect("rows").rows.into_iter().map(|(row, _)| row.file_id).collect();
+        ids.sort();
+        ids
+    };
+    assert!(rows(&r.root.join("none\\x.txt")).is_none(), "a folder without a row");
+    assert!(rows(std::path::Path::new("C:\\elsewhere\\x.txt")).is_none(), "not in the sync folder");
+    assert_eq!(ids(rows(&r.root.join("d\\x.txt"))), ["d/a.txt"]);
+    assert_eq!(ids(rows(&r.root)), ["d", "top.txt"]);
+    assert_eq!(ids(rows(&r.root.join("d"))), ["d", "d/a.txt", "top.txt"]);
+
+    // A folder that was written: what is in it can have a new place.
+    r.db.set_status("d", FileStatus::Local).unwrap();
+    assert!(rows(&r.root.join("top.txt")).is_none());
+}
+
+#[test]
+fn a_pass_before_the_first_walk_ended_is_not_whole() {
+    let r = Root::new();
+    track(&r.db, "new.txt", ItemKind::File);
+    track(&r.db, "old.txt", ItemKind::File);
+    let mut memo = PlacedMemo::default();
+    // As while the walk is owed: only what came in since the start.
+    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, Some(["new.txt".to_string()].into()));
+    assert_eq!((s.created, s.whole), (1, false), "{s:?}");
+    assert!(!memo.is_whole);
+    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, None);
+    assert_eq!((s.created, s.whole), (1, true), "{s:?}");
+}
+
+#[test]
+fn a_written_row_is_looked_at_in_two_passes_and_one_written_since_is_kept() {
+    let (r, mut memo) = placed_root();
+    assert!(r.db.files_touched().unwrap().unwrap().ids.is_empty(), "the premise");
+    track(&r.db, "b.txt", ItemKind::File);
+    let (first, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(first.narrow && !first.retry && first.rows == 1, "{first:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("b.txt")));
+
+    // Written after the first pass read its rows, as during it.
+    track(&r.db, "c.txt", ItemKind::File);
+    let (second, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(second.narrow && second.rows == 2, "{second:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("c.txt")));
+    assert_eq!(r.db.files_touched().unwrap().unwrap().ids, ["c.txt"]);
+    let (third, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert_eq!((third.narrow, third.rows), (true, 1), "{third:?}");
+    assert!(r.db.files_touched().unwrap().unwrap().ids.is_empty());
+}
+
+#[test]
+fn a_pass_over_a_few_places_that_left_work_is_followed_by_one_over_everything() {
+    let (r, mut memo) = placed_root();
+    track(&r.db, "gone", ItemKind::Folder);
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
+    assert!(!ran.retry && memo.is_whole, "{ran:?}");
+
+    let journal = crate::watcher::follow_the_journal_for_test(&r.root);
+    std::fs::remove_dir(r.root.join("gone")).unwrap();
+    let (waits, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
+    assert!(waits.narrow && waits.retry && !memo.is_whole, "{waits:?}");
+    assert!(!r.root.join("gone").exists());
+    journal.taken(journal.begins());
+    let (all, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(!all.narrow && !all.retry, "{all:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("gone")));
+}
+
+#[test]
+fn what_went_comes_back_after_its_folder_alone_was_named() {
+    let (r, mut memo) = placed_root();
+    let file = r.root.join("d\\a.txt");
+    std::fs::remove_file(&file).unwrap();
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root.join("d")]));
+    assert!(ran.narrow && !ran.retry, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&file));
+
+    // A folder: with what is in it, so everything is looked at.
+    std::fs::remove_dir_all(r.root.join("d")).unwrap();
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
+    assert!(!ran.narrow, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&file));
+}

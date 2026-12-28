@@ -133,6 +133,22 @@ fn the_look_that_may_lock_is_known_before_it_is_asked() {
     assert!(lock.may_lock_at_this_look(true, early), "a gap is held");
     lock.away = None;
 
+    // No answer named the time: the shortest one the engine has counts.
+    assert_eq!(SHORTEST_LOCK, LockAfter::SHORTEST_AWAY);
+    let pressed = Some(Duration::from_secs(1));
+    let locks_at = lock.locks_at.take();
+    lock.due = None;
+    assert!(lock.may_lock_at_this_look(true, early), "ten minutes, and no time is known");
+    assert!(!lock.may_lock_at_this_look(true, pressed), "one second, and no time is known");
+    // A cover that failed closed asks as the longest time away, and one no look speaks for yet does not wait.
+    lock.cover = Cover::Failed;
+    assert!(lock.may_lock_at_this_look(true, pressed), "the cover failed closed");
+    lock.cover = Cover::Held;
+    lock.due = Some(Instant::now() + LOOK_AT_MOST_EVERY);
+    assert!(lock.may_lock_at_this_look(true, pressed), "the cover is held");
+    lock.cover = Cover::Off;
+    lock.locks_at = locks_at;
+
     // App lock off: the engine says no time, and nothing locks.
     live.engine
         .set_app_lock_for(live.engine.session_turn(), false, Some(AppLockProof::PlatformVerified))
@@ -156,4 +172,39 @@ fn a_gap_not_yet_found_may_lock_at_the_next_look() {
     assert!(!away(&mut live.rt).may_lock_at_this_look(true, pressed));
     slept(&mut live, Duration::from_secs(20 * 60));
     assert!(away(&mut live.rt).may_lock_at_this_look(true, pressed));
+}
+
+/// A look was out when the PC went to sleep, and its answer waits at the first turn after the wake: it is taken in
+/// before the next look is judged, so the look that says the gap is known as one that may lock. It counts once.
+#[test]
+fn an_answer_that_waits_is_taken_in_before_the_look_is_judged() {
+    let mut live = live();
+    thirty_minutes(&live);
+    let minutes = |count: u64| Duration::from_secs(count * 60);
+    idle_for(&mut live, minutes(5));
+    looked(&mut live);
+    slept(&mut live, minutes(20));
+    let pressed = Some(Duration::from_secs(1));
+    let lock = away(&mut live.rt);
+    let answered = lock.answered;
+    lock.looking = true;
+    lock.asked_idle = Some(minutes(5));
+    lock.tx
+        .send(Looked {
+            idle: true,
+            number: lock.looks,
+            answer: Some(AwayAnswer {
+                locked: false,
+                check_again_in: Some(minutes(25)),
+            }),
+        })
+        .expect("the away lock holds the other end");
+    assert!(!lock.may_lock_at_this_look(true, pressed), "a look is out");
+    lock.take_answers();
+    assert!(lock.may_lock_at_this_look(true, pressed), "its answer is in, and the gap is not said yet");
+    assert!(!lock.looking);
+    assert_eq!(lock.answered, answered + 1);
+    // The gap's own look is the only other answer.
+    answers(&mut live, answered + 2);
+    assert_eq!(away(&mut live.rt).answered, answered + 2, "the answer that waited counts once");
 }

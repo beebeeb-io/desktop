@@ -529,7 +529,9 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
 /// What the person drops is dropped for good. The quit's own flush (`shell::host::on_quit`) seals every open editor's
 /// unsaved work as a draft: it would put back, after this answer, the very draft that was discarded, and the next start
 /// would offer it. The draft goes first and the editor's draft door is shut (mac-268). `how`: the log's word for it.
-fn drop_for_good(s: &mut State, how: &str) {
+pub(super) fn drop_for_good(s: &mut State, how: &str) {
+    // Words still in a cell go too: the quit that follows would keep them.
+    sheet::reset(s);
     if let Some(ui) = s.viewer.ui.as_mut() {
         ui.office_discard_draft(how);
         ui.text_discard_draft(how);

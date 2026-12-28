@@ -776,6 +776,85 @@ async fn a_delete_whose_event_was_dropped_is_queued_by_the_next_scan() {
     assert_eq!(ids.len(), 300);
 }
 
+/// `path` as a pass that found it settled remembers it.
+fn settled_at(f: &Fixture, memo: &mut ScanMemo, path: &Path) -> u64 {
+    let rel = crate::engine_bridge::relative_db_path(&f.root, path).unwrap();
+    let row = row_stamp_at(&f.db, &rel).unwrap();
+    let disk = DiskStamp::of_path(path, &fs::symlink_metadata(path).unwrap());
+    memo.settled.insert(path_key(path), (disk, row));
+    memo.entries.saw(path, &disk, row);
+    disk.entry_id().unwrap()
+}
+
+/// 0.9.9: the id an entry names is kept letter for letter, whatever its form.
+#[test]
+fn the_id_of_an_entry_is_given_back_as_it_was() {
+    let f = Fixture::new();
+    let upper = "00000000-0000-4000-8000-0000000E0001";
+    let braced = format!("{{{NEW}}}");
+    let plain = NEW.replace('-', "");
+    for (n, id) in [NEW, upper, &braced, &plain, "local:7", ""].into_iter().enumerate() {
+        let path = f.write(&format!("{n}.txt"), b"x");
+        names(&path, id);
+        let disk = DiskStamp::of_path(&path, &fs::symlink_metadata(&path).unwrap());
+        let mut memo = ScanMemo::default();
+        memo.entries.saw(&path, &disk, 1);
+        assert!(memo.entries.knows(&disk, 1), "{id}");
+        assert!(!memo.entries.knows(&disk, 2), "{id}: another row is there");
+        assert_eq!(memo.entries.id_of(disk.entry_id().unwrap()).as_deref(), Some(id));
+    }
+}
+
+/// 0.9.9: which of two places an ordinary file was deleted at is not known: it is not trashed.
+#[tokio::test]
+async fn an_ordinary_file_with_a_second_hard_link_is_not_trashed() {
+    let f = Fixture::new();
+    crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+    f.file(OLD, "a.txt", None, FileStatus::Local, 6);
+    f.file(NEW, "b.txt", None, FileStatus::Local, 6);
+    let (a, b) = (f.write("a.txt", b"second"), f.root.join("b.txt"));
+    fs::hard_link(&a, &b).unwrap();
+    let mut memo = ScanMemo::default();
+    let file = settled_at(&f, &mut memo, &a);
+    assert_eq!(settled_at(&f, &mut memo, &b), file, "one file");
+    fs::remove_file(&a).unwrap();
+    // Seen again at the place that is left: it had two all the same.
+    settled_at(&f, &mut memo, &b);
+    fs::remove_file(&b).unwrap();
+    let gone = std::collections::BTreeSet::from([file]);
+    assert!(last_places(&f.bridge, &f.root, &memo, &gone).is_empty());
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut Journal(gone));
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+}
+
+/// 0.9.9: a file renamed and then deleted is found at its last place, an ordinary one and a placeholder.
+#[tokio::test]
+async fn a_file_renamed_and_then_deleted_is_found_at_its_last_place() {
+    for placeholder in [false, true] {
+        let f = Fixture::new();
+        crate::unknown_check::identity_for_tests::ordinary_in(&f.root);
+        f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+        f.agreed(NEW, &sha(b"second"));
+        let (a, b) = (f.write("a.txt", b"second"), f.root.join("b.txt"));
+        if placeholder {
+            names(&a, NEW);
+            names(&b, NEW);
+        }
+        let mut memo = ScanMemo::default();
+        let file = settled_at(&f, &mut memo, &a);
+        fs::rename(&a, &b).unwrap();
+        f.renamed(&a, &b, placeholder.then_some(NEW)).await;
+        assert_eq!(f.path_of(NEW), "b.txt");
+        assert_eq!(settled_at(&f, &mut memo, &b), file, "the same file");
+        fs::remove_file(&b).unwrap();
+        let gone = std::collections::BTreeSet::from([file]);
+        let places = last_places(&f.bridge, &f.root, &memo, &gone);
+        assert_eq!(places.get(&file), Some(&b), "placeholder: {placeholder}");
+        scan_tick(&f.bridge, &f.root, &mut memo, &mut Journal(gone));
+        assert_eq!(f.status(NEW), FileStatus::Trashing, "placeholder: {placeholder}");
+    }
+}
+
 /// What Windows tells of a Delete in Explorer: a move into the Recycle Bin of the drive.
 fn to_the_bin(path: &Path, id: &str) -> crate::watcher::driver::NotifyEvent {
     crate::watcher::driver::NotifyEvent::Rename {

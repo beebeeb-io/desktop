@@ -42,6 +42,11 @@ pub struct RecordedIdentity {
     pub version_id_hex: Option<String>,
 }
 
+/// [`StateDb::files_needing_identity`]. Read through `idx_files_behind`.
+pub(super) const FILES_NEEDING_IDENTITY_SQL: &str =
+    "SELECT file_id FROM files WHERE current_object_version_id IS NOT NULL
+       AND minted_object_version_id IS NOT current_object_version_id";
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl StateDb {
     /// Task 2180: the placeholder of `file_id` was just minted (or refreshed) from the listing with
@@ -66,10 +71,7 @@ impl StateDb {
     /// now (none recorded, or another one), among those whose listing names a version.
     pub fn files_needing_identity(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT file_id FROM files WHERE current_object_version_id IS NOT NULL
-               AND minted_object_version_id IS NOT current_object_version_id",
-        )?;
+        let mut stmt = conn.prepare(FILES_NEEDING_IDENTITY_SQL)?;
         let ids = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -362,7 +364,8 @@ mod tests {
             db.0.lock()
                 .unwrap()
                 .execute_batch(
-                    "DROP INDEX idx_files_marked_stale; ALTER TABLE files DROP COLUMN minted_object_version_id;",
+                    "DROP INDEX idx_files_marked_stale; DROP INDEX idx_files_behind;
+                     ALTER TABLE files DROP COLUMN minted_object_version_id;",
                 )
                 .unwrap();
         }

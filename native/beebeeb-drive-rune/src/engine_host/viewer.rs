@@ -561,7 +561,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             Err(why) => return why,
         }
         let (engine, waker, turn) = (self.engine.clone(), self.engine.clone(), self.engine.session_turn());
-        let (board, checked) = (self.engine.clone(), self.engine.clone());
+        let (board, checked, sharing) = (self.engine.clone(), self.engine.clone(), self.engine.clone());
         let started = mac::start(
             file_id,
             pick,
@@ -574,6 +574,13 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             },
             // The same checks once Finder is ready, on the press's own thread.
             move |id| Self::mac_open_with_checks(&checked, id).is_ok(),
+            // Somebody else's file gets the system's mark of a download, as "Open" and "Save a copy" give it.
+            move |id| {
+                sharing
+                    .local_state_for_changes()
+                    .and_then(|state| state.with(|db| super::save_copy::is_from_a_share(db, id)))
+                    .unwrap_or(false)
+            },
         );
         if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
     }
@@ -1676,7 +1683,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 }
 
-/// The file as the view draws it. The path starts at "Files", as the window's own crumbs do.
+/// The file as the view draws it. Its path starts at "Files".
 fn file_of(file_id: &str, facts: OpenFileFacts, body: Body, edit: Option<EditFacts>) -> OpenFile {
     // The size as the Files window writes it.
     let size = crate::source::format_size(i64::try_from(facts.size).unwrap_or(i64::MAX));
@@ -2180,6 +2187,14 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn resolve_document(&mut self, file_id: &str, keep: Keep) -> SaveOutcome {
         self.office_resolve_document(file_id, keep)
+    }
+
+    fn open_theirs(&mut self, file_id: &str) -> Result<OpenFile, crate::frames::viewers::source::StillOpen> {
+        self.office_open_theirs(file_id)
+    }
+
+    fn draft_set_aside(&mut self) -> String {
+        self.text_draft_set_aside()
     }
 
     fn answers_later(&self) -> bool {

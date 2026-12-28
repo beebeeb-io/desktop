@@ -81,4 +81,19 @@ func runAddedBySomeoneElseChecks() {
             "its words, got \(String(describing: error?.localizedDescription))"
         )
     }
+
+    check("send_trouble: `only_here` says that this may be the only copy, and the system keeps it") {
+        let item = try itemWithTrouble("only_here")
+        let error = item.uploadingError as NSError?
+        try expect(
+            error?.code == NSFileProviderError.cannotSynchronize.rawValue,
+            "cannotSynchronize, got \(String(describing: error))"
+        )
+        try expect(
+            error?.localizedDescription
+                == "Your account doesn’t have this file as it is on this Mac. This may be the only copy, so keep it here.",
+            "its words, got \(String(describing: error?.localizedDescription))"
+        )
+        try expect(!item.isUploaded, "a file the account does not have is not uploaded")
+    }
 }

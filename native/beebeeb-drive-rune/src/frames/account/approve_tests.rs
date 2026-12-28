@@ -3,8 +3,8 @@
 
 use super::approve::{
     self, BOARD_REQUEST_CODE, CANCELLED_REQUEST_CODE, CODE_KEY, DROPPED_REQUEST_CODE, EXPIRED_REQUEST_CODE,
-    FOUND_LATER_REQUEST_CODE, HANDLED_REQUEST_CODE, Lookup, OFFLINE_REQUEST_CODE, PASSWORD_KEY, UNKNOWN_REQUEST_CODE,
-    UNUSUAL_REQUEST_CODE,
+    FOUND_LATER_REQUEST_CODE, HANDLED_REQUEST_CODE, LONG_REQUEST_CODE, Lookup, OFFLINE_REQUEST_CODE, PASSWORD_KEY,
+    UNKNOWN_REQUEST_CODE, UNUSUAL_REQUEST_CODE,
 };
 use super::source::{AccountSource, BoardAccount};
 use super::{Dialog, Pane};
@@ -142,11 +142,52 @@ fn typing_shapes_the_code_and_backspace_crosses_the_hyphen() {
         rt.state.account.approve.code.text, "K7Q",
         "Backspace on the hyphen takes the character before it"
     );
-    type_(&mut rt, "m4wtd99");
+    type_(&mut rt, "m4wtd");
     assert_eq!(
         rt.state.account.approve.code.text, BOARD_REQUEST_CODE,
-        "eight characters and no more"
+        "a code of eight ends without a hyphen"
     );
+    type_(&mut rt, "9xrb55");
+    assert_eq!(
+        rt.state.account.approve.code.text, "K7QM-4WTD-9XRB",
+        "twelve characters and no more"
+    );
+    key(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.account.approve.code.text, "K7QM-4WTD-9XR");
+}
+
+/// A code of 12 needs no password: the review has no row for it, says what approving shares, and Approve goes straight
+/// to Windows Hello.
+#[test]
+fn a_code_of_twelve_opens_a_review_without_a_password() {
+    let mut rt = review_of(LONG_REQUEST_CODE);
+    assert_eq!(dialog(&rt), Some(Dialog::ApproveReview));
+    assert!(find(&rt, "row-password").is_none(), "no password is asked");
+    assert!(
+        says(&rt, "group-reported-note").starts_with("Approving shares the keys that unlock your data"),
+        "what approving shares is said here"
+    );
+    // Windows Hello's prompt stays up: what the press opened is what shows.
+    rt.update(|s, _| s.account.source = Some(Box::new(BoardAccount::new().holding_hello())));
+    click(&mut rt, "btn-0");
+    assert_eq!(dialog(&rt), Some(Dialog::ApproveHello));
+}
+
+/// Eight characters whose second group has an A, E, U or Y can be the first part of a code of 12.
+#[test]
+fn eight_characters_that_can_be_part_of_twelve_are_looked_up_at_a_second_press() {
+    let mut rt = review_of("Q2WR-3EXT");
+    assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::MaybeLonger));
+    click(&mut rt, "btn-0");
+    assert_eq!(
+        rt.state.account.approve.problem,
+        Some(approve::Problem::MaybeLonger),
+        "the second half of a double click looks nothing up"
+    );
+    // The words stood there long enough.
+    rt.state.account.approve.longer_at = std::time::Instant::now().checked_sub(crate::frames::SECOND_PRESS_AFTER);
+    click(&mut rt, "btn-0");
+    assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::NotFound));
 }
 
 #[test]
@@ -167,7 +208,7 @@ fn continue_with_the_code_opens_the_review_and_a_wrong_code_says_one_honest_sent
     // Typing again takes the message away.
     key(&mut rt, Key::Backspace);
     assert!(find(&rt, "field-0-msg").is_none(), "the message is gone");
-    assert_eq!(says(&rt, "row-code-desc"), "Eight characters, shown as XXXX-XXXX.");
+    assert_eq!(says(&rt, "row-code-desc"), "12 characters, or 8 on some devices");
 
     let rt = review_of(BOARD_REQUEST_CODE);
     assert_eq!(

@@ -29,7 +29,7 @@ pass" — a run that reports no count is not a pass.
 
 ```sh
 cd crates/beebeeb-engine && cargo test --locked         # the engine: one `test result:` line per binary
-cd native/beebeeb-drive-rune && cargo test --locked     # the native app
+cd native/beebeeb-drive-rune && bash ../../scripts/native-rune-test.sh /tmp/native-test.log   # the native app; the counts are in that file
 bun test scripts/tests                                  # the release tooling
 ```
 

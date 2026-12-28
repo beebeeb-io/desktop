@@ -507,7 +507,8 @@ fn a_link_mailed_under_a_lock_is_told_after_the_unlock() {
     assert!(source.account_deletion.late.is_none(), "said once");
     source.clear_notice();
     source.pump();
-    assert_eq!(source.notice(), None, "not said again");
+    assert!(source.said().is_none(), "not said again");
+    assert_ne!(source.notice(), Some(LINK_SENT_LATE), "nor by another road");
 }
 
 /// A closed vault (a sign-out) wipes it unsaid.

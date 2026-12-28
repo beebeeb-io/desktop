@@ -19,6 +19,8 @@ const NOT_NOW_END: &str = "shared_key_not_now;";
 pub(super) const SHARE_KEY_NOTES: [&str; 2] = ["shared_key_owed:%", "shared_key_not_now:%"];
 /// At most this many items of one shared folder are read or added at once.
 const MOST_AT_ONCE: i64 = 100_000;
+/// Most steps the walk from an item up to its shared folder takes.
+const WAY_UP_STEPS: usize = 256;
 
 /// One item whose key a shared folder is still owed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,17 @@ fn owed_of(row: &rusqlite::Row<'_>) -> Result<OwedShareKey> {
         noted_at: noted_at.parse().ok(),
         not_now: row.get(2)?,
     })
+}
+
+/// What the status of a row means for the question: 0 there is no row, 1 it is being sent, 2 it is in the Trash, 3 any
+/// other. Downloaded and online only are the same.
+fn status_class(status: Option<&str>) -> u8 {
+    match status {
+        None => 0,
+        Some("uploading") => 1,
+        Some("trashing") => 2,
+        Some(_) => 3,
+    }
 }
 
 fn owed_key(root: &str, item: &str) -> String {
@@ -259,6 +272,89 @@ impl StateDb {
         )?
         .query_map(params![from, index, to, MOST_AT_ONCE, not_now_prefix(root)], owed_of)?
         .collect::<Result<Vec<_>>>()
+    }
+
+    /// One number for all of this computer that the question about the shared folder `root` depends on: each noted item
+    /// with its answer, its row (there or not, sending, in the Trash, where it is), whether it has a change in the queue
+    /// and its key record, and the folders above it up to `root`. The same number: the question has the same answer here.
+    /// Whether a file is downloaded or online only is no part of it. Read by the notes and by ids, never the whole list.
+    pub fn owed_share_keys_mark(&self, root: &str) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut hasher = DefaultHasher::new();
+        let from = owed_key(root, "");
+        let to = format!("{OWED}{root};");
+        let index = from.len() as i64 + 1;
+        let mut parents: Vec<Option<String>> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT substr(s.key, ?4), s.value,
+                        EXISTS(SELECT 1 FROM sync_state n WHERE n.key = ?5 || substr(s.key, ?4)),
+                        f.status, f.path, f.parent_id, f.item_kind,
+                        EXISTS(SELECT 1 FROM operation_queue o WHERE o.file_id = substr(s.key, ?4)),
+                        k.record
+                   FROM sync_state s
+                   LEFT JOIN files f ON f.file_id = substr(s.key, ?4)
+                   LEFT JOIN owned_key_records k ON k.file_id = substr(s.key, ?4)
+                  WHERE s.key >= ?1 AND s.key < ?2
+                  ORDER BY s.key LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![from, to, MOST_AT_ONCE, index, not_now_prefix(root)])?;
+            while let Some(row) = rows.next()? {
+                let item: String = row.get(0)?;
+                let value: String = row.get(1)?;
+                let not_now: bool = row.get(2)?;
+                let status: Option<String> = row.get(3)?;
+                let path: Option<String> = row.get(4)?;
+                let parent: Option<String> = row.get(5)?;
+                let kind: Option<String> = row.get(6)?;
+                let queued: bool = row.get(7)?;
+                let record: Option<String> = row.get(8)?;
+                let class = status_class(status.as_deref());
+                (&item, &value, not_now, class, &path, &parent, &kind, queued, &record).hash(&mut hasher);
+                // Files of one folder stand together often: their way up is the same.
+                if parents.last() != Some(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        parents.len().hash(&mut hasher);
+
+        // The folders above, each once.
+        let mut walked: HashSet<String> = HashSet::new();
+        let mut above = conn.prepare_cached(
+            "SELECT f.status, f.parent_id, EXISTS(SELECT 1 FROM operation_queue o WHERE o.file_id = f.file_id)
+               FROM files f WHERE f.file_id = ?1",
+        )?;
+        for parent in parents {
+            let mut next = parent;
+            for _ in 0..WAY_UP_STEPS {
+                let Some(folder) = next.take() else {
+                    break;
+                };
+                if folder == root || walked.contains(&folder) {
+                    break;
+                }
+                let row: Option<(String, Option<String>, bool)> = above
+                    .query_row([&folder], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .optional()?;
+                let class = status_class(row.as_ref().map(|(status, _, _)| status.as_str()));
+                let (up, queued) = row.map_or((None, false), |(_, up, queued)| (up, queued));
+                (&folder, class, &up, queued).hash(&mut hasher);
+                walked.insert(folder);
+                next = up;
+            }
+        }
+
+        // The shared folder itself. A change of its own in the queue does not hold the question back.
+        let own: Option<(String, String)> = conn
+            .prepare_cached("SELECT status, path FROM files WHERE file_id = ?1")?
+            .query_row([root], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let class = status_class(own.as_ref().map(|(status, _)| status.as_str()));
+        (class, own.as_ref().map(|(_, path)| path)).hash(&mut hasher);
+        Ok(hasher.finish())
     }
 
     /// The person answered "Not now" to these items (or left them out): they are not asked about again.

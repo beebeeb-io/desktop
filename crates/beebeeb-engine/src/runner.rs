@@ -1271,7 +1271,6 @@ async fn run(
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
-                        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                         let mut tick_changed = !tick.applied_item_ids.is_empty()
                             || completed_sync_work > 0
                             || !tick.conflicts.is_empty()
@@ -1287,8 +1286,9 @@ async fn run(
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted
                         // (`refresh_placeholders`), and a native Explorer pin / "Free up space" (which never touches
                         // our DB) is reconciled back into state_db (`reconcile_placeholder_state`, after the refresh
-                        // so new placeholders are there). RC2-6b: both list every folder of the sync root, so they
-                        // run only when something can have changed (`pass_gate`): an idle tick lists no folder.
+                        // so new placeholders are there). RC2-6b: they run only when something can
+                        // have changed (`pass_gate`) and look at those places alone where they can: an idle tick lists
+                        // no folder.
                         // dc-164 / RC2-6b: off the async workers (file system calls for every folder).
                         let placeholders_started = std::time::Instant::now();
                         #[cfg(target_os = "windows")]
@@ -1296,33 +1296,49 @@ async fn run(
                             let work = TickWork {
                                 applied_items: tick.applied_item_ids.len()
                                     + loop_state.changed_beside.swap(0, Ordering::SeqCst),
-                                finished_ops: completed_sync_work as usize + followed,
+                                finished_ops: completed_sync_work as usize,
+                                places_freed: followed,
                             };
                             let (mut gate, feed) = pass_gate.take().unwrap_or_default();
                             let pass_root = sync_root.clone();
                             match tokio::task::spawn_blocking(move || {
                                 let mut feed = feed.unwrap_or_else(|| crate::watcher::change_feed::open(&pass_root));
                                 let mut changed = 0usize;
+                                let mut took = Duration::ZERO;
                                 let ran = gate.step(
                                     feed.as_mut(),
                                     work,
                                     std::time::Instant::now(),
                                     SystemTime::now(),
-                                    || {
-                                        let (outcome, deltas) = crate::windows_cf::placeholder_passes(&pass_root);
+                                    |scope| {
+                                        let began = std::time::Instant::now();
+                                        let (outcome, deltas) =
+                                            crate::windows_cf::placeholder_passes(&pass_root, scope);
                                         changed = deltas;
+                                        took = began.elapsed();
                                         outcome
                                     },
                                 );
-                                (gate, feed, ran, changed)
+                                // One over everything held every row; they are dropped by now.
+                                if ran.as_ref().is_some_and(|(_, outcome)| !outcome.narrow) {
+                                    crate::give_back::after("passes");
+                                }
+                                (gate, feed, ran, changed, took)
                             })
                             .await
                             {
-                                Ok((gate, feed, ran, changed)) => {
+                                Ok((gate, feed, ran, changed, took)) => {
                                     pass_gate = Some((gate, Some(feed)));
                                     tick_changed |= changed > 0;
-                                    if let Some((why, _)) = ran {
-                                        tracing::debug!(why = ?why, "placeholder passes ran");
+                                    if let Some((why, outcome)) = ran {
+                                        let elapsed_ms = took.as_millis() as u64;
+                                        let (narrow, rows) = (outcome.narrow, outcome.rows);
+                                        // One over everything, or a slow one, says why it ran. Counts only.
+                                        if !narrow || took > Duration::from_secs(1) {
+                                            tracing::info!(why = why as u8, narrow, rows, elapsed_ms, "placeholder passes ran");
+                                        } else {
+                                            tracing::debug!(why = why as u8, narrow, rows, elapsed_ms, "placeholder passes ran");
+                                        }
                                     }
                                 }
                                 // The gate and the feed are lost: the next tick's fresh gate runs the passes in full.
@@ -1355,6 +1371,22 @@ async fn run(
                             .await
                             {
                                 tracing::warn!(error = %e, "stamp pass panicked; continuing");
+                            }
+                        }
+
+                        // The days of photos that were here before their column was, a lot a tick, after what Explorer
+                        // and Finder wait for. Off the async workers: it opens a record per photo. Photos reads its
+                        // days when the last lot is in.
+                        if tick.reached_server {
+                            let days_bridge = bridge.clone();
+                            match tokio::task::spawn_blocking(move || days_bridge.fill_photo_days()).await {
+                                Ok(Ok(all_filled)) => tick_changed |= all_filled,
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, "photo days: a lot was not filled in; the next tick tries again")
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "photo days: a lot was not filled in; the next tick tries again")
+                                }
                             }
                         }
 
@@ -1835,7 +1867,7 @@ use tick_loop::*;
 // RC2-6b: the tick's placeholder passes run only when something can have changed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod pass_gate;
-pub use pass_gate::{PassGate, PassOutcome, RunWhy, TickWork};
+pub use pass_gate::{PassGate, PassOutcome, RunWhy, Scope, TickWork};
 
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]

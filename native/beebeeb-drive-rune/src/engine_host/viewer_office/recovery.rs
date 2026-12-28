@@ -89,11 +89,27 @@ impl<E: ViewerEngine> Blobs for EngineBlobs<E> {
     }
 }
 
+/// Writes the bytes as the draft; `true`: they are on the disk ([`Tap::aside`]).
+pub(crate) type Aside = Box<dyn FnOnce(&Zeroizing<Vec<u8>>) -> bool + Send>;
+
+/// What a draft is stamped with now. `stamped`: content id 0 is the document as it was opened, so a draft that names an
+/// id can be compared with it. Not after a save, a restore or a restart of the helper.
+#[derive(Clone, Copy)]
+struct Mark {
+    base: i64,
+    stamped: bool,
+}
+
+fn mark_of(mark: &Mutex<Mark>) -> MutexGuard<'_, Mark> {
+    mark.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where one editing session's snapshots go: the file's recovery blob.
 pub(crate) struct Tap {
     recovery: Recovery,
     file_id: String,
-    base: i64,
+    /// Read at each write, also by the door a lock and a quit seal through ([`Tap::sink`]). Held for a moment only.
+    mark: Arc<Mutex<Mark>>,
     /// The content id the saved document has (`None`: no save holds the session's document, e.g. a restored draft).
     clean: Option<u64>,
     /// The content id the editor last answered.
@@ -210,7 +226,7 @@ impl Tap {
         Tap {
             recovery,
             file_id: file_id.to_string(),
-            base,
+            mark: Arc::new(Mutex::new(Mark { base, stamped: true })),
             clean: Some(0),
             last: None,
             dropped: false,
@@ -221,21 +237,59 @@ impl Tap {
         }
     }
 
-    /// The flush door for this session (see [`Recovery::sink`]); silent after [`Tap::discarded`]. The write is made
-    /// under the gate's lock, so a Discard that runs meanwhile waits for it and then deletes what it wrote.
-    pub(crate) fn sink(&self, stamped: bool) -> crate::engine_host::office_host::FlushSink {
-        let inner = self.recovery.sink(&self.file_id, self.base, stamped);
-        let gate = self.gate.clone();
+    /// The saved content is another one now: whether a draft may name a content id goes with it ([`Mark`]).
+    fn set_clean(&mut self, clean: Option<u64>) {
+        self.clean = clean;
+        mark_of(&self.mark).stamped = clean == Some(0);
+    }
+
+    fn mark(&self) -> Mark {
+        *mark_of(&self.mark)
+    }
+
+    /// The door a lock and a quit seal through: `file_id`'s blob, for the session the store is bound to then, with the
+    /// version and the stamp of that moment ([`Mark`]). A refusal only means no safety net. Silent after
+    /// [`Tap::discarded`]. The write is made under the gate's lock, so a Discard that runs meanwhile waits for it and
+    /// then deletes what it wrote.
+    pub(crate) fn sink(&self) -> crate::engine_host::office_host::FlushSink {
+        let (recovery, file_id) = (self.recovery.shared(), self.file_id.clone());
+        let (mark, gate) = (self.mark.clone(), self.gate.clone());
         Arc::new(move |bytes, content| {
             let mut door = gate.lock();
             // Nothing to keep of what the person dropped.
             if door.shut() {
                 return true;
             }
-            let kept = inner(bytes, content);
+            let mark = *mark_of(&mark);
+            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, content.filter(|_| mark.stamped), bytes));
             if kept {
                 door.kept = true;
                 // What the window handed over before is older than this.
+                gate.forget_next();
+            }
+            kept
+        })
+    }
+
+    /// The whole document or text as the draft, before the other version takes its place. For a worker. `true`: on the
+    /// disk, and from then on not this session's to drop: neither its close nor an undo to the saved content deletes it.
+    pub(crate) fn aside(&self) -> Aside {
+        let (recovery, file_id) = (self.recovery.shared(), self.file_id.clone());
+        let (mark, gate) = (self.mark.clone(), self.gate.clone());
+        Box::new(move |bytes: &Zeroizing<Vec<u8>>| {
+            let mut door = gate.lock();
+            if door.ended {
+                return false;
+            }
+            // The person threw exactly this away before.
+            if door.muted {
+                return true;
+            }
+            let mark = *mark_of(&mark);
+            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, None, bytes));
+            if kept {
+                door.kept = false;
+                // What the window handed over before is not newer than this.
                 gate.forget_next();
             }
             kept
@@ -270,9 +324,15 @@ impl Tap {
         }
     }
 
-    /// The edits go on from version `base` (a save of an earlier state of them was stored).
-    pub(crate) fn based_on(&mut self, base: i64) {
-        self.base = base;
+    /// The edits go on from version `base` (a save of an earlier state of them was stored). `true`: that is another
+    /// version than before.
+    pub(crate) fn based_on(&mut self, base: i64) -> bool {
+        std::mem::replace(&mut mark_of(&self.mark).base, base) != base
+    }
+
+    /// The editor holds content no save holds.
+    pub(crate) fn typed_on(&self) -> bool {
+        self.last.is_some() && !self.is_clean()
     }
 
     /// The draft on this PC is what the editor holds, at content id `content`: this session's own from now on.
@@ -283,13 +343,13 @@ impl Tap {
 
     /// The session's document is the restored draft: no content id of it is a saved one.
     pub(crate) fn not_clean(&mut self) {
-        self.clean = None;
+        self.set_clean(None);
     }
 
     /// The editor's helper restarted: its content ids start again at 0 on the bytes it reopened (the last snapshot), so
     /// no id of this session means the saved document any more, and the draft is no longer stamped with one.
     pub(crate) fn helper_restarted(&mut self) {
-        self.clean = None;
+        self.set_clean(None);
         self.last = None;
     }
 
@@ -312,14 +372,14 @@ impl Tap {
         if self.is_clean() {
             return true;
         }
-        // The content id stamps the draft only while the session's document is the opened version's (a restored
-        // draft's ids mean nothing against a saved version).
-        let content = self.clean.and(self.last);
         let mut door = self.gate.lock();
         if door.shut() {
             return true;
         }
-        let kept = self.recovery.keep_at(&self.file_id, self.base, content, bytes);
+        // The content id stamps the draft only while content 0 is the opened version ([`Mark`]).
+        let mark = self.mark();
+        let content = self.last.filter(|_| mark.stamped);
+        let kept = self.recovery.keep_at(&self.file_id, mark.base, content, bytes);
         door.kept |= kept;
         kept
     }
@@ -336,11 +396,12 @@ impl Tap {
             all.retain(|gate| gate.strong_count() > 0);
             all.push(Arc::downgrade(&self.gate));
         }
+        let mark = self.mark();
         let start = {
             let mut next = self.gate.next();
             next.handed = Some(Handed {
-                base: self.base,
-                content: self.clean.and(self.last),
+                base: mark.base,
+                content: self.last.filter(|_| mark.stamped),
                 bytes,
             });
             !std::mem::replace(&mut next.writing, true)
@@ -373,7 +434,7 @@ impl Tap {
     /// The server confirmed a save of content id `content` (`Settled::Saved`): that is the saved document now. Never
     /// at the handover of the bytes: a save that answers Conflict or fails leaves the draft as the only copy.
     pub(crate) fn saved(&mut self, content: u64) {
-        self.clean = Some(content);
+        self.set_clean(Some(content));
         if self.is_clean() {
             self.drop_draft();
         }
@@ -382,7 +443,7 @@ impl Tap {
     /// A save of content id `content` is stored on this PC, not sent yet (`Settled::Queued`): nothing is unsaved, but
     /// the draft on disk is the landing check's to drop (`discard_blob_before`), once the upload is in Beebeeb.
     pub(crate) fn queued(&mut self, content: u64) {
-        self.clean = Some(content);
+        self.set_clean(Some(content));
         let mut door = self.gate.lock();
         door.kept = false;
         if self.is_clean() {
@@ -479,7 +540,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// The person chose to drop what they typed in `file_id` and to leave (the leave question's Discard changes, the
-    /// quit question's Discard and quit, Discard my changes and reopen): its draft goes with it, durably
+    /// quit question's Discard and quit), or closed the file under the band of what was set aside for the other version
+    /// (opening that version drops no draft): its draft goes with it, durably
     /// ([`Self::office_discard_recovery`]), and the log says so once, with whether a draft was there and that none is
     /// left. `how` is a fixed word, never a name.
     pub(in crate::engine_host::viewer) fn office_discard_unsaved(&mut self, file_id: &str, how: &str) {
@@ -579,7 +641,7 @@ pub(crate) struct Pending {
 }
 
 /// The recovery store for one session's view. The session is a cell the door a lock seals through
-/// ([`Recovery::sink`]) shares: a view held across a lock of the screen is stamped for the session after it
+/// ([`Tap::sink`]) shares: a view held across a lock of the screen is stamped for the session after it
 /// ([`Recovery::rebind`]), and the next lock still seals under the session that is then current.
 pub(crate) struct Recovery {
     blobs: Arc<dyn Blobs>,
@@ -645,9 +707,9 @@ impl Recovery {
         false
     }
 
-    /// The door a lock seals through: `file_id`'s blob, for this session (a refusal only means no safety net).
-    /// With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
+    /// A door as [`Tap::sink`]'s, with a fixed version and no gate. With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
     /// draft, whose ids mean nothing against a saved version).
+    #[cfg(test)]
     pub(crate) fn sink(&self, file_id: &str, base: i64, stamped: bool) -> crate::engine_host::office_host::FlushSink {
         let recovery = self.shared();
         let file_id = file_id.to_string();

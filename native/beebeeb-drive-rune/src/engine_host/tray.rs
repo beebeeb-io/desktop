@@ -414,7 +414,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     // space.
     let (no_room, refused) = db.refused_in_trash_counts().unwrap_or((0, 0));
     gave_up = gave_up.saturating_sub(refused);
-    // What happened: the finished transfers and the moves to Trash, newest first.
+    // What happened: the finished transfers, the moves to Trash and what was put back from it, newest first.
     let mut happened: Vec<Row> = Vec::new();
     let transfers = db.list_recent_transfer_activity(read).unwrap_or_default();
     happened.extend(transfers.into_iter().filter_map(|done| {
@@ -433,9 +433,11 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     }));
     let events = db.list_recent_local_activity(read).unwrap_or_default();
     happened.extend(events.into_iter().filter_map(|event| {
-        if !matches!(event.event_type, LocalActivityKind::MovedToTrash) {
-            return None;
-        }
+        let kind = match event.event_type {
+            LocalActivityKind::MovedToTrash => RowKind::MovedToTrash,
+            LocalActivityKind::Restored => RowKind::PutBack,
+            LocalActivityKind::KeptLocalCopy => return None,
+        };
         let path = event
             .rel_path
             .filter(|path| !path.is_empty())
@@ -444,7 +446,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
             id: event.file_id,
             path,
             at: event.occurred_at,
-            kind: RowKind::MovedToTrash,
+            kind,
         })
     }));
     happened.sort_by_key(|row| std::cmp::Reverse(row.at));

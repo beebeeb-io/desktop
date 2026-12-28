@@ -113,6 +113,13 @@ impl EngineBridge {
         verdict
     }
 
+    /// The scan settled the file at `path` without a look: the person need not hear of it (any more).
+    pub(crate) fn nothing_holds_back(&self, sync_root: &Path, path: &Path) {
+        if let Some(rel) = relative_db_path(sync_root, path) {
+            not_sent_here::looked_at(path, &rel, None, now_secs());
+        }
+    }
+
     /// [`Self::classify_local_path_verdict`]; `not_sent`: why the person must hear of a file no row can hold.
     fn classify_entry(&self, sync_root: &Path, path: &Path, not_sent: &mut Option<NotSentHere>) -> LocalPathVerdict {
         // The file may have been deleted/renamed during a debounce window — if

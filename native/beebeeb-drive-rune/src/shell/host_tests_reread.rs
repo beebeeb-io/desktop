@@ -574,3 +574,134 @@ fn a_reread_on_a_worker_that_found_the_same_rows_draws_nothing() {
     }
     assert_eq!(ids(&rt.state), ["a-1.txt", "m-1.txt"]);
 }
+
+/// The top of Files with two folders in it. A folder in `gone` is not there any more.
+#[derive(Clone, Default)]
+struct Tree {
+    gone: Arc<Mutex<Vec<String>>>,
+}
+
+impl DriveSource for Tree {
+    fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
+        let root = Crumb {
+            id: None,
+            name: "Files".into(),
+        };
+        let folder = |id: &str| DriveItem {
+            is_folder: true,
+            size: None,
+            ..file(id)
+        };
+        let Some(id) = folder_id else {
+            return Ok(Listing {
+                folder: root.clone(),
+                path: vec![root],
+                items: vec![folder("folder-a"), folder("folder-b")],
+            });
+        };
+        if !["folder-a", "folder-b"].contains(&id) || self.gone.lock().unwrap().iter().any(|gone| gone == id) {
+            return Err(SourceError::NotFound);
+        }
+        let here = Crumb {
+            id: Some(id.to_string()),
+            name: id.to_string(),
+        };
+        Ok(Listing {
+            folder: here.clone(),
+            path: vec![root, here],
+            items: vec![file(&format!("in-{id}.txt"))],
+        })
+    }
+    fn storage(&self) -> Option<StorageSummary> {
+        None
+    }
+}
+
+/// The running app's window over `tree`, its reads on a worker, with `open` shown (`None`: the top of Files).
+fn window_in(tree: &Tree, open: Option<&str>) -> (Arc<FixtureEngine>, Runtime<State>) {
+    let engine = Arc::new(FixtureEngine::with(GateState::SignedOut, TrayInputs::default()));
+    let shell = Shell::fixture_on(engine.clone(), Arc::new(FakePlatform::default()));
+    let mut rt = runtime(state::init_from(shell, Box::new(tree.clone()), None));
+    let on_worker = tree.clone();
+    rt.state.folder_reads.reader = Some(Arc::new(move |folder: Option<&str>| state::load(&on_worker, folder)));
+    engine.set_inputs(inputs(EngineState::NotRunning));
+    gate(&engine, &mut rt, GateState::Ready);
+    if let Some(id) = open {
+        rt.update(|s, _| s.open_folder(Some(id.into())));
+        settle(&mut rt);
+        until_taken(&mut rt);
+    }
+    assert_eq!(rt.state.listing.folder.id.as_deref(), open);
+    (engine, rt)
+}
+
+/// The gate moves, and every read it asked for is answered.
+fn gate(engine: &FixtureEngine, rt: &mut Runtime<State>, to: GateState) {
+    engine.set_gate(to);
+    settle(rt);
+    until_taken(rt);
+}
+
+fn shows_the_top(rt: &Runtime<State>) {
+    assert_eq!(rt.state.listing.folder.id, None);
+    assert_eq!(ids(&rt.state), ["folder-a", "folder-b"]);
+    assert_eq!(rt.state.list_error, None);
+    assert!(rt.state.files.back.is_empty(), "nothing to go back to");
+}
+
+/// While the screen is locked the window holds no row and no folder. After the unlock the folder of before shows, read
+/// again, and Back leads to the top of Files.
+#[test]
+fn after_an_unlock_the_folder_of_before_the_lock_shows_and_back_leads_to_the_top() {
+    let (engine, mut rt) = window_in(&Tree::default(), Some("folder-b"));
+    gate(&engine, &mut rt, GateState::Locked);
+    assert!(ids(&rt.state).is_empty());
+    assert_eq!(rt.state.listing.folder.id, None);
+
+    gate(&engine, &mut rt, GateState::Ready);
+    assert_eq!(rt.state.listing.folder.id.as_deref(), Some("folder-b"));
+    assert_eq!(ids(&rt.state), ["in-folder-b.txt"]);
+    assert_eq!(rt.state.list_error, None);
+
+    rt.update(|s, _| assert!(s.back()));
+    settle(&mut rt);
+    until_taken(&mut rt);
+    shows_the_top(&rt);
+}
+
+#[test]
+fn after_a_sign_out_the_top_of_files_shows() {
+    let (engine, mut rt) = window_in(&Tree::default(), Some("folder-a"));
+    gate(&engine, &mut rt, GateState::SignedOut);
+    gate(&engine, &mut rt, GateState::Ready);
+    shows_the_top(&rt);
+}
+
+#[test]
+fn another_account_after_a_lock_gets_the_top_of_files() {
+    let (engine, mut rt) = window_in(&Tree::default(), Some("folder-a"));
+    gate(&engine, &mut rt, GateState::Locked);
+    assert!(rt.state.folder_reads.back_to.is_some());
+    engine.set_account("user-b");
+    gate(&engine, &mut rt, GateState::Ready);
+    assert!(rt.state.folder_reads.back_to.is_none());
+    shows_the_top(&rt);
+}
+
+#[test]
+fn a_folder_that_is_gone_at_the_unlock_gives_the_top_of_files_without_an_error() {
+    let tree = Tree::default();
+    let (engine, mut rt) = window_in(&tree, Some("folder-a"));
+    gate(&engine, &mut rt, GateState::Locked);
+    tree.gone.lock().unwrap().push("folder-a".into());
+    gate(&engine, &mut rt, GateState::Ready);
+    shows_the_top(&rt);
+}
+
+#[test]
+fn a_lock_at_the_top_of_files_returns_to_the_top() {
+    let (engine, mut rt) = window_in(&Tree::default(), None);
+    gate(&engine, &mut rt, GateState::Locked);
+    gate(&engine, &mut rt, GateState::Ready);
+    shows_the_top(&rt);
+}

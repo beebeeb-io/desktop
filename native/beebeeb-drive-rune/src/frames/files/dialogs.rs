@@ -215,10 +215,13 @@ impl State {
 
     /// The same dialog for Photos: its photos' files to move (`PhotosMove`), or a folder to choose (`PhotosFolder`, no items).
     pub fn open_move_for(&mut self, items: Vec<DriveItem>, purpose: Purpose) {
-        let root = self.listing.path.first().cloned().unwrap_or(Crumb {
-            id: None,
-            name: "Files".into(),
-        });
+        let root = self
+            .listing
+            .path
+            .first()
+            .filter(|crumb| !crumb.is_shared())
+            .cloned()
+            .unwrap_or_else(Crumb::files);
         let read = self.move_choices(root.id.as_deref(), &items);
         self.actions.menu = None;
         self.actions.rename = None;

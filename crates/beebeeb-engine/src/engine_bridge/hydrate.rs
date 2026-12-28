@@ -415,8 +415,13 @@ impl EngineBridge {
     /// either, the content is not known (review F1), rather than left naming other bytes.
     fn record_landed_content(&self, file_id: &str, served: &ServedVersion, hash: &str) -> anyhow::Result<()> {
         match served.number {
-            Some(version) => self.db.record_local_baseline(file_id, version, hash)?,
-            None => self.db.mark_content_unknown(file_id)?,
+            Some(version) => {
+                self.db.record_local_baseline(file_id, version, hash)?;
+                self.db.fetched_from_the_account(file_id, version)?;
+            }
+            None => {
+                self.db.mark_content_unknown(file_id)?;
+            }
         };
         Ok(())
     }
@@ -846,6 +851,7 @@ impl EngineBridge {
         let alone = ticket.alone_in(&fetches);
         if alone {
             self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
+            self.db.fetched_from_the_account(file_id, fetched.version)?;
         } else {
             // A streamed download's candidate has no hash yet: it gets the real one, so the stamp pass can compare
             // the bytes on disk with it once (`promote_fetched_content`), and the file does not stay unknown.

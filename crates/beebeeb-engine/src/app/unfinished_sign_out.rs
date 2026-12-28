@@ -20,6 +20,9 @@
 //!   (`signin::key_owner::complete_pending_clear`), in the account's slot and in a 0.8.x PC's flat layout, as 0.8.x's
 //!   Windows start did. Not on macOS: `complete_pending_clear`'s own rule (a Mac keeps a key after the server refused
 //!   its token, on purpose).
+//! - **An account that waited in the list, signed out while the store kept something of it.** Its token is gone, so
+//!   the list no longer shows it. Its id stands in `accounts-to-forget`, and the next start removes the rest
+//!   ([`Engine::finish_forgotten_accounts`]); an account that signed in again since is only taken out of that note.
 //!
 //! Must not: log a key, a token, an address or an id (the log lines are fixed words).
 
@@ -28,9 +31,7 @@ use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 use crate::account::AccountRuntime;
-#[cfg(not(target_os = "macos"))]
-use crate::keychain::AuthSecretStore;
-use crate::keychain::AuthVault;
+use crate::keychain::{AuthSecretStore, AuthVault};
 use crate::runner::AbortOutcome;
 #[cfg(not(target_os = "macos"))]
 use crate::signin::key_owner;
@@ -137,6 +138,94 @@ impl<C: CredentialStores> Engine<C> {
         }
         self.forget_refused_clear_note();
         false
+    }
+
+    fn accounts_to_forget_note(&self) -> std::path::PathBuf {
+        self.config.state_dir.join("accounts-to-forget")
+    }
+
+    /// The signed-out accounts the credential store kept something of, one id per line.
+    fn accounts_to_forget(&self) -> Vec<String> {
+        std::fs::read_to_string(self.accounts_to_forget_note())
+            .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            .unwrap_or_default()
+    }
+
+    fn write_accounts_to_forget(&self, ids: &[String]) -> std::io::Result<()> {
+        let path = self.accounts_to_forget_note();
+        if ids.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        let temporary = path.with_extension("new");
+        let mut text = ids.join("\n");
+        text.push('\n');
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, &path)
+    }
+
+    /// The next start removes what the credential store kept of `user_id`. `true`: the note stands on disk.
+    pub(super) fn note_account_to_forget(&self, user_id: &str) -> bool {
+        let _ = std::fs::create_dir_all(&self.config.state_dir);
+        let mut ids = self.accounts_to_forget();
+        if ids.iter().any(|id| id == user_id) {
+            return true;
+        }
+        ids.push(user_id.to_string());
+        self.write_accounts_to_forget(&ids).is_ok()
+    }
+
+    /// `user_id` signed in again, or nothing of it is left: the next start leaves it alone.
+    pub(super) fn drop_account_to_forget(&self, user_id: &str) {
+        let mut ids = self.accounts_to_forget();
+        let before = ids.len();
+        ids.retain(|id| id != user_id.trim());
+        if ids.len() != before && self.write_accounts_to_forget(&ids).is_err() {
+            tracing::warn!("account switch: the note of signed-out accounts was not updated");
+        }
+    }
+
+    /// At the start, in its step: what the credential store kept of the accounts in the note is removed. An account
+    /// that is signed in here, in use or waiting in the list, is only taken out of the note. A read that fails
+    /// deletes nothing, and the note stays for the next start.
+    pub(super) fn finish_forgotten_accounts(&self) {
+        let ids = self.accounts_to_forget();
+        if ids.is_empty() {
+            return;
+        }
+        let mut vault = self.vault();
+        let (Ok(token), Ok(owner)) = (vault.session_token(), vault.session_owner()) else { return };
+        // A session of an unknown account can be the one of an account in the note.
+        if token.is_some() && owner.is_none() {
+            return;
+        }
+        let in_use = owner.filter(|_| token.is_some());
+        for id in ids {
+            let Some(store) = self.parked_store(&id) else {
+                self.drop_account_to_forget(&id);
+                continue;
+            };
+            let Ok(waiting) = store.load_session_token() else { continue };
+            if waiting.is_some() || in_use.as_deref().is_some_and(|owner| owner.trim() == id) {
+                self.drop_account_to_forget(&id);
+                continue;
+            }
+            let cleared = super::account_switch::clear_parked(&store);
+            let forgotten = vault.forget_account_key(&id);
+            if cleared.is_ok() && forgotten.is_ok() {
+                self.drop_account_to_forget(&id);
+                tracing::info!("startup: the rest of a signed-out account was removed");
+            } else {
+                tracing::warn!("startup: the rest of a signed-out account could not be removed");
+            }
+        }
     }
 }
 

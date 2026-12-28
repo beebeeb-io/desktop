@@ -41,6 +41,10 @@ struct Fake {
     /// The hand-over's own checks do not pass once Finder is ready.
     may_not_open: AtomicBool,
     checked: AtomicUsize,
+    /// The item is of a share another account owns.
+    theirs: AtomicBool,
+    /// The mark of a download cannot be set.
+    no_mark: AtomicBool,
 }
 
 impl Fake {
@@ -141,6 +145,13 @@ impl Platform for Fake {
         self.note(format!("default app of {}", file.display()));
         (!self.no_default.load(SeqCst)).then(|| PathBuf::from(PAGES))
     }
+    fn is_from_a_share(&self, _item_id: &str) -> bool {
+        self.theirs.load(SeqCst)
+    }
+    fn mark_as_download(&self, file: &Path) -> bool {
+        self.note(format!("mark {}", file.display()));
+        !self.no_mark.load(SeqCst)
+    }
     fn open_with(&self, app: &Path, file: &Path) -> Result<(), SystemError> {
         self.note(format!("NSWorkspace open {} with {}", file.display(), app.display()));
         if self.open_refused.load(SeqCst) {
@@ -209,6 +220,31 @@ fn open_with_a_file_already_here_downloads_nothing_and_the_app_picked_gets_finde
         ]
     );
     assert_eq!(said, [Note::Opening]);
+}
+
+#[test]
+fn open_with_marks_a_file_from_a_share_before_an_app_gets_it() {
+    for (pick, app) in [(Pick::Default, PAGES), (Pick::Choose, WORD)] {
+        for (theirs, no_mark) in [(true, false), (true, true), (false, false)] {
+            let fake = Fake::default();
+            fake.here.store(true, SeqCst);
+            fake.theirs.store(theirs, SeqCst);
+            fake.no_mark.store(no_mark, SeqCst);
+            *fake.picked.lock().unwrap() = Some(PathBuf::from(WORD));
+            let (done, _) = press(&fake, pick);
+            assert_eq!(done, Ok(()), "a mark that cannot be set stops no open");
+            let steps = fake.steps();
+            let open = format!("NSWorkspace open {FINDER} with {app}");
+            let opened = steps.iter().position(|step| *step == open).unwrap();
+            let marks: Vec<usize> = (0..steps.len()).filter(|at| steps[*at].starts_with("mark ")).collect();
+            if theirs {
+                assert_eq!(marks, [opened - 1], "{steps:?}");
+                assert_eq!(steps[opened - 1], format!("mark {FINDER}"));
+            } else {
+                assert!(marks.is_empty(), "{steps:?}");
+            }
+        }
+    }
 }
 
 /// What the app's log file holds after `body` ran with it as the thread's log: the real filter, which masks every
@@ -506,7 +542,7 @@ fn open_with_start_puts_the_failure_on_the_files_page_and_takes_its_words_away_o
     );
     // And the test build's own platform is none: no test reaches the File Provider or NSWorkspace.
     assert_eq!(
-        start("f-73-test", Pick::Default, || true, || {}, |_| None, |_| true),
+        start("f-73-test", Pick::Default, || true, || {}, |_| None, |_| true, |_| false),
         Err(())
     );
 }

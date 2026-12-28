@@ -249,6 +249,40 @@ fn a_restore_is_made_once_and_asks_for_no_list() {
     assert_eq!(rig.state_ask(), None, "one file is no reason to read the whole account");
 }
 
+/// A file in the Backups folder, here of another device: its versions are listed, and none is made current.
+#[test]
+fn a_restore_of_a_file_in_a_backup_is_refused_and_nothing_is_sent() {
+    const BACKUPS: &str = "a0000000-0000-4000-8000-000000000703";
+    const PHOTO: &str = "a0000000-0000-4000-8000-000000000704";
+    let rig = rig();
+    rig.account.add_item(PHOTO, None, "a.jpg", false, 10);
+    rig.account.add_version(PHOTO, "ver-p1", "2026-11-01T10:00:00Z", 11);
+    rig.account.add_version(PHOTO, "ver-p2", "2026-11-02T10:00:00Z", 12);
+    let db = StateDb::open(&rig.state_path).unwrap();
+    put(&db, BACKUPS, "Backups", ItemKind::Folder);
+    put(&db, PHOTO, "Backups/OtherPC/Pictures/a.jpg", ItemKind::File);
+    assert!(db.mark_backups_root_for_test(BACKUPS).unwrap());
+    drop(db);
+
+    assert_eq!(
+        rig.engine
+            .restore_file_version_for(rig.session, PHOTO, "ver-p1")
+            .unwrap_err(),
+        VersionsRefused::Protected
+    );
+    assert!(
+        !version_requests(&rig).iter().any(|route| route.ends_with("/restore")),
+        "nothing was sent"
+    );
+    let listed = rig.engine.file_versions_for(rig.session, PHOTO).expect("listed");
+    assert_eq!(ids(&listed), [("ver-p2", true), ("ver-p1", false)]);
+    // A file outside the Backups folder goes as before.
+    rig.engine
+        .restore_file_version_for(rig.session, FILE, "ver-a")
+        .expect("restored");
+    assert_eq!(rig.account.restore_requests(), 1);
+}
+
 #[test]
 fn a_restore_the_server_refused_was_not_made() {
     let rig = rig();
