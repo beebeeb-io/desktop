@@ -1,7 +1,7 @@
 //! What the Files window says beside its list, on the real engine: [`Facts`], the part of `EngineFilesSource`
 //! behind `counts`, `storage_split`, `sort_of`, `set_sort` and `changed_label`.
 //!
-//! - `counts`: files kept on this PC, from the signed-in account's local state ([`Engine::files_facts`]). The two
+//! - `counts`: files kept on this PC, from the signed-in account's local state ([`Engine::files_facts_since`]). The two
 //!   other counts (shares that wait for an answer, items in Trash) are not known here: the engine has no count
 //!   call for either, and counting means listing and decrypting each from Beebeeb, which a badge must not do.
 //!   They are 0, and the sidebar draws no badge for 0.
@@ -15,8 +15,9 @@
 //! wanted; [`Facts::pump`] (the window's poll, through `FilesSource::changes`) starts the read, on a worker: the
 //! first time it is wanted in a session, after a change this source made was answered, and when the engine's sync
 //! word changes (something synced), except from "Up to date" to "Checking": nothing has synced yet, and the end of
-//! that check is a word change of its own. The end still reads, changed or not: the window's view carries no count
-//! of the engine's changes, and a file deleted in Explorer passes through "Checking" alone. A read that fails keeps
+//! that check is a word change of its own. The end still asks, changed or not: the window's view carries no count
+//! of the engine's changes, and a file deleted in Explorer passes through "Checking" alone. What is asked with is the
+//! number of the last read, so the worker reads the rows only when one of them changed since. A read that fails keeps
 //! nothing and is tried again at the next of those.
 //!
 //! Whose: what is held carries the session AND the account it was read under. A look under another drops it, the
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use beebeeb_engine::app::files_facts_api::FilesFacts;
+use beebeeb_engine::app::files_facts_api::{FactsRead, FilesFacts};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -53,11 +54,13 @@ const WAKE_SLACK: Duration = Duration::from_millis(50);
 /// See the module's doc.
 pub struct Facts<C: CredentialStores> {
     engine: Arc<Engine<C>>,
-    answers: mpsc::Sender<(Stamp, Option<FilesFacts>)>,
-    inbox: mpsc::Receiver<(Stamp, Option<FilesFacts>)>,
+    answers: mpsc::Sender<(Stamp, Option<FactsRead>)>,
+    inbox: mpsc::Receiver<(Stamp, Option<FactsRead>)>,
     /// The session and account the last look saw: when they move, everything held goes.
     seen: Option<Stamp>,
     held: Option<FilesFacts>,
+    /// The number `held` was read at. It goes with `held`.
+    mark: Option<i64>,
     /// A draw asked for a figure since the last pump.
     wanted: Cell<bool>,
     /// A read is on its way.
@@ -86,6 +89,7 @@ impl<C: CredentialStores> Facts<C> {
             inbox,
             seen: None,
             held: None,
+            mark: None,
             wanted: Cell::new(false),
             reading: false,
             old: true,
@@ -143,6 +147,7 @@ impl<C: CredentialStores> Facts<C> {
         }
         self.seen = Some(now.clone());
         self.held = None;
+        self.mark = None;
         self.sorts.clear();
         self.old = true;
         // A read that is on its way is the earlier session's: its answer will be dropped.
@@ -156,21 +161,25 @@ impl<C: CredentialStores> Facts<C> {
         self.look(&now);
         let here = self.engine.has_session();
         let mut drawn = false;
-        while let Ok((read_under, facts)) = self.inbox.try_recv() {
+        while let Ok((read_under, answer)) = self.inbox.try_recv() {
             // Only for the session AND the account it was started under, and only while they are here.
             if !(here && read_under == now) {
                 continue;
             }
             self.reading = false;
-            match facts {
+            match answer {
                 // The read's own session is looked at where the figures are handed out (`current`).
-                Some(facts) => {
+                Some(FactsRead::Read { facts, mark }) => {
                     drawn |= self.held != Some(facts);
                     self.held = Some(facts);
+                    self.mark = mark;
                 }
+                // What is held is still what is true.
+                Some(FactsRead::Same) => {}
                 // Not read: nothing is kept, and the next change or sync asks again.
                 None => {
                     drawn |= self.held.take().is_some();
+                    self.mark = None;
                 }
             }
         }
@@ -180,7 +189,7 @@ impl<C: CredentialStores> Facts<C> {
             self.old = true;
         }
         self.word = word;
-        // Every row of the account is read for these: while files are on their way what is held stays drawn, and the end
+        // Every row of the account may be read for these: while files are on their way what is held stays drawn, and the end
         // of that is a change of word too.
         self.made_here |= changed;
         let midway = !self.made_here && self.held.is_some() && word == Some(crate::ui::status_line::SYNCING);
@@ -192,6 +201,7 @@ impl<C: CredentialStores> Facts<C> {
 
     fn read(&mut self, read_under: Stamp) {
         let (engine, answers) = (self.engine.clone(), self.answers.clone());
+        let mark = self.held.is_some().then_some(self.mark).flatten();
         #[cfg(test)]
         let hook = self.next_read.take();
         let started = std::thread::Builder::new().name("files-facts".into()).spawn(move || {
@@ -200,9 +210,10 @@ impl<C: CredentialStores> Facts<C> {
                 let _ = hold.recv_timeout(std::time::Duration::from_secs(30));
                 ended
             });
-            let facts =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.files_facts().ok())).unwrap_or(None);
-            let _ = answers.send((read_under, facts));
+            let answer =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.files_facts_since(mark).ok()))
+                    .unwrap_or(None);
+            let _ = answers.send((read_under, answer));
             #[cfg(test)]
             if let Some(ended) = ended {
                 let _ = ended.send(());

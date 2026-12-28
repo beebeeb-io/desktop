@@ -4,7 +4,9 @@
 //! The list never loads from the network (DW-0401 Rules): it is the copy on this PC.
 
 use std::cmp::{Ordering, Reverse};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 use serde::Deserialize;
 
@@ -980,24 +982,70 @@ pub fn storage_category(path: &str, name: &str, backups: &[String]) -> StorageCa
 /// The sidebar's two figures, from one read of every row, so asked for only after a change: the files kept on this device
 /// (pinned, own or inherited), and the Files, Photos and Backups bytes (the meter's split), over the same rows
 /// Insights counts (never a device's manifest in Backups). The three add up to Insights' local total.
+///
+/// The rows are the ones [`live_of`] keeps, summed while they are read: only a row the server never confirmed is held
+/// until the end, and of a confirmed one no more than a hash of its kind and path.
 pub fn sidebar_figures(db: &StateDb) -> Result<(u32, (i64, i64, i64)), DriveError> {
+    // Both before the rows: the database cannot be asked anything while they are read.
     let backups = backups_root_paths(db)?;
     let tree = crate::backup_protect::BackupsTree::read(db);
-    let rows = db.file_overview_rows_dated().map_err(DriveError::db)?;
-    let kept = rows.iter().filter(|(e, pinned, _)| *pinned && e.item_kind == ItemKind::File).count() as u32;
-    let (mut files, mut photos, mut backup_bytes) = (0i64, 0i64, 0i64);
-    for (row, _, _) in live_of(rows)
-        .iter()
-        .filter(|(r, _, _)| !r.is_dir() && !tree.is_hidden(&r.path))
-    {
-        let size = row.size_bytes.max(0);
-        match storage_category(&row.path, &leaf_name(row), &backups) {
-            StorageCategory::Backups => backup_bytes += size,
-            StorageCategory::Photos => photos += size,
-            StorageCategory::Files => files += size,
+    let hasher = RandomState::new();
+    let hash_of = |is_dir: bool, path: &str| hasher.hash_one((is_dir, path));
+    let mut kept = 0u32;
+    let mut split = (0i64, 0i64, 0i64);
+    let mut unsent: HashMap<(bool, String), FileEntry> = HashMap::new();
+    let mut served: HashSet<u64> = HashSet::new();
+    db.each_overview_row(&mut |entry, pinned| {
+        if pinned && entry.item_kind == ItemKind::File {
+            kept += 1;
+        }
+        if entry.status == FileStatus::Trashing {
+            return;
+        }
+        let path = entry.path.trim_matches('/').to_lowercase();
+        if path.is_empty() {
+            add_to_split(&mut split, &entry, &tree, &backups);
+            return;
+        }
+        if entry.remote_updated_at > 0 {
+            served.insert(hash_of(entry.is_dir(), &path));
+            add_to_split(&mut split, &entry, &tree, &backups);
+            return;
+        }
+        let key = (entry.is_dir(), path);
+        match unsent.get(&key) {
+            Some(best) if !prefer(&entry, best) => {}
+            _ => {
+                unsent.insert(key, entry);
+            }
+        }
+    })
+    .map_err(DriveError::db)?;
+    for ((is_dir, path), entry) in &unsent {
+        if !served.contains(&hash_of(*is_dir, path)) {
+            add_to_split(&mut split, entry, &tree, &backups);
         }
     }
-    Ok((kept, (files, photos, backup_bytes)))
+    Ok((kept, split))
+}
+
+/// Add a live row's bytes to the Files, Photos and Backups bytes of [`sidebar_figures`]; a folder and a device's
+/// manifest in Backups add nothing.
+fn add_to_split(
+    (files, photos, backup_bytes): &mut (i64, i64, i64),
+    row: &FileEntry,
+    tree: &crate::backup_protect::BackupsTree,
+    backups: &[String],
+) {
+    if row.is_dir() || tree.is_hidden(&row.path) {
+        return;
+    }
+    let sum = match storage_category(&row.path, &leaf_name(row), backups) {
+        StorageCategory::Backups => backup_bytes,
+        StorageCategory::Photos => photos,
+        StorageCategory::Files => files,
+    };
+    *sum = sum.saturating_add(row.size_bytes.max(0));
 }
 
 /// The counts the status line shows, read through indexed counts.

@@ -97,6 +97,20 @@ impl StateDb {
         rows.map(|row| row.map(|(entry, pinned)| (entry, pinned, None)))
             .collect()
     }
+
+    /// Every row with its effective pinned flag, in no order, each handed to `take` as it is read and not kept: for a
+    /// sum over the whole table. `take` runs while this handle is held, so it must not ask this database anything. On
+    /// an error `take` may have had a part of the rows: what it made of them is no answer.
+    pub fn each_overview_row(&self, take: &mut dyn FnMut(FileEntry, bool)) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!("SELECT {FILE_OVERVIEW_COLUMNS} FROM files"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (entry, pinned) = file_overview_row(row)?;
+            take(entry, pinned);
+        }
+        Ok(())
+    }
 }
 
 /// Whether a read failed because the database does not have the column yet. The message comes with the failure when the
