@@ -15,7 +15,8 @@
 //! `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`), owned by the window that asks; its PIN
 //! fallback and its retry limit are Windows', never counted here. Bringing that window to the front first is the
 //! caller's: this module moves no window. Windows disables that window for as long as the prompt is up;
-//! [`give_presses_back`] enables it when the prompt is gone and Windows did not. Nothing is logged: not the reason line, not an OS error text.
+//! [`give_presses_back`] enables it when the prompt is gone and Windows did not. Nothing is logged: not the reason
+//! line, not an OS error text.
 //!
 //! Threads: [`availability`] and [`verify`] wait for Windows, so they are for a worker thread, never the UI
 //! thread. [`start`] is the one for UI code: read the [`HelloWindow`] on the UI thread, hand it over, and the
@@ -551,7 +552,8 @@ mod imp {
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
 
     use super::{
-        availability_from_raw, lock, raw, Control, Give, GiveBack, Gone, HelloAvailability, HelloWindow, Seen, Woken, UP,
+        availability_from_raw, lock, raw, Control, Give, GiveBack, Gone, HelloAvailability, HelloWindow, Seen, Woken,
+        UP,
     };
 
     /// How often the prompt's thread looks whether the dialog is still there.
