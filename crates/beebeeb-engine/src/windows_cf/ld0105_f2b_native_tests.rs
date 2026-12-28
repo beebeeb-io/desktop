@@ -213,6 +213,9 @@ static FIX_READY_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static FIX_WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 /// `transfer_piece` calls Windows refused in a run.
 static FIX_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Transfers refused because Windows had ended the request ([`crate::cf_range::request_gone`]): what follows a cancel,
+/// not a refusal of the bytes.
+static FIX_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// A session's preparation before its first transfer (the QA logs: about 1.7 s).
 const FIX_PREP: Duration = Duration::from_millis(1700);
 /// A run's timeline (every FETCH and CANCEL, every `transfer_piece` and its refusal's HRESULT), printed for a run that
@@ -309,16 +312,16 @@ fn serve_session_piece(r: Request, ready: Instant) {
         }
         Err((at, e)) => {
             let code = e.code().0 as u32;
-            let gone = if crate::cf_range::request_gone(code) {
-                ", the request is gone"
+            let (gone, count) = if crate::cf_range::request_gone(code) {
+                (", the request is gone", &FIX_GONE)
             } else {
-                ""
+                ("", &FIX_REFUSED)
             };
             fix_note(format!(
                 "  TRANSFER [{start}, {end}) rkey {} refused at {at}: 0x{code:08X}{gone}{again}",
                 r.request
             ));
-            FIX_REFUSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -329,8 +332,9 @@ fn serve_session_piece(r: Request, ready: Instant) {
 /// of fresh placeholders of the QA clip's size each copy it, byte for byte. Red on the mutant
 /// `CF_TRANSFER_MAX = 16 MiB` (one CfExecute per piece, as at fa0c6fc): ERROR 379, exit 8.
 ///
-/// A copy on a busy shared machine can end the same way by chance (GitHub, 23 December 2026: 1.7 s between two pieces, the
-/// third copy). So up to two copies are made again; pieces that are too big fail every time.
+/// On a busy shared machine Windows can end a request of robocopy by itself: ERROR 379, then the cancel, then the rest of
+/// the piece is refused as gone. Such a copy is made again, at most two times. A piece that is too big fails every time,
+/// and a refusal of the bytes themselves is never made again.
 #[test]
 fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces() {
     let data = F2B_DATA.get_or_init(|| content(F2B_SIZE));
@@ -345,6 +349,7 @@ fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces(
         FIX_SERVED.lock().unwrap().clear();
         *FIX_READY_AT.lock().unwrap() = None;
         FIX_REFUSED.store(0, std::sync::atomic::Ordering::SeqCst);
+        FIX_GONE.store(0, std::sync::atomic::Ordering::SeqCst);
         FIX_LOG.lock().unwrap().clear();
         *FIX_T0.lock().unwrap() = None;
         let name = format!("robo-{i}.mp4");
@@ -368,16 +373,17 @@ fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces(
             let _ = worker.join();
         }
         let refused = FIX_REFUSED.load(std::sync::atomic::Ordering::SeqCst);
+        let gone = FIX_GONE.load(std::sync::atomic::Ordering::SeqCst);
         fix_note(format!(
-            "robocopy exit {exit:?} [{errors}], copy byte-equal {whole}, refused {refused}"
+            "robocopy exit {exit:?} [{errors}], copy byte-equal {whole}, refused {refused}, gone {gone}"
         ));
         let log = std::mem::take(&mut *FIX_LOG.lock().unwrap());
         let timed_out = exit == Some(8) && refused == 0 && errors.contains("ERROR 379") && again < 2;
-        let failed = exit != Some(1) || !whole || refused != 0;
+        let failed = exit != Some(1) || !whole || refused != 0 || gone != 0;
         if timed_out {
             again += 1;
         } else {
-            runs.push((exit, errors, whole, refused));
+            runs.push((exit, errors, whole, refused, gone));
         }
         if failed {
             // The first 60 lines, then at most 160 refusals, cancels and overlaps, then always the last 20.
@@ -394,9 +400,10 @@ fn ld0105_f2b_native_a_buffered_robocopy_copies_a_file_served_in_session_pieces(
         "ld0105-f2b-native: buffered robocopy x3 of session pieces (a worker, after {FIX_PREP:?}) (CF_TRANSFER_MAX {}): {runs:?}",
         crate::windows_cf::streaming::CF_TRANSFER_MAX
     );
-    for (exit, errors, whole, refused) in &runs {
+    for (exit, errors, whole, refused, gone) in &runs {
         assert_eq!(*exit, Some(1), "robocopy copied the file (exit 1), errors: [{errors}]");
         assert!(*whole, "the copy is byte for byte the file");
         assert_eq!(*refused, 0, "no TRANSFER_DATA call was refused");
+        assert_eq!(*gone, 0, "Windows ended no request of a copy that counts");
     }
 }

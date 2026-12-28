@@ -491,6 +491,11 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
         "the report carries the server's status: {:?}",
         outcome.post_complete_errors
     );
+    assert!(
+        outcome.post_complete_errors[0].contains("upload large thumbnail"),
+        "the same report names the other picture that failed: {:?}",
+        outcome.post_complete_errors
+    );
 
     // The mock recorded the medium PUT before answering 500 — the
     // failure is server-side, not a lost request. The small pictures

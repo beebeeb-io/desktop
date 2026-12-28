@@ -105,6 +105,11 @@ fn app() -> App {
     };
     settle_until_still(&mut app);
     click(&mut app.rt, "row-6-date");
+    // Everything is counted from here, the window at rest: how many frames it took to come to rest differs per run, and
+    // Search's source is asked at each of them.
+    for count in [&app.reads, &app.searches, &app.opened, &app.forgotten] {
+        count.store(0, Ordering::SeqCst);
+    }
     app
 }
 

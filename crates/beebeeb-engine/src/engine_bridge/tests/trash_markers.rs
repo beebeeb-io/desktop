@@ -232,7 +232,7 @@ impl VersionedServerMock {
         let server_stop = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             let started = std::time::Instant::now();
-            while !server_stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            while !server_stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(300) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         stream.set_nonblocking(false).unwrap();

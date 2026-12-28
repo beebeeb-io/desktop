@@ -138,9 +138,10 @@ impl UploadMockServer {
                         stream.write_all(response.as_bytes()).unwrap();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Hang backstop only; the normal exit is the
-                        // shutdown flag above.
-                        if started.elapsed() >= Duration::from_secs(30) {
+                        // Only for a test that hangs; the flag above ends
+                        // it. Counted from the start of the server, so far
+                        // above what a test takes on a busy machine.
+                        if started.elapsed() >= Duration::from_secs(300) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(10));
