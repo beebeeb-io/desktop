@@ -71,6 +71,8 @@ pub enum Lookup {
 pub enum Problem {
     NotFound,
     WrongCode,
+    /// Eight characters that can be the first part of a code of 12.
+    MaybeLonger,
     Offline,
     WrongPassword,
     NoHello,
@@ -79,6 +81,7 @@ pub enum Problem {
 
 const NOT_FOUND: &str = "We could not find a waiting request with that code. Check it on the other device.";
 const WRONG_CODE: &str = "That code did not match. The other device shows a new one now. Type that one.";
+const MAYBE_LONGER: &str = "If the other device shows 12 characters, type all of them. If it shows 8, press Continue again.";
 const OFFLINE: &str = "Beebeeb can't be reached. Nothing was approved.";
 const WRONG_PASSWORD: &str = "That is not your account's password. Nothing was approved.";
 const NO_HELLO: &str = concat!("Approving needs ", beebeeb_engine::unlock_name!(), ", which is not set up on ", beebeeb_engine::device_word!(), ". Nothing was approved.");
@@ -223,6 +226,15 @@ fn look_up(ui: &mut AccountUi) -> Option<&'static str> {
     }
     if !whole(&ui.approve) {
         ui.approve.problem = Some(Problem::NotFound);
+        return None;
+    }
+    // The second group of a code of 12 always has one of these letters, and only its first group is sent: eight
+    // characters that can be the first part of one are looked up at a second press.
+    if ui.approve.code.text.len() == 9
+        && ui.approve.code.text[5..].contains(['A', 'E', 'U', 'Y'])
+        && ui.approve.problem != Some(Problem::MaybeLonger)
+    {
+        ui.approve.problem = Some(Problem::MaybeLonger);
         return None;
     }
     let source = ui.source.as_mut()?;
@@ -586,6 +598,7 @@ fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
     problem.map(|p| match p {
         Problem::NotFound => NOT_FOUND,
         Problem::WrongCode => WRONG_CODE,
+        Problem::MaybeLonger => MAYBE_LONGER,
         Problem::Offline => OFFLINE,
         Problem::WrongPassword => WRONG_PASSWORD,
         Problem::NoHello => NO_HELLO,

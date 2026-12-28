@@ -173,6 +173,15 @@ fn a_code_of_twelve_opens_a_review_without_a_password() {
     assert_eq!(dialog(&rt), Some(Dialog::ApproveHello));
 }
 
+/// Eight characters whose second group has an A, E, U or Y can be the first part of a code of 12.
+#[test]
+fn eight_characters_that_can_be_part_of_twelve_are_looked_up_at_a_second_press() {
+    let mut rt = review_of("Q2WR-3EXT");
+    assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::MaybeLonger));
+    click(&mut rt, "btn-0");
+    assert_eq!(rt.state.account.approve.problem, Some(approve::Problem::NotFound));
+}
+
 #[test]
 fn continue_with_the_code_opens_the_review_and_a_wrong_code_says_one_honest_sentence() {
     let mut rt = on_code_page();

@@ -1637,6 +1637,9 @@ impl<C: CredentialStores> Engine<C> {
     pub fn sign_out_parked_account(&self, user_id: &str) -> Result<(), SwitchRefused> {
         let store = self.parked_store(user_id).ok_or(SwitchRefused::NotOnThisPc)?;
         let token = store.load_session_token().map_err(|_| SwitchRefused::Store)?;
+        // Noted before anything is removed, so the next start finishes a sign-out that stopped part way. While the token is
+        // still there, the next start only drops the note.
+        let noted = self.note_account_to_forget(user_id.trim());
         let cleared = clear_parked(&store);
         let mut vault = self.vault();
         let forgotten = vault.forget_account_key(user_id.trim());
@@ -1653,9 +1656,7 @@ impl<C: CredentialStores> Engine<C> {
             });
         }
         let kept_something = cleared.is_err() || forgotten.is_err();
-        if kept_something
-            && !(matches!(store.load_session_token(), Ok(None)) && self.note_account_to_forget(user_id.trim()))
-        {
+        if kept_something && !(matches!(store.load_session_token(), Ok(None)) && noted) {
             return Err(SwitchRefused::Store);
         }
         self.unlist_parked(user_id.trim());
@@ -1666,6 +1667,7 @@ impl<C: CredentialStores> Engine<C> {
                 "account switch: the credential store kept something of a signed-out account; the next start removes it"
             );
         } else {
+            self.drop_account_to_forget(user_id.trim());
             tracing::info!("account switch: an account signed in on this PC was signed out");
         }
         self.publish();

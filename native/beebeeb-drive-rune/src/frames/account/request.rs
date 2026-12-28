@@ -47,13 +47,13 @@ pub enum Denial {
 /// runs out when it is answered, one another device answered first, one where Windows Hello is
 /// cancelled, and one from a country the account never signed in from.
 pub const BOARD_REQUEST_CODE: &str = "K7QM-4WTD";
-pub const EXPIRED_REQUEST_CODE: &str = "T2XP-8RED";
+pub const EXPIRED_REQUEST_CODE: &str = "T2XP-8R3D";
 pub const HANDLED_REQUEST_CODE: &str = "H4ND-L3D7";
-pub const CANCELLED_REQUEST_CODE: &str = "C4NC-3LED";
+pub const CANCELLED_REQUEST_CODE: &str = "C4NC-3L3D";
 pub const UNUSUAL_REQUEST_CODE: &str = "N3WP-L4C3";
 /// The server cannot be reached for the lookup; and for the approval, after Windows Hello.
-pub const OFFLINE_REQUEST_CODE: &str = "0FFL-1NE0";
-pub const DROPPED_REQUEST_CODE: &str = "DR0P-5NET";
+pub const OFFLINE_REQUEST_CODE: &str = "0FFL-1N30";
+pub const DROPPED_REQUEST_CODE: &str = "DR0P-5N3T";
 /// The connection goes after Windows Hello, with the claim sent: the result is not known. For
 /// the second one a later check finds it approved.
 pub const UNKNOWN_REQUEST_CODE: &str = "UNKN-0WN0";
