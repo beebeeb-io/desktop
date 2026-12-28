@@ -32,10 +32,12 @@
 
 ### Verification
 
-<!-- lead: counts of the one test -->
+- Tests on macOS, on the final code: the sync engine's library 4346 pass / 0 fail (`test result: ok. 4346 passed`), with its other tests 4480 pass / 0 fail, app 4633 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4530 pass / 0 fail, app 4385 pass / 0 fail. On Windows: sync engine 4392 pass / 0 fail, two of them at the second try.
+- By hand on a Mac, with two test accounts: saving, locking and saving again; the last copy of a file the account does not have; an own folder named as the shared one after signing out and in; a change in a share that ended; a name typed at once. Every step was right, some after a repair that is in this version.
 
 - By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.8, whole on the other side; a sheet saved, locked at once and saved again, also when it was closed and opened in between; words in an open cell and in a text over a lock; another device's version taken and the own words back with Restore; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; sharing from the app; a share that ended with a change not sent yet; signing out and in. Every step was right but the one below.
 - Seen by hand and not repaired yet, on Windows: a file deleted without a connection and put back from the Recycle Bin more than a minute later goes up as a new file, and its earlier versions stay in Trash.
+- Seen on a Mac and not repaired yet: a start at login opens the window too.
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
 - Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
 - Not verified: Linux on real hardware.
