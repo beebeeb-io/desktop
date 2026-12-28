@@ -997,7 +997,12 @@ async fn a_change_made_in_the_app_outlives_the_end_of_its_share() {
     pc.bridge.db.test_execute(&format!("{save}, payload_path = '{staged}'")).unwrap();
 
     pc.shared(&[]);
-    for _ in 0..2 {
+    // Each round "Available offline" and a download come after the save: also once it rests.
+    for round in 0..2 {
+        for kind in ["pin_tree", "hydrate_file"] {
+            let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}-{round}', '{kind}', 'file-1')");
+            pc.bridge.db.test_execute(&later).unwrap();
+        }
         pc.refresh().await;
         assert!(pc.bridge.db.get_file("file-1").unwrap().is_some(), "the changed file keeps its row");
         assert!(pc.bridge.db.get_file("file-2").unwrap().is_none(), "the other one goes");

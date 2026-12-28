@@ -230,10 +230,12 @@ fn keep_its_saves_conn(
             return Ok(None);
         }
     }
-    // A rename or move of an item that is not shared any more is never sent, and would hold the way out.
+    // A rename or move of an item that is not shared any more is never sent, and nothing of it is fetched any more (a
+    // download, "Available offline" switched after the save): each would hold the way out.
     for id in &of_the_share {
         tx.execute(
-            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file', 'trash_file')",
+            "DELETE FROM operation_queue WHERE file_id = ?1
+               AND kind IN ('rename_file', 'move_file', 'trash_file', 'pin_tree', 'hydrate_file')",
             params![id],
         )?;
     }
