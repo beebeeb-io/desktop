@@ -1,4 +1,5 @@
-//! What the account's list stopped naming, or names in an older version, because the server went back in time, and not because somebody deleted it.
+//! What the account's list does not name, or names in an older version, after the account's data was put back from a copy:
+//! nobody deleted it.
 //!
 //! Owns: the ids that stay here although no list names them as they are here. Must not: decide that the server went back
 //! (`engine_bridge/syncflow.rs`), or send anything.
@@ -84,7 +85,40 @@ fn record_note_change_conn<C: std::ops::Deref<Target = Connection>>(conn: &C, fi
     Ok(())
 }
 
+/// The copy here is the account's version `version` now: it was fetched whole, or sent from here. A noted file whose row
+/// names no later version leaves the note.
+pub(super) fn is_the_accounts_conn<C: std::ops::Deref<Target = Connection>>(
+    conn: &C,
+    file_id: &str,
+    version: i64,
+) -> Result<()> {
+    if !noted_here_conn(conn, file_id)? {
+        return Ok(());
+    }
+    let later: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND current_version > ?2)")?
+        .query_row(params![file_id, version], |row| row.get(0))?;
+    if later {
+        return Ok(());
+    }
+    let mut noted = noted_conn(conn)?;
+    noted.remove(file_id);
+    write_note_conn(conn, &noted, &mut passed_conn(conn)?)?;
+    record_note_change_conn(conn, file_id)
+}
+
 impl StateDb {
+    /// [`is_the_accounts_conn`], after a whole fetch of `version` became the copy here.
+    pub fn fetched_from_the_account(&self, file_id: &str, version: i64) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        if !noted_here_conn(&conn, file_id)? {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        is_the_accounts_conn(&tx, file_id, version)?;
+        tx.commit()
+    }
+
     /// The own items that stay although the list `seen` does not name them, or names them in an older version than the copy
     /// here, and the ids that came into the note or left it now (Finder reads those again). `nodes`: the list itself.
     /// `went_back`: the list is older than what this computer knew, so every own item it does not name is noted now.
@@ -185,8 +219,9 @@ impl StateDb {
             if *here > named {
                 return Ok(false);
             }
-            // A server that went back gives the numbers it lost to other versions: only the id says which one this is. The
-            // id of a change that was applied before is in the row by now, and is still not the version that was kept.
+            // One number can name two versions after the account's data was put back from a copy: only the id says which
+            // one this is. The id of a change that was applied before is in the row by now, and is still not the version
+            // that was kept.
             let the_one_here = version_id.is_some()
                 && version_id == id_here.as_deref()
                 && version_id != passed.get(file_id).map(String::as_str);
@@ -426,6 +461,21 @@ mod tests {
         // An own save landed: its version is the one here.
         holds(&db, 9, "ov-9");
         assert!(db.the_account_has(FILE, 9, Some("ov-9")).unwrap());
+        assert!(!noted(&db));
+        assert_eq!(passed_conn(&db.0.lock().unwrap()).unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn a_whole_fetch_of_the_rows_version_takes_the_file_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_eight(&dir, FileStatus::Local);
+        listed(&db, 5, true);
+        assert!(!db.the_account_has(FILE, 9, Some("ov-9")).unwrap());
+        holds(&db, 9, "ov-9");
+
+        db.fetched_from_the_account(FILE, 8).unwrap();
+        assert!(noted(&db));
+        assert_eq!(lines(&db, || db.fetched_from_the_account(FILE, 9).unwrap()), modified());
         assert!(!noted(&db));
         assert_eq!(passed_conn(&db.0.lock().unwrap()).unwrap(), BTreeMap::new());
     }

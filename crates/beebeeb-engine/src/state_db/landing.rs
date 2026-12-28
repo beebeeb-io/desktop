@@ -650,6 +650,8 @@ impl StateDb {
         contract.current_object_version_id = Some(produced_version_id.as_str().to_string());
         contract.last_sync_at = input.now;
         set_file_contract_state_conn(&tx, &contract)?;
+        // The account has what was sent: a copy that was kept as the only one is an ordinary file.
+        super::only_here::is_the_accounts_conn(&tx, server.as_str(), input.produced_version)?;
         // Task 1640 (review F1): what it sent is the whole file, so nothing fetched is left on disk.
         if landed_hash.is_some() {
             tx.execute(
