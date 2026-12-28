@@ -4,7 +4,8 @@
 //! What it answers, and from where (all of it this PC's own local state, nothing asked of Beebeeb):
 //! - The history: the finished uploads and downloads (`StateDb::list_recent_transfer_activity`), the files moved
 //!   to Trash and put back from it (`StateDb::list_recent_local_activity`), and the changes that did not sync, at the
-//!   time they were queued; the last 30 days, newest first. A device folder's manifest in Backups never shows (LD-0113).
+//!   time they were queued; the last 30 days, newest first. A device folder's manifest in Backups never shows
+//!   (LD-0113).
 //! - The items that did not sync: the queue's problems (`drive_v2::status::sync_problems`), each with the engine's
 //!   own plain words for why. Try again: the queue's `StateDb::retry_unsent_change`, the 0.8 app's rule; a parked
 //!   change whose way out is Try again (task 2530): `StateDb::try_parked_again`. Every other way out the engine lists

@@ -47,9 +47,9 @@ impl StateDb {
         Ok(())
     }
 
-    /// The history line of an item that came back out of the Trash, with the name and place of its "moved to trash" line.
-    /// Only when that line is the last one of the item: the history never tells of a restore it did not tell the start of,
-    /// and a restore whose word comes in twice is one line. `true`: a line was written.
+    /// The history line of an item that came back out of the Trash, with the name and place of its "moved to
+    /// trash" line. Only when that line is the last one of the item: the history never tells of a restore it did
+    /// not tell the start of, and a restore whose word comes in twice is one line. `true`: a line was written.
     pub fn record_put_back(&self, file_id: &str, now: i64) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;

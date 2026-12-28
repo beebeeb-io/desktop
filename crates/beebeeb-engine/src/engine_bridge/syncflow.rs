@@ -2280,7 +2280,8 @@ pub(super) fn apply_sync_op(
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
             let is_live = held.is_some() && (!in_trash || comes_back);
-            // The history names an item that came back, also one whose row comes with the next list. It never fails the op.
+            // The history names an item that came back, also one whose row comes with the next list. It never
+            // fails the op.
             if (is_live || held.is_none())
                 && let Err(error) = bridge.db().record_put_back(id, now_secs)
             {

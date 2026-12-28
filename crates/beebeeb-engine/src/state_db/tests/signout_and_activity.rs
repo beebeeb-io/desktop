@@ -429,8 +429,8 @@ fn local_activity_prunes_to_cap() {
     assert_eq!(events.last().unwrap().occurred_at, 5);
 }
 
-/// The line of an item that came back: once per delete, with the delete's name and place, never before it, and the table
-/// keeps its limit.
+/// The line of an item that came back: once per delete, with the delete's name and place, never before it, and
+/// the table keeps its limit.
 #[test]
 fn an_item_that_was_put_back_has_one_line_after_its_delete() {
     let dir = tempdir().unwrap();
