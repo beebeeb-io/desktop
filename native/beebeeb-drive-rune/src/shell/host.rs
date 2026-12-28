@@ -1003,7 +1003,9 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // (`away.rs`), whatever the window shows: the first-run steps and the no-plan screen too (a review
     // finding: no exception).
     let (open, idle) = (s.shell.actions.screen_open(), s.shell.platform.idle_for());
-    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep).
+    // What is being typed is kept before the look that locks (as at a lock of Windows, and before sleep). The answers
+    // that wait come first: the judgement and the look go by the same facts.
+    s.shell.away.take_answers();
     if s.shell.away.may_lock_at_this_look(open, idle) {
         note_last_letters(s);
     }
@@ -1813,6 +1815,8 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
     // mac-256: an edited document's draft (a text's, an office document's) is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
+    // A shutdown asks nobody: the words being typed in a cell go into the draft that is sealed now.
+    crate::frames::office::edit::sheet::keep_typed(s);
     seal_drafts(s);
     // An edit the person just dropped is not offered again at the next start.
     crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();

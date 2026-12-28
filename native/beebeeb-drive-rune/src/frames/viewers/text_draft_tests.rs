@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::super::source::{FixtureViewerSource, KeptText, OpenError, OpenFile, SaveOutcome, ViewerSource, board};
-use super::super::unsaved_guard::{Then, ask, holds};
+use super::super::unsaved_guard::{Then, ask, drop_for_good, holds};
 use super::*;
 use crate::shell::app::{Event, GateState};
 
@@ -205,4 +205,37 @@ fn words_typed_in_a_cell_are_kept_behind_the_no_plan_screen() {
         assert_eq!(sheet::editing(&state).is_none(), taken);
         assert!(ask(&mut state, Then::GateSignOut), "taken: {taken}");
     }
+}
+
+/// An open workbook with words typed in a cell, and an editor that takes edits.
+fn typed_in_a_cell() -> (crate::State, Rc<Seen>, rune::Tx) {
+    use crate::frames::office::edit::{EditUi, sheet};
+    use beebeeb_office_protocol::office::EditKind;
+    let mut state = crate::init();
+    let (source, seen) = source(None);
+    assert!(super::super::open_from(&mut state, source, board::SHEET));
+    state.viewer.ui.as_mut().expect("the workbook is open").office.edit = Some(EditUi::new(EditKind::Xlsx));
+    let mut tx = rune::Tx::default();
+    assert!(sheet::begin(&mut state, &mut tx, sheet::Begin::Typed("Total 1200".into())));
+    seen.takes_edits.set(true);
+    (state, seen, tx)
+}
+
+/// A shutdown asks nothing: the quit hook makes the words in an open cell the cell's before it seals the draft.
+#[test]
+fn words_typed_in_a_cell_are_in_the_draft_at_a_quit() {
+    let (mut state, seen, mut tx) = typed_in_a_cell();
+    crate::shell::host::on_quit(&mut state, &mut tx);
+    assert!(seen.calls.borrow().iter().any(|call| call.contains("SetCell")), "sent as Enter sends it");
+    assert!(crate::frames::office::edit::sheet::editing(&state).is_none(), "no cell is open");
+}
+
+/// Discard at the quit's question drops the words in an open cell too: the quit hook sends nothing after it.
+#[test]
+fn words_dropped_at_the_quit_question_stay_dropped() {
+    let (mut state, seen, mut tx) = typed_in_a_cell();
+    drop_for_good(&mut state, "quit prompt");
+    crate::shell::host::on_quit(&mut state, &mut tx);
+    assert!(seen.calls.borrow().iter().any(|call| call == "discard quit prompt"));
+    assert!(!seen.calls.borrow().iter().any(|call| call.contains("SetCell")), "nothing is sent after it");
 }

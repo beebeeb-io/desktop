@@ -178,6 +178,10 @@ const WAKE_SLACK: Duration = Duration::from_millis(250);
 /// How near the lock's own time a look counts as the one that locks: the PC's idle time comes in whole parts of a second.
 const NEAR: Duration = Duration::from_secs(1);
 
+/// The shortest time without input at which the engine ever locks (its `LockAfter::SHORTEST_AWAY`): what counts while no
+/// answer named the time.
+const SHORTEST_LOCK: Duration = Duration::from_secs(60);
+
 /// This PC's time without input at `now`, counted from no earlier than the lock last opened. `pc_idle`:
 /// [`Platform::idle_for`](super::platform::Platform::idle_for); a platform that cannot say gives this app's own
 /// windows' last input.
@@ -197,6 +201,14 @@ struct Looked {
     /// `None`: the look panicked. It schedules as one that locked nothing, with the longest wait; for the look that
     /// says a wake it decided nothing, and the cover holds (P3-2).
     answer: Option<AwayAnswer>,
+}
+
+/// What the answers that came in said, for the poll that follows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Taken {
+    locked: bool,
+    /// A lock under the cover that an earlier poll took in: the window has read the gate since.
+    lift_if_open: bool,
 }
 
 /// The window's content under the lock screen's look while a wake may lock (D-B2-3; the module doc).
@@ -225,6 +237,8 @@ pub struct AwayLock {
     armed: Option<Instant>,
     /// An idle look on its way: no second one starts.
     looking: bool,
+    /// The answers taken in for the poll that follows ([`AwayLock::take_answers`]). `None`: that poll takes them in itself.
+    taken: Option<Taken>,
     /// The time without input the idle look that is out was asked with.
     asked_idle: Option<Duration>,
     /// The time without input at which the engine locks, as its last idle answer said it. `None`: it said none, or it
@@ -274,6 +288,7 @@ impl Default for AwayLock {
             due: None,
             armed: None,
             looking: false,
+            taken: None,
             asked_idle: None,
             locks_at: None,
             without: false,
@@ -323,25 +338,91 @@ impl AwayLock {
         (gap > AWAY_GAP).then_some((seen, gap))
     }
 
+    /// Takes in the answers that wait, before the next look is judged ([`AwayLock::may_lock_at_this_look`]) and asked: both
+    /// go by the same facts. An answer that comes after this is the next poll's.
+    pub fn take_answers(&mut self) {
+        let mut taken = self.taken.take().unwrap_or(Taken {
+            locked: false,
+            lift_if_open: self.cover == Cover::Locked,
+        });
+        let now = Instant::now();
+        while let Ok(looked) = self.rx.try_recv() {
+            self.answered += 1;
+            let answer = looked.answer.unwrap_or_default();
+            taken.locked |= answer.locked;
+            if looked.idle {
+                self.looking = false;
+                let asked = self.asked_idle.take();
+                self.locks_at = answer.check_again_in.and_then(|left| asked?.checked_add(left));
+                let next = answer.check_again_in.unwrap_or(LOOK_AT_MOST_EVERY);
+                self.due = Some(now + next.min(LOOK_AT_MOST_EVERY));
+                // No time to wait and no lock: nothing an idle time says locks (app lock off). A look that panicked
+                // says nothing of it.
+                if looked.answer.is_some() {
+                    self.could_lock = answer.locked || answer.check_again_in.is_some();
+                }
+            }
+            if self.cover != Cover::Off && answer.locked {
+                // The engine locked: this frame's gate may have been read before it.
+                self.cover = Cover::Locked;
+                self.no_check = false;
+                taken.lift_if_open = false;
+            } else if self.cover == Cover::Asked(looked.number) && looked.answer.is_none() {
+                // The look that says the wake failed: the engine decided nothing (P3-2, fail closed). The cover holds,
+                // and after the grace the wake is said again as the longest time away (unknown, as a resume with no
+                // idle reading), which locks unless nothing an idle time says can lock.
+                // A retry that fails too does NOT lift it (the cover fails closed): it stays, offers the sign-in path
+                // and tries again at the next due look.
+                if std::mem::replace(&mut self.failed_wake, true) {
+                    self.failed_wake = false;
+                    self.no_check = true;
+                    self.cover = Cover::Failed;
+                    self.away = None;
+                    self.gap_found_at = None;
+                    self.due = Some(now + LOOK_AT_MOST_EVERY);
+                } else {
+                    self.cover = Cover::Held;
+                    self.away = Some(Duration::MAX);
+                    self.gap_found_at = Some(now);
+                }
+            } else if self.cover == Cover::Asked(looked.number) {
+                // The look that says the wake locked nothing.
+                self.failed_wake = false;
+                self.no_check = false;
+                self.cover = Cover::Off;
+            }
+        }
+        self.taken = Some(taken);
+    }
+
     /// Whether the look the next poll asks may be the one that locks: what is typed is kept before it is asked. Never while
-    /// somebody types: then the time without input is short, or the content is covered.
+    /// somebody types: then the time without input is short, or the content is covered. [`AwayLock::take_answers`] comes
+    /// first.
     pub fn may_lock_at_this_look(&self, open: bool, pc_idle: Option<Duration>) -> bool {
         if !open || self.looking || !self.wake_covers() {
             return false;
         }
         let now = Instant::now();
-        // Time away, held or found by this very poll: its look does not wait for the due one.
-        if self.away.is_some() || (!self.resumed && self.gap_since_seen(now, SystemTime::now()).is_some()) {
+        // Time away, held or found by this very poll, and a cover no look speaks for yet: their look does not wait for the
+        // due one.
+        if self.away.is_some()
+            || self.cover == Cover::Held
+            || (!self.resumed && self.gap_since_seen(now, SystemTime::now()).is_some())
+        {
             return true;
         }
         if self.due.is_some_and(|due| due > now + WAKE_SLACK) {
             return false;
         }
+        // A cover that failed closed asks as the longest time away.
+        if self.cover == Cover::Failed {
+            return true;
+        }
         let Some(opened_at) = self.opened_at else {
             return false;
         };
         let idle = idle_now(now, opened_at, pc_idle);
-        self.locks_at.is_some_and(|at| idle.saturating_add(NEAR) >= at)
+        idle.saturating_add(NEAR) >= self.locks_at.unwrap_or(SHORTEST_LOCK)
     }
 
     /// A click on the b before the main window's poll after a wake (review of #463, P3-15): the gap that poll will find
@@ -407,56 +488,11 @@ impl AwayLock {
         wake: Option<&AppHandle<State>>,
         tx: &mut Tx,
     ) -> bool {
-        let (now, wall) = (Instant::now(), SystemTime::now());
-        // A lock under the cover that an earlier poll took in: the window has read the gate since.
-        let mut lift_if_open = self.cover == Cover::Locked;
-        let mut locked = false;
-        while let Ok(looked) = self.rx.try_recv() {
-            self.answered += 1;
-            let answer = looked.answer.unwrap_or_default();
-            locked |= answer.locked;
-            if looked.idle {
-                self.looking = false;
-                let asked = self.asked_idle.take();
-                self.locks_at = answer.check_again_in.and_then(|left| asked?.checked_add(left));
-                let next = answer.check_again_in.unwrap_or(LOOK_AT_MOST_EVERY);
-                self.due = Some(now + next.min(LOOK_AT_MOST_EVERY));
-                // No time to wait and no lock: nothing an idle time says locks (app lock off). A look that panicked
-                // says nothing of it.
-                if looked.answer.is_some() {
-                    self.could_lock = answer.locked || answer.check_again_in.is_some();
-                }
-            }
-            if self.cover != Cover::Off && answer.locked {
-                // The engine locked: this frame's gate may have been read before it.
-                self.cover = Cover::Locked;
-                self.no_check = false;
-                lift_if_open = false;
-            } else if self.cover == Cover::Asked(looked.number) && looked.answer.is_none() {
-                // The look that says the wake failed: the engine decided nothing (P3-2, fail closed). The cover holds,
-                // and after the grace the wake is said again as the longest time away (unknown, as a resume with no
-                // idle reading), which locks unless nothing an idle time says can lock.
-                // A retry that fails too does NOT lift it (the cover fails closed): it stays, offers the sign-in path
-                // and tries again at the next due look.
-                if std::mem::replace(&mut self.failed_wake, true) {
-                    self.failed_wake = false;
-                    self.no_check = true;
-                    self.cover = Cover::Failed;
-                    self.away = None;
-                    self.gap_found_at = None;
-                    self.due = Some(now + LOOK_AT_MOST_EVERY);
-                } else {
-                    self.cover = Cover::Held;
-                    self.away = Some(Duration::MAX);
-                    self.gap_found_at = Some(now);
-                }
-            } else if self.cover == Cover::Asked(looked.number) {
-                // The look that says the wake locked nothing.
-                self.failed_wake = false;
-                self.no_check = false;
-                self.cover = Cover::Off;
-            }
+        if self.taken.is_none() {
+            self.take_answers();
         }
+        let Taken { locked, lift_if_open } = self.taken.take().unwrap_or_default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
         if self.armed.is_some_and(|armed| armed <= now + WAKE_SLACK) {
             self.armed = None;
         }
