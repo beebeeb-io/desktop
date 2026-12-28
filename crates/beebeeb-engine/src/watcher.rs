@@ -399,7 +399,7 @@ pub(crate) fn run_scan(
         }
         let seen = match row {
             None => memo.untracked.get(file_path).copied(),
-            Some(row) => memo.settled.get(file_path).filter(|(_, r)| *r == row).map(|(d, _)| *d),
+            Some(row) => memo.settled.get(&path_key(file_path)).filter(|(_, r)| *r == row).map(|(d, _)| *d),
         };
         if seen.is_some_and(|seen| disk.unchanged_since(&seen)) {
             memo.skipped += 1;
@@ -418,7 +418,7 @@ pub(crate) fn run_scan(
                 seen.online_only,
             )
         {
-            memo.settled.insert(file_path.to_path_buf(), (disk, seen.stamp));
+            memo.settled.insert(path_key(file_path), (disk, seen.stamp));
             memo.retry.remove(file_path);
             memo.skipped += 1;
             bridge.nothing_holds_back(sync_root, file_path);
@@ -454,16 +454,16 @@ pub(crate) fn run_scan(
             // so the path is asked again every pass until then: a new file written there is sent once the row is
             // gone, not at the hourly walk.
             (ScanDispatch::Settled, Some(_)) if trashing_at(bridge, sync_root, file_path) => {
-                memo.settled.remove(file_path);
+                memo.settled.remove(&path_key(file_path));
                 memo.retry.insert(file_path.to_path_buf());
             }
             (ScanDispatch::Settled, Some(row)) => {
                 memo.retry.remove(file_path);
-                memo.settled.insert(file_path.to_path_buf(), (disk, row));
+                memo.settled.insert(path_key(file_path), (disk, row));
                 memo.entries.saw(file_path, &disk, row);
             }
             (verdict, _) => {
-                memo.settled.remove(file_path);
+                memo.settled.remove(&path_key(file_path));
                 // R3: an untracked placeholder is recorded (once, by the classifier); remember its listing.
                 if row.is_none()
                     && verdict == ScanDispatch::NotQueued
