@@ -79,6 +79,28 @@ pub struct Crumb {
     pub name: String,
 }
 
+impl Crumb {
+    /// The top of Files.
+    pub fn files() -> Self {
+        Self {
+            id: None,
+            name: beebeeb_engine::drive_v2::model::ROOT_NAME.to_string(),
+        }
+    }
+
+    /// The list of Shared, above a folder somebody else shares. It is no folder of the Files list.
+    pub fn shared() -> Self {
+        Self {
+            id: Some(beebeeb_engine::state_db::fp_shared::FP_SHARED_WITH_ME.to_string()),
+            name: beebeeb_engine::drive_v2::model::SHARED_NAME.to_string(),
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.id.as_deref() == Some(beebeeb_engine::state_db::fp_shared::FP_SHARED_WITH_ME)
+    }
+}
+
 /// A folder listing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listing {

@@ -417,6 +417,26 @@ fn move_offers_the_folders_without_backups_and_names_its_target() {
     assert!(!names(&rt).contains(&"Contract draft.pdf".to_string()));
 }
 
+/// The dialog offers the folders of Files, also when the folder shown stands under Shared.
+#[test]
+fn move_begins_at_files_from_a_shared_folder() {
+    use crate::source::Crumb;
+    let (mut rt, _, _) = wired();
+    rt.update(|s, _| {
+        let folder = Crumb {
+            id: Some("s-studio-assets".into()),
+            name: "Studio assets".into(),
+        };
+        s.listing.path = vec![Crumb::shared(), folder];
+        let item = s.listing.items[0].clone();
+        s.open_move(vec![item]);
+    });
+    let Some(Dialog::Move(m)) = &rt.state.actions.dialog else {
+        panic!("no Move dialog")
+    };
+    assert_eq!((m.path[0].id.as_deref(), m.path[0].name.as_str()), (None, "Files"));
+}
+
 #[test]
 fn move_goes_into_a_folder_and_back_up_and_cancel_moves_nothing() {
     let (mut rt, calls, _) = wired();

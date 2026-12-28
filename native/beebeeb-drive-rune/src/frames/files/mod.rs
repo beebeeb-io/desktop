@@ -752,18 +752,20 @@ impl State {
     }
 
     /// [`State::open_folder`] of a folder that is not reached through the one shown (from Shared, This PC, the sidebar's
-    /// pins, a link): until its own read says its path, it stands under Files as `name`.
+    /// pins, a link): until its own read says its path, it stands under Files as `name`, or under Shared when it is
+    /// one of the folders listed there.
     pub(crate) fn open_folder_elsewhere(&mut self, id: String, name: Option<String>) {
         use crate::source::Crumb;
+        let root = if self.frames.shared.source.with_me().iter().any(|row| row.id == id) {
+            Crumb::shared()
+        } else {
+            Crumb::files()
+        };
         self.open_folder(Some(id));
         if self.folder_reads.opening.is_some_and(|open| !open.cached) {
             if let Some(name) = name {
                 self.listing.folder.name = name;
             }
-            let root = Crumb {
-                id: None,
-                name: "Files".into(),
-            };
             self.listing.path = vec![root, self.listing.folder.clone()];
         }
     }
@@ -877,10 +879,13 @@ impl State {
         let (folder, path) = if let Some(at) = here.path.iter().position(|c| &c.id == id) {
             (here.path[at].clone(), here.path[..=at].to_vec())
         } else if id.is_none() {
-            let root = here.path.first().cloned().unwrap_or(Crumb {
-                id: None,
-                name: "Files".into(),
-            });
+            // Out of a folder under Shared the root is still the top of Files.
+            let root = here
+                .path
+                .first()
+                .filter(|crumb| !crumb.is_shared())
+                .cloned()
+                .unwrap_or_else(Crumb::files);
             (root.clone(), vec![root])
         } else {
             let name = here
@@ -1013,9 +1018,16 @@ impl State {
         true
     }
 
-    /// A click on a folder of the path: up to it. The folders passed stay behind for Back.
+    /// A click on a folder of the path: up to it. The folders passed stay behind for Back. Shared, above a folder
+    /// somebody else shares, is a section of the window and no folder: the window goes there, and the list stays as it
+    /// is for Back.
     pub fn open_crumb(&mut self, index: usize) {
+        use crate::shell::app::{Event, Route, Section};
         if let Some(crumb) = self.listing.path.get(index) {
+            if crumb.is_shared() {
+                crate::shell::host::dispatch(self, Event::Navigate(Route::section(Section::Shared)));
+                return;
+            }
             let id = crumb.id.clone();
             if id != self.listing.folder.id {
                 self.open_folder(id);

@@ -194,6 +194,40 @@ fn files_in_the_sidebar_lists_the_root_from_a_subfolder() {
     assert_eq!((rt.state.listing.folder.id.clone(), rt.state.files.back.len()), (None, back));
 }
 
+/// A folder somebody else shares is shown in the Files list, under Shared: that row is lit, the first crumb goes to
+/// Shared, and Files in the sidebar goes to the top of Files.
+#[test]
+fn a_folder_somebody_shares_lights_shared() {
+    use crate::source::Crumb;
+    use crate::ui::sidebar::SidebarSection;
+    let inside = || {
+        let mut rt = window(|_| {});
+        rt.update(|s, _| {
+            let folder = Crumb {
+                id: Some("s-studio-assets".into()),
+                name: "Studio assets".into(),
+            };
+            s.listing.folder = folder.clone();
+            s.listing.path = vec![Crumb::shared(), folder];
+        });
+        settle(&mut rt);
+        rt
+    };
+
+    let mut rt = inside();
+    assert_eq!(lit(&sidebar(&rt)), ["Shared-row"]);
+    assert_eq!(rt.state.sidebar_section, SidebarSection::Files, "the window's section stays Files");
+    click(&mut rt, "crumb-0");
+    assert_eq!(rt.state.shell.app.route().section, Section::Shared);
+
+    let mut rt = inside();
+    click(&mut rt, "Files-row");
+    assert_eq!(rt.state.shell.app.route().section, Section::Files);
+    assert_eq!(rt.state.listing.folder.id, None, "Files shows its root");
+    assert_eq!(rt.state.listing.path[0].name, "Files");
+    assert_eq!(lit(&sidebar(&rt)), ["Files-row"]);
+}
+
 #[test]
 fn sync_problems_show_the_red_pill_in_files_and_in_sync_history() {
     let mut rt = window(crate::frames::this_pc::scenes::dw_0428);

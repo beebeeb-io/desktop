@@ -77,6 +77,11 @@ pub fn up(s: &mut State, tx: &mut Tx) -> bool {
     let Some(index) = s.listing.path.len().checked_sub(2) else {
         return false;
     };
+    // Above a folder somebody else shares stands the section Shared: the Files list is no longer shown.
+    if s.listing.path[index].is_shared() {
+        s.open_crumb(index);
+        return true;
+    }
     s.open_crumb(index);
     s.place_list(tx);
     focus_list(s, tx);

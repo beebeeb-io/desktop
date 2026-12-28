@@ -16,6 +16,8 @@ use crate::state_db::{self, FileContractState, FileEntry, FileStatus, ItemKind, 
 
 /// The root crumb's name (the board's "Files").
 pub const ROOT_NAME: &str = "Files";
+/// The first crumb of a folder somebody else shares.
+pub const SHARED_NAME: &str = "Shared";
 /// A provisional id: an item this PC created whose row the watcher has not minted yet.
 pub const LOCAL_ID_PREFIX: &str = "local:";
 /// Photos page size.
@@ -533,7 +535,8 @@ pub fn drop_absent_rows_with(
     Ok(pruned)
 }
 
-/// The crumbs from the root to `folder` (both included). A cycle or a missing parent ends the walk.
+/// The crumbs from the root to `folder` (both included). The first one is Files, or Shared for a folder somebody else
+/// shares. A cycle or a missing parent ends the walk.
 pub fn crumbs(db: &StateDb, folder: Option<&FileEntry>) -> Result<Vec<Crumb>, DriveError> {
     let mut chain = Vec::new();
     let mut next = folder.cloned();
@@ -551,9 +554,21 @@ pub fn crumbs(db: &StateDb, folder: Option<&FileEntry>) -> Result<Vec<Crumb>, Dr
             None => None,
         };
     }
-    chain.push(Crumb {
-        id: None,
-        name: ROOT_NAME.to_string(),
+    // The topmost folder says which list it stands in.
+    let topmost = match chain.last().and_then(|crumb| crumb.id.as_deref()) {
+        Some(id) => db.get_file_contract_state(id).map_err(DriveError::db)?,
+        None => None,
+    };
+    chain.push(if topmost.is_some_and(|c| c.namespace == Namespace::SharedWithMe) {
+        Crumb {
+            id: Some(crate::state_db::fp_shared::FP_SHARED_WITH_ME.to_string()),
+            name: SHARED_NAME.to_string(),
+        }
+    } else {
+        Crumb {
+            id: None,
+            name: ROOT_NAME.to_string(),
+        }
     });
     chain.reverse();
     Ok(chain)
