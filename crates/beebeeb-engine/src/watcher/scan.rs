@@ -480,6 +480,8 @@ pub struct ScanMemo {
     /// The folders with files that were settled from their listing, whose entries are still to be asked which item they
     /// name ([`ask_entries`]).
     pub(super) to_ask: std::collections::BTreeSet<PathBuf>,
+    /// The folder [`ask_entries`] is in, and the last name it asked there.
+    asking: Option<(PathBuf, std::ffi::OsString)>,
     /// R3: untracked placeholders recorded once for the mark retry, with the listing seen then; a later
     /// pass with the same listing does not classify them again.
     pub(super) untracked: HashMap<PathBuf, DiskStamp>,
@@ -771,7 +773,7 @@ pub fn scan_tick(
     ask_entries(memo);
 }
 
-/// How many entries one tick asks which item they name; the folder it is in then is finished.
+/// How many entries one tick asks which item they name; the next tick goes on after the last one.
 const ENTRIES_ASKED_PER_TICK: usize = 1_000;
 
 /// Asks some of the online-only files that a walk settled from their listing which item their entry names, so that a
@@ -780,18 +782,33 @@ const ENTRIES_ASKED_PER_TICK: usize = 1_000;
 fn ask_entries(memo: &mut ScanMemo) {
     let mut asked = 0usize;
     while asked < ENTRIES_ASKED_PER_TICK {
-        let Some(folder) = memo.to_ask.pop_first() else { return };
-        let Ok(listed) = list_dir(&folder) else { continue };
-        for entry in listed {
+        let (folder, mut last) = match memo.asking.take() {
+            Some((folder, last)) => (folder, Some(last)),
+            None => match memo.to_ask.pop_first() {
+                Some(folder) => (folder, None),
+                None => return,
+            },
+        };
+        let Ok(mut listed) = list_dir(&folder) else { continue };
+        // By name, so a folder of any size goes on after the last one asked, also when that one named no item.
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let from = last.as_ref().map_or(0, |last| listed.partition_point(|entry| entry.name <= *last));
+        for entry in listed.drain(from..) {
             if entry.kind != ListedKind::File || !entry.stamp.is_online_only() {
                 continue;
             }
             let path = folder.join(&entry.name);
             let Some((seen, row)) = memo.settled.get(&path_key(&path)) else { continue };
-            if entry.stamp.unchanged_since(seen) && !memo.entries.knows(&entry.stamp, *row) {
-                memo.entries.saw(&path, &entry.stamp, *row);
-                asked += 1;
+            if !entry.stamp.unchanged_since(seen) || memo.entries.knows(&entry.stamp, *row) {
+                continue;
             }
+            if asked == ENTRIES_ASKED_PER_TICK {
+                memo.asking = last.map(|last| (folder, last));
+                return;
+            }
+            memo.entries.saw(&path, &entry.stamp, *row);
+            asked += 1;
+            last = Some(entry.name);
         }
     }
 }
