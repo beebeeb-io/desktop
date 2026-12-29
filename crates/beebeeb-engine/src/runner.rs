@@ -398,6 +398,16 @@ async fn run(
         ),
     }
 
+    // 0.9.10 (Windows): what was written last before this start has its whole content before the watcher or an upload
+    // looks at it; the files that came last are looked at beside the engine, below.
+    #[cfg(target_os = "windows")]
+    let came_last = {
+        let (db, root) = (db.clone(), sync_root.clone());
+        tokio::task::spawn_blocking(move || crate::windows_cf::after_a_stop::at_start(&db, &root))
+            .await
+            .unwrap_or_default()
+    };
+
     // The token's buffer MOVES into the client (nothing is copied); the key is copied into it once. Both
     // wrappers are dropped right here, so the wiped originals do not live as long as this task.
     let binding_started = std::time::Instant::now();
@@ -621,7 +631,7 @@ async fn run(
     // hours. Uploads, downloads, deletes and renames start at once; the tick's freeing work waits
     // for `STARTUP_GUARD` (spec U4). Nothing between here and the tick loop is awaited.
     #[cfg(target_os = "windows")]
-    spawn_startup_guard(sync_root.clone());
+    spawn_startup_guard(sync_root.clone(), came_last);
 
     // Task 0780 — the UPLOAD trigger. On Windows the desktop binary IS the
     // Cloud Files provider and there is no extension/IPC socket to fire

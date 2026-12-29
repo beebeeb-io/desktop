@@ -204,6 +204,33 @@ fn win27_what_is_not_a_broken_copy_stays() {
     }
 }
 
+/// A last page that is full: the one-time repair leaves it, a caller that asks for it gets it looked at too.
+#[test]
+fn a_full_last_page_of_zeros_is_emptied_only_when_asked() {
+    let r = Root::connected();
+    let good: Vec<u8> = server_bytes(9).into_iter().cycle().take(8192).collect();
+    let mut broken = good.clone();
+    broken[4096..].fill(0);
+    let path = r.copy("pages.bin", &broken, &good);
+    // Not one of `zero_tail_candidates`: those have a partial last page.
+    let row = ZeroTailCandidate {
+        file_id: "pages.bin".into(),
+        path: "pages.bin".into(),
+        size_bytes: 8192,
+        local_hash: sha(&good),
+    };
+
+    assert_eq!(super::repair(&r.db, &row, &path), ZeroTail::Fine("aligned"));
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+
+    assert_eq!(
+        super::repair_tail(&r.db, &row, &path, true),
+        ZeroTail::Emptied { kept: false }
+    );
+    assert_eq!(bits(&path) & RECALL, RECALL, "nothing on disk: the next read fetches it whole");
+    assert_eq!(r.status("pages.bin"), FileStatus::CloudOnly);
+}
+
 /// The pass at start: once per database. A copy in use leaves it owed; once nothing is left for later it is done.
 #[test]
 fn win27_the_pass_is_owed_until_nothing_is_left_for_later() {
