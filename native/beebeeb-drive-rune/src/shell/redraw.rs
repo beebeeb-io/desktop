@@ -32,8 +32,20 @@ use crate::State;
 pub(crate) const AT_MOST_EVERY: Duration = Duration::from_millis(100);
 
 /// The engine rang since the poll last compared what the views read from it ([`follow_engine`]). One for the
-/// process: there is one engine and one main window. A ring another window's test left costs one comparison.
+/// process: there is one engine and one main window. The ask itself is kept per window ([`ASKED`]).
 static RANG: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// This thread's window was asked ([`engine_woke`]) and has not compared yet. A poll of another window (a test on
+    /// another thread) cannot take it.
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the engine rang since this window last compared. Both flags are taken.
+fn rang() -> bool {
+    let asked = ASKED.replace(false);
+    RANG.swap(false, Ordering::AcqRel) || asked
+}
 
 /// What the main window's views read from the engine while they draw, not from `State`: the window's state (the
 /// banners, the loading count), the status line's words, what uploads and downloads, the note over the folder
@@ -88,7 +100,7 @@ impl Seen {
 /// the dialog that draws versions opened or closed (what was seen of an earlier opening says nothing about this one),
 /// so a frame without either costs a flag and that comparison.
 pub(crate) fn follow_engine(s: &mut State, drawing: bool) -> bool {
-    let rang = RANG.swap(false, Ordering::AcqRel);
+    let rang = rang();
     let same_dialog = |seen: &Seen| {
         seen.versions.as_ref().map(|(id, ..)| id.as_str()) == versions_of(s).map(|item| item.id.as_str())
     };
@@ -105,7 +117,7 @@ pub(crate) fn follow_engine(s: &mut State, drawing: bool) -> bool {
 /// The engine rang ([`EngineWakes`]), on the UI thread: the window's poll, and whether it found anything to draw.
 /// For `AppHandle::update_if`: `false` leaves the window as it is drawn.
 pub(crate) fn engine_woke(s: &mut State, tx: &mut Tx) -> bool {
-    RANG.store(true, Ordering::Release);
+    ASKED.set(true);
     let now = tx.clock();
     super::host::poll(s, now, tx)
 }
@@ -308,8 +320,8 @@ mod tests {
                         redraws += 1;
                     }
                 }
-                // The engine is done and the gate quiet, yet the count is not read: the ring flag is process-wide, so
-                // another test's poll may have taken it. Ask once as the window's own poll does, not a gate ask.
+                // The engine is done and the gate quiet, yet the count is not read: ask once as the window's own poll
+                // does, not a gate ask.
                 Err(_) if engine.is_finished() => {
                     if rt.update_if(engine_woke) {
                         rt.frame(0.016);
@@ -328,6 +340,16 @@ mod tests {
 
         // And at rest: a ring with nothing new draws nothing.
         assert!(!rt.update_if(engine_woke), "a ring with the same count is no redraw");
+    }
+
+    /// Another window's poll takes the process's flag; what this window was asked stays its own, and is taken once.
+    #[test]
+    fn an_ask_stays_this_windows_own() {
+        ASKED.set(true);
+        // What another window's poll does.
+        RANG.store(false, Ordering::Release);
+        assert!(rang());
+        assert!(!ASKED.get());
     }
 
     /// An editor's ring is asked for at once, inside the interval the other rings keep.

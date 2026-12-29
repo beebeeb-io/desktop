@@ -1383,8 +1383,8 @@ fn a_second_open_reads_the_finder_copy_after_the_memory_cache_is_dropped_and_a_n
     let port = Arc::new(FinderCopiesPort::default());
     port.put(NOTE, &finders_copy);
     with_finder_copies(port.clone(), || {
-        // Online only: Finder has no bytes yet, so open 1 goes to the server (the store is process-wide: start empty).
-        super::wipe_opened_copies();
+        // Online only: Finder has no bytes yet, so open 1 goes to the server.
+        super::wipe_opened_copies(&engine.acct);
         engine
             .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
             .expect("open 1's download");
@@ -1392,7 +1392,7 @@ fn a_second_open_reads_the_finder_copy_after_the_memory_cache_is_dropped_and_a_n
         // Finder downloads it (the system's fetch); a relaunch has no memory cache.
         std::fs::write(&finders_copy, note_text()).unwrap();
         db.record_local_baseline(NOTE, 4, &crate::engine_bridge::sha256_hex(&note_text())).unwrap();
-        super::wipe_opened_copies();
+        super::wipe_opened_copies(&engine.acct);
         let second = opened(local(&engine, NOTE, NO_LIMIT));
         assert_eq!(second.copy, OnThisPc::InSync);
         assert_eq!(&*second.bytes, &note_text()[..], "served from Finder's copy");

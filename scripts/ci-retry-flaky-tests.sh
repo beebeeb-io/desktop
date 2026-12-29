@@ -362,6 +362,9 @@ LOGEOF
     fail=$((fail + 1))
   fi
 
+  # The cases below run the retry loop. Its output goes to a file: a line about a retry in a run's log always means a
+  # real one.
+
   # ── Case (d): fails once then passes on retry → green + summary line ───────
   # Stub: first call fails, second call passes.
   local stub_call_count=0
@@ -375,7 +378,7 @@ LOGEOF
   failures="$(extract_failures "$tmp/log-listed.txt")"
   classify_failures "$failures"
   stub_call_count=0
-  if run_retry_loop "$tmp" && [[ "$summary_line" == *"1 passed on retry"* ]]; then
+  if run_retry_loop "$tmp" > "$tmp/out-d.txt" && [[ "$summary_line" == *"1 passed on retry"* ]]; then
     echo "PASS case (d): fails once then passes → green with summary line"
     pass=$((pass + 1))
   else
@@ -390,7 +393,7 @@ LOGEOF
   failures="$(extract_failures "$tmp/log-listed.txt")"
   classify_failures "$failures"
   local loop_exit=0
-  run_retry_loop "$tmp" || loop_exit=$?
+  run_retry_loop "$tmp" > "$tmp/out-e.txt" || loop_exit=$?
   if [[ $loop_exit -ne 0 && ${#still_failing[@]} -eq 1 ]]; then
     echo "PASS case (e): fails 3 times → red (still_failing=${#still_failing[@]})"
     pass=$((pass + 1))
@@ -429,7 +432,7 @@ LOGEOF
   failures="$(extract_failures "$tmp/log-two.txt")"
   classify_failures "$failures"
   loop_exit=0
-  run_retry_loop "$tmp" || loop_exit=$?
+  run_retry_loop "$tmp" > "$tmp/out-f.txt" || loop_exit=$?
   if [[ $loop_exit -ne 0 && ${#passed_on_retry[@]} -eq 1 && ${#still_failing[@]} -eq 1 ]]; then
     echo "PASS case (f): one passes, another still fails → red"
     pass=$((pass + 1))
@@ -533,7 +536,7 @@ LOGEOF
   failures="$(extract_failures "$tmp/log-two-bin-listed.txt")"
   classify_failures "$failures"
   local iloop_exit=0
-  run_retry_loop "$tmp" || iloop_exit=$?
+  run_retry_loop "$tmp" > "$tmp/out-i.txt" || iloop_exit=$?
   if [[ $iloop_exit -eq 0 && "$summary_line" == *"2 test(s) retried"* ]]; then
     echo "PASS case (i): two binaries both on listed tests → retried, both pass"
     pass=$((pass + 1))

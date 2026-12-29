@@ -216,7 +216,7 @@ impl<C: CredentialStores> Engine<C> {
             set_grant(&slot, None);
         }
         // mac-252: the bytes kept from earlier opens go with the session.
-        super::viewer_api::wipe_opened_copies();
+        super::viewer_api::wipe_opened_copies(&self.acct);
         run_in(&slot, ending);
         set_grant(&slot, None);
     }
