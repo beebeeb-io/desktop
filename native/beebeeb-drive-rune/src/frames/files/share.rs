@@ -22,7 +22,6 @@ use crate::theme::tokens::{Theme, type_};
 use crate::theme::{icons, icons_settings};
 use crate::ui::file_row::RowLook;
 use crate::ui::file_tile::{self, TilePicture, TileSize};
-use crate::ui::grid_tiles::Thumb;
 use crate::ui::menu::{self, Entry};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
@@ -271,17 +270,12 @@ pub fn file_head(item: &DriveItem, name: &str, sub: &str, mono: bool, _tile: f32
         )
 }
 
-/// A file's tile from `ui::file_tile`: Small up to 30 pt, else Large. Keys: `<key>-tile`.
+/// A file's tile from `ui::file_tile`, with the icon of its kind: Small up to 30 pt, else Large. Keys: `<key>-tile`.
 /// (`facts.rs` still passes its 28 pt; the point is the shared tile, not the size.)
 pub fn big_tile(key: &str, item: &DriveItem, size: f32, t: &Theme) -> El {
     let name = item.name.as_str();
     let tile_size = if size <= 30.0 { TileSize::Small } else { TileSize::Large };
-    let thumb = Thumb::Plain;
-    let picture = if item.has_thumbnail {
-        TilePicture::Thumb(&thumb)
-    } else {
-        TilePicture::Icon(crate::theme::file_icons::icon_for_item(item))
-    };
+    let picture = TilePicture::Icon(crate::theme::file_icons::icon_for_item(item));
     file_tile::tile(&format!("{key}-tile"), name, picture, name, None, RowLook::default(), tile_size, t)
 }
 

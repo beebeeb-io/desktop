@@ -1524,8 +1524,10 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
             }
             let (moved, scroll) = s.take_reread(read, error);
             scroll_files_to(s, tx, scroll);
-            // The same rows in a grid: a thumbnail that came after its row is asked for again.
-            let pictures = files_shown(s) && crate::frames::global::grid::on(s) && s.global.grid.thumbs.ask_again();
+            // The same rows: a thumbnail that came after its row is asked for again.
+            let pictures = files_shown(s)
+                && (crate::frames::global::grid::on(s) || s.global.grid.thumbs.real())
+                && s.global.grid.thumbs.ask_again();
             return moved || pictures;
         }
         ReadFor::Open => {

@@ -9,17 +9,18 @@
 //!   "Sé Cathedral" stands before "Sintra".
 //! - **The list stays one lazy list**: `list.rs` realises only the rows in view (`virtual_rows`);
 //!   nothing here builds a row that is not shown.
-//! - **Pictures**: a thumbnail's pixels are the engine's. The board's six stand-in pictures come
-//!   from a FIXTURE `ThumbSource` only ([`TripThumbs`]); `ThumbSource::sample`'s default says none.
+//! - **Pictures**: a thumbnail's pixels are the engine's, and come here by `ThumbSource::pixels`, asked
+//!   for by the rows around the view only. The board's six stand-in pictures come from a FIXTURE
+//!   `ThumbSource` only ([`TripThumbs`]); `ThumbSource::sample`'s default says none.
 
 use std::time::{Duration, Instant};
 
 use super::source::BoardDrive;
 use crate::State;
-use crate::frames::global::grid::ThumbSource;
+use crate::frames::global::grid::{ThumbSource, pictured};
 use crate::source::{DriveItem, DriveSource, Listing, SourceError, StorageSummary};
 use crate::theme::tokens::Theme;
-use crate::ui::{global_icons, grid_tiles, kit};
+use crate::ui::{file_row, global_icons, grid_tiles, kit};
 use rune::{Color, El, Tx, el};
 
 #[cfg(test)]
@@ -114,15 +115,17 @@ impl State {
     }
 }
 
-/// A row's tile when the source has one of the board's stand-in pictures for it: the picture,
-/// and a video's mark. : the list's own tile.
-pub fn picture_tile(s: &State, k: &str, item: &DriveItem, t: &Theme) -> Option<El> {
+/// The tile of row `row` when its file is of a kind with thumbnails. A source of real pictures: the file's own
+/// ([`own_tile`]). A board fixture: its stand-in picture, and a video's mark. `None`: the list's own tile.
+pub fn picture_tile(s: &State, k: &str, row: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     if !item.has_thumbnail {
         return None;
     }
     let thumbs = s.global.grid.thumbs.as_ref();
+    if thumbs.real() {
+        return Some(own_tile(s, k, row, item, t));
+    }
     let sample = thumbs.sample(&item.id)?;
-    let _ = t;
     let mut tile = grid_tiles::sample(
         el().key(format!("{k}-tile"))
             .size(22.0, 22.0)
@@ -135,6 +138,24 @@ pub fn picture_tile(s: &State, k: &str, item: &DriveItem, t: &Theme) -> Option<E
         tile = tile.child(kit::glyph(format!("{k}-icon"), &global_icons::PLAY, 10.0, Color::WHITE));
     }
     Some(tile)
+}
+
+/// The file's own picture in its row, a video's with the play mark. Until it is here, for a row far from the view and
+/// for a PDF: the icon of its kind. Only a row near the view asks.
+fn own_tile(s: &State, k: &str, row: usize, item: &DriveItem, t: &Theme) -> El {
+    let grid = &s.global.grid;
+    if pictured(item) && grid.row_is_near(row) {
+        grid.note_asked(&s.listing.folder.id, &item.id);
+        if let Some(pixels) = grid.thumbs.pixels(&item.id) {
+            let tile = file_row::tile_frame(k).pixels_fit(&pixels, rune::SurfaceFit::Fill);
+            return if item.mime.as_deref().is_some_and(|m| m.starts_with("video/")) {
+                tile.child(kit::glyph(format!("{k}-icon"), &global_icons::PLAY, 10.0, Color::WHITE))
+            } else {
+                tile
+            };
+        }
+    }
+    file_row::icon_tile(k, crate::theme::file_icons::icon_for_item(item), t)
 }
 
 // ---- the board's fixture ----
@@ -478,3 +499,7 @@ pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
         s.actions.board_first_row = BOARD_FIRST_ROW;
     }),
 ];
+
+#[cfg(test)]
+#[path = "list_pictures_tests.rs"]
+mod list_pictures_tests;

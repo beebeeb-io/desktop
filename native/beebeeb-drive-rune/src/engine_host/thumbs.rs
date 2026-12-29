@@ -918,6 +918,14 @@ impl<C: CredentialStores> ThumbSource for EngineThumbs<C> {
     fn ask_again(&self) -> bool {
         self.store.ask_again()
     }
+
+    fn real(&self) -> bool {
+        true
+    }
+
+    fn whole(&self, id: &str) -> Option<Pixels> {
+        self.store.picture(id, ThumbCut::WholeMedium)
+    }
 }
 
 // ---- drive-complete-RS-d: thumbnails made from a file's bytes (the viewer's open, the repair) ----------------------

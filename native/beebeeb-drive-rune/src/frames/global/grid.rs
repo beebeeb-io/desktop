@@ -41,7 +41,21 @@ pub trait ThumbSource: Send + 'static {
     fn ask_again(&self) -> bool {
         false
     }
+    /// Hands over the files' own pictures: a row or a panel shows the picture or the kind's icon, never a stand-in.
+    /// `false`: a board fixture, or nothing connected.
+    fn real(&self) -> bool {
+        false
+    }
+    /// The arrived picture at its own proportions, for the panel of the selected file. Asking fetches it.
+    fn whole(&self, _id: &str) -> Option<rune::Pixels> {
+        None
+    }
 }
+
+/// Rows are asked for in blocks of this many, so a scroll of one row builds nothing again.
+const ROW_BLOCK: usize = 8;
+/// How many rows out of view the list keeps a picture it asked for.
+const KEEP_LIST_ROWS: usize = 64;
 
 /// Nothing is connected that hands over thumbnails: every picture stays a plain tile.
 pub struct NoThumbs;
@@ -85,20 +99,63 @@ impl GridUi {
         changed
     }
 
+    /// The rows of the list in view changed. `true`: rows with pictures came near, so the view must be built again.
+    pub(crate) fn set_rows(&self, r: std::ops::Range<usize>, items: &[DriveItem]) -> bool {
+        if !self.thumbs.real() {
+            return false;
+        }
+        let from = (r.start / ROW_BLOCK * ROW_BLOCK).saturating_sub(ROW_BLOCK);
+        let to = r.end.div_ceil(ROW_BLOCK) * ROW_BLOCK + ROW_BLOCK;
+        let mut rows = self.rows.lock().unwrap();
+        if *rows == (from..to) {
+            return false;
+        }
+        let before = std::mem::replace(&mut *rows, from..to);
+        (from..to.min(items.len())).any(|i| !before.contains(&i) && pictured(&items[i]))
+    }
+
+    /// Whether row `i` of the list asks for its picture.
+    pub(crate) fn row_is_near(&self, i: usize) -> bool {
+        self.rows.lock().unwrap().contains(&i)
+    }
+
+    /// This item's picture is asked for in `folder` (what [`Self::release_far`] and its twin let go again).
+    pub(crate) fn note_asked(&self, folder: &Option<String>, id: &str) {
+        self.asked.lock().unwrap().entry(folder.clone()).or_default().insert(id.to_string());
+    }
+
     /// A picture asked for earlier in this folder whose tile is now more than [`grid_tiles::KEEP_ROWS`] lines out of view
-    /// is let go. Looks at the pictures asked for and the lines around the view, never at the whole folder: this runs
-    /// with every draw.
+    /// is let go.
     fn release_far(&self, folder: &Option<String>, items: &[DriveItem]) {
+        let near = self.near_lines();
+        let columns = self.columns.max(1);
+        let band = grid_tiles::KEEP_ROWS * columns;
+        self.release_outside(folder, items, (near.start * columns).saturating_sub(band)..near.end * columns + band, None);
+    }
+
+    /// [`Self::release_far`] for the list: rows more than [`KEEP_LIST_ROWS`] out of view, but never the selected item.
+    pub(crate) fn release_far_rows(&self, folder: &Option<String>, items: &[DriveItem], selected: Option<&str>) {
+        let near = self.rows.lock().unwrap().clone();
+        let keep = near.start.saturating_sub(KEEP_LIST_ROWS)..near.end + KEEP_LIST_ROWS;
+        self.release_outside(folder, items, keep, selected);
+    }
+
+    /// Lets go of what was asked for in `folder`, except the items in `keep` and the `selected` one. Looks at the
+    /// pictures asked for and the items in `keep`, never at the whole folder: this runs with every draw.
+    fn release_outside(
+        &self,
+        folder: &Option<String>,
+        items: &[DriveItem],
+        keep: std::ops::Range<usize>,
+        selected: Option<&str>,
+    ) {
         let mut asked = self.asked.lock().unwrap();
         let Some(asked) = asked.get_mut(folder).filter(|asked| !asked.is_empty()) else {
             return;
         };
-        let near = self.near_lines();
-        let columns = self.columns.max(1);
-        let band = grid_tiles::KEEP_ROWS * columns;
-        let to = (near.end * columns + band).min(items.len());
-        let from = (near.start * columns).saturating_sub(band).min(to);
-        let kept: HashSet<&str> = items[from..to].iter().map(|item| item.id.as_str()).collect();
+        let to = keep.end.min(items.len());
+        let from = keep.start.min(to);
+        let kept: HashSet<&str> = items[from..to].iter().map(|item| item.id.as_str()).chain(selected).collect();
         asked.retain(|id| {
             let keep = kept.contains(id.as_str());
             if !keep {
@@ -125,7 +182,9 @@ pub struct GridUi {
     pub(crate) columns: usize,
     /// The lines in view (set by the virtual list after each layout).
     visible: Mutex<std::ops::Range<usize>>,
-    /// The pictures this grid asked its source for, not yet released, by the folder they were asked in.
+    /// The rows of the list whose pictures are asked for: those in view and a few around them.
+    rows: Mutex<std::ops::Range<usize>>,
+    /// The pictures the grid and the list asked the source for, not yet released, by the folder they were asked in.
     asked: Mutex<HashMap<Option<String>, HashSet<String>>>,
 }
 
@@ -136,6 +195,7 @@ impl Default for GridUi {
             folders: HashSet::new(),
             columns: 1,
             visible: Mutex::new(0..5),
+            rows: Mutex::new(0..32),
             asked: Mutex::new(HashMap::new()),
         }
     }
@@ -181,7 +241,8 @@ pub fn sub_of(item: &DriveItem) -> String {
     item.size.map(tile_size).unwrap_or_default()
 }
 
-fn pictured(item: &DriveItem) -> bool {
+/// A photo or a video: the kinds that have a picture of their own.
+pub(crate) fn pictured(item: &DriveItem) -> bool {
     !item.is_folder
         && item
             .mime
@@ -288,7 +349,7 @@ fn line(s: &State, i: usize, t: &Theme) -> El {
             };
             let asks = pictured(item) && line_near;
             if asks {
-                g.asked.lock().unwrap().entry(s.listing.folder.id.clone()).or_default().insert(item.id.clone());
+                g.note_asked(&s.listing.folder.id, &item.id);
             }
             let length = asks.then(|| thumbs.video_length(&item.id)).flatten();
             let mut tile = grid_tiles::tile(
